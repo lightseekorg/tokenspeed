@@ -1749,7 +1749,7 @@ def prepare_k3_communication(
     if enable_lamport and ProducerLamport.supported(world_size, dtype):
         lamport_numel = _k3_lamport_numel(producer_direct_max_numel)
         if lamport_numel:
-            total_bytes += ProducerLamport.heap_bytes(lamport_numel)
+            total_bytes += ProducerLamport.heap_bytes(lamport_numel, world_size)
             if world_size == 8:
                 total_bytes += _k3_two_shot_heap_bytes(producer_direct_max_numel)
     sharded_bytes = (
