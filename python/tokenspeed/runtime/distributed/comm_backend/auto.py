@@ -385,7 +385,7 @@ class AutoBackend(CommBackend):
                 return None
             return self._trtllm_ar.prepared_lamport_all_gather(group, dtype)
         if (
-            not current_platform().is_cdna4
+            not (current_platform().is_cdna4 or current_platform().is_cdna5)
             or len(group) not in (4, 8)
             or self._force_deterministic_rsag()
             or self._group_spans_nodes(group)
@@ -669,7 +669,7 @@ class AutoBackend(CommBackend):
             and dim in (-1, tensor.dim() - 1)
         ):
             if (
-                current_platform().is_cdna4
+                (current_platform().is_cdna4 or current_platform().is_cdna5)
                 and not self._group_spans_nodes(group)
                 and self._iris_reaches(group)
                 and not self._trtllm_ar.has_trtllm_ar(group)

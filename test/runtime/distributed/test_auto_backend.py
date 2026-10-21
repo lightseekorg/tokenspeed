@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tokenspeed.runtime.distributed.comm_backend import auto as auto_module
 from tokenspeed.runtime.distributed.comm_backend import iris as iris_module
 from tokenspeed.runtime.distributed.comm_backend import nccl as nccl_module
 from tokenspeed.runtime.distributed.comm_backend.auto import (
@@ -660,6 +661,28 @@ def test_the_workspace_exchange_is_prepared_for_armed_16_bit_gathers(monkeypatch
     exchange.return_value = gathered = torch.empty(4, 32, dtype=torch.bfloat16)
     assert gather.run(ROWS) is gathered
     exchange.assert_called_with(ROWS, device_group)
+
+
+@needs_iris
+@pytest.mark.parametrize(
+    "platform",
+    (
+        SimpleNamespace(is_nvidia=False, is_amd=True, is_cdna4=True, is_cdna5=False),
+        SimpleNamespace(is_nvidia=False, is_amd=True, is_cdna4=False, is_cdna5=True),
+    ),
+    ids=("cdna4", "cdna5"),
+)
+def test_hidden_gathers_take_iris_on_cdna(routing, monkeypatch, platform):
+    _switches(monkeypatch, force=False, invariant=False)
+    monkeypatch.setattr(auto_module, "current_platform", lambda: platform)
+    routing._trtllm_ar.has_trtllm_ar.return_value = False
+    group = tuple(range(8))
+    assert routing.all_gather(ROWS, group, -1) is routing._iris.all_gather.return_value
+    assert (
+        routing.get_prepared_all_gather(group, torch.bfloat16)
+        is routing._iris.get_prepared_all_gather.return_value
+    )
+    routing._trtllm_ar.lamport_all_gather.assert_not_called()
 
 
 def test_route_never_reads_the_row_count(routing, monkeypatch):
