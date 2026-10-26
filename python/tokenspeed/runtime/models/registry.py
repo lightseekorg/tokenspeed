@@ -92,4 +92,9 @@ class _ModelRegistry:
         return self._raise_for_unsupported(architectures)
 
 
+# Plugin architectures (in-tree and out-of-tree) register through
+# ``tokenspeed.runtime.plugins.ensure_loaded`` (entry points in the
+# ``tokenspeed.plugins`` group) and are resolved below via
+# ``registered_architectures``/``registered_model``; BUILTIN_MODELS
+# carries the in-tree model classes.
 ModelRegistry = _ModelRegistry(dict(BUILTIN_MODELS))
