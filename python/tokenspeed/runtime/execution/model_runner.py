@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import inspect
 from contextlib import ExitStack
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -434,8 +434,9 @@ class ModelRunner:
                     "NCCL_BUFFSIZE when launching the server (e.g. 4194304, NCCL's "
                     "default) for full weight-sync bandwidth."
                 )
-            device = torch.device(f"cuda:{self.gpu_id}")
-            torch.cuda.set_device(device)
+            device_type = torch.device(self.device).type
+            device = torch.device(f"{device_type}:{self.gpu_id}")
+            torch.get_device_module(device).set_device(device)
 
             timeout = default_pg_timeout
             init_method = f"tcp://{obj.master_address}:{int(obj.master_port)}"
@@ -517,7 +518,7 @@ class ModelRunner:
                 [self.model], require_complete=False, cpu_group=None
             ):
                 self.model.load_weights(record_non_unit_kv_scales(_recv(), rejected))
-            torch.cuda.synchronize(device)
+            torch.get_device_module(device).synchronize(device)
             if rejected:
                 return False, (
                     f"applied {len(names)} weights, but the update is rejected and "
@@ -772,10 +773,11 @@ class ModelRunner:
                     f"the KV-cache scales loaded at startup ({consumed} checkpoint "
                     "tensors had reached the model)"
                 )
-            if self.device == "npu":
-                torch.npu.synchronize(self.gpu_id)
-            elif self.device != "cpu":
-                torch.cuda.synchronize(torch.device(f"cuda:{self.gpu_id}"))
+            if self.device != "cpu":
+                sync_device = torch.device(
+                    f"{torch.device(self.device).type}:{self.gpu_id}"
+                )
+                torch.get_device_module(sync_device).synchronize(sync_device)
         except Exception as e:  # noqa: BLE001 - surface to the control plane
             logger.exception("update_weights_from_disk failed")
             if consumed == 0:

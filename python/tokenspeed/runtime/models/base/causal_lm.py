@@ -723,9 +723,6 @@ class BaseCausalLM(nn.Module):
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
 
-        if embed.device.type == "npu":
-            torch.npu.empty_cache()
-            torch.npu.synchronize()
-        else:
-            torch.cuda.empty_cache()
-            torch.cuda.synchronize()
+        device_module = torch.get_device_module()
+        device_module.empty_cache()
+        device_module.synchronize()

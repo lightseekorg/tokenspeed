@@ -1182,7 +1182,7 @@ def pt_weights_iterator(
         state = torch.load(bin_file, map_location="cpu")
         yield from state.items()
         del state
-        torch.cuda.empty_cache()
+        torch.get_device_module().empty_cache()
 
 
 def bind_checkpoint_dir(model: torch.nn.Module, checkpoint_dir: str) -> None:
