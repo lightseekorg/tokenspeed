@@ -105,7 +105,9 @@ class HcclBackend(CommBackend):
         if len(group) == 1:
             output.copy_(input)
             return
-        # These names work before and after PyTorch 2.13's *_single renames.
+        # These names work before and after PyTorch 2.13's *_single renames;
+        # torch>=2.x renamed all_gather_single to all_gather_into_tensor with
+        # the same shape contract (output rows == len(group) * input rows).
         dist.all_gather_into_tensor(output, input, group=self._process_group(group))
 
     def reduce_scatter(self, tensor: torch.Tensor, group: Group) -> torch.Tensor:
@@ -116,6 +118,8 @@ class HcclBackend(CommBackend):
             dtype=tensor.dtype,
             device=tensor.device,
         )
+        # torch>=2.x renamed reduce_scatter_single to reduce_scatter_tensor with
+        # the same shape contract (input rows == len(group) * output rows).
         dist.reduce_scatter_tensor(output, tensor, group=self._process_group(group))
         return output
 
