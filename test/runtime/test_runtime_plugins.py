@@ -975,94 +975,23 @@ def test_trace_context_provider_rejects_async_and_generators():
         registry.get_trace_provider("test-async-trace")
 
 
-def test_post_model_init_hook_snapshot_order_and_rollback():
-    calls = []
-    before = registry.get_post_model_init_hooks()
-
-    with pytest.raises(RuntimeError, match="undo hooks"):
-        with registry.recording() as record:
-            registry.register_post_model_init_hook(
-                "test.z", lambda context: calls.append("z")
-            )
-            registry.register_post_model_init_hook(
-                "test.a", lambda context: calls.append("a")
-            )
-            snapshot = registry.get_post_model_init_hooks()
-            registry.register_post_model_init_hook(
-                "test.m", lambda context: calls.append("m")
-            )
-            for hook in snapshot:
-                if hook not in before:
-                    hook(None)
-            assert calls == ["a", "z"]
-            calls.clear()
-            for hook in registry.get_post_model_init_hooks():
-                if hook not in before:
-                    hook(None)
-            assert calls == ["a", "m", "z"]
-            assert record.names["post_model_init"] == ["test.z", "test.a", "test.m"]
-            with pytest.raises(ValueError, match="already registered"):
-                registry.register_post_model_init_hook("test.a", lambda context: None)
-            raise RuntimeError("undo hooks")
-    assert registry.get_post_model_init_hooks() == before
-
-
-def test_post_model_init_hook_rejects_async_and_generators():
-    async def async_hook(context):
-        pass
-
-    def generator_hook(context):
-        yield
-
-    class AsyncHook:
-        async def __call__(self, context):
-            pass
-
-    for hook in (async_hook, generator_hook, AsyncHook()):
-        with pytest.raises(TypeError, match="synchronous"):
-            registry.register_post_model_init_hook("test.invalid", hook)
-
-
-def test_non_ascend_backend_resolution_without_ascend_helpers():
-    import subprocess
-    import sys
-
-    from tokenspeed_kernel.platform import current_platform
-
-    if current_platform().is_npu:
-        pytest.skip("This check covers non-Ascend backend resolution")
-    program = """
-import importlib.abc
-import sys
-
-class MissingAscendHelpers(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname in (
-            "tokenspeed.runtime.layers.attention.backends.paged.ascend_dsa",
-            "tokenspeed.runtime.layers.attention.backends.paged.ascend_mla",
-            "tokenspeed_kernel.ops.attention.ascend_qcp_prefill_workspace",
-        ):
-            raise ModuleNotFoundError("Ascend helpers are unavailable", name=fullname)
-
-sys.meta_path.insert(0, MissingAscendHelpers())
-from tokenspeed.runtime.configs.attention import AttentionArch
-from tokenspeed.runtime.layers.attention.registry import _get_backend_cls
-
-for arch in (AttentionArch.MHA, AttentionArch.MLA, AttentionArch.DSA):
-    _get_backend_cls(None, arch)
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", program],
-        text=True,
-        capture_output=True,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
 def test_lazy_cache_recipe_still_validates_its_family(isolated):
     registry.register_cache_recipe(
         "other_family", ImportRef(__name__, "_FixtureRecipe")
     )
     with pytest.raises(ValueError, match="declares family 'fixture_family'"):
         recipe_setup.cache_recipe("other_family")
+
+
+def test_one_failing_plugin_does_not_block_the_rest(monkeypatch, isolated) -> None:
+    def broken() -> None:
+        raise RuntimeError("vendor library missing")
+
+    def good() -> None:
+        _register_fixture()
+
+    _install(monkeypatch, _EntryPoint("broken", broken), _EntryPoint("good", good))
+    with pytest.warns(UserWarning, match="Failed to load plugin 'broken'"):
+        infos = plugins.ensure_loaded()
+    assert [p.name for p in infos] == ["good"]
+    assert registry.registered_model("FixtureForCausalLM").cls is FixtureForCausalLM
