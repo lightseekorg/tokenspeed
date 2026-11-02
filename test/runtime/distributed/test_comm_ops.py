@@ -306,9 +306,9 @@ class TestAutoBackendTopology:
             expected == "iris"
         )
         assert backend.all_reduce(torch.empty(1), group) == expected
-        # Producer-direct outputs create the heap on first use, and stay
-        # node-local even where Iris reduces across nodes.
-        acquires = expected == "iris" and group == (0, 1, 2, 3)
+        # Producer-direct outputs follow the all-reduce's reach: a gfx1250
+        # world one heap maps acquires them across trays too.
+        acquires = expected == "iris"
         like = torch.empty(1)
         assert backend.can_acquire_all_reduce_outputs(((1,),), like, group) is acquires
         assert (
