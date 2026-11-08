@@ -58,7 +58,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_gather_single,
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.execution.query_shard import QueryShardPlan, scatter_count
+from tokenspeed.runtime.execution.query_shard import QueryShardInputs, scatter_count
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
     PagedAttentionBackend,
 )
@@ -255,7 +255,7 @@ class DSAQueryShardMetadata:
             and attends only the groups it has query rows in.
     """
 
-    plan: QueryShardPlan
+    plan: QueryShardInputs
     groups: tuple[QueryShardHistoryGroup, ...]
 
 
@@ -1408,7 +1408,7 @@ class DSABackend(PagedAttentionBackend):
         extend_prefix_lens: torch.Tensor,
         extend_prefix_lens_cpu: torch.Tensor,
         extend_with_prefix: bool,
-        query_shard: QueryShardPlan | None,
+        query_shard: QueryShardInputs | None,
         page_table_cpu: torch.Tensor | None,
         **kwargs,
     ):
@@ -1740,7 +1740,7 @@ class DSABackend(PagedAttentionBackend):
 
     def _plan_query_shard(
         self,
-        plan: QueryShardPlan,
+        plan: QueryShardInputs,
         *,
         num_extends: int,
         page_table: torch.Tensor,
@@ -1817,6 +1817,9 @@ class DSABackend(PagedAttentionBackend):
             row_base += rows
             first = last + 1
         return DSAQueryShardMetadata(plan=plan, groups=tuple(groups))
+
+    def require_query_shard_inputs(self) -> QueryShardInputs:
+        return self.require_query_shard_metadata().plan
 
     def require_query_shard_metadata(self) -> DSAQueryShardMetadata:
         """The sharded extend arm's plan for the current forward."""

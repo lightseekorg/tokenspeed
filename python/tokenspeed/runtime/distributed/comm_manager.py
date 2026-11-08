@@ -31,12 +31,16 @@ from tokenspeed.runtime.distributed.comm_ops import (
 )
 from tokenspeed.runtime.distributed.mapping import Group, Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
-from tokenspeed.runtime.execution.query_shard import QueryShardPlan, scatter_count
+from tokenspeed.runtime.execution.query_shard import (
+    QueryShardInputs,
+    QueryShardPlan,
+    scatter_count,
+)
 
 
 def gather_sampled_rows(
     hidden_states: torch.Tensor,
-    plan: QueryShardPlan,
+    plan: QueryShardInputs,
     *,
     group: tuple[int, ...],
 ) -> torch.Tensor:

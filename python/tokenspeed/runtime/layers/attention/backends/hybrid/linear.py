@@ -101,6 +101,9 @@ class HybridLinearAttnBackend(AttentionBackend):
     def group_view(self, group_id, bs):
         return self.full_attn_backend.group_view(group_id, bs)
 
+    def require_query_shard_inputs(self):
+        return self.full_attn_backend.require_query_shard_inputs()
+
     def require_query_shard_metadata(self):
         return self.full_attn_backend.require_query_shard_metadata()
 

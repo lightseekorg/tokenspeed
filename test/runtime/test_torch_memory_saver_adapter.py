@@ -511,7 +511,14 @@ def _check_managed_metadata_on_cuda():
                 (batch_size,), batch_size, dtype=torch.int32, device="cuda"
             )
 
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+
     saver = arena.memory_saver_adapter
+    with saver.named_region("executor_inputs"):
+        buffers = InputBuffers(
+            max_bs=1, max_num_tokens=257, state_write_padding_pool_index=0
+        )
     target, draft = ModelMetadata(), ModelMetadata()
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.moe.source_rows import MoESourceRows
@@ -526,6 +533,13 @@ def _check_managed_metadata_on_cuda():
     counts = rows.source_token_counts
     retained = [(table, address, expected), (counts, counts.data_ptr(), counts.cpu())]
     for count, host_tables in ((1, False), (257, True), (3, False)):
+        shard = buffers.prepare_query_shard(
+            plan=QueryShardPlan.from_forward(
+                total_tokens=count, input_lengths=[count], size=2, rank=0
+            ),
+            input_lengths=[count],
+            memory_saver_adapter=saver,
+        )
         arrays = np.ones((count, 2), dtype=np.int32)
         spans = np.tile(np.array([0, 2], dtype=np.int32), (count, 1))
         forward_op = SimpleNamespace(
@@ -562,6 +576,7 @@ def _check_managed_metadata_on_cuda():
             (tensor, tensor.data_ptr(), tensor.cpu())
             for tensor in (
                 packed[group.group_id],
+                shard.local_row_ids,
                 target.tensor,
                 draft.tensor,
                 indices,
