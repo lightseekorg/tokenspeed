@@ -96,12 +96,13 @@ writes zeros. Verify and lanes, full and sliding, take the same kernel.
 An FP8 KV cache (E4M3, unscaled like every FP8 KV cache here) changes no
 structure: trtllm-gen takes the query cast to FP8 as it does for any decode,
 and `tree_window_attention` takes the unquantized query and widens the
-window's FP8 K/V to its dtype after loading them. In the `mha` leaf only the
-`tree_decode` kernel reads an FP8 cache: the tree rows keep the activation
-dtype (`query_dtype` returns it for a bound tree), and the kernel widens each
-FP8 K/V tile to it after the LDS read, so scores and probabilities stay out
-of FP8 for the rows that decide acceptance. Without that kernel (or with
-MXFP8, E5M2 or per-tensor scales) `tree_support` refuses the FP8 cache.
+window's FP8 K/V to its dtype after loading them. In the `mha` leaf the tree
+rows keep the activation dtype (`query_dtype` returns it for a bound tree).
+Where the `tree_decode` kernel serves the cache it widens each FP8 K/V tile to
+that dtype after the LDS read; elsewhere the cascade's Triton prefix half
+widens it the same way. Either way scores and probabilities stay out of FP8
+for the rows that decide acceptance. A per-tensor scaled, MXFP8 or E5M2 cache
+has no tree path, and `tree_support` refuses MXFP8 and E5M2.
 
 MLA runs the same cascade over its latent cache. The prefix half is the leaf's
 own MLA decode with its base-2 log-sum-exp: trtllm-gen's MLA decode for
@@ -282,8 +283,8 @@ executor refuses tree drafting with them at startup.
 
 EAGLE3 and EAGLE-style MTP drafters (the `Eagle` drafter; the multi-depth `Mtp`
 drafter refuses trees at startup) and EAGLE4; `greedy`, `triton`, `flashinfer` and `sonic` sampling backends; the `trtllm`
-attention backend, the `mha` backend with bf16 KV (or unit-scale FP8 E4M3 KV
-on gfx950, through the Gluon `tree_decode`), or `trtllm_mla` / `tokenspeed_mla` for MLA targets and drafts (no
+attention backend, the `mha` backend with bf16 or unit-scale FP8 E4M3 KV
+(through the Gluon `tree_decode` on gfx950, else the Triton cascade), or `trtllm_mla` / `tokenspeed_mla` for MLA targets and drafts (no
 KV parallelism), with bf16 or FP8 E4M3 KV in full-history KV cache groups, alone or inside the
 hybrid linear-attention backend (GDN or Mamba2, ReplaySSM or staged); no structured output,
 no mixed batches, no pipeline parallelism, no prefill/decode disaggregation, no
@@ -328,8 +329,8 @@ workspace), so nothing here is a cache group for the C++ scheduler to own.
   `trtllm`, `trtllm_mla`, and `tokenspeed_mla` leaves (each leaf's prefix decode plus
   the window kernel) against fp32.
 * `test/runtime/test_tree_attention_cascade_mha.py` — the same through the
-  `mha` leaf (the Gluon `tree_decode` on gfx950, else the Triton prefix half),
-  over bf16 and, where served, FP8 E4M3 caches.
+  `mha` leaf (the Gluon `tree_decode` on gfx950, else the Triton prefix half,
+  also forced on gfx950), over bf16 and FP8 E4M3 caches.
 * `tokenspeed-kernel/test/amd/gfx950/ops/attention/test_gluon_mha_tree_decode_gfx950.py`
   — the Gluon tree decode against fp32: verify and lane rows, one and two
   mask words, sliding, padding requests, NaN in unseen window slots, BF16 and

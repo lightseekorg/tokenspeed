@@ -20,9 +20,10 @@
 
 """Draft-tree attention on the MHA leaf (the ROCm default;
 docs/design/tree-speculation.md), reached through the verify and lane
-dispatch, against an fp32 reference: the one-pass ``tree_decode_attention``
-where a kernel serves the cache (gfx950 Gluon, also over a unit-scale FP8 E4M3
-cache), else the Triton causal prefix decode plus ``tree_window_attention``."""
+dispatch, against an fp32 reference, over a bf16 or a unit-scale FP8 E4M3
+cache: the one-pass ``tree_decode_attention`` where a kernel serves the cache
+(gfx950 Gluon), and the Triton causal prefix decode plus
+``tree_window_attention`` everywhere (forced where that kernel would serve)."""
 
 import os
 import sys
@@ -40,6 +41,10 @@ from tokenspeed_kernel.ops.attention.tree import (  # noqa: E402
 from tokenspeed.runtime.execution.drafter.eagle_harness.lanes import (  # noqa: E402
     Eagle4TreeLanes,
 )
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged import (  # noqa: E402
+    mha as mha_module,
+)
 from tokenspeed.runtime.layers.attention.backends.paged.mha import (  # noqa: E402
     MHAAttnBackend,
 )
@@ -56,14 +61,19 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a G
 
 PAGE = 64
 HQ, HKV = 16, 4
-# The FP8 E4M3 cases run where a tree decode kernel reads that cache.
-KV_DTYPES = [torch.bfloat16, torch.float8_e4m3fn]
+DECODE = ForwardMode.DECODE
+
+FP8 = torch.float8_e4m3fn
+KV_DTYPES = [torch.bfloat16, FP8]
+# "kernel": whatever _tree_cascade selects; "cascade": the Triton cascade,
+# forced where a tree decode kernel would serve the cache.
+TREE_PATHS = pytest.mark.parametrize("path", ["kernel", "cascade"])
 
 
-def _fp8_tree_served(dim: int, sliding: bool) -> bool:
+def _tree_served(kv_dtype: torch.dtype, dim: int, sliding: bool) -> bool:
     return (
         tree_decode_query_dtype(
-            kv_cache_dtype=torch.float8_e4m3fn,
+            kv_cache_dtype=kv_dtype,
             activation_dtype=torch.bfloat16,
             head_dim=dim,
             page_size=PAGE,
@@ -73,9 +83,12 @@ def _fp8_tree_served(dim: int, sliding: bool) -> bool:
     )
 
 
-def _require(kv_dtype: torch.dtype, dim: int, sliding: bool = False):
-    if kv_dtype != torch.bfloat16 and not _fp8_tree_served(dim, sliding):
-        pytest.skip(f"no tree decode kernel reads a {kv_dtype} cache here")
+def _select_path(monkeypatch, path, kv_dtype, dim: int, sliding: bool = False):
+    if path == "kernel":
+        return
+    if not _tree_served(kv_dtype, dim, sliding):
+        pytest.skip("the cascade already serves this cache here")
+    monkeypatch.setattr(mha_module, "tree_decode_query_dtype", lambda **_: None)
 
 
 def _backend(
@@ -213,11 +226,12 @@ def _problem(
     return table.cuda(), q.cuda(), bits.cuda(), pool, ref
 
 
+@TREE_PATHS
 @pytest.mark.parametrize("kv_dtype", KV_DTYPES)
 @pytest.mark.parametrize("dim", [128, 256])
 @pytest.mark.parametrize("nodes", [4, 16, 64])
-def test_tree_verify_matches_reference(nodes, dim, kv_dtype):
-    _require(kv_dtype, dim)
+def test_tree_verify_matches_reference(monkeypatch, nodes, dim, kv_dtype, path):
+    _select_path(monkeypatch, path, kv_dtype, dim)
     gen = torch.Generator().manual_seed(nodes + dim)
     # Long and short committed prefixes, including ones shorter than the window.
     committed = [700, 1, nodes - 2, 130]
@@ -235,18 +249,21 @@ def test_tree_verify_matches_reference(nodes, dim, kv_dtype):
     backend.refresh_decode_metadata(
         bs, bs, torch.tensor(seq_lens, dtype=torch.int32, device="cuda"), table
     )
+    # The decode query stays in the model dtype under a bound tree.
+    assert backend.query_dtype(_layer(dim), DECODE, torch.bfloat16) == torch.bfloat16
     out = backend.forward_decode(q, None, None, _layer(dim), None, pool, bs)
     torch.testing.assert_close(
         out.view(-1, HQ, dim).float().cpu(), ref, atol=2e-2, rtol=2e-2
     )
 
 
+@TREE_PATHS
 @pytest.mark.parametrize("kv_dtype", KV_DTYPES)
 @pytest.mark.parametrize("poison", [None, float("nan")])
 @pytest.mark.parametrize("topk,steps", [(2, 7), (4, 4), (8, 5)])
-def test_tree_lanes_match_reference(topk, steps, poison, kv_dtype):
+def test_tree_lanes_match_reference(monkeypatch, topk, steps, poison, kv_dtype, path):
     dim = 128
-    _require(kv_dtype, dim)
+    _select_path(monkeypatch, path, kv_dtype, dim)
     gen = torch.Generator().manual_seed(topk * 10 + steps)
     window = (steps - 1) * topk
     frontier = [700, 1, 3, 130]
@@ -279,15 +296,18 @@ def test_tree_lanes_match_reference(topk, steps, poison, kv_dtype):
 
 
 # 80 slots: two mask words per row, the second partly used.
+@TREE_PATHS
 @pytest.mark.parametrize("kv_dtype", KV_DTYPES)
 @pytest.mark.parametrize("topk,steps", [(4, 5), (4, 12), (8, 11)])
 @pytest.mark.parametrize("window_left", [-1, 40])
-def test_eagle4_lanes_match_reference(window_left, topk, steps, kv_dtype):
+def test_eagle4_lanes_match_reference(
+    monkeypatch, window_left, topk, steps, kv_dtype, path
+):
     """EAGLE-4 lanes: a sliding-window draft layer decodes each lane row's
     prefix alone (per-row tables), then its window ancestors; windows past 64
     slots read the ancestors from the next mask word."""
     dim = 128
-    _require(kv_dtype, dim, window_left >= 0)
+    _select_path(monkeypatch, path, kv_dtype, dim, window_left >= 0)
     gen = torch.Generator().manual_seed(window_left + topk * steps)
     window = (steps - 1) * topk
     # Prefixes past, at, and inside the sliding window.
@@ -334,7 +354,6 @@ def test_tree_cascade_graph_replay_matches_eager(lane_rows, kv_dtype):
     cascade metadata (the verify prefix lengths, the lane frontiers) in place,
     and its live rows equal an eager forward of the same inputs."""
     dim, graph_bs = 128, 4
-    _require(kv_dtype, dim)
     if lane_rows:
         topk, steps = 4, 5
         rows, window = topk, (steps - 1) * topk
@@ -457,20 +476,45 @@ def test_tree_verify_refuses_a_sliding_window_layer():
         backend.forward_decode(q, None, None, _layer(dim, 16), None, pool, bs)
 
 
-@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
-@pytest.mark.parametrize("mxfp8", [False, True])
-def test_tree_support_follows_the_fp8_tree_kernel(kv_dtype, mxfp8):
-    """A unit-scale FP8 E4M3 cache has a tree path where a tree decode kernel
-    reads it for the full and sliding layers; E5M2 and MXFP8 never do."""
-    if mxfp8 and kv_dtype != torch.float8_e4m3fn:
-        pytest.skip("MXFP8 stores E4M3")
+@pytest.mark.parametrize(
+    "kv_dtype,mxfp8,supported",
+    [
+        (torch.bfloat16, False, True),
+        (FP8, False, True),
+        (torch.float8_e5m2, False, False),
+        (FP8, True, False),
+    ],
+    ids=["bf16", "fp8_e4m3", "fp8_e5m2", "mxfp8"],
+)
+def test_tree_support_by_cache_dtype(kv_dtype, mxfp8, supported):
+    """The cascade's Triton kernels (and a tree decode kernel where one serves)
+    widen a unit-scale E4M3 cache; E5M2 and MXFP8 caches have no tree path."""
     support = _backend(4, 8, False, 128, kv_dtype=kv_dtype, mxfp8=mxfp8).tree_support()
-    served = (
-        kv_dtype == torch.float8_e4m3fn
-        and not mxfp8
-        and _fp8_tree_served(128, False)
-        and _fp8_tree_served(128, True)
+    assert (support.verify_blocker is None) == supported
+    assert (support.draft_blocker is None) == supported
+
+
+def test_tree_verify_refuses_a_scaled_fp8_cache():
+    """The window kernel reads the cache unscaled, so a layer with per-tensor
+    K/V scales has no tree path."""
+    gen = torch.Generator().manual_seed(11)
+    nodes, seq_lens, dim = 4, [40, 50], 128
+    backend = _backend(nodes, max_bs=8, is_draft=False, dim=dim, kv_dtype=FP8)
+    table, q, _, pool, _ = _problem(
+        seq_lens, nodes, nodes, backend.max_num_pages, gen, dim, kv_dtype=FP8
     )
-    assert (support.verify_blocker is None) == served
-    assert (support.draft_blocker is None) == served
-    assert _backend(4, 8, False, 128).tree_support().verify_blocker is None
+    backend.bind_tree_verify(
+        TreeVerifyInputs(
+            torch.zeros(8 * nodes, dtype=torch.int64, device="cuda"),
+            nodes,
+            torch.zeros(8, nodes, dtype=torch.int32),
+        )
+    )
+    bs = len(seq_lens)
+    backend.refresh_decode_metadata(
+        bs, bs, torch.tensor(seq_lens, dtype=torch.int32, device="cuda"), table
+    )
+    layer = _layer(dim)
+    layer.fp8_kv_scales = SimpleNamespace(k=2.0, v=0.5)
+    with pytest.raises(NotImplementedError, match="unit-scale"):
+        backend.forward_decode(q, None, None, layer, None, pool, bs)
