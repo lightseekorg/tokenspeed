@@ -548,12 +548,18 @@ class KernelRegistry:
                     self._resolution.notify_all()
 
     def bind_selection(
-        self, choose: Callable[[], KernelSpec], *, cache_key: tuple | None
+        self,
+        choose: Callable[[], KernelSpec],
+        *,
+        cache_key: tuple | None,
+        should_cache: Callable[[], bool] | None = None,
     ) -> tuple[KernelSpec, SelectedKernel]:
         """Rank and bind at one revision, optionally caching the selected callable.
 
         Provider imports and constructors can themselves publish registrations.
         Run them outside the lock and repeat admission if the registry changed.
+        ``should_cache``, evaluated after ``choose``, can veto caching a
+        provisional choice.
         """
         from tokenspeed_kernel.selection import NoKernelFoundError, SelectedKernel
 
@@ -571,7 +577,7 @@ class KernelRegistry:
                     continue
                 assert impl is not None
                 selected = SelectedKernel(spec.name, impl)
-                if cache_key is not None:
+                if cache_key is not None and (should_cache is None or should_cache()):
                     self.cache_put(cache_key, selected)
                 return spec, selected
 
