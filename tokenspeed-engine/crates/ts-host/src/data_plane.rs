@@ -56,7 +56,10 @@ use ts_control::eplb::{ExpertLoad, SlotMoves};
 use ts_control::{
     event_loop::{DataPlane, DataPlaneError, Dispatch, DpRound},
     ingress::Admission,
-    output::{ForwardResult, HistorySeeds, LogprobPlan, NgramWindows},
+    output::{
+        ForwardResult, HistorySeeds, LogprobPlan, NgramWindows, StreamedOutput, TokenCommit,
+        TraceOutput,
+    },
 };
 use ts_pd::LandedItems;
 use ts_scheduler::{profile, CacheEvent, CacheEventKind, ExecutionPlan};
@@ -321,6 +324,7 @@ pub struct PythonDataPlane {
     next_forward: ForwardId,
     cache_events: Option<CacheEvents>,
     replay_retirement: bool,
+    service_trace: bool,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -354,6 +358,7 @@ impl PythonDataPlane {
             next_forward: 0,
             cache_events,
             replay_retirement,
+            service_trace: std::env::var_os("TOKENSPEED_SERVICE_TRACE").is_some(),
             thread: None,
         };
         let thread = thread::Builder::new()
@@ -510,6 +515,71 @@ impl DataPlane for PythonDataPlane {
         // The profiler counts committed forwards, on the thread it traces.
         self.queue(Op::Committed(launched))?;
         Ok(result)
+    }
+
+    fn token_trace_enabled(&self) -> bool {
+        self.service_trace
+    }
+
+    fn token_trace_id(&self, pending: &ForwardId) -> Option<u64> {
+        self.service_trace.then_some(*pending)
+    }
+
+    fn trace_commit(
+        &mut self,
+        forward: u64,
+        rows: &[TokenCommit],
+        outputs: &[StreamedOutput],
+        owns_frontend: bool,
+    ) -> Result<(), DataPlaneError> {
+        let observed_at = Instant::now();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.rid.clone(),
+                    row.admission,
+                    row.completion_tokens,
+                    row.output_ids.clone(),
+                    row.finish_reason,
+                )
+            })
+            .collect();
+        let outputs: Vec<_> = outputs.iter().map(StreamedOutput::trace_output).collect();
+        self.query(|plane| {
+            plane
+                .call_method1(
+                    "trace_token_commit",
+                    (
+                        forward,
+                        rows,
+                        outputs,
+                        owns_frontend,
+                        observed_at.elapsed().as_nanos() as u64,
+                    ),
+                )
+                .map(drop)
+        })
+    }
+
+    fn trace_emit(&mut self, rows: Vec<TraceOutput>) -> Result<(), DataPlaneError> {
+        let observed_at = Instant::now();
+        self.query(|plane| {
+            plane
+                .call_method1(
+                    "trace_token_emit",
+                    (rows, observed_at.elapsed().as_nanos() as u64),
+                )
+                .map(drop)
+        })
+    }
+
+    fn trace_release(&mut self, rids: &[String]) -> Result<(), DataPlaneError> {
+        self.query(|plane| {
+            plane
+                .call_method1("trace_token_release", (rids.to_vec(),))
+                .map(drop)
+        })
     }
 
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
@@ -928,8 +998,8 @@ fn run(
                 )
             });
             let history = history.map(|seeds| (seeds.slots, seeds.prefix_lengths, seeds.tokens));
-            let launched = if let Some(retirement_id) = retirement_id {
-                plane.call_method1(
+            let launched = plane
+                .call_method1(
                     "execute",
                     (
                         plan,
@@ -939,15 +1009,10 @@ fn run(
                         logprobs,
                         history,
                         retirement_id,
+                        forward,
                     ),
                 )
-            } else {
-                plane.call_method1(
-                    "execute",
-                    (plan, dp, ngram, grammar_advance, logprobs, history),
-                )
-            }
-            .map_err(python)?;
+                .map_err(python)?;
             if let Some(streams) = streams {
                 streams.after_execute()?;
             }

@@ -116,6 +116,7 @@ from tokenspeed.runtime.execution.types import (
     RequestHistorySeeds,
     StopCriteria,
 )
+from tokenspeed.runtime.execution.utilization_profile import RuntimeUtilizationProfile
 from tokenspeed.runtime.execution.workspace import workspace_pool
 from tokenspeed.runtime.grammar.capturable_grammar import (
     create_grammar_runtime,
@@ -703,6 +704,16 @@ class ModelExecutor:
             partial(self.memory_saver_adapter.named_region, "workspace")
         )
         self.model_runner = model_runner
+        self.utilization_profile = RuntimeUtilizationProfile.from_env(
+            model=model_runner.model,
+            model_id=model_runner.model_config.model_path,
+            rank=config.global_rank,
+            device=config.device,
+            enforce_eager=config.enforce_eager,
+            disable_prefill_graph=config.disable_prefill_graph,
+            speculative=config.spec_algo is not None,
+            mapping=model_runner.mapping,
+        )
         self.sampling_backend = sampling_backend
         from tokenspeed_kernel.ops.sampling import FullVocabTopK
 
@@ -1189,6 +1200,7 @@ class ModelExecutor:
                 and isinstance(runner.model, MoESourceRowsModel)
                 and (rows := runner.model.moe_source_rows) is not None
             ),
+            utilization_profile=self.utilization_profile,
         )
         # Breakable prefill (extend) CUDA graphs, the extend-mode analogue of
         # the decode wrapper above; borrows the decode capture stream so all
@@ -1901,6 +1913,13 @@ class ModelExecutor:
                 raise RuntimeError(
                     "a sharded extend cannot replay a prefill graph; query context "
                     "parallelism requires --disable-prefill-graph"
+                )
+            if (
+                self.utilization_profile is not None
+                and self.utilization_profile.current_step is not None
+            ):
+                self.utilization_profile.current_step.unavailable(
+                    "prefill_graph_capture_not_observed"
                 )
             return self.prefill_graph.replay(
                 ctx,
@@ -3106,6 +3125,15 @@ class ModelExecutor:
         if not packed_extend:
             self._reset_valid_cache_length(forward_op)
         self.log_step += 1
+        profile_identity = (
+            self.utilization_profile.begin_step(
+                step=self.log_step,
+                request_ids=forward_op.request_ids,
+                pool_indices=forward_op.request_pool_indices,
+            )
+            if self.utilization_profile is not None
+            else None
+        )
         total_tokens = sum(forward_op.input_lengths)
         self._active_multimodal_context = multimodal_context
         self._active_positions_override = None
@@ -3438,9 +3466,18 @@ class ModelExecutor:
                             time.perf_counter() - sampling_start
                         ) * 1000.0
 
-                with nvtx_range(
-                    f"forward_step ext={num_extends} dec={bs - num_extends}",
-                    color="blue",
+                with (
+                    (
+                        self.utilization_profile.iteration(
+                            step=self.log_step, identity=profile_identity
+                        )
+                        if self.utilization_profile is not None
+                        else contextlib.nullcontext()
+                    ),
+                    nvtx_range(
+                        f"forward_step ext={num_extends} dec={bs - num_extends}",
+                        color="blue",
+                    ),
                 ):
                     self._log_dp_sampling_route(bs, ctx)
                     forward_step_start = 0.0
@@ -3565,6 +3602,8 @@ class ModelExecutor:
 
                 copy_event = self.device_module.Event()
                 copy_event.record()
+                if profile_identity is not None:
+                    profile_identity.bind_result_event(copy_event)
                 if timing_enabled:
                     output_d2h_ms = (time.perf_counter() - output_d2h_start) * 1000.0
 
@@ -3606,6 +3645,7 @@ class ModelExecutor:
 
         return ModelExecutionResult(
             output_tokens=output_tokens,
+            profile_identity=profile_identity,
             output_lengths=output_lengths,
             output_logprobs=output_logprobs,
             copy_event=copy_event,

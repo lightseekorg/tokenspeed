@@ -359,9 +359,41 @@ pub struct StreamedOutput {
     pub output_full_vocab_topk: Vec<u8>,
 }
 
+/// Request id, completion length, emitted tokens and optional finish type.
+pub type TraceOutput = (String, i64, Vec<i32>, Option<&'static str>);
+
+impl StreamedOutput {
+    /// Keep only the fields observed by the trace after the frontend takes ownership.
+    pub fn trace_output(&self) -> TraceOutput {
+        (
+            self.rid.clone(),
+            self.completion_tokens,
+            self.output_ids.clone(),
+            self.finish_reason,
+        )
+    }
+}
+
+/// An observed token commit, after finish conditions trimmed the output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenCommit {
+    /// Request id.
+    pub rid: String,
+    /// Authoritative admission number; distinguishes reuse of a request id.
+    pub admission: u64,
+    /// Total tokens kept for this admission.
+    pub completion_tokens: usize,
+    /// Tokens retained from this forward after stop handling.
+    pub output_ids: Vec<i32>,
+    /// Finish type once the request ended.
+    pub finish_reason: Option<&'static str>,
+}
+
 /// What committing a forward produced.
 #[derive(Debug, Default)]
 pub struct Committed {
+    /// Populated only by the optional service trace.
+    pub token_commits: Vec<TokenCommit>,
     /// Feedback for the scheduler, in order.
     pub events: Vec<ForwardEvent>,
     /// Outputs for the frontend.
@@ -1722,6 +1754,17 @@ impl OutputProcessor {
         input_logprobs: Option<&InputLogprobPlan>,
         result: &ForwardResult,
     ) -> Result<Committed, CommitError> {
+        self.commit_observed(batch, input_logprobs, result, false)
+    }
+
+    /// The same commit, optionally retaining CPU metadata for a service trace.
+    pub fn commit_observed(
+        &mut self,
+        batch: &ForwardBatchView,
+        input_logprobs: Option<&InputLogprobPlan>,
+        result: &ForwardResult,
+        observe: bool,
+    ) -> Result<Committed, CommitError> {
         let _span = profile::span("OutputProcessor::commit");
         let rows = batch.request_ids.len();
         let check = |column, found| {
@@ -2095,6 +2138,15 @@ impl OutputProcessor {
                 state
                     .request_timing
                     .kv_ready(EventStamp::now(), state.output_ids.len());
+            }
+            if observe {
+                committed.token_commits.push(TokenCommit {
+                    rid: rid.clone(),
+                    admission: state.admission,
+                    completion_tokens: state.output_ids.len(),
+                    output_ids: state.output_ids[before..].to_vec(),
+                    finish_reason: state.finished_reason.as_ref().map(FinishReason::wire_type),
+                });
             }
             if is_decode && self.metrics_enabled {
                 self.generated_tokens += (state.output_ids.len() - before) as u64;
@@ -5631,5 +5683,61 @@ mod tests {
             .take_request_metrics()
             .prefill_execution_samples
             .is_empty());
+    }
+
+    #[test]
+    fn service_observation_counts_only_tokens_kept_at_stop() {
+        let mut p = processor(Some(3));
+        register(&mut p, "r", 2, 10, &[9]);
+        let first = p
+            .commit_observed(
+                &batch(&[("r", 2, 0, 2)], 1),
+                None,
+                &result(&[5], &[1]),
+                true,
+            )
+            .unwrap();
+        let admission = first.token_commits[0].admission;
+        let committed = p
+            .commit_observed(
+                &batch(&[("r", 3, 0, 2)], 0),
+                None,
+                &result(&[7, 9, 11], &[3]),
+                true,
+            )
+            .unwrap();
+        assert_eq!(committed.token_commits.len(), 1);
+        let row = &committed.token_commits[0];
+        assert_eq!(row.output_ids, [7, 9]);
+        assert_eq!(row.completion_tokens, 3);
+        assert_eq!(row.finish_reason, Some("stop"));
+        assert_eq!(row.admission, admission);
+        assert_eq!(committed.outputs[0].output_ids, row.output_ids);
+        register(&mut p, "r", 1, 10, &[]);
+        assert_ne!(p.state("r").unwrap().admission, admission);
+    }
+
+    #[test]
+    fn service_observation_does_not_change_model_outputs_or_scheduler_feedback() {
+        let mut plain = processor(None);
+        let mut observed = processor(None);
+        for p in [&mut plain, &mut observed] {
+            register(p, "r", 2, 10, &[]);
+        }
+        let batch = batch(&[("r", 2, 0, 2)], 1);
+        let result = result(&[5], &[1]);
+        let a = plain.commit(&batch, None, &result).unwrap();
+        let b = observed
+            .commit_observed(&batch, None, &result, true)
+            .unwrap();
+        assert!(a.token_commits.is_empty());
+        assert_eq!(a.outputs, b.outputs);
+        assert_eq!(a.events, b.events);
+        assert_eq!(a.released, b.released);
+        assert_eq!(a.stats, b.stats);
+        assert_eq!(
+            plain.state("r").unwrap().output_ids,
+            observed.state("r").unwrap().output_ids,
+        );
     }
 }
