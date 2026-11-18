@@ -93,16 +93,20 @@ folding and no window kernel. Window V pages are sanitised (non-finite to 0)
 so an unseen slot cannot poison `P @ V`, and a row without keys (padding)
 writes zeros. Verify and lanes, full and sliding, take the same kernel.
 
-An FP8 KV cache (E4M3, unscaled like every FP8 KV cache here) changes no
-structure: trtllm-gen takes the query cast to FP8 as it does for any decode,
-and `tree_window_attention` takes the unquantized query and widens the
-window's FP8 K/V to its dtype after loading them. In the `mha` leaf the tree
-rows keep the activation dtype (`query_dtype` returns it for a bound tree).
-Where the `tree_decode` kernel serves the cache it widens each FP8 K/V tile to
-that dtype after the LDS read; elsewhere the cascade's Triton prefix half
-widens it the same way. Either way scores and probabilities stay out of FP8
-for the rows that decide acceptance. A per-tensor scaled, MXFP8 or E5M2 cache
-has no tree path, and `tree_support` refuses MXFP8 and E5M2.
+An FP8 KV cache (E4M3) changes no structure: trtllm-gen takes the query cast
+to FP8 as it does for any decode, and `tree_window_attention` takes the
+unquantized query and widens the window's FP8 K/V to its dtype after loading
+them. In the `mha` leaf the tree rows keep the activation dtype (`query_dtype`
+returns it for a bound tree). Where the `tree_decode` kernel serves a
+unit-scale cache it widens each FP8 K/V tile to that dtype after the LDS read;
+elsewhere the cascade's Triton prefix half widens it the same way. Either way
+scores and probabilities stay out of FP8 for the rows that decide acceptance.
+A layer at per-tensor KV scales (`fp8_kv_scales`) always takes the cascade,
+since the `tree_decode` kernel reads the cache unscaled, and hands the scales
+to both halves: each folds `k_scale` into its softmax scale, the prefix decode
+returns its output times `v_scale` and its log-sum-exp in true logits, and the
+window kernel scales its own `P.V` by `v_scale` before merging. An MXFP8 or
+E5M2 cache has no tree path.
 
 MLA runs the same cascade over its latent cache. The prefix half is the leaf's
 own MLA decode with its base-2 log-sum-exp: trtllm-gen's MLA decode for
