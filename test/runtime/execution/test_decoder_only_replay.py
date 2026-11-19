@@ -131,7 +131,9 @@ def test_live_eager_encoder_feeds_captured_decoder():
         ),
         input_buffers=inputs,
         config=config,
-        memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False),
+        memory_saver_adapter=TorchMemorySaverAdapter.create(
+            enable=False, device=config.device
+        ),
     )
     owner.capture(entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
     assert sorted(owner._encoders) == [8] and sorted(owner._decoders) == [16, 24]
