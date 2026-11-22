@@ -952,10 +952,14 @@ class TestGDNStatePagingGPUTest:
                     assert torch.equal(slab[1], saved)
                     assert (slab[0].abs().max().item()) == (0.0)
 
-    def test_prefill_conv_writing_qkv_matches_conv_then_split(self):
+    @pytest.mark.parametrize("qkv_conv_override", [None, "triton"])
+    def test_prefill_conv_writing_qkv_matches_conv_then_split(
+        self, monkeypatch, qkv_conv_override
+    ):
         """Two prefill chunks give the same outputs and states bit for bit
         whether the split pass or the convolution writes q, k and v, and
-        whether the scan or the convolution L2-normalizes q and k."""
+        whether the scan or the convolution L2-normalizes q and k. A kernel
+        override forcing the Triton convolution leaves the norm to the scan."""
         from tokenspeed_kernel.ops.attention.gdn.triton import (
             build_causal_conv1d_prefill_metadata,
         )
@@ -970,6 +974,11 @@ class TestGDNStatePagingGPUTest:
         assert mamba._prefill_conv_writes_qkv(h * d, h * d) is not (
             current_platform().is_hopper
         )
+        if qkv_conv_override is not None:
+            monkeypatch.setenv(
+                "TOKENSPEED_KERNEL_OVERRIDE_CONV_CAUSAL_CONV1D_PREFILL_QKV",
+                qkv_conv_override,
+            )
         raw = torch.randn(total, channels, device="cuda", dtype=torch.bfloat16)
         # On NVIDIA the convolution also takes over the scan's q/k L2 norm.
         folds = mamba.causal_conv1d_qkv_l2norm_supported(
@@ -987,7 +996,9 @@ class TestGDNStatePagingGPUTest:
             ),
         )
         assert folds is (
-            current_platform().is_nvidia and current_platform().is_hopper_plus
+            qkv_conv_override is None
+            and current_platform().is_nvidia
+            and current_platform().is_hopper_plus
         )
         a = torch.randn(total, h, device="cuda", dtype=torch.float32)
         b = torch.randn_like(a)

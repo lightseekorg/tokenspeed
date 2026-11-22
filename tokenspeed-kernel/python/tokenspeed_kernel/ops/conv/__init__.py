@@ -78,13 +78,9 @@ from tokenspeed_kernel.ops.conv.triton import (
     select_decode_config,
     select_prefill_config,
 )
-from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.registry import KernelRegistry
-from tokenspeed_kernel.selection import (
-    select_kernel,
-    spec_matches_shape_traits,
-    spec_matches_traits,
-)
+from tokenspeed_kernel.selection import select_kernel, spec_matches_traits
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
@@ -755,25 +751,41 @@ def causal_conv1d_qkv_l2norm_supported(
     prefill_metadata: CausalConv1dPrefillMetadata,
 ) -> bool:
     """Whether ``causal_conv1d_qkv_fn`` can L2-normalize ``head_dim`` q and k
-    heads for these indexed-state inputs (default padding slot) on this device."""
-    traits = _prefill_qkv_traits(
-        x,
-        weight,
-        bias,
-        conv_states,
-        indexed_state=True,
-        pad_slot_id=PAD_SLOT_ID,
-        block_m=prefill_metadata.block_m,
-        l2norm_head_dim=head_dim,
+    heads for these indexed-state inputs (default padding slot) on this device.
+
+    It answers for the kernel that dispatch selects for these inputs, kernel
+    overrides included, so a caller passes ``l2norm_head_dim`` only to a
+    kernel that applies it.
+
+    Args:
+        x: Packed ``[q | k | v]`` input, as ``causal_conv1d_qkv_fn`` takes it.
+        weight: Convolution weight, ``[channels, width]``.
+        bias: Convolution bias, or None.
+        conv_states: Convolution state cache indexed by request slot.
+        head_dim: Width of the q and k heads to normalize.
+        prefill_metadata: The forward's prefill chunk maps.
+
+    Returns:
+        True when the selected kernel admits ``l2norm_head_dim=head_dim``.
+    """
+    # Select as dispatch does without the norm, so a kernel override applies.
+    kernel = select_kernel(
+        "conv",
+        "causal_conv1d_prefill_qkv",
+        format_signature(x=dense_tensor_format(x.dtype)),
+        traits=_prefill_qkv_traits(
+            x,
+            weight,
+            bias,
+            conv_states,
+            indexed_state=True,
+            pad_slot_id=PAD_SLOT_ID,
+            block_m=prefill_metadata.block_m,
+            l2norm_head_dim=None,
+        ),
     )
-    return any(
-        spec_matches_traits(spec, traits) and spec_matches_shape_traits(spec, traits)
-        for spec in KernelRegistry.get().get_for_operator(
-            "conv",
-            "causal_conv1d_prefill_qkv",
-            platform=current_platform(),
-            format_signature=format_signature(x=dense_tensor_format(x.dtype)),
-        )
+    return spec_matches_traits(
+        KernelRegistry.get().get_by_name(kernel.name), {"l2norm_head_dim": head_dim}
     )
 
 

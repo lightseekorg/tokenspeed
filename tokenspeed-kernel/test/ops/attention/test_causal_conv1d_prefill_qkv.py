@@ -36,7 +36,7 @@ from tokenspeed_kernel.ops.conv import (
 )
 from tokenspeed_kernel.ops.conv import cute_dsl as conv_cute_dsl
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.selection import NoKernelFoundError
+from tokenspeed_kernel.selection import NoKernelFoundError, kernel_override
 from utils import assert_no_cute_compile
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
@@ -341,6 +341,29 @@ def test_only_the_cute_qkv_conv_takes_the_l2norm():
         _qkv(
             x, weight, float_states, boundaries, slots, [True], metadata, key_dim, HEAD
         )
+
+
+def test_qkv_conv_l2norm_probe_follows_a_kernel_override():
+    """A kernel override decides which kernel runs, so with the portable kernel
+    forced the probe turns the q/k L2 norm down on every device."""
+    x, weight, _, metadata, _, states, _ = _inputs([16], 2, 4, row_pad=0)
+    with kernel_override("conv", "causal_conv1d_prefill_qkv", "triton"):
+        assert not causal_conv1d_qkv_l2norm_supported(
+            x, weight, None, states, head_dim=HEAD, prefill_metadata=metadata
+        )
+
+
+def test_forced_triton_qkv_conv_rejects_the_l2norm():
+    """The portable kernel has no q/k L2 norm, so a head width an override
+    passes it raises instead of leaving q and k unnormalized."""
+    x, weight, boundaries, metadata, slots, states, key_dim = _inputs(
+        [16], 2, 4, row_pad=0
+    )
+    with (
+        kernel_override("conv", "causal_conv1d_prefill_qkv", "triton"),
+        pytest.raises(ValueError, match="no q/k L2 norm"),
+    ):
+        _qkv(x, weight, states, boundaries, slots, [True], metadata, key_dim, HEAD)
 
 
 @_cute
