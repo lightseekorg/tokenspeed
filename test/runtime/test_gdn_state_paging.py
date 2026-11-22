@@ -954,7 +954,11 @@ class TestGDNStatePagingGPUTest:
 
     def test_prefill_conv_writing_qkv_matches_conv_then_split(self):
         """Two prefill chunks give the same outputs and states bit for bit
-        whether the convolution writes q, k and v or the split pass does."""
+        whether the split pass or the convolution writes q, k and v, and
+        whether the scan or the convolution L2-normalizes q and k."""
+        from tokenspeed_kernel.ops.attention.gdn.triton import (
+            build_causal_conv1d_prefill_metadata,
+        )
         from tokenspeed_kernel.platform import current_platform
 
         import tokenspeed.runtime.layers.attention.backends.state.mamba as mamba
@@ -967,6 +971,24 @@ class TestGDNStatePagingGPUTest:
             current_platform().is_hopper
         )
         raw = torch.randn(total, channels, device="cuda", dtype=torch.bfloat16)
+        # On NVIDIA the convolution also takes over the scan's q/k L2 norm.
+        folds = mamba.causal_conv1d_qkv_l2norm_supported(
+            raw.T,
+            torch.empty(channels, self.WIDTH, device="cuda", dtype=torch.bfloat16),
+            None,
+            torch.empty(
+                1, channels, self.WIDTH - 1, device="cuda", dtype=torch.bfloat16
+            ),
+            head_dim=d,
+            prefill_metadata=build_causal_conv1d_prefill_metadata(
+                torch.tensor([0, total], dtype=torch.int32, device="cuda"),
+                torch.tensor([total]),
+                8,
+            ),
+        )
+        assert folds is (
+            current_platform().is_nvidia and current_platform().is_hopper_plus
+        )
         a = torch.randn(total, h, device="cuda", dtype=torch.float32)
         b = torch.randn_like(a)
         weights = torch.randn(channels, self.WIDTH, device="cuda") * 0.1
@@ -984,7 +1006,15 @@ class TestGDNStatePagingGPUTest:
             layer_id=0,
         )
 
-        def run(direct):
+        scan_l2norms = []
+
+        def recording_scan(*args, **kwargs):
+            scan_l2norms.append(kwargs["qk_l2norm"])
+            return gdn_chunk_prefill(*args, **kwargs)
+
+        gdn_chunk_prefill = mamba.gdn_chunk_prefill
+
+        def run(direct, l2norm_in_conv):
             conv = torch.zeros(
                 5, channels, self.WIDTH - 1, device="cuda", dtype=torch.bfloat16
             )
@@ -1016,7 +1046,15 @@ class TestGDNStatePagingGPUTest:
                         "cuda",
                     ),
                 )
-                with patch.object(mamba, "_prefill_conv_writes_qkv", lambda *_: direct):
+                with (
+                    patch.object(mamba, "_prefill_conv_writes_qkv", lambda *_: direct),
+                    patch.object(
+                        mamba,
+                        "causal_conv1d_qkv_l2norm_supported",
+                        lambda *_, **__: l2norm_in_conv,
+                    ),
+                    patch.object(mamba, "gdn_chunk_prefill", recording_scan),
+                ):
                     outputs.append(
                         backend.forward_extend(
                             None,
@@ -1036,14 +1074,16 @@ class TestGDNStatePagingGPUTest:
                     )
             return outputs, conv, recurrent
 
-        (direct, direct_conv, direct_state), (split, split_conv, split_state) = (
-            run(True),
-            run(False),
-        )
-        for actual, expected in zip(direct, split, strict=True):
-            assert torch.equal(actual, expected)
-        assert torch.equal(direct_conv, split_conv)
-        assert torch.equal(direct_state, split_state)
+        split, split_conv, split_state = run(False, False)
+        for l2norm_in_conv in dict.fromkeys((False, folds)):
+            scan_l2norms.clear()
+            direct, direct_conv, direct_state = run(True, l2norm_in_conv)
+            # The scan skips the q/k L2 norm exactly when the convolution did it.
+            assert scan_l2norms == [not l2norm_in_conv] * 2
+            for actual, expected in zip(direct, split, strict=True):
+                assert torch.equal(actual, expected)
+            assert torch.equal(direct_conv, split_conv)
+            assert torch.equal(direct_state, split_state)
 
     def test_verify_scratch_seeds_conv_but_omits_replayed_ssm_state(self):
         torch = self.torch

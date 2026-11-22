@@ -78,8 +78,13 @@ from tokenspeed_kernel.ops.conv.triton import (
     select_decode_config,
     select_prefill_config,
 )
-from tokenspeed_kernel.platform import pdl_enabled
-from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.registry import KernelRegistry
+from tokenspeed_kernel.selection import (
+    select_kernel,
+    spec_matches_shape_traits,
+    spec_matches_traits,
+)
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
@@ -88,6 +93,7 @@ __all__ = [
     "InklingCommitTable",
     "causal_conv1d_fn",
     "causal_conv1d_qkv_fn",
+    "causal_conv1d_qkv_l2norm_supported",
     "causal_conv1d_update",
     "dflash2_grouped_conv",
     "inkling_commit_tables",
@@ -713,6 +719,64 @@ def causal_conv1d_fn(
     )
 
 
+def _prefill_qkv_traits(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor,
+    *,
+    indexed_state: bool,
+    pad_slot_id: int,
+    block_m: int,
+    l2norm_head_dim: int | None,
+) -> dict[str, object]:
+    return {
+        "width": weight.shape[1],
+        "state_layout": _state_layout(conv_states, weight),
+        "channels": x.shape[0],
+        "channel_contiguous": x.stride(0) == 1,
+        "weight_dtype": weight.dtype,
+        "bias_dtype": bias.dtype if bias is not None else None,
+        "state_dtype": conv_states.dtype,
+        "indexed_state": indexed_state,
+        "pad_slot_id": pad_slot_id,
+        "block_m": block_m,
+        "l2norm_head_dim": l2norm_head_dim,
+    }
+
+
+def causal_conv1d_qkv_l2norm_supported(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor,
+    *,
+    head_dim: int,
+    prefill_metadata: CausalConv1dPrefillMetadata,
+) -> bool:
+    """Whether ``causal_conv1d_qkv_fn`` can L2-normalize ``head_dim`` q and k
+    heads for these indexed-state inputs (default padding slot) on this device."""
+    traits = _prefill_qkv_traits(
+        x,
+        weight,
+        bias,
+        conv_states,
+        indexed_state=True,
+        pad_slot_id=PAD_SLOT_ID,
+        block_m=prefill_metadata.block_m,
+        l2norm_head_dim=head_dim,
+    )
+    return any(
+        spec_matches_traits(spec, traits) and spec_matches_shape_traits(spec, traits)
+        for spec in KernelRegistry.get().get_for_operator(
+            "conv",
+            "causal_conv1d_prefill_qkv",
+            platform=current_platform(),
+            format_signature=format_signature(x=dense_tensor_format(x.dtype)),
+        )
+    )
+
+
 def causal_conv1d_qkv_fn(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -726,26 +790,30 @@ def causal_conv1d_qkv_fn(
     *,
     prefill_metadata: CausalConv1dPrefillMetadata,
     key_dim: int,
+    l2norm_head_dim: int | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``causal_conv1d_fn`` whose packed ``[q | k | v]`` output leaves as
-    contiguous ``[tokens, width]`` q, k and v, with the same values."""
+    contiguous ``[tokens, width]`` q, k and v, with the same values.
+
+    With ``l2norm_head_dim``, every q and k head of that width also leaves
+    L2-normalized as ``l2norm_fwd`` would leave it; only kernels whose trait
+    admits the width serve it (see ``causal_conv1d_qkv_l2norm_supported``).
+    ``None`` leaves q and k as convolved.
+    """
     kernel = select_kernel(
         "conv",
         "causal_conv1d_prefill_qkv",
         format_signature(x=dense_tensor_format(x.dtype)),
-        traits={
-            "width": weight.shape[1],
-            "state_layout": _state_layout(conv_states, weight),
-            "channels": x.shape[0],
-            "channel_contiguous": x.stride(0) == 1,
-            "weight_dtype": weight.dtype,
-            "bias_dtype": bias.dtype if bias is not None else None,
-            "state_dtype": conv_states.dtype,
-            "indexed_state": cache_indices is not None
-            and has_initial_state is not None,
-            "pad_slot_id": pad_slot_id,
-            "block_m": prefill_metadata.block_m,
-        },
+        traits=_prefill_qkv_traits(
+            x,
+            weight,
+            bias,
+            conv_states,
+            indexed_state=cache_indices is not None and has_initial_state is not None,
+            pad_slot_id=pad_slot_id,
+            block_m=prefill_metadata.block_m,
+            l2norm_head_dim=l2norm_head_dim,
+        ),
     )
     return kernel(
         x=x,
@@ -759,6 +827,7 @@ def causal_conv1d_qkv_fn(
         pad_slot_id=pad_slot_id,
         prefill_metadata=prefill_metadata,
         key_dim=key_dim,
+        l2norm_head_dim=l2norm_head_dim,
     )
 
 

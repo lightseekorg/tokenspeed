@@ -25,12 +25,18 @@ import torch
 from tokenspeed_kernel.ops.attention.gdn._triton.causal_conv1d_metadata import (
     build_causal_conv1d_prefill_metadata,
 )
+from tokenspeed_kernel.ops.attention.gdn._triton.l2norm import l2norm_fwd
 from tokenspeed_kernel.ops.attention.gdn._triton.qkv_split import (
     fused_qkv_split_gdn_prefill,
 )
-from tokenspeed_kernel.ops.conv import causal_conv1d_fn, causal_conv1d_qkv_fn
+from tokenspeed_kernel.ops.conv import (
+    causal_conv1d_fn,
+    causal_conv1d_qkv_fn,
+    causal_conv1d_qkv_l2norm_supported,
+)
 from tokenspeed_kernel.ops.conv import cute_dsl as conv_cute_dsl
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import NoKernelFoundError
 from utils import assert_no_cute_compile
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
@@ -114,6 +120,7 @@ def test_qkv_conv_matches_conv_then_split(
         activation=activation,
         prefill_metadata=metadata,
         key_dim=key_dim,
+        l2norm_head_dim=None,
     )
     for rows, ref in zip(actual, expected):
         assert rows.is_contiguous()
@@ -137,10 +144,22 @@ def test_qkv_conv_rejects_widths_off_the_channel_block(key_heads, value_heads):
             has_initial_state=torch.ones(1, dtype=torch.bool, device="cuda"),
             prefill_metadata=metadata,
             key_dim=key_dim,
+            l2norm_head_dim=None,
         )
 
 
-def _qkv(x, weight, states, boundaries, slots, initial, metadata, key_dim):
+def _qkv(
+    x,
+    weight,
+    states,
+    boundaries,
+    slots,
+    initial,
+    metadata,
+    key_dim,
+    l2norm_head_dim,
+    activation="silu",
+):
     return causal_conv1d_qkv_fn(
         x,
         weight,
@@ -149,10 +168,18 @@ def _qkv(x, weight, states, boundaries, slots, initial, metadata, key_dim):
         query_start_loc=boundaries,
         cache_indices=slots,
         has_initial_state=torch.tensor(initial, device="cuda"),
-        activation="silu",
+        activation=activation,
         prefill_metadata=metadata,
         key_dim=key_dim,
+        l2norm_head_dim=l2norm_head_dim,
     )
+
+
+def _l2norm_heads(rows):
+    return l2norm_fwd(rows.view(rows.shape[0], -1, HEAD)).view(rows.shape)
+
+
+_L2NORM = [None, pytest.param(HEAD, marks=_cute)]
 
 
 @_cute
@@ -168,12 +195,13 @@ def test_nvidia_selects_the_cute_qkv_conv(monkeypatch):
         return launch(*args, **kwargs)
 
     monkeypatch.setattr(conv_cute_dsl, "launch_causal_conv1d_prefill", spy)
-    _qkv(x, weight, states, boundaries, slots, [True], metadata, key_dim)
+    _qkv(x, weight, states, boundaries, slots, [True], metadata, key_dim, None)
     assert launches == [True]
 
 
+@pytest.mark.parametrize("l2norm_head_dim", _L2NORM)
 @pytest.mark.parametrize("first", [3, 8, 13])
-def test_qkv_conv_carries_the_window_across_prefill_chunks(first):
+def test_qkv_conv_carries_the_window_across_prefill_chunks(first, l2norm_head_dim):
     """A request split into two prefill chunks reads the first chunk's last three
     inputs from the state, and leaves the rows and state of one whole chunk."""
     length = first + 21
@@ -181,7 +209,17 @@ def test_qkv_conv_carries_the_window_across_prefill_chunks(first):
         [length], 2, 4, row_pad=64
     )
     whole_states, chunk_states = states.clone(), states.clone()
-    whole = _qkv(x, weight, whole_states, boundaries, slots, [True], metadata, key_dim)
+    whole = _qkv(
+        x,
+        weight,
+        whole_states,
+        boundaries,
+        slots,
+        [True],
+        metadata,
+        key_dim,
+        l2norm_head_dim,
+    )
     for lo, hi in ((0, first), (first, length)):
         bounds = torch.tensor([0, hi - lo], dtype=torch.int32, device="cuda")
         chunk_metadata = build_causal_conv1d_prefill_metadata(
@@ -196,6 +234,7 @@ def test_qkv_conv_carries_the_window_across_prefill_chunks(first):
             [True],
             chunk_metadata,
             key_dim,
+            l2norm_head_dim,
         )
         for actual, expected in zip(rows, whole, strict=True):
             assert torch.equal(actual, expected[lo:hi])
@@ -203,7 +242,8 @@ def test_qkv_conv_carries_the_window_across_prefill_chunks(first):
 
 
 @_cute
-def test_cute_qkv_conv_compiles_once_across_prefill_shapes():
+@pytest.mark.parametrize("l2norm_head_dim", [None, HEAD])
+def test_cute_qkv_conv_compiles_once_across_prefill_shapes(l2norm_head_dim):
     """Token totals, request counts and chunk maps vary per prefill; none keys a binary."""
 
     def run(lengths):
@@ -211,12 +251,96 @@ def test_cute_qkv_conv_compiles_once_across_prefill_shapes():
             lengths, 2, 4, row_pad=64
         )
         initial = [index % 2 == 0 for index in range(len(lengths))]
-        _qkv(x, weight, states, boundaries, slots, initial, metadata, key_dim)
+        _qkv(
+            x,
+            weight,
+            states,
+            boundaries,
+            slots,
+            initial,
+            metadata,
+            key_dim,
+            l2norm_head_dim,
+        )
 
     run([9, 7])
     with assert_no_cute_compile():
         for lengths in ([1], [16], [17], [1, 1], [33, 15], [64] * 3, [5, 1, 300]):
             run(lengths)
+
+
+@_cute
+@pytest.mark.parametrize(
+    "lengths,initial",
+    [
+        ([8192], [True]),
+        ([5000, 3, 1, 2, 3189], [True, False, True, True, False]),
+        ([1, 2], [True, True]),
+    ],
+)
+@pytest.mark.parametrize("key_heads,value_heads", [(12, 12), (2, 4), (4, 2)])
+@pytest.mark.parametrize("activation", ["silu", None])
+def test_qkv_conv_l2norm_matches_l2norm_fwd(
+    lengths, initial, key_heads, value_heads, activation
+):
+    """q and k leave normalized bit for bit as l2norm_fwd leaves them; v and
+    the state are those of the plain q/k/v convolution."""
+    x, weight, boundaries, metadata, slots, states, key_dim = _inputs(
+        lengths, key_heads, value_heads, row_pad=1680
+    )
+    ref_states, l2norm_states = states.clone(), states.clone()
+    q, k, v = _qkv(
+        x,
+        weight,
+        ref_states,
+        boundaries,
+        slots,
+        initial,
+        metadata,
+        key_dim,
+        None,
+        activation=activation,
+    )
+    actual = _qkv(
+        x,
+        weight,
+        l2norm_states,
+        boundaries,
+        slots,
+        initial,
+        metadata,
+        key_dim,
+        HEAD,
+        activation=activation,
+    )
+    for rows, expected in zip(
+        actual, (_l2norm_heads(q), _l2norm_heads(k), v), strict=True
+    ):
+        assert torch.equal(rows, expected)
+    assert torch.equal(l2norm_states, ref_states)
+
+
+@_cute
+def test_only_the_cute_qkv_conv_takes_the_l2norm():
+    """BF16 inputs with 128-channel heads fold the norm; any other geometry or
+    dtype has no kernel for it, so the portable kernel never receives it."""
+    x, weight, boundaries, metadata, slots, states, key_dim = _inputs(
+        [16], 2, 4, row_pad=0
+    )
+    float_states = states.float()
+    assert causal_conv1d_qkv_l2norm_supported(
+        x, weight, None, states, head_dim=HEAD, prefill_metadata=metadata
+    )
+    assert not causal_conv1d_qkv_l2norm_supported(
+        x, weight, None, states, head_dim=64, prefill_metadata=metadata
+    )
+    assert not causal_conv1d_qkv_l2norm_supported(
+        x, weight, None, float_states, head_dim=HEAD, prefill_metadata=metadata
+    )
+    with pytest.raises(NoKernelFoundError):
+        _qkv(
+            x, weight, float_states, boundaries, slots, [True], metadata, key_dim, HEAD
+        )
 
 
 @_cute
@@ -237,6 +361,7 @@ def test_cute_qkv_conv_rejects_a_padding_slot_other_than_minus_one():
             -2,
             prefill_metadata=metadata,
             key_dim=key_dim,
+            l2norm_head_dim=None,
         )
 
 
@@ -261,6 +386,7 @@ def test_cute_qkv_launch_rejects_widths_off_the_thread_vector():
             silu=True,
             enable_pdl=False,
             split_out=(k, v),
+            l2norm_head_dim=None,
         )
 
 
@@ -295,7 +421,13 @@ def test_qkv_conv_outside_the_cute_traits_matches_conv_then_split(variant):
         packed.transpose(0, 1), 2, 2, 4, HEAD, HEAD, HEAD
     )
     actual = causal_conv1d_qkv_fn(
-        x, weight, bias, conv_states=qkv_states, key_dim=key_dim, **kwargs
+        x,
+        weight,
+        bias,
+        conv_states=qkv_states,
+        key_dim=key_dim,
+        l2norm_head_dim=None,
+        **kwargs,
     )
     for rows, ref in zip(actual, expected, strict=True):
         assert torch.equal(rows, ref.view(rows.shape))
@@ -337,6 +469,7 @@ def test_cute_qkv_conv_writes_rows_past_int32_offsets():
                 bounds, torch.tensor(lengths), 8
             ),
             key_dim=key_dim,
+            l2norm_head_dim=None,
         )
         results.append(((q[-tail:], k[-tail:], v[-tail:]), run_states))
     (far, far_states), (near, near_states) = results
