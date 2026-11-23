@@ -63,6 +63,7 @@ def _draft_config_from_startup(draft: LlamaConfig, **server_overrides) -> LlamaC
         hf_overrides="{}",
         decode_monokernel=ServerArgs.decode_monokernel,
         speculative_draft_moe_quantization=ServerArgs.speculative_draft_moe_quantization,
+        draft_decode_monokernel=ServerArgs.draft_decode_monokernel,
     )
     vars(server_args).update(server_overrides)
     target = SimpleNamespace(
