@@ -1055,6 +1055,7 @@ if current_platform().is_amd:
         ),
         traits={
             "topk": frozenset({512, 1024, 2048}),
+            "ragged": frozenset({False}),
             "problem_filter": frozenset(
                 {
                     traits_problem_filter(
@@ -1078,11 +1079,15 @@ if current_platform().is_amd:
         rank: int,
         topk: int,
         page_size: int,
+        counts: torch.Tensor | None,
         out: torch.Tensor | None = None,
         lens_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``dsa_select_owned_candidates`` in one launch over the gathered
-        scores, for sizes ``dsa_select_owned_candidates_supported`` admits."""
+        scores, for sizes ``dsa_select_owned_candidates_supported`` admits;
+        it reads whole score rows, so it takes no ``counts``."""
+        if counts is not None:
+            raise ValueError("the gfx950 owned selection reads whole score rows")
         return gluon_dsa_select_owned_from_gathered_gfx950(
             scores,
             positions,

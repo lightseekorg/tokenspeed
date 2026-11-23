@@ -786,6 +786,125 @@ def kvp_local_visible_lengths(
             local_lengths.copy_(out[:, -1])
 
 
+@triton.jit(do_not_specialize=["ROWS", "COLS", "STRIDE", "QUERIES", "VIRTUAL_COUNT"])
+def _owner_visible_lengths(
+    Table,
+    Requests,
+    Causal,
+    Out,
+    # Runtime, unspecialized batch geometry: all batch shapes share one binary.
+    ROWS,
+    COLS,
+    STRIDE,
+    QUERIES,
+    VIRTUAL_COUNT,
+    PAGE: tl.constexpr,
+    SUBPAGES: tl.constexpr,
+    DEGREE: tl.constexpr,
+    OWNERS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Out[o, q]: tokens of query q's causal window on the pages owner o holds.
+    query = tl.program_id(0).to(tl.int64)
+    req = tl.load(Requests + query)
+    length = tl.load(Causal + query)
+    end = tl.minimum(COLS, (tl.maximum(length, 0) + PAGE - 1) // PAGE)
+    end = tl.where((req >= 0) & (req < ROWS), end, 0)
+    table = Table + req.to(tl.int64) * STRIDE
+    owners = tl.arange(0, OWNERS)
+    tokens = tl.zeros([OWNERS], dtype=tl.int32)
+    for start in range(0, end, BLOCK):
+        col = start + tl.arange(0, BLOCK)
+        block = tl.load(table + col, mask=col < end, other=0) // SUBPAGES
+        owned = (col < end) & (block > 0) & (block < VIRTUAL_COUNT)
+        owner = (tl.maximum(block - 1, 0) % DEGREE).to(tl.int32)
+        held = tl.where(owned, tl.minimum(PAGE, length - col * PAGE), 0)
+        hit = (owner[:, None] == owners[None, :]) & owned[:, None]
+        tokens += tl.sum(tl.where(hit, held[:, None], 0), axis=0)
+    tl.store(Out + owners * QUERIES + query, tokens, mask=owners < DEGREE)
+
+
+def kvp_owner_visible_lengths(
+    table: torch.Tensor,
+    requests: torch.Tensor,
+    causal_lens: torch.Tensor,
+    *,
+    page_size: int,
+    block_granularity: int,
+    virtual_block_count: int,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Every owner's tokens of every query's causal window.
+
+    Query ``q`` of request ``requests[q]`` sees the first ``causal_lens[q]``
+    tokens of its row of the virtual page table; ``out[o][q]`` counts those
+    on pages owner ``o`` holds, which is what a compact page table of owner
+    ``o``'s pages gives that query as its local length. Every rank computes
+    every owner's counts alike from the same table and lengths.
+
+    Args:
+        table: Int32 ``[requests, pages]`` virtual pages of ``page_size``
+            tokens, rows contiguous; entries at or below 0 are absent.
+        requests: Contiguous int32 ``[queries]`` request of every query; one
+            outside the table counts nothing.
+        causal_lens: Contiguous int32 ``[queries]`` window lengths.
+        page_size: Tokens per page of ``table``.
+        block_granularity: Tokens per virtual block, a multiple of
+            ``page_size``.
+        virtual_block_count: Virtual blocks, including null block 0.
+        out: Contiguous int32 ``[owners, queries]`` output; its first
+            dimension is the KVP degree.
+
+    Returns:
+        ``out``.
+    """
+    degree, queries = out.shape
+    if block_granularity % page_size or degree <= 0:
+        raise ValueError("owner lengths need whole pages per block and owners")
+    if (
+        any(t.dtype != torch.int32 for t in (table, requests, causal_lens, out))
+        or table.dim() != 2
+        or table.stride(1) != 1
+        or requests.shape != (queries,)
+        or causal_lens.shape != (queries,)
+        or not requests.is_contiguous()
+        or not causal_lens.is_contiguous()
+        or not out.is_contiguous()
+    ):
+        raise ValueError("owner lengths need int32 [queries] rows of a page table")
+    if not queries:
+        return out
+    subpages = block_granularity // page_size
+    if out.is_cuda:
+        _owner_visible_lengths[(queries,)](
+            table,
+            requests,
+            causal_lens,
+            out,
+            table.shape[0],
+            table.shape[1],
+            table.stride(0),
+            queries,
+            virtual_block_count,
+            page_size,
+            subpages,
+            degree,
+            triton.next_power_of_2(degree),
+            256,
+        )
+        return out
+    columns = torch.arange(table.shape[1], device=table.device)
+    valid = (requests >= 0) & (requests < table.shape[0])
+    pages = table[requests.clamp(0, table.shape[0] - 1).long()]
+    held = (causal_lens[:, None] - columns * page_size).clamp(0, page_size)
+    block = pages.long() // subpages
+    owned = valid[:, None] & (block > 0) & (block < virtual_block_count)
+    owner = (block - 1).clamp_min(0) % degree
+    for o in range(degree):
+        out[o] = torch.where(owned & (owner == o), held, 0).sum(1)
+    return out
+
+
 # A mixed round's decode rows start past its extends: inputs at any alignment.
 @triton.jit(
     do_not_specialize=["PSTRIDE", "COLS", "OFFSET"],

@@ -28,7 +28,8 @@ order and within a rank in candidate order, ``topk`` in all: this rank's share
 of the merge's selection. Kept candidates map to local slots through the local
 page table in candidate order, ``-1`` after. A row with at most ``topk`` live
 keys in all (a history no longer than the top-k) keeps every one without the
-digits.
+digits. Ragged scores carry only each rank's first ``counts[rank][row]``
+candidates of a row; the ones past them are dead, whatever their landing holds.
 """
 
 from __future__ import annotations
@@ -81,10 +82,13 @@ class OwnedSelect:
 
     Reads ``degree`` ranks' gathered FP32 ``[degree, rows, width]`` scores and
     writes rank ``rank``'s local slots ``[rows, width]`` and counts ``[rows]``.
+    ``ragged`` scores hold rank ``r``'s first ``counts[r][row]`` candidates
+    of each row and nothing past them.
     """
 
-    def __init__(self, degree: int, width: int, page: int):
+    def __init__(self, degree: int, width: int, page: int, ragged: bool):
         self.degree, self.width, self.page = degree, width, page
+        self.ragged = ragged
         self.keys = degree * width // THREADS
         self.own = max(1, width // THREADS)
 
@@ -97,10 +101,12 @@ class OwnedSelect:
         requests: cute.Tensor,
         out: cute.Tensor,
         lens: cute.Tensor,
+        counts: cute.Tensor,
         rank: Int32,
         stream,
     ):
-        self.kernel(scores, positions, table, requests, out, lens, rank).launch(
+        args = (scores, positions, table, requests, out, lens, counts, rank)
+        self.kernel(*args).launch(
             grid=(out.shape[0], 1, 1), block=(THREADS, 1, 1), stream=stream
         )
 
@@ -170,7 +176,7 @@ class OwnedSelect:
         return threshold, take, tie_rank
 
     @cute.kernel
-    def kernel(self, scores, positions, table, requests, out, lens, rank):
+    def kernel(self, scores, positions, table, requests, out, lens, counts, rank):
         """Select rank ``rank``'s share of one row's merged top-k.
 
         Reads the row's scores of every rank, finds the threshold key in three
@@ -194,11 +200,18 @@ class OwnedSelect:
         raw = []
         for i in cutlass.range_constexpr(self.keys):
             column = tid + THREADS * i
-            raw.append(scores[column // W, row, column % W])
+            # Past its rank's held candidates of the row, a column is dead.
+            bits = Uint32(NEG_INF_BITS)
+            held = Int32(W)
+            if cutlass.const_expr(self.ragged):
+                held = cutlass.min(counts[column // W, row], Int32(W))
+            if column % W < held:
+                bits = Uint32(float_bits(scores[column // W, row, column % W]))
+            raw.append(bits)
         keys = []
         live = Uint32(0)
         for i in cutlass.range_constexpr(self.keys):
-            key = _live_key(Uint32(float_bits(raw[i])))
+            key = _live_key(raw[i])
             if key != Uint32(0):
                 live += Uint32(1)
             keys.append(key)
@@ -206,12 +219,15 @@ class OwnedSelect:
         # order, with their local slots: loads that overlap the radix digits.
         first = tid * self.own
         request = requests[row]
+        own_held = Int32(W)
+        if cutlass.const_expr(self.ragged):
+            own_held = cutlass.min(counts[rank, row], Int32(W))
         own_keys = []
         slots = []
         for e in cutlass.range_constexpr(self.own):
             key = Uint32(0)
             slot = Int32(-1)
-            if first + e < W:
+            if first + e < own_held:
                 key = _live_key(Uint32(float_bits(scores[rank, row, first + e])))
             if key != Uint32(0):
                 position = positions[row, first + e]
@@ -274,12 +290,13 @@ def _fake(dtype, shape, stride, align):
 
 
 @functools.cache
-def compile_owned_select(degree: int, width: int, page: int):
-    """Compile the owned selection for a rank count, width, and page size.
+def compile_owned_select(degree: int, width: int, page: int, ragged: bool):
+    """Compile the owned selection for these sizes and score layout.
 
     Selects among ``degree`` ranks' ``width`` candidates per row over
-    ``page``-token pages. Rows, the rank stride, the table, and the rank are
-    runtime values: one compile serves every batch.
+    ``page``-token pages, from ragged scores when ``ragged``. Rows, the rank
+    stride, the table, and the rank are runtime values: one compile serves
+    every batch.
     """
     sym = cute.sym_int
     scores = _fake(
@@ -290,15 +307,17 @@ def compile_owned_select(degree: int, width: int, page: int):
     requests = _fake(Int32, (sym(),), (1,), 4)
     out = _fake(Int32, (sym(), width), (width, 1), 4)
     lens = _fake(Int32, (sym(),), (1,), 4)
+    counts = _fake(Int32, (degree, sym()), (cute.sym_int64(), 1), 4)
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     return cute.compile(
-        OwnedSelect(degree, width, page),
+        OwnedSelect(degree, width, page, ragged),
         scores,
         positions,
         table,
         requests,
         out,
         lens,
+        counts,
         Int32(0),
         stream,
         options="--enable-tvm-ffi",
@@ -336,25 +355,31 @@ def cute_dsl_select_owned_from_gathered(
     rank: int,
     topk: int,
     page_size: int,
+    counts: torch.Tensor | None,
     out: torch.Tensor,
     lens_out: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select rank ``rank``'s share of the merged top-k in one launch.
 
     Reads every rank's gathered FP32 ``[ranks, rows, topk]`` scores (rows
-    contiguous) and writes int32 ``out`` ``[rows, topk]``, the kept local slots
-    first in candidate order and ``-1`` after, and ``lens_out`` ``[rows]``
-    counts.
+    contiguous), of which rank ``r`` holds only its row's first
+    ``counts[r][row]`` when ``counts`` (int32 ``[ranks, rows]``) is given,
+    and writes int32 ``out`` ``[rows, topk]``, the kept local slots first in
+    candidate order and ``-1`` after, and ``lens_out`` ``[rows]`` counts.
     """
     degree, rows, width = scores.shape
     if rows:
-        compile_owned_select(degree, width, page_size)(
+        ragged = counts is not None
+        # Unread without ``counts``: any int32 matrix of the ranks fills it.
+        held = counts if ragged else lens_out.view(1, rows).expand(degree, rows)
+        compile_owned_select(degree, width, page_size, ragged)(
             scores,
             positions,
             local_page_table,
             query_requests,
             out,
             lens_out,
+            held,
             rank,
         )
     return out, lens_out

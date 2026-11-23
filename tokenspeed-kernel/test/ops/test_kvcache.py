@@ -58,10 +58,12 @@ from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
     _count_slots_by_owner,
     _decode_visible_lengths,
     _local_visible_lengths,
+    _owner_visible_lengths,
     _split_slots_by_owner,
     _translate_virtual_slots,
     kvp_decode_visible_lengths,
     kvp_local_visible_lengths,
+    kvp_owner_visible_lengths,
     split_slots_by_owner,
     virtual_pages_to_local_table,
     virtual_slots_to_local,
@@ -160,6 +162,52 @@ def test_virtual_pages_to_local_table_matches_the_slot_translation(
     with assert_no_triton_compile(_translate_virtual_slots):
         run(128, 4, torch.int32, (9, 130), 4)
         run(128, 4, torch.int32, (1, 7), 5)
+
+
+def test_kvp_owner_visible_lengths_count_every_owners_window(device: str) -> None:
+    page, block, degree = 64, 128, 4
+
+    def run(requests_count, cols, queries, padding, seed):
+        generator = torch.Generator().manual_seed(seed)
+        virtual = 1 + degree * cols
+        table = torch.randint(-1, 2 * virtual + 4, (requests_count, cols + padding), generator=generator).int()  # fmt: skip
+        table[0, : cols // 2] = 0
+        requests = torch.randint(0, requests_count, (queries,), generator=generator).int()  # fmt: skip
+        requests[0], requests[-1] = -1, requests_count
+        causal = torch.randint(0, cols * page + 1, (queries,), generator=generator).int()  # fmt: skip
+        causal[1], causal[2] = 0, cols * page
+        # Every owner's local table, as each rank resolves its own.
+        expected = torch.zeros((degree, queries), dtype=torch.int32)
+        tokens = (causal[:, None] - torch.arange(cols) * page).clamp(0, page)
+        valid = (requests >= 0) & (requests < requests_count)
+        rows = table[requests.clamp(0, requests_count - 1).long(), :cols]
+        for owner in range(degree):
+            _, owned = virtual_slots_to_local(
+                rows.long() * page,
+                rows_per_page=block,
+                virtual_block_count=virtual,
+                degree=degree,
+                rank=owner,
+            )
+            expected[owner] = (tokens * (owned & valid[:, None])).sum(1).int()
+        out = torch.full((degree, queries), -7, dtype=torch.int32, device=device)
+        kvp_owner_visible_lengths(
+            table.to(device)[:, :cols],
+            requests.to(device),
+            causal.to(device),
+            page_size=page,
+            block_granularity=block,
+            virtual_block_count=virtual,
+            out=out,
+        )
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+    run(3, 17, 6, 0, 1)
+    # Table shape, row stride and query count are runtime values.
+    with assert_no_triton_compile(_owner_visible_lengths):
+        run(5, 63, 9, 0, 2)
+        run(2, 129, 4, 13, 3)
+        run(8, 1024, 64, 16, 4)
 
 
 @pytest.mark.parametrize(

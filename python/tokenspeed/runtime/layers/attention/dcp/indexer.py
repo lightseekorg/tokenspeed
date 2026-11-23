@@ -41,6 +41,7 @@ from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
 
 # Cache-placement ops are portable Triton with no registry entry to dispatch through.
 from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
+    kvp_owner_visible_lengths,
     virtual_pages_to_local_table,
 )
 
@@ -270,6 +271,11 @@ class DCPIndexMetadata:
 
     ``index_k_format`` names the plane's format for the candidate leaf where
     its dtype does not (``"mxfp4"``); ``None`` reads it off the dtype.
+
+    ``owner_lengths``, int32 ``[ranks, rows]``, holds every rank's local
+    length of every row (``kvp_owner_visible_lengths``), the same on every
+    rank: how many candidates each rank's row can hold, so an owned top-k
+    gathers only those. ``None`` where the build was not asked for them.
     """
 
     page_table: torch.Tensor
@@ -280,6 +286,7 @@ class DCPIndexMetadata:
     placement: CachePlacement
     columns: int | None = None
     index_k_format: str | None = None
+    owner_lengths: torch.Tensor | None = None
 
 
 # Above this, plan pages per tile: forward-wide pages stay live across MoE peaks.
@@ -335,6 +342,7 @@ def build_dcp_index_metadata(
     *,
     placement: CachePlacement,
     page_size: int,
+    owner_lengths: bool,
     columns: int | None = None,
     index_k_format: str | None = None,
 ) -> DCPIndexMetadata:
@@ -349,6 +357,9 @@ def build_dcp_index_metadata(
     ``_MAX_FORWARD_PAGES_BYTES`` are not planned here; :func:`select_dsa_topk`
     plans each tile's at the same width. ``None`` plans the table's width
     (decode's static width).
+
+    ``owner_lengths`` also counts every rank's local length of every row,
+    for an owned decode top-k (:func:`select_owned_dsa_topk`).
     """
     local_table = _local_index_table(page_table, placement, page_size)
     query_requests = query_requests.contiguous()
@@ -372,6 +383,21 @@ def build_dcp_index_metadata(
             columns=columns,
             index_k_format=index_k_format,
         )
+    lengths = None
+    if owner_lengths:
+        lengths = kvp_owner_visible_lengths(
+            page_table,
+            query_requests,
+            causal_lens,
+            page_size=page_size,
+            block_granularity=placement.block_granularity,
+            virtual_block_count=placement.virtual_block_count,
+            out=torch.empty(
+                (len(placement.group), query_requests.shape[0]),
+                device=page_table.device,
+                dtype=torch.int32,
+            ),
+        )
     return DCPIndexMetadata(
         page_table,
         local_table,
@@ -381,6 +407,7 @@ def build_dcp_index_metadata(
         placement,
         columns,
         index_k_format,
+        lengths,
     )
 
 
@@ -642,12 +669,14 @@ def _score_owned_rows(
     q_scales: torch.Tensor | None,
     query_group_size: int,
     scores_out: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, bool]:
     """Score the owned top-k's decode rows into their local candidates.
 
     The KVP decode candidates op serves them where it can (BF16 queries, no
     mandatory windows, planned pages), else :func:`_score_rows` in one tile.
-    Host values only, the same on every rank.
+    Host values only, the same on every rank. The flag tells whether the op
+    served: its rows hold their live candidates first, as many as the row's
+    local length or ``topk``.
     """
     rows = q.shape[0]
     pages = _tile_pages(q, weights, index_k_cache, metadata, 0, rows, page_size)
@@ -672,7 +701,7 @@ def _score_owned_rows(
             solution=None,
         )
     ):
-        return dsa_decode_index_candidates(
+        positions, scores = dsa_decode_index_candidates(
             q,
             weights,
             index_k_cache,
@@ -686,7 +715,8 @@ def _score_owned_rows(
             solution=None,
             scores_out=scores_out,
         )
-    return _score_rows(
+        return positions, scores, True
+    positions, scores = _score_rows(
         q,
         weights,
         index_k_cache,
@@ -702,6 +732,7 @@ def _score_owned_rows(
         query_group_size=query_group_size,
         scores_out=scores_out,
     )
+    return positions, scores, False
 
 
 @dataclass(frozen=True)
@@ -737,6 +768,7 @@ def owned_dsa_topk_fits(
         rows=rows,
         topk=topk,
         rank_stride=rows * topk + rider_bytes // 4,
+        ragged=False,
     )
 
 
@@ -764,9 +796,11 @@ def select_owned_dsa_topk(
 
     Only the candidates' scores are gathered: every rank derives the same
     k-th score from all of them and keeps its own candidates through it, so
-    positions never leave their rank. ``rider`` bytes of every row ride the
-    same all-gather, saving a later gather of the same rows; token-major
-    rows land so, read where they lie.
+    positions never leave their rank. Where ``metadata`` holds every rank's
+    local lengths and the rows' live candidates come first, only those are
+    gathered: a rank's row holds no more candidates than its local length.
+    ``rider`` bytes of every row ride the same all-gather, saving a later
+    gather of the same rows; token-major rows land so, read where they lie.
 
     Args:
         q: Index queries ``[rows, index_heads, head_dim]``, BF16, or FP8 E4M3
@@ -826,7 +860,7 @@ def select_owned_dsa_topk(
         local = send[:score_bytes].view(torch.float32).view(rows, topk)
     else:
         local = torch.empty((rows, topk), device=q.device, dtype=torch.float32)
-    positions, _ = _score_owned_rows(
+    positions, _, live_first = _score_owned_rows(
         q,
         weights,
         index_k_cache,
@@ -844,6 +878,20 @@ def select_owned_dsa_topk(
     if rider_ready is not None:
         rider_ready()
     gathered_rider = None
+    counts = None
+    if (
+        live_first
+        and metadata.owner_lengths is not None
+        and len(group) > 1
+        and dsa_select_owned_candidates_supported(
+            ranks=len(group),
+            rows=rows,
+            topk=topk,
+            rank_stride=send.numel() // 4,
+            ragged=True,
+        )
+    ):
+        counts = metadata.owner_lengths
     if len(group) > 1:
         gathered = torch.empty(
             (len(group), send.numel()), device=q.device, dtype=torch.uint8
@@ -851,12 +899,17 @@ def select_owned_dsa_topk(
         # FP32 scores and the query's float words.
         if rider is not None and rider.token_major:
             landed = rider.rows.new_empty((rows, len(group), rider.rows.shape[1]))
-            all_gather_float_words_with_rows(gathered, landed, send, rider.rows, group)
+            all_gather_float_words_with_rows(
+                gathered, landed, send, rider.rows, group, counts
+            )
             gathered_rider = QueryRider(rows=landed, token_major=True)
         else:
             if rider is not None:
                 send[score_bytes:].view(rows, -1).copy_(rider.rows)
-            all_gather_float_words_single(gathered.flatten(), send, group)
+            # Ragged rows cut the whole chunk: only scores without a rider.
+            all_gather_float_words_single(
+                gathered.flatten(), send, group, None if rider is not None else counts
+            )
             if rider is not None:
                 gathered_rider = QueryRider(
                     rows=gathered[:, score_bytes:].view(len(group), rows, -1),
@@ -880,6 +933,7 @@ def select_owned_dsa_topk(
         rank=metadata.placement.rank,
         topk=topk,
         page_size=page_size,
+        counts=counts,
         solution=None,
         out=out,
         lens_out=lens_out,

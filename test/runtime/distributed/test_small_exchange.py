@@ -25,7 +25,9 @@ calls that fit the prepared capacity run the backend's LL exchange, a rank's
 unaligned or strided operands staged locally; larger and uneven calls keep
 NCCL. Both must move every bit unchanged, eager and under CUDA graph replay
 with new inputs; the NCCL-only switch keeps NCCL. A float gather with rows
-lands them token-major either way, read where they lie when it fits.
+lands them token-major either way, read where they lie when it fits. Ragged
+float rows land every rank's counted words either way, and only those when
+the float exchange serves them.
 """
 
 import gc
@@ -192,7 +194,7 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
             payload[::7] = -1
             out = torch.empty(degree * words, dtype=torch.int32, device=device)
             before, before_ll = float_calls(), calls()
-            all_gather_float_words_single(out, payload, group)
+            all_gather_float_words_single(out, payload, group, None)
             fits = words * 4 <= _CAP
             assert float_calls() == before + fits and calls() == before_ll
             expected = torch.empty_like(out)
@@ -222,7 +224,12 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
             )
             before = float_calls()
             all_gather_float_words_with_rows(
-                out, landed, send, rows.view(torch.uint8).view(tokens, width), group
+                out,
+                landed,
+                send,
+                rows.view(torch.uint8).view(tokens, width),
+                group,
+                None,
             )
             fits = send.numel() <= _CAP
             assert float_calls() == before + fits
@@ -237,6 +244,64 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
             assert torch.equal(out[:, :lead], expected[:, :lead])
             rows_landed = expected[:, lead:].view(degree, tokens, width)
             assert torch.equal(landed, rows_landed.transpose(0, 1))
+
+        # Ragged rows of 512 words: the counted ones land; the float exchange
+        # leaves the rest as they were, the generic gather moves them too.
+        shared = torch.Generator(device=device).manual_seed(170)
+        for tokens, width in ((8, 1152), (8, 0), (_CAP // 2048 + 8, 0)):
+            counts = torch.randint(
+                0, 600, (degree, tokens), device=device, generator=shared
+            ).to(torch.int32)
+            words = _bits(tokens * 512, 180 + rank, device)
+            words[::7] = -1
+            rows = _bits(tokens * width // 4, 190 + rank, device)
+            out = torch.full(
+                (degree, 4 * (words.numel() + rows.numel())),
+                7,
+                dtype=torch.uint8,
+                device=device,
+            )
+            before = float_calls()
+            if width:
+                send = torch.zeros(out.shape[1], dtype=torch.uint8, device=device)
+                send[: 4 * words.numel()].copy_(words.view(torch.uint8))
+                landed = torch.empty(
+                    (tokens, degree, width), dtype=torch.uint8, device=device
+                )
+                all_gather_float_words_with_rows(
+                    out,
+                    landed,
+                    send,
+                    rows.view(torch.uint8).view(tokens, width),
+                    group,
+                    counts,
+                )
+            else:
+                flat = out.view(torch.int32).view(-1)
+                all_gather_float_words_single(flat, words, group, counts)
+            fits = out.shape[1] <= _CAP
+            assert float_calls() == before + fits
+            expected = torch.empty_like(out)
+            joined = torch.cat((words.view(torch.uint8), rows.view(torch.uint8)))
+            nccl.all_gather_single(expected, joined, group)
+            lead = 4 * words.numel()
+            got = out[:, :lead].view(torch.int32).view(degree, tokens, 512)
+            want = expected[:, :lead].view(torch.int32).view(degree, tokens, 512)
+            if fits:
+                want[want == -1] = 0x7FFFFFFF
+            units = (counts.clamp(max=512) + 3) // 4
+            sent = torch.arange(512, device=device) // 4 < units[..., None]
+            assert torch.equal(got[sent], want[sent])
+            if fits:
+                assert torch.all(got[~sent] == 0x07070707)
+            else:
+                assert torch.equal(got, want)
+            if width:
+                rows_landed = expected[:, lead:].view(degree, tokens, width)
+                if fits:
+                    bits = rows_landed.view(torch.int32)
+                    bits[bits == -1] = 0x7FFFFFFF
+                assert torch.equal(landed, rows_landed.transpose(0, 1))
 
         # Graph replays of the exchange with new inputs.
         payload = _bits(1024, 80 + rank, device)

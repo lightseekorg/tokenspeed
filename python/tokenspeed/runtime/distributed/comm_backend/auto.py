@@ -770,7 +770,11 @@ class AutoBackend(CommBackend):
         return True
 
     def all_gather_float_words_single(
-        self, output: torch.Tensor, input: torch.Tensor, group: Group
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        group: Group,
+        counts: torch.Tensor | None,
     ) -> None:
         # Words travel as themselves when the prepared exchange serves the size.
         state = self._small_exchanges.get(group)
@@ -789,7 +793,7 @@ class AutoBackend(CommBackend):
         target = output
         if not output.is_contiguous() or output.data_ptr() % 16:
             target = torch.empty(output.shape, dtype=output.dtype, device=output.device)
-        cute_dsl_ll_all_gather_floats(state, _aligned(input), target)
+        cute_dsl_ll_all_gather_floats(state, _aligned(input), target, counts)
         if target is not output:
             output.copy_(target)
 
@@ -800,6 +804,7 @@ class AutoBackend(CommBackend):
         input: torch.Tensor,
         rows: torch.Tensor,
         group: Group,
+        counts: torch.Tensor | None,
     ) -> None:
         # The prepared exchange reads the rows where they lie when it serves
         # the sizes, which every rank shares.
@@ -813,7 +818,7 @@ class AutoBackend(CommBackend):
             or output.numel() != input.numel() * len(group)
         ):
             return super().all_gather_float_words_with_rows(
-                output, rows_output, input, rows, group
+                output, rows_output, input, rows, group, counts
             )
         from tokenspeed_kernel.ops.communication.cute_dsl import (
             cute_dsl_ll_all_gather_float_rows,
@@ -827,7 +832,7 @@ class AutoBackend(CommBackend):
                 rows_output.shape, dtype=rows_output.dtype, device=rows_output.device
             )
         cute_dsl_ll_all_gather_float_rows(
-            state, _aligned(input[:lead]), _aligned(rows), target, landed
+            state, _aligned(input[:lead]), _aligned(rows), target, landed, counts
         )
         if target is not output:
             output.copy_(target)

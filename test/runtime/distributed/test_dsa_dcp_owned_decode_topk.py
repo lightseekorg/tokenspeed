@@ -31,7 +31,10 @@ rank (:func:`select_dsa_topk`) as scheduler slots compacted to the rank's
 local slots, for a BF16 index query and, where a candidate scorer takes
 one, an FP8 query with its scales. Rows compare as sets: a scorer's
 candidate order is unspecified, and the gfx950 one's follows its atomics.
-The ranks' counts must add up to the selection's. Rider bytes riding the
+The ranks' counts must add up to the selection's, and every rank must count
+every rank's local lengths alike, its own as its compact pages do: the
+selection gathers each rank's scores only up to them, and selects the same
+as when the whole rows travel. Rider bytes riding the
 score gather (as a decode's query rides it) must leave the selection as it
 was and land as an all-gather of every rank's rider lands, rank-major or
 token-major as the rider asks. A forward's captured metadata build and owned
@@ -286,7 +289,7 @@ def _worker(rank, degree, rendezvous, exchange_kind):
             query_group_size=_Q_LEN,
         )
 
-        def metadata_of(q, weights, plane, table, seq_lens, placement):
+        def metadata_of(q, weights, plane, table, seq_lens, placement, owners=True):
             requests, causal = _verify_rows(seq_lens)
             return build_dcp_index_metadata(
                 q,
@@ -297,12 +300,15 @@ def _worker(rank, degree, rendezvous, exchange_kind):
                 causal,
                 placement=placement,
                 page_size=_PAGE,
+                owner_lengths=owners,
             )
 
         def merged(q, q_scales, weights, plane, table, seq_lens, placement):
             """The selection merged on every rank, its scheduler slots
             compacted to this rank's local slots, and its lengths."""
-            metadata = metadata_of(q, weights, plane, table, seq_lens, placement)
+            metadata = metadata_of(
+                q, weights, plane, table, seq_lens, placement, owners=False
+            )
             offsets, _ = select_dsa_topk(
                 q,
                 weights,
@@ -390,6 +396,30 @@ def _worker(rank, degree, rendezvous, exchange_kind):
                 total = counts.clone()
                 dist.all_reduce(total)
                 torch.testing.assert_close(total, lens, rtol=0, atol=0)
+                # Every rank counts every rank's local lengths alike, its own
+                # as its pages do; without them the whole rows travel.
+                lengths = metadata.owner_lengths
+                if metadata.pages is not None:
+                    assert torch.equal(lengths[rank], metadata.pages.lengths[:, 0])
+                every = torch.empty_like(lengths).unsqueeze(0).repeat(degree, 1, 1)
+                dist.all_gather_into_tensor(every, lengths)
+                assert all(torch.equal(other, lengths) for other in every)
+                whole, whole_counts, _ = select_owned_dsa_topk(
+                    query,
+                    weights,
+                    plane,
+                    metadata=metadata_of(
+                        query, weights, plane, table, seq_lens, placement, False
+                    ),
+                    rider=None,
+                    rider_ready=None,
+                    q_scales=scales,
+                    out=torch.empty_like(out),
+                    lens_out=torch.empty_like(lens_out),
+                    **kwargs,
+                )
+                _assert_same_rows(whole, expected)
+                torch.testing.assert_close(whole_counts, counts, rtol=0, atol=0)
 
                 # Bytes riding the score gather land as an all-gather would
                 # land them, rank-major or token-major, and leave the

@@ -526,6 +526,7 @@ def _select_owned_call(dsa_ops):
         rank=0,
         topk=2048,
         page_size=64,
+        counts=None,
         solution=None,
     )
 

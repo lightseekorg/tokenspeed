@@ -123,6 +123,17 @@ virtual block `page // pages_per_block`, which the cyclic block rule of
 does not hold become -1 rather than a safe 0, so the table needs no owner
 mask.
 
+## KVP owner lengths
+
+`kvp_owner_visible_lengths` counts, for every query and every owner of a KVP
+group, the tokens of the query's causal window on the virtual pages that
+owner holds, by the cyclic block rule `virtual_slots_to_local` places them
+with: what a compact page table of the owner's pages gives the query as its
+local length. Every rank counts every owner alike from the same table and
+lengths. One program per query walks the window's pages 256 columns at a
+time; the table's shape and row stride, the query count and the virtual
+block count stay runtime values.
+
 ## Ascend KVP page compaction
 
 Compact KVP tables retain owned physical pages in their original virtual

@@ -808,6 +808,9 @@ class GlmDsaSparseAttentionMixin:
                     causal_lens,
                     placement=placement,
                     page_size=page_size,
+                    # An owned top-k gathers only each rank's live candidates.
+                    owner_lengths=self.owned_decode_topk
+                    and ctx.attn_backend.takes_owned_decode_topk(self.attn_mqa),
                     index_k_format=ctx.token_to_kv_pool.index_k_format,
                 )
             if (
@@ -1391,6 +1394,7 @@ class GlmDsaSparseAttentionMixin:
             row_ends - row_starts,
             placement=placement,
             page_size=ctx.token_to_kv_pool.index_k_page_size,
+            owner_lengths=False,
             columns=columns,
             index_k_format=ctx.token_to_kv_pool.index_k_format,
         )

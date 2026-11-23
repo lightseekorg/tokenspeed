@@ -466,6 +466,26 @@ def _check_ll_tensors(
         raise ValueError("the LL exchange does not serve these tensors")
 
 
+def _check_ragged_counts(state, counts: torch.Tensor | None, lead_bytes: int) -> None:
+    """Raise ValueError unless ``counts`` can cut ``lead_bytes`` into rows.
+
+    ``None`` passes. Otherwise ``counts`` must be a non-empty contiguous int32
+    ``[ranks, rows]`` on the state's device, and ``lead_bytes`` must split
+    into ``rows`` rows of whole 16-byte units."""
+    if counts is None:
+        return
+    if (
+        counts.dtype != torch.int32
+        or counts.dim() != 2
+        or counts.shape[0] != state.ranks
+        or not counts.shape[1]
+        or counts.device != state.device
+        or not counts.is_contiguous()
+        or lead_bytes % (counts.shape[1] * 16)
+    ):
+        raise ValueError("ragged counts must be int32 [ranks, rows] of whole units")
+
+
 def create_ll_exchange_state(
     group: dist.ProcessGroup,
     device: torch.device,
@@ -895,7 +915,7 @@ if current_platform().is_nvidia:
             ``out``, bit for bit what an all-gather of ``input`` gives.
         """
         _check_ll_tensors(state, input, out, gather=True, floats=False)
-        state.launch(input, out, gather=True, floats=False)
+        state.launch(input, out, gather=True, floats=False, counts=None)
         return out
 
     @register_kernel(
@@ -912,7 +932,10 @@ if current_platform().is_nvidia:
         priority=Priority.SPECIALIZED,
     )
     def cute_dsl_ll_all_gather_floats(
-        state: "LLExchangeState", input: torch.Tensor, out: torch.Tensor
+        state: "LLExchangeState",
+        input: torch.Tensor,
+        out: torch.Tensor,
+        counts: torch.Tensor | None,
     ) -> torch.Tensor:
         """Gather every rank's float words into ``out`` in rank order.
 
@@ -929,12 +952,19 @@ if current_platform().is_nvidia:
                 on every rank.
             out: Contiguous 16-byte aligned destination of ``ranks`` times
                 the payload; rank ``r``'s words land at offset ``r`` times it.
+            counts: ``None``, or int32 ``[ranks, rows]`` on the state's
+                device, equal on every rank, that cuts ``input`` into
+                ``rows`` equal rows of whole 16-byte units: rank ``r`` sends
+                only the units holding row ``t``'s first ``counts[r][t]``
+                4-byte words, and the rest of its rows' landing keeps what
+                ``out`` held.
 
         Returns:
             ``out``.
         """
         _check_ll_tensors(state, input, out, gather=True, floats=True)
-        state.launch(input, out, gather=True, floats=True)
+        _check_ragged_counts(state, counts, input.numel() * input.element_size())
+        state.launch(input, out, gather=True, floats=True, counts=counts)
         return out
 
     @register_kernel(
@@ -956,6 +986,7 @@ if current_platform().is_nvidia:
         rows: torch.Tensor,
         out: torch.Tensor,
         rows_out: torch.Tensor,
+        counts: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Gather every rank's float words, then its rows token-major.
 
@@ -978,6 +1009,8 @@ if current_platform().is_nvidia:
                 words, a chunk is left as it was.
             rows_out: Contiguous 16-byte aligned uint8 ``[rows, ranks,
                 width]``.
+            counts: ``None``, or ragged rows of ``input``'s words, as for
+                :func:`cute_dsl_ll_all_gather_floats`.
 
         Returns:
             ``out`` and ``rows_out``.
@@ -998,7 +1031,8 @@ if current_platform().is_nvidia:
             or out.numel() * out.element_size() != payload * state.ranks
         ):
             raise ValueError("the LL exchange does not serve these tensors")
-        state.launch_rows(input, rows, out, rows_out)
+        _check_ragged_counts(state, counts, lead)
+        state.launch_rows(input, rows, out, rows_out, counts)
         return out, rows_out
 
     @register_kernel(
@@ -1030,5 +1064,5 @@ if current_platform().is_nvidia:
             ``out``, bit for bit what an equal-split all-to-all gives.
         """
         _check_ll_tensors(state, input, out, gather=False, floats=False)
-        state.launch(input, out, gather=False, floats=False)
+        state.launch(input, out, gather=False, floats=False, counts=None)
         return out

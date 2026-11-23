@@ -268,6 +268,7 @@ def test_owned_selection_is_each_ranks_share_of_the_merge(
             rank=rank,
             topk=topk,
             page_size=_PAGE,
+            counts=None,
             solution="gluon",
         )
 
@@ -306,6 +307,7 @@ def test_owned_selection_reads_positions_past_int32_offsets():
         rank=0,
         topk=topk,
         page_size=_PAGE,
+        counts=None,
         solution="gluon",
         out=out[1 : rows + 1],
         lens_out=lens_out[1 : rows + 1],
@@ -331,6 +333,7 @@ def test_owned_selection_launches_one_specialization_across_batch_rows():
             rank=1,
             topk=2048,
             page_size=_PAGE,
+            counts=None,
             solution="gluon",
         )
 
@@ -342,7 +345,11 @@ def test_owned_selection_launches_one_specialization_across_batch_rows():
 
 def test_owned_selection_refuses_gathered_scores_it_cannot_take():
     assert dsa_select_owned_candidates_supported(
-        ranks=2, rows=1, topk=2048, rank_stride=2048
+        ranks=2, rows=1, topk=2048, rank_stride=2048, ragged=False
+    )
+    # It reads whole score rows: an owned top-k gathers them whole.
+    assert not dsa_select_owned_candidates_supported(
+        ranks=2, rows=1, topk=2048, rank_stride=2048, ragged=True
     )
     # Such KVP decodes keep the merge.
     for ranks, rank_stride in (
@@ -354,7 +361,7 @@ def test_owned_selection_refuses_gathered_scores_it_cannot_take():
         (8, 2**31 // 7),
     ):
         assert not dsa_select_owned_candidates_supported(
-            ranks=ranks, rows=1, topk=2048, rank_stride=rank_stride
+            ranks=ranks, rows=1, topk=2048, rank_stride=rank_stride, ragged=False
         )
 
 

@@ -1721,6 +1721,7 @@ def prepare_dsa_select_owned_candidates(
             # Each rank's scores are followed by its gathered query rows.
             "rank_stride": rows * config.topk_tokens
             + rows * query_row_bytes // torch.float32.itemsize,
+            "ragged": False,
         },
     )
 
@@ -1751,6 +1752,7 @@ def prepare_dsa_select_owned_candidates(
             rank=0,
             topk=config.topk_tokens,
             page_size=config.kv_page_size,
+            counts=None,
             solution=request.solution,
             out=out,
             lens_out=lens_out,
@@ -1826,6 +1828,7 @@ def prepare_dsa_decode_dcp_records(
         rank=0,
         topk=config.topk_tokens,
         page_size=config.kv_page_size,
+        counts=None,
         solution=request.solution,
     )
     kv_cache = _randn(

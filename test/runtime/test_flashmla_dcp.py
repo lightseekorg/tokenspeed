@@ -1273,6 +1273,7 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
         causal_lens,
         placement=placement,
         page_size=page_size,
+        owner_lengths=False,
     )
     assert len(plans) == 1 and metadata.pages.kernel == "fake"
     assert metadata.local_page_table.dtype == torch.int32
@@ -1554,6 +1555,7 @@ def test_select_dsa_topk_plans_owned_width_tiles(monkeypatch):
         causal_lens,
         placement=placement,
         page_size=page_size,
+        owner_lengths=False,
         columns=2,
     )
     assert metadata.columns == 2 and plans == [(rows, 2)]

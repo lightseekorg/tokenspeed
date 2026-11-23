@@ -472,6 +472,7 @@ def main() -> None:
         k31_causal,
         placement=k31_sharded,
         page_size=64,
+        owner_lengths=False,
     )
     single, single_lens = select_dsa_topk(
         k31_q,

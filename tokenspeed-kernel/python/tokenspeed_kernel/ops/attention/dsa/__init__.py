@@ -1762,11 +1762,12 @@ def dsa_select_owned_candidates_supported(
     rows: int,
     topk: int,
     rank_stride: int,
+    ragged: bool,
     solution: str | None = None,
 ) -> bool:
     """Whether :func:`dsa_select_owned_candidates` serves gathered scores of
     ``ranks`` ranks' ``rows`` rows of ``topk`` candidates, ``rank_stride``
-    elements apart.
+    elements apart, ragged (with ``counts``) when ``ragged``.
 
     Host values only, so every rank of a KVP group decides alike before the
     scores are gathered: the selection the launch makes for these sizes.
@@ -1777,22 +1778,24 @@ def dsa_select_owned_candidates_supported(
         "dsa_select_owned_candidates",
         format_signature(scores=dense_tensor_format(torch.float32)),
         _owned_selection_traits(
-            ranks=ranks, rows=rows, topk=topk, rank_stride=rank_stride
+            ranks=ranks, rows=rows, topk=topk, rank_stride=rank_stride, ragged=ragged
         ),
         solution,
     )
 
 
 def _owned_selection_traits(
-    *, ranks: int, rows: int, topk: int, rank_stride: int
+    *, ranks: int, rows: int, topk: int, rank_stride: int, ragged: bool
 ) -> dict:
     """:func:`dsa_select_owned_candidates`' selection traits: its sizes,
-    which its leaves' ``problem_filter`` checks."""
+    which its leaves' ``problem_filter`` checks, and whether the scores are
+    ragged."""
     return {
         "ranks": int(ranks),
         "rows": int(rows),
         "topk": int(topk),
         "rank_stride": int(rank_stride),
+        "ragged": bool(ragged),
     }
 
 
@@ -1805,6 +1808,7 @@ def dsa_select_owned_candidates(
     rank: int,
     topk: int,
     page_size: int,
+    counts: torch.Tensor | None,
     solution: str | None,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
@@ -1830,6 +1834,10 @@ def dsa_select_owned_candidates(
         rank: This rank's index in ``scores``.
         topk: Entries selected per row over all ranks.
         page_size: Tokens per page of ``local_page_table``.
+        counts: ``None``, or contiguous int32 ``[ranks, rows]`` for ragged
+            scores: rank ``r``'s row holds only its first ``counts[r][row]``
+            candidates (the live ones come first), whatever ``scores`` holds
+            past them.
         solution: None selects the best supported kernel; a name forces one.
         out: Optional contiguous int32 ``[rows, topk]`` output.
         lens_out: Optional int32 ``[rows]`` output.
@@ -1854,6 +1862,7 @@ def dsa_select_owned_candidates(
             rows=scores.shape[1],
             topk=topk,
             rank_stride=scores.stride(0),
+            ragged=counts is not None,
         ),
         solution=solution,
     )
@@ -1871,6 +1880,7 @@ def dsa_select_owned_candidates(
             rank=rank,
             topk=topk,
             page_size=page_size,
+            counts=counts,
             out=out,
             lens_out=lens_out,
         )

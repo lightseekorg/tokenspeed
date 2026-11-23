@@ -1081,7 +1081,12 @@ def _decode_rider_worker(rank, degree, rendezvous):
         send = rider.rows.new_zeros(score_bytes + rider.rows.numel())
         landed = rider.rows.new_empty((tokens, degree, rider.rows.shape[1]))
         all_gather_float_words_with_rows(
-            send.new_empty((degree, send.numel())), landed, send, rider.rows, group
+            send.new_empty((degree, send.numel())),
+            landed,
+            send,
+            rider.rows,
+            group,
+            None,
         )
         owned_slots, owned_lens = compact_owned_cache_slots(
             slots, lengths, leaf.cache_placement(layer)

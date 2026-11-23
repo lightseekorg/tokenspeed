@@ -849,6 +849,7 @@ if _fused_indexer is not None:
         ),
         traits={
             "topk": frozenset({512, 1024, 2048}),
+            "ragged": frozenset({False, True}),
             "problem_filter": frozenset(
                 {
                     traits_problem_filter(
@@ -872,6 +873,7 @@ if _fused_indexer is not None:
         rank: int,
         topk: int,
         page_size: int,
+        counts: torch.Tensor | None,
         out: torch.Tensor | None = None,
         lens_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -891,6 +893,9 @@ if _fused_indexer is not None:
             rank: This rank's index in ``scores``.
             topk: Entries selected per row over all ranks.
             page_size: Tokens per page of ``local_page_table``.
+            counts: ``None``, or contiguous int32 ``[ranks, rows]``: rank
+                ``r``'s scores of a row hold only its first ``counts[r][row]``
+                candidates.
             out: Optional contiguous int32 ``[rows, topk]`` output.
             lens_out: Optional contiguous int32 ``[rows]`` output.
 
@@ -929,6 +934,12 @@ if _fused_indexer is not None:
             raise ValueError("local pages need contiguous rows")
         if query_requests.shape != (rows,) or not query_requests.is_contiguous():
             raise ValueError("every row needs its request")
+        if counts is not None and (
+            counts.dtype != torch.int32
+            or counts.shape != (degree, rows)
+            or not counts.is_contiguous()
+        ):
+            raise ValueError("ragged scores need contiguous int32 [ranks, rows] counts")
         if out is None:
             out = torch.empty((rows, topk), device=scores.device, dtype=torch.int32)
         if lens_out is None:
@@ -945,6 +956,7 @@ if _fused_indexer is not None:
             rank=rank,
             topk=topk,
             page_size=page_size,
+            counts=counts,
             out=out,
             lens_out=lens_out,
         )

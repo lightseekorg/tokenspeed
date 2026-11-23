@@ -23,7 +23,8 @@
 On node-local SM100 or SM103 GPUs: every byte value at sizes from one unit to
 the capacity, many calls through both parity slots, calls past the point a
 32-bit epoch would wrap to the zeroed workspace's, a float gather whose rows
-land token-major, graph replays with fresh inputs, the refusal vote and
+land token-major, ragged float rows whose uncounted units neither travel nor
+land, graph replays with fresh inputs and counts, the refusal vote and
 argument errors.
 """
 
@@ -116,7 +117,7 @@ def _exchange_matches_nccl(rank, size, rendezvous):
             dist.all_gather_into_tensor(expected, words)
             expected[expected == -1] = 0x7FFFFFFF
             got = cute_dsl_ll_all_gather_floats(
-                state, words, torch.empty_like(expected)
+                state, words, torch.empty_like(expected), None
             )
             assert torch.equal(got, expected), payload
         # Words then rows, read where they lie: the rows land token-major and
@@ -137,12 +138,18 @@ def _exchange_matches_nccl(rank, size, rendezvous):
                 (tokens, size, width), dtype=torch.uint8, device=device
             )
             cute_dsl_ll_all_gather_float_rows(
-                state, words, rows.view(tokens, width), out, rows_out
+                state, words, rows.view(tokens, width), out, rows_out, None
             )
             assert torch.equal(out[:, :lead], expected[:, :lead]), lead
             assert torch.all(out[:, lead:] == 7), lead
             landed = expected[:, lead:].view(size, tokens, width).transpose(0, 1)
             assert torch.equal(rows_out, landed), lead
+        # Ragged rows: only the units holding a rank's counted words travel,
+        # with counts that change every call, through both parities.
+        shared = torch.Generator(device=device).manual_seed(4000)
+        for tokens, rider in ((8, 0), (64, 1152), (8, 6912), (64, 0)):
+            for _ in range(5):
+                _check_ragged(state, size, generator, shared, tokens, rider)
     # Other dtypes travel as their bytes.
     words = torch.randn(size * 1024, device=device).view(torch.int32)
     got = cute_dsl_ll_all_to_all(state, words, torch.empty_like(words))
@@ -150,6 +157,45 @@ def _exchange_matches_nccl(rank, size, rendezvous):
     dist.all_to_all_single(expected, words)
     assert torch.equal(got, expected)
     dist.destroy_process_group()
+
+
+def _ragged_counts(size, tokens, shared, device):
+    """Counts every rank draws alike for rows of 2048 words.
+
+    They cover empty, partial, whole and past-whole rows."""
+    counts = torch.randint(0, 2200, (size, tokens), device=device, generator=shared)
+    counts[:, 0] = 0
+    counts[0, -1] = 2048
+    return counts.to(torch.int32)
+
+
+def _check_ragged(state, size, generator, shared, tokens, rider):
+    """Check one ragged gather of ``tokens`` rows of 2048 words.
+
+    ``rider`` bytes of rows ride along. Counted units match NCCL's, and the
+    rest keep 7."""
+    device = state.device
+    counts = _ragged_counts(size, tokens, shared, device)
+    words = _bytes(tokens * 8192, generator, device).view(torch.int32)
+    words[::97] = -1
+    rows = _bytes(tokens * rider, generator, device)
+    expected = _gathered_float_words(torch.cat((words.view(torch.uint8), rows)))
+    out = torch.full_like(expected, 7)
+    if rider:
+        rows_out = torch.empty((tokens, size, rider), dtype=torch.uint8, device=device)
+        cute_dsl_ll_all_gather_float_rows(
+            state, words, rows.view(tokens, rider), out, rows_out, counts
+        )
+        landed = expected[:, words.numel() * 4 :].view(size, tokens, rider)
+        assert torch.equal(rows_out, landed.transpose(0, 1))
+    else:
+        cute_dsl_ll_all_gather_floats(state, words, out.view(-1), counts)
+    got = out[:, : words.numel() * 4].view(torch.int32).view(size, tokens, 2048)
+    want = expected[:, : words.numel() * 4].view(torch.int32).view(size, tokens, 2048)
+    units = (counts.clamp(max=2048) + 3) // 4
+    sent = torch.arange(2048, device=device) // 4 < units[..., None]
+    assert torch.equal(got[sent], want[sent])
+    assert torch.all(got[~sent] == 0x07070707)
 
 
 def _gathered_float_words(payload):
@@ -194,17 +240,30 @@ def _graph_replays_fresh_inputs(rank, size, rendezvous):
         (size, rows_words.numel() + rows_in.numel()), dtype=torch.uint8, device=device
     )
     rows_out = torch.empty((8, size, 1152), dtype=torch.uint8, device=device)
+    # Ragged rows whose counts change between replays.
+    shared = torch.Generator(device=device).manual_seed(5000)
+    counts = _ragged_counts(size, 8, shared, device)
+    ragged_words = _bytes(8 * 8192, generator, device)
+    ragged_out = torch.empty(
+        (size, ragged_words.numel() + rows_in.numel()), dtype=torch.uint8, device=device
+    )
+    ragged_rows = torch.empty_like(rows_out)
     with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
         for i in range(len(payloads)):
             cute_dsl_ll_all_gather(state, gather_in[i], gather_out[i])
             cute_dsl_ll_all_to_all(state, a2a_in[i], a2a_out[i])
-            cute_dsl_ll_all_gather_floats(state, gather_in[i], float_out[i])
+            cute_dsl_ll_all_gather_floats(state, gather_in[i], float_out[i], None)
         cute_dsl_ll_all_gather_float_rows(
-            state, rows_words, rows_in.view(8, 1152), words_out, rows_out
+            state, rows_words, rows_in.view(8, 1152), words_out, rows_out, None
+        )
+        ragged_out.fill_(7)
+        cute_dsl_ll_all_gather_float_rows(
+            state, ragged_words, rows_in.view(8, 1152), ragged_out, ragged_rows, counts
         )
     for _ in range(3):
-        for tensor in gather_in + a2a_in + [rows_words, rows_in]:
+        for tensor in gather_in + a2a_in + [rows_words, rows_in, ragged_words]:
             tensor.random_(0, 256, generator=generator)
+        counts.copy_(_ragged_counts(size, 8, shared, device))
         torch.cuda.synchronize()
         dist.barrier()
         graph.replay()
@@ -223,6 +282,14 @@ def _graph_replays_fresh_inputs(rank, size, rendezvous):
         assert torch.equal(words_out[:, :4096], expected[:, :4096])
         landed = expected[:, 4096:].view(size, 8, 1152).transpose(0, 1)
         assert torch.equal(rows_out, landed)
+        expected = _gathered_float_words(torch.cat((ragged_words, rows_in)))
+        lead = ragged_words.numel()
+        got = ragged_out[:, :lead].view(torch.int32).view(size, 8, 2048)
+        want = expected[:, :lead].view(torch.int32).view(size, 8, 2048)
+        sent = torch.arange(2048, device=device) // 4 < ((counts.clamp(max=2048) + 3) // 4)[..., None]  # fmt: skip
+        assert torch.equal(got[sent], want[sent])
+        assert torch.all(got[~sent] == 0x07070707)
+        assert torch.equal(ragged_rows, expected[:, lead:].view(size, 8, 1152).transpose(0, 1))  # fmt: skip
     dist.destroy_process_group()
 
 
@@ -308,7 +375,17 @@ def _refusals(rank, size, rendezvous):
         (rows, landed[:, :, :16]),
     ):
         with pytest.raises(ValueError, match="does not serve"):
-            cute_dsl_ll_all_gather_float_rows(state, payload, bad_rows, words_out, bad_landed)  # fmt: skip
+            cute_dsl_ll_all_gather_float_rows(state, payload, bad_rows, words_out, bad_landed, None)  # fmt: skip
+    # Ragged counts are int32 [ranks, rows] that cut the words into whole units.
+    counts = torch.zeros((size, 4), dtype=torch.int32, device=device)
+    for bad_counts in (
+        counts.long(),
+        counts[:1],
+        torch.zeros((size, 3), dtype=torch.int32, device=device),
+        torch.zeros((4, size), dtype=torch.int32, device=device).t(),
+    ):
+        with pytest.raises(ValueError, match="ragged counts"):
+            cute_dsl_ll_all_gather_float_rows(state, payload, rows, words_out, landed, bad_counts)  # fmt: skip
     # A zero float cap allocates no float workspace and serves no float words.
     bytes_only = create_ll_exchange_state(
         group,
@@ -322,7 +399,7 @@ def _refusals(rank, size, rendezvous):
     assert bytes_only.serves(16, floats=False)
     assert not bytes_only.serves(16, floats=True)
     with pytest.raises(ValueError, match="does not serve"):
-        cute_dsl_ll_all_gather_floats(bytes_only, torch.zeros(4, dtype=torch.int32, device=device), torch.empty(4 * size, dtype=torch.int32, device=device))  # fmt: skip
+        cute_dsl_ll_all_gather_floats(bytes_only, torch.zeros(4, dtype=torch.int32, device=device), torch.empty(4 * size, dtype=torch.int32, device=device), None)  # fmt: skip
     # Caps differing across ranks name the one that differs.
     with pytest.raises(ValueError, match="float_cap_bytes differs"):
         create_ll_exchange_state(

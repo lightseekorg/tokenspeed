@@ -23,8 +23,9 @@
 The reference is the merge's selection compacted to each rank's owned slots.
 Every rank's rows must match bit for bit, with mandatory, signed zero, NaN,
 short and empty rows and score bands that stress the radix digits and the tie
-quota; then positions past int32 offsets, one compile across batch rows, and
-the sizes it refuses.
+quota, whole or ragged (each rank's row counted up to its last live candidate,
+the gathered scores past the counts poisoned); then positions past int32
+offsets, one compile across batch rows, and the sizes it refuses.
 """
 
 from __future__ import annotations
@@ -158,8 +159,9 @@ def _merged_then_compacted(table, virtual_blocks, positions, scores, q_len, topk
     + [(8, 7, 1, 2048, "uniform")]
     + [(8, 64, 4, 2048, band) for band in ("tied", "narrow", "single", "short")],
 )
+@pytest.mark.parametrize("ragged", [False, True])
 def test_owned_selection_is_each_ranks_share_of_the_merge(
-    degree, rows, q_len, topk, band
+    degree, rows, q_len, topk, band, ragged
 ):
     table, virtual_blocks, positions, scores = _owned_candidates(
         degree, rows, q_len, topk, seed=degree * 1000 + rows + topk
@@ -193,6 +195,14 @@ def test_owned_selection_is_each_ranks_share_of_the_merge(
     gathered[:, : rows * topk] = scores.view(degree, -1)
     gathered = gathered[:, : rows * topk].view(degree, rows, topk)
     requests = (torch.arange(rows, device="cuda") // q_len).int()
+    held = None
+    if ragged:
+        # Each rank's row holds up to its last live candidate; the scores
+        # past that never travelled, so they hold anything.
+        column = torch.arange(topk, device="cuda")
+        held = torch.where(positions >= 0, column + 1, 0).amax(-1).int()
+        held[0, 0] += 1
+        gathered[column >= held[..., None]] = 1e30
 
     for rank, (slots, counts) in enumerate(expected):
         local_slots, local_counts = dsa_select_owned_candidates(
@@ -203,6 +213,7 @@ def test_owned_selection_is_each_ranks_share_of_the_merge(
             rank=rank,
             topk=topk,
             page_size=_PAGE,
+            counts=held,
             solution="cute_dsl",
         )
 
@@ -241,6 +252,7 @@ def test_owned_selection_reads_positions_past_int32_offsets():
         rank=0,
         topk=topk,
         page_size=_PAGE,
+        counts=None,
         solution="cute_dsl",
         out=out[1 : rows + 1],
         lens_out=lens_out[1 : rows + 1],
@@ -266,6 +278,7 @@ def test_owned_selection_compiles_once_across_batch_rows():
             rank=1,
             topk=2048,
             page_size=_PAGE,
+            counts=None,
             solution="cute_dsl",
         )
 
@@ -276,9 +289,10 @@ def test_owned_selection_compiles_once_across_batch_rows():
 
 
 def test_owned_selection_refuses_gathered_scores_it_cannot_take():
-    assert dsa_select_owned_candidates_supported(
-        ranks=8, rows=64, topk=2048, rank_stride=64 * 2048 + 1152
-    )
+    for ragged in (False, True):
+        assert dsa_select_owned_candidates_supported(
+            ranks=8, rows=64, topk=2048, rank_stride=64 * 2048 + 1152, ragged=ragged
+        )
     # Such KVP decodes keep the merge.
     for ranks, topk, rank_stride in (
         # Not a power of two.
@@ -291,5 +305,5 @@ def test_owned_selection_refuses_gathered_scores_it_cannot_take():
         (8, 2048, 2047),
     ):
         assert not dsa_select_owned_candidates_supported(
-            ranks=ranks, rows=1, topk=topk, rank_stride=rank_stride
+            ranks=ranks, rows=1, topk=topk, rank_stride=rank_stride, ragged=False
         )

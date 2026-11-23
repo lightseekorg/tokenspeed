@@ -747,6 +747,7 @@ def all_gather_float_words_single(
     output: torch.Tensor,
     input: torch.Tensor,
     group: Group,
+    counts: torch.Tensor | None,
     backend: CommBackend | None = None,
 ) -> None:
     """All-gather float words (FP32, BF16 pairs, or E4M3 bytes) into ``output``.
@@ -754,10 +755,16 @@ def all_gather_float_words_single(
     As :func:`all_gather_single`, except that a NaN word may come back with
     other NaN bits, which lets a prepared one-hop exchange send the words as
     themselves.
+
+    ``counts``, int32 ``[ranks, rows]`` and equal on every rank, cuts
+    ``input`` into ``rows`` equal rows of whole 16-byte units and promises
+    only rank ``r``'s first ``counts[r][t]`` 4-byte words of row ``t``: the
+    rest of its landing is unspecified, so a backend may send less. ``None``
+    gathers every word.
     """
     if backend is None:
         backend = get_global_backend()
-    backend.all_gather_float_words_single(output, input, group)
+    backend.all_gather_float_words_single(output, input, group, counts)
 
 
 def all_gather_float_words_with_rows(
@@ -766,6 +773,7 @@ def all_gather_float_words_with_rows(
     input: torch.Tensor,
     rows: torch.Tensor,
     group: Group,
+    counts: torch.Tensor | None,
     backend: CommBackend | None = None,
 ) -> None:
     """All-gather float words, then rows that land token-major.
@@ -783,11 +791,15 @@ def all_gather_float_words_with_rows(
             this rank's words; a backend may write ``rows`` into the rest.
         rows: uint8 ``[rows, width]`` float words of this rank.
         group: Global ranks of the gather.
+        counts: ``None``, or ragged rows of the first ``lead`` bytes, as for
+            :func:`all_gather_float_words_single`.
         backend: Backend to run it, or ``None`` for the global backend.
     """
     if backend is None:
         backend = get_global_backend()
-    backend.all_gather_float_words_with_rows(output, rows_output, input, rows, group)
+    backend.all_gather_float_words_with_rows(
+        output, rows_output, input, rows, group, counts
+    )
 
 
 def all_gather_single_async(

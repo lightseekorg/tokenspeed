@@ -365,6 +365,7 @@ def _worker(rank, degree, columns, rendezvous):
                 causal,
                 placement=sharded,
                 page_size=_PAGE,
+                owner_lengths=False,
             )
             assert metadata.pages is not None
             assert metadata.pages.kernel == "deep_gemm_dsa_index_candidates"
@@ -440,6 +441,7 @@ def _worker(rank, degree, columns, rendezvous):
                 causal,
                 placement=sharded,
                 page_size=_PAGE,
+                owner_lengths=False,
             )
             return [
                 select_dsa_topk(
@@ -600,6 +602,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                 causal,
                 placement=sharded,
                 page_size=_PAGE,
+                owner_lengths=False,
                 columns=columns,
             )
             assert metadata.columns == min(columns, width)

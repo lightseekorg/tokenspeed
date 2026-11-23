@@ -268,6 +268,12 @@ words is armed, then re-arms it. Its own call count and parity slots order its
 calls as described earlier, and its workspace holds
 `2 * ranks * float_cap_bytes`; a `float_cap_bytes` of 0 allocates none. A
 gather of 256 KiB per rank or more runs on every SM, a smaller one on 64 CTAs.
+Given `counts`, int32 `[ranks, rows]` and equal on every rank, its words are
+that many equal rows of whole units, and a rank sends, and every rank polls,
+only the units holding its row `t`'s first `counts[rank][t]` words: the others
+leave no rank, their slots stay armed, and their landing keeps what it held.
+The owned decode top-k cuts every rank's score rows at that rank's local length
+this way.
 `AutoBackend.all_gather_float_words_single` takes it where it serves the size;
 the owned decode top-k gathers its scores and query rider through it, so the
 KVP decode prepares it only for DSA models. On 8 GB300s over two nodes a

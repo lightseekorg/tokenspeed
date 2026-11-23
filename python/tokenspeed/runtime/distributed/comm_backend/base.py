@@ -102,12 +102,17 @@ class CommBackend(ABC):
         return False
 
     def all_gather_float_words_single(
-        self, output: torch.Tensor, input: torch.Tensor, group: Group
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        group: Group,
+        counts: torch.Tensor | None,
     ) -> None:
         """Run ``all_gather_single`` over float words.
 
         The words are FP32, BF16 pairs, or E4M3 bytes; a NaN word may come
-        back with other NaN bits.
+        back with other NaN bits. Every word lands, ``counts`` (ragged rows,
+        see ``comm_ops``) or not.
         """
         self.all_gather_single(output, input, group)
 
@@ -118,6 +123,7 @@ class CommBackend(ABC):
         input: torch.Tensor,
         rows: torch.Tensor,
         group: Group,
+        counts: torch.Tensor | None,
     ) -> None:
         """Float-gather ``input``'s words and ``rows``, the rows token-major.
 
@@ -129,7 +135,8 @@ class CommBackend(ABC):
         """
         lead = input.numel() - rows.numel()
         input[lead:].view(rows.shape).copy_(rows)
-        self.all_gather_float_words_single(output, input, group)
+        # Every word lands: the words past ``counts`` as well.
+        self.all_gather_float_words_single(output, input, group, None)
         landed = output[:, lead:].view(output.shape[0], *rows.shape)
         dest = rows_output
         if lead % 8 == 0 and output.shape[1] % 8 == 0 and rows.shape[1] % 8 == 0:

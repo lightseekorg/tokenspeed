@@ -630,6 +630,7 @@ class DSABackend(PagedAttentionBackend):
             rows=1,
             topk=self.index_topk,
             rank_stride=self.index_topk,
+            ragged=False,
         )
         self._log_sparse_leaves()
         self._reserve_trtllm_sparse_buffers()

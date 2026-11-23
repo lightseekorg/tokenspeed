@@ -44,6 +44,12 @@ timeout traps, as a hung NCCL kernel would end the group.
 A float gather can send rows as well: the payload's units from ``lead`` on
 are read from a second tensor, and every rank's row ``t`` lands beside the
 other ranks' in a second output, token-major.
+
+A float gather's units before ``lead`` can be ragged rows: equal rows of
+which every rank sends, and every rank receives, only the units holding a
+rank's first ``counts[rank][row]`` words, the counts every rank holds alike.
+Units past them are neither sent nor polled, so their slots stay armed and
+their landing keeps what it held.
 """
 
 from __future__ import annotations
@@ -193,6 +199,23 @@ def _load_count(ctrl, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _load_word(address, *, loc=None, ip=None):
+    """The int32 at ``address``, written before this kernel began."""
+    value = llvm.inline_asm(
+        T.i32(),
+        [address.ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.b32 $0, [$1];",
+        "=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(value)
+
+
+@dsl_user_op
 def _finish(ctrl, grid, count, *, loc=None, ip=None):
     """Count this CTA in; the last one resets the ticket and publishes ``count``."""
     code = (
@@ -210,7 +233,13 @@ class LLExchange:
     """One call: push this rank's units, then receive every rank's."""
 
     def __init__(
-        self, ranks: int, gather: bool, multicast: bool, floats: bool, rows: bool
+        self,
+        ranks: int,
+        gather: bool,
+        multicast: bool,
+        floats: bool,
+        rows: bool,
+        ragged: bool,
     ):
         self.ranks = ranks
         self.gather = gather
@@ -220,10 +249,14 @@ class LLExchange:
         # A gather's units from ``lead`` on are rows of ``row_units`` read from
         # ``rows_src`` and landed token-major in ``rows_out``.
         self.rows = rows
+        # A gather's units before ``lead`` are ``lead_rows`` rows of
+        # ``lead_row_units``; rank s sends those holding the first
+        # ``counts[s][row]`` 4-byte words of each (``counts`` int32).
+        self.ragged = ragged
         self.slot = UNIT if floats else 2 * UNIT
 
     @cute.jit
-    def __call__(self, src: Int64, out: Int64, peers: cute.Tensor, ctrl: Int64, units: Int32, cap: Int32, rank: Int32, grid: Int32, multicast: Int64, timeout: Int64, rows_src: Int64, rows_out: Int64, lead: Int32, row_units: Int32, stream: cuda.CUstream):  # fmt: skip
+    def __call__(self, src: Int64, out: Int64, peers: cute.Tensor, ctrl: Int64, units: Int32, cap: Int32, rank: Int32, grid: Int32, multicast: Int64, timeout: Int64, rows_src: Int64, rows_out: Int64, lead: Int32, row_units: Int32, counts: Int64, lead_rows: Int32, lead_row_units: Int32, stream: cuda.CUstream):  # fmt: skip
         self.kernel(
             src,
             out,
@@ -239,12 +272,15 @@ class LLExchange:
             rows_out,
             lead,
             row_units,
+            counts,
+            lead_rows,
+            lead_row_units,
         ).launch(  # fmt: skip
             grid=(grid, 1, 1), block=(THREADS, 1, 1), stream=stream
         )
 
     @cute.kernel
-    def kernel(self, src: Int64, out: Int64, peers: cute.Tensor, ctrl: Int64, units: Int32, cap: Int32, rank: Int32, grid: Int32, multicast: Int64, timeout: Int64, rows_src: Int64, rows_out: Int64, lead: Int32, row_units: Int32):  # fmt: skip
+    def kernel(self, src: Int64, out: Int64, peers: cute.Tensor, ctrl: Int64, units: Int32, cap: Int32, rank: Int32, grid: Int32, multicast: Int64, timeout: Int64, rows_src: Int64, rows_out: Int64, lead: Int32, row_units: Int32, counts: Int64, lead_rows: Int32, lead_row_units: Int32):  # fmt: skip
         """Push this rank's units for the call's parity, then poll every rank's."""
         tid, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
@@ -260,8 +296,9 @@ class LLExchange:
         i = start
         if cutlass.const_expr(self.multicast):
             while i < Int64(units):
-                source = self.source(src, rows_src, lead, i)
-                self.push(source, multicast + (sender_row + i) * self.slot, epoch)
+                if self.live(counts, rank, i, lead, lead_rows, lead_row_units):
+                    source = self.source(src, rows_src, lead, i)
+                    self.push(source, multicast + (sender_row + i) * self.slot, epoch)
                 i = i + stride
         else:
             while i < total:
@@ -270,7 +307,8 @@ class LLExchange:
                 source = src + i * UNIT
                 if cutlass.const_expr(self.gather):
                     source = self.source(src, rows_src, lead, j)
-                self.push(source, peers[Int32(d)] + (sender_row + j) * self.slot, epoch)  # fmt: skip
+                if self.live(counts, rank, j, lead, lead_rows, lead_row_units):
+                    self.push(source, peers[Int32(d)] + (sender_row + j) * self.slot, epoch)  # fmt: skip
                 i = i + stride
         # Receive: unit j of rank s from this rank's slot [parity][s][j].
         mine = peers[rank]
@@ -289,14 +327,31 @@ class LLExchange:
                     c = k - t * Int64(row_units)
                     row = t * self.ranks + s
                     dest = rows_out + (row * Int64(row_units) + c) * UNIT
-            if cutlass.const_expr(self.floats):
-                _poll_float_unit(slot, dest, deadline)
-            else:
-                _poll_unit(slot, dest, epoch, deadline)
+            if self.live(counts, Int32(s), j, lead, lead_rows, lead_row_units):
+                if cutlass.const_expr(self.floats):
+                    _poll_float_unit(slot, dest, deadline)
+                else:
+                    _poll_unit(slot, dest, epoch, deadline)
             i = i + stride
         cute.arch.sync_threads()
         if tid == 0:
             _finish(ctrl, Uint32(grid), count)
+
+    @cute.jit
+    def live(self, counts: Int64, sender: Int32, j: Int64, lead: Int32, lead_rows: Int32, lead_row_units: Int32) -> cutlass.Boolean:  # fmt: skip
+        """Whether ``sender``'s unit ``j`` travels.
+
+        Every unit does, but in ragged rows only those holding the row's
+        counted words."""
+        travels = cutlass.Boolean(True)
+        if cutlass.const_expr(self.ragged):
+            if j < Int64(lead):
+                t = j // Int64(lead_row_units)
+                c = j - t * Int64(lead_row_units)
+                at = counts + (Int64(sender) * Int64(lead_rows) + t) * 4
+                if c * 4 >= Int64(_load_word(at)):
+                    travels = cutlass.Boolean(False)
+        return travels
 
     @cute.jit
     def source(self, src: Int64, rows_src: Int64, lead: Int32, j: Int64) -> Int64:
@@ -316,13 +371,13 @@ class LLExchange:
 
 
 @functools.cache
-def _compiled(ranks: int, gather: bool, multicast: bool, floats: bool, rows: bool, device_index: int):  # fmt: skip
+def _compiled(ranks: int, gather: bool, multicast: bool, floats: bool, rows: bool, ragged: bool, device_index: int):  # fmt: skip
     with torch.cuda.device(device_index):
         peers = make_fake_compact_tensor(cutlass.Int64, (ranks,), assumed_align=8)
         args = (Int64(0), Int64(0), peers, Int64(0), Int32(1), Int32(1), Int32(0))
         args += (Int32(1), Int64(0), Int64(1), Int64(0), Int64(0), Int32(1), Int32(1))
-        args += (make_fake_stream(),)
-        exchange = LLExchange(ranks, gather, multicast, floats, rows)
+        args += (Int64(0), Int32(1), Int32(1), make_fake_stream())
+        exchange = LLExchange(ranks, gather, multicast, floats, rows, ragged)
         return cute.compile(exchange, *args)
 
 
@@ -364,7 +419,13 @@ class LLExchangeState:
             self.sms = torch.cuda.get_device_properties(device).multi_processor_count
             for gather in (True, False):
                 _compiled(
-                    self.ranks, gather, gather and multicast, False, False, device.index
+                    self.ranks,
+                    gather,
+                    gather and multicast,
+                    False,
+                    False,
+                    False,
+                    device.index,
                 )
             # A float cap's slots start armed with the sentinel.
             self.float_workspace: torch.Tensor | None = None
@@ -382,7 +443,16 @@ class LLExchangeState:
                     self.float_multicast_ptr = int(self.float_handle.multicast_ptr)
                 self.float_ctrl = torch.zeros(2, dtype=torch.int64, device=device)
                 for rows in (False, True):
-                    _compiled(self.ranks, True, multicast, True, rows, device.index)
+                    for ragged in (False, True):
+                        _compiled(
+                            self.ranks,
+                            True,
+                            multicast,
+                            True,
+                            rows,
+                            ragged,
+                            device.index,
+                        )
             torch.cuda.synchronize(device)
         # Every rank's workspaces are set before any peer stores into them.
         dist.barrier(group=group)
@@ -410,14 +480,23 @@ class LLExchangeState:
         return 0 < payload_bytes <= cap and payload_bytes % UNIT == 0
 
     def launch(
-        self, src: torch.Tensor, out: torch.Tensor, *, gather: bool, floats: bool
+        self,
+        src: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        gather: bool,
+        floats: bool,
+        counts: torch.Tensor | None,
     ) -> None:
         """Run one call; the public entries validate the tensors first.
 
-        ``floats`` (gathers only) sends float words as themselves.
+        ``floats`` (gathers only) sends float words as themselves. ``counts``
+        (float gathers only), int32 ``[ranks, rows]``, makes the payload
+        ragged rows: rank ``r`` sends its row ``t``'s first ``counts[r][t]``
+        words.
         """
         payload = src.numel() * src.element_size() // (1 if gather else self.ranks)
-        self._run(src, out, None, None, payload, gather=gather, floats=floats)
+        self._run(src, out, None, None, counts, payload, gather=gather, floats=floats)
 
     def launch_rows(
         self,
@@ -425,15 +504,17 @@ class LLExchangeState:
         rows: torch.Tensor,
         out: torch.Tensor,
         rows_out: torch.Tensor,
+        counts: torch.Tensor | None,
     ) -> None:
         """Run one float gather of ``src``'s words, then ``rows``' rows.
 
         Every rank's ``src`` words land at the front of its chunk of ``out``,
         whose chunks are as wide as the whole payload, and its rows at
-        ``rows_out[row][rank]``; the public entry validates the tensors first.
+        ``rows_out[row][rank]``; ``counts`` makes ``src`` ragged rows as for
+        :meth:`launch`. The public entry validates the tensors first.
         """
         payload = src.numel() * src.element_size() + rows.numel()
-        self._run(src, out, rows, rows_out, payload, gather=True, floats=True)
+        self._run(src, out, rows, rows_out, counts, payload, gather=True, floats=True)
 
     def _run(
         self,
@@ -441,6 +522,7 @@ class LLExchangeState:
         out: torch.Tensor,
         rows: torch.Tensor | None,
         rows_out: torch.Tensor | None,
+        counts: torch.Tensor | None,
         payload: int,
         *,
         gather: bool,
@@ -460,8 +542,18 @@ class LLExchangeState:
             lead = src.numel() * src.element_size() // UNIT
             row_units = rows.shape[1] // UNIT
             rows_src, rows_dst = rows.data_ptr(), rows_out.data_ptr()
+        counts_ptr, lead_rows, lead_row_units = 0, 1, 1
+        if counts is not None:
+            counts_ptr, lead_rows = counts.data_ptr(), counts.shape[1]
+            lead_row_units = lead // lead_rows
         exchange = _compiled(
-            self.ranks, gather, multicast, floats, rows is not None, self.device.index
+            self.ranks,
+            gather,
+            multicast,
+            floats,
+            rows is not None,
+            counts is not None,
+            self.device.index,
         )
         exchange(
             Int64(src.data_ptr()),
@@ -478,6 +570,9 @@ class LLExchangeState:
             Int64(rows_dst),
             Int32(lead),
             Int32(row_units),
+            Int64(counts_ptr),
+            Int32(lead_rows),
+            Int32(lead_row_units),
             stream,
         )
 
