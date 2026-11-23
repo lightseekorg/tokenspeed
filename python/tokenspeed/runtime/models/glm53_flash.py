@@ -58,6 +58,7 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
+from tokenspeed.runtime.layers.attention.dcp.indexer import QueryRider
 from tokenspeed.runtime.layers.attention.mm_encoder_attention import VisionAttention
 from tokenspeed.runtime.layers.layernorm import FusedRMSNorm, LayerNorm, RMSNorm
 from tokenspeed.runtime.layers.linear import (
@@ -1126,7 +1127,7 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         num_tokens: int,
         num_decode_tokens: int,
         topk: int,
-        query_rider: torch.Tensor | None = None,
+        query_rider: QueryRider | None = None,
         rider_ready: Callable[[], None] | None = None,
     ) -> GlmDsaDecodeTopK:
         del topk

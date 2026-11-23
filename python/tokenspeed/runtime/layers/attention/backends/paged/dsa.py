@@ -89,8 +89,8 @@ from tokenspeed.runtime.layers.attention.dcp.comm import (
     gather_query_heads,
     gather_query_heads_padded,
     gather_query_heads_rank_major,
-    token_major_query_heads,
 )
+from tokenspeed.runtime.layers.attention.dcp.indexer import QueryRider
 from tokenspeed.runtime.layers.attention.dcp.placement import (
     CachePlacement,
     compact_owned_cache_slots,
@@ -1101,39 +1101,61 @@ class DSABackend(PagedAttentionBackend):
             )
         )
 
-    def dcp_decode_query_rider(self, layer, q: torch.Tensor) -> torch.Tensor | None:
+    def dcp_decode_query_rider(self, layer, q: torch.Tensor) -> QueryRider | None:
         """This rank's decode query heads as the bytes an owned top-k's
         score gather can carry (``select_owned_dsa_topk``), when the sparse
         decode of ``q`` over that top-k gathers the group's heads:
         ``forward_sparse_decode`` then reads every rank's heads where that
         gather lands them (``gathered_query``) instead of gathering them
-        itself. None otherwise. Decided from host sizes and boot
-        configuration, the same on every rank."""
+        itself, rank-major for the records core and token-major otherwise.
+        None otherwise. Decided from host sizes and boot configuration, the
+        same on every rank."""
         if not self.takes_owned_decode_topk(layer):
             return None
         heads = self._query_heads(q, layer)
         if self._query_holds_every_head(heads):
             return None
         q_view = self._decode_query_view(q, layer, heads)
-        return q_view.reshape(q.shape[0], -1).contiguous().view(torch.uint8)
+        records = self._takes_dcp_records_decode(
+            tokens=q.shape[0],
+            heads=heads,
+            topk=self.index_topk,
+            q_dtype=q_view.dtype,
+            kv_dtype=self.data_type,
+        )
+        rows = q_view.reshape(q.shape[0], -1).contiguous().view(torch.uint8)
+        return QueryRider(rows=rows, token_major=not records)
 
-    def _rank_major_query(
-        self, gathered_query: torch.Tensor, q_view: torch.Tensor
+    def _gathered_query(
+        self, gathered_query: QueryRider, q_view: torch.Tensor, *, token_major: bool
     ) -> torch.Tensor:
         """Every rank's ``q_view`` heads, from the owned top-k's gather.
 
         ``gathered_query`` holds every rank's :meth:`dcp_decode_query_rider`
-        rows, uint8 ``[ranks, tokens, bytes]``; the result is ``[ranks,
-        tokens, heads, dim]``.
+        rows, which must be laid out as ``token_major`` asks: the result is
+        ``[tokens, ranks * heads, dim]`` token-major and ``[ranks, tokens,
+        heads, dim]`` otherwise.
         """
         tokens, heads, dim = q_view.shape
+        ranks = len(self.kvp_group)
         row_bytes = heads * dim * q_view.element_size()
-        if gathered_query.shape != (len(self.kvp_group), tokens, row_bytes):
+        shape = (
+            (tokens, ranks, row_bytes) if token_major else (ranks, tokens, row_bytes)
+        )
+        if (
+            gathered_query.token_major != token_major
+            or gathered_query.rows.shape != shape
+        ):
             raise ValueError(
-                f"gathered query {tuple(gathered_query.shape)} does not "
-                f"hold {len(self.kvp_group)} ranks' {tuple(q_view.shape)} heads"
+                f"gathered query {tuple(gathered_query.rows.shape)} "
+                f"(token-major: {gathered_query.token_major}) does not hold "
+                f"{ranks} ranks' {tuple(q_view.shape)} heads as this decode "
+                "reads them"
             )
-        return gathered_query.view(q_view.dtype).view(-1, tokens, heads, dim)
+        landed = gathered_query.rows.view(q_view.dtype)
+        if token_major:
+            return landed.view(tokens, ranks * heads, dim)
+        return landed.view(ranks, tokens, heads, dim)
 
     def _decode_query_view(self, q: torch.Tensor, layer, heads: int) -> torch.Tensor:
         """``q`` as the sparse decode cores read it: ``[rows, heads,
@@ -2049,7 +2071,7 @@ class DSABackend(PagedAttentionBackend):
         topk_indices: torch.Tensor | None = None,
         topk_lens: torch.Tensor | None = None,
         topk_owned: bool = False,
-        gathered_query: torch.Tensor | None = None,
+        gathered_query: QueryRider | None = None,
         value_projection: ValueProjection | None = None,
         **kwargs,
     ) -> torch.Tensor:
@@ -2595,7 +2617,7 @@ class DSABackend(PagedAttentionBackend):
         topk_indices: torch.Tensor,
         topk_lens: torch.Tensor | None,
         topk_owned: bool = False,
-        gathered_query: torch.Tensor | None = None,
+        gathered_query: QueryRider | None = None,
         value_projection: ValueProjection | None = None,
     ) -> torch.Tensor:
         """Sparse decode over ``topk_indices``: the whole selection as
@@ -2609,8 +2631,8 @@ class DSABackend(PagedAttentionBackend):
         decode.
 
         ``gathered_query`` is every rank's ``q`` as the owned top-k's score
-        gather landed it, uint8 ``[ranks, rows, bytes]``: the rider
-        :meth:`dcp_decode_query_rider` gave for ``q``.
+        gather landed it: the rider :meth:`dcp_decode_query_rider` gave for
+        ``q``.
         """
         if topk_owned and (len(self.kvp_group) == 1 or topk_lens is None):
             raise ValueError(
@@ -2787,11 +2809,8 @@ class DSABackend(PagedAttentionBackend):
                     out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
                 )
             if gathered_query is not None:
-                # Every rank's heads, from the owned top-k's score gather.
-                q_view = token_major_query_heads(
-                    self._rank_major_query(gathered_query, q_view),
-                    heads * len(self.kvp_group),
-                )
+                # Every rank's heads, landed token-major by the score gather.
+                q_view = self._gathered_query(gathered_query, q_view, token_major=True)
             elif not keep_all_heads:
                 q_view = gather_query_heads(q_view, self.kvp_group)
         out = dsa_decode(
@@ -2848,7 +2867,7 @@ class DSABackend(PagedAttentionBackend):
         topk_slots: torch.Tensor,
         topk_lens: torch.Tensor,
         q_len_per_req: int,
-        gathered_query: torch.Tensor | None,
+        gathered_query: QueryRider | None,
     ) -> torch.Tensor:
         """The head-sharded KVP decode as :meth:`_forward_dcp_records_prefill`
         runs the prefill, bit for bit as ``dsa_decode`` plus
@@ -2857,7 +2876,7 @@ class DSABackend(PagedAttentionBackend):
         if gathered_query is None:
             q = gather_query_heads_rank_major(q_view, self.kvp_group)
         else:
-            q = self._rank_major_query(gathered_query, q_view)
+            q = self._gathered_query(gathered_query, q_view, token_major=False)
         # The records lead the workspace, where an exchange that pulls in
         # place reads them.
         workspace_bytes = dsa_decode_dcp_records_workspace_bytes(

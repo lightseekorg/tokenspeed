@@ -66,6 +66,7 @@ from tokenspeed.runtime.layers.attention.backends.paged.dsa import HistoryPrefil
 from tokenspeed.runtime.layers.attention.dcp.comm import ValueProjection
 from tokenspeed.runtime.layers.attention.dcp.indexer import (
     DCPIndexMetadata,
+    QueryRider,
     build_dcp_index_metadata,
     owned_dsa_topk_fits,
     select_dsa_topk,
@@ -210,9 +211,9 @@ class GlmDsaDecodeTopK:
     # placement. ``topk_indices`` then holds this rank's local cache slots,
     # its share first, and ``topk_lens`` their counts.
     owned_placement: Any = None
-    # Every rank's decode query rows, uint8 [ranks, rows, bytes], carried by
-    # the selecting layer's score gather; only that layer's core reads them.
-    gathered_query: torch.Tensor | None = None
+    # Every rank's decode query rows, carried by the selecting layer's score
+    # gather; only that layer's core reads them.
+    gathered_query: QueryRider | None = None
 
 
 @dataclass(frozen=True)
@@ -641,7 +642,7 @@ class GlmDsaSparseAttentionMixin:
         ctx: ForwardContext,
         *,
         logical_num_tokens: int | None = None,
-        query_rider: torch.Tensor | None = None,
+        query_rider: QueryRider | None = None,
         rider_ready: Callable[[], None] | None = None,
     ) -> GlmDsaDecodeTopK | None:
         """The decode rows' top-k. ``query_rider`` (the backend's
@@ -706,7 +707,7 @@ class GlmDsaSparseAttentionMixin:
         num_tokens: int,
         num_decode_tokens: int,
         topk: int,
-        query_rider: torch.Tensor | None = None,
+        query_rider: QueryRider | None = None,
         rider_ready: Callable[[], None] | None = None,
     ) -> GlmDsaDecodeTopK:
         quantized = indexer_output.quantized_query
@@ -817,7 +818,9 @@ class GlmDsaSparseAttentionMixin:
                     dcp_index,
                     page_size=page_size,
                     topk=topk,
-                    rider_bytes=0 if query_rider is None else query_rider.numel(),
+                    rider_bytes=(
+                        0 if query_rider is None else query_rider.rows.numel()
+                    ),
                 )
             ):
                 _, _, gathered_query = select_owned_dsa_topk(
@@ -1940,7 +1943,7 @@ class GlmDsaSparseAttentionMixin:
         topk_lens: torch.Tensor | None = None,
         output_gate: torch.Tensor | None = None,
         topk_owned: bool = False,
-        gathered_query: torch.Tensor | None = None,
+        gathered_query: QueryRider | None = None,
     ) -> torch.Tensor:
         # Backends that neither take an owned top-k nor project decode values
         # keep their signature.

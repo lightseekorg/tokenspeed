@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.dcp.cache import (
         HistoryGatherWorkspace,
     )
+    from tokenspeed.runtime.layers.attention.dcp.indexer import QueryRider
     from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.paged_attention import PagedAttention
@@ -299,10 +300,10 @@ class CachePoolBinding:
 
     def dcp_decode_query_rider(
         self, layer: PagedAttention, q: torch.Tensor
-    ) -> torch.Tensor | None:
+    ) -> QueryRider | None:
         """Bytes of ``q`` for an owned decode top-k's score gather to carry
-        to ``layer``'s sparse decode (``gathered_query``), or None where
-        that decode gathers its query itself."""
+        to ``layer``'s sparse decode (``gathered_query``), landed as that
+        decode reads them, or None where it gathers its query itself."""
         return None
 
     def reads_fp8_kv_scales(self, layer: PagedAttention) -> bool:

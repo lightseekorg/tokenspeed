@@ -32,12 +32,15 @@ local slots, for a BF16 index query and, where a candidate scorer takes
 one, an FP8 query with its scales. Rows compare as sets: a scorer's
 candidate order is unspecified, and the gfx950 one's follows its atomics.
 The ranks' counts must add up to the selection's. Rider bytes riding the
-score gather (as a records decode's query rides it) must leave the selection as it was and land as an
-all-gather of every rank's rider lands. A forward's captured metadata build
-and owned selection with its rider, replayed after the lengths, the table
-and the rider change in place, must select what the eager merge selects
-for the new batch and gather the new riders. All of it holds again on CDNA4
-with the score gather pulling its input from an Iris pull exchange.
+score gather (as a decode's query rides it) must leave the selection as it
+was and land as an all-gather of every rank's rider lands, rank-major or
+token-major as the rider asks. A forward's captured metadata build and owned
+selection with its token-major rider, replayed after the lengths, the table
+and the rider change in place, must select what the eager merge selects for
+the new batch and gather the new riders. All of it holds again with the
+SM100 or SM103 one-hop exchange prepared, which reads a token-major rider
+where it lies, and on CDNA4 with the score gather pulling its input from an
+Iris pull exchange.
 """
 
 import sys
@@ -203,7 +206,7 @@ def _assert_same_rows(slots: torch.Tensor, expected: torch.Tensor) -> None:
     )
 
 
-def _worker(rank, degree, rendezvous, pull_exchange):
+def _worker(rank, degree, rendezvous, exchange_kind):
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
     # Runtime imports may initialize CUDA, so select the rank's device first.
@@ -211,10 +214,12 @@ def _worker(rank, degree, rendezvous, pull_exchange):
 
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+    from tokenspeed.runtime.distributed.comm_ops import prepare_small_exchange
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
     from tokenspeed.runtime.layers.attention.dcp.indexer import (
+        QueryRider,
         build_dcp_index_metadata,
         owned_dsa_topk_fits,
         select_dsa_topk,
@@ -244,7 +249,14 @@ def _worker(rank, degree, rendezvous, pull_exchange):
         backend.configure(use_pynccl=False)
         set_global_backend(backend)
         exchange = None
-        if pull_exchange:
+        if exchange_kind == "ll":
+            from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
+
+            gather_fabric_map()
+            # Room for bs 16's scores and rider in one float gather.
+            cap = 16 * _Q_LEN * (_TOPK * 4 + _RIDER)
+            assert prepare_small_exchange(group, 1 << 16, cap, 60_000_000_000)
+        if exchange_kind == "pull":
             # The score gather then pulls its input where the scorer wrote it.
             from tokenspeed_kernel.ops.communication._iris import (
                 IrisGroup,
@@ -317,10 +329,10 @@ def _worker(rank, degree, rendezvous, pull_exchange):
             pattern = torch.arange(rows * _RIDER, device=device) * (2 * rank + 3)
             return pattern.to(torch.uint8).view(rows, _RIDER)
 
-        def gathered_riders(rider):
+        def gathered_riders(rider, token_major):
             riders = rider.new_empty((degree, *rider.shape))
             dist.all_gather_into_tensor(riders, rider)
-            return riders
+            return riders.transpose(0, 1) if token_major else riders
 
         for bs in (1, 16):
             # Every rank derives the same batch from the seed.
@@ -380,37 +392,41 @@ def _worker(rank, degree, rendezvous, pull_exchange):
                 torch.testing.assert_close(total, lens, rtol=0, atol=0)
 
                 # Bytes riding the score gather land as an all-gather would
-                # land them, and leave the selection as it was, even while
-                # another stream still writes them until the selection waits.
+                # land them, rank-major or token-major, and leave the
+                # selection as it was, even while another stream still writes
+                # them until the selection waits.
                 rider = rider_of(rows)
-                late = torch.zeros_like(rider)
-                producer = torch.cuda.Stream()
-                producer.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(producer):
-                    torch.cuda._sleep(1 << 24)
-                    late.copy_(rider)
-                waits = []
+                for token_major in (False, True):
+                    late = torch.zeros_like(rider)
+                    producer = torch.cuda.Stream()
+                    producer.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(producer):
+                        torch.cuda._sleep(1 << 24)
+                        late.copy_(rider)
+                    waits = []
 
-                def rider_ready():
-                    waits.append(producer)
-                    torch.cuda.current_stream().wait_stream(producer)
+                    def rider_ready():
+                        waits.append(producer)
+                        torch.cuda.current_stream().wait_stream(producer)
 
-                ridden, ridden_counts, gathered = select_owned_dsa_topk(
-                    query,
-                    weights,
-                    plane,
-                    metadata=metadata,
-                    q_scales=scales,
-                    rider=late,
-                    rider_ready=rider_ready,
-                    out=torch.empty_like(out),
-                    lens_out=torch.empty_like(lens_out),
-                    **kwargs,
-                )
-                assert waits == [producer]
-                _assert_same_rows(ridden, expected)
-                torch.testing.assert_close(ridden_counts, counts, rtol=0, atol=0)
-                assert torch.equal(gathered, gathered_riders(rider))
+                    ridden, ridden_counts, gathered = select_owned_dsa_topk(
+                        query,
+                        weights,
+                        plane,
+                        metadata=metadata,
+                        q_scales=scales,
+                        rider=QueryRider(rows=late, token_major=token_major),
+                        rider_ready=rider_ready,
+                        out=torch.empty_like(out),
+                        lens_out=torch.empty_like(lens_out),
+                        **kwargs,
+                    )
+                    assert waits == [producer]
+                    _assert_same_rows(ridden, expected)
+                    torch.testing.assert_close(ridden_counts, counts, rtol=0, atol=0)
+                    assert gathered.token_major == token_major
+                    landed = gathered_riders(rider, token_major)
+                    assert torch.equal(gathered.rows, landed)
 
         # Capture a forward's build and owned selection at bs 16, as a
         # decode graph holds them, its rider riding along, and replay it
@@ -427,12 +443,12 @@ def _worker(rank, degree, rendezvous, pull_exchange):
                 plane,
                 metadata=metadata_of(query, weights, plane, table, seq_lens, placement),
                 q_scales=scales,
-                rider=rider,
+                rider=QueryRider(rows=rider, token_major=True),
                 rider_ready=None,
                 out=out,
                 lens_out=lens_out,
                 **kwargs,
-            )[2]
+            )[2].rows
 
         for _ in range(2):
             step()
@@ -460,7 +476,7 @@ def _worker(rank, degree, rendezvous, pull_exchange):
             )
             _assert_same_rows(out, expected)
             torch.testing.assert_close(lens_out, expected_counts, rtol=0, atol=0)
-            assert torch.equal(gathered, gathered_riders(rider))
+            assert torch.equal(gathered, gathered_riders(rider, True))
         graph.reset()
         graph = None
         torch.cuda.synchronize()
@@ -474,20 +490,27 @@ def _worker(rank, degree, rendezvous, pull_exchange):
         dist.destroy_process_group()
 
 
-# NCCL at two and four ranks, the pull exchange at two and at K3.1's eight.
+# NCCL and the one-hop exchange at two and four ranks, the pull exchange at
+# two and at K3.1's eight.
 @pytest.mark.parametrize(
-    "degree,pull_exchange", [(2, False), (4, False), (2, True), (8, True)]
+    "degree,exchange_kind",
+    [(2, "nccl"), (4, "nccl"), (2, "ll"), (4, "ll"), (2, "pull"), (8, "pull")],
 )
 def test_owned_decode_topk_is_each_ranks_share_of_the_merge(
-    tmp_path, degree, pull_exchange
+    tmp_path, degree, exchange_kind
 ):
     from tokenspeed_kernel.platform import ArchVersion, current_platform
 
     if not torch.cuda.is_available() or torch.cuda.device_count() < degree:
         pytest.skip(f"requires {degree} GPUs")
     platform = current_platform()
-    if pull_exchange and not platform.is_cdna4:
+    if exchange_kind == "pull" and not platform.is_cdna4:
         pytest.skip("Iris pull exchanges run on CDNA4")
+    if exchange_kind == "ll" and not (
+        platform.is_nvidia
+        and ArchVersion(10, 0) <= platform.arch_version <= ArchVersion(10, 3)
+    ):
+        pytest.skip("the one-hop exchange runs on SM100 and SM103")
     if not platform.is_cdna4 and not (
         platform.is_nvidia
         and ArchVersion(10, 0) <= platform.arch_version <= ArchVersion(10, 3)
@@ -495,7 +518,7 @@ def test_owned_decode_topk_is_each_ranks_share_of_the_merge(
         pytest.skip("the owned selection runs on CDNA4, SM100, and SM103")
     mp.spawn(
         _worker,
-        args=(degree, f"file://{tmp_path / 'rendezvous'}", pull_exchange),
+        args=(degree, f"file://{tmp_path / 'rendezvous'}", exchange_kind),
         nprocs=degree,
         join=True,
     )

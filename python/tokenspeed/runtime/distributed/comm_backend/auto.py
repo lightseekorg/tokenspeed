@@ -793,6 +793,47 @@ class AutoBackend(CommBackend):
         if target is not output:
             output.copy_(target)
 
+    def all_gather_float_words_with_rows(
+        self,
+        output: torch.Tensor,
+        rows_output: torch.Tensor,
+        input: torch.Tensor,
+        rows: torch.Tensor,
+        group: Group,
+    ) -> None:
+        # The prepared exchange reads the rows where they lie when it serves
+        # the sizes, which every rank shares.
+        state = self._small_exchanges.get(group)
+        lead = input.numel() - rows.numel()
+        if (
+            state is None
+            or not state.serves(input.numel(), floats=True)
+            or lead % 16
+            or rows.shape[1] % 16
+            or output.numel() != input.numel() * len(group)
+        ):
+            return super().all_gather_float_words_with_rows(
+                output, rows_output, input, rows, group
+            )
+        from tokenspeed_kernel.ops.communication.cute_dsl import (
+            cute_dsl_ll_all_gather_float_rows,
+        )
+
+        target, landed = output, rows_output
+        if not output.is_contiguous() or output.data_ptr() % 16:
+            target = torch.empty(output.shape, dtype=output.dtype, device=output.device)
+        if not rows_output.is_contiguous() or rows_output.data_ptr() % 16:
+            landed = torch.empty(
+                rows_output.shape, dtype=rows_output.dtype, device=rows_output.device
+            )
+        cute_dsl_ll_all_gather_float_rows(
+            state, _aligned(input[:lead]), _aligned(rows), target, landed
+        )
+        if target is not output:
+            output.copy_(target)
+        if landed is not rows_output:
+            rows_output.copy_(landed)
+
     def _small_exchange(
         self, output: torch.Tensor, input: torch.Tensor, group: Group, gather: bool
     ) -> object | None:

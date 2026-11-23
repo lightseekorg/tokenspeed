@@ -65,6 +65,7 @@ cute_dsl_gemm_reduce_scatter = error_fn
 cute_dsl_paged_row_all_gather = error_fn
 cute_dsl_ll_all_gather = error_fn
 cute_dsl_ll_all_gather_floats = error_fn
+cute_dsl_ll_all_gather_float_rows = error_fn
 cute_dsl_ll_all_to_all = error_fn
 
 # The paged-row all-gather's modes, in the order a mode code numbers them.
@@ -935,6 +936,70 @@ if current_platform().is_nvidia:
         _check_ll_tensors(state, input, out, gather=True, floats=True)
         state.launch(input, out, gather=True, floats=True)
         return out
+
+    @register_kernel(
+        "communication",
+        "ll_all_gather_float_rows",
+        name="cute_dsl_ll_all_gather_float_rows",
+        solution="cute_dsl",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(10, 0),
+            max_arch_version=ArchVersion(10, 3),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=format_signatures(("input",), "dense", {torch.uint8}),
+        priority=Priority.SPECIALIZED,
+    )
+    def cute_dsl_ll_all_gather_float_rows(
+        state: "LLExchangeState",
+        input: torch.Tensor,
+        rows: torch.Tensor,
+        out: torch.Tensor,
+        rows_out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather every rank's float words, then its rows token-major.
+
+        One call of :func:`cute_dsl_ll_all_gather_floats` over ``input``'s
+        words followed by ``rows``, read from both without a copy: rank
+        ``r``'s words land at the front of chunk ``r`` of ``out`` and its row
+        ``t`` at ``rows_out[t][r]``, as a gather and a transpose would place
+        them.
+
+        Args:
+            state: From ``create_ll_exchange_state``.
+            input: Contiguous 16-byte aligned float words on the state's
+                device, a multiple of 16 bytes.
+            rows: Contiguous 16-byte aligned uint8 ``[rows, width]`` float
+                words, ``width`` a multiple of 16; ``state.serves`` the bytes
+                of ``input`` and ``rows`` together with ``floats``, equal on
+                every rank.
+            out: Contiguous 16-byte aligned destination of ``ranks`` chunks,
+                each as wide as ``input`` and ``rows`` together; past the
+                words, a chunk is left as it was.
+            rows_out: Contiguous 16-byte aligned uint8 ``[rows, ranks,
+                width]``.
+
+        Returns:
+            ``out`` and ``rows_out``.
+        """
+        lead = input.numel() * input.element_size()
+        payload = lead + rows.numel()
+        if (
+            rows.dtype != torch.uint8
+            or rows.dim() != 2
+            or rows.shape[1] % 16
+            or rows_out.dtype != torch.uint8
+            or rows_out.shape != (rows.shape[0], state.ranks, rows.shape[1])
+            or lead % 16
+            or any(t.device != state.device for t in (input, rows, out, rows_out))
+            or any(not t.is_contiguous() for t in (input, rows, out, rows_out))
+            or any(t.data_ptr() % 16 for t in (input, rows, out, rows_out))
+            or not state.serves(payload, floats=True)
+            or out.numel() * out.element_size() != payload * state.ranks
+        ):
+            raise ValueError("the LL exchange does not serve these tensors")
+        state.launch_rows(input, rows, out, rows_out)
+        return out, rows_out
 
     @register_kernel(
         "communication",

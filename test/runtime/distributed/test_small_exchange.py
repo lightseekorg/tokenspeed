@@ -24,7 +24,8 @@
 calls that fit the prepared capacity run the backend's LL exchange, a rank's
 unaligned or strided operands staged locally; larger and uneven calls keep
 NCCL. Both must move every bit unchanged, eager and under CUDA graph replay
-with new inputs; the NCCL-only switch keeps NCCL.
+with new inputs; the NCCL-only switch keeps NCCL. A float gather with rows
+lands them token-major either way, read where they lie when it fits.
 """
 
 import gc
@@ -65,6 +66,7 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
     from tokenspeed.runtime.distributed.comm_ops import (
         all_gather,
         all_gather_float_words_single,
+        all_gather_float_words_with_rows,
         all_gather_single,
         all_to_all_single,
         prepare_small_exchange,
@@ -198,6 +200,43 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
             if fits:
                 expected[expected == -1] = 0x7FFFFFFF
             assert torch.equal(out, expected)
+
+        # Words then rows land the rows token-major: read where they lie when
+        # the float exchange serves them, else staged through the input.
+        for lead, tokens, width, seed in (
+            (4096, 8, 1152, 140),
+            (64, 4, 1156, 150),
+            (_CAP // 2, 8, 6912, 160),
+        ):
+            words = _bits(lead // 4, seed + rank, device)
+            rows = _bits(tokens * width // 4, seed + 7 + rank, device)
+            words[::7] = -1
+            rows[::5] = -1
+            send = torch.zeros(
+                lead + 4 * rows.numel(), dtype=torch.uint8, device=device
+            )
+            send[:lead].copy_(words.view(torch.uint8))
+            out = torch.empty((degree, send.numel()), dtype=torch.uint8, device=device)
+            landed = torch.empty(
+                (tokens, degree, width), dtype=torch.uint8, device=device
+            )
+            before = float_calls()
+            all_gather_float_words_with_rows(
+                out, landed, send, rows.view(torch.uint8).view(tokens, width), group
+            )
+            fits = send.numel() <= _CAP
+            assert float_calls() == before + fits
+            if fits and width % 16 == 0:
+                assert not send[lead:].any()
+            expected = torch.empty_like(out)
+            joined = torch.cat((words.view(torch.uint8), rows.view(torch.uint8)))
+            nccl.all_gather_single(expected, joined, group)
+            if fits:
+                bits = expected.view(torch.int32)
+                bits[bits == -1] = 0x7FFFFFFF
+            assert torch.equal(out[:, :lead], expected[:, :lead])
+            rows_landed = expected[:, lead:].view(degree, tokens, width)
+            assert torch.equal(landed, rows_landed.transpose(0, 1))
 
         # Graph replays of the exchange with new inputs.
         payload = _bits(1024, 80 + rank, device)

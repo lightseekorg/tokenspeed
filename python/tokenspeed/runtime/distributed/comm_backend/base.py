@@ -111,6 +111,32 @@ class CommBackend(ABC):
         """
         self.all_gather_single(output, input, group)
 
+    def all_gather_float_words_with_rows(
+        self,
+        output: torch.Tensor,
+        rows_output: torch.Tensor,
+        input: torch.Tensor,
+        rows: torch.Tensor,
+        group: Group,
+    ) -> None:
+        """Float-gather ``input``'s words and ``rows``, the rows token-major.
+
+        Runs ``all_gather_float_words_single`` over both, landing every rank's
+        row ``t`` at ``rows_output[t][rank]``.
+
+        ``input``'s bytes past its words are scratch, which this fills with
+        ``rows`` before gathering; see ``comm_ops`` for the layouts.
+        """
+        lead = input.numel() - rows.numel()
+        input[lead:].view(rows.shape).copy_(rows)
+        self.all_gather_float_words_single(output, input, group)
+        landed = output[:, lead:].view(output.shape[0], *rows.shape)
+        dest = rows_output
+        if lead % 8 == 0 and output.shape[1] % 8 == 0 and rows.shape[1] % 8 == 0:
+            # Copy whole 8-byte words: a strided byte copy is far slower.
+            landed, dest = landed.view(torch.int64), dest.view(torch.int64)
+        dest.copy_(landed.transpose(0, 1))
+
     def try_shard_exchange(
         self, tensor: torch.Tensor, group: Group, inverse: bool
     ) -> torch.Tensor | None:

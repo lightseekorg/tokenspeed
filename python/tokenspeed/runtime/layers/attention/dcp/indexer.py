@@ -48,6 +48,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     acquire_exchange_input,
     all_gather,
     all_gather_float_words_single,
+    all_gather_float_words_with_rows,
     all_gather_single,
     all_to_all_single,
 )
@@ -703,6 +704,20 @@ def _score_owned_rows(
     )
 
 
+@dataclass(frozen=True)
+class QueryRider:
+    """Decode query rows that ride an owned top-k's score gather.
+
+    Handed to :func:`select_owned_dsa_topk`, ``rows`` is this rank's
+    contiguous uint8 ``[rows, width]``, ``width`` a multiple of 4; returned,
+    it is every rank's, ``[rows, ranks, width]`` when ``token_major`` and
+    ``[ranks, rows, width]`` otherwise.
+    """
+
+    rows: torch.Tensor
+    token_major: bool
+
+
 def owned_dsa_topk_fits(
     rows: int,
     metadata: DCPIndexMetadata,
@@ -736,13 +751,13 @@ def select_owned_dsa_topk(
     softmax_scale: float,
     initial_tokens: int,
     local_tokens: int,
-    rider: torch.Tensor | None,
+    rider: QueryRider | None,
     rider_ready: Callable[[], None] | None,
     q_scales: torch.Tensor | None,
     query_group_size: int,
     out: torch.Tensor,
     lens_out: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor, QueryRider | None]:
     """This rank's share of :func:`select_dsa_topk`'s selection over
     ``metadata``'s rows, as local cache slots, for rows that
     :func:`owned_dsa_topk_fits`.
@@ -750,7 +765,8 @@ def select_owned_dsa_topk(
     Only the candidates' scores are gathered: every rank derives the same
     k-th score from all of them and keeps its own candidates through it, so
     positions never leave their rank. ``rider`` bytes of every row ride the
-    same all-gather, saving a later gather of the same rows.
+    same all-gather, saving a later gather of the same rows; token-major
+    rows land so, read where they lie.
 
     Args:
         q: Index queries ``[rows, index_heads, head_dim]``, BF16, or FP8 E4M3
@@ -767,8 +783,7 @@ def select_owned_dsa_topk(
         initial_tokens: Leading tokens of each row's window (global
             positions) always selected.
         local_tokens: Trailing tokens of each row's window always selected.
-        rider: Contiguous uint8 ``[rows, width]`` of this rank, ``width`` a
-            multiple of 4, or None.
+        rider: This rank's rider rows, or None.
         rider_ready: Called once the scores are enqueued and before
             ``rider`` is read, to order the current stream after the
             rider's producer; None when ``rider`` is already ordered.
@@ -784,18 +799,17 @@ def select_owned_dsa_topk(
         candidates first and ``-1`` after; ``lens_out``: int32 ``[rows]``
         counts, bit for bit what compacting :func:`select_dsa_topk`'s
         selection to this rank's owned slots gives; and every rank's rider
-        rows ``[ranks, rows, width]`` (a view of the gathered buffer; None
-        without a rider).
+        rows in ``rider``'s layout (None without a rider).
     """
     rows = q.shape[0]
     if metadata.query_requests.shape != (rows,):
         raise ValueError("DCP index metadata was built for other rows")
     if rider is not None and (
-        rider.dtype != torch.uint8
-        or rider.dim() != 2
-        or rider.shape[0] != rows
-        or rider.shape[1] % 4
-        or not rider.is_contiguous()
+        rider.rows.dtype != torch.uint8
+        or rider.rows.dim() != 2
+        or rider.rows.shape[0] != rows
+        or rider.rows.shape[1] % 4
+        or not rider.rows.is_contiguous()
     ):
         raise ValueError(
             "a rider is a contiguous uint8 [rows, width] matrix, width a "
@@ -807,7 +821,7 @@ def select_owned_dsa_topk(
         # Every rank's chunk is its scores, then its rider rows, written
         # where an exchange that pulls in place reads them.
         send = acquire_exchange_input(
-            score_bytes + (0 if rider is None else rider.numel()), q, group
+            score_bytes + (0 if rider is None else rider.rows.numel()), q, group
         )
         local = send[:score_bytes].view(torch.float32).view(rows, topk)
     else:
@@ -829,24 +843,35 @@ def select_owned_dsa_topk(
     # The rider's producer may run beside the scoring until here.
     if rider_ready is not None:
         rider_ready()
-    if len(group) > 1 and rider is not None:
-        send[score_bytes:].view(rows, -1).copy_(rider)
     gathered_rider = None
     if len(group) > 1:
         gathered = torch.empty(
             (len(group), send.numel()), device=q.device, dtype=torch.uint8
         )
         # FP32 scores and the query's float words.
-        all_gather_float_words_single(gathered.flatten(), send, group)
+        if rider is not None and rider.token_major:
+            landed = rider.rows.new_empty((rows, len(group), rider.rows.shape[1]))
+            all_gather_float_words_with_rows(gathered, landed, send, rider.rows, group)
+            gathered_rider = QueryRider(rows=landed, token_major=True)
+        else:
+            if rider is not None:
+                send[score_bytes:].view(rows, -1).copy_(rider.rows)
+            all_gather_float_words_single(gathered.flatten(), send, group)
+            if rider is not None:
+                gathered_rider = QueryRider(
+                    rows=gathered[:, score_bytes:].view(len(group), rows, -1),
+                    token_major=False,
+                )
         scores = (
             gathered[:, :score_bytes].view(torch.float32).view(len(group), rows, topk)
         )
-        if rider is not None:
-            gathered_rider = gathered[:, score_bytes:].view(len(group), rows, -1)
     else:
         scores = local.unsqueeze(0)
         if rider is not None:
-            gathered_rider = rider.unsqueeze(0)
+            gathered_rider = QueryRider(
+                rows=rider.rows.unsqueeze(1 if rider.token_major else 0),
+                token_major=rider.token_major,
+            )
     out, lens_out = dsa_select_owned_candidates(
         scores,
         positions,

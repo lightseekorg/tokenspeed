@@ -541,8 +541,9 @@ def prepare_small_exchange(
     """Prepare a one-hop exchange for small payloads before graph capture.
 
     It serves ``all_gather_single``, ``all_gather`` and equal-split
-    ``all_to_all_single`` calls, and :func:`all_gather_float_words_single`
-    calls of up to ``float_cap_bytes`` per rank.
+    ``all_to_all_single`` calls, and :func:`all_gather_float_words_single` and
+    :func:`all_gather_float_words_with_rows` calls of up to
+    ``float_cap_bytes`` per rank.
 
     Collective: every rank of ``group`` calls in the same order with the same
     arguments. Larger or unaligned calls keep the generic collectives.
@@ -757,6 +758,36 @@ def all_gather_float_words_single(
     if backend is None:
         backend = get_global_backend()
     backend.all_gather_float_words_single(output, input, group)
+
+
+def all_gather_float_words_with_rows(
+    output: torch.Tensor,
+    rows_output: torch.Tensor,
+    input: torch.Tensor,
+    rows: torch.Tensor,
+    group: Group,
+    backend: CommBackend | None = None,
+) -> None:
+    """All-gather float words, then rows that land token-major.
+
+    As :func:`all_gather_float_words_single` over ``input``, except that its
+    bytes past ``lead = input.numel() - rows.numel()`` are ``rows``' and land
+    elsewhere: every rank's row ``t`` at ``rows_output[t][rank]``.
+
+    Args:
+        output: uint8 ``[ranks, input.numel()]``; rank ``r``'s first ``lead``
+            bytes land at the front of row ``r``, the rest of which holds no
+            promised bytes.
+        rows_output: uint8 ``[rows, ranks, width]``.
+        input: uint8 ``[lead + rows.numel()]`` whose first ``lead`` bytes are
+            this rank's words; a backend may write ``rows`` into the rest.
+        rows: uint8 ``[rows, width]`` float words of this rank.
+        group: Global ranks of the gather.
+        backend: Backend to run it, or ``None`` for the global backend.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    backend.all_gather_float_words_with_rows(output, rows_output, input, rows, group)
 
 
 def all_gather_single_async(

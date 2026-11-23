@@ -839,6 +839,7 @@ def _decode_records_worker(rank, degree, rendezvous):
         gather_query_heads,
         gather_query_heads_lent,
     )
+    from tokenspeed.runtime.layers.attention.dcp.indexer import QueryRider
     from tokenspeed.runtime.layers.attention.dcp.placement import (
         compact_owned_cache_slots,
     )
@@ -926,9 +927,9 @@ def _decode_records_worker(rank, degree, rendezvous):
                 # The records core reads the query where an owned top-k's
                 # score gather landed its rider, bit for bit.
                 rider = leaf.dcp_decode_query_rider(layer, q)
-                assert rider is not None
-                gathered = rider.new_empty((degree, *rider.shape))
-                dist.all_gather_into_tensor(gathered, rider)
+                assert rider is not None and not rider.token_major
+                gathered = rider.rows.new_empty((degree, *rider.rows.shape))
+                dist.all_gather_into_tensor(gathered, rider.rows)
                 owned_slots, owned_lens = compact_owned_cache_slots(
                     slots, lengths, leaf.cache_placement(layer)
                 )
@@ -941,7 +942,7 @@ def _decode_records_worker(rank, degree, rendezvous):
                     topk_indices=owned_slots,
                     topk_lens=owned_lens,
                     topk_owned=True,
-                    gathered_query=gathered,
+                    gathered_query=QueryRider(rows=gathered, token_major=False),
                 )
                 assert launches == [shape]
                 assert torch.equal(on.view(torch.int16), ridden.view(torch.int16))
@@ -1017,8 +1018,9 @@ def _decode_rider_worker(rank, degree, rendezvous):
 
     All ``degree`` ranks call it together through ``rendezvous``; ``rank``
     picks the device. Decoding from the rider that an owned top-k's score
-    gather lands matches decoding from the decode's own query gather, bit for
-    bit, and a query that holds every head offers no rider.
+    gather lands token-major matches decoding from the decode's own query
+    gather, bit for bit; a rider landed rank-major is refused, and a query
+    that holds every head offers no rider.
     """
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
@@ -1026,10 +1028,14 @@ def _decode_rider_worker(rank, degree, rendezvous):
 
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+    from tokenspeed.runtime.distributed.comm_ops import (
+        all_gather_float_words_with_rows,
+    )
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
     from tokenspeed.runtime.layers.attention.backends.paged import dsa
+    from tokenspeed.runtime.layers.attention.dcp.indexer import QueryRider
     from tokenspeed.runtime.layers.attention.dcp.placement import (
         compact_owned_cache_slots,
     )
@@ -1069,14 +1075,14 @@ def _decode_rider_worker(rank, degree, rendezvous):
         q = q.to(device=device, dtype=torch.bfloat16)
         leaf = _decode_records_leaf(dsa, group, rank, requests, records_core=False)
         rider = leaf.dcp_decode_query_rider(layer, q)
-        assert rider is not None
-        # Every rank's rider lands after its scores, as the score gather has it.
+        assert rider is not None and rider.token_major
+        # The rider rides the score gather and lands token-major.
         score_bytes = tokens * leaf.index_topk * 4
-        send = rider.new_zeros(score_bytes + rider.numel())
-        send[score_bytes:].view_as(rider).copy_(rider)
-        landed = send.new_empty((degree, send.numel()))
-        dist.all_gather_into_tensor(landed, send)
-        gathered = landed[:, score_bytes:].view(degree, tokens, -1)
+        send = rider.rows.new_zeros(score_bytes + rider.rows.numel())
+        landed = rider.rows.new_empty((tokens, degree, rider.rows.shape[1]))
+        all_gather_float_words_with_rows(
+            send.new_empty((degree, send.numel())), landed, send, rider.rows, group
+        )
         owned_slots, owned_lens = compact_owned_cache_slots(
             slots, lengths, leaf.cache_placement(layer)
         )
@@ -1098,9 +1104,23 @@ def _decode_rider_worker(rank, degree, rendezvous):
             topk_indices=owned_slots,
             topk_lens=owned_lens,
             topk_owned=True,
-            gathered_query=gathered,
+            gathered_query=QueryRider(rows=landed, token_major=True),
         )
         assert torch.equal(gathering.view(torch.int16), riding.view(torch.int16))
+        # The rank-major landing the records core reads is not this decode's.
+        with pytest.raises(ValueError, match="as this decode reads them"):
+            leaf.forward_sparse_decode(
+                q=q,
+                layer=layer,
+                token_to_kv_pool=pool,
+                bs=requests,
+                topk_indices=owned_slots,
+                topk_lens=owned_lens,
+                topk_owned=True,
+                gathered_query=QueryRider(
+                    rows=landed.transpose(0, 1).contiguous(), token_major=False
+                ),
+            )
         # A query holding every head gathers nothing, so nothing rides.
         every_head = SimpleNamespace(
             **{**vars(layer), "tp_q_head_num": _RECORDS_HEADS * degree}

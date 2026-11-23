@@ -274,3 +274,10 @@ KVP decode prepares it only for DSA models. On 8 GB300s over two nodes a
 per-rank gather of 120 KiB takes 6.7 us (NCCL 23.6 us), 944 KiB 18.1 us
 (46.3 us), 1.84 MiB 31.5 us (47.7 us), 3.69 MiB 59.4 us (72.2 us), and
 7.38 MiB 124 us (137 us).
+
+`cute_dsl_ll_all_gather_float_rows` runs that gather over a payload in two
+parts read where they lie: float words from one tensor, then rows from
+another, with no copy joining them. Every rank's words land at the front of its
+chunk of the output and its row `t` at `rows_out[t][rank]`, token-major, as a
+gather and a transpose would place them. The owned decode top-k gathers the
+query rider of a token-major KVP decode this way.

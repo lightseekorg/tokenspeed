@@ -22,8 +22,9 @@
 
 On node-local SM100 or SM103 GPUs: every byte value at sizes from one unit to
 the capacity, many calls through both parity slots, calls past the point a
-32-bit epoch would wrap to the zeroed workspace's, graph replays with fresh
-inputs, the refusal vote and argument errors.
+32-bit epoch would wrap to the zeroed workspace's, a float gather whose rows
+land token-major, graph replays with fresh inputs, the refusal vote and
+argument errors.
 """
 
 from datetime import timedelta
@@ -35,6 +36,7 @@ import torch.multiprocessing as mp
 from tokenspeed_kernel.ops.communication.cute_dsl import (
     create_ll_exchange_state,
     cute_dsl_ll_all_gather,
+    cute_dsl_ll_all_gather_float_rows,
     cute_dsl_ll_all_gather_floats,
     cute_dsl_ll_all_to_all,
 )
@@ -117,6 +119,30 @@ def _exchange_matches_nccl(rank, size, rendezvous):
                 state, words, torch.empty_like(expected)
             )
             assert torch.equal(got, expected), payload
+        # Words then rows, read where they lie: the rows land token-major and
+        # each chunk past the words keeps its bytes.
+        for lead, tokens, width in (
+            (16, 1, 16),
+            (4096, 8, 6912),
+            (65536, 64, 1152),
+            (262144, 64, 6912),
+        ):
+            words = _bytes(lead, generator, device).view(torch.int32)
+            rows = _bytes(tokens * width, generator, device)
+            words[::97] = -1
+            rows.view(torch.int32)[::89] = -1
+            expected = _gathered_float_words(torch.cat((words.view(torch.uint8), rows)))
+            out = torch.full_like(expected, 7)
+            rows_out = torch.empty(
+                (tokens, size, width), dtype=torch.uint8, device=device
+            )
+            cute_dsl_ll_all_gather_float_rows(
+                state, words, rows.view(tokens, width), out, rows_out
+            )
+            assert torch.equal(out[:, :lead], expected[:, :lead]), lead
+            assert torch.all(out[:, lead:] == 7), lead
+            landed = expected[:, lead:].view(size, tokens, width).transpose(0, 1)
+            assert torch.equal(rows_out, landed), lead
     # Other dtypes travel as their bytes.
     words = torch.randn(size * 1024, device=device).view(torch.int32)
     got = cute_dsl_ll_all_to_all(state, words, torch.empty_like(words))
@@ -124,6 +150,22 @@ def _exchange_matches_nccl(rank, size, rendezvous):
     dist.all_to_all_single(expected, words)
     assert torch.equal(got, expected)
     dist.destroy_process_group()
+
+
+def _gathered_float_words(payload):
+    """NCCL's gather of every rank's ``payload``, as a float gather lands it.
+
+    Returns ``[ranks, bytes]`` with the sentinel word as ``0x7FFFFFFF``.
+    """
+    expected = torch.empty(
+        (dist.get_world_size(), payload.numel()),
+        dtype=torch.uint8,
+        device=payload.device,
+    )
+    dist.all_gather_into_tensor(expected, payload)
+    words = expected.view(torch.int32)
+    words[words == -1] = 0x7FFFFFFF
+    return expected
 
 
 def _graph_replays_fresh_inputs(rank, size, rendezvous):
@@ -146,13 +188,22 @@ def _graph_replays_fresh_inputs(rank, size, rendezvous):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     float_out = [torch.empty(size * p, dtype=torch.uint8, device=device) for p in payloads]  # fmt: skip
+    rows_words = _bytes(4096, generator, device)
+    rows_in = _bytes(8 * 1152, generator, device)
+    words_out = torch.empty(
+        (size, rows_words.numel() + rows_in.numel()), dtype=torch.uint8, device=device
+    )
+    rows_out = torch.empty((8, size, 1152), dtype=torch.uint8, device=device)
     with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
         for i in range(len(payloads)):
             cute_dsl_ll_all_gather(state, gather_in[i], gather_out[i])
             cute_dsl_ll_all_to_all(state, a2a_in[i], a2a_out[i])
             cute_dsl_ll_all_gather_floats(state, gather_in[i], float_out[i])
+        cute_dsl_ll_all_gather_float_rows(
+            state, rows_words, rows_in.view(8, 1152), words_out, rows_out
+        )
     for _ in range(3):
-        for tensor in gather_in + a2a_in:
+        for tensor in gather_in + a2a_in + [rows_words, rows_in]:
             tensor.random_(0, 256, generator=generator)
         torch.cuda.synchronize()
         dist.barrier()
@@ -168,6 +219,10 @@ def _graph_replays_fresh_inputs(rank, size, rendezvous):
             words = expected.view(torch.int32)
             words[words == -1] = 0x7FFFFFFF
             assert torch.equal(float_out[i], expected)
+        expected = _gathered_float_words(torch.cat((rows_words, rows_in)))
+        assert torch.equal(words_out[:, :4096], expected[:, :4096])
+        landed = expected[:, 4096:].view(size, 8, 1152).transpose(0, 1)
+        assert torch.equal(rows_out, landed)
     dist.destroy_process_group()
 
 
@@ -243,6 +298,17 @@ def _refusals(rank, size, rendezvous):
             cute_dsl_ll_all_gather(state, bad_in, bad_out)
     with pytest.raises(ValueError, match="does not serve"):
         cute_dsl_ll_all_to_all(state, torch.zeros(size * 4096 + 16, dtype=torch.uint8, device=device), out)  # fmt: skip
+    # Rows must be 16-byte multiples landing [rows, ranks, width].
+    rows = torch.zeros((2, 32), dtype=torch.uint8, device=device)
+    words_out = torch.empty((size, 4096 + 64), dtype=torch.uint8, device=device)
+    landed = torch.empty((2, size, 32), dtype=torch.uint8, device=device)
+    for bad_rows, bad_landed in (
+        (rows.view(4, 16)[:, :8], landed),
+        (rows, landed.transpose(0, 1)),
+        (rows, landed[:, :, :16]),
+    ):
+        with pytest.raises(ValueError, match="does not serve"):
+            cute_dsl_ll_all_gather_float_rows(state, payload, bad_rows, words_out, bad_landed)  # fmt: skip
     # A zero float cap allocates no float workspace and serves no float words.
     bytes_only = create_ll_exchange_state(
         group,
