@@ -39,8 +39,9 @@ GROUPS = gl.constexpr(256)
 
 @gluon.constexpr_function
 def row_layout(num_warps):
-    """A hidden row as ``[GROUPS, 4, 8]``: one MXFP4 group per thread."""
-    return gl.BlockedLayout([1, 4, 8], [32, 1, 1], [num_warps, 1, 1], [2, 1, 0])
+    """A hidden row as ``[GROUPS, 4, 8]``: half an MXFP4 group per thread, so
+    a CTA's threads cover the row once."""
+    return gl.BlockedLayout([1, 2, 8], [16, 2, 1], [num_warps, 1, 1], [2, 1, 0])
 
 
 @gluon.jit

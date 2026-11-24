@@ -256,7 +256,8 @@ def merge(mb, stage: gl.constexpr, ctx):
     sp = gl.arange(0, SPLITS, gl.SliceLayout(1, ML))
     d = gl.arange(0, HEAD, gl.SliceLayout(0, ML))
     lanes = gl.arange(0, 32 * W, mailbox.lane_layout(W))
-    QL: gl.constexpr = gl.BlockedLayout([1, 4, 8], [32, 1, 1], [W, 1, 1], [2, 1, 0])
+    # A head's eight groups over a warp's lanes, one word per thread.
+    QL: gl.constexpr = gl.BlockedLayout([1, 1, 8], [8, 4, 1], [W, 1, 1], [2, 1, 0])
     group = gl.arange(0, 8, gl.SliceLayout(1, gl.SliceLayout(2, QL)))
     word = gl.arange(0, 4, gl.SliceLayout(0, gl.SliceLayout(2, QL)))
     task, rounds = schedule.stage_rounds(mb.plan, stage)

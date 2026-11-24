@@ -275,8 +275,9 @@ def load_activation(mb, region: gl.constexpr, act, K: gl.constexpr):
 def put_mxfp4(mb, region: gl.constexpr, task, y, N: gl.constexpr, ctx, row):
     """Epilogue: publish a task's 32 BF16-rounded rows as one MXFP4 group of
     ``region`` (an activation of ``N`` values, :func:`region_pairs`)."""
+    # One value per lane: a warp quantizes the group once.
     QL: gl.constexpr = gl.BlockedLayout(
-        [1, 4, 8], [32, 1, 1], [gl.num_warps(), 1, 1], [2, 1, 0]
+        [1, 1, 1], [1, 4, 8], [gl.num_warps(), 1, 1], [2, 1, 0]
     )
     q_words, q_scale = quantize(
         gl.convert_layout(gl.reshape(y.to(gl.float32), [1, 4, 8]), QL)

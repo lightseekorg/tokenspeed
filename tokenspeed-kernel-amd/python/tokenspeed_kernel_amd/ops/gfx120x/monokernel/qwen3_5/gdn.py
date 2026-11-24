@@ -125,7 +125,8 @@ def recurrence(mb, stage: gl.constexpr, ctx):
     v = gl.arange(0, HEAD, VL)
     k = gl.arange(0, HEAD, KL)
     one = gl.arange(0, 1, VL)
-    QL: gl.constexpr = gl.BlockedLayout([1, 4, 8], [32, 1, 1], [16, 1, 1], [2, 1, 0])
+    # A head's four groups over a warp's lanes, four values per thread.
+    QL: gl.constexpr = gl.BlockedLayout([1, 1, 4], [4, 4, 2], [16, 1, 1], [2, 1, 0])
     group = gl.arange(0, 4, gl.SliceLayout(1, gl.SliceLayout(2, QL)))
     word = gl.arange(0, 4, gl.SliceLayout(0, gl.SliceLayout(2, QL)))
     task, rounds = schedule.stage_rounds(mb.plan, stage)
