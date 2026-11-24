@@ -71,16 +71,25 @@ def load_row(mb, flags: gl.constexpr, row, H: gl.constexpr):
 
 
 @gluon.jit
-def add_gemma_rmsnorm(x, residual, weight, eps, act, row, H: gl.constexpr):
+def load_weight(weight, H: gl.constexpr):
+    """``1 + weight`` of a Gemma RMS norm of ``H`` values in :func:`row_layout`."""
+    index, _ = row_index(H)
+    return 1.0 + gl.load(weight + index).to(gl.float32)
+
+
+@gluon.jit
+def add_gemma_rmsnorm(x, residual, weight, eps, act, row, H: gl.constexpr, w=None):
     """Normalize ``x + residual`` into row ``row`` of ``act`` as MXFP4.
 
     ``x`` and ``residual`` are FP32 rows of ``H`` values in :func:`row_layout`,
-    zero past ``H``. Returns the BF16-rounded sum (the new residual).
+    zero past ``H``. ``w`` is :func:`load_weight`'s result when the caller
+    issued that load earlier. Returns the BF16-rounded sum (the new residual).
     """
     index, valid = row_index(H)
     total = x + residual
     rstd = gl.rsqrt(gl.sum(gl.sum(gl.sum(total * total, 2), 1), 0) / H + eps)
-    w = 1.0 + gl.load(weight + index).to(gl.float32)
+    if w is None:
+        w = load_weight(weight, H)
     normed = gl.where(valid, (total * rstd * w).to(gl.bfloat16).to(gl.float32), 0.0)
     words, scales = mx.quantize(normed)
     chunks: gl.constexpr = GROUPS // mx.CHUNK_GROUPS
@@ -95,4 +104,11 @@ def add_gemma_rmsnorm(x, residual, weight, eps, act, row, H: gl.constexpr):
     return total.to(gl.bfloat16)
 
 
-__all__ = ["GROUPS", "add_gemma_rmsnorm", "load_row", "row_index", "row_layout"]
+__all__ = [
+    "GROUPS",
+    "add_gemma_rmsnorm",
+    "load_row",
+    "load_weight",
+    "row_index",
+    "row_layout",
+]

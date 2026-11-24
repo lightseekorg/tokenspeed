@@ -39,7 +39,7 @@
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
-from tokenspeed_kernel_amd.ops.gfx120x.monokernel import mx
+from tokenspeed_kernel_amd.ops.gfx120x.monokernel import mailbox, mx
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 
 KEY_HEADS = gl.constexpr(16)
@@ -103,6 +103,18 @@ def projection_epilogue(mb, region: gl.constexpr, task, y, N: gl.constexpr, ctx,
 
 
 @gluon.jit
+def _pairs(mb, index):
+    """One relaxed read of region ``qkvzba``'s pairs at ``index``."""
+    at = mb.scratch + schedule.region(mb.plan, "qkvzba") + index
+    return gl.atomic_load(at, sem="relaxed", scope="gpu")
+
+
+@gluon.jit
+def _values(pairs):
+    return (pairs & 0xFFFFFFFF).to(gl.int32).to(gl.float32, bitcast=True)
+
+
+@gluon.jit
 def _poll_values(mb, region: gl.constexpr, index):
     return mb.poll(region, index).to(gl.float32, bitcast=True)
 
@@ -125,6 +137,7 @@ def recurrence(mb, stage: gl.constexpr, ctx):
     v = gl.arange(0, HEAD, VL)
     k = gl.arange(0, HEAD, KL)
     one = gl.arange(0, 1, VL)
+    lane = gl.arange(0, HEAD, gl.BlockedLayout([1], [32], [16], [0]))
     # A head's four groups over a warp's lanes, four values per thread.
     QL: gl.constexpr = gl.BlockedLayout([1, 1, 4], [4, 4, 2], [16, 1, 1], [2, 1, 0])
     group = gl.arange(0, 4, gl.SliceLayout(1, gl.SliceLayout(2, QL)))
@@ -142,17 +155,48 @@ def recurrence(mb, stage: gl.constexpr, ctx):
         state = gl.load(
             ssm + slot_in.to(gl.int64) * page + head, mask=slot_in >= 0, other=0.0
         )
-        x = gl.sum(gl.load(dt_bias + hv + one), 0)
-        x += gl.sum(_poll_values(mb_row, "qkvzba", A + hv + one), 0)
+        # ``z`` and ``a`` come from the projection's last rounds: one light
+        # poll waits for both. ``b``, ``q``, ``k`` and ``v`` are then read in one
+        # round trip, one pair per thread (wide pairs of q and k would cost
+        # 64 registers next to the state).
+        iz = Z + hv * HEAD + v
+        ia = A + hv + one
+        expected = mb.tag.to(gl.int64) & 0xFFFFFFFF
+        pz, pa = _pairs(mb_row, iz), _pairs(mb_row, ia)
+        retries = 0
+        while (mailbox._stale(pz, expected) + mailbox._stale(pa, expected)) > 0:
+            gl.inline_asm("s_sleep 1")
+            retries += 1
+            if retries > mailbox.MAX_RETRIES:
+                gl.inline_asm("s_trap 2")
+            pz, pa = _pairs(mb_row, iz), _pairs(mb_row, ia)
+        z = _values(pz)
+        x = gl.sum(gl.load(dt_bias + hv + one), 0) + gl.sum(_values(pa), 0)
         softplus = gl.where(x <= 20.0, gl.log(1.0 + gl.exp(x)), x)
         g = -gl.exp(gl.sum(gl.load(a_log + hv + one), 0)) * softplus
-        beta = 1.0 / (
-            1.0 + gl.exp(-gl.sum(_poll_values(mb_row, "qkvzba", B + hv + one), 0))
-        )
-        q = _poll_values(mb_row, "qkvzba", Q + h * HEAD + k)
-        kk = _poll_values(mb_row, "qkvzba", K_ + h * HEAD + k)
-        vv = _poll_values(mb_row, "qkvzba", V_ + hv * HEAD + v)
-        z = _poll_values(mb_row, "qkvzba", Z + hv * HEAD + v)
+        ib = B + hv + one
+        iq = Q + h * HEAD + lane
+        ik = K_ + h * HEAD + lane
+        iv = V_ + hv * HEAD + lane
+        pb, pv = _pairs(mb_row, ib), _pairs(mb_row, iv)
+        pq, pk = _pairs(mb_row, iq), _pairs(mb_row, ik)
+        retries = 0
+        while (
+            mailbox._stale(pb, expected)
+            + mailbox._stale(pq, expected)
+            + mailbox._stale(pk, expected)
+            + mailbox._stale(pv, expected)
+        ) > 0:
+            gl.inline_asm("s_sleep 1")
+            retries += 1
+            if retries > mailbox.MAX_RETRIES:
+                gl.inline_asm("s_trap 2")
+            pb, pv = _pairs(mb_row, ib), _pairs(mb_row, iv)
+            pq, pk = _pairs(mb_row, iq), _pairs(mb_row, ik)
+        beta = 1.0 / (1.0 + gl.exp(-gl.sum(_values(pb), 0)))
+        q = gl.convert_layout(_values(pq), KL)
+        kk = gl.convert_layout(_values(pk), KL)
+        vv = gl.convert_layout(_values(pv), VL)
         q = q / gl.sqrt(gl.sum(q * q, 0) + 1e-6) * (1.0 / gl.sqrt(HEAD * 1.0))
         kk = kk / gl.sqrt(gl.sum(kk * kk, 0) + 1e-6)
         state *= gl.exp(g)

@@ -127,8 +127,9 @@ def gluon_qwen3_5_delta_layer_gfx120x(
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN)
     if PART == 1:
         act = mx.allocate_activation(schedule.rows(PLAN), HIDDEN)
-        first = mx.gemv_first(mb, "b1", gemvs[0], gemvs[1], gdn.PROJ, HIDDEN)
-        _input_norm(mb, act, x, residual, norms[0], eps)
+        first = _input_norm(
+            mb, act, x, residual, norms[0], eps, "b1", gemvs[0], gemvs[1], gdn.PROJ
+        )
         mx.gemv(
             mb,
             "b1",
@@ -163,14 +164,23 @@ def gluon_qwen3_5_delta_layer_gfx120x(
 
 
 @gluon.jit
-def _input_norm(mb, act, x, residual, weight, eps):
-    """Every row's input norm into ``act``."""
+def _input_norm(
+    mb, act, x, residual, weight, eps, stage: gl.constexpr, W, WS, N: gl.constexpr
+):
+    """Every row's input norm into ``act``; returns ``stage``'s first weight
+    chunk (:func:`..mx.gemv_first`). The chunk's loads issue after the first
+    row's own loads: a wave's loads return in order, so the norm would
+    otherwise wait for the weights."""
     index, valid = norm.row_index(HIDDEN)
     for row in gl.static_range(schedule.rows(mb.plan)):
         at = row * HIDDEN + index
         h = gl.load(x + at, mask=valid, other=0.0).to(gl.float32)
         r = gl.load(residual + at, mask=valid, other=0.0).to(gl.float32)
-        norm.add_gemma_rmsnorm(h, r, weight, eps, act, row, HIDDEN)
+        if row == 0:
+            w = norm.load_weight(weight, HIDDEN)
+            first = mx.gemv_first(mb, stage, W, WS, N, HIDDEN)
+        norm.add_gemma_rmsnorm(h, r, weight, eps, act, row, HIDDEN, w)
+    return first
 
 
 @gluon.jit
@@ -206,9 +216,6 @@ def _post_attention(
         (attn_row,),
         first=first,
     )
-    first = mx.gemv_first(
-        mb, "m1", gemvs[4], gemvs[5], INTERMEDIATE, HIDDEN, PAIR=INTERMEDIATE
-    )
     # Every CTA holds the new residual; each stores its own groups of it.
     mine = index // 32 % schedule.grid(mb.plan) == gl.program_id(0)
     for row in gl.static_range(schedule.rows(mb.plan)):
@@ -217,7 +224,13 @@ def _post_attention(
         r += gl.load(residual + at, mask=valid, other=0.0).to(gl.float32)
         r = r.to(gl.bfloat16).to(gl.float32)
         h = norm.load_row(mb.row(row), "attn", attn_row + row * HIDDEN, HIDDEN)
-        r = norm.add_gemma_rmsnorm(h, r, norms[1], eps, act, row, HIDDEN)
+        if row == 0:
+            # After the first row's loads (see _input_norm).
+            w = norm.load_weight(norms[1], HIDDEN)
+            first = mx.gemv_first(
+                mb, "m1", gemvs[4], gemvs[5], INTERMEDIATE, HIDDEN, PAIR=INTERMEDIATE
+            )
+        r = norm.add_gemma_rmsnorm(h, r, norms[1], eps, act, row, HIDDEN, w)
         gl.store(residual_out + at, r, mask=valid & mine)
     mx.gemv(
         mb,
@@ -313,8 +326,18 @@ def gluon_qwen3_5_attention_layer_gfx120x(
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN)
     if PART == 1:
         act = mx.allocate_activation(schedule.rows(PLAN), HIDDEN)
-        first = mx.gemv_first(mb, "a1", gemvs[0], gemvs[1], attention.PROJ, HIDDEN)
-        _input_norm(mb, act, x, residual, norms[0], eps)
+        first = _input_norm(
+            mb,
+            act,
+            x,
+            residual,
+            norms[0],
+            eps,
+            "a1",
+            gemvs[0],
+            gemvs[1],
+            attention.PROJ,
+        )
         mx.gemv(
             mb,
             "a1",
