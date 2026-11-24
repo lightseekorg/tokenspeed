@@ -223,9 +223,14 @@ class Qwen3_5BaseTextConfig(PretrainedConfig):
         router_aux_loss_coef=0.001,
         mlp_only_layers=[],
         layer_types=None,
+        decode_monokernel: bool = False,
         **kwargs,
     ):
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
+        # Whether the model builds its decoder layers from the decode
+        # monokernel classes. ModelConfig sets it from --decode-monokernel;
+        # checkpoints do not hold it.
+        self.decode_monokernel = bool(decode_monokernel)
         self.vocab_size = vocab_size
         self.max_position_embeddings = max_position_embeddings
         self.hidden_size = hidden_size

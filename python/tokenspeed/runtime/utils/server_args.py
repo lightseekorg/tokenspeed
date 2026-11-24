@@ -248,6 +248,7 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
+    "Qwen3_5ForConditionalGeneration",
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",
 )
@@ -5663,7 +5664,8 @@ class ServerArgs:
                 "monokernel launch, for small decode and speculative verify "
                 "steps (each model's seam names the steps and parallel "
                 "layouts its kernels serve). Models: "
-                f"{', '.join(DECODE_MONOKERNEL_ARCHITECTURES)} on gfx950. "
+                f"{', '.join(DECODE_MONOKERNEL_ARCHITECTURES)} on gfx950 "
+                "(Qwen3.5 dense: on gfx120x). "
                 "Startup fails when a layer cannot be packed for its "
                 "monokernel. A speculative draft with monokernels of its "
                 "own takes the switch too when its target is one they serve ("
