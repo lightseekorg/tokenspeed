@@ -188,7 +188,7 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     bind_checkpoint_dir,
     default_weight_loader,
 )
-from tokenspeed.runtime.models.base import BaseCausalLM
+from tokenspeed.runtime.models.base import BaseCausalLM, RoutedExpertShape
 from tokenspeed.runtime.models.deepseek_v41_engram import (
     DeepseekV41Engram,
     EngramGroup,
@@ -4394,6 +4394,15 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             num_layers=config.text_config.num_hidden_layers,
             num_logical_experts=config.text_config.n_routed_experts,
             num_groups=getattr(config.text_config, "n_group", 0),
+        )
+
+    @classmethod
+    def get_routed_expert_shape(cls, config) -> RoutedExpertShape:
+        return RoutedExpertShape(
+            num_experts=config.text_config.n_routed_experts,
+            top_k=config.text_config.num_experts_per_tok,
+            hidden_size=config.text_config.hidden_size,
+            intermediate_size=config.text_config.moe_intermediate_size,
         )
 
     def resolve_model(self, config, mapping, quant_config, prefix):

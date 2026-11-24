@@ -203,7 +203,7 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
 )
-from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
+from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM, RoutedExpertShape
 from tokenspeed.runtime.models.deepseek_v3 import (
     DeepseekV3AttentionMLA,
     absorb_mla_kv_b_proj,
@@ -7108,6 +7108,21 @@ class KimiK3ForConditionalGeneration(nn.Module):
             num_layers=text_config.num_hidden_layers,
             num_logical_experts=text_config.num_experts,
             num_groups=None,
+        )
+
+    @classmethod
+    def get_routed_expert_shape(cls, config: KimiK3Config) -> RoutedExpertShape:
+        text_config = config.text_config
+        # Latent MoE: routed experts run at routed_expert_hidden_size.
+        return RoutedExpertShape(
+            num_experts=text_config.num_experts,
+            top_k=text_config.num_experts_per_token,
+            hidden_size=(
+                text_config.routed_expert_hidden_size
+                if text_config.routed_expert_hidden_size is not None
+                else text_config.hidden_size
+            ),
+            intermediate_size=text_config.moe_intermediate_size,
         )
 
 

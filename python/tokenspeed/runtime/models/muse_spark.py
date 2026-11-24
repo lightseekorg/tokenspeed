@@ -134,7 +134,11 @@ from tokenspeed.runtime.layers.quantization.utils import (
 )
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
-from tokenspeed.runtime.models.base import BaseCausalLM, BaseTransformerModel
+from tokenspeed.runtime.models.base import (
+    BaseCausalLM,
+    BaseTransformerModel,
+    RoutedExpertShape,
+)
 from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.models.muse_spark_audio import MuseSparkAudioTower
 from tokenspeed.runtime.models.muse_spark_monokernel import (
@@ -4253,6 +4257,15 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             num_layers=config.num_hidden_layers,
             num_logical_experts=config.num_local_experts,
             num_groups=None,
+        )
+
+    @classmethod
+    def get_routed_expert_shape(cls, config: MuseSparkConfig) -> RoutedExpertShape:
+        return RoutedExpertShape(
+            num_experts=config.num_local_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.moe_hidden_size,
+            intermediate_size=config.moe_intermediate_size,
         )
 
     def get_input_embeddings(self) -> nn.Module:

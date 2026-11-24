@@ -612,8 +612,7 @@ export const recipes: Recipe[] = [
           "--disable-kvstore",
           "--disable-autotune"
         ],
-        verify: kimiK3Verify("moonshotai/Kimi-K3"),
-        notes: ["Gluon Petit MegaMoE supports at most 1024 tokens per rank."]
+        verify: kimiK3Verify("moonshotai/Kimi-K3")
       }
     ]
   },
@@ -1347,8 +1346,7 @@ export const recipes: Recipe[] = [
           "--disable-autotune",
           "--disable-kvstore"
         ],
-        verify: readiness,
-        notes: ["Gluon Petit MegaMoE supports at most 1024 prefill or decode tokens per rank."]
+        verify: readiness
       }
     ]
   },

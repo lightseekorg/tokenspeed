@@ -583,6 +583,14 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
         location.num_logical_experts = config.text_config.dspark_n_routed_experts
         return location
 
+    @classmethod
+    def get_routed_expert_shape(cls, config):
+        return replace(
+            super().get_routed_expert_shape(config),
+            num_experts=config.text_config.dspark_n_routed_experts,
+            top_k=config.text_config.dspark_num_experts_per_tok,
+        )
+
     def get_hot_token_id(self):
         return None
 
