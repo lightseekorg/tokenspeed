@@ -23,6 +23,7 @@ import importlib
 import pytest
 import torch
 from tokenspeed_kernel._triton import gluon as g
+from tokenspeed_kernel.ops.moe.gluon import gluon_petit_capacity
 from tokenspeed_kernel.thirdparty.gluon_petit import load_petit_kernel
 
 petit_kernel = load_petit_kernel()
@@ -236,6 +237,11 @@ def _scale_load(source, out, Input: l.constexpr):
     storage._keep_alive()
 
 
+def _gpt_oss_capacity() -> int:
+    """GPT-OSS-120B's per-rank capacity at EP8, as a server sizes its workspace."""
+    return gluon_petit_capacity(128, 4, 2880, 2880, 8).max_tokens_per_rank
+
+
 @pytest.mark.parametrize("num_tokens", (1, 256, 1024))
 def test_partial_scale_load_preserves_lds(num_tokens):
     config = petit_kernel.MegaMoeConfig(
@@ -248,11 +254,12 @@ def test_partial_scale_load_preserves_lds(num_tokens):
         stages=petit_kernel.MegaMoeStages.two_stage,
         inter_dim=3072,
         has_bias=True,
+        max_tokens_per_rank=_gpt_oss_capacity(),
     )
     mega = importlib.import_module("lib.moe.rocm.mega_moe")
-    stage1, _, _ = mega._MegaMoESolutions()[
+    stage1, _, _ = mega._MegaMoESolution(
         config._solution_id_for_tokens(num_tokens)
-    ].Kernels(True, num_tokens >= 256, num_tokens >= 1024, True)
+    ).Kernels(True, num_tokens >= 256, num_tokens >= 1024, True)
     policy = stage1.Input
     source = torch.arange(
         policy.kGroupM * policy.kRowStride // 4, dtype=torch.int32, device="cuda"
@@ -341,8 +348,9 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
         stages=petit_kernel.MegaMoeStages.two_stage,
         inter_dim=3072,
         has_bias=True,
+        max_tokens_per_rank=_gpt_oss_capacity(),
     )
-    adapter = mega_moe._MegaMoESolutions()[config._solution_id_for_tokens(1)]
+    adapter = mega_moe._MegaMoESolution(config._solution_id_for_tokens(1))
     stage1, _, combine = adapter.Kernels(True, False, False, reduce_routes)
     device = torch.device("cuda", 0)
     uint8 = torch.empty(1, dtype=torch.uint8, device=device)

@@ -25,6 +25,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -113,6 +114,17 @@ def _derive_once(post_load_weights: Callable) -> Callable:
         post_load_weights(self, *args, **kwargs)
 
     return wrapper
+
+
+@dataclass(frozen=True)
+class RoutedExpertShape:
+    """The routed-expert shape a model passes to MoELayer, reported before the
+    model is built by its ``get_routed_expert_shape(config)`` classmethod."""
+
+    num_experts: int
+    top_k: int
+    hidden_size: int
+    intermediate_size: int
 
 
 class BaseCausalLM(nn.Module):

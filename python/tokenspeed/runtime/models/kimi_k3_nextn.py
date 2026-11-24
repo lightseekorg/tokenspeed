@@ -48,11 +48,13 @@ from tokenspeed.runtime.layers.moe.loader import build_moe_checkpoint_loader
 from tokenspeed.runtime.layers.moe.schema import ExpertCheckpointSchema
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
+from tokenspeed.runtime.models.base import RoutedExpertShape
 from tokenspeed.runtime.models.deepseek_v3 import (
     DeepseekV3DraftAttentionMLA,
     absorb_mla_kv_b_proj,
 )
 from tokenspeed.runtime.models.kimi_k3 import (
+    KimiK3ForConditionalGeneration,
     KimiLinearMLAAttention,
     KimiLinearMoE,
     create_kimi_linear_moe,
@@ -550,6 +552,11 @@ class KimiK3ForConditionalGenerationNextN(nn.Module):
 
     def get_hot_token_id(self):
         return None
+
+    @classmethod
+    def get_routed_expert_shape(cls, config) -> RoutedExpertShape:
+        # The MTP decoder layer runs K3's MoE.
+        return KimiK3ForConditionalGeneration.get_routed_expert_shape(config)
 
     def get_embed_and_head(self) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         return self.language_model.get_embed_and_head()

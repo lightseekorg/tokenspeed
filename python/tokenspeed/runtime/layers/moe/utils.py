@@ -24,6 +24,8 @@ import logging
 from enum import Enum, IntEnum
 from typing import TYPE_CHECKING
 
+from tokenspeed_kernel.platform import current_platform
+
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -243,3 +245,68 @@ def get_deepep_mode() -> DeepEPMode:
         logger.warning("DEEPEP_MODE is not initialized, using auto mode")
         DEEPEP_MODE = DeepEPMode.AUTO
     return DEEPEP_MODE
+
+
+def decode_tokens_per_rank(
+    max_num_seqs: int,
+    attn_dp_size: int,
+    speculative_algorithm: str | None,
+    speculative_num_draft_tokens: int | None,
+) -> int:
+    """Tokens one attention-DP rank feeds a full decode step: its share of
+    --max-num-seqs, each request at the speculative verify width."""
+    verify_tokens = (
+        speculative_num_draft_tokens if speculative_algorithm is not None else 1
+    )
+    return max_num_seqs // attn_dp_size * verify_tokens
+
+
+def gluon_petit_model_capacity(
+    server_args: ServerArgs, model_config, draft_model_config
+):
+    """Gluon Petit's per-rank token capacity for the served models, or None
+    without Petit on CDNA4.
+
+    The smallest capacity among the routed-expert shapes the target's model
+    class and the draft's report (``get_routed_expert_shape``) at this EP size;
+    a draft class that reports none has no routed experts. Raises ValueError
+    when the target reports no shape, or a shape Petit does not serve.
+    """
+    if server_args.all2all_backend != "gluon_petit" or not current_platform().is_cdna4:
+        return None
+    # A capacity query for the selected backend, not a kernel call: no plan to
+    # select through the registry exists before the model is built.
+    from tokenspeed_kernel.ops.moe.gluon import gluon_petit_capacity
+
+    from tokenspeed.runtime.model_loader import get_model_architecture
+
+    model_class, architecture = get_model_architecture(model_config)
+    if not hasattr(model_class, "get_routed_expert_shape"):
+        raise ValueError(
+            f"--all2all-backend gluon_petit sizes its workspace from the model's "
+            f"routed experts, but {architecture} does not report them; implement "
+            f"{model_class.__name__}.get_routed_expert_shape"
+        )
+    shapes = [model_class.get_routed_expert_shape(model_config.hf_config)]
+    if draft_model_config is not None:
+        draft_class, _ = get_model_architecture(draft_model_config)
+        if hasattr(draft_class, "get_routed_expert_shape"):
+            shapes.append(
+                draft_class.get_routed_expert_shape(draft_model_config.hf_config)
+            )
+    ep_size = server_args.mapping.moe.ep_size
+    capacities = []
+    for shape in shapes:
+        capacity = gluon_petit_capacity(
+            shape.num_experts,
+            shape.top_k,
+            shape.hidden_size,
+            shape.intermediate_size,
+            ep_size,
+        )
+        if capacity is None:
+            raise ValueError(
+                f"Gluon Petit MegaMoE has no profile for {shape} at EP{ep_size}"
+            )
+        capacities.append(capacity)
+    return min(capacities, key=lambda capacity: capacity.max_tokens_per_rank)

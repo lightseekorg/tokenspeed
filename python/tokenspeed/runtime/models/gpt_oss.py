@@ -59,6 +59,7 @@ from tokenspeed.runtime.models.base import (
     BaseCausalLM,
     BaseMoEDecoderLayer,
     BaseTransformerModel,
+    RoutedExpertShape,
 )
 from tokenspeed.runtime.models.utils import validate_attention_partition
 from tokenspeed.runtime.utils import add_prefix, get_colorful_logger
@@ -484,6 +485,15 @@ class GptOssForCausalLM(BaseCausalLM):
             num_layers=config.num_hidden_layers,
             num_logical_experts=config.num_local_experts,
             num_groups=None,
+        )
+
+    @classmethod
+    def get_routed_expert_shape(cls, config) -> RoutedExpertShape:
+        return RoutedExpertShape(
+            num_experts=config.num_local_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
         )
 
     def _get_default_weight_mapping(self):
