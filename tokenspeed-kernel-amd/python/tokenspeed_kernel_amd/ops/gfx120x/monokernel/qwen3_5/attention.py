@@ -96,10 +96,13 @@ def _halves(x):
 
 
 @gluon.jit
-def _store_head(ptr, x):
-    """Store the warp sum of one head's ``[W, 1, HEAD]`` partial."""
-    y = gl.sum(gl.reshape(x, [x.shape[0], HEAD]), 0)
-    gl.store(ptr + gl.arange(0, HEAD, y.type.layout), y)
+def _store_pair(ptr, stride, x):
+    """Store the warp sums of two heads' ``[W, 2, HEAD]`` partials at ``ptr``
+    and ``ptr + stride``."""
+    y = gl.sum(x, 0)
+    head = gl.arange(0, 2, gl.SliceLayout(1, y.type.layout))
+    d = gl.arange(0, HEAD, gl.SliceLayout(0, y.type.layout))
+    gl.store(ptr + head[:, None] * stride + d[None, :], y)
 
 
 @gluon.constexpr_function
@@ -267,20 +270,14 @@ def attention(mb, stage: gl.constexpr, ctx):
             k = k_n
             v = v_n
         out = part + task.to(gl.int64) * GPAD * HEAD
-        # Sum the warps one head at a time: a whole-tile reduction would go
-        # through LDS in many small rounds.
+        # Sum the warps two heads at a time: a pair's reduction fits LDS next
+        # to the activation.
         acca = _finish(ma, la, acca, lse + task * GPAD)
         even, odd = _halves(acca)
-        h0, h2 = _halves(even)
-        h1, h3 = _halves(odd)
-        _store_head(out, h0)
-        _store_head(out + HEAD, h1)
-        _store_head(out + 2 * HEAD, h2)
-        _store_head(out + 3 * HEAD, h3)
+        _store_pair(out, 2 * HEAD, even)
+        _store_pair(out + HEAD, 2 * HEAD, odd)
         accb = _finish(mb_, lb, accb, lse + task * GPAD + 4)
-        h4, h5 = _halves(accb)
-        _store_head(out + 4 * HEAD, h4)
-        _store_head(out + 5 * HEAD, h5)
+        _store_pair(out + 4 * HEAD, HEAD, accb)
         gl.barrier()
         one = gl.arange(0, 1, mailbox.lane_layout(W))
         mb_row.put("part", task % (KV_HEADS * SPLITS) + one, one, sem="release")
