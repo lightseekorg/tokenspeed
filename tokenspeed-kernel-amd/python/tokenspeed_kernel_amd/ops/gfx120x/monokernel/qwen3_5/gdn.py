@@ -165,7 +165,7 @@ def recurrence(mb, stage: gl.constexpr, ctx):
         pz, pa = _pairs(mb_row, iz), _pairs(mb_row, ia)
         retries = 0
         while (mailbox._stale(pz, expected) + mailbox._stale(pa, expected)) > 0:
-            gl.inline_asm("s_sleep 1")
+            gl.inline_asm("s_sleep 32")
             retries += 1
             if retries > mailbox.MAX_RETRIES:
                 gl.inline_asm("s_trap 2")
@@ -187,7 +187,7 @@ def recurrence(mb, stage: gl.constexpr, ctx):
             + mailbox._stale(pk, expected)
             + mailbox._stale(pv, expected)
         ) > 0:
-            gl.inline_asm("s_sleep 1")
+            gl.inline_asm("s_sleep 32")
             retries += 1
             if retries > mailbox.MAX_RETRIES:
                 gl.inline_asm("s_trap 2")

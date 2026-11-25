@@ -43,7 +43,8 @@ reads.
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
-from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import _dot8, _unpack
+from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import _dot8, _perm
+from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import _unpack as unpack_select
 from tokenspeed_kernel_amd.ops.gfx120x.monokernel import mailbox
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 
@@ -51,6 +52,33 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 TASK_ROWS = gl.constexpr(32)
 # Groups (32 K values) per lane per K chunk is one; a chunk spans 32 groups.
 CHUNK_GROUPS = gl.constexpr(32)
+
+
+@gluon.jit
+def _signed_e2m1_x2(nibbles):
+    """Four E2M1 codes (one per byte) as twice their value in int8.
+
+    ``v_perm_b32`` returns table byte ``s`` for a selector ``s`` of 0-7, the
+    sign (0x00 or 0xFF) of table byte 1, 3, 5 or 7 for 8-11, 0x00 for 12 and
+    0xFF for 13-15. One lookup takes the code, the other the code with its
+    sign bit flipped, so each code reads its value from one table and a
+    constant from the other. The tables hold the value XOR that constant, and
+    the XOR of the two lookups is the value.
+    """
+    positive = _perm(0xF3F7F904, 0x030201FF, nibbles)
+    negative = _perm(0x0B0705FC, 0x0201FF00, nibbles ^ 0x08080808)
+    return positive ^ negative
+
+
+@gluon.jit
+def unpack(word):
+    """A packed word's low and high E2M1 nibbles as int8 x 4 each, in four
+    instructions a nibble set (``unpack_select``, the decode GEMM's, takes
+    seven)."""
+    return (
+        _signed_e2m1_x2(word & 0x0F0F0F0F),
+        _signed_e2m1_x2((word >> 4) & 0x0F0F0F0F),
+    )
 
 
 def region_pairs(k: int) -> int:
@@ -144,7 +172,7 @@ class Activation:
         their ``[n, CHUNK_GROUPS]`` scales as chunks ``chunk ..`` of row
         ``row`` (within one buffer)."""
         n: gl.constexpr = words.shape[0]
-        lo, hi = _unpack(words.to(gl.uint32))
+        lo, hi = unpack(words.to(gl.uint32))
         lo = gl.reshape(lo.to(gl.int32, bitcast=True), [n, 1, CHUNK_GROUPS, 4])
         hi = gl.reshape(hi.to(gl.int32, bitcast=True), [n, 1, CHUNK_GROUPS, 4])
         scales = gl.reshape(scales, [n, 1, CHUNK_GROUPS])
@@ -422,6 +450,7 @@ def _gemv_step(
     PAIR: gl.constexpr,
     words,
     groups,
+    UNPACK: gl.constexpr,
 ):
     """One chunk of a task: issue the next chunk's weight loads (or the next
     task's first chunk's), then add this chunk's dot products to ``acc``."""
@@ -435,7 +464,7 @@ def _gemv_step(
     packed_n = gl.load(W + nrows[:, None, None] * (K // 8) + nwords[None, :, :])
     ws_n = gl.load(WS + nrows[:, None] * G + gl.minimum(nbase + groups, G - 1)[None, :])
     a0, a1, a_scale = a
-    w0, w1 = _unpack(packed.to(gl.uint32))
+    w0, w1 = UNPACK(packed.to(gl.uint32))
     dot32 = gl.sum(_dot8(a0[:, None, :, :], a1[:, None, :, :], w0[None], w1[None]), 3)
     value_layout: gl.constexpr = dot32.type.layout
     # The 2x of both operands is removed with the -2 in the bias.
@@ -473,6 +502,7 @@ def gemv(
     ctx,
     PAIR: gl.constexpr = 0,
     first=None,
+    UNPACK: gl.constexpr = unpack,
 ):
     """This CTA's tasks of stage ``stage``: ``y = x @ W.T`` for every row of
     the launch over 32-row tasks, so each weight streams once.
@@ -489,6 +519,7 @@ def gemv(
         WS: ``[N, K/32]`` UE8M0 weight scales.
         ctx: The epilogue's operands.
         first: :func:`gemv_first`'s loads, when the caller issued them.
+        UNPACK: The weight decode, :func:`unpack` or ``unpack_select``.
     """
     G: gl.constexpr = K // 32
     ROWS: gl.constexpr = schedule.rows(mb.plan)
@@ -516,12 +547,40 @@ def gemv(
         for base in range(0, GH, CHUNK_GROUPS):
             a = act.chunk(base, AL, gl.SliceLayout(1, YL))
             acc, packed, ws = _gemv_step(
-                acc, a, packed, ws, base, task, rows, W, WS, N, K, PAIR, words, groups
+                acc,
+                a,
+                packed,
+                ws,
+                base,
+                task,
+                rows,
+                W,
+                WS,
+                N,
+                K,
+                PAIR,
+                words,
+                groups,
+                UNPACK,
             )
         for base in range(GH, G, CHUNK_GROUPS):
             a = act.tail_chunk(base, AL, gl.SliceLayout(1, YL))
             acc, packed, ws = _gemv_step(
-                acc, a, packed, ws, base, task, rows, W, WS, N, K, PAIR, words, groups
+                acc,
+                a,
+                packed,
+                ws,
+                base,
+                task,
+                rows,
+                W,
+                WS,
+                N,
+                K,
+                PAIR,
+                words,
+                groups,
+                UNPACK,
             )
         y = gl.sum(acc, 2)
         for row in gl.static_range(ROWS):
@@ -543,5 +602,7 @@ __all__ = [
     "quantize",
     "region_pairs",
     "store_bf16",
+    "unpack",
+    "unpack_select",
     "warm",
 ]

@@ -83,7 +83,7 @@ def poll(scratch, offsets, tag, sem: gl.constexpr = "relaxed"):
     pairs = gl.atomic_load(scratch + offsets, sem="relaxed", scope="gpu")
     retries = 0
     while _stale(pairs, expected) > 0:
-        gl.inline_asm("s_sleep 1")
+        gl.inline_asm("s_sleep 32")
         retries += 1
         if retries > MAX_RETRIES:
             gl.inline_asm("s_trap 2")

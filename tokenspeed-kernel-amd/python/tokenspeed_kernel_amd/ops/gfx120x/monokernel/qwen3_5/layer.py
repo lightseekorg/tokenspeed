@@ -142,6 +142,7 @@ def gluon_qwen3_5_delta_layer_gfx120x(
             "qkvzba",
             projection_ctx,
             first=first,
+            UNPACK=_projection_unpack(schedule.rows(PLAN)),
         )
         gdn.recurrence(mb, "b3", recurrence_ctx)
         mx.warm(gemvs[2], sink, HIDDEN, gdn.VALUE, 1)
@@ -161,6 +162,14 @@ def gluon_qwen3_5_delta_layer_gfx120x(
             gemvs,
             eps,
         )
+
+
+@gluon.constexpr_function
+def _projection_unpack(rows):
+    """The weight decode of ``in_proj_qkvzba``. At one row the shorter decode
+    measured slower here (399.8 vs 396.2 us per layer, with every other GEMV
+    on the shorter one), at two rows faster (421.7 vs 423.1)."""
+    return mx.unpack_select if rows == 1 else mx.unpack
 
 
 @gluon.jit
