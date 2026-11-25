@@ -102,6 +102,72 @@ def _store_head(ptr, x):
     gl.store(ptr + gl.arange(0, HEAD, y.type.layout), y)
 
 
+@gluon.constexpr_function
+def _tile(heads):
+    """``[tokens, heads, HEAD]``: a token per warp, ``heads`` heads of 8 dims
+    per thread."""
+    return gl.BlockedLayout([1, heads, 8], [1, 1, 32], [16, 1, 1], [2, 1, 0])
+
+
+@gluon.jit
+def _queries(qkv_row, first, q_w, cos_sin, pos, eps, HEADS_: gl.constexpr):
+    """The normalized, rotated and scaled queries of heads ``first ..`` as
+    ``[HEADS_, HEAD]``."""
+    QL: gl.constexpr = gl.SliceLayout(0, _tile(HEADS_))
+    heads = first + gl.arange(0, HEADS_, gl.SliceLayout(1, QL))
+    d = gl.arange(0, HEAD, gl.SliceLayout(0, QL))
+    q = _norm_rope(
+        qkv_row, heads[:, None] * 2 * HEAD, q_w, cos_sin, pos, d[None, :], eps
+    )
+    # The 1 / sqrt(HEAD) score scale is a power of two: exact on the query.
+    return q.to(gl.bfloat16).to(gl.float32) * (1.0 / 16.0)
+
+
+@gluon.jit
+def _empty(HEADS_: gl.constexpr):
+    """The running maximum, sum and accumulator of ``HEADS_`` heads."""
+    L3: gl.constexpr = _tile(HEADS_)
+    SL: gl.constexpr = gl.SliceLayout(2, L3)
+    return (
+        gl.full([16, HEADS_], -1e30, gl.float32, SL),
+        gl.zeros([16, HEADS_], gl.float32, SL),
+        gl.zeros([16, HEADS_, HEAD], gl.float32, L3),
+    )
+
+
+@gluon.jit
+def _attend(q, k, v, live, m, l, acc):
+    """One step of 16 tokens (FP32 ``k`` and ``v``, a token per warp; ``live``
+    marks the tokens of the split) for the heads of ``q``."""
+    L3: gl.constexpr = acc.type.layout
+    KL: gl.constexpr = gl.SliceLayout(1, L3)
+    k = gl.convert_layout(k, KL)
+    v = gl.convert_layout(v, KL)
+    s = gl.sum(q[None, :, :] * k[:, None, :], 2)
+    alive = gl.convert_layout(live, gl.SliceLayout(1, gl.SliceLayout(2, L3)))
+    s = gl.where(alive[:, None], s, float("-inf"))
+    m_n = gl.maximum(m, s)
+    alpha = gl.exp(m - m_n)
+    p = gl.exp(s - m_n)
+    l = l * alpha + p
+    p = p.to(gl.bfloat16).to(gl.float32)
+    acc = acc * alpha[:, :, None] + p[:, :, None] * v[:, None, :]
+    return m_n, l, acc
+
+
+@gluon.jit
+def _finish(m, l, acc, lse):
+    """Normalize a split's accumulator over its tokens and store the heads'
+    log-sum-exp at ``lse``."""
+    top = gl.max(m, 0)
+    f = gl.exp(m - gl.max(m, 0, keep_dims=True))
+    total = gl.sum(l * f, 0)
+    acc = acc * (f / gl.maximum(total, 1e-30)[None, :])[:, :, None]
+    heads = gl.arange(0, m.shape[1], gl.SliceLayout(0, m.type.layout))
+    gl.store(lse + heads, gl.where(total > 0, top + gl.log(total), float("-inf")))
+    return acc
+
+
 @gluon.jit
 def attention(mb, stage: gl.constexpr, ctx):
     """This CTA's tasks of stage ``stage`` (``SPLITS`` per row and KV head), from row
@@ -135,16 +201,10 @@ def attention(mb, stage: gl.constexpr, ctx):
     ) = ctx
     gl.static_assert(gl.num_warps() == 16, "a task's warps take every 16th token")
     W: gl.constexpr = 16
-    L3: gl.constexpr = gl.BlockedLayout([1, GPAD, 8], [1, 1, 32], [W, 1, 1], [2, 1, 0])
-    QL: gl.constexpr = gl.SliceLayout(0, L3)
-    KL: gl.constexpr = gl.SliceLayout(1, L3)
-    SL: gl.constexpr = gl.SliceLayout(2, L3)
-    hq = gl.arange(0, GPAD, gl.SliceLayout(1, QL))
-    dq = gl.arange(0, HEAD, gl.SliceLayout(0, QL))
+    # A token's key or value row: a token per warp, 8 dims per thread.
+    KL: gl.constexpr = gl.BlockedLayout([1, 8], [1, 32], [W, 1], [1, 0])
     wk = gl.arange(0, W, gl.SliceLayout(1, KL))
     dk = gl.arange(0, HEAD, gl.SliceLayout(0, KL))
-    ws = gl.arange(0, W, gl.SliceLayout(1, SL))
-    hs = gl.arange(0, GPAD, gl.SliceLayout(0, SL))
     lanes = gl.arange(0, 32 * W, mailbox.lane_layout(W))
     task, rounds = schedule.stage_rounds(mb.plan, stage)
     for _ in range(rounds):
@@ -175,13 +235,10 @@ def attention(mb, stage: gl.constexpr, ctx):
             gl.where(i < 56, K_ // 32 + kvh * 8 + i - 48, V_ // 32 + kvh * 8 + i - 56),
         )
         mb_row.poll("qkv", flag, sem="acquire")
-        heads = gl.minimum(kvh * GROUP + hq, HEADS - 1)
-        q = _norm_rope(
-            qkv_row, heads[:, None] * 2 * HEAD, q_w, cos_sin, pos, dq[None, :], eps
-        )
-        # The 1 / sqrt(HEAD) score scale is a power of two: exact on the query.
-        q = gl.where(hq[:, None] < GROUP, q.to(gl.bfloat16).to(gl.float32), 0.0)
-        q = q * (1.0 / 16.0)
+        # The group's six heads run as four and two: a padded tile of eight
+        # would hold a quarter of its registers for nothing.
+        qa = _queries(qkv_row, kvh * GROUP, q_w, cos_sin, pos, eps, 4)
+        qb = _queries(qkv_row, kvh * GROUP + 4, q_w, cos_sin, pos, eps, 2)
         dk1 = dk[None, :]
         k_cur = _norm_rope(qkv_row, K_ + kvh * HEAD, k_w, cos_sin, pos, dk1, eps)
         k_cur = k_cur.to(gl.bfloat16)
@@ -189,9 +246,8 @@ def attention(mb, stage: gl.constexpr, ctx):
         if split == 0:
             gl.store(k_cache + slot * (KV_HEADS * HEAD) + cache[None, :], k_cur)
             gl.store(v_cache + slot * (KV_HEADS * HEAD) + cache[None, :], v_cur)
-        m = gl.full([W, GPAD], -1e30, gl.float32, SL)
-        l = gl.zeros([W, GPAD], gl.float32, SL)
-        acc = gl.zeros([W, GPAD, HEAD], gl.float32, L3)
+        ma, la, acca = _empty(4)
+        mb_, lb, accb = _empty(2)
         for n0 in range(start, end, W):
             # Issue the next 16 tokens' loads before this step's math.
             p_n = gl.minimum(n0 + W + wk, n - 1)
@@ -202,42 +258,29 @@ def attention(mb, stage: gl.constexpr, ctx):
             # The token itself comes from registers; tokens past the split
             # (clamped loads) must not reach the values as NaN.
             cur = (n0 + wk == n - 1)[:, None]
+            live = n0 + wk < end
             k = gl.where(cur, k_cur, k).to(gl.float32)
-            v = gl.where((n0 + wk < end)[:, None], v, 0.0)
+            v = gl.where(live[:, None], v, 0.0)
             v = gl.where(cur, v_cur, v).to(gl.float32)
-            s = gl.sum(q[None, :, :] * k[:, None, :], 2)
-            s = gl.where((n0 + ws < end)[:, None], s, float("-inf"))
-            m_n = gl.maximum(m, s)
-            alpha = gl.exp(m - m_n)
-            p = gl.exp(s - m_n)
-            l = l * alpha + p
-            p = p.to(gl.bfloat16).to(gl.float32)
-            acc = acc * alpha[:, :, None] + p[:, :, None] * v[:, None, :]
-            m = m_n
+            ma, la, acca = _attend(qa, k, v, live, ma, la, acca)
+            mb_, lb, accb = _attend(qb, k, v, live, mb_, lb, accb)
             k = k_n
             v = v_n
-        top = gl.max(m, 0)
-        f = gl.exp(m - gl.max(m, 0, keep_dims=True))
-        total = gl.sum(l * f, 0)
-        acc = acc * (f / gl.maximum(total, 1e-30)[None, :])[:, :, None]
+        out = part + task.to(gl.int64) * GPAD * HEAD
         # Sum the warps one head at a time: a whole-tile reduction would go
         # through LDS in many small rounds.
-        even, odd = _halves(acc)
-        ee, eo = _halves(even)
-        oe, oo = _halves(odd)
-        out = part + task.to(gl.int64) * GPAD * HEAD
-        h0, h4 = _halves(ee)
+        acca = _finish(ma, la, acca, lse + task * GPAD)
+        even, odd = _halves(acca)
+        h0, h2 = _halves(even)
+        h1, h3 = _halves(odd)
         _store_head(out, h0)
-        _store_head(out + 4 * HEAD, h4)
-        h2, _ = _halves(eo)
-        _store_head(out + 2 * HEAD, h2)
-        h1, h5 = _halves(oe)
         _store_head(out + HEAD, h1)
-        _store_head(out + 5 * HEAD, h5)
-        h3, _ = _halves(oo)
+        _store_head(out + 2 * HEAD, h2)
         _store_head(out + 3 * HEAD, h3)
-        lse_v = gl.where(total > 0, top + gl.log(total), float("-inf"))
-        gl.store(lse + task * GPAD + hs, lse_v)
+        accb = _finish(mb_, lb, accb, lse + task * GPAD + 4)
+        h4, h5 = _halves(accb)
+        _store_head(out + 4 * HEAD, h4)
+        _store_head(out + 5 * HEAD, h5)
         gl.barrier()
         one = gl.arange(0, 1, mailbox.lane_layout(W))
         mb_row.put("part", task % (KV_HEADS * SPLITS) + one, one, sem="release")
