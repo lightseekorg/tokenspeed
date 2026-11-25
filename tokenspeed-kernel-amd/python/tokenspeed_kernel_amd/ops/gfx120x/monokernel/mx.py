@@ -440,6 +440,165 @@ def warm(W, sink, N: gl.constexpr, K: gl.constexpr):
     )
 
 
+# How far ahead of the compute CTAs a reader reads. Data that was read long
+# before its use comes back slowly and slows the readers.
+LEAD_BYTES = gl.constexpr(24_000_000)
+
+
+# A launch's stages that the readers follow are numbered in order; the
+# compute CTAs' progress is ``stage * STAGE_STEPS + steps`` (of a GEMV: the
+# rounds started).
+STAGE_STEPS = gl.constexpr(1 << 16)
+
+
+@gluon.jit
+def put_progress(mb, value, speaker):
+    """Publish the compute CTAs' progress; ``speaker`` tells whether this
+    CTA is the one that speaks for all."""
+    one = gl.arange(0, 1, mailbox.lane_layout(gl.num_warps()))
+    mb.put("progress", one, value + one * 0, mask=speaker & (one == 0))
+
+
+@gluon.jit
+def _fresh(mb, pair):
+    """A pair's payload if it carries the mailbox's tag, else 0."""
+    same = (pair >> 32) == (mb.tag.to(gl.int64) & 0xFFFFFFFF)
+    return gl.max(gl.where(same, (pair & 0xFFFFFFFF).to(gl.int32), 0), 0)
+
+
+@gluon.jit
+def progress(mb):
+    """The compute CTAs' progress (:func:`put_progress`; 0 before the first
+    stage)."""
+    # One thread reads it: a read from every wave would crowd the queue that
+    # the compute CTAs' loads wait in.
+    one = gl.arange(0, 1, mailbox.lane_layout(gl.num_warps()))
+    at = mb.scratch + schedule.region(mb.plan, "progress") + one
+    return _fresh(mb, gl.atomic_load(at, sem="relaxed", scope="gpu"))
+
+
+@gluon.jit
+def put_done(mb):
+    """Tell the readers that this compute CTA is through its last stage."""
+    one = gl.arange(0, 1, mailbox.lane_layout(gl.num_warps()))
+    mb.put("done", gl.program_id(0) + one, one)
+
+
+@gluon.jit
+def _all_done(mb):
+    lanes = gl.arange(0, 32 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
+    at = mb.scratch + schedule.region(mb.plan, "done")
+    pairs = gl.atomic_load(
+        at + gl.minimum(lanes, schedule.grid(mb.plan) - 1), sem="relaxed", scope="gpu"
+    )
+    return mailbox._stale(pairs, mb.tag.to(gl.int64) & 0xFFFFFFFF) == 0
+
+
+@gluon.constexpr_function
+def _task_bytes(stage):
+    """Weight bytes of a task of a ``(tasks, K, PAIR)`` stage."""
+    return stage[1] * (32 if stage[2] else 16)
+
+
+@gluon.jit
+def read_tasks(
+    mb,
+    W,
+    sink,
+    STAGE: gl.constexpr,
+    STAGES: gl.constexpr,
+    READERS: gl.constexpr,
+    LAST: gl.constexpr = False,
+):
+    """A reader CTA's share of GEMV stage number ``STAGE``: it reads the
+    weight rows of the tasks that the compute CTAs have not started into
+    the memory-side cache, round by round, until they are past the stage.
+    A reader waits for no stage input, so the bus stays busy while the
+    compute CTAs hand a stage's output on, and they find their tasks cached.
+
+    ``STAGES`` is ``(tasks, K, PAIR)`` of the launch's stages in order (see
+    :func:`gemv`; zeros for a stage that is no GEMV), then of the next
+    launch's first one, which the readers read (``LAST``) until every
+    compute CTA is done. A reader stays
+    within ``LEAD_BYTES`` of the weight the compute CTAs have started. It
+    leaves its position in the next launch's weight in region ``rpos`` under
+    the next launch's tag, and starts stage 0 from the position it finds.
+
+    Args:
+        W: ``[N, K/8]`` int32 view of the stage's weight.
+        sink: A 2-element int32 buffer (see :func:`warm`).
+        READERS: The launch's reader CTAs.
+    """
+    TASKS: gl.constexpr = STAGES[STAGE][0]
+    K: gl.constexpr = STAGES[STAGE][1]
+    PAIR: gl.constexpr = STAGES[STAGE][2]
+    L: gl.constexpr = gl.BlockedLayout([2, 4], [1, 32], [gl.num_warps(), 1], [1, 0])
+    r = gl.arange(0, TASK_ROWS, gl.SliceLayout(1, L))
+    words = gl.arange(0, 128, gl.SliceLayout(0, L))
+    acc = gl.zeros([TASK_ROWS, 128], gl.int32, L)
+    one = gl.arange(0, 1, mailbox.lane_layout(gl.num_warps()))
+    # Tasks a round of the compute CTAs covers, and a reader's share of it.
+    C: gl.constexpr = schedule.grid(mb.plan)
+    PER: gl.constexpr = (C + READERS - 1) // READERS
+    reader = mailbox.reader(mb.plan)
+    round_ = 0
+    index = 0
+    if STAGE == 0:
+        saved = mb.scratch + schedule.region(mb.plan, "rpos") + reader + one
+        position = _fresh(mb, gl.atomic_load(saved, sem="relaxed", scope="gpu"))
+        round_ = position // 4096
+        index = position % 4096
+    going = True
+    while going:
+        at = progress(mb)
+        stage = at // STAGE_STEPS
+        # The compute CTAs took the rounds they have started.
+        first = gl.where(stage == STAGE, at % STAGE_STEPS, 0)
+        behind = round_ < first
+        round_ = gl.where(behind, first, round_)
+        index = gl.where(behind, 0, index)
+        task = round_ * C + reader + index * READERS
+        going = (stage <= STAGE) & (round_ * C < TASKS)
+        if LAST:
+            going = going & (not _all_done(mb))
+        # Weight bytes before the compute CTAs' position and before this round.
+        done = 0
+        before = 0
+        offset = 0
+        for i in gl.static_range(len(STAGES)):
+            started = gl.minimum(at % STAGE_STEPS * C, STAGES[i][0])
+            done = gl.where(stage == i, offset + started * _task_bytes(STAGES[i]), done)
+            if i == STAGE:
+                before = offset + round_ * C * _task_bytes(STAGES[i])
+            offset += STAGES[i][0] * _task_bytes(STAGES[i])
+        if going & (before - done >= LEAD_BYTES):
+            gl.inline_asm("s_sleep 8")
+        elif going:
+            if (task < (round_ + 1) * C) & (task < TASKS):
+                for h in gl.static_range(2 if PAIR else 1):
+                    rows = (h * PAIR + task * TASK_ROWS + r).to(gl.int64)
+                    for base in range(0, K // 8, 128):
+                        acc ^= gl.load(
+                            W
+                            + rows[:, None] * (K // 8)
+                            + gl.minimum(base + words, K // 8 - 1)[None, :]
+                        )
+            index += 1
+            if index == PER:
+                index = 0
+                round_ += 1
+    if LAST:
+        mailbox.Mailbox(mb.scratch, mb.tag + 1, mb.plan).put(
+            "rpos", reader + one, round_ * 4096 + index + one * 0
+        )
+    total = gl.sum(gl.sum(acc, 1), 0)
+    gl.store(
+        sink + gl.arange(0, 1, gl.SliceLayout(1, L)),
+        total + gl.zeros([1], gl.int32, gl.SliceLayout(1, L)),
+        mask=total == gl.load(sink + 1),
+    )
+
+
 @gluon.constexpr_function
 def _gemv_layout(rows, num_warps):
     """``[ROWS_P, R, CHUNK_GROUPS, 4]``: activation rows per thread, weight
@@ -513,12 +672,13 @@ def _gemv_step(
     words,
     groups,
     UNPACK: gl.constexpr,
+    G_: gl.constexpr,
 ):
-    """One chunk of a task: issue the next chunk's weight loads (or the next
-    task's first chunk's), then add this chunk's dot products to ``acc``."""
+    """One chunk of a task: issue the next chunk's weight loads (or the first
+    chunk's of the CTA's next task, ``G_`` tasks on), then add this chunk's
+    dot products to ``acc``."""
     G: gl.constexpr = K // 32
     R: gl.constexpr = acc.shape[1]
-    G_ = gl.num_programs(0)
     last = base + CHUNK_GROUPS >= G
     nbase = gl.where(last, 0, base + CHUNK_GROUPS)
     nrows = gl.where(last, _task_rows(task + G_, N, R, PAIR, rows.type.layout), rows)
@@ -565,6 +725,7 @@ def gemv(
     PAIR: gl.constexpr = 0,
     first=None,
     UNPACK: gl.constexpr = unpack,
+    PROGRESS: gl.constexpr = -1,
 ):
     """This CTA's tasks of stage ``stage``: ``y = x @ W.T`` for every row of
     the launch over 32-row tasks, so each weight streams once.
@@ -582,6 +743,8 @@ def gemv(
         ctx: The epilogue's operands.
         first: :func:`gemv_first`'s loads, when the caller issued them.
         UNPACK: The weight decode, :func:`unpack` or ``unpack_select``.
+        PROGRESS: The stage's number (see ``STAGE_STEPS``) when the launch
+            has readers (:func:`read_tasks`), which follow the rounds.
     """
     G: gl.constexpr = K // 32
     ROWS: gl.constexpr = schedule.rows(mb.plan)
@@ -605,6 +768,8 @@ def gemv(
     # Chunks past the head buffer (``act.NA``) read the tail buffer.
     GH: gl.constexpr = G if G < act.NA * CHUNK_GROUPS else act.NA * CHUNK_GROUPS
     for i in range(rounds):
+        if PROGRESS >= 0:
+            put_progress(mb, PROGRESS * STAGE_STEPS + i + 1, gl.program_id(0) == 0)
         acc = gl.zeros([RP, R, CHUNK_GROUPS], gl.float32, YL)
         for base in range(0, GH, CHUNK_GROUPS):
             a = act.chunk(base, AL, gl.SliceLayout(1, YL))
@@ -624,6 +789,7 @@ def gemv(
                 words,
                 groups,
                 UNPACK,
+                G_,
             )
         for base in range(GH, G, CHUNK_GROUPS):
             a = act.tail_chunk(base, AL, gl.SliceLayout(1, YL))
@@ -643,6 +809,7 @@ def gemv(
                 words,
                 groups,
                 UNPACK,
+                G_,
             )
         y = gl.sum(acc, 2)
         for row in gl.static_range(ROWS):
@@ -658,10 +825,14 @@ __all__ = [
     "gemv",
     "gemv_first",
     "load_activation",
+    "progress",
+    "put_done",
+    "put_progress",
     "put_row_bf16",
     "put_mxfp4",
     "put_swiglu_mxfp4",
     "quantize",
+    "read_tasks",
     "region_pairs",
     "store_bf16",
     "unpack",

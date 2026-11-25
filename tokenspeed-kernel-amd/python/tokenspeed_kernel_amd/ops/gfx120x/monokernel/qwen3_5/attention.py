@@ -96,10 +96,8 @@ def _halves(x):
 
 
 @gluon.jit
-def _store_pair(ptr, stride, x):
-    """Store the warp sums of two heads' ``[W, 2, HEAD]`` partials at ``ptr``
-    and ``ptr + stride``."""
-    y = gl.sum(x, 0)
+def _store_pair(ptr, stride, y):
+    """Store two heads' ``[2, HEAD]`` partials at ``ptr`` and ``ptr + stride``."""
     head = gl.arange(0, 2, gl.SliceLayout(1, y.type.layout))
     d = gl.arange(0, HEAD, gl.SliceLayout(0, y.type.layout))
     gl.store(ptr + head[:, None] * stride + d[None, :], y)
@@ -159,20 +157,18 @@ def _attend(q, k, v, live, m, l, acc):
 
 
 @gluon.jit
-def _finish(m, l, acc, lse):
-    """Normalize a split's accumulator over its tokens and store the heads'
-    log-sum-exp at ``lse``."""
+def _finish(m, l, acc):
+    """Normalize a split's accumulator over its tokens; returns it and the
+    heads' log-sum-exp."""
     top = gl.max(m, 0)
     f = gl.exp(m - gl.max(m, 0, keep_dims=True))
     total = gl.sum(l * f, 0)
     acc = acc * (f / gl.maximum(total, 1e-30)[None, :])[:, :, None]
-    heads = gl.arange(0, m.shape[1], gl.SliceLayout(0, m.type.layout))
-    gl.store(lse + heads, gl.where(total > 0, top + gl.log(total), float("-inf")))
-    return acc
+    return acc, gl.where(total > 0, top + gl.log(total), float("-inf"))
 
 
 @gluon.jit
-def attention(mb, stage: gl.constexpr, ctx):
+def attention(mb, stage: gl.constexpr, ctx, SPREAD: gl.constexpr = 0):
     """This CTA's tasks of stage ``stage`` (``SPLITS`` per row and KV head), from row
     buffer ``qkv`` (flags ``qkv``) to the partial buffers (flags ``part``).
 
@@ -184,6 +180,12 @@ def attention(mb, stage: gl.constexpr, ctx):
     ``PAGE``-token pages, each row's length with its token and its token's
     slot, and FP32 ``[rows * KV_HEADS * SPLITS, GPAD, HEAD]`` / ``[..,
     GPAD]`` partial buffers. A task serves one row.
+
+    A one-row launch with readers passes ``SPREAD``: with more tokens than
+    that, every CTA of the launch (the readers and the idle second CTAs of
+    the compute WGPs too) takes one task, as in a launch without readers. A
+    long context's attention is bound by its cache stream, which 64 CTAs
+    carry better than the compute CTAs and the readers ahead of them.
     """
     (
         qkv,
@@ -210,6 +212,13 @@ def attention(mb, stage: gl.constexpr, ctx):
     dk = gl.arange(0, HEAD, gl.SliceLayout(0, KL))
     lanes = gl.arange(0, 32 * W, mailbox.lane_layout(W))
     task, rounds = schedule.stage_rounds(mb.plan, stage)
+    if SPREAD:
+        spread = gl.load(seq_lens) > SPREAD
+        mine = gl.where(gl.program_id(0) < schedule.grid(mb.plan), rounds, 0)
+        rounds = gl.where(
+            spread, (gl.program_id(0) < KV_HEADS * SPLITS).to(gl.int32), mine
+        )
+        task = gl.where(spread, gl.program_id(0), task)
     for _ in range(rounds):
         row = task // (KV_HEADS * SPLITS)
         kvh = task // SPLITS % KV_HEADS
@@ -271,17 +280,51 @@ def attention(mb, stage: gl.constexpr, ctx):
             v = v_n
         out = part + task.to(gl.int64) * GPAD * HEAD
         # Sum the warps two heads at a time: a pair's reduction fits LDS next
-        # to the activation.
-        acca = _finish(ma, la, acca, lse + task * GPAD)
+        # to the activation. Every reduction comes before the first store: a
+        # reduction's barrier waits for the stores before it.
+        acca, lse_a = _finish(ma, la, acca)
         even, odd = _halves(acca)
+        even = gl.sum(even, 0)
+        odd = gl.sum(odd, 0)
+        accb, lse_b = _finish(mb_, lb, accb)
+        pair = gl.sum(accb, 0)
+        gl.store(lse + task * GPAD + gl.arange(0, 4, lse_a.type.layout), lse_a)
+        gl.store(lse + task * GPAD + 4 + gl.arange(0, 2, lse_b.type.layout), lse_b)
         _store_pair(out, 2 * HEAD, even)
         _store_pair(out + HEAD, 2 * HEAD, odd)
-        accb = _finish(mb_, lb, accb, lse + task * GPAD + 4)
-        _store_pair(out + 4 * HEAD, HEAD, accb)
+        _store_pair(out + 4 * HEAD, HEAD, pair)
         gl.barrier()
         one = gl.arange(0, 1, mailbox.lane_layout(W))
         mb_row.put("part", task % (KV_HEADS * SPLITS) + one, one, sem="release")
         task += schedule.grid(mb.plan)
+
+
+@gluon.jit
+def read_cache(ctx, sink, reader, READERS: gl.constexpr):
+    """A reader CTA's share (every ``READERS``-th block of 16 tokens) of row
+    0's cached keys and values, into the memory-side cache: the attention
+    tasks then wait for no cold load. ``ctx`` is :func:`attention`'s and
+    ``sink`` :func:`..mx.warm`'s."""
+    k_cache = ctx[5]
+    v_cache = ctx[6]
+    page_table = ctx[7]
+    seq_lens = ctx[9]
+    PAGE: gl.constexpr = ctx[14]
+    W: gl.constexpr = gl.num_warps()
+    L: gl.constexpr = gl.BlockedLayout([1, 32], [1, 32], [W, 1], [1, 0])
+    wk = gl.arange(0, W, gl.SliceLayout(1, L))
+    d = gl.arange(0, KV_HEADS * HEAD, gl.SliceLayout(0, L))
+    n = gl.load(seq_lens)
+    acc = gl.zeros([W, KV_HEADS * HEAD], gl.int32, L)
+    for start in range(reader * W, n, READERS * W):
+        p = gl.minimum(start + wk, n - 1)
+        page = gl.load(page_table + p // PAGE).to(gl.int64) * PAGE + p % PAGE
+        off = page[:, None] * (KV_HEADS * HEAD) + d[None, :]
+        acc ^= gl.load(k_cache + off).to(gl.int16, bitcast=True).to(gl.int32)
+        acc ^= gl.load(v_cache + off).to(gl.int16, bitcast=True).to(gl.int32)
+    total = gl.sum(gl.sum(acc, 1), 0)
+    one = gl.arange(0, 1, gl.SliceLayout(1, L))
+    gl.store(sink + one, total + one * 0, mask=total == gl.load(sink + 1))
 
 
 @gluon.jit
@@ -326,4 +369,4 @@ def merge(mb, stage: gl.constexpr, ctx):
         task += schedule.grid(mb.plan)
 
 
-__all__ = ["attention", "merge", "regions"]
+__all__ = ["attention", "merge", "read_cache", "regions"]

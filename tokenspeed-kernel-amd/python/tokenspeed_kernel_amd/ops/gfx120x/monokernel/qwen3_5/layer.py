@@ -31,9 +31,13 @@ the input norm, ``b1`` and ``b3``; then ``c1`` through ``m2``. The compiler
 sizes each part's registers on its own, so the recurrence's head state does
 not lower the MLP's occupancy. The parts share the launch tag, so the second
 reads the mailbox regions the first wrote. ``b3`` starts on the CTAs after
-``b1``'s last round, so a head runs as soon as its inputs land. A Gated
-DeltaNet layer of one row runs both parts in one launch (``PART`` 0), which
-saves the launch boundary.
+``b1``'s last round, so a head runs as soon as its inputs land.
+
+A layer of one row runs both parts in one launch (``PART`` 0) on
+``COMPUTE_CTAS`` compute CTAs, one a WGP, and the CTAs of the other WGPs
+only read (``mx.read_tasks``): they bring the weights into the memory-side
+cache just ahead of the compute CTAs, also while those hand a stage's
+output on, so the memory bus stays busy through the layer.
 
 Stages, in plan order (every CTA walks them; :mod:`gdn`, :mod:`..mx`):
 
@@ -66,6 +70,20 @@ INTERMEDIATE = gl.constexpr(17408)
 VALUE = gl.constexpr(6144)  # output projection input of both layers
 
 
+GRID = 64
+# The compute CTAs of a one-row launch, one a WGP: the other five WGPs hold
+# the readers (see the module docstring).
+COMPUTE_CTAS = 27
+# The mailbox regions of a launch with readers (``mx.read_tasks``): each
+# reader's position in the next launch's first weight (first, so both
+# layers' plans have it in the same place), the compute CTAs' progress and
+# their done flags.
+_READER_REGIONS = (("rpos", GRID), ("progress", 1), ("done", GRID))
+# Above this many tokens a one-row launch's attention tasks run on all its
+# CTAs (``attention.attention``).
+SPREAD_TOKENS = gl.constexpr(2048)
+
+
 @functools.cache
 def delta_plan(grid: int, rows: int) -> Plan:
     """The plan of a Gated DeltaNet layer launch of ``rows`` rows (one
@@ -86,7 +104,9 @@ def delta_plan(grid: int, rows: int) -> Plan:
             Stage("m1", i // 32, 0, reads=("attn",), writes=("mlp",)),
             Stage("m2", h // 32, 0, reads=("mlp",)),
         ),
-        regions=gdn.regions() + (("attn", h // 32), ("mlp", mx.region_pairs(i))),
+        regions=_READER_REGIONS
+        + gdn.regions()
+        + (("attn", h // 32), ("mlp", mx.region_pairs(i))),
         rows=rows,
         chain=1,
     )
@@ -127,47 +147,103 @@ def gluon_qwen3_5_delta_layer_gfx120x(
     :func:`gdn.recurrence`'s operands.
     """
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN)
-    if PART != 2:
-        if PART == 0:
-            act = mx.allocate_activation(schedule.rows(PLAN), INTERMEDIATE)
-        else:
-            act = mx.allocate_activation(schedule.rows(PLAN), HIDDEN)
-        first = _input_norm(
-            mb, act, x, residual, norms[0], eps, "b1", gemvs[0], gemvs[1], gdn.PROJ
-        )
-        mx.gemv(
-            mb,
-            "b1",
-            act,
-            gemvs[0],
-            gemvs[1],
-            gdn.PROJ,
-            HIDDEN,
-            gdn.projection_epilogue,
-            "qkvzba",
-            projection_ctx,
-            first=first,
-            UNPACK=_projection_unpack(schedule.rows(PLAN)),
-        )
-        gdn.recurrence(mb, "b3", recurrence_ctx)
-        mx.warm(gemvs[2], sink, HIDDEN, VALUE)
-    if PART != 1:
-        if PART == 2:
-            act = mx.allocate_activation(schedule.rows(PLAN), INTERMEDIATE)
-        _post_attention(
-            mb,
-            act,
-            x,
-            residual,
-            out,
-            residual_out,
-            attn_row,
-            next_proj,
-            sink,
-            norms,
-            gemvs,
-            eps,
-        )
+    READERS: gl.constexpr = _readers(PLAN)
+    if READERS:
+        if mailbox.is_reader(PLAN):
+            _read_first(mb, gemvs[0], sink, gdn.PROJ)
+            _read_rest(mb, gemvs, next_proj, sink, gdn.PROJ)
+    if gl.program_id(0) < schedule.grid(PLAN):
+        if PART != 2:
+            if PART == 0:
+                act = mx.allocate_activation(schedule.rows(PLAN), INTERMEDIATE)
+            else:
+                act = mx.allocate_activation(schedule.rows(PLAN), HIDDEN)
+            first = _input_norm(
+                mb, act, x, residual, norms[0], eps, "b1", gemvs[0], gemvs[1], gdn.PROJ
+            )
+            mx.gemv(
+                mb,
+                "b1",
+                act,
+                gemvs[0],
+                gemvs[1],
+                gdn.PROJ,
+                HIDDEN,
+                gdn.projection_epilogue,
+                "qkvzba",
+                projection_ctx,
+                first=first,
+                UNPACK=_projection_unpack(schedule.rows(PLAN)),
+                PROGRESS=0 if READERS else -1,
+            )
+            gdn.recurrence(mb, "b3", recurrence_ctx)
+            if not READERS:
+                mx.warm(gemvs[2], sink, HIDDEN, VALUE)
+        if PART != 1:
+            if PART == 2:
+                act = mx.allocate_activation(schedule.rows(PLAN), INTERMEDIATE)
+            _post_attention(
+                mb,
+                act,
+                x,
+                residual,
+                out,
+                residual_out,
+                attn_row,
+                next_proj,
+                sink,
+                norms,
+                gemvs,
+                eps,
+            )
+
+
+@gluon.constexpr_function
+def _readers(plan):
+    """The reader CTAs of a launch of ``plan`` (see ``mailbox.is_reader``)."""
+    return GRID - 2 * schedule.grid(plan) if schedule.grid(plan) < GRID else 0
+
+
+@gluon.constexpr_function
+def _read_stages(proj):
+    """``mx.read_tasks``'s stages of a layer whose first GEMV has ``proj``
+    rows: its four GEMVs and the next layer's first one. The next layer is
+    of either kind: the rows that both first weights have."""
+    h, i = int(HIDDEN), int(INTERMEDIATE)
+    return (
+        (proj // 32, h, 0),
+        (h // 32, int(VALUE), 0),
+        (i // 32, h, i),
+        (h // 32, i, 0),
+        (min(int(gdn.PROJ), int(attention.PROJ)) // 32, h, 0),
+    )
+
+
+@gluon.jit
+def _read_first(mb, W, sink, PROJ: gl.constexpr, cache_ctx=None):
+    """A reader CTA's first stage: the first GEMV's weight (``PROJ`` rows),
+    then with ``cache_ctx`` (:func:`attention.attention`'s operands) the
+    cached keys and values, just before attention needs them, unless the
+    context is long and the reader takes an attention task itself
+    (``SPREAD_TOKENS``)."""
+    READERS: gl.constexpr = _readers(mb.plan)
+    mx.read_tasks(mb, W, sink, 0, _read_stages(PROJ), READERS)
+    if cache_ctx is not None:
+        if gl.load(cache_ctx[9]) <= SPREAD_TOKENS:
+            attention.read_cache(cache_ctx, sink, mailbox.reader(mb.plan), READERS)
+
+
+@gluon.jit
+def _read_rest(mb, gemvs, next_proj, sink, PROJ: gl.constexpr):
+    """A reader CTA's other stages: the layer's weights in the order the
+    compute CTAs take them (:func:`..mx.read_tasks`), then the next layer's
+    first one."""
+    READERS: gl.constexpr = _readers(mb.plan)
+    STAGES: gl.constexpr = _read_stages(PROJ)
+    mx.read_tasks(mb, gemvs[2], sink, 1, STAGES, READERS)
+    mx.read_tasks(mb, gemvs[4], sink, 2, STAGES, READERS)
+    mx.read_tasks(mb, gemvs[6], sink, 3, STAGES, READERS)
+    mx.read_tasks(mb, next_proj, sink, 4, STAGES, READERS, LAST=True)
 
 
 @gluon.constexpr_function
@@ -215,6 +291,7 @@ def _post_attention(
 ):
     """The second launch of either layer: ``c1`` through ``m2`` from the
     ``VALUE``-wide MXFP4 input of the output projection in region ``o``."""
+    READERS: gl.constexpr = _readers(mb.plan)
     index, valid = norm.row_index(HIDDEN)
     first = mx.gemv_first(mb, "c1", gemvs[2], gemvs[3], HIDDEN, VALUE)
     mx.load_activation(mb, "o", act, VALUE)
@@ -230,6 +307,7 @@ def _post_attention(
         "attn",
         (attn_row,),
         first=first,
+        PROGRESS=1 if READERS else -1,
     )
     # Every CTA holds the new residual; each stores its own groups of it.
     mine = index // 32 % schedule.grid(mb.plan) == gl.program_id(0)
@@ -260,6 +338,7 @@ def _post_attention(
         (),
         PAIR=INTERMEDIATE,
         first=first,
+        PROGRESS=2 if READERS else -1,
     )
     first = mx.gemv_first(mb, "m2", gemvs[6], gemvs[7], HIDDEN, INTERMEDIATE)
     mx.load_activation(mb, "mlp", act, INTERMEDIATE)
@@ -275,8 +354,12 @@ def _post_attention(
         "",
         (out,),
         first=first,
+        PROGRESS=3 if READERS else -1,
     )
-    mx.warm(next_proj, sink, gdn.PROJ, HIDDEN)
+    if READERS:
+        mx.put_done(mb)
+    else:
+        mx.warm(next_proj, sink, gdn.PROJ, HIDDEN)
 
 
 @functools.cache
@@ -284,21 +367,27 @@ def attention_plan(grid: int, rows: int) -> Plan:
     """The plan of a full-attention layer launch of ``rows`` rows (one
     request each) on ``grid`` CTAs."""
     h, i = int(HIDDEN), int(INTERMEDIATE)
+    last = (int(attention.PROJ) // 32) % grid
+    merged = int(attention.HEADS) - int(attention.GROUP)
     return Plan(
         grid=grid,
         stages=(
             Stage("a1", int(attention.PROJ) // 32, 0, writes=("qkv",)),
+            # Attention starts on the CTAs after the projection's last round;
+            # they have the tasks of a third round, if there is one.
             Stage(
                 "a2",
                 rows * int(attention.KV_HEADS) * int(attention.SPLITS),
-                0,
+                last,
                 reads=("qkv",),
                 writes=("part",),
             ),
+            # With readers those CTAs merge the last KV head's heads, which
+            # wait for the third round anyway.
             Stage(
                 "a3",
                 rows * int(attention.HEADS),
-                0,
+                (last - merged) % grid if grid < GRID else 0,
                 reads=("qkv", "part"),
                 writes=("o",),
             ),
@@ -306,7 +395,9 @@ def attention_plan(grid: int, rows: int) -> Plan:
             Stage("m1", i // 32, 0, reads=("attn",), writes=("mlp",)),
             Stage("m2", h // 32, 0, reads=("mlp",)),
         ),
-        regions=attention.regions() + (("attn", h // 32), ("mlp", mx.region_pairs(i))),
+        regions=_READER_REGIONS
+        + attention.regions()
+        + (("attn", h // 32), ("mlp", mx.region_pairs(i))),
         rows=rows,
         chain=1,
     )
@@ -339,55 +430,70 @@ def gluon_qwen3_5_attention_layer_gfx120x(
     :func:`attention.attention`'s operands.
     """
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN)
+    READERS: gl.constexpr = _readers(PLAN)
+    compute = gl.program_id(0) < schedule.grid(PLAN)
     if PART == 1:
         act = mx.allocate_activation(schedule.rows(PLAN), HIDDEN)
-        first = _input_norm(
-            mb,
-            act,
-            x,
-            residual,
-            norms[0],
-            eps,
-            "a1",
-            gemvs[0],
-            gemvs[1],
-            attention.PROJ,
-        )
-        mx.gemv(
-            mb,
-            "a1",
-            act,
-            gemvs[0],
-            gemvs[1],
-            attention.PROJ,
-            HIDDEN,
-            mx.put_row_bf16,
-            "qkv",
-            (attention_ctx[0],),
-            first=first,
-        )
-        attention.attention(mb, "a2", attention_ctx)
-        attention.merge(mb, "a3", attention_ctx)
-        mx.warm(gemvs[2], sink, HIDDEN, VALUE)
-    if PART == 2:
+    else:
         act = mx.allocate_activation(schedule.rows(PLAN), INTERMEDIATE)
-        _post_attention(
-            mb,
-            act,
-            x,
-            residual,
-            out,
-            residual_out,
-            attn_row,
-            next_proj,
-            sink,
-            norms,
-            gemvs,
-            eps,
-        )
+    if PART != 2:
+        if READERS:
+            if mailbox.is_reader(PLAN):
+                _read_first(mb, gemvs[0], sink, attention.PROJ, attention_ctx)
+        if compute:
+            first = _input_norm(
+                mb,
+                act,
+                x,
+                residual,
+                norms[0],
+                eps,
+                "a1",
+                gemvs[0],
+                gemvs[1],
+                attention.PROJ,
+            )
+            mx.gemv(
+                mb,
+                "a1",
+                act,
+                gemvs[0],
+                gemvs[1],
+                attention.PROJ,
+                HIDDEN,
+                mx.put_row_bf16,
+                "qkv",
+                (attention_ctx[0],),
+                first=first,
+                PROGRESS=0 if READERS else -1,
+            )
+        # Every CTA: with readers, a long context's tasks run on all of them.
+        attention.attention(mb, "a2", attention_ctx, SPREAD_TOKENS if READERS else 0)
+        if compute:
+            attention.merge(mb, "a3", attention_ctx)
+            if not READERS:
+                mx.warm(gemvs[2], sink, HIDDEN, VALUE)
+    if READERS:
+        if mailbox.is_reader(PLAN):
+            _read_rest(mb, gemvs, next_proj, sink, attention.PROJ)
+    if PART != 1:
+        if compute:
+            _post_attention(
+                mb,
+                act,
+                x,
+                residual,
+                out,
+                residual_out,
+                attn_row,
+                next_proj,
+                sink,
+                norms,
+                gemvs,
+                eps,
+            )
 
 
-GRID = 64
 # The most rows (requests) a launch serves.
 MAX_ROWS = 2
 # The launches' shared buffers, in bytes per row (:func:`workspace`).
@@ -400,8 +506,9 @@ WORKSPACE_BYTES = MAX_ROWS * (2 * _ROW + _QKV + _PART * (int(attention.HEAD) + 1
 def scratch_pairs() -> int:
     """The int64 mailbox pairs that a launch of either layer needs."""
     return max(
-        delta_plan(GRID, MAX_ROWS).scratch_pairs,
-        attention_plan(GRID, MAX_ROWS).scratch_pairs,
+        plan(grid, rows).scratch_pairs
+        for plan in (delta_plan, attention_plan)
+        for grid, rows in ((GRID, MAX_ROWS), (COMPUTE_CTAS, 1))
     )
 
 
@@ -508,9 +615,9 @@ def launch_gluon_qwen3_5_delta_layer_gfx120x(
         state_out,
         ssm_state.stride(0),
     )
-    plan = delta_plan(GRID, x.shape[0]).key
-    # One row runs as one launch (PART 0), which saves a launch boundary;
-    # two rows measured slower that way and run the two parts.
+    # One row runs as one launch (PART 0) with readers; two rows measured
+    # slower that way and run the two parts on every CTA.
+    plan = delta_plan(COMPUTE_CTAS if x.shape[0] == 1 else GRID, x.shape[0]).key
     for part in (0,) if x.shape[0] == 1 else (1, 2):
         gluon_qwen3_5_delta_layer_gfx120x[(GRID,)](
             *args,
@@ -580,8 +687,8 @@ def launch_gluon_qwen3_5_attention_layer_gfx120x(
         eps,
         k_cache.shape[1],
     )
-    plan = attention_plan(GRID, x.shape[0]).key
-    for part in (1, 2):
+    plan = attention_plan(COMPUTE_CTAS if x.shape[0] == 1 else GRID, x.shape[0]).key
+    for part in (0,) if x.shape[0] == 1 else (1, 2):
         gluon_qwen3_5_attention_layer_gfx120x[(GRID,)](
             *args, ctx, eps, plan, part, num_warps=16, waves_per_eu=8
         )
