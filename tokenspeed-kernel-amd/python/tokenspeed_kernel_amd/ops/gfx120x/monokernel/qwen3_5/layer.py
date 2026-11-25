@@ -31,7 +31,9 @@ the input norm, ``b1`` and ``b3``; then ``c1`` through ``m2``. The compiler
 sizes each part's registers on its own, so the recurrence's head state does
 not lower the MLP's occupancy. The parts share the launch tag, so the second
 reads the mailbox regions the first wrote. ``b3`` starts on the CTAs after
-``b1``'s last round, so a head runs as soon as its inputs land.
+``b1``'s last round, so a head runs as soon as its inputs land. A Gated
+DeltaNet layer of one row runs both parts in one launch (``PART`` 0), which
+saves the launch boundary.
 
 Stages, in plan order (every CTA walks them; :mod:`gdn`, :mod:`..mx`):
 
@@ -110,8 +112,8 @@ def gluon_qwen3_5_delta_layer_gfx120x(
     PLAN: gl.constexpr,
     PART: gl.constexpr,
 ):
-    """Part ``PART`` of one Gated DeltaNet decoder layer (see the
-    module docstring).
+    """Part ``PART`` of one Gated DeltaNet decoder layer, or both parts with
+    ``PART`` 0 (see the module docstring).
 
     ``attn_row`` is a BF16 ``[HIDDEN]`` buffer for the output projection.
     Each part ends by warming the next launch's first GEMV round
@@ -125,8 +127,11 @@ def gluon_qwen3_5_delta_layer_gfx120x(
     :func:`gdn.recurrence`'s operands.
     """
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN)
-    if PART == 1:
-        act = mx.allocate_activation(schedule.rows(PLAN), HIDDEN)
+    if PART != 2:
+        if PART == 0:
+            act = mx.allocate_activation(schedule.rows(PLAN), INTERMEDIATE)
+        else:
+            act = mx.allocate_activation(schedule.rows(PLAN), HIDDEN)
         first = _input_norm(
             mb, act, x, residual, norms[0], eps, "b1", gemvs[0], gemvs[1], gdn.PROJ
         )
@@ -146,8 +151,9 @@ def gluon_qwen3_5_delta_layer_gfx120x(
         )
         gdn.recurrence(mb, "b3", recurrence_ctx)
         mx.warm(gemvs[2], sink, HIDDEN, gdn.VALUE, 1)
-    if PART == 2:
-        act = mx.allocate_activation(schedule.rows(PLAN), INTERMEDIATE)
+    if PART != 1:
+        if PART == 2:
+            act = mx.allocate_activation(schedule.rows(PLAN), INTERMEDIATE)
         _post_attention(
             mb,
             act,
@@ -458,7 +464,8 @@ def launch_gluon_qwen3_5_delta_layer_gfx120x(
     state_out,
     eps,
 ):
-    """Run one Gated DeltaNet decoder layer for 1 to ``MAX_ROWS`` rows, one request each (two launches).
+    """Run one Gated DeltaNet decoder layer for 1 to ``MAX_ROWS`` rows, one request each (one launch
+    for one row, else two).
 
     Args:
         weights: ``gemvs`` (``(int32 weight, UE8M0 scale)`` of
@@ -502,7 +509,9 @@ def launch_gluon_qwen3_5_delta_layer_gfx120x(
         ssm_state.stride(0),
     )
     plan = delta_plan(GRID, x.shape[0]).key
-    for part in (1, 2):
+    # One row runs as one launch (PART 0), which saves a launch boundary;
+    # two rows measured slower that way and run the two parts.
+    for part in (0,) if x.shape[0] == 1 else (1, 2):
         gluon_qwen3_5_delta_layer_gfx120x[(GRID,)](
             *args,
             projection,
