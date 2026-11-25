@@ -280,6 +280,62 @@ def _load_chunks(
 
 
 @gluon.jit
+def _chunk_pairs(
+    mb, region: gl.constexpr, K: gl.constexpr, c0: gl.constexpr, n: gl.constexpr
+):
+    """One relaxed read of the pairs of chunks ``c0 .. c0 + n`` of an
+    activation: (packed words, scales)."""
+    G: gl.constexpr = K // 32
+    g0: gl.constexpr = c0 * CHUNK_GROUPS
+    flat = gl.arange(
+        0, 4 * n * CHUNK_GROUPS, gl.BlockedLayout([4], [32], [gl.num_warps()], [0])
+    )
+    group = gl.arange(0, n * CHUNK_GROUPS, mailbox.lane_layout(gl.num_warps()))
+    at = mb.scratch + schedule.region(mb.plan, region)
+    words = gl.atomic_load(
+        at + gl.minimum(4 * g0 + flat, 4 * G - 1), sem="relaxed", scope="gpu"
+    )
+    scales = gl.atomic_load(
+        at + K // 8 + gl.minimum(g0 + group, G - 1), sem="relaxed", scope="gpu"
+    )
+    return words, scales
+
+
+@gluon.jit
+def _load_two(mb, region: gl.constexpr, act, row, K: gl.constexpr, steps: gl.constexpr):
+    """:func:`_load_chunks` for two steps in one round trip: every read
+    issues before any is checked."""
+    expected = mb.tag.to(gl.int64) & 0xFFFFFFFF
+    a, sa = _chunk_pairs(mb, region, K, steps[0][0], steps[0][1])
+    b, sb = _chunk_pairs(mb, region, K, steps[1][0], steps[1][1])
+    retries = 0
+    while (
+        mailbox._stale(a, expected)
+        + mailbox._stale(sa, expected)
+        + mailbox._stale(b, expected)
+        + mailbox._stale(sb, expected)
+    ) > 0:
+        gl.inline_asm("s_sleep 32")
+        retries += 1
+        if retries > mailbox.MAX_RETRIES:
+            gl.inline_asm("s_trap 2")
+        a, sa = _chunk_pairs(mb, region, K, steps[0][0], steps[0][1])
+        b, sb = _chunk_pairs(mb, region, K, steps[1][0], steps[1][1])
+    act.store(
+        row,
+        steps[0][0],
+        gl.reshape((a & 0xFFFFFFFF).to(gl.int32), [steps[0][1], CHUNK_GROUPS, 4]),
+        gl.reshape((sa & 0xFFFFFFFF).to(gl.int32), [steps[0][1], CHUNK_GROUPS]),
+    )
+    act.store(
+        row,
+        steps[1][0],
+        gl.reshape((b & 0xFFFFFFFF).to(gl.int32), [steps[1][1], CHUNK_GROUPS, 4]),
+        gl.reshape((sb & 0xFFFFFFFF).to(gl.int32), [steps[1][1], CHUNK_GROUPS]),
+    )
+
+
+@gluon.jit
 def load_activation(mb, region: gl.constexpr, act, K: gl.constexpr):
     """Poll every row's MXFP4 activation in ``region`` into ``act``.
 
@@ -294,8 +350,11 @@ def load_activation(mb, region: gl.constexpr, act, K: gl.constexpr):
     )
     for r in gl.static_range(schedule.rows(mb.plan)):
         row = mb.row(r)
-        for i in gl.static_range(len(steps)):
-            _load_chunks(row, region, act, r, K, steps[i][0], steps[i][1])
+        if len(steps) == 2:
+            _load_two(row, region, act, r, K, steps)
+        else:
+            for i in gl.static_range(len(steps)):
+                _load_chunks(row, region, act, r, K, steps[i][0], steps[i][1])
     gl.barrier()
 
 
