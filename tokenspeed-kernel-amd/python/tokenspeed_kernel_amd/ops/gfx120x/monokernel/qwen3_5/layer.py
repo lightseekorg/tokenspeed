@@ -116,7 +116,7 @@ def gluon_qwen3_5_delta_layer_gfx120x(
     ``PART`` 0 (see the module docstring).
 
     ``attn_row`` is a BF16 ``[HIDDEN]`` buffer for the output projection.
-    Each part ends by warming the next launch's first GEMV round
+    Each part ends by warming a task of the next launch's first GEMV
     (:func:`..mx.warm`): ``out_proj``, then ``next_proj``, the next layer's
     ``in_proj_qkvzba``; ``sink`` is a 2-element int32 buffer for it.
 
@@ -150,7 +150,7 @@ def gluon_qwen3_5_delta_layer_gfx120x(
             UNPACK=_projection_unpack(schedule.rows(PLAN)),
         )
         gdn.recurrence(mb, "b3", recurrence_ctx)
-        mx.warm(gemvs[2], sink, HIDDEN, gdn.VALUE, 1)
+        mx.warm(gemvs[2], sink, HIDDEN, VALUE)
     if PART != 1:
         if PART == 2:
             act = mx.allocate_activation(schedule.rows(PLAN), INTERMEDIATE)
@@ -276,7 +276,7 @@ def _post_attention(
         (out,),
         first=first,
     )
-    mx.warm(next_proj, sink, gdn.PROJ, HIDDEN, 1)
+    mx.warm(next_proj, sink, gdn.PROJ, HIDDEN)
 
 
 @functools.cache
@@ -368,7 +368,7 @@ def gluon_qwen3_5_attention_layer_gfx120x(
         )
         attention.attention(mb, "a2", attention_ctx)
         attention.merge(mb, "a3", attention_ctx)
-        mx.warm(gemvs[2], sink, HIDDEN, VALUE, 1)
+        mx.warm(gemvs[2], sink, HIDDEN, VALUE)
     if PART == 2:
         act = mx.allocate_activation(schedule.rows(PLAN), INTERMEDIATE)
         _post_attention(

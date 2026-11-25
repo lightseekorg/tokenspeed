@@ -410,25 +410,28 @@ def put_swiglu_mxfp4(mb, region: gl.constexpr, task, y, N: gl.constexpr, ctx, ro
 
 
 @gluon.jit
-def warm(W, sink, N: gl.constexpr, K: gl.constexpr, ROUNDS: gl.constexpr):
-    """Read this CTA's first ``ROUNDS`` 32-row tasks of the next launch's GEMV
-    (``W``, ``[N, K/8]`` int32) into the memory-side cache, so the next
-    launch's first rounds stream from cache. The XOR of the words goes to ``sink`` only in
-    the unlikely case that it equals ``sink[1]``, which keeps the loads
-    alive (the store is harmless either way)."""
+def warm(W, sink, N: gl.constexpr, K: gl.constexpr):
+    """Read one 32-row task of this CTA of the next launch's GEMV (``W``,
+    ``[N, K/8]`` int32) into the memory-side cache, so it streams from cache.
+
+    A launch's CTAs ``i`` and ``i + grid / 2`` share a WGP, and the first
+    one's waves win the WGP's ALUs. The first CTA reads its first task, the
+    second its second task: were both tasks cached at once, the second CTA
+    would crawl through its cached task while the first already streams.
+    The XOR of the words goes to ``sink`` only in the unlikely case that it
+    equals ``sink[1]``, which keeps the loads alive (the store is harmless
+    either way)."""
     L: gl.constexpr = gl.BlockedLayout([1, 4], [1, 32], [gl.num_warps(), 1], [1, 0])
     r = gl.arange(0, TASK_ROWS, gl.SliceLayout(1, L))
     words = gl.arange(0, 128, gl.SliceLayout(0, L))
     acc = gl.zeros([TASK_ROWS, 128], gl.int32, L)
-    for i in range(ROUNDS):
-        task = gl.program_id(0) + i * gl.num_programs(0)
-        rows = gl.minimum(task * TASK_ROWS + r, N - 1).to(gl.int64)
-        for base in range(0, K // 8, 128):
-            acc ^= gl.load(
-                W
-                + rows[:, None] * (K // 8)
-                + gl.minimum(base + words, K // 8 - 1)[None, :]
-            )
+    second = gl.program_id(0) // (gl.num_programs(0) // 2)
+    task = gl.program_id(0) + second * gl.num_programs(0)
+    rows = gl.minimum(task * TASK_ROWS + r, N - 1).to(gl.int64)
+    for base in range(0, K // 8, 128):
+        acc ^= gl.load(
+            W + rows[:, None] * (K // 8) + gl.minimum(base + words, K // 8 - 1)[None, :]
+        )
     total = gl.sum(gl.sum(acc, 1), 0)
     gl.store(
         sink + gl.arange(0, 1, gl.SliceLayout(1, L)),
