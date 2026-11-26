@@ -924,7 +924,6 @@ if _HAS_DEEP_GEMM:
         local_tokens: int = 0,
         batch_invariant: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-
         q = q.contiguous()
         q, weights = _pad_index_heads(q, weights)
         q_fp8, scaled_weights = quantize_index_query_weights(
@@ -1179,6 +1178,7 @@ if _HAS_DEEP_GEMM:
                 weights[start:end].contiguous(),
                 row_starts[start:end],
                 row_ends[start:end],
+                clean_logits=False,
                 max_seqlen_k=max(tile_max_seqlen_k, 1),
             )
             logits = _widen_logits_rows(logits)
