@@ -31,6 +31,18 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.configs.deepseek_v41_config import (
         DeepseekV41TextConfig as DeepseekV41TextConfig,
     )
+    from tokenspeed.runtime.configs.hy4_flash_config import (
+        HYV4FlashConfig as HYV4FlashConfig,
+    )
+    from tokenspeed.runtime.configs.hy4_flash_config import (
+        HYV4FlashDFlyConfig as HYV4FlashDFlyConfig,
+    )
+    from tokenspeed.runtime.configs.hy4_flash_config import (
+        HYV4FlashTextConfig as HYV4FlashTextConfig,
+    )
+    from tokenspeed.runtime.configs.hy4_flash_config import (
+        HYV4FlashVisionConfig as HYV4FlashVisionConfig,
+    )
     from tokenspeed.runtime.configs.inkling2 import (
         Inkling2LoopMMConfig as Inkling2LoopMMConfig,
     )
@@ -101,6 +113,10 @@ _CONFIG_MODULES = {
     "BeamConfig": "beam_config",
     "DeepseekV41Config": "deepseek_v41_config",
     "DeepseekV41TextConfig": "deepseek_v41_config",
+    "HYV4FlashConfig": "hy4_flash_config",
+    "HYV4FlashDFlyConfig": "hy4_flash_config",
+    "HYV4FlashTextConfig": "hy4_flash_config",
+    "HYV4FlashVisionConfig": "hy4_flash_config",
     "Qwen3Config": "qwen3_config",
     "Qwen3_5Config": "qwen3_5_config",
     "Qwen3_5MoeConfig": "qwen3_5_config",
