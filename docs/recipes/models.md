@@ -58,7 +58,8 @@ eight. For example, two GB200 trays and one B200 node both provide eight GPUs,
 but each tray runs its own launch command with the distributed-launch flags.
 
 Other hardware has fixed procedures instead of builder commands:
-[Kimi K3 on Hopper](kimi-k3.md#deploy-on-hopper-with-pd-deepep-and-dspark)
+[Hy4-flash on Hopper](hy4-flash.md#serve-on-nvidia-h20-sm90),
+[Kimi K3 on Hopper](kimi-k3.md#deploy-on-hopper-with-pd-deepep-and-dspark),
 and [Qwen3-0.6B on Ascend NPU](../guides/getting-started.md#ascend-npu).
 
 ## Multi-node deployments
@@ -192,6 +193,11 @@ Beam heading). Keep them when you edit this list. -->
 
 - [gpt-oss-20b and gpt-oss-120b](gpt-oss.md): Scale from one GPU to tensor
   parallelism or an AMD Gluon Petit MegaMoE deployment.
+
+### Hy4
+
+- [Hy4-flash](hy4-flash.md): Serve the FP8 checkpoint on NVIDIA Hopper GPUs
+  with optional Engram host tables and embedded DFly2 speculative decoding.
 
 ### Inkling
 
