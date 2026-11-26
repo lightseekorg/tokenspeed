@@ -130,7 +130,7 @@ EXTEND_GRAPH_SPEC_ALGORITHMS = (*STEP_SPEC_ALGORITHMS, "DFLASH", "DSPARK")
 # Block verification reads a dense q, which every DFLASH draft records under
 # it: a base draft's rows, a v2 Domino corrector's candidate pool and a DFlash2
 # walk's candidates.
-BLOCK_REJECTION_ALGORITHMS = ("DSPARK", "EAGLE3", "DFLASH")
+BLOCK_REJECTION_ALGORITHMS = ("DSPARK", "DFLY", "EAGLE3", "DFLASH")
 # Verify rules, named as vLLM's rejection_sample_method.
 REJECTION_SAMPLE_METHODS = ("standard", "block", "synthetic")
 
@@ -1613,7 +1613,7 @@ class ServerArgs:
             if num_speculative_tokens is not None:
                 num_speculative_tokens = int(num_speculative_tokens)
                 self._speculative_widths_explicit = True
-                if self.speculative_algorithm == "DFLASH" or (
+                if self.speculative_algorithm in ("DFLASH", "DFLY") or (
                     self.speculative_algorithm == "DSPARK"
                     and not dspark_uses_base_model
                 ):
@@ -2471,7 +2471,7 @@ class ServerArgs:
             self.drafter_attention_backend = self.attention_backend
 
         if (
-            self.speculative_algorithm in ("MTP", "DSPARK")
+            self.speculative_algorithm in ("MTP", "DSPARK", "DFLY")
             and self.speculative_draft_model_path is None
         ):
             self.draft_model_path_use_base = True
@@ -5935,7 +5935,7 @@ class ServerArgs:
             "--speculative-algorithm",
             type=str,
             help="Speculative algorithm. In-tree: EAGLE3, EAGLE4, MTP, DFLASH, "
-            "DSPARK, DUMMY; plugins may register more (validated after plugin "
+            "DSPARK, DFLY, DUMMY; plugins may register more (validated after plugin "
             "discovery).",
         )
         parser.add_argument(
