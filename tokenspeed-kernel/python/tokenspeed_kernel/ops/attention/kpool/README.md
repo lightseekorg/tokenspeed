@@ -105,3 +105,11 @@ as they already do between devices and runs of an unsplit selection (about
 one pool in one row of a thousand on random keys). Neither split fixes the
 order of a row's pools, which the radix selectors emit in a run-dependent
 order.
+
+## Hy4-flash compressed KPool
+
+`hy4_compress.py` provides Hy4-flash's 4:1 gated group pooling
+(`hy4_pool_group_keys`), interleaved 3D M-RoPE (`compute_hy4_mrope_cos_sin`,
+`apply_interleaved_rope_last_dim`), and masked FP8+scale scatter writes
+(`hy4_quantize_and_store_index_k`) into the paged index-K cache with raw int32
+scale bit stores and runtime page-count / stride arguments.

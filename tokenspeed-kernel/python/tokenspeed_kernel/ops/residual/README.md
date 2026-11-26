@@ -88,3 +88,10 @@ DeepGEMM prenorm and TileKernels produce the pre, post and Sinkhorn mix
 coefficients. The layer input uses the preceding sublayer's pre coefficients.
 Its weighted sum rounds to BF16 before RMSNorm. An FP8 projection consumes
 the normalized activation and group-32 UE8M0 scales from the norm kernel.
+
+## Hy4-flash Identity Hyper-Connections (iHC)
+
+`ihc.py` implements Hy4-flash's Identity Hyper-Connections (`ihc_pre`, `ihc_post`,
+`ihc_head`) over `hc_mult` parallel residual streams without Sinkhorn mixing,
+keeping RMS normalization and stream weighting in FP32 and token counts as
+runtime `int64` scalars.
