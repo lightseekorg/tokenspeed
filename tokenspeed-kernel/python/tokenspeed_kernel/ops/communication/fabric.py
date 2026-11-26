@@ -48,9 +48,11 @@ __all__ = [
     "fabric_allocation_supported",
     "gather_fabric_map",
     "group_has_fabric",
+    "group_has_multicast",
     "group_host_span",
     "host_identity",
     "multicast_reachable",
+    "multicast_supported",
     "symm_mem_reachable",
 ]
 
@@ -66,6 +68,9 @@ _CU_MEM_ALLOC_GRANULARITY_MINIMUM = 0
 _probe_cache: dict[int, bool] = {}
 _fabric_map: list[bool] | None = None
 _host_map: list[int] | None = None
+# Process-wide world multicast map and warning latch gathered once at startup.
+_multicast_map: list[bool] | None = None
+_warned_missing_multicast_map: bool = False
 
 
 class _CUmemLocation(ctypes.Structure):
@@ -297,6 +302,37 @@ class FabricRowAllocator:
             return table, local_bytes
 
 
+def multicast_supported(device_index: int) -> bool:
+    """Returns whether NVLS multicast is available on ``device_index``.
+
+    Delegates to PyTorch's ``_SymmetricMemory.has_multicast_support``, which
+    checks both ``CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED`` and
+    ``TORCH_SYMM_MEM_DISABLE_MULTICAST`` directly.
+
+    Args:
+        device_index: CUDA device ordinal to probe.
+
+    Returns:
+        True if PyTorch symmetric-memory NVLS multicast is supported on the
+        device, False otherwise.
+    """
+    try:
+        from torch._C._autograd import DeviceType
+        from torch._C._distributed_c10d import _SymmetricMemory
+        from torch.distributed import _symmetric_memory  # noqa: F401
+
+        supported = bool(
+            _SymmetricMemory.has_multicast_support(DeviceType.CUDA, device_index)
+        )
+        logger.info(f"NVLS multicast on device {device_index!s}: {supported!s}")
+        return supported
+    except (ImportError, AttributeError, RuntimeError) as exc:
+        logger.warning(
+            f"NVLS multicast probe failed on device {device_index!s}: {exc!s}"
+        )
+        return False
+
+
 def host_identity() -> int:
     """An id every rank on one host computes identically, and no other host does.
 
@@ -336,7 +372,7 @@ def gather_fabric_map() -> list[bool]:
     the ones that entered would wait out the NCCL timeout. The caller it
     replaced read a server argument, which was uniform; this reads the machine.
     """
-    global _fabric_map, _host_map
+    global _fabric_map, _host_map, _multicast_map, _warned_missing_multicast_map
 
     if _fabric_map is not None:
         return _fabric_map
@@ -346,11 +382,17 @@ def gather_fabric_map() -> list[bool]:
         # No fabric to map, so every rank is its own host and every span declines.
         _fabric_map = [False] * world_size
         _host_map = list(range(world_size))
+        _multicast_map = [False] * world_size
+        _warned_missing_multicast_map = False
         return _fabric_map
 
     device = torch.device("cuda", torch.cuda.current_device())
     local = torch.tensor(
-        [int(fabric_allocation_supported(device.index)), host_identity()],
+        [
+            int(fabric_allocation_supported(device.index)),
+            host_identity(),
+            int(multicast_supported(device.index)),
+        ],
         dtype=torch.int64,
         device=device,
     )
@@ -358,8 +400,11 @@ def gather_fabric_map() -> list[bool]:
     torch.distributed.all_gather(gathered, local, group=torch.distributed.group.WORLD)
     _fabric_map = [bool(value[0].item()) for value in gathered]
     _host_map = [int(value[1].item()) for value in gathered]
+    _multicast_map = [bool(value[2].item()) for value in gathered]
+    _warned_missing_multicast_map = False
     logger.info(
         f"fabric allocation available on {sum(_fabric_map)!s}/{len(_fabric_map)!s} "
+        f"ranks, NVLS multicast on {sum(_multicast_map)!s}/{len(_multicast_map)!s} "
         f"ranks across {len(set(_host_map))!s} hosts",
     )
     return _fabric_map
@@ -381,6 +426,35 @@ def group_has_fabric(ranks: Sequence[int]) -> bool:
             "distributed initialization before any reachability gate"
         )
     return all(_fabric_map[rank] for rank in ranks)
+
+
+def group_has_multicast(ranks: Sequence[int]) -> bool:
+    """Returns whether every rank in ``ranks`` reported NVLS multicast support.
+
+    Reads the world map gathered by :func:`gather_fabric_map` with no
+    dispatch-time collective. Returns ``False`` and logs a one-time warning
+    when the map was never gathered, matching :func:`multicast_reachable`'s
+    fail-closed contract so ranks cannot split between symmetric memory and
+    NCCL while surfacing missing initialization hooks.
+
+    Args:
+        ranks: Global ranks belonging to the candidate communication group.
+
+    Returns:
+        True iff the multicast map was gathered and every rank in ``ranks``
+        reported NVLS multicast support.
+    """
+    global _warned_missing_multicast_map
+    if _multicast_map is None:
+        if not _warned_missing_multicast_map:
+            _warned_missing_multicast_map = True
+            logger.warning(
+                "NVLS multicast map was never gathered; call "
+                "gather_fabric_map() at distributed initialization. "
+                "Declining multicast for all groups."
+            )
+        return False
+    return all(_multicast_map[rank] for rank in ranks)
 
 
 def group_host_span(ranks: Sequence[int]) -> int | None:
@@ -416,7 +490,7 @@ def symm_mem_reachable(group: torch.distributed.ProcessGroup) -> bool:
     which host each rank sits on, which the world map records beside the fabric
     verdict.
 
-    Both terms come from the map gathered at distributed initialization, so
+    All terms come from the map gathered at distributed initialization, so
     every rank makes the same local decision, and a map never gathered declines
     rather than guessing at placement.
     """
@@ -436,8 +510,14 @@ def multicast_reachable(group: torch.distributed.ProcessGroup) -> bool:
 
     ``symm_mem`` importing is not enough: a cross-host group without fabric or
     IMEX still reports multicast support locally and then hangs inside the
-    rendezvous instead of letting the caller fall back. Callers that only need
-    unicast peer handles should gate on :func:`symm_mem_reachable` so
+    rendezvous instead of letting the caller fall back, while a host or VM
+    without NVLS multicast (``CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED == 0``
+    or ``TORCH_SYMM_MEM_DISABLE_MULTICAST=1``) completes the rendezvous with
+    valid unicast peer pointers and ``multicast_ptr == 0``. Callers that only
+    need unicast peer handles should gate on :func:`symm_mem_reachable` so
     disabling multicast does not disable unicast peer kernels.
     """
-    return symm_mem_reachable(group)
+    if not symm_mem_reachable(group):
+        return False
+    ranks = torch.distributed.get_process_group_ranks(group)
+    return group_has_multicast(ranks)
