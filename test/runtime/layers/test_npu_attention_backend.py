@@ -110,6 +110,11 @@ def test_npu_allreduce_rmsnorm_uses_device_process_group(monkeypatch):
     # RMSNorm binds its kernel when it is constructed.
     norm = RMSNorm(4)
 
+    # Construct after monkeypatching so self.kernel binds to the reference
+    # rmsnorm; the allreduce-fusion guard (layernorm.py) rejects any other
+    # kernel.
+    norm = RMSNorm(4)
+
     output, output_residual, aux = norm.forward_with_allreduce_fusion(
         rank=0,
         group=(0, 1),
