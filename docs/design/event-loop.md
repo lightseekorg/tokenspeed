@@ -1981,9 +1981,13 @@ does not trigger a probe, and admission always rechecks cache residency.
 Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.
 
-A client's connection ends for good on the first of three events: the Dead
+A client's connection ends for good on the first of these events: the Dead
 sentinel an engine sends as it shuts down, a failure of the client's own
-output socket, or the client being dropped. The reason is published to a
+output socket, a control send failure, or the client being dropped. Control
+send failures close the connection because late replies have no request id
+and cannot safely be assigned to a subsequent operation (see
+[control cancellation](../../tokenspeed-engine/README.md#control-cancellation)).
+The reason is published to a
 supervisor that waits on it, so a worker is withdrawn when the group is gone
 rather than when a request next fails. The sentinel leaves when the rank
 drops its transport, before the cache release that can take seconds.
