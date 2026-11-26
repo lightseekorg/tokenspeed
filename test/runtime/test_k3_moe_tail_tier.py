@@ -88,6 +88,8 @@ def test_workspace_uses_serving_capacity_once(monkeypatch, tp, ep, capacity):
     prealloc = Mock(return_value=True)
     monkeypatch.setattr(mod, "KimiK3LatentTailOp", small)
     monkeypatch.setattr(mod, "multimem_prealloc", prealloc)
+    monkeypatch.setattr(mod.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(mod, "multicast_backend_available", lambda g: True)
     monkeypatch.setattr(mod, "_get_process_group", lambda ranks: group)
     monkeypatch.setattr(mod, "create_allreduce_fusion_workspace", create)
     monkeypatch.setattr(
@@ -299,6 +301,7 @@ def test_up_proj_inject_ar_selects_collective(monkeypatch, m, use_multimem, inje
 
 def _shared_output_comm():
     comm = _comm(enabled=False, capacity=16384, deferred=False)
+    mod.K3MoeTailComm._multimem_group_name = "moe_tp8"
     comm.hidden_size = 16
     comm.mapping = Mapping(
         rank=0, world_size=8, attn_tp_size=8, moe_tp_size=8, moe_ep_size=1
