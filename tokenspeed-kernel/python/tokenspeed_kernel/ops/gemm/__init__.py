@@ -429,6 +429,10 @@ def _reads_mn_major_scales(kernel_name: str) -> bool:
     )
 
 
+def _reads_tma_mn_major_scales(kernel_name: str) -> bool:
+    return kernel_name == "deepgemm_mm_fp8_blockscale"
+
+
 def _validate_gemm_out(
     out: torch.Tensor,
     *,
@@ -793,8 +797,9 @@ def mm_activation_scale_layout(
     Returns:
         ``"online"`` when the kernel ``mm`` selects takes 16-bit ``A``
         itself (feature ``a16_activations``; pass ``A`` unquantized),
-        ``"mn_major"`` when it reads MN-major activation scales, otherwise
-        ``"k_major"``.
+        ``"mn_major_tma"`` when it reads 16-byte TMA-aligned MN-major
+        activation scales, ``"mn_major"`` when it reads dense MN-major
+        activation scales, otherwise ``"k_major"``.
     """
     override = resolve_kernel_override("gemm", "mm", override)
     out_dtype = out_dtype or (out.dtype if out is not None else A.dtype)
@@ -825,6 +830,8 @@ def mm_activation_scale_layout(
     )
     if _kernel_reads_16bit_rows(kernel.name):
         return "online"
+    if _reads_tma_mn_major_scales(kernel.name):
+        return "mn_major_tma"
     return "mn_major" if _reads_mn_major_scales(kernel.name) else "k_major"
 
 
