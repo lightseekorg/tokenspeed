@@ -1722,6 +1722,11 @@ from tokenspeed_kernel.ops.residual.gated_boundary import (  # noqa: E402
     post_norm_residual_pre_norm_bf16_fp8,
     residual_gate_coefficients,
 )
+from tokenspeed_kernel.ops.residual.ihc import (  # noqa: E402
+    ihc_head,
+    ihc_post,
+    ihc_pre,
+)
 from tokenspeed_kernel.ops.residual.wide_residual import (  # noqa: E402
     wide_residual_init,
     wide_residual_read,
@@ -1741,6 +1746,9 @@ __all__ = [
     "gated_residual_finalize_combine_norm",
     "gated_residual_mix",
     "gated_residual_prefill_packed_rows",
+    "ihc_head",
+    "ihc_post",
+    "ihc_pre",
     "mhc_apply_pre",
     "mhc_apply_pre_quantize_fp8",
     "mhc_fused_hc",
