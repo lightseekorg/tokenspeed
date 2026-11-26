@@ -45,6 +45,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     _fp4_value_scale_offset,
     _quantize_fp4_kv_rows,
 )
+from tokenspeed_kernel.ops.quantization._triton_mxfp4 import _mxfp4_encode_rows
 from tokenspeed_kernel.platform import (
     CapabilityRequirement,
     current_platform,
@@ -335,6 +336,28 @@ def _gqa_store_fp4_tile(
 _CACHE_ROW_ALIGN_BYTES = tl.constexpr(16)
 
 
+@triton.jit
+def _mxfp4_store_rows(
+    data_rows,
+    scale_rows,
+    x,
+    row_mask,
+    BLOCK_T: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Quantize fp32 rows [BLOCK_T, BLOCK] to MXFP4 and store the packed
+    E2M1 bytes and the UE8M0 exponents at their rows."""
+    packed, exponent = _mxfp4_encode_rows(x, BLOCK_T, BLOCK)
+    offs = tl.arange(0, BLOCK // 2)
+    tl.store(data_rows[:, None] + offs[None, :], packed, mask=row_mask[:, None])
+    groups = tl.arange(0, BLOCK // 32)
+    tl.store(
+        scale_rows[:, None] + groups[None, :],
+        exponent.to(tl.uint8),
+        mask=row_mask[:, None],
+    )
+
+
 # The KV cache pointers are not specialized: Triton keys a binary on whether a
 # tensor's storage fits in 2 GB, and the KV arena is sized after startup's
 # warm-up (a small probe arena, then the full one). Cache rows are addressed
@@ -407,6 +430,7 @@ def _gqa_prologue_kernel(
     KV_SCALED: tl.constexpr,
     KV_FP4: tl.constexpr,
     INLINE_FP4_SCALES: tl.constexpr,
+    KV_MXFP4: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK: tl.constexpr,
     HALF_BLOCK: tl.constexpr,
@@ -587,6 +611,48 @@ def _gqa_prologue_kernel(
                 BLOCK,
                 INLINE_FP4_SCALES,
                 True,
+            )
+        elif KV_MXFP4:
+            # Whole rotated rows, rounded to the input dtype as an unfused
+            # cache write would hold them, then quantized per 32 channels.
+            keys = _gqa_rotated_rows(
+                rows, o1, o2, half_rotary, IS_NEOX, BLOCK_T, BLOCK, HALF_BLOCK
+            )
+            page = slot // cache_page_size
+            row = slot % cache_page_size
+            _mxfp4_store_rows(
+                tl.multiple_of(
+                    k_cache_ptr
+                    + page * k_cache_stride_p
+                    + row * k_cache_stride_s
+                    + kv_head * k_cache_stride_h,
+                    _CACHE_ROW_ALIGN_BYTES,
+                ),
+                k_scale_ptr
+                + page * k_cache_stride_p
+                + row * k_scale_stride_s
+                + kv_head * k_scale_stride_h,
+                keys.to(k_ptr.dtype.element_ty).to(tl.float32),
+                write_mask,
+                BLOCK_T,
+                BLOCK,
+            )
+            _mxfp4_store_rows(
+                tl.multiple_of(
+                    v_cache_ptr
+                    + page * v_cache_stride_p
+                    + row * v_cache_stride_s
+                    + kv_head * v_cache_stride_h,
+                    _CACHE_ROW_ALIGN_BYTES,
+                ),
+                v_scale_ptr
+                + page * v_cache_stride_p
+                + row * v_scale_stride_s
+                + kv_head * v_scale_stride_h,
+                value.to(tl.float32),
+                write_mask,
+                BLOCK_T,
+                BLOCK,
             )
         else:
             # The request check aligns each dense cache row. State that
@@ -990,8 +1056,67 @@ def triton_gqa_prologue(
     return_kv: bool,
     enable_pdl: bool,
 ) -> GQAPrologueOutput:
+    return _triton_gqa_prologue(
+        q, k, v, norm, rotary, cache, query_dtype, return_kv, enable_pdl
+    )
+
+
+@register_kernel(
+    "attention",
+    "gqa_prologue",
+    name="triton_mxfp4_gqa_prologue",
+    solution="triton",
+    features=frozenset({"materialized_qk_norm"}),
+    capability=CapabilityRequirement(vendors=frozenset({"amd", "nvidia"})),
+    signatures=format_signatures(("q",), "dense", {torch.float16, torch.bfloat16}),
+    priority=Priority.PERFORMANT,
+    traits={
+        "has_norm": BOOLS,
+        "relative_norm": frozenset({False}),
+        "kv_conv": frozenset({"none"}),
+        "kv_format": frozenset({"mxfp4"}),
+        "kv_convert": frozenset({False}),
+        "mrope": BOOLS,
+        # Whole rows quantize in one block; a partially rotated row is not
+        # assembled.
+        "partial_rotary": frozenset({False}),
+        "return_kv": BOOLS,
+        "rope_style": ROPE_STYLES,
+    },
+)
+def triton_mxfp4_gqa_prologue(
+    *,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    norm: HeadNorm | None,
+    rotary: Rotary | None,
+    cache: HeadKVCache,
+    query_dtype: torch.dtype,
+    return_kv: bool,
+    enable_pdl: bool,
+) -> GQAPrologueOutput:
+    """The prologue with the MXFP4 quantization of its K/V rows fused into
+    the cache write: the bytes of the unfused prologue's rows quantized."""
+    return _triton_gqa_prologue(
+        q, k, v, norm, rotary, cache, query_dtype, return_kv, enable_pdl
+    )
+
+
+def _triton_gqa_prologue(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    norm: HeadNorm | None,
+    rotary: Rotary | None,
+    cache: HeadKVCache,
+    query_dtype: torch.dtype,
+    return_kv: bool,
+    enable_pdl: bool,
+) -> GQAPrologueOutput:
     cache_format = cache.format
     fp4 = cache_format is KVCacheFormat.FP4
+    mxfp4 = cache_format is KVCacheFormat.MXFP4
     platform = current_platform()
     # A query to convert takes the copying path even when prepared.
     prepared = (
@@ -1035,8 +1160,11 @@ def triton_gqa_prologue(
         s0, s1, s2 = mrope.section if mrope_rows else (0, 0, 0)
         block_t = _block_tokens(num_tokens, triton.next_power_of_2(head_dim))
         scales = cache.scales if cache_format is KVCacheFormat.FP8_PER_TENSOR else None
-        k_scale = cache.scales.k if fp4 and cache.scales is not None else None
-        v_scale = cache.scales.v if fp4 and cache.scales is not None else None
+        # FP4 and MXFP4 caches carry separate scale planes (inline FP4 rows
+        # have none).
+        scaled_planes = (fp4 or mxfp4) and cache.scales is not None
+        k_scale = cache.scales.k if scaled_planes else None
+        v_scale = cache.scales.v if scaled_planes else None
         # The warp reduction reproduces the four 64-channel groups of the
         # aligned D256 reference RMSNorm. At prefill widths, each lane can
         # reuse its pairs across steps without serial CTA reductions.
@@ -1057,6 +1185,7 @@ def triton_gqa_prologue(
             launch_options["DIRECT_FP16_ROUNDING"] = (
                 fp4 and platform.is_cdna4 and q.dtype == torch.float16
             )
+            launch_options["KV_MXFP4"] = mxfp4
         kernel_launcher(
             kernel,
             (triton.cdiv(num_tokens, block_t), num_q_heads + num_kv_heads),
@@ -1091,10 +1220,10 @@ def triton_gqa_prologue(
             cache.k_cache.stride(-2),
             cache.v_cache.stride(-3),
             cache.v_cache.stride(-2),
-            k_scale.stride(0) if k_scale is not None else 0,
-            k_scale.stride(1) if k_scale is not None else 0,
-            v_scale.stride(0) if v_scale is not None else 0,
-            v_scale.stride(1) if v_scale is not None else 0,
+            k_scale.stride(-3) if k_scale is not None else 0,
+            k_scale.stride(-2) if k_scale is not None else 0,
+            v_scale.stride(-3) if v_scale is not None else 0,
+            v_scale.stride(-2) if v_scale is not None else 0,
             cache.k_cache.shape[1] if cache.k_cache.ndim == 4 else 1,
             cache.k_cache.stride(0),
             cache.v_cache.stride(0),

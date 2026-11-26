@@ -55,9 +55,16 @@ def _mha_pool_class(
     )
     from tokenspeed.runtime.layers.attention.kv_cache.mha import (
         MHATokenToKVPool,
+        MHATokenToKVPoolMXFP4,
         MHATokenToKVPoolMXFP8,
     )
 
+    if cache_format is MHACacheFormat.MXFP4:
+        if family != "mha":
+            raise NotImplementedError(
+                f"mxfp4 KV cache supports the mha family, not {family}"
+            )
+        return MHATokenToKVPoolMXFP4
     if cache_format is MHACacheFormat.FP4:
         if family != "qwen4_exp":
             raise ValueError(

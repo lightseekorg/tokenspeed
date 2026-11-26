@@ -55,6 +55,7 @@ class KVCacheFormat(Enum):
     FP4 = "fp4"
     FP8_PER_TENSOR = "fp8_per_tensor"
     FP8_PER_TOKEN_HEAD = "fp8_per_token_head"
+    MXFP4 = "mxfp4"
 
 
 @dataclass(frozen=True)
@@ -249,6 +250,21 @@ class FP4BlockScales:
 
 
 @dataclass(frozen=True)
+class MXFP4Scales:
+    """UE8M0 scale planes of an MXFP4 cache, one biased exponent per 32
+    channels: ``[pages, rows, heads, head_dim // 32]`` uint8 views whose page
+    stride is that of the packed E2M1 planes they pair with.
+
+    Attributes:
+        k: Key scale plane.
+        v: Value scale plane.
+    """
+
+    k: torch.Tensor
+    v: torch.Tensor
+
+
+@dataclass(frozen=True)
 class FP8TensorScales:
     """Per-tensor scales of an FP8 cache: its rows hold ``K / k`` and ``V / v``.
 
@@ -273,23 +289,28 @@ class HeadKVCache:
         k_cache: ``[slots, heads, dim]`` or ``[pages, rows, heads, dim]``;
             native and unit-scale FP8 writes preserve the field's actual
             page stride. FP4 rows hold ``head_dim // 2`` E2M1 payload bytes
-            followed by ``head_dim // 16`` E4M3 bytes for inline scales.
+            followed by ``head_dim // 16`` E4M3 bytes for inline scales. An
+            MXFP4 cache holds ``[pages, rows, heads, dim // 2]`` packed E2M1
+            bytes, the even channel in the low nibble.
         v_cache: Same geometry and dtype as ``k_cache``.
-        scales: The scale planes of an MXFP8 or FP4 cache, the per-tensor
-            scales of an FP8 one, or ``None`` for unit-scale or inline FP4 rows.
+        scales: The scale planes of an MXFP8, FP4 or MXFP4 cache, the
+            per-tensor scales of an FP8 one, or ``None`` for unit-scale or
+            inline FP4 rows.
         slots: Dense 1-D destination slot of each written row; rows past its
             length (graph padding) are not written.
     """
 
     k_cache: torch.Tensor
     v_cache: torch.Tensor
-    scales: MXFP8Scales | FP4BlockScales | FP8TensorScales | None
+    scales: MXFP8Scales | FP4BlockScales | MXFP4Scales | FP8TensorScales | None
     slots: torch.Tensor
 
     @property
     def format(self) -> KVCacheFormat:
         if isinstance(self.scales, MXFP8Scales):
             return KVCacheFormat.MXFP8
+        if isinstance(self.scales, MXFP4Scales):
+            return KVCacheFormat.MXFP4
         if isinstance(self.scales, FP4BlockScales) or (
             self.scales is None and self.k_cache.dtype == torch.uint8
         ):
@@ -306,6 +327,8 @@ class HeadKVCache:
         width = self.k_cache.shape[-1]
         if self.format is KVCacheFormat.FP4:
             return fp4_kv_head_dim(width, inline_scales=self.scales is None)
+        if self.format is KVCacheFormat.MXFP4:
+            return 2 * width
         return width
 
 
