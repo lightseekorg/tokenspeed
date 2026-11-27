@@ -2039,18 +2039,40 @@ def build_device_side(
             torch.device(server_args.device, gpu_id),
         )
         if server_args.mapping.attn.has_kvp:
-            dsa_attentions = [
-                module
-                for runner in (target, draft)
-                if runner is not None
-                for module in runner.model.modules()
-                if isinstance(module, GlmDsaSparseAttentionMixin)
-            ]
+            from tokenspeed.runtime.layers.attention.configs.base import resolve_dtype
+
+            # The DSA attentions' owned decode top-k gathers FP32 scores and
+            # any absorbed query rider as float words; size the exchange
+            # workspace to the widest module's per-row payload up to
+            # DECODE_FLOAT_EXCHANGE_MAX_BYTES.
             value_attentions = []
-            for attention in dsa_attentions:
-                weight = attention.owned_decode_value_weight()
-                if weight is not None:
-                    value_attentions.append((attention, weight))
+            float_words = False
+            float_row_bytes = 0
+            kv_dtype = resolve_dtype(server_args.kv_cache_dtype)
+            for runner, runner_config in (
+                (target, model_config),
+                (draft, draft_model_config),
+            ):
+                if runner is None or runner_config is None:
+                    continue
+                rider_elem_bytes = (
+                    kv_dtype.itemsize
+                    if kv_dtype == torch.float8_e4m3fn
+                    else runner_config.dtype.itemsize
+                )
+                for module in runner.model.modules():
+                    if not isinstance(module, GlmDsaSparseAttentionMixin):
+                        continue
+                    float_words = True
+                    head_dim = module.kv_lora_rank + module.qk_rope_head_dim
+                    float_row_bytes = max(
+                        float_row_bytes,
+                        module.index_topk * 4
+                        + module.num_local_heads * head_dim * rider_elem_bytes,
+                    )
+                    weight = module.owned_decode_value_weight()
+                    if weight is not None:
+                        value_attentions.append((module, weight))
             value_heads = {
                 attention.num_local_heads for attention, _ in value_attentions
             }
@@ -2064,8 +2086,8 @@ def build_device_side(
                 ),
                 value_heads=value_heads.pop() if len(value_heads) == 1 else None,
                 decode_rows=max_batch_size * decode_input_tokens,
-                # The DSA attentions' owned decode top-k gathers float words.
-                float_words=bool(dsa_attentions),
+                float_words=float_words,
+                float_row_bytes=float_row_bytes or None,
             )
             if takes_group_value_weight(kvp_group):
                 for attention, weight in value_attentions:
