@@ -181,6 +181,11 @@ logger = get_colorful_logger(__name__)
 LOG_MM_TIMING = envs.TOKENSPEED_LOG_MM_TIMING.get()
 LOG_SPEC_ACCEPT_LENGTHS = envs.TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS.get()
 
+# Long chunked-prefill batches select composite MLA prologues; also warming one
+# short extend inside kernel_warmup reaches the fused Triton prologue so it
+# compiles its registered BLOCK_N variants before serving.
+_SHORT_PREFILL_WARMUP_TOKENS = 64
+
 
 def _extra_eager_extend_warmup_tokens(
     config: ModelExecutorConfig, max_num_tokens: int
@@ -1439,8 +1444,18 @@ class ModelExecutor:
                     )
                 else:
                     self._warm_extend(num_tokens)
+                    if num_tokens > _SHORT_PREFILL_WARMUP_TOKENS:
+                        self._warm_target_extend(_SHORT_PREFILL_WARMUP_TOKENS)
                     if self.drafter is not None:
                         self._autotune_draft_experts(num_tokens)
+                        draft_warmup_max_bs = per_rank_max_batch
+                        dummy_bs_cap = self.prefill_graph.max_dummy_batch_size()
+                        if dummy_bs_cap is not None:
+                            draft_warmup_max_bs = min(draft_warmup_max_bs, dummy_bs_cap)
+                        self.drafter.warmup_extend_draft(
+                            prepare_batch=self._prepare_drafter_capture_batch,
+                            max_bs=draft_warmup_max_bs,
+                        )
                     # Elsewhere a missing prefill graph mostly means DeepEP,
                     # whose normal dispatch times out on these extends.
                     for short in _extra_eager_extend_warmup_tokens(
@@ -1491,8 +1506,8 @@ class ModelExecutor:
 
         logger.info(f"Kernel startup warmup finished in {time.time() - tic:.1f}s")
 
-    def _warm_extend(self, num_tokens: int) -> None:
-        """One dummy extend of ``num_tokens`` through the target and draft."""
+    def _warm_target_extend(self, num_tokens: int) -> None:
+        """One dummy extend of ``num_tokens`` through the target model."""
         ib = self.input_buffers
         bs = dummy_batch_size(num_tokens, self.config.context_len)
         ctx = self.prefill_graph.make_dummy_batch(num_tokens, bs)
@@ -1515,6 +1530,10 @@ class ModelExecutor:
                 positions=positions,
                 **self._model_input_kwargs(num_tokens, ctx.bs, rows),
             )
+
+    def _warm_extend(self, num_tokens: int) -> None:
+        """One dummy extend of ``num_tokens`` through the target and draft."""
+        self._warm_target_extend(num_tokens)
         if self.drafter is not None:
             self.drafter.warmup_extend(num_tokens)
 
