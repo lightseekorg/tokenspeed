@@ -1336,7 +1336,7 @@ def test_a_weight_refresh_restacks_the_context_write_weights_in_place(mla) -> No
 def test_dflash2_draft_model_sets_attention_kind_for_prefill_graphs(
     attention_mode: str, expected_kind: str, expects_plan: bool
 ) -> None:
-    """DFlash2DraftModel exposes kimi_mla for MLA drafts so prefill block graphs engage."""
+    """DFlash2DraftModel sets kimi_mla for MLA prefill block graphs."""
     from transformers import PretrainedConfig
 
     from tokenspeed.runtime.distributed.mapping import Mapping

@@ -30,6 +30,7 @@ a stand-in, since the decode graph already records the real one.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 from test.runtime.drafter_prefill_graph_test_utils import RecordingObserver
@@ -415,7 +416,7 @@ def _cpu_mla_pool(n_layers: int, slots: int, width: int, dtype: torch.dtype):
 def test_fused_mla_helper_declines_sharded_placement_and_chunks_prefill(
     monkeypatch,
 ) -> None:
-    """Prefill context writes use chunked fused MLA when cache_placement is None."""
+    """Prefill writes use chunked fused MLA when cache_placement is None."""
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
 
@@ -456,7 +457,7 @@ def test_fused_mla_helper_declines_sharded_placement_and_chunks_prefill(
     assert drafter._fused_kv_workspace_capacity == 2
 
     buf_by_ptr = {buf.data_ptr(): buf for buf in pool.kv_buffer}
-    calls: list[tuple[int, int, tuple[int, ...], tuple[int, ...]]] = []
+    calls: list[tuple[int, int, int, tuple[int, ...], tuple[int, ...]]] = []
 
     def fake_scatter(
         latent,
@@ -478,6 +479,7 @@ def test_fused_mla_helper_declines_sharded_placement_and_chunks_prefill(
             (
                 int(latent.shape[0]),
                 int(latent.shape[1]),
+                int(latent.data_ptr()),
                 tuple(int(x) for x in positions.tolist()),
                 tuple(int(x) for x in loc.tolist()),
             )
@@ -497,7 +499,7 @@ def test_fused_mla_helper_declines_sharded_placement_and_chunks_prefill(
     )
     assert calls == []
 
-    # Prefill write of 7 rows chunks cleanly into 3 + 3 + 1 without growing workspace.
+    # Prefill of 7 rows chunks into 3 + 3 + 1 via a bounded transient buffer.
     hidden = torch.randn(7, model.context_in_features, dtype=torch.bfloat16)
     positions = torch.arange(10, 17, dtype=torch.int32)
     cache_locs = torch.tensor([2, 5, 1, 9, 4, 11, 7], dtype=torch.int64)
@@ -521,7 +523,31 @@ def test_fused_mla_helper_declines_sharded_placement_and_chunks_prefill(
             pool.kv_buffer[layer_idx][cache_locs, 0, :], expected_latents
         )
 
-    # Over-capacity calls under stream capture still fail loudly instead of allocating.
+    # Persistent-workspace chunk branch: when capacity >= chunk constant,
+    # chunk by capacity and reuse _fused_kv_proj_workspace without allocating.
+    monkeypatch.setattr(drafter, "_PREFILL_FUSED_KV_CHUNK_ROWS", 2)
+    calls.clear()
+    for buf in pool.kv_buffer:
+        buf.zero_()
+    drafter._write_native_cache(hidden, positions, cache_locs, decode_only=False)
+
+    assert [c[0] for c in calls] == [2, 2, 2, 1]
+    assert [c[2] for c in calls] == [ws_ptr_before] * 4
+    assert drafter._fused_kv_proj_workspace is ws_before
+    assert drafter._fused_kv_proj_workspace.data_ptr() == ws_ptr_before
+    for layer_idx, layer in enumerate(model.layers):
+        attn = layer.self_attn
+        expected_latents = torch.matmul(
+            ctx_hidden,
+            attn.fused_qkv_a_proj_with_mqa.weight[
+                attn.q_lora_rank : attn.q_lora_rank + kv_width
+            ].t(),
+        )
+        torch.testing.assert_close(
+            pool.kv_buffer[layer_idx][cache_locs, 0, :], expected_latents
+        )
+
+    # Over-capacity calls under stream capture fail instead of allocating.
     monkeypatch.setattr(dflash, "is_current_stream_capturing", lambda _dev: True)
     with pytest.raises(RuntimeError, match="workspace too small"):
         drafter._write_native_cache(hidden, positions, cache_locs, decode_only=False)
@@ -564,6 +590,114 @@ def test_dflash2_draft_native_uses_zero_extends_for_mla() -> None:
     refresh = dflash2_drafter.attn_backend.refreshes[0]
     assert refresh["num_extends"] == 0
     assert refresh["forward_mode"] == ForwardMode.DECODE
+
+
+@pytest.mark.parametrize("backend_kind", ["tokenspeed_mla", "mla"])
+def test_mla_block_row_buffers_init_outside_inference_mode(
+    monkeypatch, backend_kind: str
+) -> None:
+    """Block row buffers must be eagerly initialized in init_cuda_graph_state.
+
+    When CUDA graph capture runs under ``torch.inference_mode()``, any buffer
+    allocated lazily during capture becomes an inference tensor and later raises
+    ``RuntimeError`` on in-place ``refresh_decode_metadata`` calls outside
+    ``inference_mode()``.
+    """
+    from tokenspeed.runtime.layers.attention.backends.paged import mla, tokenspeed_mla
+    from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+    from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
+
+    def fake_broadcast(lens, block, max_ctx, causal, rows_out, entries_out):
+        del causal
+        rows_out.copy_(lens.clamp(block, max_ctx))
+        entries_out.copy_(rows_out.unsqueeze(1))
+
+    monkeypatch.setattr(mla, "broadcast_block_lengths", fake_broadcast)
+    monkeypatch.setattr(tokenspeed_mla, "broadcast_block_lengths", fake_broadcast)
+    monkeypatch.setattr(tokenspeed_mla, "warmup_compile_prefill", lambda **kw: None)
+    monkeypatch.setattr(tokenspeed_mla, "get_num_sm", lambda _dev: 1)
+    monkeypatch.setattr(
+        tokenspeed_mla, "tokenspeed_mla_decode_workspace_size", lambda *a, **kw: 64
+    )
+    monkeypatch.setattr(
+        tokenspeed_mla, "tokenspeed_mla_decode_task_capacity", lambda *a, **kw: 16
+    )
+    monkeypatch.setattr(
+        tokenspeed_mla, "tokenspeed_mla_decode_split_kvs", lambda *a, **kw: None
+    )
+    orig_cuda_device = torch.cuda.device
+    monkeypatch.setattr(
+        torch.cuda,
+        "device",
+        lambda dev: (
+            contextlib.nullcontext() if str(dev) == "cpu" else orig_cuda_device(dev)
+        ),
+    )
+
+    spec = MLAConfig(
+        backend_name=backend_kind,
+        num_attention_heads=16,
+        num_kv_heads=1,
+        head_dim=576,
+        attn_tp_size=1,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        scaling=192**-0.5,
+        kv_cache_dim=576,
+    )
+    cfg = AttnConfig(
+        device="cpu",
+        dtype=torch.bfloat16,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_quant_method="",
+        context_len=256,
+        max_bs=4,
+        max_resident_requests=4,
+        speculative_num_draft_tokens=WIDTH,
+        is_draft=True,
+        draft_block_decode=True,
+        components=(spec,),
+    )
+    backend_cls = (
+        tokenspeed_mla.CuteDSLMLABackend
+        if backend_kind == "tokenspeed_mla"
+        else mla.MLAMetadataBackend
+    )
+    backend = backend_cls(cfg, spec, kernel_page_size=64)
+    capture_pages = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.int32)
+    capture_lens = torch.tensor([12, 20], dtype=torch.int32)
+    # Hot-path refresh must fail fast rather than lazily allocating buffers.
+    with pytest.raises(RuntimeError, match="block row buffers are uninitialized"):
+        backend.refresh_decode_metadata(2, 2, capture_lens, capture_pages)
+
+    backend.init_cuda_graph_state(4)
+
+    assert backend._block_page_table_buf is not None
+    assert backend._block_seq_lens_buf is not None
+    assert not backend._block_page_table_buf.is_inference()
+    assert not backend._block_seq_lens_buf.is_inference()
+    first_table = backend._block_page_table_buf
+
+    with torch.inference_mode():
+        backend.refresh_decode_metadata(
+            2, 2, capture_lens, capture_pages, for_graph_replay=True
+        )
+        backend.fill_block_decode_seq_lens(2, capture_lens)
+
+    next_pages = torch.tensor([[10, 11, 12, 13], [14, 15, 16, 17]], dtype=torch.int32)
+    next_lens = torch.tensor([16, 24], dtype=torch.int32)
+    backend.refresh_decode_metadata(2, 0, next_lens, next_pages)
+
+    assert torch.equal(backend.forward_decode_metadata.block_page_table, next_pages)
+    expected_expanded = next_pages[:, None, :].expand(2, WIDTH, 4).reshape(-1, 4)
+    assert torch.equal(backend.forward_decode_metadata.page_table, expected_expanded)
+
+    backend.init_cuda_graph_state(2)
+    assert backend._block_page_table_buf is not first_table
+    assert backend._block_page_table_buf.shape[0] == 2
+    assert not backend._block_page_table_buf.is_inference()
 
 
 if __name__ == "__main__":

@@ -296,6 +296,12 @@ class MLAMetadataBackend(PagedMLABackend):
 
     def init_cuda_graph_state(self, max_bs: int) -> None:
         super().init_cuda_graph_state(max_bs)
+        # Reinitialization must replace the block row buffers, and eager init
+        # keeps them out of torch.inference_mode() capture pools.
+        self._block_page_table_buf = None
+        self._block_seq_lens_buf = None
+        if self._expands_block:
+            self._init_block_row_buffers()
         if self._dcp_active:
             self._init_dcp_state()
 
@@ -536,14 +542,13 @@ class MLAMetadataBackend(PagedMLABackend):
         self.forward_prefill_metadata = metadata
         self.chunked_prefill_metadata = metadata
 
-    def _ensure_block_row_buffers(self, bs: int) -> None:
-        """Resident per-request rows behind the block entries, sized once.
+    def _init_block_row_buffers(self) -> None:
+        """Allocate resident per-request rows behind the block entries.
 
-        Allocated against the graph buffers' capacity so a captured graph
-        records a block that outlives it.
+        Sized against the graph buffers' capacity during ``init_cuda_graph_state``
+        so a captured graph records storage that outlives capture and never
+        allocates inside ``torch.inference_mode()``.
         """
-        if self._block_page_table_buf is not None:
-            return
         max_bs = self.page_table_buf.shape[0] // max(self.block_decode_expansion, 1)
         self._block_page_table_buf = torch.zeros(
             (max_bs, self.max_num_pages),
@@ -553,6 +558,15 @@ class MLAMetadataBackend(PagedMLABackend):
         self._block_seq_lens_buf = torch.zeros(
             max_bs, dtype=self.seq_lens_buf.dtype, device=self.seq_lens_buf.device
         )
+
+    def _require_block_row_buffers(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return eager block row buffers or fail fast if uninitialized."""
+        if self._block_page_table_buf is None or self._block_seq_lens_buf is None:
+            raise RuntimeError(
+                "MLA block row buffers are uninitialized; call "
+                "init_cuda_graph_state() before refreshing block decode metadata."
+            )
+        return self._block_page_table_buf, self._block_seq_lens_buf
 
     def fill_block_decode_seq_lens(self, bs: int, block_seq_lens: torch.Tensor) -> None:
         """Broadcast, keeping the per-request row the query-axis fold reads.
@@ -569,7 +583,7 @@ class MLAMetadataBackend(PagedMLABackend):
                 out=self.seq_lens_buf[:bs],
             )
             return
-        self._ensure_block_row_buffers(bs)
+        _, block_seq_lens_buf = self._require_block_row_buffers()
         expansion = self.block_decode_expansion
         broadcast_block_lengths(
             block_seq_lens[:bs],
@@ -577,7 +591,7 @@ class MLAMetadataBackend(PagedMLABackend):
             self.max_context_len,
             # rows >= spec_num_tokens = expansion: a causal entry keeps >= 1 token.
             causal=self.draft_block_causal,
-            rows_out=self._block_seq_lens_buf[:bs],
+            rows_out=block_seq_lens_buf[:bs],
             entries_out=self.decode_seq_lens_buffer[: bs * expansion].view(
                 bs, expansion
             ),
@@ -594,7 +608,7 @@ class MLAMetadataBackend(PagedMLABackend):
             return metadata
         if self._expands_block:
             expanded_bs = bs * self.block_decode_expansion
-            self._ensure_block_row_buffers(bs)
+            block_page_table_buf, block_seq_lens_buf = self._require_block_row_buffers()
             metadata = MLADecodeMetadata(
                 num_extends=0,
                 page_table=self.page_table_buf[:expanded_bs],
@@ -603,8 +617,8 @@ class MLAMetadataBackend(PagedMLABackend):
                 # reads the block on the query axis wants exactly these, and
                 # re-deriving them from the expanded view costs a strided copy
                 # per layer instead of one write per forward.
-                block_page_table=self._block_page_table_buf[:bs],
-                block_seq_lens=self._block_seq_lens_buf[:bs],
+                block_page_table=block_page_table_buf[:bs],
+                block_seq_lens=block_seq_lens_buf[:bs],
             )
         else:
             metadata = MLADecodeMetadata(
@@ -643,8 +657,8 @@ class MLAMetadataBackend(PagedMLABackend):
             # seeding needs the same safe baseline the recorded
             # fill_block_decode_seq_lens overwrites on replay.
             spec = self.spec_num_tokens
-            self._ensure_block_row_buffers(bs)
-            rows = self._block_page_table_buf[:bs]
+            block_page_table_buf, _ = self._require_block_row_buffers()
+            rows = block_page_table_buf[:bs]
             rows.copy_(page_table[:bs])
             self.page_table_buf[: bs * spec].view(bs, spec, self.max_num_pages).copy_(
                 rows[:, None, :]

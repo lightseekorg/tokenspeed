@@ -1636,11 +1636,12 @@ class DFlash(BaseDrafter):
         target_positions: torch.Tensor,
         target_cache_locs: torch.Tensor,
     ) -> None:
-        """Fused KV materialization for decode-only batches.
+        """Fused KV materialization for decode batches and MLA prefill chunks.
 
         One stacked GEMM for every layer's K|V projection, then one Triton
         kernel for fused RMSNorm + RoPE + direct scatter into KV pool.
-        Total: 1 GEMM + 1 Triton launch, in either the GQA or MLA layout.
+        Total: 1 GEMM + 1 Triton launch per chunk, in either the GQA (decode
+        only) or MLA (decode and chunked prefill) layout.
         """
         if self._fused_kv_is_mla:
             self._write_native_cache_fused_mla(
