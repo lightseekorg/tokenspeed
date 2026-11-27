@@ -4403,7 +4403,7 @@ class ServerArgs:
             "--kv-cache-dtype",
             type=str,
             default=ServerArgs.kv_cache_dtype,
-            choices=["auto", "bfloat16", "fp8", "fp8_e4m3", "mxfp8", "nvfp4"],
+            choices=["auto", "bfloat16", "fp8", "fp8_e4m3", "mxfp8", "nvfp4", "mxfp4"],
             help='Data type for attention KV storage. "auto" defaults to BF16 and '
             'selects FP8 E4M3 when the checkpoint declares FP8 KV. "fp8" is an alias for '
             '"fp8_e4m3" (unit scale, or the checkpoint\'s per-tensor KV-cache '
@@ -4412,7 +4412,9 @@ class ServerArgs:
             "requires an MHA attention backend. "
             '"nvfp4" stores packed E2M1 payloads with one E4M3 scale per 16 '
             "head_dim elements and requires Qwen4-Exp QSA attention. FlatKV "
-            "stores the scales inline. The plane-based layout uses separate scales.",
+            "stores the scales inline. The plane-based layout uses separate scales. "
+            '"mxfp4" stores the MLA latent as fp4-e2m1 (one UE8M0 scale per 32 '
+            "elements) beside a BF16 rope and requires a DSA sparse-MLA model on gfx950.",
         )
         parser.add_argument(
             "--kv-cache-quant-method",
