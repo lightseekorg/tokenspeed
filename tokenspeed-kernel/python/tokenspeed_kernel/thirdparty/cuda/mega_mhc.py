@@ -124,7 +124,8 @@ def shifted_post_pre_norm(
     """Return new residual, normalized input and next pre/post/comb coefficients.
 
     Inputs follow ``try_mhc_shifted_post_pre_norm``. Warm up the capture stream
-    before recording. DeepGEMM advances the split-barrier epoch on each launch,
+    before recording so DeepGEMM initializes per-stream split barriers outside
+    capture mode; DeepGEMM advances the split-barrier epoch on each launch,
     including graph replays.
     No input is mutated, and no output is retained outside this invocation.
     """
