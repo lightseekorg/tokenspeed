@@ -21,7 +21,7 @@
 """KDA transfer schemas shared with the Rust planner byte-level tests."""
 
 import json
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from test.runtime.cache_pd_test_utils import group, layout, segment
 
@@ -92,10 +92,11 @@ def test_schema_matches_the_rust_planner_fixture(tp, axis, padding):
     assert partition.axis == axis
     assert partition.global_parts == (8192, 8192, 8192)
     expected = fixtures[f"tp{tp}-axis{axis}-padding{padding}"]
-    # Rust parse_spec treats absent checkpoint/sink fields as None/0. The
-    # real group's matching defaults preserve a full wire-field/value check.
+    # Older fixtures omit these two wire fields. Apply Rust parse_spec's
+    # defaults so the comparison still checks the complete emitted payload.
     expected["group_specs"] = [
-        asdict(CacheGroupSpec(**spec)) for spec in expected["group_specs"]
+        {"checkpoint_granularity": None, "sink_tokens": 0, **spec}
+        for spec in expected["group_specs"]
     ]
     assert json.loads(actual.to_wire_bytes()) == expected
 

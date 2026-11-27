@@ -114,6 +114,37 @@ class TestHoleOverflowRoutingTest:
         assert (locs[0].tolist()) == ([7, 0, 0, 0])
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_int64_write_slots_across_kernel_page_boundary(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    stacks = GroupTableStacks(
+        [GroupTableSpec(FULL, 128, 64, 4, 2)],
+        max_bs=2,
+        max_tokens_per_req=2,
+        max_extend_tokens=1,
+        device=device,
+        write_slot_dtype=torch.int64,
+    )
+    # The two raw IDs and their expanded 64-token page IDs fit int32.
+    # The trailing write window crosses 2**31 between its two tokens.
+    page = (1 << 31) // 128
+    table = torch.tensor([[page - 1, page]], dtype=torch.int32, device=device)
+    lengths = torch.tensor([129, 1], dtype=torch.int32, device=device)
+    expected = [(1 << 31) - 1, 1 << 31]
+    stacks.fill_decode(2, 1, {FULL: table}, lengths, 2, targets={})
+    locations = stacks.decode_locations(FULL, 2, 2)
+    assert locations.dtype == torch.int64
+    assert locations.tolist() == expected + [0, 0]
+    stacks.decode_locs.zero_()
+    stacks.compute_decode_locations(2, lengths, 2)
+    assert locations.tolist() == expected + [0, 0]
+    prefix = torch.tensor([127], dtype=torch.int32, device=device)
+    extent = torch.tensor([2], dtype=torch.int32, device=device)
+    assert stacks.extend_locations(prefix, extent, 2)[FULL].tolist() == expected
+    assert stacks.padded_extend_span(FULL, 3).tolist() == expected + [0]
+
+
 class _StubLeaf(PagedAttentionBackend):
     """Buffer-only leaf (no kernels) for the router re-anchor test."""
 

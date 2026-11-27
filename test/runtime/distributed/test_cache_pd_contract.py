@@ -220,6 +220,15 @@ def test_contract_serializes_recipe_specs_without_a_pd_group_projection() -> Non
     ]
 
 
+def test_slot_width_preserves_transfer_wire_bytes() -> None:
+    ordinary = _layout()
+    history, *states = ordinary.group_specs
+    wide = replace(
+        ordinary, group_specs=(replace(history, token_write_slot_bits=64), *states)
+    )
+    assert wide.to_wire_bytes() == ordinary.to_wire_bytes()
+
+
 def test_contract_wire_form_has_no_version_field() -> None:
     layout = _layout()
     contract_payload = json.loads(layout.to_wire_bytes())

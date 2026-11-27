@@ -323,6 +323,7 @@ class CachePool(ABC):
             kernel_subpages=ratio,
             kernel_page_size=kernel_page_size,
             max_write_slot=torch.iinfo(write_slot_dtype).max,
+            shard_count=spec.shard_count,
         )
         return multiplier
 

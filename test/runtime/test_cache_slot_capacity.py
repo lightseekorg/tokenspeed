@@ -28,7 +28,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 
 
-def contract(parents, *, degree, entry_stride):
+def contract(parents, *, degree, entry_stride, token_write_slot_bits=32):
     spec = CacheGroupSpec(
         group_id="history",
         attn_kind="full_history",
@@ -36,6 +36,7 @@ def contract(parents, *, degree, entry_stride):
         entry_stride_tokens=entry_stride,
         shard_count=degree,
         replayable=False,
+        token_write_slot_bits=token_write_slot_bits,
     )
     return CacheRuntimeContract(
         prefix_granularity=spec.block_granularity,
@@ -56,3 +57,12 @@ def test_virtual_slot_limit_includes_null_block_and_shard_owners(degree, entry_s
     assert bound.virtual_block_counts["history"] * span - 1 < (1 << 31)
     with pytest.raises(ValueError, match="cache slots.*exceed int32"):
         contract(parents + 1, degree=degree, entry_stride=entry_stride)
+
+
+def test_wide_virtual_slots_still_require_int32_page_ids():
+    degree = 8
+    parents = (2**31 - 1) // degree
+    wide = contract(parents, degree=degree, entry_stride=4, token_write_slot_bits=64)
+    assert wide.virtual_block_counts["history"] * 512 > 2**31
+    with pytest.raises(ValueError, match="virtual cache block ID exceeds int32"):
+        contract(parents + 1, degree=degree, entry_stride=4, token_write_slot_bits=64)

@@ -137,17 +137,20 @@ class CacheRuntimeContract:
             raise ValueError("virtual cache block ID exceeds int32 range")
         for spec in self.group_specs:
             if spec.rows_per_page is not None:
+                max_write_slot = (1 << (spec.token_write_slot_bits - 1)) - 1
                 max_slots = counts[spec.group_id] * spec.rows_per_page
-                if max_slots - 1 > (1 << 31) - 1:
+                if max_slots - 1 > max_write_slot:
                     raise ValueError(
-                        f"local cache slots for {spec.group_id!r} exceed int32 range"
+                        f"local cache slots for {spec.group_id!r} exceed "
+                        f"int{spec.token_write_slot_bits} range"
                     )
                 # Router slots use the virtual block's raw-token span before
                 # ownership mapping, including compressed-entry token strides.
                 virtual_slots = virtual_counts[spec.group_id] * spec.block_granularity
-                if virtual_slots - 1 > (1 << 31) - 1:
+                if virtual_slots - 1 > max_write_slot:
                     raise ValueError(
-                        f"virtual cache slots for {spec.group_id!r} exceed int32 range"
+                        f"virtual cache slots for {spec.group_id!r} exceed "
+                        f"int{spec.token_write_slot_bits} range"
                     )
         max_child_pages = max(virtual_counts.values()) - 1
         if token_capacity > max_child_pages * prefix_granularity:

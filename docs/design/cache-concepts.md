@@ -2510,6 +2510,10 @@ router's group stacks, int64 for compressed QSA, whose metadata kernel emits
 int64 locations. These bounds include the stride-derived multiplier, every
 kernel subpage, and the null page in the group's capacity; overflowing
 geometry fails at startup before any table value is narrowed.
+Cache groups default to 32-bit token write slots. A backend using int64
+write locations can declare `token_write_slot_bits=64`. The page table stays
+int32 and its range includes every virtual owner. Slot width is local to
+execution and does not change the PD wire format.
 The recipe also caps the agreed parent capacity at the largest count every
 target and draft field can address: K/V and recent-QSA write slots, and
 compressed-QSA atom-page IDs. This keeps a larger GPU

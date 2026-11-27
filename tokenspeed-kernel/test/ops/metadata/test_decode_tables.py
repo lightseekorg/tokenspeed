@@ -29,17 +29,20 @@ from tokenspeed_kernel.ops.metadata.decode_tables import (
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
-def test_dynamic_shapes_do_not_compile():
+@pytest.mark.parametrize(
+    ("slot_dtype", "block_id"), [(torch.int32, 7), (torch.int64, 1 << 22)]
+)
+def test_dynamic_shapes_do_not_compile(slot_dtype, block_id):
     from utils import assert_no_triton_compile
 
     tables = torch.empty((1, 17, 80), dtype=torch.int32, device="cuda")
-    locations = torch.empty((1, 17 * 8), dtype=torch.int32, device="cuda")
+    locations = torch.empty((1, 17 * 8), dtype=slot_dtype, device="cuda")
     lengths = torch.full((17,), 65, dtype=torch.int32, device="cuda")
 
     def refresh(bs, columns, width, offset):
-        raw = torch.full((17, columns + offset), 7, dtype=torch.int32, device="cuda")[
-            :, offset:
-        ]
+        raw = torch.full(
+            (17, columns + offset), block_id, dtype=torch.int32, device="cuda"
+        )[:, offset:]
         prepare_decode_tables(
             (raw,),
             tables,
@@ -58,9 +61,13 @@ def test_dynamic_shapes_do_not_compile():
     with assert_no_triton_compile(_decode_tables_kernel):
         for args in ((3, 19, 4, 1), (16, 32, 8, 0), (17, 33, 3, 3)):
             refresh(*args)
+    # Eight atom pages per block and 64 tokens per page: the wide case starts at 2**31.
+    first_slot = block_id * 8 * 64
     torch.testing.assert_close(
         locations[0, :3],
-        torch.tensor([3646, 3647, 3648], device="cuda", dtype=torch.int32),
+        torch.tensor(
+            [first_slot + p for p in (62, 63, 64)], device="cuda", dtype=slot_dtype
+        ),
         atol=0,
         rtol=0,
     )
