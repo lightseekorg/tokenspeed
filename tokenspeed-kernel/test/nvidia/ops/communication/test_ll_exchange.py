@@ -296,5 +296,67 @@ def test_epochs_skip_the_zeroed_workspace_past_32_bits(tmp_path):
     _spawn(_epochs_skip_zero, tmp_path)
 
 
+def _exchange_without_multicast(rank, size, rendezvous):
+    device, group = _init(rank, size, rendezvous)
+    state = create_ll_exchange_state(
+        group,
+        device,
+        cap_bytes=CAP_BYTES,
+        float_cap_bytes=CAP_BYTES,
+        timeout_ns=TIMEOUT_NS,
+        eligible=True,
+    )
+    assert state is not None
+    assert state.multicast_ptr == 0
+    assert state.float_multicast_ptr == 0
+    generator = torch.Generator(device=device).manual_seed(2000 + rank)
+    # Unicast variants must be precompiled at init even when multicast was
+    # requested and rendezvous returned a null multicast_ptr.
+    with assert_no_cute_compile():
+        for payload in (16, 4096, 65536):
+            gather_in = _bytes(payload, generator, device)
+            a2a_in = _bytes(size * payload, generator, device)
+            expected_gather = torch.empty(
+                size * payload, dtype=torch.uint8, device=device
+            )
+            expected_a2a = torch.empty_like(expected_gather)
+            dist.all_gather_into_tensor(expected_gather, gather_in)
+            dist.all_to_all_single(expected_a2a, a2a_in)
+            got_gather = cute_dsl_ll_all_gather(
+                state, gather_in, torch.empty_like(expected_gather)
+            )
+            got_a2a = cute_dsl_ll_all_to_all(
+                state, a2a_in, torch.empty_like(expected_a2a)
+            )
+            assert torch.equal(got_gather, expected_gather), payload
+            assert torch.equal(got_a2a, expected_a2a), payload
+
+            words = torch.randint(
+                -(2**31),
+                2**31 - 1,
+                (payload // 4,),
+                dtype=torch.int32,
+                device=device,
+                generator=generator,
+            )
+            words[::97] = -1
+            expected_floats = torch.empty(
+                size * words.numel(), dtype=torch.int32, device=device
+            )
+            dist.all_gather_into_tensor(expected_floats, words)
+            expected_floats[expected_floats == -1] = 0x7FFFFFFF
+            got_floats = cute_dsl_ll_all_gather_floats(
+                state, words, torch.empty_like(expected_floats)
+            )
+            assert torch.equal(got_floats, expected_floats), payload
+    dist.destroy_process_group()
+
+
 def test_refusals_and_argument_errors(tmp_path):
     _spawn(_refusals, tmp_path)
+
+
+def test_exchange_without_multicast_matches_nccl(tmp_path, monkeypatch):
+    """Real rendezvous with multicast disabled falls back cleanly to unicast."""
+    monkeypatch.setenv("TORCH_SYMM_MEM_DISABLE_MULTICAST", "1")
+    _spawn(_exchange_without_multicast, tmp_path)
