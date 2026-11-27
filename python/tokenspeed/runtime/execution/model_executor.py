@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.gemm.hipblaslt import (
 from tokenspeed_kernel.ops.metadata import advance_accepted_frontier
 from tokenspeed_kernel.ops.metadata.ngram import commit_ngram_inputs
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
+from tokenspeed_kernel.ops.moe import set_mega_gate_workspace_region
 from tokenspeed_kernel.ops.tuning import (
     autotune,
     autotune_cache_path,
@@ -684,6 +685,9 @@ class ModelExecutor:
         # Split-K and arrival counters (eager buffers and capture arenas) keep
         # their zeros and addresses across a release.
         set_zeroed_state_region(
+            partial(self.memory_saver_adapter.named_region, "workspace")
+        )
+        set_mega_gate_workspace_region(
             partial(self.memory_saver_adapter.named_region, "workspace")
         )
         self.model_runner = model_runner
