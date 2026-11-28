@@ -44,6 +44,7 @@ More importantly, TokenSpeed is the **Switzerland** of open-source LLM inference
 <summary>More news</summary>
 
 - [2026/11] TokenSpeed sets the state of the art for Kimi K3.1 Pro on AMD Instinct MI355X [[blog](https://lightseek.org/blog/tokenspeed-kimi-k3-1-pro-mi355x.html)]
+- [2026/11] TML Inkling 2 Small at Day 0: Serve TML Inkling with TokenSpeed [[blog](https://lightseek.org/blog/tokenspeed-inkling-2.html)]
 - [2026/11] [Kimi K3.1 Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro#4-deployment-and-availability) at Day 0: Sparse attention on the Kimi K3 stack with TokenSpeed. [[blog](https://lightseek.org/blog/tokenspeed-kimi-k3-1.html)]
 - [2026/10] [EAGLE-4](https://blog.eagle.ai/blog/introducing-eagle-4) training and serving with TorchSpec and TokenSpeed. [[blog](https://lightseek.org/blog/eagle-4.html)]
 - [2026/10] Reflection's [Beam](https://developers.reflection.ai/deployment-overview) at day 0: 501B MoE serving in NVFP4 on NVIDIA GB200 with TokenSpeed. [[blog](https://lightseek.org/blog/tokenspeed-reflection-beam.html)]
