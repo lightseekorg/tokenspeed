@@ -56,19 +56,21 @@ For technical blogs, conference talks, and engineering articles from the LightSe
 
 LightSeek's work is advanced by the support of [sponsors and partners](https://lightseek.org/sponsors) across the AI ecosystem.
 
-## Performance comparison
+## Installation
 
-<p align="center">
-  <img
-    src="https://raw.githubusercontent.com/lightseekorg/tokenspeed/main/assets/perf/tokenspeed-kimi-k2.5-performance.png"
-    alt="TokenSpeed vs. TensorRT-LLM Pareto curves on agentic workloads (Kimi K2.5, B200)"
-    width="800"
-  />
-</p>
+Install the latest nightly with **pip** or **uv**:
 
-<p align="center">
-  <em>TokenSpeed vs. TensorRT-LLM Pareto curves on agentic workloads (Kimi K2.5, B200)</em>
-</p>
+**pip**
+
+```bash
+pip install --upgrade tokenspeed --extra-index-url https://lightseek.org/whl/nightly
+```
+
+**uv**
+
+```bash
+uv pip install --upgrade tokenspeed --index https://lightseek.org/whl/nightly
+```
 
 ## Documentation
 
