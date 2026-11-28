@@ -513,7 +513,17 @@ retraction on every role (`kFinal`: the P's
 transferred prompt, the D's and the fused engine's last decoded state),
 except the dead prompt ends and finishes that the in-forward checkpoint
 skips (below). An ordinary chunk end or decode step publishes nothing for a State
-group (`CompletedPages::publish_state` is false). The key is the key of the
+group (`CompletedPages::publish_state` is false). With
+`--state-checkpoint-at-chunk-ends` (`CheckpointProductionConfig::chunk_ends`,
+resolved off on the D role and without a State group) a prefill chunk end on a
+prefix page boundary is a publication point too, published as at a junction
+(§1); the sliding windows published with it rank as an endpoint's, not as an
+unproven chunk boundary that eviction takes first (`cache-concepts.md`).
+Chunks are not cut to pages: once a request's chunk starts mid-page (it
+resumed mid-page, shared a round's token budget with other prompts or decode
+tokens, re-fed a replay window, or the chunk budget is not a page multiple),
+its later chunk ends publish no State until one happens to land on a page
+boundary again. The key is the key of the
 exact token count `T`: the chain hash of the last page when `T` is a page
 multiple, otherwise the tail hash `hash@T` the KV groups use — so one key
 names a request's progress across every group kind (`cache-concepts.md`). A

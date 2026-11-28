@@ -597,6 +597,37 @@ def test_chunk_end_state_checkpoints_are_off_unless_the_flag_is_given(flags, ena
     assert cfg.state_checkpoint_at_chunk_ends is enabled
 
 
+@pytest.mark.parametrize("role", ["null", "decode"])
+def test_chunk_end_state_checkpoints_need_prefix_caching_except_on_decode(role):
+    # The flag reaches the scheduler, which refuses it without prefix caching; a decode server ignores it.
+    args = ServerArgs(
+        model="x",
+        max_num_seqs=8,
+        disaggregation_mode=role,
+        disaggregation_transfer_backend="mooncake",
+        disable_kvstore=True,
+        enable_prefix_caching=False,
+        state_checkpoint_at_chunk_ends=True,
+    )
+    cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=5, max_retracted=8))
+    assert cfg.state_checkpoint_at_chunk_ends
+    cfg.cache_groups = [
+        ts.CacheGroupConfig(
+            group_id="full",
+            block_granularity=16,
+            total_pages=64,
+            attn_kind=ts.AttnKind.Full,
+            transfer_policy=ts.CacheTransferPolicy.FullSuffix,
+        )
+    ]
+    cfg.host_group_packing = [1]
+    if role == "decode":
+        ts.Scheduler(cfg)
+    else:
+        with pytest.raises(ValueError, match="state_checkpoint_at_chunk_ends requires"):
+            ts.Scheduler(cfg)
+
+
 @pytest.mark.parametrize(
     "flags, requests",
     [

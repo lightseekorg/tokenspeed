@@ -25,6 +25,7 @@
 // them; the two-blocks-per-request capacity; the retraction image of both
 // slots; and the dead prompt ends and finishes the in-forward checkpoint
 // skips, with the short prompt ends the P role may drop beside them.
+// With state_checkpoint_at_chunk_ends, page-aligned chunk ends publish State checkpoints too.
 
 #include <gtest/gtest.h>
 

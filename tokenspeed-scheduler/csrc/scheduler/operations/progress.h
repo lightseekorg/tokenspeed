@@ -53,6 +53,7 @@ enum class PublicationPoint {
     // page boundary: the state is published there -- under the tail's hash
     // at a junction -- and the partial page's KV, which a junction has cached
     // already, stays the owner's, unpublished (OwnerTail::kKept).
+    // With SchedulerConfig::state_checkpoint_at_chunk_ends, also every page-aligned chunk end.
     kStateCheckpoint,
 };
 

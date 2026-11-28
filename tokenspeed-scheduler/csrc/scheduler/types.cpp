@@ -61,9 +61,14 @@ void validateGroupCapacityInputs(const SchedulerConfig& config, const CacheGroup
 
 CheckpointConfig SchedulerConfig::ResolveCheckpoints() const {
     const bool produces = state_checkpoint_in_forward && role != Role::kD && !disable_prefix_cache;
+    // Without a State group a chunk end has no State to publish.
+    const bool has_state_group =
+        std::any_of(cache_groups.begin(), cache_groups.end(),
+                    [](const CacheGroupConfig& group) { return group.attn_kind == AttnKind::kState; });
     return {
         .production = {.in_forward = produces,
-                       .chunk_ends = state_checkpoint_at_chunk_ends && role != Role::kD && !disable_prefix_cache},
+                       .chunk_ends = state_checkpoint_at_chunk_ends && role != Role::kD && !disable_prefix_cache &&
+                                     has_state_group},
         .publication = {.filter_covered_endpoints = produces,
                         .drop_short_prompt_end = drop_short_prompt_end_checkpoints},
         .retention = {.demote_superseded = demote_superseded_state_checkpoints && role != Role::kD &&

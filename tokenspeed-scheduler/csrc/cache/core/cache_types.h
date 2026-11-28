@@ -45,6 +45,7 @@ namespace tokenspeed {
 // retraction, a junction cut (kEndpoint). Eviction ranks an unproven kChunk
 // boundary of a non-closed group behind the rest. The declaration order
 // ranks the kinds: a block republished at a later point keeps the higher one.
+// A page-aligned chunk end publishing its State (state_checkpoint_at_chunk_ends) is a kEndpoint too.
 enum class CacheBoundaryKind { kChunk, kEndpoint };
 
 // The tiers a prefix cache entry lives on: Device L1, Host L2 and the local

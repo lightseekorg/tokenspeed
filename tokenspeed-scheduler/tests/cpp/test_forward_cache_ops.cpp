@@ -794,6 +794,15 @@ TEST(SchedulerConfigValidateTest, StateCheckpointAtChunkEndsRequiresPrefixCachin
     EXPECT_NO_THROW(WithHostPackingFromDevice(decode).Validate());
 }
 
+TEST(SchedulerConfigValidateTest, ChunkEndStateCheckpointsResolveOffWithoutAStateGroup) {
+    SchedulerConfig config = MakeValidConfig();
+    config.state_checkpoint_at_chunk_ends = true;
+    EXPECT_FALSE(config.ResolveCheckpoints().production.chunk_ends) << "nothing to publish without a State group";
+    config.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "state", .total_pages = config.device_allocator.total_pages, .attn_kind = AttnKind::kState});
+    EXPECT_TRUE(config.ResolveCheckpoints().production.chunk_ends);
+}
+
 TEST(SchedulerConfigValidateTest, DroppingShortPromptEndsTakesThePRoleAndTheInForwardCheckpoint) {
     // The drop extends the dead checkpoints the in-forward checkpoint skips,
     // at the P role's finish; the other roles refuse it instead of ignoring it.

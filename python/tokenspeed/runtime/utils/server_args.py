@@ -4202,10 +4202,14 @@ class ServerArgs:
             action="store_true",
             dest="state_checkpoint_at_chunk_ends",
             default=ServerArgs.state_checkpoint_at_chunk_ends,
-            help="Hybrid (recurrent-state) models: every page-aligned prefill chunk end also publishes the "
-            "recurrent state the chunk wrote, so a later prompt that leaves this one mid-prompt resumes within "
-            "one chunk of where they part. No chunk is reshaped and no forward writes more; the prefix cache "
-            "eviction policy decides how long these states stay. Requires prefix caching.",
+            help="Hybrid (recurrent-state) models: a prefill chunk end that falls on a prefix page boundary also "
+            "publishes the recurrent state the chunk wrote, so a later prompt that leaves this one after that "
+            "chunk end resumes there. Chunks are not cut to pages: once a request's chunk starts mid-page (a "
+            "mid-page resume, a prefill round's token budget shared with other work, a replay window, or a "
+            "--chunked-prefill-size that is not a page multiple), its later chunk ends publish no state until one "
+            "lands on a page boundary again. No forward writes more; these chunk ends are endpoints for eviction "
+            "(their sliding windows are not ranked as unproven chunk boundaries). Requires prefix caching; a "
+            "decode server and a model without recurrent-state groups ignore it.",
         )
         parser.add_argument(
             "--prefix-cache-evict-policy",
