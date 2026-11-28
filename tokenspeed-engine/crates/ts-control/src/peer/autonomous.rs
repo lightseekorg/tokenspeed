@@ -68,18 +68,24 @@ enum Driver {
 pub struct Peer {
     catalog: Option<super::catalog::Catalog>,
     driver: Driver,
-    versioned: Option<super::coordinated::Control>,
+    versioned: Option<Arc<Mutex<super::coordinated::Control>>>,
+    window: Option<super::progress::Progress>,
+    scheduler: Arc<Mutex<Scheduler>>,
+    epoch: u64,
     versioned_fence: Option<PeerFence>,
-    routed_fences: Option<super::composition::Fences>,
+    routed_fences: Option<Arc<Mutex<super::composition::Fences>>>,
     composed: super::composition::Landings,
     device_pin_gate: Arc<servicer::DevicePinGate>,
+    pusher: Arc<dyn PagePusher>,
     port: Option<u16>,
     fence: PeerFence,
     origin: Instant,
     member: usize,
+    quarantine_us: i64,
+    push_timeout: Duration,
     metrics: Option<Arc<ts_metrics::PeerMetrics>>,
     next_sample_us: i64,
-    previous_totals: [u64; 3],
+    previous_totals: [u64; 4],
 }
 
 impl Peer {
@@ -103,6 +109,9 @@ impl Peer {
         if background && replica.len() != 1 {
             return Err(PeerError::Topology);
         }
+        let quarantine_us = settings.timeouts.quarantine_us.max(0);
+        let push_timeout = Duration::from_micros(settings.timeouts.push_us.max(0) as u64);
+        let pusher = transfers.pusher.clone();
         let mut protocol = Protocol::start(
             settings,
             progress,
@@ -118,6 +127,7 @@ impl Peer {
             .as_ref()
             .map(|e| e.holder.lock().device_pin_gate.clone())
             .unwrap_or_default();
+        let worker_scheduler = scheduler.clone();
         let driver = if background {
             let wake = protocol.endpoint.as_ref().unwrap().driver.clone();
             let (commands, rx) = mpsc::channel();
@@ -126,7 +136,7 @@ impl Peer {
                 .name("ts-peer-host".into())
                 .spawn(move || {
                     wake.run(|| {
-                        if let Err(error) = drive(&mut protocol, scheduler, rx, &tx) {
+                        if let Err(error) = drive(&mut protocol, worker_scheduler, rx, &tx) {
                             tracing::error!(%error, "peer worker stopped");
                             let _ = tx.send(Err(error));
                         }
@@ -146,18 +156,24 @@ impl Peer {
         Ok(Self {
             catalog: None,
             versioned: None,
+            window: None,
+            scheduler,
+            epoch: 0,
             versioned_fence: None,
             routed_fences: None,
             composed: Default::default(),
             driver,
             device_pin_gate,
+            pusher,
             port,
             fence,
             origin,
             member,
+            quarantine_us,
+            push_timeout,
             metrics: None,
             next_sample_us: 0,
-            previous_totals: [0; 3],
+            previous_totals: [0; 4],
         })
     }
 
@@ -169,8 +185,8 @@ impl Peer {
         }
     }
 
-    pub(crate) fn autonomous(&self) -> bool {
-        matches!(&self.driver, Driver::Background(_))
+    pub(crate) fn lends_scheduler(&self) -> bool {
+        self.window.is_some() || matches!(&self.driver, Driver::Background(_))
     }
 
     /// Drain queued holder changes on the endpoint owner (empty on other
@@ -195,14 +211,14 @@ impl Peer {
     /// Report to the normal replica collective (empty for the independent owner).
     pub fn report(&mut self) -> Vec<u8> {
         if let Some(fences) = &mut self.routed_fences {
-            fences.advance();
+            fences.lock().advance();
         }
         let legacy = match &mut self.driver {
             Driver::Rounds(p) => p.report(),
             Driver::Background(_) => Vec::new(),
         };
         match &mut self.versioned {
-            Some(v) => v.report(legacy),
+            Some(v) => v.lock().report(legacy),
             None => legacy,
         }
     }
@@ -215,27 +231,80 @@ impl Peer {
         incarnation: u64,
         channel: Option<super::VersionedChannel>,
         retirement_bound_ms: u32,
-    ) {
-        let (control, fence) = super::coordinated::Control::new(
+    ) -> Result<(), PeerError> {
+        let (mut control, fence) = super::coordinated::Control::new(
+            self.origin,
             layout.clone(),
             self.member,
-            name,
-            incarnation,
+            super::v1::Generation {
+                name,
+                incarnation,
+                epoch: 1,
+            },
             channel,
             self.device_pin_gate.clone(),
+            self.pusher.clone(),
             retirement_bound_ms,
+            self.quarantine_us,
+            self.push_timeout,
         );
+        control.logical_meter = self.metrics.clone();
         if control.reader() {
+            // The registered driver emits a terminal lookup answer on every path.
+            // Keep shard admission deterministic across scheduler replicas.
+            if !self.scheduler.lock().enable_async_device_peer(false) {
+                return Err(PeerError::Configuration(
+                    "a registered reader requires peer exports and device landing",
+                ));
+            }
             let Driver::Rounds(protocol) = &mut self.driver else {
                 unreachable!("versioned reader must be coordinated");
             };
             protocol.storage_layout = Some(layout);
             let (routes, joined) = super::composition::Fences::new();
-            self.routed_fences = Some(routes);
+            self.routed_fences = Some(Arc::new(Mutex::new(routes)));
             self.versioned_fence = Some(fence);
             self.fence = joined;
         }
-        self.versioned = Some(control);
+        self.versioned = Some(Arc::new(Mutex::new(control)));
+        Ok(())
+    }
+
+    /// Start progress on a mesh reserved for this replica's peer protocol.
+    pub fn start_versioned_progress(
+        &mut self,
+        mesh: Option<(Mesh, Group)>,
+    ) -> Result<(), PeerError> {
+        let control = self
+            .versioned
+            .as_ref()
+            .ok_or(PeerError::Configuration(
+                "register the versioned peer control before starting progress",
+            ))?
+            .clone();
+        let reads = match &self.driver {
+            Driver::Rounds(p) => Some(p.reads.clone()),
+            _ => None,
+        };
+        self.window = Some(super::progress::Progress::start(
+            mesh,
+            control,
+            self.scheduler.clone(),
+            reads,
+            self.routed_fences.clone(),
+            self.origin,
+        )?);
+        Ok(())
+    }
+
+    pub(crate) fn cache_window(
+        &self,
+        phase: super::progress::CacheWait,
+        forward: u64,
+    ) -> Option<super::progress::Window<'_>> {
+        self.window
+            .as_ref()
+            .map(|w| w.open(self.epoch, phase, forward))
     }
 
     /// Apply source votes under the same scheduler lock that protects cache writes.
@@ -244,19 +313,24 @@ impl Peer {
         reports: &[Vec<u8>],
         scheduler: &mut Scheduler,
     ) -> Result<PeerRound, PeerError> {
+        self.epoch = self
+            .epoch
+            .checked_add(1)
+            .expect("peer round counter exhausted");
         if self.versioned.is_none() {
             return self.agree(reports);
         }
         let (legacy, versioned) = super::coordinated::Control::unpack(reports)?;
         let mut round = self.agree(&legacy)?;
+        if let Some(w) = &self.window {
+            w.drain(&mut round)?;
+        }
+        let mut control = self.versioned.as_ref().unwrap().lock();
         let reads = match &self.driver {
-            Driver::Rounds(p) => Some(&p.reads),
+            Driver::Rounds(p) => Some(p.reads.lock()),
             Driver::Background(_) => None,
         };
-        self.versioned
-            .as_mut()
-            .unwrap()
-            .advance(versioned, scheduler, reads, &mut round)?;
+        control.advance(versioned, scheduler, reads.as_deref(), &mut round)?;
         self.composed.advance(&mut round)?;
         Ok(round)
     }
@@ -335,33 +409,37 @@ impl Peer {
         lookups: Vec<PeerLookupView>,
         now_us: i64,
     ) -> Result<(), PeerError> {
-        let (fetches, lookups) =
-            if let Some(reader) = self.versioned.as_mut().filter(|v| v.reader()) {
-                let partials = self.composed.register(&fetches, &reader.layout.contract)?;
-                let (storage_fetches, peer_fetches): (Vec<_>, Vec<_>) = fetches
-                    .into_iter()
-                    .partition(|f| f.holder.starts_with("l3@"));
-                let (storage_lookups, peer_lookups): (Vec<_>, Vec<_>) = lookups
-                    .into_iter()
-                    .partition(|q| q.holder.starts_with("l3@"));
-                if !storage_fetches.is_empty() || !peer_fetches.is_empty() {
-                    let mut routes = Vec::new();
-                    if !storage_fetches.is_empty() {
-                        let Driver::Rounds(protocol) = &self.driver else {
-                            unreachable!();
-                        };
-                        routes.push(protocol.fence());
-                    }
-                    if !peer_fetches.is_empty() {
-                        routes.push(self.versioned_fence.as_ref().unwrap().clone());
-                    }
-                    self.routed_fences.as_mut().unwrap().plan(routes);
+        let (fetches, lookups) = if let Some(mut reader) = self
+            .versioned
+            .as_ref()
+            .map(|v| v.lock())
+            .filter(|v| v.reader())
+        {
+            let partials = self.composed.register(&fetches, &reader.layout.contract)?;
+            let (storage_fetches, peer_fetches): (Vec<_>, Vec<_>) = fetches
+                .into_iter()
+                .partition(|f| f.holder.starts_with("l3@"));
+            let (storage_lookups, peer_lookups): (Vec<_>, Vec<_>) = lookups
+                .into_iter()
+                .partition(|q| q.holder.starts_with("l3@"));
+            if !storage_fetches.is_empty() || !peer_fetches.is_empty() {
+                let mut routes = Vec::new();
+                if !storage_fetches.is_empty() {
+                    let Driver::Rounds(protocol) = &self.driver else {
+                        unreachable!();
+                    };
+                    routes.push(protocol.fence());
                 }
-                reader.dispatch(peer_fetches, peer_lookups, now_us, &partials);
-                (storage_fetches, storage_lookups)
-            } else {
-                (fetches, lookups)
-            };
+                if !peer_fetches.is_empty() {
+                    routes.push(self.versioned_fence.as_ref().unwrap().clone());
+                }
+                self.routed_fences.as_ref().unwrap().lock().plan(routes);
+            }
+            reader.dispatch(peer_fetches, peer_lookups, now_us, &partials);
+            (storage_fetches, storage_lookups)
+        } else {
+            (fetches, lookups)
+        };
         match &mut self.driver {
             Driver::Rounds(p) => p.dispatch(fetches, lookups, now_us),
             Driver::Background(w) => {
@@ -397,7 +475,7 @@ impl Peer {
     /// Attempts which still own progress or await consumption.
     pub fn num_landings(&self) -> usize {
         self.composed.len()
-            + self.versioned.as_ref().map_or(0, |v| v.len())
+            + self.versioned.as_ref().map_or(0, |v| v.lock().len())
             + match &self.driver {
                 Driver::Rounds(p) => p.num_landings(),
                 Driver::Background(w) => w.pending,
@@ -411,7 +489,9 @@ impl Peer {
     ) {
         self.metrics = logical.clone();
         if let Some(v) = &mut self.versioned {
-            v.meter = physical.clone();
+            let mut control = v.lock();
+            control.logical_meter = logical.clone();
+            control.meter = physical.clone();
         }
         match &mut self.driver {
             Driver::Rounds(p) => p.set_metrics(logical, physical),
@@ -428,7 +508,7 @@ impl Peer {
     /// Switch the namespace after outstanding work drains.
     pub fn set_weight_version(&mut self, version: &str) {
         if let Some(v) = &mut self.versioned {
-            v.invalidate();
+            v.lock().invalidate();
         }
         match &mut self.driver {
             Driver::Rounds(p) => p.set_weight_version(version),
@@ -453,6 +533,8 @@ impl Peer {
             ("pinned_blocks", stats.pinned_blocks),
             ("looking_requests", stats.looking_requests),
             ("landing_requests", stats.landing_requests),
+            ("frozen_targets", stats.frozen_targets),
+            ("frozen_blocks", stats.frozen_blocks),
         ] {
             metrics.snapshot(name, n);
         }
@@ -460,10 +542,16 @@ impl Peer {
             stats.landed_tokens,
             stats.failed_landings,
             stats.unused_host_landings,
+            stats.frozen_landings,
         ];
-        for (i, name) in ["landed_tokens", "failed_landings", "unused_host_landings"]
-            .iter()
-            .enumerate()
+        for (i, name) in [
+            "landed_tokens",
+            "failed_landings",
+            "unused_host_landings",
+            "frozen_landings",
+        ]
+        .iter()
+        .enumerate()
         {
             metrics.increment(name, totals[i].saturating_sub(self.previous_totals[i]));
         }
@@ -477,7 +565,7 @@ struct Pending {
     rid: String,
     deadline: i64,
 }
-fn fallback(lease: ts_scheduler::PeerLeaseView) -> PeerEventView {
+pub(super) fn fallback(lease: ts_scheduler::PeerLeaseView) -> PeerEventView {
     PeerEventView {
         kind: PeerEventKind::LookupAnswered,
         lease,
@@ -785,7 +873,7 @@ fn drive(
             outcomes: std::mem::take(&mut p.unplaced),
             ..Report::default()
         };
-        report.outcomes.extend(p.reads.poll());
+        report.outcomes.extend(p.reads.lock().poll());
         for (at, reply) in inbox {
             if let Reply::Answer { stamp, answer } = &reply {
                 if answer.kind == PeerAnswerKind::Lookup {
@@ -917,7 +1005,7 @@ fn drive(
         out.events.extend(round.events);
         out.decisions.extend(round.decisions);
         out.landed.extend(round.landed);
-        if !(out.events.is_empty() && out.decisions.is_empty() && out.landed.is_empty()) {
+        if out.has_feedback() {
             let _ = results.send(Ok(out));
         }
         // The final RELEASE can finish the last landing during this pass.

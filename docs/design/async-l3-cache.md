@@ -888,7 +888,12 @@ storage lookups. This composition changes no hot-peer or Mooncake RPC protocol.
 This external Store path complements the native local Disk tier (RFC 0006).
 Ordinary peer Device/Host reads, Disk pushes and Host landing keep their existing
 transport and placement paths;
-external L3 uses the same shared peer listener and destination admission. The
+external L3 uses the same shared peer listener and destination admission.
+The registered Peer progress worker also routes composed-plan writable signals
+inside its agreed cache wait window. A forward therefore does not have to
+finish or return to foreground reporting before a hot read can start. Both
+foreground and background completion facts still pass through the single
+joined landing before the scheduler sees a reusable prefix. The
 local Disk tier and external Store remain mutually exclusive on one worker.
 
 The source coordinator is an in-process I/O thread with a bounded queue, not a

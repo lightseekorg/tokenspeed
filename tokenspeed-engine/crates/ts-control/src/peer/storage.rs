@@ -1057,44 +1057,38 @@ mod tests {
     #[test]
     fn bounded_queries_and_prepares_reject_before_staging() {
         let backend = store();
-        assert!(
-            query(
-                &backend,
-                &[plan(1)],
-                Limits {
-                    max_query_keys: 1,
-                    ..LIMITS
-                }
-            )
-            .is_err()
-        );
+        assert!(query(
+            &backend,
+            &[plan(1)],
+            Limits {
+                max_query_keys: 1,
+                ..LIMITS
+            }
+        )
+        .is_err());
         assert!(query(&backend, &[plan(1), plan(1)], LIMITS).is_err());
-        assert!(
-            query(
-                &backend,
-                &[plan(1)],
-                Limits {
-                    max_prepare_bytes: 31,
-                    ..LIMITS
-                }
-            )
-            .unwrap()
-            .is_none()
-        );
+        assert!(query(
+            &backend,
+            &[plan(1)],
+            Limits {
+                max_prepare_bytes: 31,
+                ..LIMITS
+            }
+        )
+        .unwrap()
+        .is_none());
         let hit = query(&backend, &[plan(1)], LIMITS).unwrap().unwrap();
         let budget = SourceBudget::new(64).unwrap();
-        assert!(
-            prepare(
-                &backend,
-                hit,
-                Limits {
-                    max_source_batches: 1,
-                    ..LIMITS
-                },
-                &budget
-            )
-            .is_err()
-        );
+        assert!(prepare(
+            &backend,
+            hit,
+            Limits {
+                max_source_batches: 1,
+                ..LIMITS
+            },
+            &budget
+        )
+        .is_err());
         assert_eq!(backend.state.lock().unwrap().calls, 0);
         assert_eq!(budget.usage(), (0, 0));
     }
@@ -1115,11 +1109,9 @@ mod tests {
             .values
             .insert("private-state".into(), ("owner-b".into(), vec![22; 16]));
         // Full in Decode's layout plus State in Prefill's layout is not a checkpoint.
-        assert!(
-            query(&backend, &[private, shared], LIMITS)
-                .unwrap()
-                .is_none()
-        );
+        assert!(query(&backend, &[private, shared], LIMITS)
+            .unwrap()
+            .is_none());
     }
     #[test]
     fn sliced_network_bytes_do_not_reduce_source_staging_budget() {

@@ -87,9 +87,16 @@ std::int64_t Deadline(std::int64_t now_us, std::int64_t lifetime_us) {
 }  // namespace
 
 Scheduler::PeerStats Scheduler::GetPeerStats() const {
-    PeerStats stats{.landed_tokens = peer_landed_tokens_,
+    PeerStats stats{.frozen_targets = peer_frozen_targets_.size(),
+                    .landed_tokens = peer_landed_tokens_,
                     .failed_landings = peer_failed_landings_,
-                    .unused_host_landings = peer_unused_host_landings_};
+                    .unused_host_landings = peer_unused_host_landings_,
+                    .frozen_landings = peer_frozen_landings_};
+    for (const auto& lease : peer_frozen_targets_) {
+        if (const auto it = peer_target_holds_.find(lease); it != peer_target_holds_.end()) {
+            stats.frozen_blocks += it->second.size();
+        }
+    }
     if (peer_exports_) {
         stats.leases = peer_exports_->NumLeases();
         stats.pinned_blocks = peer_exports_->NumPinnedBlocks();
@@ -193,6 +200,10 @@ void Scheduler::recordPeerDispatch(Request& request) {
     request.peer_dispatch_sample.reset();
 }
 
+void Scheduler::handleEvent(const cache::PeerTargetRetired& event) {
+    RetirePeerTarget(event.lease);
+}
+
 void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
     if (config_.peer_config && config_.peer_config->versioned_shards) {
         auto attempt = peer_target_attempts_.find(event.request_id);
@@ -200,7 +211,13 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
         // A frozen landing can publish only a fallback, never readable tokens.
         if (event.frozen && event.num_tokens != 0) return;
         peer_target_attempts_.erase(attempt);
-        if (!event.frozen) RetirePeerTarget(event.lease);
+        if (event.frozen) {
+            if (peer_target_holds_.contains(event.lease) && peer_frozen_targets_.insert(event.lease).second) {
+                ++peer_frozen_landings_;
+            }
+        } else {
+            RetirePeerTarget(event.lease);
+        }
     }
     Request* request = findRequest(event.request_id);
     if (auto attempt = device_attempts_.extract(event.request_id); !attempt.empty()) {
@@ -583,7 +600,8 @@ void Scheduler::preparePeer(Request& request) {
         .tokens = {tokens.begin(), tokens.end()},
         .max_tokens = max_tokens,
         .reused_pages = storage && admission.peer_hit ? peerReusablePages(request, admission.peer_hit->num_tokens)
-                                                      : std::vector<PeerPageSlot>{}});
+                                                      : std::vector<PeerPageSlot>{},
+        .local_tokens = local});
     spdlog::debug("[Peer] rid={} lookup {} to {} local_tokens={} available_tokens={} minimum_tokens={} bound_tokens={}",
                   request.Id(), lease.id, holder, local, available, minimum_tokens, max_tokens);
     request.Apply(fsm::StartPeerLookupEvent{lease, deadline, std::move(holder), minimum_tokens});

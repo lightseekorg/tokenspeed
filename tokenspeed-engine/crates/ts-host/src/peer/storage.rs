@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 use pyo3::prelude::*;
 use serde_json::Value;
 use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
-use ts_control::peer::{PeerSettings, storage as source, storage_servicer, wire::Stamp};
+use ts_control::peer::{storage as source, storage_servicer, wire::Stamp, PeerSettings};
 use ts_scheduler::Scheduler;
 
 pub(super) struct Settings {
