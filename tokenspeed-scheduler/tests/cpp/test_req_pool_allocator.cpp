@@ -62,7 +62,7 @@ TEST(ReqPoolAllocatorTest, OwnershipMovesWithoutASecondAssignmentAndReleasesExac
         original.BindOwner("same-rid", 11);
         const auto generation = original.generation();
         auto moved = std::move(original);
-        EXPECT_FALSE(original.valid());
+        EXPECT_FALSE(original.valid());  // NOLINT(clang-analyzer-cplusplus.Move)
         EXPECT_EQ(moved.generation(), generation);
         EXPECT_EQ(sink.slots.size(), 1u);
         EXPECT_THROW(moved.BindOwner("other", 12), std::logic_error);
@@ -195,7 +195,7 @@ TEST(ReqPoolAllocatorTest, UnobservedOwnershipStillKeepsGenerationAndBindingSema
         auto moved = std::move(slot);
         EXPECT_EQ(moved.generation(), 1u);
         EXPECT_THROW(moved.BindOwner("second", 22), std::logic_error);
-        EXPECT_FALSE(slot.valid());
+        EXPECT_FALSE(slot.valid());  // NOLINT(clang-analyzer-cplusplus.Move)
         EXPECT_EQ(slot.generation(), 0u);
     }
     auto reused = allocator.Allocate();

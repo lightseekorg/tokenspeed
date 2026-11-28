@@ -1330,7 +1330,7 @@ TEST(PrefixCacheIndexEvictionOrderTest, AcquiredOwnersRestoreOrderOnLastReleaseA
         auto match = index.AcquireMatched(pool, keys, 0, probe, 40, nullptr);
         retained = match.blocks.front();
         EXPECT_FALSE(index.Evict(pool, hit));
-        auto older = index.AcquireMatched(pool, keys, 0, probe, 5, nullptr);
+        [[maybe_unused]] auto older = index.AcquireMatched(pool, keys, 0, probe, 5, nullptr);
         throw 7;
     } catch (int) {
     }

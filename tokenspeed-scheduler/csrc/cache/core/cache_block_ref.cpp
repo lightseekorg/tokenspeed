@@ -67,6 +67,9 @@ void CacheBlockControl::finishRelease(std::uint32_t state) noexcept {
             const auto callback = pending->callback_;
             void* context = pending->context_;
             pending->Reset();
+            // Reset advances `pending` through head_, so each pass reads a
+            // linked observer, whose callback Observe set.
+            // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage)
             callback(context);
         }
     }

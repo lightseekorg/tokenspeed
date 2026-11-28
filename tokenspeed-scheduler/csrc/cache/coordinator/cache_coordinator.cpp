@@ -560,8 +560,9 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
     out.access_epoch = history_.IssueAccessEpoch();
     AcquiredPrefix acquired = acquirePrefix(std::move(probe), out.access_epoch);
     const auto exported = [&](std::size_t i, std::int32_t slot, CacheTier tier, CacheBlockRef block) {
-        const BlockPool& pool = tier == CacheTier::kDevice ? store_.DevicePool() : *store_.HostPool();
-        const std::optional<CacheKey> key = store_.Groups()[i].Index().KeyOf(pool, block);
+        const BlockPool* pool = tier == CacheTier::kDevice ? &store_.DevicePool() : store_.HostPool();
+        FatalCheck(pool != nullptr, "a Host block is exported without a Host pool");
+        const std::optional<CacheKey> key = store_.Groups()[i].Index().KeyOf(*pool, block);
         FatalCheck(key.has_value(), "an exported block has no entry");
         return ExportedBlock{.key = *key, .slot = slot, .tier = tier, .block = std::move(block)};
     };
