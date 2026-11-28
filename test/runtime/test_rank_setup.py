@@ -586,6 +586,18 @@ def test_the_in_forward_state_checkpoint_is_off_unless_the_flag_is_given(
 
 
 @pytest.mark.parametrize(
+    "flags, enabled",
+    [([], False), (["--state-checkpoint-at-chunk-ends"], True)],
+)
+def test_chunk_end_state_checkpoints_are_off_unless_the_flag_is_given(flags, enabled):
+    args = prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
+    cfg = _config(
+        args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    )
+    assert cfg.state_checkpoint_at_chunk_ends is enabled
+
+
+@pytest.mark.parametrize(
     "flags, requests",
     [
         ([], None),

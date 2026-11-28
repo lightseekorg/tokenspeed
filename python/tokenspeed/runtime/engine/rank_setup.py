@@ -337,8 +337,7 @@ def scheduler_config_from_args(
         prefill_interval_min_decoding=server_args.prefill_interval_min_decoding,
         enable_short_prefill_first=server_args.enable_short_prefill_first,
         state_checkpoint_in_forward=server_args.writes_state_checkpoints_in_forward,
-        state_checkpoint_at_chunk_ends=server_args.state_checkpoint_at_chunk_ends
-        and server_args.enable_prefix_caching,
+        state_checkpoint_at_chunk_ends=server_args.state_checkpoint_at_chunk_ends,
         demote_superseded_state_checkpoints=server_args.checkpoint_config.retention.demote_superseded,
         drop_short_prompt_end_checkpoints=server_args.checkpoint_config.publication.drop_short_prompt_end,
         prefix_cache_evict_policy=server_args.prefix_cache_evict_policy,

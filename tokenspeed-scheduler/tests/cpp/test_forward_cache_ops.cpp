@@ -775,6 +775,25 @@ TEST(SchedulerConfigValidateTest, StateCheckpointInForwardRequiresPrefixCaching)
     }
 }
 
+TEST(SchedulerConfigValidateTest, StateCheckpointAtChunkEndsRequiresPrefixCaching) {
+    SchedulerConfig config = MakeValidConfig();
+    config.state_checkpoint_at_chunk_ends = true;
+    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    config.disable_prefix_cache = true;
+    EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+
+    // A decode server ignores it, so it takes the flag without prefix caching.
+    SchedulerConfig decode = MakeValidConfig();
+    decode.role = Role::kD;
+    for (CacheGroupConfig& group : decode.cache_groups) {
+        group.transfer_policy = CacheTransferPolicy::FullSuffix;
+    }
+    SetTestSnapshotPool(decode);
+    decode.disable_prefix_cache = true;
+    decode.state_checkpoint_at_chunk_ends = true;
+    EXPECT_NO_THROW(WithHostPackingFromDevice(decode).Validate());
+}
+
 TEST(SchedulerConfigValidateTest, DroppingShortPromptEndsTakesThePRoleAndTheInForwardCheckpoint) {
     // The drop extends the dead checkpoints the in-forward checkpoint skips,
     // at the P role's finish; the other roles refuse it instead of ignoring it.
