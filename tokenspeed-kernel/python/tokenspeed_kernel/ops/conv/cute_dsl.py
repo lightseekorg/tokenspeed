@@ -29,7 +29,12 @@ from tokenspeed_kernel.ops.attention.gdn._triton.causal_conv1d_metadata import (
     CausalConv1dPrefillMetadata,
 )
 from tokenspeed_kernel.ops.conv.triton import PREFILL_QKV_CHANNEL_MULTIPLE
-from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement, pdl_enabled
+from tokenspeed_kernel.platform import (
+    ArchVersion,
+    CapabilityRequirement,
+    current_platform,
+    pdl_enabled,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -56,6 +61,14 @@ _COMPILE_LOCK = Lock()
 # 16 tokens or more and under capacity-metadata graph replay; requests of
 # eight tokens or fewer ran slower than that variant, which was dropped.
 _PARALLEL = PrefillConfig(8, 512, 128, 10)
+# One warp normalizes a q/k head: 32 lanes of the tile's channels per thread.
+_L2NORM_HEAD_DIM = 32 * _PARALLEL.block_n // _PARALLEL.threads
+# The fold matches the scan's norm bit for bit on Blackwell; Hopper never folds.
+_L2NORM_HEAD_DIMS = (
+    frozenset({None, _L2NORM_HEAD_DIM})
+    if current_platform().is_blackwell
+    else frozenset({None})
+)
 
 
 def _prepare_causal_conv1d_prefill(
@@ -387,7 +400,7 @@ if _AVAILABLE:
             "indexed_state": frozenset({True}),
             "pad_slot_id": frozenset({-1}),
             "block_m": frozenset({8}),
-            "l2norm_head_dim": frozenset({None, 128}),
+            "l2norm_head_dim": _L2NORM_HEAD_DIMS,
         },
         priority=Priority.SPECIALIZED,
     )

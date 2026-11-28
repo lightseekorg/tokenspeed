@@ -202,7 +202,9 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
             raise NotImplementedError(
                 f"{type(self).__name__} stores no in-forward State checkpoints"
             )
-        del seq_len, num_real_tokens, qk_l2norm
+        if not qk_l2norm:
+            raise ValueError("Mamba2 has no q/k L2 norm for a convolution to take over")
+        del seq_len, num_real_tokens
         D = _require_mamba2_inputs(
             D, b, g_raw, f_a_out, f_b_weight, beta_raw, lower_bound
         )

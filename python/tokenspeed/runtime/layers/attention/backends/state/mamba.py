@@ -2175,7 +2175,7 @@ class MambaAttnBackend(AttentionBackend):
                         conv_weights,
                         bias,
                         conv_states,
-                        head_dim=head_k_dim,
+                        l2norm_head_dim=head_k_dim,
                         prefill_metadata=self.forward_metadata.conv_prefill_metadata,
                     )
                 ):

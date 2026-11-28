@@ -988,18 +988,14 @@ class TestGDNStatePagingGPUTest:
             torch.empty(
                 1, channels, self.WIDTH - 1, device="cuda", dtype=torch.bfloat16
             ),
-            head_dim=d,
+            l2norm_head_dim=d,
             prefill_metadata=build_causal_conv1d_prefill_metadata(
                 torch.tensor([0, total], dtype=torch.int32, device="cuda"),
                 torch.tensor([total]),
                 8,
             ),
         )
-        assert folds is (
-            qkv_conv_override is None
-            and current_platform().is_nvidia
-            and current_platform().is_hopper_plus
-        )
+        assert folds is (qkv_conv_override is None and current_platform().is_blackwell)
         a = torch.randn(total, h, device="cuda", dtype=torch.float32)
         b = torch.randn_like(a)
         weights = torch.randn(channels, self.WIDTH, device="cuda") * 0.1

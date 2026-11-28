@@ -749,10 +749,10 @@ def causal_conv1d_qkv_l2norm_supported(
     bias: torch.Tensor | None,
     conv_states: torch.Tensor,
     *,
-    head_dim: int,
+    l2norm_head_dim: int,
     prefill_metadata: CausalConv1dPrefillMetadata,
 ) -> bool:
-    """Whether ``causal_conv1d_qkv_fn`` can L2-normalize ``head_dim`` q and k
+    """Whether ``causal_conv1d_qkv_fn`` can L2-normalize ``l2norm_head_dim`` q and k
     heads for these indexed-state inputs (default padding slot) on this device.
 
     It answers for the kernel that dispatch selects for these inputs, kernel
@@ -764,11 +764,11 @@ def causal_conv1d_qkv_l2norm_supported(
         weight: Convolution weight, ``[channels, width]``.
         bias: Convolution bias, or None.
         conv_states: Convolution state cache indexed by request slot.
-        head_dim: Width of the q and k heads to normalize.
+        l2norm_head_dim: Width of the q and k heads to normalize.
         prefill_metadata: The forward's prefill chunk maps.
 
     Returns:
-        True when the selected kernel admits ``l2norm_head_dim=head_dim``.
+        True when the selected kernel declares ``l2norm_head_dim``.
     """
     # Select as dispatch does without the norm, so a kernel override applies.
     kernel = select_kernel(
@@ -786,8 +786,11 @@ def causal_conv1d_qkv_l2norm_supported(
             l2norm_head_dim=None,
         ),
     )
+    # A kernel that does not declare the trait does not apply the norm.
     return spec_matches_traits(
-        KernelRegistry.get().get_by_name(kernel.name), {"l2norm_head_dim": head_dim}
+        KernelRegistry.get().get_by_name(kernel.name),
+        {"l2norm_head_dim": l2norm_head_dim},
+        require_all_traits=True,
     )
 
 

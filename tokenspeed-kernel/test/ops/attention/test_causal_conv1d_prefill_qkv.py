@@ -48,6 +48,10 @@ _cute = pytest.mark.skipif(
 )
 
 HEAD = 128
+_cute_l2norm = pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_blackwell,
+    reason="the CuTe DSL convolution folds the q/k L2 norm on Blackwell",
+)
 
 
 def _inputs(lengths, key_heads, value_heads, row_pad, seed=0):
@@ -179,7 +183,7 @@ def _l2norm_heads(rows):
     return l2norm_fwd(rows.view(rows.shape[0], -1, HEAD)).view(rows.shape)
 
 
-_L2NORM = [None, pytest.param(HEAD, marks=_cute)]
+_L2NORM = [None, pytest.param(HEAD, marks=_cute_l2norm)]
 
 
 @_cute
@@ -242,7 +246,7 @@ def test_qkv_conv_carries_the_window_across_prefill_chunks(first, l2norm_head_di
 
 
 @_cute
-@pytest.mark.parametrize("l2norm_head_dim", [None, HEAD])
+@pytest.mark.parametrize("l2norm_head_dim", _L2NORM)
 def test_cute_qkv_conv_compiles_once_across_prefill_shapes(l2norm_head_dim):
     """Token totals, request counts and chunk maps vary per prefill; none keys a binary."""
 
@@ -320,7 +324,7 @@ def test_qkv_conv_l2norm_matches_l2norm_fwd(
     assert torch.equal(l2norm_states, ref_states)
 
 
-@_cute
+@_cute_l2norm
 def test_only_the_cute_qkv_conv_takes_the_l2norm():
     """BF16 inputs with 128-channel heads fold the norm; any other geometry or
     dtype has no kernel for it, so the portable kernel never receives it."""
@@ -329,13 +333,13 @@ def test_only_the_cute_qkv_conv_takes_the_l2norm():
     )
     float_states = states.float()
     assert causal_conv1d_qkv_l2norm_supported(
-        x, weight, None, states, head_dim=HEAD, prefill_metadata=metadata
+        x, weight, None, states, l2norm_head_dim=HEAD, prefill_metadata=metadata
     )
     assert not causal_conv1d_qkv_l2norm_supported(
-        x, weight, None, states, head_dim=64, prefill_metadata=metadata
+        x, weight, None, states, l2norm_head_dim=64, prefill_metadata=metadata
     )
     assert not causal_conv1d_qkv_l2norm_supported(
-        x, weight, None, float_states, head_dim=HEAD, prefill_metadata=metadata
+        x, weight, None, float_states, l2norm_head_dim=HEAD, prefill_metadata=metadata
     )
     with pytest.raises(NoKernelFoundError):
         _qkv(
@@ -349,7 +353,7 @@ def test_qkv_conv_l2norm_probe_follows_a_kernel_override():
     x, weight, _, metadata, _, states, _ = _inputs([16], 2, 4, row_pad=0)
     with kernel_override("conv", "causal_conv1d_prefill_qkv", "triton"):
         assert not causal_conv1d_qkv_l2norm_supported(
-            x, weight, None, states, head_dim=HEAD, prefill_metadata=metadata
+            x, weight, None, states, l2norm_head_dim=HEAD, prefill_metadata=metadata
         )
 
 

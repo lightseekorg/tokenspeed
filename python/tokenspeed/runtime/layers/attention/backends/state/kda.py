@@ -1180,7 +1180,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
         unwritten.
         """
         _reject_skip_term(D)
-        del qk_l2norm
+        if not qk_l2norm:
+            raise ValueError("the KDA prefill scan always L2-normalizes q and k")
         head_k_dim = query.shape[3]
         num_value_heads = value.shape[2]
 

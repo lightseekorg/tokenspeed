@@ -211,8 +211,10 @@ class CausalConv1dPrefill:
         # None: packed rows; else q, k and v rows of key_dim, key_dim and value_dim.
         self.key_dim = key_dim
         self.l2norm_qk = l2norm_head_dim is not None
+        # _l2_normalize sums four channels per thread across one warp.
         if self.l2norm_qk and (
             key_dim is None
+            or self.vector != 4
             or l2norm_head_dim != 32 * self.vector
             or key_dim % l2norm_head_dim
         ):
