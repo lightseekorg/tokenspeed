@@ -1,0 +1,35 @@
+name: PR Description Language
+
+on:
+  pull_request_target:
+    types: [opened, edited, reopened]
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: pr-description-language-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-description-language:
+    name: PR description language
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Only inspect current PR metadata; never check out or execute PR code.
+      - name: Close PRs with Chinese characters in the description
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const params = {
+              ...context.repo,
+              pull_number: context.payload.pull_request.number,
+            };
+            const { data: pr } = await github.rest.pulls.get(params);
+            if (pr.state !== 'open' || !/\p{Script=Han}/u.test(pr.body ?? '')) {
+              return;
+            }
+
+            await github.rest.pulls.update({ ...params, state: 'closed' });
+            core.info(`Closed pull request #${pr.number}: description contains Han characters.`);
