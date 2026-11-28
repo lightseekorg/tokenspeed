@@ -836,6 +836,12 @@ CUDA graph capture, inside the caller's weight allocation region. Models without
 the hook retain the existing dummy initialization behavior. Temporary source
 weights used by the hook must not become persistent weight allocations.
 
+`DummyModelLoader.supports_dummy_weight_finalization` advertises this callback
+contract to external model integrations. They can check it before constructing
+storage that cannot safely use an older host's generic dummy fill alone. The
+capability flag does not enable finalization; the environment switch still gates
+the callback.
+
 The switch defaults to off. Unset or `0` preserves the original random fill and
 skips finalization, including for models that define the hook. Enabling chunked
 FP8 fill can change dummy values relative to the legacy fill; real checkpoint

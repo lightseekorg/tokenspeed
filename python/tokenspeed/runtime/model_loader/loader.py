@@ -723,6 +723,8 @@ class ExtensibleModelLoader:
 class DummyModelLoader(BaseModelLoader):
     """Model loader that will set model weights to random values."""
 
+    # External model integrations use this capability before allocating storage
+    # that requires the finalization callback after the last generic fill.
     supports_dummy_weight_finalization = True
 
     def __init__(self, load_config: LoadConfig) -> None:
@@ -753,7 +755,7 @@ class DummyModelLoader(BaseModelLoader):
             # that start as NaN, so every parameter needs a value before it
             # runs. A parameter that post-processing leaves as it is gets the
             # same values again from the call after it, since its values depend
-            # only on the seed, its size and its dtype. A parameter with a
+            # only on the seed, its shape and its dtype. A parameter with a
             # dummy initializer takes the initializer's values for
             # post-processing.
             initialize_dummy_weights(model)

@@ -213,6 +213,29 @@ def test_dummy_finalization_preserves_codes_scales_and_derived_values(
     assert torch.equal(actual.prepared, actual.codes * actual.scale)
 
 
+@pytest.mark.parametrize("shape", [(), (0,), (17,), ((1 << 20) + 1,), (3, 1024, 1025)])
+@pytest.mark.parametrize("strided", [False, True])
+def test_fp8_dummy_fill_covers_cpu_views_deterministically(monkeypatch, shape, strided):
+    monkeypatch.setenv("TOKENSPEED_ENABLE_FP8_DUMMY_INIT", "1")
+    from tokenspeed.runtime.model_loader.weight_utils import initialize_dummy_weights
+
+    # The large shapes exercise both chunk splitting and oversized-row recursion.
+    storage_shape = (*shape[:-1], shape[-1] * 2) if strided and shape else shape
+    backing = torch.full(storage_shape, -1.0).to(torch.float8_e4m3fn)
+    view = backing[..., ::2] if strided and shape else backing
+    model = nn.Module()
+    model.register_parameter("weight", nn.Parameter(view, requires_grad=False))
+    initialize_dummy_weights(model, low=0.125, high=0.25)
+    actual = model.weight.float()
+    assert torch.isfinite(actual).all()
+    assert ((actual >= 0.125) & (actual <= 0.25)).all()
+    if strided and shape:
+        assert (backing[..., 1::2].float() == -1).all()
+    first = model.weight.detach().clone()
+    initialize_dummy_weights(model, low=0.125, high=0.25)
+    assert torch.equal(model.weight.view(torch.uint8), first.view(torch.uint8))
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA allocation accounting")
 def test_fp8_dummy_fill_uses_bounded_temporary_storage(monkeypatch):
     monkeypatch.setenv("TOKENSPEED_ENABLE_FP8_DUMMY_INIT", "1")
