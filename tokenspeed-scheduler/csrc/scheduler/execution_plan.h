@@ -120,8 +120,9 @@ public:
     // every round the plan carries one -- rounds with no batch included.
     //
     // remote_decode rides beside any forward work, and so does remote_prefill
-    // on the D role: at most one remote admission per round, beside the
-    // decode batch and a restore (see buildDecodeWorkerPlan).
+    // on the D role: up to SchedulerConfig::max_remote_admissions_per_round
+    // (default 1) remote admissions per round, beside the decode batch and a
+    // restore (see buildDecodeWorkerPlan).
     //
     // P role: completed prefills whose final chunk's result has landed and
     // whose Decode destination is allocated (under deferred decode

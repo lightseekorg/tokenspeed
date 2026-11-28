@@ -223,19 +223,20 @@ the drain, so its keys cannot keep a later plan waiting. Each probe uses fresh
 cache residency with this maintained key set; it does not rebuild the set or
 reuse a previous reachability result.
 
-Decode consumes an existing reserve in place when no page or pending State
-checkpoint became complete and no sliding-window block needs reclaiming; such
-a step needs no admission. Any other step publishes and admits on progress
-staged in place (see "resources and publication progress land when an
-admission succeeds" in §2), so a failed admission still leaves the request
-unchanged. Previously published checkpoint holders are
+Decode consumes an existing reserve and reclaims any expired sliding-window
+blocks in place when no page or pending State checkpoint became complete and no
+group needs new blocks; such a step needs no admission. Any other step
+publishes and admits on progress staged in place (see "resources and publication
+progress land when an admission succeeds" in §2), so a failed admission still
+leaves the request unchanged. Previously published checkpoint holders are
 released after the in-place step, as they are after a successful admission.
 
 Two adjustments ride on top of the raw chunk size. Both are pure token
 arithmetic kept out of the planner: how a chunk is cut lives in
 `scheduler/operations/prefill_chunk.h` (`PrefillChunkTokens` is the one
 entry both prefill paths call), what each group demands for it in
-`scheduler/operations/group_demands.h`.
+`scheduler/operations/group_demands.h` (`ReservePrefillDemands` and
+`ShapeReplayablePrefillDemands`).
 
 **Junction cut.** A chunk is never shortened to a page boundary: a prompt
 end publishes its partial page as a tail (§1.2), so a chunk ending mid-page
@@ -294,8 +295,15 @@ It picks the rule by the group's kind, never by call site:
   larger of two terms: a prefix hit (a shared page frees nothing when it
   slides out), and the rest of the prompt when a local chunk leaves some
   behind (the next chunk reads this one's lookback before any of it can slide
-  out). The hit term is 0 in a replayable group, whose pages over the hit are
-  private (§1.3), and once the prompt's own tokens after the hit reach
+  out). A replayable group skips both prepay terms and holds only the decode
+  slot: its hit pages are private, and each local chunk materializes only its
+  trailing retention window as a sparse suffix (§1.3), so slots prepaid right
+  after chunk 1's boundary would sit unused whenever chunk 2 jumps past the
+  window; chunk 2 therefore asks the pool for its fresh boundary window (while
+  chunk 1's boundary remains readable, after which chunk 3+ recycles the prior
+  boundary window), and unfunded chunk-2 growth falls back to empty-round
+  retraction (§2). For non-replayable sliding groups the hit term also drops to
+  0 once the prompt's own tokens after the hit reach
   `window - 1 + block_granularity`: every hit page then slides out before the
   first decode. A remote landing has no later local chunk, so it prepays only
   the hit. Any other page holder raises the reserve, not only one sharing the
@@ -857,6 +865,14 @@ retention window: retention keeps exactly what the queries after the hit
 read, and every page the group retains must be regenerated, so there is no
 second number to declare.
 
+**Prefill read contract.** In prefill, a replayable group reads nothing from
+cache below the previous chunk's trailing retention window (and reads nothing
+from cache over its own replayed prefix window); current-chunk rows pass
+through forward activations or registers rather than being read back from the
+cache, and cache writes skip null-hole slots (`0`). Only the trailing retention
+window `[max(0, extent − window + 1), extent)` needs backing pages at a chunk's
+end so the next chunk or decode can read it.
+
 The cache facts live on the `CacheCoordinator`, next to the specs they
 derive from: `ReplayWindowTokens()` (`W`, the largest `sliding_window_tokens`
 over the replayable groups) and `ReplayTokens(P)` (`min(W, P)`, what a hit at
@@ -892,13 +908,24 @@ written into any other group, whose rows already sit in the shared cached
 pages the hit claimed.
 
 Capacity: a replayable group claims no hit pages, so at first admission its
-table is empty and `CacheCoordinator::Admit` itself materializes it as a
-sparse private suffix from the replay window's first token — slots below stay
-null holes, exactly as absolute-slot tables require — while closed groups keep
-the dense demand beyond `P` the caller stated. The FSM derives the window's
-`replay` from the same coordinator (`SchedulePrefillFirstChunkEvent`), so no
-event or scheduler operation carries a replay parameter. Later chunks change
-nothing.
+table is empty. Under the prefill read contract above,
+`ShapeReplayablePrefillDemands` (`scheduler/operations/group_demands.h`) shapes
+every local prefill chunk — first and later — to a sparse private suffix
+starting at `first_block = max(0, extent − window + 1) / block_granularity`
+whenever `first_block > table.NumBlocks()`, leaving interior chunk slots as null
+holes while keeping the previous chunk's trailing boundary blocks readable
+across a later chunk until the next admission reclaims them. When a hit's first
+chunk has `first_block == 0` (or when a caller admits a dense demand directly),
+`CacheCoordinator::Admit` (`CacheStore::ReplayedDemands`) still materializes the
+sparse private suffix from the replay window's first token; demands already
+shaped to a `SparseSuffix` pass through untouched, while closed groups keep the
+dense demand beyond `P`. Because each chunk's boundary window jumps past the
+prior table rather than continuing densely, `ReservePrefillDemands` holds only
+the decode slot on the completing chunk (no `swa_later_chunk_tokens` prepay on
+chunk 1; chunk 2 allocates one fresh boundary window while chunk 1's stays
+readable, and chunk 3+ recycles the prior boundary window). The FSM derives the
+window's `replay` from the same coordinator (`SchedulePrefillFirstChunkEvent`),
+so no event or scheduler operation carries a replay parameter.
 
 Budget: `SchedulerConfig::Validate` requires `max_scheduled_tokens ≥ W +
 max(W, P)` — a hit chunk re-feeds up to `W` and must still carry the prompt's
@@ -1772,15 +1799,16 @@ phase does not exist in its grammar; `Validate` refuses a snapshot pool on it.
    a cache op: no token budget, no batch slot, no forward.
 2. The decode batch (`scheduleDecodeBatch`) — every PrefillDone first decode
    and Decoding step; decodes consume no token budget on this role.
-3. At most **one** remote admission — the whole prompt at once (the peer
-   prefills it), riding `plan.remote_prefill` **beside** the decode batch: it
-   consumes no token budget and no batch slot, so there is nothing to defer
-   for. Capped at one per round because each reserves an entire prompt's
-   pages; a queue's worth in one round would drain the pool before any KV
-   arrives. Head-of-line (1.1) does not apply — there is no mid-way. A restore
-   that failed for capacity in phase 1 **seals** this phase: a newcomer taking
-   the pages it waits for would starve it. So does a lone-request compaction
-   in phase 2: evicting a block it moved, an admission would store bytes the
+3. Up to `max_remote_admissions_per_round` (default **one**) remote admissions
+   — each covering a whole prompt at once (the peer prefills it), riding
+   `plan.remote_prefill` **beside** the decode batch: they consume no token
+   budget and no batch slot, so there is nothing to defer for. Bounded per
+   round because each reserves an entire prompt's pages; admitting an unbounded
+   queue's worth in one round would drain the pool before any KV arrives.
+   Head-of-line (1.1) does not apply — there is no mid-way. A restore that
+   failed for capacity in phase 1 **seals** this phase: a newcomer taking the
+   pages it waits for would starve it. So does a lone-request compaction in
+   phase 2: evicting a block it moved, an admission would store bytes the
    plan's copies have not written yet (§1.4).
    Remote admission therefore bypasses local prefill chunking and prefix
    promotion boundaries; the destination tables must cover the entire
