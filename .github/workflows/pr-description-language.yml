@@ -31,5 +31,10 @@ jobs:
               return;
             }
 
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: pr.number,
+              body: 'Please use English for the PR description.',
+            });
             await github.rest.pulls.update({ ...params, state: 'closed' });
             core.info(`Closed pull request #${pr.number}: description contains Han characters.`);
