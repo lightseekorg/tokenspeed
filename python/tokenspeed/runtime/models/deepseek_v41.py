@@ -1687,20 +1687,32 @@ class DeepseekV41Attention(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
         """Execute variable-length KV writes, indexer selection, and attention eagerly."""
         backend, mode = ctx.attn_backend, ctx.forward_mode
-        if handoff_codes is not None and mode.is_idle():
-            # The following graph segment projects the entire bucket, including
-            # on a rank whose live forward contributes no attention rows.
-            scrub_padding_tail(0, handoff_codes, handoff_scales)
-            return None
+        if mode.is_idle():
+            if handoff_codes is not None:
+                # The following graph segment projects the entire bucket, including
+                # on a rank whose live forward contributes no attention rows.
+                scrub_padding_tail(0, handoff_codes, handoff_scales)
+                return None
+            if fused_decode:
+                return allocate_fp8_output(
+                    q.device, self.n_local_groups, 0, zeroed=True
+                )
+            return q.new_empty((0, self.n_local_heads, self.head_dim))
         rows = _row_plan(self.layer_id, self.ced_decoder_start, ctx)
         meta = rows.source
         source_positions, source_requests = meta.positions, meta.request_indices
         source_count = source_positions.numel()
         if source_count > q.shape[0]:
             raise ValueError("V4.1 hidden rows and backend query metadata disagree")
-        if handoff_codes is not None and source_count == 0:
-            scrub_padding_tail(0, handoff_codes, handoff_scales)
-            return None
+        if source_count == 0:
+            if handoff_codes is not None:
+                scrub_padding_tail(0, handoff_codes, handoff_scales)
+                return None
+            if fused_decode:
+                return allocate_fp8_output(
+                    q.device, self.n_local_groups, 0, zeroed=True
+                )
+            return q.new_empty((0, self.n_local_heads, self.head_dim))
         q, swa, latent_or_comp, index_k_proj, index_weights = slice_to_real_tokens(
             source_count, q, swa, latent_or_comp, index_k_proj, index_weights
         )
