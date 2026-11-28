@@ -1,0 +1,3 @@
+# Member order in the scheduler follows construction and destruction order,
+# not packing.
+Checks: '-clang-analyzer-optin.performance.Padding'

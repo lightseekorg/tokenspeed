@@ -612,8 +612,11 @@ private:
             free_parent_ids_.pop_front();
             parent.bound_group = group_id;
             // A newly bound parent gives every bucket its share of holes.
-            // RegisterGroup sizes parents_by_bucket to a positive shard count.
-            // NOLINTNEXTLINE(clang-analyzer-core.DivideZero)
+            // Spelled out: clang-tidy does not see through FatalCheck at this
+            // call depth and would report the division below.
+            if (buckets == 0) [[unlikely]] {
+                detail::FatalCheckFailed("an LCM parent binds to an unregistered group", SourceLocation::current());
+            }
             const auto per_bucket = static_cast<std::int64_t>(static_cast<std::size_t>(slots_per_parent) / buckets);
             for (std::int64_t& holes : group.free_slots_by_bucket) {
                 holes += per_bucket;

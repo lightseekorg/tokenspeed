@@ -1,0 +1,3 @@
+# Tests read moved-from handles on purpose, to check the state a move leaves.
+InheritParentConfig: true
+Checks: '-clang-analyzer-cplusplus.Move'
