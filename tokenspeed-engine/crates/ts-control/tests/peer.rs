@@ -24,22 +24,22 @@
 
 use std::{
     ffi::CString,
-    sync::{mpsc, Arc, Once},
+    sync::{Arc, Once, mpsc},
     time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
 use pyo3::{prelude::*, types::PyDict};
-use ts_control::peer::{geometry::Spans, read::PageReader};
 use ts_control::peer::{
+    Peer, PeerListener, PeerProgress, PeerSettings, PeerTransfers,
     geometry::{DeviceField, HostGroup, HostPool, RankGeometry},
     landing::Timeouts,
     net::{Inbound, PeerNet},
     push::{PagePusher, PushItem},
     read::Arena,
     wire::{Reply, Request},
-    Peer, PeerListener, PeerProgress, PeerSettings, PeerTransfers,
 };
+use ts_control::peer::{geometry::Spans, read::PageReader};
 use ts_scheduler::{
     ForwardEvent, ForwardEventKind, PeerFetchView, PeerTier, RequestSpec, Scheduler,
 };
@@ -878,7 +878,7 @@ fn a_reader_landing_into_host_admits_the_prefix_as_a_host_hit() {
 fn prepared_storage_objects_land_through_ordinary_admission_without_host_destinations() {
     use ts_control::peer::{
         geometry::{HostGroup, HostPool},
-        prepared::{read_spans, PreparedObject},
+        prepared::{PreparedObject, read_spans},
         read::PageReader,
         servicer::empty_event,
     };
@@ -923,10 +923,12 @@ fn prepared_storage_objects_land_through_ordinary_admission_without_host_destina
         .unwrap();
     scheduler.advance_peer(0, &[]).unwrap();
     let looking = scheduler.next_execution_plan(true, false);
-    assert!(looking
-        .forward_batches()
-        .iter()
-        .all(|batch| batch.request_ids.is_empty()));
+    assert!(
+        looking
+            .forward_batches()
+            .iter()
+            .all(|batch| batch.request_ids.is_empty())
+    );
     assert!(looking.peer_fetches().is_empty());
     assert_eq!(
         scheduler.admission_snapshot(PAGE).available_blocks,
@@ -945,18 +947,22 @@ fn prepared_storage_objects_land_through_ordinary_admission_without_host_destina
         )
         .unwrap();
     let admitted = scheduler.next_execution_plan(true, false);
-    assert!(admitted
-        .forward_batches()
-        .iter()
-        .all(|batch| batch.request_ids.is_empty()));
+    assert!(
+        admitted
+            .forward_batches()
+            .iter()
+            .all(|batch| batch.request_ids.is_empty())
+    );
     let fetches = admitted.peer_fetches();
     assert_eq!(fetches.len(), 1);
     let fetch = &fetches[0];
     assert_eq!(fetch.end_tokens, dependency.max_tokens);
-    assert!(fetch
-        .destinations
-        .iter()
-        .all(|page| page.tier == ts_scheduler::PeerTier::Device));
+    assert!(
+        fetch
+            .destinations
+            .iter()
+            .all(|page| page.tier == ts_scheduler::PeerTier::Device)
+    );
     assert_eq!(
         scheduler.admission_snapshot(PAGE).host_free_blocks,
         before.host_free_blocks
@@ -1293,7 +1299,7 @@ mod storage_restore {
     }
     impl PreparedSource for Source {
         type Reading = Source;
-        fn begin_read(mut self, _: Duration) -> Result<Self, Error> {
+        fn begin_read(mut self) -> Result<Self, Error> {
             self.release = false;
             Ok(self)
         }
@@ -1525,7 +1531,6 @@ mod storage_restore {
                     max_records: 8,
                     min_extra_tokens: PAGE,
                     record_lifetime: Duration::from_secs(10),
-                    read_budget: Duration::from_secs(1),
                 },
                 Arc::new(move |_, _| Ok(vec![candidate.clone()])),
                 Arc::new(move |prompt| {
@@ -1680,7 +1685,6 @@ mod storage_restore {
                     max_records: 8,
                     min_extra_tokens: PAGE,
                     record_lifetime: Duration::from_secs(5),
-                    read_budget: Duration::from_secs(1),
                 },
                 Arc::new(move |prompt, _weight_version| {
                     assert_eq!(prompt.tokens, expected[..prompt.tokens.len()]);
@@ -2654,10 +2658,12 @@ fn slow_disk_push_does_not_penalize_host_only_reads() {
                     }],
                 )
                 .unwrap();
-            assert!(!reader
-                .next_execution_plan(true, false)
-                .forward_batches()
-                .is_empty());
+            assert!(
+                !reader
+                    .next_execution_plan(true, false)
+                    .forward_batches()
+                    .is_empty()
+            );
         }
         reader
             .advance(&[

@@ -25,10 +25,10 @@
 //! `ReadingLease` exposes addresses: dropping it without proof of retirement
 //! leaves cleanup to the provider's GC, rather than freeing a DMA source early.
 
-use serde::{de::DeserializeOwned, Deserialize};
-use serde_json::{json, Value};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use std::{
-    ffi::{c_char, c_int, CStr, CString},
+    ffi::{CStr, CString, c_char, c_int},
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -299,14 +299,10 @@ pub struct PreparedLease {
 
 impl PreparedLease {
     /// Called on the read worker after ordinary admission and the Device fence.
-    /// The remaining source lifetime must cover the whole native read budget.
-    pub fn begin_read(mut self, budget: Duration) -> Result<ReadingLease, Error> {
-        if budget.is_zero()
-            || Instant::now()
-                .checked_add(budget)
-                .is_none_or(|end| end >= self.expires)
-        {
-            return Err(Error("insufficient source lease lifetime".into()));
+    /// Use the provider's lease; there is no independent minimum read budget.
+    pub fn begin_read(mut self) -> Result<ReadingLease, Error> {
+        if Instant::now() >= self.expires {
+            return Err(Error("source lease expired before read".into()));
         }
         self.release_on_drop = false;
         Ok(ReadingLease(self))
@@ -316,8 +312,13 @@ impl PreparedLease {
     /// False or an RPC error forbids publishing the destination prefix.
     pub fn release(mut self) -> Result<bool, Error> {
         self.release_on_drop = false;
-        self.client
-            .release(&self.endpoint, self.ready.batch_id, self.timeout)
+        // Expiry invalidates the bytes even if the provider's periodic GC has
+        // not reclaimed them yet. Native accesses must already have retired.
+        let live = Instant::now() < self.expires;
+        let released = self
+            .client
+            .release(&self.endpoint, self.ready.batch_id, self.timeout)?;
+        Ok(live && released && Instant::now() < self.expires)
     }
 }
 
@@ -355,6 +356,68 @@ impl ReadingLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_lifetime_controls_admission_and_publication() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static RELEASES: AtomicUsize = AtomicUsize::new(0);
+        // Substitute only the remote release RPC; exercise real lease guards.
+        unsafe extern "C" fn release(
+            _: *const c_char,
+            _: *const c_char,
+            _: *const c_char,
+        ) -> *mut c_char {
+            RELEASES.fetch_add(1, Ordering::SeqCst);
+            CString::new(r#"{"released":true}"#).unwrap().into_raw()
+        }
+        unsafe extern "C" fn free(raw: *mut c_char) {
+            drop(unsafe { CString::from_raw(raw) });
+        }
+        let client = Arc::new(Client {
+            call: release,
+            free,
+            _library: libloading::os::unix::Library::this().into(),
+        });
+        let lease = |expires| PreparedLease {
+            client: client.clone(),
+            endpoint: "127.0.0.1:1234".into(),
+            ready: Ready {
+                batch_id: 1,
+                addresses: vec![4096],
+                session: "provider".into(),
+                ttl_ms: 1000,
+            },
+            expires,
+            release_on_drop: true,
+            timeout: Duration::from_secs(1),
+        };
+        // A live lease shorter than the former five-second budget can read.
+        let reading = lease(Instant::now() + Duration::from_secs(1))
+            .begin_read()
+            .unwrap();
+        assert_eq!(reading.source().addresses, vec![4096]);
+        assert!(reading.retired().release().unwrap());
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
+
+        assert!(lease(Instant::now()).begin_read().is_err());
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 2);
+
+        let mut reading = lease(Instant::now() + Duration::from_secs(1))
+            .begin_read()
+            .unwrap();
+        reading.0.expires = Instant::now();
+        assert!(!reading.retired().release().unwrap());
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 3);
+
+        // Cancellation without native retirement must not release the source.
+        drop(
+            lease(Instant::now() + Duration::from_secs(1))
+                .begin_read()
+                .unwrap(),
+        );
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 3);
+    }
+
     #[test]
     #[ignore = "requires TS_OFFLOAD_TEST_FIXTURE naming an isolated SSD object and native bridge"]
     fn native_query_and_source_lease_lifecycle() {
@@ -404,12 +467,13 @@ mod tests {
         drop(unused);
         assert!(!client.release(&owner.endpoint, id, timeout).unwrap());
 
-        let lease = prepare();
+        let mut lease = prepare();
         let id = lease.ready.batch_id;
-        assert!(lease.begin_read(Duration::from_secs(3600)).is_err());
+        lease.expires = Instant::now();
+        assert!(lease.begin_read().is_err());
         assert!(!client.release(&owner.endpoint, id, timeout).unwrap());
 
-        let reading = prepare().begin_read(Duration::from_secs(1)).unwrap();
+        let reading = prepare().begin_read().unwrap();
         assert_eq!(reading.source().addresses.len(), 1);
         let id = reading.source().batch_id;
         // This contract test submits no actual DMA. Dropping a guard in its
@@ -417,10 +481,18 @@ mod tests {
         drop(reading);
         assert!(client.release(&owner.endpoint, id, timeout).unwrap());
 
-        let reading = prepare().begin_read(Duration::from_secs(1)).unwrap();
+        let reading = prepare().begin_read().unwrap();
         let id = reading.source().batch_id;
         assert!(reading.retired().release().unwrap());
         assert!(!client.release(&owner.endpoint, id, timeout).unwrap());
+
+        // A live short lease may start immediately; no fixed five-second
+        // budget is required. Expiry before completion must reject publication.
+        let mut lease = prepare();
+        lease.expires = Instant::now() + Duration::from_millis(100);
+        let mut reading = lease.begin_read().unwrap();
+        reading.0.expires = Instant::now();
+        assert!(!reading.retired().release().unwrap());
     }
 
     #[test]

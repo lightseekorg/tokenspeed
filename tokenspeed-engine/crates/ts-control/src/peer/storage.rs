@@ -175,7 +175,7 @@ pub trait PreparedSource: Send {
     /// The source ownership once reads may have been submitted.
     type Reading: ReadingSource;
     /// Check the remaining source TTL before any native read is submitted.
-    fn begin_read(self, budget: Duration) -> Result<Self::Reading, Error>;
+    fn begin_read(self) -> Result<Self::Reading, Error>;
 }
 
 /// An issued source lease. Drop must NOT release it before native retirement.
@@ -188,8 +188,8 @@ pub trait ReadingSource: Send {
 
 impl PreparedSource for offload::PreparedLease {
     type Reading = offload::ReadingLease;
-    fn begin_read(self, budget: Duration) -> Result<Self::Reading, Error> {
-        offload::PreparedLease::begin_read(self, budget).map_err(Into::into)
+    fn begin_read(self) -> Result<Self::Reading, Error> {
+        offload::PreparedLease::begin_read(self).map_err(Into::into)
     }
 }
 impl ReadingSource for offload::ReadingLease {
@@ -602,12 +602,12 @@ impl<P: PreparedSource> PreparedPrefix<P> {
     pub fn num_tokens(&self) -> i32 {
         self.plan.num_tokens
     }
-    /// After ordinary admission and its Device fence, check every source TTL
-    /// before exposing any addresses. On partial failure no read was submitted.
-    pub fn begin_read(self, budget: Duration) -> Result<ReadingPrefix<P::Reading>, Error> {
+    /// After ordinary admission and its Device fence, reject expired source
+    /// leases before exposing addresses. On partial failure no read was submitted.
+    pub fn begin_read(self) -> Result<ReadingPrefix<P::Reading>, Error> {
         let mut batches: Vec<Batch<P::Reading>> = Vec::new();
         for batch in self.batches {
-            match batch.source.begin_read(budget) {
+            match batch.source.begin_read() {
                 Ok(source) => batches.push(Batch {
                     keys: batch.keys,
                     source,
@@ -765,7 +765,7 @@ mod tests {
     }
     impl PreparedSource for Prepared {
         type Reading = Reading;
-        fn begin_read(mut self, _: Duration) -> Result<Reading, Error> {
+        fn begin_read(mut self) -> Result<Reading, Error> {
             if self.expires {
                 return Err(Error("source TTL too short".into()));
             }
@@ -944,11 +944,7 @@ mod tests {
             let hit = query(&backend, &[plan(1)], LIMITS).unwrap().unwrap();
             let ready = prepare(&backend, hit, LIMITS, &budget);
             if expire {
-                assert!(ready
-                    .unwrap()
-                    .unwrap()
-                    .begin_read(Duration::from_secs(1))
-                    .is_err());
+                assert!(ready.unwrap().unwrap().begin_read().is_err());
             } else {
                 assert!(ready.is_err());
             }
@@ -965,9 +961,7 @@ mod tests {
         ] {
             let backend = store();
             let budget = SourceBudget::new(64).unwrap();
-            let read = prepared(&backend, &budget, 1)
-                .begin_read(Duration::from_secs(1))
-                .unwrap();
+            let read = prepared(&backend, &budget, 1).begin_read().unwrap();
             assert_eq!(read.finish(&outcomes), Completion::Unretired);
             assert_eq!(backend.state.lock().unwrap().live.len(), 2);
             assert_eq!(budget.usage(), (32, 32));
@@ -978,9 +972,7 @@ mod tests {
         for expire in [false, true] {
             let backend = store();
             let budget = SourceBudget::new(64).unwrap();
-            let read = prepared(&backend, &budget, 2)
-                .begin_read(Duration::from_secs(1))
-                .unwrap();
+            let read = prepared(&backend, &budget, 2).begin_read().unwrap();
             if expire {
                 backend.state.lock().unwrap().live.remove(&1);
             }
@@ -1001,9 +993,7 @@ mod tests {
     fn prepared_objects_from_multiple_owners_land_directly_and_release_together() {
         let backend = store();
         let budget = SourceBudget::new(64).unwrap();
-        let read = prepared(&backend, &budget, 2)
-            .begin_read(Duration::from_secs(1))
-            .unwrap();
+        let read = prepared(&backend, &budget, 2).begin_read().unwrap();
         for rank in 0..2 {
             let base = 50_000 + rank as u64 * 1024;
             let geometry = RankGeometry {
@@ -1067,38 +1057,44 @@ mod tests {
     #[test]
     fn bounded_queries_and_prepares_reject_before_staging() {
         let backend = store();
-        assert!(query(
-            &backend,
-            &[plan(1)],
-            Limits {
-                max_query_keys: 1,
-                ..LIMITS
-            }
-        )
-        .is_err());
+        assert!(
+            query(
+                &backend,
+                &[plan(1)],
+                Limits {
+                    max_query_keys: 1,
+                    ..LIMITS
+                }
+            )
+            .is_err()
+        );
         assert!(query(&backend, &[plan(1), plan(1)], LIMITS).is_err());
-        assert!(query(
-            &backend,
-            &[plan(1)],
-            Limits {
-                max_prepare_bytes: 31,
-                ..LIMITS
-            }
-        )
-        .unwrap()
-        .is_none());
+        assert!(
+            query(
+                &backend,
+                &[plan(1)],
+                Limits {
+                    max_prepare_bytes: 31,
+                    ..LIMITS
+                }
+            )
+            .unwrap()
+            .is_none()
+        );
         let hit = query(&backend, &[plan(1)], LIMITS).unwrap().unwrap();
         let budget = SourceBudget::new(64).unwrap();
-        assert!(prepare(
-            &backend,
-            hit,
-            Limits {
-                max_source_batches: 1,
-                ..LIMITS
-            },
-            &budget
-        )
-        .is_err());
+        assert!(
+            prepare(
+                &backend,
+                hit,
+                Limits {
+                    max_source_batches: 1,
+                    ..LIMITS
+                },
+                &budget
+            )
+            .is_err()
+        );
         assert_eq!(backend.state.lock().unwrap().calls, 0);
         assert_eq!(budget.usage(), (0, 0));
     }
@@ -1119,9 +1115,11 @@ mod tests {
             .values
             .insert("private-state".into(), ("owner-b".into(), vec![22; 16]));
         // Full in Decode's layout plus State in Prefill's layout is not a checkpoint.
-        assert!(query(&backend, &[private, shared], LIMITS)
-            .unwrap()
-            .is_none());
+        assert!(
+            query(&backend, &[private, shared], LIMITS)
+                .unwrap()
+                .is_none()
+        );
     }
     #[test]
     fn sliced_network_bytes_do_not_reduce_source_staging_budget() {

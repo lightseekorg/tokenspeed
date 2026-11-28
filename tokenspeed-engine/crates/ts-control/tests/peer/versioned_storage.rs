@@ -357,7 +357,6 @@ fn check_landing(hot: bool, missing: bool, fail_storage: bool, cross_layout: boo
             max_records: 8,
             min_extra_tokens: GRAIN,
             record_lifetime: Duration::from_secs(10),
-            read_budget: Duration::from_secs(1),
         },
         Arc::new(move |_, _| Ok(vec![candidate.clone()])),
         Arc::new(move |p| {

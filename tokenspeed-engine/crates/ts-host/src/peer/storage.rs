@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 use pyo3::prelude::*;
 use serde_json::Value;
 use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
-use ts_control::peer::{storage as source, storage_servicer, wire::Stamp, PeerSettings};
+use ts_control::peer::{PeerSettings, storage as source, storage_servicer, wire::Stamp};
 use ts_scheduler::Scheduler;
 
 pub(super) struct Settings {
@@ -214,7 +214,6 @@ impl Settings {
             min_extra_tokens: i32::try_from(number("min_fetch_tokens")?)
                 .map_err(|e| e.to_string())?,
             record_lifetime: Duration::from_millis(number("record_lifetime_ms")?),
-            read_budget: Duration::from_millis(number("read_budget_ms")?),
         };
         let backend = source::Mooncake {
             client: ts_mooncake::offload::Client::load(Path::new(&string("library")?))

@@ -955,3 +955,12 @@ L3 object inventory is never published to the hot-cache routing index. A metadat
 hit or completed SSD read alone is not a reusable Device prefix. Model-level
 benefits require end-to-end measurement; CPU tests establish admission, identity
 and lifetime behavior only.
+
+## Direct Device restores: source lifetime
+
+A prepared SSD source advertises its Provider buffer lease. The reader starts
+while that lease is live without requiring a separately configured minimum
+read budget. Source leases are checked again after native retirement, before
+publishing a reusable prefix. Expired or unconfirmed sources force a retired
+read to fall back; unretired native reads continue to quarantine destinations.
+The Provider owns reclamation; broker record lifetime only bounds metadata.

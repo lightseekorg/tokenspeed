@@ -27,8 +27,9 @@
 use std::{
     collections::HashMap,
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -69,8 +70,6 @@ pub struct Settings {
     pub min_extra_tokens: i32,
     /// Maximum time a record is retained without a reader message.
     pub record_lifetime: Duration,
-    /// Remaining source lifetime required before exposing addresses.
-    pub read_budget: Duration,
 }
 
 enum State<P: PreparedSource> {
@@ -122,7 +121,6 @@ impl Service {
             || settings.max_records > 1024
             || settings.min_extra_tokens <= 0
             || settings.record_lifetime.is_zero()
-            || settings.read_budget.is_zero()
             || settings.stamp.name.is_empty()
             || settings.stamp.identity.is_empty()
         {
@@ -398,7 +396,7 @@ fn handle<B: Backend>(
                 }
                 .and_then(|hit| storage::prepare(backend, hit, settings.limits, budget))
                 .and_then(|ready| ready.ok_or_else(|| Error("L3 source budget unavailable".into())))
-                .and_then(|ready| ready.begin_read(settings.read_budget)),
+                .and_then(|ready| ready.begin_read()),
                 State::Reading(reading) => Ok(reading),
             };
             let Ok(reading) = reading else {

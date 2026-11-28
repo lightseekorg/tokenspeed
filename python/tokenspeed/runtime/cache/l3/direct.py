@@ -71,7 +71,6 @@ class DirectSourceSettings:
             "rpc_timeout_ms": 2000,
             "query_timeout_ms": 500,
             "record_lifetime_ms": 15000,
-            "read_budget_ms": 5000,
             "max_query_keys": 1024,
             "max_candidates": 8,
             "max_prepare_bytes": 256 * 1024**2,
@@ -103,7 +102,6 @@ class DirectSourceSettings:
             "source_budget_bytes",
             "max_records",
             "record_lifetime_ms",
-            "read_budget_ms",
             "max_restore_tokens",
         }
         if set(values) != strings | numbers:
@@ -126,8 +124,6 @@ class DirectSourceSettings:
             raise ValueError("Direct L3 prepare batches cannot exceed 2 GiB")
         if values["max_prepare_bytes"] > values["source_budget_bytes"]:
             raise ValueError("Direct L3 per-request bytes exceed its worker budget")
-        if values["read_budget_ms"] >= values["record_lifetime_ms"]:
-            raise ValueError("Direct L3 read budget must fit inside record lifetime")
         if values["max_candidates"] > 1024 or values["max_records"] > 1024:
             raise ValueError(
                 "Direct L3 candidate/record counts exceed bounded metadata capacity"

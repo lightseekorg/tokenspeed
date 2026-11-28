@@ -365,10 +365,15 @@ their evidence exists.
 ### Direct L3 source deadlines
 
 The opt-in `kvstore_storage_direct_config` accepts omitted timing fields:
-`rpc_timeout_ms` defaults to 2000, `record_lifetime_ms` to 15000, and
-`read_budget_ms` to 5000. Explicit values override these defaults. Read time
-must remain strictly below the source-record lifetime, including when only
-one of the two values is overridden. Address, identity and resource budgets
+`rpc_timeout_ms` defaults to 2000 and `record_lifetime_ms` to 15000.
+The latter bounds broker metadata, not Provider source memory. The Provider's
+`MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS` controls source-buffer lifetime;
+TokenSpeed uses the returned lease without a separate `read_budget_ms` setting.
+Preparation consumes that lifetime. An expired lease cannot start a read, and
+completion publishes nothing unless all native accesses have retired and all
+source releases confirm the leases remained valid through completion. A
+transport timeout alone never proves retirement or permits destination reuse.
+Explicit values override the metadata/RPC defaults. Address, identity and resource budgets
 remain explicit; the defaults do not enable L3 or bypass normal L1 admission.
 The routing layer separately decides whether an additional prefix is long
 enough to justify querying L3.

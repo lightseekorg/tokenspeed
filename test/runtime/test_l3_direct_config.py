@@ -96,7 +96,6 @@ def config():
         source_budget_bytes=2**21,
         max_records=16,
         record_lifetime_ms=10000,
-        read_budget_ms=2000,
         max_restore_tokens=8192,
     )
 
@@ -122,18 +121,14 @@ def test_direct_storage_writes_keep_their_namespace_and_restore_policy():
 
 def test_omitted_deadlines_use_defaults_and_explicit_values_override():
     values = config()
-    deadlines = ["rpc_timeout_ms", "record_lifetime_ms", "read_budget_ms"]
+    deadlines = ["rpc_timeout_ms", "record_lifetime_ms"]
     for key in deadlines:
         del values[key]
     resolved = json.loads(resolve(values, settings()).config)
-    assert [resolved[key] for key in deadlines] == [2000, 15000, 5000]
+    assert [resolved[key] for key in deadlines] == [2000, 15000]
     values["rpc_timeout_ms"] = 750
-    values["read_budget_ms"] = 3000
     resolved = json.loads(resolve(values, settings()).config)
-    assert [resolved[key] for key in deadlines] == [750, 15000, 3000]
-    values["read_budget_ms"] = 15000
-    with pytest.raises(ValueError, match="fit inside record lifetime"):
-        resolve(values, settings())
+    assert [resolved[key] for key in deadlines] == [750, 15000]
 
 
 @pytest.mark.parametrize(
