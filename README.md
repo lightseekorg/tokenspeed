@@ -38,7 +38,7 @@ More importantly, TokenSpeed is the **Switzerland** of open-source LLM inference
 - [2026/06] Deep dive into the design and optimization of TokenSpeed-Kernel. [[PyTorch blog](https://pytorch.org/blog/lightseek-tokenspeed-kernel/)]
 - [2026/05] TokenSpeed hits 580 TPS on Qwen3.5-397B-A17B for agentic workloads. [[PyTorch blog](https://pytorch.org/blog/up-to-580tps-new-speed-record-of-qwen3-5-397b-a17b-on-gpu-for-agentic-workloads-with-tokenspeed/)]
 - [2026/05] TokenSpeed is a **brand new** inference engine purpose-built for speed-of-light agentic workloads. [[NVIDIA AI X](https://x.com/NVIDIAAI/status/2052061195381911806)]
-- [2026/05] TokenSpeed announced — a speed-of-light LLM inference engine for agentic workloads. [[blog](https://lightseek.org/blog/lightseek-tokenspeed.html)]
+- [2026/05] TokenSpeed announced — a speed-of-light LLM inference engine for **agentic workloads**. [[blog](https://lightseek.org/blog/lightseek-tokenspeed.html)]
 
 <details>
 <summary>More news</summary>
