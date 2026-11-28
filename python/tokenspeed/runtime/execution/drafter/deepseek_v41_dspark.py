@@ -265,15 +265,30 @@ class DeepseekV41DSpark(BaseDrafter):
         from tokenspeed.runtime.sampling.backends.flashinfer import (
             FlashInferSamplingBackend,
         )
+        from tokenspeed.runtime.sampling.backends.sonic import (
+            SonicSamplingBackend,
+        )
 
-        if (
-            self.verify_budget_policy is None
-            or self.draft_model.mapping.attn.tp_size != 1
-            or not isinstance(sampling_backend, FlashInferSamplingBackend)
-        ):
+        if self.draft_model.mapping.attn.tp_size != 1:
+            raise ValueError("sampled V4.1 DSpark requires attention TP1")
+        if isinstance(sampling_backend, FlashInferSamplingBackend):
+            if self.verify_budget_policy is None:
+                raise ValueError(
+                    "flashinfer sampled V4.1 DSpark requires adaptive verification"
+                )
+        elif isinstance(sampling_backend, SonicSamplingBackend):
+            if self.verify_budget_policy is not None:
+                raise ValueError(
+                    "sonic sampled V4.1 DSpark requires fixed-width verification"
+                )
+            if not sampling_backend.config.enable_speculative_sampling:
+                raise ValueError(
+                    "sonic sampled V4.1 DSpark requires enable_speculative_sampling"
+                )
+        else:
             raise ValueError(
-                "sampled V4.1 DSpark requires adaptive flashinfer verification "
-                "and attention TP1"
+                "sampled V4.1 DSpark requires adaptive flashinfer or "
+                "fixed-width sonic verification"
             )
         vocab_size = int(self.vocab_size)
         self._sampled_workspace = dspark_sampled_workspace(
