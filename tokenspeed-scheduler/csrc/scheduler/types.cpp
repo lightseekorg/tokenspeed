@@ -62,7 +62,8 @@ void validateGroupCapacityInputs(const SchedulerConfig& config, const CacheGroup
 CheckpointConfig SchedulerConfig::ResolveCheckpoints() const {
     const bool produces = state_checkpoint_in_forward && role != Role::kD && !disable_prefix_cache;
     return {
-        .production = {.in_forward = produces},
+        .production = {.in_forward = produces,
+                       .chunk_ends = state_checkpoint_at_chunk_ends && role != Role::kD && !disable_prefix_cache},
         .publication = {.filter_covered_endpoints = produces,
                         .drop_short_prompt_end = drop_short_prompt_end_checkpoints},
         .retention = {.demote_superseded = demote_superseded_state_checkpoints && role != Role::kD &&
@@ -131,6 +132,9 @@ void SchedulerConfig::Validate() const {
     }
     if (state_checkpoint_in_forward && disable_prefix_cache && role != Role::kD) {
         throw std::invalid_argument("Scheduler: state_checkpoint_in_forward requires prefix caching");
+    }
+    if (state_checkpoint_at_chunk_ends && disable_prefix_cache && role != Role::kD) {
+        throw std::invalid_argument("Scheduler: state_checkpoint_at_chunk_ends requires prefix caching");
     }
     if (drop_short_prompt_end_checkpoints && role != Role::kP) {
         throw std::invalid_argument("Scheduler: drop_short_prompt_end_checkpoints applies to the P role only");

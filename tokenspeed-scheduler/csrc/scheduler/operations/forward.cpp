@@ -854,6 +854,9 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
     // other chunk end publishes only its completed full pages.
     const bool ends_at_junction = cache_progress.junction_tokens > 0 && first_pos == cache_progress.junction_tokens;
     const bool ends_at_state_checkpoint = state_checkpoint > 0 && first_pos == state_checkpoint;
+    // Chunk-end production also publishes the State at every page-aligned chunk end.
+    const bool ends_at_chunk_checkpoint =
+        checkpoints_.production.chunk_ends && first_pos % coordinator_.PrefixGranularity() == 0;
     StagedCacheProgress staged{cache_progress};
     if (first_pos >= cache_progress.junction_tokens) {
         cache_progress.junction_tokens = 0;
@@ -864,7 +867,8 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
     const RequestProgress progress = AdvanceRequestProgress(
         *request, cache_progress, request->NumComputedTokens(), coordinator_.PrefixGranularity(),
         config_.StreamsDeviceCacheToHost(),
-        ends_at_junction || ends_at_state_checkpoint ? PublicationPoint::kStateCheckpoint : PublicationPoint::kChunk,
+        ends_at_junction || ends_at_state_checkpoint || ends_at_chunk_checkpoint ? PublicationPoint::kStateCheckpoint
+                                                                                 : PublicationPoint::kChunk,
         /*allow_state_checkpoint=*/true, /*preserve_source_blocks=*/config_.role == Role::kP,
         /*publish_to_cache=*/config_.PublishesCompletedPages());
 

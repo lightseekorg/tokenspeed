@@ -574,6 +574,7 @@ class ServerArgs:
     # checkpoint whose end lies inside a page publishes no state and no KV tail
     # there either (docs/design/scheduler.md section 1.2).
     enable_state_checkpoint_in_forward: bool = False
+    state_checkpoint_at_chunk_ends: bool = False
     # Hybrid models: a State checkpoint a later request's checkpoint extends
     # ranks, under cache pressure, as if last used this many new requests ago. None
     # is the scheduler's default, 16 times the per-rank batch size.
@@ -4195,6 +4196,16 @@ class ServerArgs:
             "prompt end keeps its state, and a fused server keeps short prompt "
             "ends. Requires prefix caching; a decode server ignores it. See "
             "docs/design/scheduler.md section 1.2.",
+        )
+        parser.add_argument(
+            "--state-checkpoint-at-chunk-ends",
+            action="store_true",
+            dest="state_checkpoint_at_chunk_ends",
+            default=ServerArgs.state_checkpoint_at_chunk_ends,
+            help="Hybrid (recurrent-state) models: every page-aligned prefill chunk end also publishes the "
+            "recurrent state the chunk wrote, so a later prompt that leaves this one mid-prompt resumes within "
+            "one chunk of where they part. No chunk is reshaped and no forward writes more; the prefix cache "
+            "eviction policy decides how long these states stay. Requires prefix caching.",
         )
         parser.add_argument(
             "--prefix-cache-evict-policy",

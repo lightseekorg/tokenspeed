@@ -623,6 +623,72 @@ TEST_F(StateCheckpointSuite, TwoSlotsRotateThroughChunksTheFirstDecodeAndLaterDe
         << "every block is cache-only or free";
 }
 
+// SchedulerConfig::state_checkpoint_at_chunk_ends: every page-aligned chunk end publishes its State.
+class StateCheckpointAtChunkEndsSuite : public StateCheckpointSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig cfg = StateCheckpointSuite::MakeConfig();
+        cfg.state_checkpoint_at_chunk_ends = true;
+        return cfg;
+    }
+};
+
+TEST_F(StateCheckpointAtChunkEndsSuite, APromptLeavingAnotherAtAChunkEndResumesThere) {
+    Reset(/*host_cache=*/false, /*decode_width=*/1);
+    Submit(RequestWithTokens("r", MakeTokens(10)));
+    ExecutionPlan plan;
+    const std::vector<std::int32_t> chunk1 = PlanAndStateRow("r", &plan);
+    SendForwardDone("r");
+    const std::vector<std::int32_t> chunk2 = PlanAndStateRow("r", &plan);
+    EXPECT_EQ(chunk2[0], chunk1[1]) << "the published chunk-end state is still the second chunk's input";
+    EXPECT_TRUE(plan.pages_to_copy.at("state0").empty()) << "publishing a chunk end copies no state";
+    SendForwardDone("r", {101});
+    PlanAndStateRow("r", &plan);
+    SendForwardDone("r", {102});
+
+    const Resume at_chunk_end = Probe("mid", {1, 2, 3, 4, 5, 6, 7, 8, 77, 78, 79, 80});
+    EXPECT_EQ(at_chunk_end.prefix_tokens, 8);
+    EXPECT_EQ(at_chunk_end.state_row.at(0), chunk1[1]) << "resumes from the state the first chunk wrote";
+}
+
+// A 6-token chunk budget on 4-token pages: the chunk end at 6 lies inside a page and publishes no State; 12 does.
+class StateCheckpointAtUnalignedChunkEndsSuite : public StateCheckpointAtChunkEndsSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig cfg = StateCheckpointAtChunkEndsSuite::MakeConfig();
+        cfg.max_scheduled_tokens = 6;
+        return cfg;
+    }
+};
+
+TEST_F(StateCheckpointAtUnalignedChunkEndsSuite, AChunkEndInsideAPagePublishesNoState) {
+    Reset(/*host_cache=*/false, /*decode_width=*/1);
+    Submit(RequestWithTokens("r", MakeTokens(14)));
+    ExecutionPlan plan;
+    const std::vector<std::int32_t> chunk1 = PlanAndStateRow("r", &plan);
+    SendForwardDone("r");
+    const std::vector<std::int32_t> chunk2 = PlanAndStateRow("r", &plan);
+    EXPECT_EQ(chunk2[0], chunk1[1]);
+    EXPECT_EQ(scheduler_->TailEntries(), 0u) << "the chunk end at 6 publishes no State tail";
+    SendForwardDone("r");
+    PlanAndStateRow("r", &plan);
+    EXPECT_EQ(scheduler_->TailEntries(), 0u) << "the aligned chunk end at 12 publishes its State without a tail";
+    SendForwardDone("r", {101});
+    PlanAndStateRow("r", &plan);
+    SendForwardDone("r", {102});
+
+    std::vector<std::int32_t> past_six = MakeTokens(6);
+    past_six.insert(past_six.end(), {77, 78, 79, 80});
+    const Resume inside_page = Probe("six", past_six);
+    EXPECT_EQ(inside_page.prefix_tokens, 0) << "no State at 4 or 6 to resume from";
+
+    std::vector<std::int32_t> past_twelve = MakeTokens(12);
+    past_twelve.insert(past_twelve.end(), {77, 78, 79, 80});
+    const Resume aligned = Probe("twelve", past_twelve);
+    EXPECT_EQ(aligned.prefix_tokens, 12);
+    EXPECT_EQ(aligned.state_row.at(0), chunk2[1]) << "resumes from the state the second chunk wrote";
+}
+
 // The in-forward State checkpoint (SchedulerConfig::state_checkpoint_in_forward):
 // the forward that spans a long prompt's last page boundary before its
 // replay tail also writes the state there, into a third block of every State

@@ -41,6 +41,7 @@ namespace tokenspeed {
 // input adapters; production, publication and retention consume these contracts.
 struct CheckpointProductionConfig {
     bool in_forward;
+    bool chunk_ends{false};
 };
 struct CheckpointPublicationRules {
     bool filter_covered_endpoints;
@@ -232,6 +233,8 @@ struct SchedulerConfig {
     // unaffected. Requires prefix caching, except on the D role, which never
     // computes a prompt and publishes as ever.
     bool state_checkpoint_in_forward{false};
+    // Every page-aligned prefill chunk end also publishes its State, as a junction cut does; needs prefix caching.
+    bool state_checkpoint_at_chunk_ends{false};
     // P role, with state_checkpoint_in_forward: the finish of a prompt too
     // short for the in-forward checkpoint (PrefillStateCheckpointTokens is 0:
     // by default a prompt within one chunk budget) whose end lies inside a

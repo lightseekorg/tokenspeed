@@ -263,7 +263,10 @@ as before. The next chunk's admission publishes that checkpoint
 and the windows the chunk wrote under their own page keys, but not the
 full-history KV there, which is cached already, so the owner keeps writing its
 partial block and needs no copy-in (`cache-concepts.md`, copy-in). Every other chunk end publishes only
-its completed full pages.
+its completed full pages, unless `--state-checkpoint-at-chunk-ends`
+(`CheckpointProductionConfig::chunk_ends`) is on: then every page-aligned
+chunk end publishes its state the same way, a mid-page one still only its
+full pages.
 
 The trade-off: a junction publishes one checkpoint, and reaching past a
 missing window moves it from the producer's chunk end below the coverage
