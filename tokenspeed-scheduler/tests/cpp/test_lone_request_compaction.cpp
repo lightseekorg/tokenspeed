@@ -900,14 +900,14 @@ TEST_F(LoneRequestCompactionSuite, WaitsForTheQueuedPoolWritesOfThePagesItMoves)
 }
 
 // The same at a first admission, whose compaction moves the pages it hits:
-// a request that finishes queues its pages for the pool and pins nothing, so
-// a prompt alone in the next plan hits them on the Device before any plan
-// wrote them. The layout of FirstAdmissionCompactionMovesTheProbesTailBlock
+// a request's finish starts the pool write of its pages, which pins them, and
+// a prompt alone in the next plan hits them on the Device while that write is
+// out. The layout of FirstAdmissionCompactionMovesTheProbesTailBlock
 // without a Host tier, with one pool write that takes all the blocks a
 // request queues: X finishes on its first token, and R, X's prompt and one
 // token more, cannot be admitted until X's tail block moves (24 -> 1). The
-// compaction waits for the plan that writes X's pages where they are, and no
-// plan's write names a block the plan copies into.
+// compaction waits for the write of X's pages where they are, which the next
+// plan carries, and no plan's write names a block the plan copies into.
 TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionWaitsForTheQueuedPoolWritesOfTheHitPages) {
     config_ = MakeConfig();
     config_.device_allocator.total_pages = 11;
@@ -968,19 +968,18 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionWaitsForTheQueuedPool
         next_plan();
     }
     ASSERT_FALSE(coordinator.Host().HasPendingStores());
-    // X's five pages and its tail are queued at its finish, and no write is
-    // in flight.
+    // X's finish starts the write of its five pages and its tail, which no
+    // plan has carried yet.
     Submit(RequestSpec{.request_id = "X", .tokens = MakeTokens(43, 20000), .max_new_tokens = 1});
     miss();
     Land(next_plan());
-    ASSERT_TRUE(coordinator.Host().HasPendingStores());
+    ASSERT_FALSE(coordinator.Host().HasPendingStores());
     ASSERT_TRUE(writing.empty());
     ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 1);
     Submit(RequestSpec{.request_id = "R", .tokens = MakeTokens(44, 20000), .max_new_tokens = 1});
     miss();
     // R's first chunk needs the compaction, which moves the tail block by a
-    // copy: the plan writes the queued pages instead, and it runs in the
-    // next.
+    // copy: the plan carries the write instead, and it runs in the next.
     const ExecutionPlan writes = next_plan();
     EXPECT_TRUE(FindForwardBatch(writes)->request_ids.empty());
     EXPECT_TRUE(writes.pages_to_copy.at("full_attention").empty());

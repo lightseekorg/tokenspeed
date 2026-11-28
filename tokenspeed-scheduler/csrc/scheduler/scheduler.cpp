@@ -921,9 +921,12 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         // landed since the last plan.
         shared_l2_operations = shared_l2_proxy_->NextOperations(coordinator_.TakeDeviceHits());
         if (forward_allowed_ && config_.StreamsDeviceCacheToHost()) {
-            // The Host tier is the pool's proxy: the queued publications,
-            // finishes included, are written to the pool, a bounded number at
-            // a time.
+            // The Host tier is the pool's proxy: the writes the finishes
+            // started, then the queued publications, are written to the pool,
+            // a bounded number at a time.
+            for (SharedL2WriteOperation& write : std::exchange(finish_shared_l2_writes_, {})) {
+                shared_l2_operations.emplace_back(std::move(write));
+            }
             for (SharedL2WriteOperation& write : tier_transfers_.StartSharedL2Writes(*config_.shared_l2_config)) {
                 shared_l2_operations.emplace_back(std::move(write));
             }

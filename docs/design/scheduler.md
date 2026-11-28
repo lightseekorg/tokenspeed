@@ -158,7 +158,11 @@ pool* entry of `event-loop.md`.
   store queue (`TierTransferManager::StartSharedL2Writes`): at most
   `max_writes_in_flight` writes of `max_keys_per_write` blocks are in
   flight, and only those pin their Device sources, until the runtime reports
-  each one done; the rest wait as keys. A write carries each State
+  each one done; the rest wait as keys. A plan starts them after its
+  admissions; a request's finish starts them too, before its pages are
+  released, so that the next plan's admissions cannot evict pages no write
+  has pinned yet, and the next forwarding plan carries those writes. A write
+  carries each State
   checkpoint among its blocks (its tokens, page hashes and tail), which the
   owner's checkpoint retention ranks by. The runtime relays the plan's shared L2 ops (write, release,
   touch) to its pool client and none blocks it.
