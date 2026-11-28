@@ -32,6 +32,7 @@ from __future__ import annotations
 import importlib.metadata as importlib_metadata
 import logging
 import os
+import sys
 import warnings
 from dataclasses import dataclass, field
 
@@ -178,12 +179,15 @@ def discover_plugins(*, force: bool = False) -> list[PluginInfo]:
 
         before = set(registry._by_name.keys())
         snapshot = registry.snapshot()
+        modules_before = set(sys.modules)
+        declarations = []
         try:
-            register_fn = ep.load()
-            register_fn()
+            package, version = _resolve_package_and_version(ep)
+            with registry.record_imported_kernels() as declarations:
+                register_fn = ep.load()
+                register_fn()
             new_names = _new_kernel_names(before, set(registry._by_name.keys()))
             _check_priority_collisions(registry, new_names)
-            package, version = _resolve_package_and_version(ep)
             info = PluginInfo(
                 name=ep.name,
                 package=package,
@@ -193,6 +197,17 @@ def discover_plugins(*, force: bool = False) -> list[PluginInfo]:
             )
         except Exception as exc:
             registry.restore(snapshot)
+            # Dependencies first imported by this plugin remain in sys.modules.
+            # Retain their declarations, including a built-in shadowed by the
+            # failed plugin; later imports will not execute them again.
+            imported = sys.modules.keys() - modules_before
+            plugin_package = ep.value.split(":", 1)[0].split(".", 1)[0]
+            for spec, impl in declarations:
+                if spec.registration_module in imported and not (
+                    spec.registration_module == plugin_package
+                    or spec.registration_module.startswith(f"{plugin_package}.")
+                ):
+                    registry.register(spec, impl)
             warnings.warn(
                 f"Failed to load kernel plugin {ep.name!r}: {exc}",
                 stacklevel=2,

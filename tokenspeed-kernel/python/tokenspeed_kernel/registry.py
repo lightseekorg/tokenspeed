@@ -23,10 +23,12 @@ from __future__ import annotations
 import logging
 import sys
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from threading import Condition, get_ident
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping
 
 if TYPE_CHECKING:
     import torch
@@ -310,6 +312,9 @@ class KernelRegistry:
         self._resolving: dict[str, int] = {}
         self._waiting_for: dict[int, str] = {}
         self._resolved_specs: dict[str, tuple[KernelSpec, KernelSpec]] = {}
+        self._import_records: ContextVar[
+            tuple[list[tuple[KernelSpec, Callable]], ...]
+        ] = ContextVar("kernel_import_records", default=())
 
     @classmethod
     def get(cls) -> KernelRegistry:
@@ -325,9 +330,33 @@ class KernelRegistry:
 
     # ---- Registration ----
 
+    @contextmanager
+    def record_imported_kernels(self) -> Iterator[list[tuple[KernelSpec, Callable]]]:
+        """Record import-time declarations, including shadowed built-ins.
+
+        Returns the declarations in order. A plugin loader can retain import side
+        effects of dependencies when rolling back a failed entry point. Explicit
+        registration calls after a module has loaded are not import side effects.
+        Snapshot/restore remains responsible for restoring the registry state.
+        """
+        declarations: list[tuple[KernelSpec, Callable]] = []
+        token = self._import_records.set((*self._import_records.get(), declarations))
+        try:
+            yield declarations
+        finally:
+            self._import_records.reset(token)
+
     def register(self, spec: KernelSpec, impl: Callable | ImportRef[Callable]) -> None:
         """Register a kernel specification and its implementation."""
         with self._resolution:
+            if records := self._import_records.get():
+                module = sys.modules.get(spec.registration_module)
+                module_spec = vars(module).get("__spec__") if module else None
+                # importlib marks modules while holding their import lock. This
+                # distinguishes decorators run by import from later register().
+                if getattr(module_spec, "_initializing", False):
+                    for declarations in records:
+                        declarations.append((spec, impl))
             previous = self._by_name.get(spec.name)
             if (
                 previous is not None
@@ -336,6 +365,10 @@ class KernelRegistry:
             ):
                 # A built-in module may import after a plugin declared its override.
                 # Loading the base implementation must not change that declaration.
+                logger.debug(
+                    f"Keeping kernel {spec.name!r} from {previous.registration_module}; "
+                    f"ignoring built-in declaration from {spec.registration_module}"
+                )
                 return
             if spec.name in self._by_name:
                 # Allow re-registration (plugin override)

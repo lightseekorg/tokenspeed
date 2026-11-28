@@ -42,7 +42,9 @@ boundary.
 
 Built-in architecture names are indexed in `runtime/models/catalog.py`. Adding a
 model requires its declaration there; model discovery does not scan and import
-every implementation module. Attention, linear-attention, cache and sampling
+every implementation module. The model-registry integration test resolves each
+model's published `EntryClass` through the real loader to check catalog coverage.
+Attention, linear-attention, cache and sampling
 registrations follow the same declaration/implementation boundary. Their native
 names remain known before optional implementations are imported, so duplicate
 names and permitted overrides do not depend on import order.
@@ -115,7 +117,15 @@ orchestration, not plugin registration or the engine execution path.
 ## Transactions and errors
 
 Runtime entry-point registration uses its existing recording transaction. Kernel
-entry points snapshot the registry before activation and restore it on failure.
+entry points snapshot the registry before activation and record import-time declarations.
+On failure the snapshot is restored, then declarations from newly imported
+dependencies outside the entry point's package are retained. Those modules stay
+cached in Python, so later imports would not register their kernels again. This
+also restores a newly imported built-in that the failed plugin had shadowed.
+Explicit registration calls made after a dependency has loaded are part of the
+plugin activation and are rolled back with it.
+Distribution metadata is read before activation, so a metadata error never starts
+registration. Ignored late built-in declarations are visible at debug log level.
 Only successful entry points publish `PluginInfo`. Successful registration means
 that declarations are available; it does not certify that every optional device
 provider is installed.

@@ -133,7 +133,10 @@ Plugins can declare implementations through `ImportRef` without importing their
 execution modules. Public operator facades load their built-in providers before
 selection; a later built-in import preserves an external declaration overriding
 the same name. Different names continue to compete by capabilities and priority.
-A failed entry point restores its registry snapshot.
+A failed entry point restores its registry snapshot while retaining successful
+import-time declarations from dependencies outside that plugin's package. Those
+modules remain cached in Python and a later import cannot replay their decorators.
+Explicit registration calls after an import remain part of the plugin transaction.
 
 ```python
 import tokenspeed_kernel  # noqa: F401

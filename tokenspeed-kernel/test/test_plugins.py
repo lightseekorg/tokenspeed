@@ -20,13 +20,18 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.metadata
 import io
+import sys
 from contextlib import redirect_stderr, redirect_stdout
 from typing import Callable
 
 import pytest
+import tokenspeed_kernel
 import tokenspeed_kernel.plugins as plugins_mod
 import torch
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.plugins import (
     DISABLE_ENV_VAR,
@@ -37,7 +42,7 @@ from tokenspeed_kernel.plugins import (
     reset_plugins,
 )
 from tokenspeed_kernel.plugins.cli import main as cli_main
-from tokenspeed_kernel.registry import KernelRegistry, register_kernel
+from tokenspeed_kernel.registry import KernelRegistry, KernelSpec, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 # ---------------------------------------------------------------------------
@@ -475,9 +480,6 @@ class TestCli:
 def test_failed_activation_restores_existing_implementation(
     fresh_plugins, patch_entry_points
 ):
-    from tokenspeed_kernel.import_ref import ImportRef
-    from tokenspeed_kernel.registry import KernelSpec
-
     registry = KernelRegistry.get()
     original = KernelSpec(name="stable", family="fixture", mode="run")
     registry.register(original, lambda value: value + 3)
@@ -500,9 +502,6 @@ def test_failed_activation_restores_existing_implementation(
 def test_discovery_does_not_probe_execution_availability(
     fresh_plugins, patch_entry_points
 ):
-    from tokenspeed_kernel.import_ref import ImportRef
-    from tokenspeed_kernel.registry import KernelSpec
-
     def register():
         registry = KernelRegistry.get()
         registry.register(
@@ -519,3 +518,70 @@ def test_discovery_does_not_probe_execution_availability(
     assert len(discover_plugins()) == 1
     with pytest.raises(ModuleNotFoundError, match="missing_fixture_device_probe"):
         KernelRegistry.get().get_for_operator("fixture", "run")
+
+
+@pytest.mark.parametrize(
+    "register_on_import", [False, True], ids=["explicit", "side-effect"]
+)
+@pytest.mark.parametrize("builtin", [False, True], ids=["shared", "builtin"])
+@pytest.mark.parametrize("import_at_load", [False, True], ids=["register", "load"])
+def test_failed_plugin_preserves_first_imported_dependency(
+    fresh_plugins, tmp_path, monkeypatch, builtin, import_at_load, register_on_import
+):
+    # Real entry-point metadata and import side effects reproduce the cached-
+    # module case: importing the dependency again cannot repeat its registration.
+    for entry in importlib.metadata.entry_points(group=plugins_mod.ENTRY_POINT_GROUP):
+        disable_plugin(entry.name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    if builtin:
+        monkeypatch.setattr(
+            tokenspeed_kernel, "__path__", [*tokenspeed_kernel.__path__, str(tmp_path)]
+        )
+    dependency = (
+        "tokenspeed_kernel.activation_dependency"
+        if builtin
+        else "activation_dependency"
+    )
+    (tmp_path / "activation_dependency.py").write_text(f"""
+from tokenspeed_kernel.registry import register_kernel
+
+def register():
+    @register_kernel("fixture", "dependency", name="imported_dependency", solution="base", signatures=())
+    def implementation(value):
+        return value + 7
+
+{"register()" if register_on_import else ""}
+""")
+    dependency_import = f"import {dependency}"
+    (tmp_path / "activation_fixture.py").write_text(f"""
+from tokenspeed_kernel.registry import register_kernel
+{dependency_import if import_at_load else ""}
+
+def register():
+    register_kernel("fixture", "dependency", name="imported_dependency", solution="override", signatures=())(lambda value: value * 100)
+    register_kernel("fixture", "partial", name="partial_plugin_kernel", solution="fixture", signatures=())(lambda value: value)
+    {dependency_import if not import_at_load else ""}
+    {f"{dependency}.register()" if not register_on_import else ""}
+    raise RuntimeError("activation fixture failed")
+""")
+    distribution = tmp_path / "activation_fixture-1.0.dist-info"
+    distribution.mkdir()
+    (distribution / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: activation-fixture\nVersion: 1.0\n"
+    )
+    (distribution / "entry_points.txt").write_text(
+        "[tokenspeed_kernel.plugins]\nactivation_fixture = activation_fixture:register\n"
+    )
+    try:
+        with pytest.warns(UserWarning, match="activation fixture failed"):
+            assert discover_plugins() == []
+        module = importlib.import_module(dependency)
+        registry = KernelRegistry.get()
+        if not register_on_import:
+            assert registry.get_impl("imported_dependency") is None
+            module.register()
+        assert registry.get_impl("imported_dependency")(5) == 12
+        assert registry.get_impl("partial_plugin_kernel") is None
+    finally:
+        sys.modules.pop(dependency, None)
+        sys.modules.pop("activation_fixture", None)
