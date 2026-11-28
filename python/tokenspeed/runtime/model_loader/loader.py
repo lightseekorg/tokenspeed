@@ -723,6 +723,8 @@ class ExtensibleModelLoader:
 class DummyModelLoader(BaseModelLoader):
     """Model loader that will set model weights to random values."""
 
+    supports_dummy_weight_finalization = True
+
     def __init__(self, load_config: LoadConfig) -> None:
         super().__init__(load_config)
         if load_config.model_loader_extra_config:
@@ -782,6 +784,14 @@ class DummyModelLoader(BaseModelLoader):
             # copy post-processing derived from such a parameter does not
             # match it afterwards.
             initialize_dummy_weights(model)
+            # Quantized models can own paired codes/scales or derived storage
+            # that the generic final fill cannot initialize consistently.
+            from tokenspeed.runtime.utils.env import envs
+
+            if envs.TOKENSPEED_ENABLE_FP8_DUMMY_INIT.get():
+                finalize_dummy_weights = getattr(model, "finalize_dummy_weights", None)
+                if callable(finalize_dummy_weights):
+                    finalize_dummy_weights()
         return model.eval()
 
 

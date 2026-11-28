@@ -823,3 +823,20 @@ vocabulary; the prompt and the first (verified) decode token retain input bounds
 The existing defensive clamp still prevents a stale proposal from indexing
 outside output probability tensors. This extra clamp only runs for split
 vocabularies, stays on the device and is shared by eager and graph execution.
+
+
+## Dummy quantized weights
+
+With `TOKENSPEED_ENABLE_FP8_DUMMY_INIT=1`, the dummy loader bounds FP8 random-fill
+scratch and, after its final generic random fill, calls the optional model
+hook `finalize_dummy_weights()`. A model that stores paired quantized codes and
+scales uses this hook to establish valid operands and refresh any dependent
+copies. It runs before the loader returns and before cache budgeting, engine warmup or
+CUDA graph capture, inside the caller's weight allocation region. Models without
+the hook retain the existing dummy initialization behavior. Temporary source
+weights used by the hook must not become persistent weight allocations.
+
+The switch defaults to off. Unset or `0` preserves the original random fill and
+skips finalization, including for models that define the hook. Enabling chunked
+FP8 fill can change dummy values relative to the legacy fill; real checkpoint
+loading is unchanged. Set the switch consistently before starting all workers.

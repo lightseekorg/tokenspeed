@@ -320,6 +320,8 @@ class Envs:
 
     # Model download
     TOKENSPEED_USE_MODELSCOPE = EnvBool(False)
+    # Opt in to bounded FP8 dummy fill and model-owned finalization.
+    TOKENSPEED_ENABLE_FP8_DUMMY_INIT = EnvBool(False)
 
     # Test and debug
     TOKENSPEED_CUDA_COREDUMP = EnvBool(False)

@@ -28,6 +28,7 @@ import os
 import sys
 from types import SimpleNamespace
 
+import pytest
 import torch
 from torch import nn
 
@@ -174,3 +175,85 @@ def test_the_dummy_loader_derives_the_kimi_k25_text_model(monkeypatch):
         device_config=SimpleNamespace(device="cpu"),
     )
     assert derived == [True]
+
+
+@pytest.mark.parametrize("setting", [None, "0", "1"])
+def test_dummy_finalization_preserves_codes_scales_and_derived_values(
+    monkeypatch, setting
+):
+    if setting is None:
+        monkeypatch.delenv("TOKENSPEED_ENABLE_FP8_DUMMY_INIT", raising=False)
+    else:
+        monkeypatch.setenv("TOKENSPEED_ENABLE_FP8_DUMMY_INIT", setting)
+
+    class QuantizedModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.codes = nn.Parameter(torch.empty(4, 4), requires_grad=False)
+            self.scale = nn.Parameter(torch.empty(1), requires_grad=False)
+            self.prepared = None
+
+        def finalize_dummy_weights(self):
+            self.codes.data.fill_(2)
+            self.scale.data.fill_(0.25)
+            self.prepared = self.codes * self.scale
+
+    model = QuantizedModel()
+    # No checkpoint/model config or device is needed for this CPU loader test.
+    monkeypatch.setattr(loader, "_initialize_model", lambda *args: model)
+    actual = loader.DummyModelLoader(LoadConfig()).load_model(
+        model_config=SimpleNamespace(dtype=torch.float32),
+        device_config=SimpleNamespace(device="cpu"),
+    )
+    if setting != "1":
+        assert actual.prepared is None
+        assert (actual.codes.abs() <= 1e-3).all()
+        return
+    assert torch.equal(actual.codes * actual.scale, torch.full((4, 4), 0.5))
+    assert torch.equal(actual.prepared, actual.codes * actual.scale)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA allocation accounting")
+def test_fp8_dummy_fill_uses_bounded_temporary_storage(monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_ENABLE_FP8_DUMMY_INIT", "1")
+    from tokenspeed.runtime.model_loader.weight_utils import initialize_dummy_weights
+
+    model = nn.Module()
+    # A single expert exceeds the chunk limit; the live view is noncontiguous.
+    backing = torch.empty((4, 2048, 2050), device="cuda", dtype=torch.float8_e4m3fn)
+    model.register_parameter(
+        "weight", nn.Parameter(backing[:, :, :2048], requires_grad=False)
+    )
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    initialize_dummy_weights(model)
+    torch.cuda.synchronize()
+    assert torch.cuda.max_memory_allocated() - before < (8 << 20)
+    first = model.weight.detach().clone()
+    initialize_dummy_weights(model)
+    assert torch.equal(model.weight.view(torch.uint8), first.view(torch.uint8))
+    assert torch.isfinite(first.float()).all()
+
+
+@pytest.mark.parametrize("setting", [None, "0"])
+def test_disabled_fp8_dummy_fill_preserves_legacy_values(monkeypatch, setting):
+    from tokenspeed.runtime.model_loader.weight_utils import initialize_dummy_weights
+
+    if setting is None:
+        monkeypatch.delenv("TOKENSPEED_ENABLE_FP8_DUMMY_INIT", raising=False)
+    else:
+        monkeypatch.setenv("TOKENSPEED_ENABLE_FP8_DUMMY_INIT", setting)
+    model = nn.Module()
+    model.register_parameter(
+        "weight",
+        nn.Parameter(
+            torch.empty(1024, 1025, dtype=torch.float8_e4m3fn), requires_grad=False
+        ),
+    )
+    generator = torch.Generator().manual_seed(1234)
+    expected = model.weight.detach().to(torch.float16)
+    expected.uniform_(-1e-3, 1e-3, generator=generator)
+    expected = expected.to(model.weight.dtype)
+    initialize_dummy_weights(model)
+    assert torch.equal(model.weight.view(torch.uint8), expected.view(torch.uint8))
