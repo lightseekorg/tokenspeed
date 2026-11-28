@@ -470,3 +470,52 @@ class TestCli:
         assert rc == 0
         assert "auto" in out
         assert "auto_kernel" in out
+
+
+def test_failed_activation_restores_existing_implementation(
+    fresh_plugins, patch_entry_points
+):
+    from tokenspeed_kernel.import_ref import ImportRef
+    from tokenspeed_kernel.registry import KernelSpec
+
+    registry = KernelRegistry.get()
+    original = KernelSpec(name="stable", family="fixture", mode="run")
+    registry.register(original, lambda value: value + 3)
+
+    def broken():
+        registry.register(original, lambda value: value * 100)
+        registry.register(
+            KernelSpec(name="partial", family="fixture", mode="run"),
+            ImportRef("missing_fixture_execution", "run"),
+        )
+        raise RuntimeError("registration failed")
+
+    patch_entry_points([_FakeEntryPoint("broken", broken)])
+    with pytest.warns(UserWarning, match="Failed to load kernel plugin"):
+        assert discover_plugins() == []
+    assert registry.get_impl("stable")(4) == 7
+    assert registry.get_impl("partial") is None
+
+
+def test_discovery_does_not_probe_execution_availability(
+    fresh_plugins, patch_entry_points
+):
+    from tokenspeed_kernel.import_ref import ImportRef
+    from tokenspeed_kernel.registry import KernelSpec
+
+    def register():
+        registry = KernelRegistry.get()
+        registry.register(
+            KernelSpec(
+                name="optional",
+                family="fixture",
+                mode="run",
+                availability=ImportRef("missing_fixture_device_probe", "available"),
+            ),
+            ImportRef("missing_fixture_execution", "run"),
+        )
+
+    patch_entry_points([_FakeEntryPoint("optional", register)])
+    assert len(discover_plugins()) == 1
+    with pytest.raises(ModuleNotFoundError, match="missing_fixture_device_probe"):
+        KernelRegistry.get().get_for_operator("fixture", "run")

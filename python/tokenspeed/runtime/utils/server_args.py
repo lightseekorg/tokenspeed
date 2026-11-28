@@ -2616,6 +2616,9 @@ class ServerArgs:
         from tokenspeed.runtime.plugins.server_args import validate_extra_server_args
 
         validate_extra_server_args(self)
+        from tokenspeed.runtime.sampling.registry import validate_sampling_backend_name
+
+        validate_sampling_backend_name(self.sampling_backend)
         _require_choice("--numerics", self.numerics, NUMERICS_ENVELOPES)
         _require_choice(
             "--owned-attention-output",

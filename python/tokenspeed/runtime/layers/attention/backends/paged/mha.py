@@ -39,7 +39,6 @@ from tokenspeed_kernel.ops.quantization import quantize_mxfp8
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.execution.breakable_cuda_graph import slice_to_real_tokens
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -59,7 +58,6 @@ from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     GLUON_MHA_DECODE_PAGE_SIZE,
 )
-from tokenspeed.runtime.layers.attention.registry import register_backend
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
@@ -69,13 +67,9 @@ if TYPE_CHECKING:
     )
 
 
-_KERNEL_SOLUTION_BY_BACKEND = {
-    "mha": None,
-    "fa3": "fa3",
-    "fa4": "fa4",
-    "triton": "triton",
-    "flashinfer": "flashinfer",
-}
+from tokenspeed.runtime.layers.attention.registration import (
+    MHA_KERNEL_SOLUTIONS as _KERNEL_SOLUTION_BY_BACKEND,
+)
 
 
 def _fp8_scale_kwargs(layer: PagedAttention) -> dict:
@@ -878,7 +872,3 @@ class MHAAttnBackend(PagedAttentionBackend):
             layer.v_head_dim,
         )
         return k_cache, v_cache
-
-
-for _backend_name in _KERNEL_SOLUTION_BY_BACKEND:
-    register_backend(_backend_name, {AttentionArch.MHA}, MHAAttnBackend)

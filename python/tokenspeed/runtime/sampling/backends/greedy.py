@@ -37,7 +37,6 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackend,
     SamplingBackendConfig,
 )
-from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.tree_verify import (
     accepted_path_rows,
     packed_accepted_path_rows,
@@ -392,6 +391,3 @@ class GreedySamplingBackend(SamplingBackend):
             )
 
         return predict, accept_length
-
-
-register_backend("greedy", GreedySamplingBackend)

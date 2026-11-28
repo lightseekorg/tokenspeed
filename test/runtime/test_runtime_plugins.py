@@ -145,20 +145,22 @@ def isolated(monkeypatch):
         dict(hf_transformers_utils._CONFIG_REGISTRY),
     )
     monkeypatch.setattr(hf_transformers_utils, "_ARCHITECTURE_CONFIG_REGISTRY", {})
-    monkeypatch.setattr(
-        attention_registry,
-        "_BACKEND_REGISTRY",
-        dict(attention_registry._BACKEND_REGISTRY),
+    from tokenspeed.runtime.layers.attention import (
+        registration as attention_registration,
     )
-    monkeypatch.setattr(
-        attention_registry,
-        "_LINEAR_ATTN_BACKENDS",
-        dict(attention_registry._LINEAR_ATTN_BACKENDS),
+    from tokenspeed.runtime.layers.attention.kv_cache import (
+        registration as cache_registration,
     )
-    monkeypatch.setattr(recipe_setup, "_RECIPES", dict(recipe_setup._RECIPES))
-    monkeypatch.setattr(
-        pool_factory, "_POOL_FACTORIES", dict(pool_factory._POOL_FACTORIES)
-    )
+
+    for owner, consumer, name in (
+        (attention_registration, attention_registry, "_BACKEND_REGISTRY"),
+        (attention_registration, attention_registry, "_LINEAR_ATTN_BACKENDS"),
+        (cache_registration, recipe_setup, "_RECIPES"),
+        (cache_registration, pool_factory, "_POOL_FACTORIES"),
+    ):
+        table = dict(vars(owner)[name])
+        monkeypatch.setattr(owner, name, table)
+        monkeypatch.setattr(consumer, name, table)
     kernel_discovery = []
     import tokenspeed_kernel.plugins as kernel_plugins
 
@@ -186,15 +188,16 @@ def _register_fixture() -> None:
     registry.register_model(FixtureForCausalLM)
 
 
-@pytest.mark.parametrize("cli_policy", [False, True])
-def test_model_numerics_complete_deferred_configuration(
-    monkeypatch, tmp_path, isolated, cli_policy
+@pytest.mark.parametrize("lazy_model", [False, True])
+def test_model_numerics_use_the_registered_profile(
+    monkeypatch, tmp_path, isolated, lazy_model
 ):
+    from tokenspeed_kernel.import_ref import ImportRef
+
     from tokenspeed.runtime.configs import numerics
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
     monkeypatch.setattr(numerics, "_MODEL_RL_POLICIES", {})
-    monkeypatch.setattr(plugins, "_loaded", True)
 
     def resolve(args):
         args.logprob_order = "blockwise-direct"
@@ -207,23 +210,23 @@ def test_model_numerics_complete_deferred_configuration(
             resolve=resolve, validate=numerics.STANDARD_RL_NUMERICS.validate
         )
 
-    def cli_factory(config):
-        return numerics.STANDARD_RL_NUMERICS
-
     def register():
-        _register_fixture()
+        registry.register_config(
+            FixtureConfig, model_type="fixture", architectures=("FixtureForCausalLM",)
+        )
+        if lazy_model:
+            registry.register_model(
+                ImportRef(
+                    "missing_model_execution_dependency_for_test", "FixtureForCausalLM"
+                ),
+                architectures=("FixtureForCausalLM",),
+                profile_factory=FixtureForCausalLM.model_profile,
+            )
+        else:
+            registry.register_model(FixtureForCausalLM)
         registry.register_model_rl_numerics("FixtureForCausalLM", policy)
 
-    # Full registration owns the final policy. A provisional CLI factory must
-    # be undone before re-registration; a plugin may also register no CLI policy.
-    with registry.recording() as record:
-        if cli_policy:
-            registry.register_model_rl_numerics("FixtureForCausalLM", cli_factory)
-    monkeypatch.setattr(
-        plugins,
-        "_deferred_plugins",
-        ((_EntryPoint("deferred_policy", register),), record.undo),
-    )
+    _install(monkeypatch, _EntryPoint("model_policy", register))
     (tmp_path / "config.json").write_text(
         json.dumps({"architectures": ["FixtureForCausalLM"], "vocab_size": 65536})
     )
@@ -232,6 +235,12 @@ def test_model_numerics_complete_deferred_configuration(
     )
     assert args.logprob_order == "blockwise-direct"
     assert args.disable_tf32 and args.batch_invariant_collectives
+    assert len(plugins.ensure_loaded()) == 1
+    if lazy_model:
+        with pytest.raises(
+            ModuleNotFoundError, match="missing_model_execution_dependency_for_test"
+        ):
+            registry.registered_model("FixtureForCausalLM").cls
 
 
 def test_loader_registers_once_and_reports(monkeypatch, isolated) -> None:
@@ -846,6 +855,7 @@ def test_mla_dcp_checks_backend_capability(monkeypatch) -> None:
         },
         "tokenspeed_kernel.ops.attention.mla.cuda": {
             "flash_mla_with_kvcache": kernel,
+            "flash_mla_sparse_fwd": kernel,
             "get_mla_metadata": kernel,
         },
     }
@@ -860,7 +870,6 @@ def test_mla_dcp_checks_backend_capability(monkeypatch) -> None:
             vendor.__dict__.update(exports)
             isolated.setitem(sys.modules, name, vendor)
         isolated.setitem(sys.modules, spec.name, module)
-        isolated.setattr(attention_registry, "register_backend", Mock())
         spec.loader.exec_module(module)
 
     monkeypatch.setitem(
@@ -944,3 +953,13 @@ from tokenspeed.runtime.layers.attention import backends
         timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_lazy_cache_recipe_still_validates_its_family(isolated):
+    from tokenspeed_kernel.import_ref import ImportRef
+
+    registry.register_cache_recipe(
+        "other_family", ImportRef(__name__, "_FixtureRecipe")
+    )
+    with pytest.raises(ValueError, match="declares family 'fixture_family'"):
+        recipe_setup.cache_recipe("other_family")

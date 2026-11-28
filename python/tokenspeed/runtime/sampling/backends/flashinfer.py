@@ -67,7 +67,6 @@ from tokenspeed.runtime.sampling.dp_sampling_config import (
     DpSamplingRuntimeConfig,
     slice_dp_vocab_mask,
 )
-from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.tree_verify import (
     accepted_path_rows,
     packed_accepted_path_rows,
@@ -1213,6 +1212,3 @@ class FlashInferSamplingBackend(SamplingBackend):
                 path_logits, predict, logprob_order=self.config.logprob_order
             )
         return predict, accept_length
-
-
-register_backend("flashinfer", FlashInferSamplingBackend)

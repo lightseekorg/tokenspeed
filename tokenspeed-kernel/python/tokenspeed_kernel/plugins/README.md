@@ -89,21 +89,54 @@ pip install -e ./my-kernels-plugin
 ```
 
 ```python
-import tokenspeed_kernel  # registers built-in kernels
+import tokenspeed_kernel
 from tokenspeed_kernel.plugins import discover_plugins, list_plugins
 
 discover_plugins()
 print(list_plugins())  # -> [PluginInfo(name='my_plugin', ...)]
 ```
 
-## Host-application integration
-
-Engines and other long-running hosts should call `discover_plugins()`
-exactly once at startup, after importing the built-in kernel modules
-(so plugins can override built-ins by registering at a higher priority).
+For optional or expensive implementations, publish an import reference instead
+of importing the function during registration:
 
 ```python
-import tokenspeed_kernel  # noqa: F401  -- registers built-ins
+import torch
+from tokenspeed_kernel.import_ref import ImportRef
+from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
+from tokenspeed_kernel.registry import register_kernel
+from tokenspeed_kernel.signature import format_signatures
+
+register_kernel(
+    "attention", "decode",
+    name="my_custom_attn_decode",
+    solution="my_custom",
+    signatures=format_signatures(
+        ("q", "k_cache", "v_cache"), "dense", {torch.bfloat16}
+    ),
+    capability=CapabilityRequirement(
+        vendors=frozenset({"nvidia"}), min_arch_version=ArchVersion(9, 0)
+    ),
+    priority=19,
+)(ImportRef("my_kernels_plugin.attention", "my_custom_attn_decode"))
+```
+
+Use `ImportRef(...).construct(...)` for a stateful callable. The registry owns
+its resolved instance, and `KernelMethod(kernel_name, "process_weights")` can
+bind weight preparation to that same instance. Declaration-only diagnostics
+remain available before optional execution SDKs are imported. See the
+[registration lifecycle](../../../../docs/design/plugin-registration.md).
+
+## Host-application integration
+
+Engines and other long-running hosts call `discover_plugins()` once at startup.
+Plugins can declare implementations through `ImportRef` without importing their
+execution modules. Public operator facades load their built-in providers before
+selection; a later built-in import preserves an external declaration overriding
+the same name. Different names continue to compete by capabilities and priority.
+A failed entry point restores its registry snapshot.
+
+```python
+import tokenspeed_kernel  # noqa: F401
 from tokenspeed_kernel.plugins import discover_plugins
 
 discover_plugins()

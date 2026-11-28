@@ -91,8 +91,10 @@ class MoeBackend(Enum):
         # participate through registration and need no new enum member here.
         from tokenspeed_kernel.registry import KernelRegistry
 
-        if not isinstance(value, str) or not KernelRegistry.get().get_for_operator(
-            "moe", "apply", solution=value
+        # Name validation reads declarations; SDK availability belongs to planning.
+        if not isinstance(value, str) or not any(
+            spec.solution == value
+            for spec in KernelRegistry.get().list_kernels(family="moe", mode="apply")
         ):
             return None
         member = object.__new__(cls)

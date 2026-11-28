@@ -54,7 +54,6 @@ from tokenspeed.runtime.sampling.backends.flashinfer import (
     canonical_greedy_tokens,
     canonical_greedy_verify,
 )
-from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.utils import gather_token_logprobs
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
@@ -546,6 +545,3 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
             )
 
         return predict, accept_length
-
-
-register_backend("flashinfer_full", FlashInferFullSamplingBackend)

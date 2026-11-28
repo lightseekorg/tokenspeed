@@ -41,6 +41,8 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from tokenspeed_kernel.import_ref import ImportRef
+
 from tokenspeed.runtime.configs.model_profile import ModelProfile
 from tokenspeed.runtime.configs.numerics import (
     register_model_rl_numerics,
@@ -64,9 +66,9 @@ logger = get_colorful_logger(__name__)
 
 def register_drafter(
     algorithm: str,
-    drafter_cls: type,
+    drafter_cls: type | ImportRef[type],
     *,
-    model_cls: type | None = None,
+    model_cls: type | ImportRef[type] | None = None,
     defaults_to_base_checkpoint: bool = False,
     override: bool = False,
 ) -> None:
@@ -118,16 +120,39 @@ __all__ = [
 
 @dataclass(frozen=True)
 class RegisteredModel:
-    """A model class registered by a plugin under one architecture name.
+    """Model facts and an independently resolvable execution class.
 
     Attributes:
-        cls: The model entry class; it defines ``model_profile(hf_config)``.
+        implementation: The model entry class or its import reference.
+        profile_factory: Lightweight model facts, callable before model loading.
         override: Whether the registration may replace an in-tree class of
             the same architecture name.
     """
 
-    cls: type[nn.Module]
+    implementation: type[nn.Module] | ImportRef[type[nn.Module]]
+    profile_factory: Callable[[PretrainedConfig], ModelProfile]
     override: bool
+
+    @property
+    def cls(self) -> type[nn.Module]:
+        """Resolve the execution class when a model loader needs it."""
+        implementation = self.implementation
+        if isinstance(implementation, ImportRef):
+            implementation = implementation.resolve()
+        if not isinstance(implementation, type):
+            raise TypeError(
+                f"Model implementation {self.implementation} is not a class"
+            )
+        return implementation
+
+    def model_profile(self, hf_config: PretrainedConfig) -> ModelProfile:
+        """Read model facts without resolving the execution implementation."""
+        profile = self.profile_factory(hf_config)
+        if not isinstance(profile, ModelProfile):
+            raise TypeError(
+                f"Model profile factory returned {type(profile).__name__}, not ModelProfile"
+            )
+        return profile
 
 
 @dataclass
@@ -279,37 +304,47 @@ def get_trace_provider(name: str) -> TraceProvider:
 
 
 def register_model(
-    cls: type[nn.Module],
+    cls: type[nn.Module] | ImportRef[type[nn.Module]],
     *,
     architectures: tuple[str, ...] = (),
+    profile_factory: Callable[[PretrainedConfig], ModelProfile] | None = None,
     override: bool = False,
 ) -> None:
     """Register a model entry class.
 
     Args:
-        cls: The entry class. It must define a ``model_profile(hf_config)``
-            classmethod returning a :class:`ModelProfile`.
+        cls: The entry class or an import reference to it.
         architectures: HF ``architectures`` names the class serves; empty
-            means the class name.
+            means the concrete class name. Import references require explicit names.
+        profile_factory: Model facts independent of execution imports. Required
+            for an import reference; a concrete class may supply model_profile.
         override: Allow replacing a class already registered, in tree or by
             another plugin, under one of these names. A collision with an
             in-tree class is detected when the model loader first resolves
             the architecture.
 
     Raises:
-        TypeError: ``cls`` defines no ``model_profile`` classmethod.
+        TypeError: The registration has no callable profile factory, or a
+            reference omits its architecture names.
         ValueError: A name is already registered and ``override`` is False.
     """
-    if not callable(getattr(cls, "model_profile", None)):
+    if isinstance(cls, ImportRef):
+        if not architectures or profile_factory is None:
+            raise TypeError(
+                "A model import reference requires architectures and profile_factory"
+            )
+    elif profile_factory is None:
+        profile_factory = getattr(cls, "model_profile", None)
+    if not callable(profile_factory):
         raise TypeError(
-            f"{cls.__name__} must define a model_profile(hf_config) classmethod "
-            "returning a ModelProfile"
+            "A model registration requires a callable model_profile factory"
         )
-    for name in architectures or (cls.__name__,):
+    names = architectures or (cls.__name__,)
+    for name in names:
         _put(
             _MODELS,
             name,
-            RegisteredModel(cls=cls, override=override),
+            RegisteredModel(cls, profile_factory, override),
             kind="model",
             override=override,
         )
@@ -320,15 +355,28 @@ def registered_model(architecture: str) -> RegisteredModel | None:
     return _MODELS.get(architecture)
 
 
-def register_sampling_backend(name: str, cls: type, *, override: bool = False) -> None:
+def register_sampling_backend(
+    name: str, cls: type | ImportRef[type], *, override: bool = False
+) -> None:
     """Register a plugin sampling backend with transactional activation.
 
     Unlike in-tree backend imports, this explicit registration is reverted if
     the plugin fails to activate. The selected name is accepted by the CLI and
     resolved through the ordinary sampling registry at execution startup.
     """
-    from tokenspeed.runtime.sampling.registry import _BACKEND_REGISTRY
+    from tokenspeed.runtime.sampling.registry import (
+        _BACKEND_REGISTRY,
+        BUILTIN_SAMPLING_BACKENDS,
+    )
 
+    if (
+        name in BUILTIN_SAMPLING_BACKENDS
+        and name not in _BACKEND_REGISTRY
+        and not override
+    ):
+        raise ValueError(
+            f"sampling backend {name!r} is already registered; pass override=True to replace it"
+        )
     _put(_BACKEND_REGISTRY, name, cls, kind="sampling backend", override=override)
 
 
@@ -358,13 +406,7 @@ def resolve_model_profile(
         registered = _MODELS.get(architecture)
         if registered is None:
             continue
-        profile = registered.cls.model_profile(hf_config)
-        if not isinstance(profile, ModelProfile):
-            raise TypeError(
-                f"{registered.cls.__name__}.model_profile returned "
-                f"{type(profile).__name__}, not ModelProfile"
-            )
-        return architecture, profile
+        return architecture, registered.model_profile(hf_config)
     return None
 
 
@@ -455,7 +497,7 @@ def register_config(
 def register_attention_backend(
     name: str,
     archs: set[AttentionArch],
-    cls: type[AttentionBackend],
+    cls: type[AttentionBackend] | ImportRef[type[AttentionBackend]],
     *,
     override: bool = False,
 ) -> None:
@@ -467,15 +509,10 @@ def register_attention_backend(
         cls: The backend class.
         override: Allow replacing an existing backend of this name.
     """
-    # Built-in backends register when this package imports; load them before
-    # the plugin's entry, so replacing a built-in name collides (or, with
-    # override=True, wins) here instead of being silently overwritten by the
-    # built-in import later in startup.
-    import tokenspeed.runtime.layers.attention.backends  # noqa: F401
-    from tokenspeed.runtime.layers.attention import registry as attention_registry
+    from tokenspeed.runtime.layers.attention.registration import _BACKEND_REGISTRY
 
     _put(
-        attention_registry._BACKEND_REGISTRY,
+        _BACKEND_REGISTRY,
         name,
         (set(archs), cls),
         kind="attention backend",
@@ -500,10 +537,10 @@ def register_linear_attention_backend(
             ``config`` is the model's ``AttnConfig``.
         override: Allow replacing an existing backend of this name.
     """
-    from tokenspeed.runtime.layers.attention import registry as attention_registry
+    from tokenspeed.runtime.layers.attention.registration import _LINEAR_ATTN_BACKENDS
 
     _put(
-        attention_registry._LINEAR_ATTN_BACKENDS,
+        _LINEAR_ATTN_BACKENDS,
         name,
         factory,
         kind="linear attention backend",
@@ -525,7 +562,7 @@ def register_cache_recipe(
             keyword arguments; a subclass must declare ``family == family``.
         override: Allow replacing an existing recipe of this family.
     """
-    from tokenspeed.runtime.layers.attention.kv_cache.recipes import setup
+    from tokenspeed.runtime.layers.attention.kv_cache.registration import _RECIPES
 
     if isinstance(recipe, type):
         try:
@@ -541,7 +578,7 @@ def register_cache_recipe(
             f"recipe {recipe.__name__} declares family {declared!r}, "
             f"registered as {family!r}"
         )
-    _put(setup._RECIPES, family, recipe, kind="cache recipe", override=override)
+    _put(_RECIPES, family, recipe, kind="cache recipe", override=override)
 
 
 def register_cache_pool(
@@ -558,10 +595,12 @@ def register_cache_pool(
             field_layer_offset) -> CachePool``.
         override: Allow replacing an existing factory of this family.
     """
-    from tokenspeed.runtime.layers.attention.kv_cache import factory as pool_factory
+    from tokenspeed.runtime.layers.attention.kv_cache.registration import (
+        _POOL_FACTORIES,
+    )
 
     _put(
-        pool_factory._POOL_FACTORIES,
+        _POOL_FACTORIES,
         family,
         factory,
         kind="cache pool",

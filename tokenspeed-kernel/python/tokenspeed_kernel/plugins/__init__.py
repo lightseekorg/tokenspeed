@@ -139,7 +139,9 @@ def _check_priority_collisions(
         spec = registry.get_by_name(name)
         if spec is None:
             continue
-        peers = registry.get_for_operator(spec.family, spec.mode)
+        # Discovery compares declarations. Availability and SDK-derived limits
+        # are probed only when execution selects a provider.
+        peers = registry.list_kernels(family=spec.family, mode=spec.mode)
         same = [s for s in peers if s.priority == spec.priority and s.name != name]
         for other in same:
             warnings.warn(
@@ -175,26 +177,28 @@ def discover_plugins(*, force: bool = False) -> list[PluginInfo]:
             continue
 
         before = set(registry._by_name.keys())
+        snapshot = registry.snapshot()
         try:
             register_fn = ep.load()
             register_fn()
+            new_names = _new_kernel_names(before, set(registry._by_name.keys()))
+            _check_priority_collisions(registry, new_names)
+            package, version = _resolve_package_and_version(ep)
+            info = PluginInfo(
+                name=ep.name,
+                package=package,
+                version=version,
+                num_kernels=len(new_names),
+                kernel_names=new_names,
+            )
         except Exception as exc:
+            registry.restore(snapshot)
             warnings.warn(
                 f"Failed to load kernel plugin {ep.name!r}: {exc}",
                 stacklevel=2,
             )
             continue
 
-        new_names = _new_kernel_names(before, set(registry._by_name.keys()))
-        _check_priority_collisions(registry, new_names)
-        package, version = _resolve_package_and_version(ep)
-        info = PluginInfo(
-            name=ep.name,
-            package=package,
-            version=version,
-            num_kernels=len(new_names),
-            kernel_names=new_names,
-        )
         _loaded_plugins[ep.name] = info
         loaded.append(info)
         logger.info(
