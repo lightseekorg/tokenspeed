@@ -99,9 +99,9 @@ one request, so the decode monokernel serves every step. The batched GSM8K
 eval runs more than four token rows per step, so it keeps the regular path.
 One server start gates two things. The benchmark exits with status 1 when
 accuracy is below 0.88. `perf_reference` gates the per-request decode rate,
-which leaves out time to first token. The reference is the median of three
-runs on that runner, rounded down. The task stays optional until later runs
-confirm it. The benchmark
+which leaves out time to first token. The reference comes from main runs on
+that runner and sits just below the latest of them, with a threshold of 0.95.
+A failure blocks the pull request. The benchmark
 writes per-request records under
 `.ci-artifacts/published/gsm8k-single-request`.
 
@@ -244,6 +244,16 @@ test files:
 - The tests that import any of these, directly or through other test files.
 
 Any other change runs every test.
+
+The scan makes the same plan before any runner starts
+(`test/ci_system/runtime_suite.py`, which `run_ci_suite.py` uses too): for
+each runner of a task, it narrows the suite as above, drops the files disabled
+on that runner, and takes the partition. It drops the entries that would run no
+test file, so a pull request that changes only kernel tests starts no runtime
+suite, and one that reaches a single runtime test file starts only the
+partition that holds it. The scan reads only tasks whose every command is a
+plain `python3 test/runtime/run_ci_suite.py ...`; any other command, such as
+`pytest test/cli` in `ut-runtime-1gpu-part-i`, keeps the task.
 
 A reviewer can widen a pull request's tests. The `ci-full-tests` label turns
 off every changed-path narrowing (vendor path filtering, `ignore_changes`,
