@@ -1835,7 +1835,10 @@ impl OutputProcessor {
                     break;
                 }
             }
-            if self.role == Role::Plain && !is_decode && !state.output_ids.is_empty() {
+            if self.role == Role::Plain
+                && !is_decode
+                && (state.max_new_tokens == 0 || !state.output_ids.is_empty())
+            {
                 state
                     .request_timing
                     .kv_ready(EventStamp::now(), state.output_ids.len());
@@ -4238,10 +4241,20 @@ mod tests {
             .commit(&batch(&[("r", 1, 0, 2)], 1), None, &result(&[3], &[1]))
             .unwrap();
         assert!(c.outputs.is_empty());
+        let partial_timing =
+            p.state("r")
+                .unwrap()
+                .request_timing
+                .finish("plain", None, 0.0, &EventStamp::now());
+        assert!(partial_timing.events.kv_ready.is_none());
+        assert!(partial_timing.kv_output_tokens.is_none());
 
         let c = p
             .commit(&batch(&[("r", 1, 1, 2)], 1), None, &result(&[4], &[1]))
             .unwrap();
+        let timing = c.outputs[0].request_timing.as_ref().unwrap();
+        assert!(timing.events.kv_ready.is_some());
+        assert_eq!(timing.kv_output_tokens, Some(0));
         assert!(c.outputs[0].output_ids.is_empty());
         assert_eq!(c.outputs[0].finish_reason, Some("length"));
         assert_eq!(c.events[1].kind, ForwardEventKind::Finish);
