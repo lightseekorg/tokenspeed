@@ -200,12 +200,14 @@ def _close_fabric_mappings(device: torch.device, mappings: ExitStack) -> None:
 
 
 class FabricRowAllocator:
-    """Allocate FABRIC-exportable row shards and map them into dense uint8 tensors.
+    """Allocate FABRIC row shards and map them into dense uint8 tensors.
 
     Args:
         device: CUDA device which reads the mapped rows.
         host: Place the local shard in this GPU's host NUMA node when true, or HBM
-            otherwise. `granularity` reports the local allocation granularity in bytes.
+            otherwise.
+
+    The ``granularity`` attribute reports the local allocation alignment in bytes.
     """
 
     def __init__(self, device: torch.device, *, host: bool):
@@ -226,12 +228,16 @@ class FabricRowAllocator:
         granularity: int,
         exchange_handles: Callable[[bytes], Sequence[bytes]],
     ) -> tuple[torch.Tensor, int]:
-        """Return a dense [rows, row_bytes] view and the local physical allocation size.
+        """Map row shards into a dense uint8 view.
 
-        `bounds` holds the row boundaries in rank order, starting at zero. Interior
-        byte offsets are aligned to `granularity`, a common multiple of all owners'
-        granularities. Equal boundaries denote an empty shard. `exchange_handles`
-        takes the local export (empty bytes for an empty shard) and returns every rank's export.
+        ``bounds`` holds row boundaries in rank order, starting at zero. Interior
+        byte offsets must align to ``granularity``, a common multiple of all
+        owners' granularities. Equal boundaries denote an empty shard.
+        ``exchange_handles`` takes the local export, or empty bytes for an empty
+        shard, and returns every rank's export.
+
+        Return the [rows, row_bytes] view and the local physical allocation
+        size in bytes.
         """
         from tokenspeed_kernel.thirdparty.cuda.dwdp import vmm
         from tokenspeed_kernel.thirdparty.cuda.dwdp.layout import align_up
