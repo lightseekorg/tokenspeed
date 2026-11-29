@@ -24,6 +24,7 @@ from tokenspeed.runtime.configs.device_config import DeviceConfig
 from tokenspeed.runtime.configs.load_config import LoadConfig
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.execution.weight_memory import backup_weights
+from tokenspeed.runtime.layers.rotary_embedding import reserve_rope_cache_tail
 from tokenspeed.runtime.model_loader import get_model
 from tokenspeed.runtime.model_loader.weight_utils import require_unit_kv_scale_file
 from tokenspeed.runtime.utils import (
@@ -137,11 +138,16 @@ class WeightLoader:
             checkpoint_load_group=checkpoint_load_group,
         )
 
-        with weights_region(
-            memory_saver_adapter,
-            server_args,
-            device=device,
-            is_draft_worker=is_draft_worker,
+        with (
+            weights_region(
+                memory_saver_adapter,
+                server_args,
+                device=device,
+                is_draft_worker=is_draft_worker,
+            ),
+            reserve_rope_cache_tail(
+                model_config.context_len, server_args.dflash_decode_rope_pad
+            ),
         ):
             model = get_model(
                 model_config=model_config,

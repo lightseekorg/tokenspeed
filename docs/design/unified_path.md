@@ -1395,6 +1395,18 @@ where the clamp is the identity). What legitimately remains conditional on
 the drafter is the *draft model's existence* — draft backend refresh and the
 drafter loop itself — not the sampling or metadata shape of the target.
 
+### Raw RoPE positions at the DFlash Decode limit
+
+A DFlash Decode worker cuts the accepted width at `token_limit - valid - 1`
+before advancing the KV frontier. An already-dispatched overlap step keeps
+zero tokens when the request has stopped. Draft preparation uses at least
+one token of advance to size its fixed-width forward, so its block can
+start at `context_len`. Model loading uses the existing
+`spec_rope_positions(context_len, width)` bound, which reserves four blocks.
+Standard and DeepSeek YaRN tables that cover the served context are extended
+to that bound when needed, keeping the existing RoPE values and checkpoint
+frequency parameters. Startup checks the actual target and draft tables.
+
 ### Sampling positions are independent of the KV frontier
 
 `SamplingBatchInfo` borrows the accepted frontier (`valid_cache_lengths`)

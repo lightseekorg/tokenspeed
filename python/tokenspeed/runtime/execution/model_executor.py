@@ -137,6 +137,10 @@ from tokenspeed.runtime.layers.paged_attention import (
     bind_cache_groups,
     check_block_drafter_storage,
 )
+from tokenspeed.runtime.layers.rotary_embedding import (
+    RopeTableModel,
+    validate_dflash_decode_rope,
+)
 from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 from tokenspeed.runtime.sampling.diagnostics import sample_with_diagnostics
 from tokenspeed.runtime.sampling.dp_sampling_config import (
@@ -340,15 +344,6 @@ class MoESourceRowsModel(Protocol):
     def moe_source_rows(self) -> MoESourceRows | None: ...
 
 
-@runtime_checkable
-class RopeTableModel(Protocol):
-    """A model that sizes its RoPE table itself (Beam's covers the
-    speculative pad past the context)."""
-
-    # Positions its precomputed cos/sin table covers; None without one.
-    rope_positions: int | None
-
-
 def warn_past_rope_table(
     model: torch.nn.Module,
     model_config: ModelConfig,
@@ -498,6 +493,7 @@ class ModelExecutorConfig:
     spec_num_steps: int | None = None
     # Verify window width: spec_num_steps + 1 for a chain, the tree's node budget otherwise.
     spec_num_tokens: int | None = None
+    dflash_decode_rope_positions: int | None = None
     # Recorded draft probabilities above this value mark a slot with no
     # proposal (always reject); only read under enable_speculative_sampling.
     spec_reject_draft_prob_threshold: float = 2.0
@@ -547,12 +543,21 @@ class ModelExecutorConfig:
         rope_parameters = get_rope_parameters(model_config.hf_text_config)
         model_is_mrope = bool(rope_parameters and "mrope_section" in rope_parameters)
 
-        warn_past_rope_table(
-            model,
-            model_config,
-            model_config.context_len,
-            model_config.context_len + server_args.spec_context_pad,
-        )
+        dflash_decode_rope_positions = None
+        if server_args.dflash_decode_rope_pad and not model_is_mrope:
+            dflash_decode_rope_positions = (
+                model_config.context_len + server_args.dflash_decode_rope_pad
+            )
+            validate_dflash_decode_rope(
+                model, dflash_decode_rope_positions, is_draft_worker=False
+            )
+        else:
+            warn_past_rope_table(
+                model,
+                model_config,
+                model_config.context_len,
+                model_config.context_len + server_args.spec_context_pad,
+            )
 
         # User intent only; backend-imposed graph restrictions are declared on
         # the backend classes (cuda_graph_support) and resolved in
@@ -611,6 +616,7 @@ class ModelExecutorConfig:
             ),
             spec_num_steps=server_args.speculative_num_steps,
             spec_num_tokens=server_args.speculative_num_draft_tokens,
+            dflash_decode_rope_positions=dflash_decode_rope_positions,
             enable_speculative_sampling=server_args.enable_speculative_sampling,
             spec_reject_draft_prob_threshold=server_args.spec_reject_draft_prob_threshold,
             spec_topk=(
@@ -672,15 +678,22 @@ class ModelExecutor:
         self.draft_attn_backend = draft_attn_backend
         self.draft_token_to_kv_pool = draft_token_to_kv_pool
         self._draft_model_runner = draft_model_runner
-        if draft_model_runner is not None and isinstance(
-            draft_model_runner.model, RopeTableModel
-        ):
-            warn_past_rope_table(
-                draft_model_runner.model,
-                draft_model_runner.model_config,
-                config.context_len,
-                config.physical_context_len,
-            )
+        if draft_model_runner is not None:
+            draft_model = draft_model_runner.model
+            draft_config = draft_model_runner.model_config
+            if config.dflash_decode_rope_positions is not None:
+                validate_dflash_decode_rope(
+                    draft_model,
+                    config.dflash_decode_rope_positions,
+                    is_draft_worker=True,
+                )
+            elif isinstance(draft_model, RopeTableModel):
+                warn_past_rope_table(
+                    draft_model,
+                    draft_config,
+                    config.context_len,
+                    config.physical_context_len,
+                )
         self._draft_final_step_counter = None
         self._pp_wire_logged = False
 
