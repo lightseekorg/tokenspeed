@@ -161,13 +161,19 @@ class DFlashAttention(nn.Module):
         else:
             rope_theta = float(getattr(config, "rope_theta", 1000000))
             rope_scaling = getattr(config, "rope_scaling", None)
+        cache_position_limit = _draft_rope_cache_limit(rope_scaling)
         self.rotary_emb = get_rope(
             self.head_dim,
             rotary_dim=self.head_dim,
             max_position=int(getattr(config, "max_position_embeddings", 32768)),
             base=rope_theta,
             rope_scaling=rope_scaling,
-            cache_position_limit=_draft_rope_cache_limit(rope_scaling),
+            cache_position_limit=cache_position_limit,
+            cache_context_len=(
+                global_server_args_dict.get("max_model_len")
+                if cache_position_limit is not None
+                else None
+            ),
         )
 
         sliding_window_size = _get_dflash_layer_sliding_window(config, layer_id)

@@ -43,11 +43,8 @@ from tokenspeed.runtime.layers.rotary_embedding import (
     RotaryEmbedding,
     YaRNScalingRotaryEmbedding,
     get_rope,
-    reserve_rope_cache_tail,
-    validate_dflash_decode_rope,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
-from tokenspeed.runtime.utils.server_args import spec_rope_positions
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -322,6 +319,16 @@ def test_deepseek_yarn_cache_position_limit(fresh_rope_cache, monkeypatch):
         assert (bounded is full) == (limit >= full.cos_sin_cache.shape[0])
         assert bounded is _get_rope(scaling, cache_position_limit=limit)
         assert torch.equal(bounded.cos_sin_cache, full.cos_sin_cache[:limit])
+    # The draft can reserve four 8-position blocks once the native table
+    # already covers the served context, including a fractional YaRN extent.
+    extent = 26 + 32
+    extended = _get_rope(scaling, cache_position_limit=extent, cache_context_len=26)
+    assert extended.position_capacity == extent
+    assert torch.equal(extended.cos_sin_cache[:26], full.cos_sin_cache)
+    assert extended is _get_rope(
+        scaling, cache_position_limit=extent, cache_context_len=26
+    )
+    assert full is _get_rope(scaling, cache_position_limit=extent, cache_context_len=27)
     for limit in (0, -1, True, 1.0, 1.5):
         with pytest.raises(
             ValueError, match="cache_position_limit must be a positive integer"
@@ -333,70 +340,3 @@ def test_deepseek_yarn_cache_position_limit(fresh_rope_cache, monkeypatch):
 def test_cache_position_limit_rejects_unsupported_scaling(scaling):
     with pytest.raises(ValueError, match="only supported for deepseek_yarn"):
         _get_rope(scaling, cache_position_limit=8)
-
-
-@pytest.mark.parametrize("rope_type", [None, "default", "deepseek_yarn"])
-def test_dflash_decode_rope_tail_keeps_existing_rows(
-    fresh_rope_cache, monkeypatch, rope_type
-):
-    yarn = rope_type == "deepseek_yarn"
-    if yarn:
-        monkeypatch.setitem(global_server_args_dict, "yarn_ramp_mask_device", "cpu")
-        monkeypatch.setitem(global_server_args_dict, "yarn_frequency_device", "cpu")
-        monkeypatch.setattr(
-            rotary_module,
-            "DeepseekScalingRotaryEmbedding",
-            partial(DeepseekScalingRotaryEmbedding, device="cpu"),
-        )
-    context, width = 32, 8
-    scaling = (
-        {
-            "rope_type": "deepseek_yarn",
-            "original_max_position_embeddings": 16,
-            "factor": 2.0,
-        }
-        if yarn
-        else {"rope_type": rope_type} if rope_type is not None else None
-    )
-    args = (64, 64, context, BASE)
-    native = get_rope(*args, rope_scaling=scaling)
-    assert native.position_capacity == context
-    tail = spec_rope_positions(context, width) - context
-    with reserve_rope_cache_tail(context, tail):
-        extended = get_rope(*args, rope_scaling=scaling)
-        assert get_rope(*args, rope_scaling=scaling) is extended
-    assert extended.position_capacity == context + tail
-    assert torch.equal(extended.cos_sin_cache[:context], native.cos_sin_cache)
-    assert get_rope(*args, rope_scaling=scaling) is native
-
-    positions = torch.arange(context, context + tail)
-    extra_rows = extended.cos_sin_cache.index_select(0, positions)
-    freq = (
-        native._compute_inv_freq(native.scaling_factor)
-        if yarn
-        else native._compute_inv_freq(BASE)
-    )
-    phase = positions.float()[:, None] * freq
-    scale = native.mscale if yarn else 1.0
-    torch.testing.assert_close(
-        extra_rows, torch.cat((phase.cos(), phase.sin()), dim=-1) * scale
-    )
-
-    # A table shorter than the served context must still be rejected.
-    with reserve_rope_cache_tail(context + 1, tail):
-        assert get_rope(*args, rope_scaling=scaling).position_capacity == context
-
-
-@pytest.mark.parametrize("is_draft_worker", [False, True])
-def test_dflash_decode_checks_the_smallest_materialized_rope_table(is_draft_worker):
-    def table(rows):
-        return RotaryEmbedding(32, 32, rows, 10000, True, torch.float32)
-
-    model = torch.nn.ModuleList([table(48), table(40)])
-    validate_dflash_decode_rope(model, 40, is_draft_worker=is_draft_worker)
-    role = "draft" if is_draft_worker else "target"
-    with pytest.raises(ValueError, match=f"{role} model has 40"):
-        validate_dflash_decode_rope(model, 41, is_draft_worker=is_draft_worker)
-    validate_dflash_decode_rope(
-        torch.nn.Identity(), 40, is_draft_worker=is_draft_worker
-    )

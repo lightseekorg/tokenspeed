@@ -24,10 +24,8 @@
 import dataclasses
 import logging
 import math
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
-from typing import Any, ClassVar, Protocol, runtime_checkable
+from collections.abc import Callable
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
@@ -38,47 +36,6 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 logger = logging.getLogger(__name__)
-
-# Only active inside the model's weight allocation scope.
-_rope_cache_tail: ContextVar[range | None] = ContextVar("rope_cache_tail", default=None)
-
-
-@contextmanager
-def reserve_rope_cache_tail(context_len: int, tail_positions: int) -> Iterator[None]:
-    """Reserve internal positions for tables that already cover the served context."""
-    tail = range(context_len, context_len + tail_positions) if tail_positions else None
-    token = _rope_cache_tail.set(tail)
-    try:
-        yield
-    finally:
-        _rope_cache_tail.reset(token)
-
-
-def _build_cos_sin_cache(
-    positions: torch.Tensor,
-    inv_freq: torch.Tensor,
-    tail: range | None,
-    mscale: float | None = None,
-) -> torch.Tensor:
-    def cos_sin(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        freqs = torch.einsum("i,j -> ij", t, inv_freq)
-        if mscale is None:
-            return freqs.cos(), freqs.sin()
-        return freqs.cos() * mscale, freqs.sin() * mscale
-
-    cos, sin = cos_sin(positions)
-    rows = positions.numel()
-    if tail is None or not tail.start <= rows < tail.stop:
-        return torch.cat((cos, sin), dim=-1)
-
-    # Preserve the original computation shape and allocate the final table once.
-    cache = cos.new_empty((tail.stop, 2 * cos.shape[-1]))
-    torch.cat((cos, sin), dim=-1, out=cache[:rows])
-    suffix = torch.arange(
-        rows, tail.stop, dtype=positions.dtype, device=positions.device
-    )
-    torch.cat(cos_sin(suffix), dim=-1, out=cache[rows:])
-    return cache
 
 
 def _rotate_neox(x: torch.Tensor) -> torch.Tensor:
@@ -136,8 +93,6 @@ class RotaryEmbedding(torch.nn.Module):
         base: int,
         is_neox_style: bool,
         dtype: torch.dtype,
-        *,
-        cache_tail: range | None = None,
     ) -> None:
         super().__init__()
         self.head_size = head_size
@@ -146,7 +101,6 @@ class RotaryEmbedding(torch.nn.Module):
         self.base = base
         self.is_neox_style = is_neox_style
         self.dtype = dtype
-        self.cache_tail = cache_tail
 
         cache = self._compute_cos_sin_cache()
         self.cos_sin_cache: torch.Tensor
@@ -175,7 +129,12 @@ class RotaryEmbedding(torch.nn.Module):
         """Compute the cos and sin cache."""
         inv_freq = self._compute_inv_freq(self.base)
         t = torch.arange(self.max_position_embeddings, dtype=torch.float)
-        return _build_cos_sin_cache(t, inv_freq, self.cache_tail)
+
+        freqs = torch.einsum("i,j -> ij", t, inv_freq)
+        cos = freqs.cos()
+        sin = freqs.sin()
+        cache = torch.cat((cos, sin), dim=-1)
+        return cache
 
     def forward(
         self,
@@ -611,14 +570,23 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
 
 
 def _effective_yarn_cache_limit(
-    checkpoint_positions: int, factor: float, limit: int | None
+    checkpoint_positions: int,
+    factor: float,
+    limit: int | None,
+    cache_context_len: int | None,
 ) -> int | None:
     if limit is None:
         return None
     if type(limit) is not int or limit <= 0:
         raise ValueError("cache_position_limit must be a positive integer")
+    native_extent = checkpoint_positions * factor
+    native_rows = math.ceil(native_extent)
+    if cache_context_len is not None and cache_context_len <= native_rows < limit:
+        # The checkpoint covers the served context. Build the speculative
+        # tail with the same YaRN frequencies.
+        return limit
     # A limit that leaves every row in place shares the full table's cache key.
-    return limit if limit < checkpoint_positions * factor else None
+    return limit if limit < native_extent else None
 
 
 class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
@@ -647,7 +615,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         ramp_device: str,
         frequency_device: str,
         cache_position_limit: int | None = None,
-        cache_tail: range | None = None,
+        cache_context_len: int | None = None,
     ) -> None:
         """
         Args:
@@ -659,10 +627,14 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
                 interpolation. The ramp is transferred here before combining.
             cache_position_limit: Maximum number of table rows to materialize.
                 The checkpoint context still determines the YaRN frequencies.
-            cache_tail: Internal position range appended beyond the served context.
+            cache_context_len: Served context. When the checkpoint covers
+                this context, the table can grow to the requested limit.
         """
         self.cache_position_limit = _effective_yarn_cache_limit(
-            max_position_embeddings, scaling_factor, cache_position_limit
+            max_position_embeddings,
+            scaling_factor,
+            cache_position_limit,
+            cache_context_len,
         )
         self.scaling_factor = scaling_factor
         self.extrapolation_factor = extrapolation_factor
@@ -683,13 +655,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         self.ramp_device = ramp_device
         self.frequency_device = frequency_device
         super().__init__(
-            head_size,
-            rotary_dim,
-            max_position_embeddings,
-            base,
-            is_neox_style,
-            dtype,
-            cache_tail=cache_tail,
+            head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype
         )
 
     def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
@@ -732,13 +698,17 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         inv_freq = self._compute_inv_freq(self.scaling_factor)
         extent = self.max_position_embeddings * self.scaling_factor
         if self.cache_position_limit is not None:
-            extent = min(extent, self.cache_position_limit)
+            extent = self.cache_position_limit
         t = torch.arange(
             extent,
             device=self.device,
             dtype=torch.float32,
         )
-        return _build_cos_sin_cache(t, inv_freq, self.cache_tail, self.mscale)
+        freqs = torch.einsum("i,j -> ij", t, inv_freq)
+        cos = freqs.cos() * self.mscale
+        sin = freqs.sin() * self.mscale
+        cache = torch.cat((cos, sin), dim=-1)
+        return cache
 
     def forward(
         self,
@@ -1188,7 +1158,7 @@ class _RopeCommonArgs:
     is_neox_style: bool
     dtype: torch.dtype
     cache_position_limit: int | None = None
-    cache_tail: range | None = None
+    cache_context_len: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1237,7 +1207,6 @@ def _build_default(
         args.base,
         args.is_neox_style,
         args.dtype,
-        cache_tail=args.cache_tail,
     )
 
 
@@ -1311,7 +1280,7 @@ def _build_deepseek_yarn(
         ramp_device=yarn.ramp_device,
         frequency_device=yarn.frequency_device,
         cache_position_limit=args.cache_position_limit,
-        cache_tail=args.cache_tail,
+        cache_context_len=args.cache_context_len,
         extrapolation_factor=scaling.extrapolation_factor,
         attn_factor=scaling.attn_factor,
         beta_fast=scaling.beta_fast,
@@ -1352,43 +1321,6 @@ _ROPE_BUILDERS: dict[
 }
 
 
-@runtime_checkable
-class RopeTableModel(Protocol):
-    """A model that sizes its RoPE table itself (Beam's covers the
-    speculative pad past the context)."""
-
-    # Positions its precomputed cos/sin table covers; None without one.
-    rope_positions: int | None
-
-
-def validate_dflash_decode_rope(
-    model: torch.nn.Module, required_positions: int, *, is_draft_worker: bool
-) -> None:
-    # A NoPE model has no table to validate. For ordinary models use the
-    # materialized tables, since the checkpoint context omits the tail.
-    table_len = min(
-        (
-            layer.position_capacity
-            for layer in model.modules()
-            if isinstance(layer, (RotaryEmbedding, Phi3LongRoPEScaledRotaryEmbedding))
-        ),
-        default=None,
-    )
-    if isinstance(model, RopeTableModel) and model.rope_positions is not None:
-        table_len = (
-            model.rope_positions
-            if table_len is None
-            else min(table_len, model.rope_positions)
-        )
-    if table_len is not None and table_len < required_positions:
-        role = "draft" if is_draft_worker else "target"
-        raise ValueError(
-            f"DFlash Decode needs {required_positions} RoPE positions, but the "
-            f"{role} model has {table_len}. Lower --max-model-len by at least "
-            f"{required_positions - table_len}."
-        )
-
-
 _ROPE_DICT: dict[tuple, RotaryEmbedding] = {}
 
 
@@ -1403,8 +1335,9 @@ def get_rope(
     partial_rotary_factor: float = 1.0,
     *,
     cache_position_limit: int | None = None,
+    cache_context_len: int | None = None,
 ) -> RotaryEmbedding:
-    """Reuse a RoPE table, optionally capping the rows built for DeepSeek YaRN."""
+    """Reuse a RoPE table, optionally sizing the rows built for DeepSeek YaRN."""
     scaling = None
     if cache_position_limit is not None:
         scaling = (
@@ -1416,6 +1349,7 @@ def get_rope(
             scaling.original_max_position_embeddings,
             scaling.factor,
             cache_position_limit,
+            cache_context_len,
         )
     if dtype is None:
         dtype = torch.get_default_dtype()
@@ -1430,15 +1364,6 @@ def get_rope(
 
     if partial_rotary_factor < 1.0:
         rotary_dim = int(rotary_dim * partial_rotary_factor)
-
-    cache_tail = _rope_cache_tail.get()
-    if cache_tail is not None and rope_scaling is not None:
-        scaling = scaling or RopeScaling.from_dict(rope_scaling)
-        if (
-            scaling.rope_type not in ("default", "deepseek_yarn")
-            or scaling.mrope_section is not None
-        ):
-            cache_tail = None
 
     # Both construction devices affect deepseek_yarn rounding, so a cached
     # table must match the launch's ramp and frequency choices.
@@ -1455,20 +1380,13 @@ def get_rope(
         yarn_ramp_mask_device,
         yarn_frequency_device,
         cache_position_limit,
-        cache_tail,
     )
     if key in _ROPE_DICT:
         return _ROPE_DICT[key]
 
     if rope_scaling is None:
         rotary_emb = RotaryEmbedding(
-            head_size,
-            rotary_dim,
-            max_position,
-            base,
-            is_neox_style,
-            dtype,
-            cache_tail=cache_tail,
+            head_size, rotary_dim, max_position, base, is_neox_style, dtype
         )
     else:
         scaling = scaling or RopeScaling.from_dict(rope_scaling)
@@ -1484,7 +1402,7 @@ def get_rope(
                 is_neox_style,
                 dtype,
                 cache_position_limit,
-                cache_tail,
+                cache_context_len,
             ),
             scaling,
             _YarnDevices(yarn_ramp_mask_device, yarn_frequency_device),

@@ -132,51 +132,6 @@ def test_runtime_owners_survive_memory_release(graph_policy):
     os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1",
     reason="requires RUN_NPU_MEMORY_SAVER_TESTS=1 and an exclusively assigned NPU",
 )
-def test_dflash_rope_tail_survives_weight_release(monkeypatch):
-    import torch
-
-    pytest.importorskip("torch_npu")
-    if not torch.npu.is_available():
-        pytest.skip("requires an NPU")
-    pytest.importorskip("torch_npu_memory_saver")
-
-    import tokenspeed.runtime.layers.rotary_embedding as rotary
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-        TorchMemorySaverAdapter,
-    )
-
-    torch.npu.set_device(0)
-    monkeypatch.setattr(rotary, "_ROPE_DICT", {})
-    saver = TorchMemorySaverAdapter.create(enable=True, device="npu")
-    with (
-        saver.region(tag="weights", enable_cpu_backup=True),
-        torch.device("npu"),
-        rotary.reserve_rope_cache_tail(32, 32),
-    ):
-        rope = rotary.get_rope(64, 64, 32, 10000)
-    assert rope.position_capacity == 64
-    ptr = rope.cos_sin_cache.data_ptr()
-    expected = rope.cos_sin_cache.cpu()
-    try:
-        for _ in range(2):
-            saver.pause("weights")
-            (block,) = [
-                block
-                for block in saver.stats()["blocks"]
-                if 0 <= ptr - int(block["ptr"], 16) < block["aligned_bytes"]
-            ]
-            assert block["tag"] == "weights" and not block["mapped"]
-            saver.resume("weights")
-            assert rope.cos_sin_cache.data_ptr() == ptr
-            assert torch.equal(rope.cos_sin_cache.cpu(), expected)
-    finally:
-        saver.resume("weights")
-
-
-@pytest.mark.skipif(
-    os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1",
-    reason="requires RUN_NPU_MEMORY_SAVER_TESTS=1 and an exclusively assigned NPU",
-)
 def test_moe_workspace_uses_ascend_pool(monkeypatch):
     import torch
 

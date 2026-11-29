@@ -80,7 +80,7 @@ def test_layerless_draft_reports_no_rope_table():
     assert model.rope_positions is None
 
 
-@pytest.mark.parametrize(("context", "rows"), [(32, 64), (None, 128)])
+@pytest.mark.parametrize(("context", "rows"), [(32, 64), (128, 160), (None, 128)])
 def test_draft_reports_its_yarn_table_to_the_executor(
     monkeypatch, caplog, context, rows
 ):

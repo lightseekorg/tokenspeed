@@ -1119,16 +1119,6 @@ class ServerArgs:
         if not math.isfinite(d) or d <= 0 or not math.isfinite(e) or e < 0:
             raise ValueError("GDS prefill cost requires finite D > 0 and E >= 0")
 
-    @property
-    def dflash_decode_rope_pad(self) -> int:
-        """Raw-position headroom using the existing speculative RoPE bound."""
-        if (
-            self.speculative_algorithm != "DFLASH"
-            or self.disaggregation_mode != "decode"
-        ):
-            return 0
-        return spec_rope_positions(0, int(self.speculative_num_draft_tokens))
-
     def __post_init__(self):
         self.validate_prefix_cache_eviction()
         self.validate_decode_extra_slots()
