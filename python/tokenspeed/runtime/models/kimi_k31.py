@@ -505,6 +505,25 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         )
         return max(gather, records)
 
+    def kvp_decode_topk_merge_capacity(self, max_rows: int) -> tuple[int, int]:
+        """Rows of this layer's owned KVP decode top-k, up to ``max_rows``,
+        that the K3 state's gather-merge holds, and the bytes of the query
+        heads riding each (at most two bytes a value); zeros where it serves
+        none."""
+        from tokenspeed_kernel.ops.communication._iris.kimi_k3.topk_merge import (
+            IrisTopkGatherMerge,
+        )
+
+        if (
+            max_rows <= 0
+            or not self.owned_decode_topk
+            or not IrisTopkGatherMerge.supported(self.mapping.attn.kvp_size)
+        ):
+            return 0, 0
+        rows = IrisTopkGatherMerge.max_rows_for(max_rows, self.index_topk)
+        head_dim = self.kv_lora_rank + self.qk_rope_head_dim
+        return rows, (self.num_local_heads * head_dim * 2 if rows else 0)
+
     def precomputable_qkv_a_weight(self) -> torch.Tensor | None:
         """The BF16 q_a/kv_a rows a caller may project ahead of ``forward``.
 
