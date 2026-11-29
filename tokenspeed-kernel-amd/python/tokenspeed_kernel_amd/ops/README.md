@@ -2835,7 +2835,7 @@ Global atomics on per-expert cursors (the previous sort) were slow here
 because a popular expert (100+ routes at 320 tokens) serializes them.
 Invalid lanes (mostly the padding of the power-of-two route block) bump 64
 spare counters instead of one: on one address their atomics serialized,
-which cost up to 7 us at 288-416 tokens. Each
+which became costly at a few hundred tokens. Each
 decode stage program takes one (group, N tile): it
 first issues its weight fragments over the whole K (non-temporal loads; 160
 VGPRs per stage-1 wave), so every touched expert's weights are read from HBM
@@ -2849,7 +2849,7 @@ share; stage 2 loads the route ids, the weights, then the tile's
 intermediate rows. When the activation loads followed a masked id load or
 were interleaved with the MFMAs, each waited for every weight load before
 it even started (one round trip per K step after the weights landed); the
-ordering is worth 1.5-3 us per layer at 1-416 tokens (MI355X, Qwen3.8).
+new order removes those round trips at every token count.
 An `amd.hint.sched_barrier` after the loads measured slower. Grids cover the
 worst-case group count; programs past the device-side count exit. Keeping an expert's
 N tiles on one XCD made the decode stages up to 40% slower than the default
@@ -2867,9 +2867,9 @@ quantization raised stage 1 to one wave per SIMD. Prefetching a group's next
 launch (down programs placed after every gate/up program, streaming W2
 while the gate/up programs run, then polling a per-group arrival counter
 that the gate/up programs bump after write-through stores) was slower at
-1-4 tokens and only 1-2 us faster at 16: the hand-off (store drain, atomic,
-poll, uncached reload of the intermediate) adds 4-6 us after the last
-gate/up program, more than the kernel boundary it removes, and at 4+ tokens
+1-4 tokens and barely faster at 16: the hand-off (store drain, atomic,
+poll, uncached reload of the intermediate) after the last gate/up program
+costs more than the kernel boundary it removes, and at 4+ tokens
 the 248-VGPR programs leave no room for most down programs to stream early.
 
 Larger sets (prefill) run the block-aligned `gluon_moe_sorting` and block
@@ -2894,10 +2894,10 @@ write and its finalize read are most of the remaining down-GEMM time.
 Chunks go round-robin over the XCDs with a chunk's column tiles together
 on one XCD: the grid covers the worst-case chunk count, and the default
 XCD renumbering put the real chunks, a prefix, on only some XCDs (a third
-slower). On MI355X with Qwen3.8 shapes this cut the MoE (graph replay,
-cold weights) from 385 to 359 us at 2K tokens, 666 to 583 us at 8K and
-1080 to 928 us at 16K. 256-column tiles, 256-row chunks and prefetching
-the next tile (one wave per SIMD at 512 columns) measured slower.
+slower). On MI355X with Qwen3.8 shapes this made the whole MoE 7-14%
+faster from 2K to 16K tokens (graph replay, cold weights). 256-column
+tiles, 256-row chunks and prefetching the next tile (one wave per SIMD at
+512 columns) measured slower.
 
 The block stages reach 40-55% of the HBM roofline at 4K-8K tokens. Measured
 limits on MI350X: the gate/up GEMM moves 4-5 GB through L2 at 8K tokens

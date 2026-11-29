@@ -1495,9 +1495,8 @@ class _A4W4Config:
 # The gate/up GEMM takes 128 intermediate columns per program over four
 # waves (each still 32 gate + 32 up columns), so four waves instead of two
 # share every activation tile staged in LDS: on MI355X with Qwen3.8 shapes
-# (uniform routing, cold weights) stage 1 went from 205 to 195 us at 1K
-# tokens, 229 to 214 us at 2K, 262 to 240 us at 4K, 349 to 323 us at 8K and
-# 520 to 488 us at 16K, bit for bit. 64-row blocks keep two 256-K steps in
+# (uniform routing, cold weights) stage 1 runs 5-8% faster from 1K to 16K
+# tokens, bit for bit. 64-row blocks keep two 256-K steps in
 # flight; a third (or 256-column, eight-wave programs) spills or loses
 # occupancy and runs far slower.
 # Intermediate widths that are not a multiple of 128 keep the two-wave
