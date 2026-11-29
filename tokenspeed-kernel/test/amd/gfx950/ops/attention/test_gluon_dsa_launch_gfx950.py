@@ -38,6 +38,8 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
 
 _LAUNCHES = {
     "decode": (launch_gluon_dsa_decode_gfx950, 8),
+    # From 32 rows a native-FP8 decode with RoPE takes the decode core.
+    "decode32": (launch_gluon_dsa_decode_gfx950, 32),
     "prefill": (launch_gluon_dsa_prefill_gfx950, 16),
 }
 _DTYPE_IDS = {
@@ -47,9 +49,10 @@ _DTYPE_IDS = {
 }
 
 
-# Matching FP8 inputs run every launch and rope width (prefill with rope takes
-# the FP8 prefill kernel). BF16, mixed and mismatched FP8 inputs take the dense
-# kernel and run one launch and rope width each.
+# Matching FP8 inputs run every launch and rope width (with rope, prefill takes
+# the FP8 prefill kernel and a decode of 32 rows the decode core). BF16, mixed
+# and mismatched FP8 inputs take the dense kernel and run one launch and rope
+# width each.
 @pytest.mark.parametrize(
     ("launch", "tokens", "q_dtype", "kv_dtype", "rope_dim"),
     [
@@ -113,6 +116,9 @@ def test_dense_launch_parameters_ignore_live_length(
     monkeypatch.setattr(
         attention, "_dsa_sparse_prefill_fp8_kernel", CaptureKernel("prefill_fp8")
     )
+    monkeypatch.setattr(
+        attention, "_dsa_sparse_decode_fp8_kernel", CaptureKernel("decode_fp8")
+    )
     monkeypatch.setattr(attention, "_dsa_dense_mfma_reduce_kernel", IgnoreReduce())
 
     q = torch.empty((tokens, 16, 512 + rope_dim), dtype=q_dtype)
@@ -152,6 +158,13 @@ def test_dense_launch_parameters_ignore_live_length(
     assert constants["SPLIT_KV"] == (grid[2] > 1)
     native_fp8 = q_dtype == kv_dtype and q_dtype in attention._FP8_DTYPES
     is_prefill = launch is launch_gluon_dsa_prefill_gfx950
+    if not is_prefill and tokens >= 32 and native_fp8 and rope_dim == 64:
+        assert kernel == "decode_fp8"
+        assert constants["NATIVE_E5M2"] == (q_dtype == torch.float8_e5m2)
+        # One program a CU with two KV stages over 32-head blocks.
+        assert grid == (tokens, 1, 8)
+        assert constants["KV_STAGES"] == 2 and constants["waves_per_eu"] == 1
+        return
     if is_prefill and native_fp8 and rope_dim == 64:
         assert kernel == "prefill_fp8"
         assert constants["NATIVE_E5M2"] == (q_dtype == torch.float8_e5m2)
