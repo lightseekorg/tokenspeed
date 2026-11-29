@@ -28,6 +28,9 @@ import math
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.quantization import (
+    fake_quantize_block_scaled_nvfp4,
+)
 from utils import is_cdna4
 
 if not is_cdna4():
@@ -491,44 +494,6 @@ def _quant_kernel(scratch, step, PLAN: gl.constexpr, N: gl.constexpr):
         quant.quant_stage(mb.row(task), "x_mlp", "xq", "xa", "xq_flag", N, "quant")
 
 
-def _e2m1(y):
-    """Round to the nearest E2M1 value, ties to the even code (TokenSpeed's
-    thresholds 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5), saturating at 6."""
-    a = y.abs()
-    v = torch.full_like(a, 0.5)
-    v = torch.where(a <= 0.25, 0.0, v)
-    v = torch.where(a >= 0.75, 1.0, v)
-    v = torch.where(a > 1.25, 1.5, v)
-    v = torch.where(a >= 1.75, 2.0, v)
-    v = torch.where(a > 2.5, 3.0, v)
-    v = torch.where(a >= 3.5, 4.0, v)
-    v = torch.where(a > 5.0, 6.0, v)
-    return torch.where(y < 0, -v, v)
-
-
-def _nvfp4_reference(x):
-    """``bf16(v sc)`` and amax of rows ``x [R, N]`` (FP32 values)."""
-    amax = x.abs().amax(-1, keepdim=True)
-    enc = torch.clamp(torch.tensor(1536.0) / amax, max=3.4028234663852886e38)
-    dec = 1.0 / enc
-    outer = amax * (1.0 / 1536.0)
-    groups = x.view(x.shape[0], -1, 16)
-    gm = groups.abs().amax(-1, keepdim=True)
-    cands = []
-    for target in (6.0, 4.0):
-        sc = torch.clamp(gm * (enc[:, :, None] * (1.0 / target)), max=448.0)
-        sc = sc.to(torch.float8_e4m3fn).float()
-        inv = torch.clamp(1.0 / (sc * dec[:, :, None]), max=3.4028234663852886e38)
-        v = _e2m1((groups * inv).double()).float()
-        value = v * sc
-        e = (groups - value * outer[:, :, None]).abs()
-        while e.shape[-1] > 1:
-            e = e.view(*e.shape[:-1], -1, 2).sum(-1)
-        cands.append((value, e))
-    best = torch.where(cands[1][1] < cands[0][1], cands[1][0], cands[0][0])
-    return best.view(x.shape).bfloat16().float(), amax.view(-1)
-
-
 @_ROUTE_DIMS
 @pytest.mark.parametrize("rows,chain", _ROUTE_ROWS)
 def test_nvfp4_quant_matches_tokenspeed(dims, rows, chain):
@@ -558,7 +523,7 @@ def test_nvfp4_quant_matches_tokenspeed(dims, rows, chain):
         **extern_compile_options(),
     )
     torch.cuda.synchronize()
-    want, amax = _nvfp4_reference(x.float())
+    want, amax = fake_quantize_block_scaled_nvfp4(x.float())
     for r in range(rows):
         got = words(scratch, plan, "xq", dims.hidden // 2, row=r)
         got = got.view(torch.bfloat16).float().cpu()

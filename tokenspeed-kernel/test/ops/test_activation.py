@@ -15,6 +15,10 @@ from tokenspeed_kernel.numerics.torch.activation import (
     torch_situ_and_mul,
     torch_swiglu_oai,
 )
+from tokenspeed_kernel.numerics.torch.quantization import (
+    ue8m0_to_float,
+    unpack_ue8m0_words,
+)
 from tokenspeed_kernel.ops.activation import silu_and_mul as dispatched_silu_and_mul
 from tokenspeed_kernel.ops.activation.triton import (
     _moe_finalize_gate_add_kernel,
@@ -759,13 +763,6 @@ def test_situ_and_mul_preallocated_out(device: str) -> None:
 # --- fused_swiglu_fp8_ue8m0 tests ---
 
 
-def _unpack_ue8m0(packed: torch.Tensor, num_groups: int) -> torch.Tensor:
-    bytes_ = torch.stack(
-        [(packed >> (8 * i)) & 0xFF for i in range(4)], dim=-1
-    ).flatten(-2)[..., :num_groups]
-    return torch.exp2(bytes_.float() - 127.0)
-
-
 @pytest.mark.skipif(not platform.is_nvidia, reason="requires float8_e4m3fn CUDA")
 @pytest.mark.parametrize("shape", [(1, 1024), (7, 1024), (128, 3584), (333, 1280)])
 @pytest.mark.parametrize("limit,alpha,beta", [(0.0, 1.0, 0.0), (7.0, 1.702, 1.0)])
@@ -785,7 +782,7 @@ def test_fused_swiglu_fp8_ue8m0_matches_reference(
 
     ref_q, ref_scale = torch_fused_swiglu_fp8_ue8m0(gate_up, limit, alpha, beta)
     num_groups = out.shape[1] // 128
-    got_scale = _unpack_ue8m0(packed_scale, num_groups)
+    got_scale = ue8m0_to_float(unpack_ue8m0_words(packed_scale, num_groups))
 
     torch.testing.assert_close(got_scale, ref_scale, rtol=0, atol=0)
     dequant = out.float().view(out.shape[0], num_groups, 128) * got_scale[..., None]

@@ -22,6 +22,10 @@
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_fp8_groups,
+    dequantize_nvfp4_blocks,
+)
 from utils import assert_no_triton_compile, is_cdna4
 
 if not is_cdna4():
@@ -56,21 +60,6 @@ def _weights(experts, n, k, fmt):
         outer,
         denominator,
     )
-
-
-def _nvfp4_values(packed, scales):
-    """BF16 values of NVFP4 codes: each E2M1 value times its E4M3 group scale."""
-    codes = torch.stack([packed & 15, packed >> 4], -1).reshape(packed.shape[0], -1)
-    magnitude = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=packed.device)
-    value = magnitude[(codes & 7).long()] * torch.where(codes >= 8, -1.0, 1.0)
-    return (value * scales.float().repeat_interleave(16, dim=1)).bfloat16()
-
-
-def _mxfp8_values(codes, exponents):
-    """BF16 values of MXFP8 codes: each E4M3 value times ``2^(e - 127)`` of
-    its group's UE8M0 exponent ``e``."""
-    scale = torch.exp2(exponents.float() - 127).repeat_interleave(32, dim=1)
-    return (codes.float() * scale).bfloat16()
 
 
 _EXPERT_MM_TILES = [(16, 128, 256), (16, 64, 256), (32, 128, 128), (64, 128, 128)]
@@ -139,8 +128,11 @@ def test_expert_mm_masking_and_runtime_rows(
         if bf16_x:
             q, qs, qa, xb = triton_block_quantize_values(x, fmt)
             # The quantizer's BF16 values are exactly what its codes encode.
-            decode = _nvfp4_values if fmt == "nvfp4" else _mxfp8_values
-            assert torch.equal(xb, decode(q, qs))
+            if fmt == "nvfp4":
+                decoded = dequantize_nvfp4_blocks(q, qs)
+            else:
+                decoded = dequantize_fp8_groups(q, qs, 32)
+            assert torch.equal(xb, decoded.bfloat16())
         else:
             q, qs, qa = triton_block_quantize(x, fmt)
         # Expert 12 is always empty. Expert 13 belongs to the next EP shard.
