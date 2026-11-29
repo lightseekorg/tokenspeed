@@ -2152,6 +2152,114 @@ def test_tp_situ_package_prefill_tiles_match_block128_gfx950(
     assert selected_combine_modes == [num_tokens > 2048] * 2
 
 
+def test_tp_situ_package_prefill_wide_n_tile_matches_two_waves_gfx950(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Four-wave 64-row stage-1 tiles over N16 banks cover 256 weight columns;
+    they keep every output element's K order, so they match two-wave tiles."""
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import (
+        prefill_stage1,
+        prefill_stage2,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import moe
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
+        _GroupedMoEConfig,
+    )
+
+    stage2 = prefill_stage2.invoke_gluon_mxfp4_moe_stage2_1x2
+
+    def reduce_stage2(*args, **kwargs):
+        kwargs["force_reduce"] = True
+        return stage2(*args, **kwargs)
+
+    monkeypatch.setattr(
+        prefill_stage2, "invoke_gluon_mxfp4_moe_stage2_1x2", reduce_stage2
+    )
+    stage1_kernel = prefill_stage1.gluon_mxfp4_moe_stage1_kernel
+    stage1_tiles = []
+
+    class RecordStage1Tile:
+        def __getitem__(self, grid):
+            launch = stage1_kernel[grid]
+
+            def run(*args, **kwargs):
+                stage1_tiles.append(
+                    (kwargs["BLOCK_M"], kwargs["BLOCK_N"], kwargs["num_warps"])
+                )
+                return launch(*args, **kwargs)
+
+            return run
+
+    monkeypatch.setattr(
+        prefill_stage1, "gluon_mxfp4_moe_stage1_kernel", RecordStage1Tile()
+    )
+
+    num_tokens = 4608
+    num_experts, latent_size, intermediate_size, top_k = 16, 3584, 384, 16
+    generator = torch.Generator(device="cuda").manual_seed(20261128)
+    module, _ = _make_mxfp4_module(
+        num_experts=num_experts,
+        latent_size=latent_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        generator=generator,
+    )
+    plan = kernel_moe_plan(
+        "mxfp4",
+        input_dtype=torch.bfloat16,
+        activation="situ",
+        routing_mode="precomputed_topk",
+        ep_size=1,
+        ispp=intermediate_size,
+        internal_activation_dtype="input",
+        expert_layout="n16",
+        solution="gluon",
+        hidden=None,
+        swiglu_form=None,
+        activation_clamped=False,
+        expert_id_repeats=False,
+        fast_math=True,
+        combine_order="rank",
+        features=frozenset(),
+    )
+    kernel_moe_process_weights(plan, module)
+    hidden_states = 0.1 * torch.randn(
+        num_tokens,
+        latent_size,
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=generator,
+    )
+    topk_weights, topk_ids = make_round_robin_topk(num_tokens, num_experts, top_k)
+    router_logits = torch.empty((num_tokens, 0), dtype=torch.float32, device="cuda")
+
+    def apply(stage1_num_warps: int) -> torch.Tensor:
+        monkeypatch.setattr(
+            moe,
+            "_select_grouped_moe_config",
+            lambda *_args, **_kwargs: _GroupedMoEConfig(
+                64,
+                stage1_num_warps,
+                use_minimum_route_chunks=False,
+                runtime_rows=False,
+                wide_tiles=False,
+            ),
+        )
+        return kernel_moe_apply(
+            plan,
+            hidden_states,
+            module,
+            router_logits,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+        )
+
+    wide_n = apply(4)
+    two_waves = apply(2)
+    assert stage1_tiles == [(64, 256, 4), (64, 128, 2)]
+    torch.testing.assert_close(wide_n, two_waves, atol=0.0, rtol=0.0)
+
+
 # Above 2048 rows TP E2M1 reduces in FP32 instead of atomics, so runs are exact.
 @pytest.mark.parametrize("num_tokens", [2304, 4096])
 def test_tp_situ_package_prefill_accepts_prequantized_row_shards_gfx950(

@@ -5414,14 +5414,13 @@ class KimiLinearModel(nn.Module):
         return prefix_sum.clone() if mixed is prefix_sum else mixed
 
     def _sharded_residual_stream(
-        self, hidden_states: torch.Tensor, capturing_streams: bool
+        self, hidden_states: torch.Tensor
     ) -> _ShardedResidualStream | None:
         """Let prefill MoE tails keep the residual row-sharded between layers."""
         rows = hidden_states.shape[0]
         if (
             not _K3_SHARDED_RESIDUAL_MIN_TOKENS <= rows <= _IRIS_MAX_TOKENS
             or rows % 8 != 0
-            or capturing_streams
             or get_is_capture_mode()
             or not current_platform().is_cdna4
         ):
@@ -5542,9 +5541,10 @@ class KimiLinearModel(nn.Module):
                 aux_hidden_states,
             )
 
-        stream = KimiLinearModel._sharded_residual_stream(
-            self, prefix_sum, capture_dflash or dspark_context is not None
-        )
+        # Drafter taps read every row of their layer's output and snapshots,
+        # so the row-sharded stream ends with the first tapped layer.
+        stream_end = min(capture_layers) if capture_dflash else None
+        stream = KimiLinearModel._sharded_residual_stream(self, prefix_sum)
         for layer_idx in range(self.pp_start_layer, self.pp_end_layer):
             layer = self.layers[layer_idx]
             # Tap labels stay checkpoint indices. AttnRes L is produced at
@@ -5555,7 +5555,7 @@ class KimiLinearModel(nn.Module):
                 prefix_sum, block_residual = layer(
                     positions, prefix_sum, ctx, block_residual
                 )
-            else:
+            elif layer_idx != stream_end:
                 stream.next_mix = (
                     self.layers[layer_idx + 1].pre_attention_mix(
                         block_residual, stream.rows
@@ -5566,6 +5566,13 @@ class KimiLinearModel(nn.Module):
                 prefix_sum, block_residual = layer(
                     positions, prefix_sum, ctx, block_residual, residual_stream=stream
                 )
+            else:
+                stream.next_mix = None
+                prefix_sum, block_residual = layer(
+                    positions, prefix_sum, ctx, block_residual, residual_stream=stream
+                )
+                prefix_sum = stream.unshard(prefix_sum, block_residual)
+                stream = None
             if self.dflash_aux_stream == "prefix" and layer_idx in capture_layers:
                 capture_tap(layer_idx)
             # Clone: the copy must survive the next layer's in-place residual writes.

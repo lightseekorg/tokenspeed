@@ -1379,6 +1379,41 @@ either ranks the few keys sharing the resulting 24-bit prefix in LDS or
 counts their last 8 bits, then emits the rest of the row's top-k and zeroes
 the row's histogram and counters.
 
+### gfx950 DSA prefill top-k
+
+`launch_gluon_dsa_prefill_topk_fp8_rows_gfx950` scores FP8 or MXFP4 index-K
+rows into FP32 logits, then selects each row's top-k workspace rows with
+`_dsa_topk_indices`. The MXFP4-query scorer takes the first tile, most work
+per program first, whose grid still gives every CU two programs: 16 query
+rows against 2048-key chunks on four stages, then 1024-key chunks, then 8 rows
+against 1024-key chunks; scores do not depend on the tile. When the logits
+budget splits the query rows over several launches, the launches are even, so
+none is a remainder too small to fill the GPU.
+
+Prefill batches of 65536 to 4M columns and top-k up to 3072 that take the
+one-workgroup plan run `_dsa_sampled_topk_kernel`, which reads each row about
+once instead of the radix's three histogram passes plus the selection pass:
+
+1. A threshold estimated from a sample of the row (the exact first 1024 and
+   last 4096 keys and a 16-key line from each of 512 middle strides) passes
+   about 3072 keys.
+2. One pass appends the passing keys and their offsets to a 4096-entry LDS
+   list, and an exact radix select of the list picks the top-k. A scan over
+   the packed under/at-cutoff flags ranks the keys, so the selection follows
+   the list, which follows the row tile by tile: neighbouring rows, which
+   select mostly the same keys, list them in about the same order, which keeps
+   the slot conversion's reads local.
+3. A row whose list holds fewer than `topk` or more than 4096 keys takes the
+   exact radix over the whole row, as do rows too short to sample, so the
+   selection is exact. Which of the keys tied at the cutoff are chosen, and
+   their order, is unspecified, as in the one-workgroup kernel.
+
+The persistent radix kernel for long homogeneous rows takes its group count
+per row and its row-metadata alignment at run time. Startup warmup
+(`warm_variants`) compiles the scorer tiles, the sampled kernel when the top-k
+allows it and every one-workgroup prefill plan at both residencies, and the
+persistent kernel, so serving batches compile none of them.
+
 ### gfx950 DCP candidate merge
 
 `gluon_dsa_merge_candidates_gfx950` in `dsa/candidate_merge.py` is
@@ -2963,6 +2998,13 @@ quantization; stage 2 applies route weights and combines expert outputs.
 Expert tiles support 16, 32, 64 and 128 rows. Sparse route counts select smaller
 tiles to limit per-expert padding, while dense routes retain larger tiles to
 amortize weight loads. This does not change activation precision or routing.
+
+Over N16 weights a 64-row stage-1 tile runs four waves across 256 interleaved
+gate/up weight columns (128 outputs), two waves per SIMD; narrower tiles load
+weights two K tiles ahead. Stage 1's SiTU builds both `tanh` factors and the
+sigmoid from `exp2` with one approximate division: libdevice `tanh` and IEEE
+divisions cost about as much issue time as the K loop. Its MoE output is
+within about 5e-5 relative L2 of the libdevice form.
 
 Scale storage keeps its 32-row CDNA4 layout even for 16-row expert tiles.
 Each such tile reads and writes its own half of the scale panel; expert

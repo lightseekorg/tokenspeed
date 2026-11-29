@@ -353,6 +353,59 @@ def test_dsa_workspace_conversion_reads_unsigned_int16_indices(device: str) -> N
         )
 
 
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int16])
+@pytest.mark.parametrize("topk", [2048, 100])
+def test_dsa_workspace_conversion_reads_the_page_table(
+    device: str, index_dtype: torch.dtype, topk: int
+) -> None:
+    # Unaligned requests in a page table wider than they need; topk=100
+    # rows take the per-row map instead.
+    page_size = 64
+    seq_lens = torch.tensor([3000, 1, 777, 40000])
+    seq_starts = torch.cumsum(seq_lens, 0) - seq_lens
+    gen = torch.Generator().manual_seed(7)
+    page_table = torch.randperm(4 * 640, generator=gen).view(4, 640)
+    page_table = page_table.to(device=device, dtype=torch.int32)
+    positions = torch.cat([torch.arange(int(n)) for n in seq_lens])
+    requests = torch.repeat_interleave(torch.arange(4), seq_lens)
+    kv_workspace_slots = (
+        page_table.cpu().long()[requests, positions // page_size] * page_size
+        + positions % page_size
+    ).to(device)
+    row_requests = torch.tensor([0, 3, 1, 2, 3, 0, 2])
+    lengths = seq_lens[row_requests]
+    offsets = (
+        torch.rand(row_requests.numel(), topk, generator=gen) * lengths[:, None]
+    ).long()
+    indices = offsets + seq_starts[row_requests][:, None]
+    indices[torch.rand(indices.shape, generator=gen) < 0.1] = -1
+    indices[1, -50:] = -1
+    # Above signed int16's positive range, through the paged and slot-map paths.
+    indices[1, 0] = 40000
+
+    actual = dsa_workspace_topk_to_global_slots(
+        workspace_indices=indices.to(device=device, dtype=index_dtype),
+        kv_workspace_slots=kv_workspace_slots,
+        page_table=page_table,
+        page_size=page_size,
+        row_starts=seq_starts[row_requests].to(device=device, dtype=torch.int32),
+        row_requests=row_requests.to(device=device, dtype=torch.int32),
+    )
+
+    expected = kv_workspace_slots.cpu()[indices.clamp_min(0)].to(torch.int32)
+    expected.masked_fill_(indices < 0, -1)
+    torch.testing.assert_close(actual.cpu(), expected)
+    if topk == 2048:
+        with pytest.raises(ValueError, match="positive page_size"):
+            dsa_workspace_topk_to_global_slots(
+                workspace_indices=indices.to(device=device, dtype=index_dtype),
+                kv_workspace_slots=kv_workspace_slots,
+                page_table=page_table,
+                row_starts=seq_starts[row_requests].to(device, torch.int32),
+                row_requests=row_requests.to(device, torch.int32),
+            )
+
+
 @pytest.mark.parametrize("total", [1, 255, 256, 257, 513])
 def test_dsa_workspace_conversion_tracks_runtime_total(device: str, total: int) -> None:
     storage = torch.arange(total * 2, device=device, dtype=torch.int32).view(1, -1)

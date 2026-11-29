@@ -243,7 +243,8 @@ def test_choose_mfma_lds_mediumm_config_falls_back_for_slow_shapes() -> None:
     assert _choose_mfma_lds_mediumm_config(576, 7168, 3584) is None
 
 
-@pytest.mark.parametrize("m,k", [(8192, 1536), (2048, 768)])
+# Whole 256-row owner tiles, one tile per owner, and a 255-row partial last tile.
+@pytest.mark.parametrize("m,k", [(8192, 1536), (2048, 768), (6136, 768)])
 def test_largem_publish_rows_keeps_bits_and_counts_column_tiles(m, k) -> None:
     torch.manual_seed(m + k)
     a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
@@ -261,13 +262,14 @@ def test_largem_publish_rows_keeps_bits_and_counts_column_tiles(m, k) -> None:
             is out
         )
         torch.testing.assert_close(out, full, atol=0, rtol=0)
-        tiles = m // 2048
+        # Owner ranges tile from their own first row; the last tile may be partial.
+        tiles = -(-(m // 8) // 256)
         expected = [-3 + call * 8 * 28] * tiles + [-3] * (5 - tiles)
         assert counters.tolist() == expected
-    # Owner ranges of partial tiles, or too few counters, launch nothing.
-    for rows, width in ((m - 8, 7168), (m, 7168)):
+    # Rows that split unevenly over the owners, or too few counters, launch nothing.
+    for rows, width in ((m - 4, 7168), (m, 7168)):
         operand = a[:rows]
-        short = counters[: m // 2048 - 1] if rows == m else counters
+        short = counters[: tiles - 1] if rows == m else counters
         assert (
             launch_gluon_mm_a16w16_prefill_publish_rows_gfx950(
                 operand, b, out[:rows, :width], short, heaps, rank=3

@@ -32,7 +32,7 @@ from tokenspeed_kernel.numerics.torch.attention.dsa import (
     torch_dsa_sparse_attention,
     torch_dsa_workspace_index_topk,
 )
-from utils import assert_no_triton_compile, is_cdna4, is_cdna5
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4, is_cdna5
 
 if not (is_cdna4() or is_cdna5()):
     pytest.skip(
@@ -898,6 +898,166 @@ def test_dsa_prefill_topk_selects_largest_values_on_ragged_rows(cols: int) -> No
         )
 
 
+def _check_prefill_topk_selection(
+    logits: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    out: torch.Tensor,
+    lens_out: torch.Tensor,
+    topk: int,
+) -> None:
+    lengths = (row_ends - row_starts).clamp_min(0).tolist()
+    torch.testing.assert_close(
+        lens_out.cpu(), torch.tensor([min(n, topk) for n in lengths], dtype=torch.int32)
+    )
+    for row, length in enumerate(lengths):
+        start = int(row_starts[row])
+        selected = out[row, : min(length, topk)].long()
+        assert torch.unique(selected).numel() == selected.numel()
+        assert ((selected >= start) & (selected < start + length)).all()
+        assert (out[row, min(length, topk) :] == -1).all()
+        torch.testing.assert_close(
+            torch.sort(logits[row, selected], descending=True).values,
+            torch.topk(logits[row, start : start + length], min(length, topk)).values,
+            rtol=0.0,
+            atol=0.0,
+        )
+
+
+def _sampled_topk_logits(
+    distribution: str, rows: int, cols: int, gen: torch.Generator
+) -> torch.Tensor:
+    if distribution == "recent":
+        # Scores rising toward the newest keys.
+        return _multi_cta_topk_logits("spread", rows, cols, gen) + torch.linspace(
+            0.0, 3.0, cols, device="cuda"
+        )
+    if distribution == "clustered":
+        # Dense runs of large scores, which a sparse sample sees only in part.
+        logits = _multi_cta_topk_logits("spread", rows, cols, gen)
+        starts = torch.randint(0, cols - 1024, (rows, 6), device="cuda", generator=gen)
+        columns = (starts.unsqueeze(-1) + torch.arange(1024, device="cuda")).flatten(1)
+        return logits.scatter_add_(
+            1, columns, torch.full(columns.shape, 2.5, device="cuda")
+        )
+    return _multi_cta_topk_logits(distribution, rows, cols, gen)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the sampled prefill top-k is gfx950's")
+@pytest.mark.parametrize(
+    "distribution",
+    ("spread", "crowded", "one_prefix", "integers", "ulp_ties", "recent", "clustered"),
+)
+def test_dsa_prefill_sampled_topk_selects_largest_values_on_ragged_rows(
+    distribution: str,
+) -> None:
+    topk = 2048
+    cols = 98304
+    cap = dsa_topk_backend._SAMPLED_TOPK_CAP
+    min_len = dsa_topk_backend._SAMPLED_TOPK_MIN_LEN
+    # At most topk keys, rows that are their own list, rows too short to
+    # sample, the shortest sampled rows (overlapping middle lines), long rows.
+    lengths = (1500, topk + 1, cap, cap + 1, min_len - 1, min_len, 21503)
+    lengths += (cols - 77, cols - 5)
+    starts = (0, 100, 7, 0, 3, 0, 1000, 0, 5)
+    rows = len(lengths)
+    gen = _generator("cuda", cols + len(distribution))
+    logits = _sampled_topk_logits(distribution, rows, cols, gen)
+    row_starts = torch.tensor(starts, device="cuda", dtype=torch.int32)
+    row_ends = row_starts + torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    out = torch.empty((rows, topk), device="cuda", dtype=torch.int32)
+    lens_out = torch.empty((rows,), device="cuda", dtype=torch.int32)
+
+    dsa_topk_backend._dsa_sampled_topk_indices(
+        logits,
+        row_starts,
+        row_ends,
+        topk=topk,
+        out=out,
+        lens_out=lens_out,
+        compile_only=False,
+    )
+
+    _check_prefill_topk_selection(logits, row_starts, row_ends, out, lens_out, topk)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the sampled prefill top-k is gfx950's")
+@pytest.mark.parametrize("placement", ("on_sampled_lines", "between_sampled_lines"))
+def test_dsa_prefill_sampled_topk_falls_back_when_the_sample_misjudges_the_row(
+    placement: str,
+) -> None:
+    # Large scores only where the sample looks pass fewer than topk keys; only
+    # where it does not, more than CAP. Both rows take the exact radix.
+    topk = 2048
+    cols = 98304
+    head = dsa_topk_backend._SAMPLED_TOPK_HEAD
+    lines = dsa_topk_backend._SAMPLED_TOPK_MID_BLOCKS
+    middle = cols - head - dsa_topk_backend._SAMPLED_TOPK_TAIL
+    stride = (middle - 16) // (lines - 1)
+    line_starts = head + ((torch.arange(lines) * stride) & -4)
+    if placement == "on_sampled_lines":
+        columns = line_starts[:400]
+    else:
+        columns = (line_starts[:500, None] + 16 + torch.arange(4)).flatten()
+    gen = _generator("cuda", 41)
+    logits = torch.randn((1, cols), device="cuda", generator=gen)
+    logits[0, columns.cuda()] = 10.0 + torch.rand(
+        columns.numel(), device="cuda", generator=gen
+    )
+    row_starts = torch.zeros((1,), device="cuda", dtype=torch.int32)
+    row_ends = torch.full((1,), cols, device="cuda", dtype=torch.int32)
+    out = torch.empty((1, topk), device="cuda", dtype=torch.int32)
+    lens_out = torch.empty((1,), device="cuda", dtype=torch.int32)
+
+    dsa_topk_backend._dsa_sampled_topk_indices(
+        logits,
+        row_starts,
+        row_ends,
+        topk=topk,
+        out=out,
+        lens_out=lens_out,
+        compile_only=False,
+    )
+
+    _check_prefill_topk_selection(logits, row_starts, row_ends, out, lens_out, topk)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the sampled prefill top-k is gfx950's")
+def test_dsa_prefill_topk_warmup_covers_the_sampled_kernel() -> None:
+    # Startup warms from one narrow batch; wide batches with fewer and more
+    # rows than CUs then sample at both residencies without compiling.
+    topk = 2048
+    gen = _generator("cuda", 29)
+
+    def run(shape: tuple[int, int], warm_variants: bool = False) -> None:
+        rows, cols = shape
+        logits = torch.randn((rows, cols), device="cuda", generator=gen)
+        row_starts = torch.zeros((rows,), device="cuda", dtype=torch.int32)
+        row_ends = torch.full((rows,), cols, device="cuda", dtype=torch.int32)
+        out = torch.empty((rows, topk), device="cuda", dtype=torch.int32)
+        lens_out = torch.empty((rows,), device="cuda", dtype=torch.int32)
+        dsa_topk_backend._dsa_topk_indices(
+            logits,
+            row_starts,
+            row_ends,
+            topk=topk,
+            out=out,
+            lens_out=lens_out,
+            warm_variants=warm_variants,
+        )
+        _check_prefill_topk_selection(
+            logits[:2], row_starts[:2], row_ends[:2], out[:2], lens_out[:2], topk
+        )
+
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    assert_warmup_covers(
+        (dsa_topk_backend._dsa_sampled_topk_kernel,),
+        lambda: run((4, 8192), warm_variants=True),
+        run,
+        ((40, 98304), (cus + 8, 65536)),
+    )
+
+
 def test_dsa_decode_topk_keeps_late_values_above_threshold() -> None:
     page_size = 64
     cols = 16384
@@ -1257,6 +1417,7 @@ def test_dsa_decode_topk_multi_cta_selects_the_one_block_set(
         plan=dsa_topk_backend._oneblock_launch_plan(cols, is_decode=True),
         out=oneblock_out,
         lens_out=oneblock_lens,
+        compile_only=False,
     )
     oneblock_selections = _check_decode_topk_selection(
         logits,
@@ -1573,13 +1734,17 @@ def test_dsa_persistent_topk_atomics_reach_l2_before_arrival(is_decode) -> None:
         "lens_out",
     )
     signature = {name: "*i32" for name in pointers}
-    signature.update(logits="*fp32", logits_stride="i32", block_table_cols="i32")
+    signature.update(
+        logits="*fp32",
+        logits_stride="i32",
+        block_table_cols="i32",
+        groups_per_row="i32",
+    )
     constexprs = {
         "out_stride": 2048,
         "page_size": 64,
         "q_len_per_req": 1,
         "IS_DECODE": is_decode,
-        "GROUPS_PER_ROW": 4,
         "TOPK": 2048,
         "BLOCK_N": 8192,
     }
