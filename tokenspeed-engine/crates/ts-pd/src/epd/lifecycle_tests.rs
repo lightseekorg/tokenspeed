@@ -284,7 +284,7 @@ fn a_native_write_error_does_not_acknowledge_retirement() {
         ..chunk(&source, 10)
     });
     fail_receive(&mut prefill);
-    wait(|| sender.shared.state().rooms[&10].uncertain);
+    wait(|| !sender.shared.state().rooms[&10].uncertain.is_empty());
     sender.shared.handle(&info.cancel_frames(), &sender.queues);
     // No error return or amount of retrying is a DMA fence.
     for _ in 0..3 {
@@ -294,6 +294,158 @@ fn a_native_write_error_does_not_acknowledge_retirement() {
         assert!(sender.concluded().is_empty());
     }
     assert!(pool.iter().all(|&byte| byte == 0x5a));
+}
+
+enum FanoutFailure {
+    NativeError,
+    JobUnwind,
+}
+
+fn partial_fanout_failure(shard: bool, cancel_during_write: bool, failure: FanoutFailure) {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let (server, mut sender) = sender(&library, &source);
+    let pools = [vec![0x5a; BYTES], vec![0x5a; BYTES]];
+    let mut receivers: Vec<_> = pools
+        .iter()
+        .enumerate()
+        .map(|(rank, pool)| {
+            receiver_rank(
+                &library,
+                pool,
+                Duration::from_secs(60),
+                2,
+                rank as i64,
+                shard,
+            )
+        })
+        .collect();
+    assert!(sender.begin(40));
+    for receiver in &mut receivers {
+        receiver.stage("partial-failure", &[item(&server, 40)]);
+    }
+    wait(|| {
+        for receiver in &mut receivers {
+            receiver.poll();
+        }
+        sender.shared.state().rooms[&40].complete()
+    });
+    let infos: Vec<_> = pools
+        .iter()
+        .map(|pool| {
+            sender.shared.state().rooms[&40]
+                .infos
+                .values()
+                .find(|info| info.embedding_ptr == pool.as_ptr() as u64)
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    let unwinding = match failure {
+        FanoutFailure::NativeError => {
+            library.fail_writes_to(&infos[1].session_id);
+            library.block_writes();
+            sender.send(chunk(&source, 40));
+            assert!(library.wait_writes_entered(2, Duration::from_secs(5)));
+            None
+        }
+        FanoutFailure::JobUnwind => {
+            // Hold the real queued job at the unavailable device boundary.
+            // One native copy completes; its sibling is still uncertain
+            // when the worker unwinds and drops the job.
+            let (queue, jobs) = mpsc::channel();
+            let queues = std::mem::replace(&mut sender.queues, Arc::new(vec![queue]));
+            sender.send(chunk(&source, 40));
+            sender.queues = queues;
+            let mut job = jobs.recv().unwrap();
+            let successful = job.infos.iter().position(|info| info == &infos[0]).unwrap();
+            sender
+                .shared
+                .transfer(
+                    &job.chunk,
+                    &job.infos[successful..successful + 1],
+                    &mut job.safe[successful..successful + 1],
+                )
+                .unwrap();
+            job.safe[1 - successful] = false;
+            Some(job)
+        }
+    };
+    if cancel_during_write {
+        for receiver in &mut receivers {
+            assert!(receiver.settle(&[0]).is_empty());
+        }
+        wait(|| sender.shared.state().rooms[&40].cancellation_replies.len() == 2);
+    }
+    if let Some(job) = unwinding {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _job = job;
+            panic!("the transfer worker unwound with an uncertain native write");
+        }));
+        assert!(result.is_err());
+    } else {
+        library.release_writes();
+    }
+    wait(|| !sender.shared.state().rooms[&40].sending);
+    if !cancel_during_write {
+        // No cancellation has fenced replay yet: success must retire only
+        // its own lease even though the overall room failed.
+        assert!(sender.shared.state().retired(&infos[0]));
+        assert!(!sender.shared.state().retired(&infos[1]));
+        for receiver in &mut receivers {
+            fail_receive(receiver);
+        }
+    }
+    wait(|| {
+        receivers[0].release(&[]);
+        !receivers[0].awaiting_release()
+    });
+    receivers[1].release(&[]);
+    assert!(receivers[1].awaiting_release());
+    assert!(
+        sender.concluded().is_empty(),
+        "the shared source is still uncertain"
+    );
+    let written = if shard { BYTES / 2 } else { BYTES };
+    assert_eq!(&pools[0][..written], &source[..written]);
+    assert!(pools[0][written..].iter().all(|&byte| byte == 0x5a));
+    assert!(pools[1].iter().all(|&byte| byte == 0x5a));
+
+    // Repeated and delayed cancellations must use the per-session fence too.
+    // The safe receiver can publish the same physical slot with a new lease.
+    receivers[0].stage("fresh", &[item(&server, 41)]);
+    let fresh = publish(&mut receivers[0], &sender, 41);
+    assert_eq!(fresh.embedding_ptr, infos[0].embedding_ptr);
+    assert!(fresh.generation > infos[0].generation);
+    for _ in 0..3 {
+        for info in &infos {
+            sender.shared.handle(&info.cancel_frames(), &sender.queues);
+        }
+        receivers[1].release(&[]);
+        assert!(receivers[1].awaiting_release());
+        assert_eq!(receivers[0].poll(), vec![1]);
+        assert!(sender.concluded().is_empty());
+    }
+    assert!(receivers[0].settle(&[0]).is_empty());
+    wait(|| {
+        receivers[0].release(&[]);
+        !receivers[0].awaiting_release()
+    });
+}
+
+#[test]
+fn a_failed_fanout_session_does_not_pin_successful_destinations() {
+    partial_fanout_failure(false, false, FanoutFailure::NativeError);
+}
+
+#[test]
+fn a_failed_fanout_shard_retires_other_sessions_waiting_for_cancellation() {
+    partial_fanout_failure(true, true, FanoutFailure::NativeError);
+}
+
+#[test]
+fn an_unwinding_fanout_job_retires_its_completed_destinations() {
+    partial_fanout_failure(false, true, FanoutFailure::JobUnwind);
 }
 
 #[test]

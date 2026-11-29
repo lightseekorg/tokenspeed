@@ -168,7 +168,9 @@ struct Ready {
     shared: Arc<Shared>,
     chunk: EmbeddingChunk,
     infos: Vec<TransferInfo>,
-    safe: bool,
+    /// One retirement fence per destination, preserved even if a sibling
+    /// write errors or a worker unwinds before the job returns.
+    safe: Vec<bool>,
     outcome: Result<(), String>,
     started: Instant,
 }
@@ -190,7 +192,9 @@ struct Room {
     parked: Option<(EmbeddingChunk, Instant)>,
     sending: bool,
     cancelled: bool,
-    uncertain: bool,
+    /// Sessions whose native writes may still access their destinations and
+    /// the shared source. Other sessions can acknowledge cancellation.
+    uncertain: HashSet<String>,
     concluded: bool,
     cancellation_replies: Vec<TransferInfo>,
 }
@@ -205,7 +209,7 @@ impl Room {
             parked: None,
             sending: false,
             cancelled: false,
-            uncertain: false,
+            uncertain: HashSet::new(),
             concluded: false,
             cancellation_replies: Vec::new(),
         }
@@ -257,7 +261,7 @@ impl State {
         if entry.begun
             && !entry.input_pending
             && !entry.sending
-            && !entry.uncertain
+            && entry.uncertain.is_empty()
             && !entry.concluded
         {
             entry.concluded = true;
@@ -337,7 +341,7 @@ impl Shared {
             );
         }
         let entry = state.rooms.get_mut(&info.room).expect("matched room");
-        if entry.sending || entry.uncertain {
+        if entry.sending || entry.uncertain.contains(&info.session_id) {
             if !entry.cancellation_replies.contains(&info) {
                 entry.cancellation_replies.push(info);
             }
@@ -430,28 +434,31 @@ impl Shared {
             .retain(|_, entry| entry.begun || !entry.cancelled || entry.sending);
     }
 
-    /// Return both the outcome and whether every native call is known to
-    /// have retired. Error returns and panics are not remote DMA fences.
+    /// Record retirement per destination: a failed sibling cannot invalidate
+    /// a successful native call's fence. Mutating the job's flags in place
+    /// preserves completed writes even if another worker unwinds.
     fn transfer(
         &self,
         chunk: &EmbeddingChunk,
         infos: &[TransferInfo],
-    ) -> (Result<(), String>, bool) {
+        safe: &mut [bool],
+    ) -> Result<(), String> {
+        assert_eq!(infos.len(), safe.len());
         if let Some(reason) = validate_fanout(infos, chunk) {
-            return (Err(reason), true);
+            return Err(reason);
         }
-        let write = |info: &TransferInfo| -> (Result<(), String>, bool) {
+        let write = |info: &TransferInfo, safe: &mut bool| -> Result<(), String> {
             if self
                 .state()
                 .rooms
                 .get(&chunk.room)
                 .is_none_or(|entry| entry.cancelled)
             {
-                return (Err("embedding receive cancelled".to_owned()), true);
+                return Err("embedding receive cancelled".to_owned());
             }
             let (source, bytes, deep_source, deep_bytes) = shard_payload(chunk, info);
             if bytes == 0 {
-                return (Ok(()), true);
+                return Ok(());
             }
             let mut sources = vec![source];
             let mut destinations = vec![info.embedding_ptr];
@@ -461,45 +468,42 @@ impl Shared {
                 destinations.push(info.deepstack_ptr);
                 lengths.push(deep_bytes);
             }
-            match self.transport.write(
+            // An error or unwind after entering the native call cannot prove
+            // this session retired. Queued/skipped writes remain safe.
+            *safe = false;
+            let result = self.transport.write(
                 &info.session_id,
                 &[Copy::Spans {
                     sources,
                     destinations,
                     lengths,
                 }],
-            ) {
-                Ok(()) => (Ok(()), true),
-                Err(error) => (
-                    Err(format!(
-                        "Mooncake transfer to {} failed: {error}",
-                        info.session_id
-                    )),
-                    false,
-                ),
-            }
+            );
+            *safe = result.is_ok();
+            result.map_err(|error| {
+                format!("Mooncake transfer to {} failed: {error}", info.session_id)
+            })
         };
         let written: Vec<_> = if infos.len() == 1 {
-            vec![write(&infos[0])]
+            vec![write(&infos[0], &mut safe[0])]
         } else {
             thread::scope(|scope| {
                 let handles: Vec<_> = infos
                     .iter()
-                    .map(|info| scope.spawn(move || write(info)))
+                    .zip(safe)
+                    .map(|(info, safe)| scope.spawn(move || write(info, safe)))
                     .collect();
                 handles
                     .into_iter()
                     .map(|handle| {
-                        handle.join().unwrap_or_else(|_| {
-                            (Err("an embedding write panicked".to_owned()), false)
-                        })
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("an embedding write panicked".to_owned()))
                     })
                     .collect()
             })
         };
-        let safe = written.iter().all(|(_, safe)| *safe);
-        let error = written.into_iter().find_map(|(result, _)| result.err());
-        (error.map_or(Ok(()), Err), safe)
+        written.into_iter().collect()
     }
 
     fn complete(&self, job: &Ready) {
@@ -509,15 +513,20 @@ impl Shared {
             .get_mut(&job.chunk.room)
             .expect("job owns its room");
         entry.sending = false;
-        entry.uncertain |= !job.safe;
+        entry.uncertain.extend(
+            job.infos
+                .iter()
+                .zip(&job.safe)
+                .filter(|(_, safe)| !**safe)
+                .map(|(info, _)| info.session_id.clone()),
+        );
         let success = job.outcome.is_ok() && !entry.cancelled;
-        let replies = if entry.uncertain {
-            Vec::new()
-        } else {
-            std::mem::take(&mut entry.cancellation_replies)
-        };
-        if job.safe {
-            for info in &job.infos {
+        let (pending, replies): (Vec<_>, Vec<_>) = std::mem::take(&mut entry.cancellation_replies)
+            .into_iter()
+            .partition(|info| entry.uncertain.contains(&info.session_id));
+        entry.cancellation_replies = pending;
+        for (info, safe) in job.infos.iter().zip(&job.safe) {
+            if *safe {
                 state.retire(info);
             }
         }
@@ -566,9 +575,7 @@ impl Shared {
                 job.outcome = Err("queued embedding receive cancelled".to_owned());
                 continue;
             }
-            // Unwinding while a native call may be active must pin the lease.
-            job.safe = false;
-            (job.outcome, job.safe) = self.transfer(&job.chunk, &job.infos);
+            job.outcome = self.transfer(&job.chunk, &job.infos, &mut job.safe);
         }
     }
 
@@ -582,8 +589,8 @@ impl Shared {
         let job = Ready {
             shared: self.clone(),
             chunk,
+            safe: vec![true; infos.len()],
             infos,
-            safe: true,
             outcome: Err("the EPD transfer queue stopped".to_owned()),
             started: Instant::now(),
         };

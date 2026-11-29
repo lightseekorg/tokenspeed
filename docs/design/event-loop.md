@@ -431,8 +431,9 @@ copies finished, so the receiver leases them again.
 A failed embedding receive retains its published slots until the expected encode
 rank confirms that its writes retired. Cancellation retries continue without
 staged requests; elapsed time never releases a slot. Queued and executing writes
-own their retirement through RAII. Unknown native-write outcomes keep both ends
-pinned and block memory release until the transport can be torn down safely.
+own their retirement through RAII. Each fanout destination retires independently;
+unknown native-write outcomes pin only those destinations and the shared source,
+blocking memory release until the transport can be torn down safely.
 Replies must match the receiver incarnation, room, lease generation and encode
 rank; retired generations and failed rooms cannot be revived by delayed messages.
 
