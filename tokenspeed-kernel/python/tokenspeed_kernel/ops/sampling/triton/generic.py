@@ -28,7 +28,10 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.sampling.triton.common import TOP_K_DISABLED
+from tokenspeed_kernel.ops.sampling.triton.common import (
+    TOP_K_DISABLED,
+    _rejection_uniform,
+)
 
 _GENERIC_GUMBEL_BLOCK_SIZE = 2048
 _GENERIC_GUMBEL_TOP_K_PAD = 128
@@ -188,7 +191,6 @@ def _gumbel_sample_generic_pool_kernel(
     attempts = tl.where(top_k_disabled, NUM_ATTEMPTS, 0)
     attempt = tl.full((), 0, tl.int32)
     while (attempt < attempts) & (disabled_found == 0):
-        attempt_seed = tl.randint(seed, offset + attempt)
         best_score = tl.full((), float("-inf"), tl.float32)
         best_id = tl.full((), 2147483647, tl.int32)
         best_logit = tl.full((), float("-inf"), tl.float32)
@@ -202,7 +204,7 @@ def _gumbel_sample_generic_pool_kernel(
                 other=float("-inf"),
             ).to(tl.float32)
             vals = vals / temperature
-            uniform = tl.maximum(tl.rand(attempt_seed, cols), 1.0e-7)
+            uniform = _rejection_uniform(seed, offset, attempt, cols)
             gumbel = -tl.log(-tl.log(uniform))
             scores = tl.where(mask, vals + gumbel, float("-inf"))
             block_score = tl.max(scores, axis=0)

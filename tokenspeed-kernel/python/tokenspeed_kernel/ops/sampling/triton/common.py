@@ -31,6 +31,30 @@ from tokenspeed_kernel.platform import pdl_enabled
 TOP_K_DISABLED = 1 << 30
 
 
+@triton.jit
+def _rejection_uniform(seed, position, attempt, vocab_ids):
+    """Keep the first draw; give each rejection retry a separate Philox counter."""
+    attempt = (tl.full((), 0, tl.uint32) + attempt).to(tl.uint32)
+    if attempt == 0:
+        # Preserve the unfiltered sampler's stream and existing first draws.
+        uniform = tl.rand(tl.randint(seed, position), vocab_ids)
+    else:
+        # Reserve nonzero counter[3] for target rejection retries. The ordinary,
+        # draft and verify tl.rand/tl.randint streams leave counter[2:4] zero.
+        # Separate position, vocabulary ID and attempt instead of adding them;
+        # use the original 64-bit seed rather than a compressed position seed.
+        position_bits = position.to(tl.uint64)
+        bits, _, _, _ = tl.philox(
+            seed,
+            position_bits.to(tl.uint32),
+            (position_bits >> 32).to(tl.uint32),
+            vocab_ids.to(tl.uint32),
+            attempt,
+        )
+        uniform = tl.uint_to_uniform_float(bits)
+    return tl.maximum(uniform, 1.0e-7)
+
+
 @triton.jit(do_not_specialize_on_alignment=["index_ptr"])
 def _gather_and_expand_scalars_kernel(
     index_ptr,

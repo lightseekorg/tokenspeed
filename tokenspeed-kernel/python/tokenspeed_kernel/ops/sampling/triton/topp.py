@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.sampling.triton.common import _rejection_uniform
 
 _TOP_P_PARALLEL_BLOCK_SIZE = 1024
 _TOP_P_PARALLEL_NUM_ATTEMPTS = 3
@@ -89,8 +90,7 @@ def _top_p_parallel_stage1_kernel(
     tl.store(local_argmax_ptr + block_base, block_argmax)
 
     for attempt in tl.static_range(0, NUM_ATTEMPTS):
-        attempt_seed = tl.randint(seed, offset + attempt)
-        uniform = tl.maximum(tl.rand(attempt_seed, cols), 1.0e-7)
+        uniform = _rejection_uniform(seed, offset, attempt, cols)
         gumbel = -tl.log(-tl.log(uniform))
         scores = tl.where(mask, vals + gumbel, float("-inf"))
         best_score = tl.max(scores, axis=0)
@@ -295,7 +295,6 @@ def _top_p_parallel_repair_kernel(
 
     attempt = tl.full((), START_ATTEMPT, tl.int32)
     while (attempt < NUM_ATTEMPTS_TOTAL) & (accepted_found == 0):
-        attempt_seed = tl.randint(seed, offset + attempt)
         best_score = tl.full((), float("-inf"), tl.float32)
         best_id = tl.full((), 2147483647, tl.int32)
         best_logit = tl.full((), float("-inf"), tl.float32)
@@ -309,7 +308,7 @@ def _top_p_parallel_repair_kernel(
                 other=float("-inf"),
             ).to(tl.float32)
             vals = vals / temperature
-            uniform = tl.maximum(tl.rand(attempt_seed, cols), 1.0e-7)
+            uniform = _rejection_uniform(seed, offset, attempt, cols)
             gumbel = -tl.log(-tl.log(uniform))
             scores = tl.where(mask, vals + gumbel, float("-inf"))
             block_score = tl.max(scores, axis=0)
