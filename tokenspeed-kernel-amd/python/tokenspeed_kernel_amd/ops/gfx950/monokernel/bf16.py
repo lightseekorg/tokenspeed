@@ -63,8 +63,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule
 
 cdna4 = gl.amd.cdna4
 
-KITER = gl.constexpr(32)  # K values per MFMA
-
 
 @gluon.constexpr_function
 def mfma_layout(split_k, n_waves):
@@ -234,8 +232,8 @@ def gemv(x_smem, tiles, FIRST: gl.constexpr, ROWS: gl.constexpr):
 
 @gluon.jit
 def gemv_template(SPLIT: gl.constexpr, NW: gl.constexpr, RP: gl.constexpr):
-    """Zeros ``[RP, 16 * NW]`` in :func:`gemv`'s result layout (as
-    :func:`mx.gemv_template`)."""
+    """Zeros ``[RP, 16 * NW]`` in :func:`gemv`'s result layout, to build a
+    stage's per-row inputs in that layout before the GEMV runs."""
     acc = gl.zeros([SPLIT, 16, 16 * NW], gl.float32, mfma_layout(SPLIT, NW))
     return mx.gemv_result(acc, RP)
 

@@ -99,9 +99,9 @@ one request, so the decode monokernel serves every step. The batched GSM8K
 eval runs more than four token rows per step, so it keeps the regular path.
 One server start gates two things. The benchmark exits with status 1 when
 accuracy is below 0.88. `perf_reference` gates the per-request decode rate,
-which leaves out time to first token. The reference is the median of three
-runs on that runner, rounded down. The task stays optional until later runs
-confirm it. The benchmark
+which leaves out time to first token. The reference comes from main runs on
+that runner and sits just below the latest of them, with a threshold of 0.95.
+A failure blocks the pull request. The benchmark
 writes per-request records under
 `.ci-artifacts/published/gsm8k-single-request`.
 

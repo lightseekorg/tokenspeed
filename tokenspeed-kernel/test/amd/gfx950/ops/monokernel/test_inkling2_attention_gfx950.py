@@ -54,8 +54,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
     plan as ip,
 )
-
-DIMS = ip.GEOMETRIES[0]  # Inkling 2 Small
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
     quant,
     route,

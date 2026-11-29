@@ -652,7 +652,6 @@ class ServerArgs:
     # "8,11,11,8"). Default None = even split, remainder to the front. Use to
     # lighten the embed (first) and lm_head (last) stages.
     pp_layer_partition: tuple[int, ...] | None = None
-    load_watch_interval: float = 0.02
 
     # Expert parallelism
     ep_size: int = 1
@@ -1036,7 +1035,6 @@ class ServerArgs:
     disaggregation_transfer_backend: str = "mooncake"
     disaggregation_ib_device: str | None = None
     disaggregation_layerwise_interval: int = 1
-    pdlb_url: str | None = None
 
     # For communication + norm fusion
     comm_fusion_max_num_tokens: int = 2048
@@ -4781,13 +4779,6 @@ class ServerArgs:
             "and sum to the model's layer count. Default: even split with "
             "the remainder on the front stages.",
         )
-        parser.add_argument(
-            "--load-watch-interval",
-            type=float,
-            default=ServerArgs.load_watch_interval,
-            help="Heartbeat compatibility interval for load snapshots in seconds. "
-            "Changed load values publish immediately without debounce.",
-        )
 
         # Expert parallelism
         parser.add_argument(
@@ -6358,12 +6349,6 @@ class ServerArgs:
             type=int,
             default=ServerArgs.disaggregation_layerwise_interval,
             help="The interval of layerwise transfer for disaggregation. Default is 1.",
-        )
-        parser.add_argument(
-            "--pdlb-url",
-            type=str,
-            default=None,
-            help="The URL of the PD disaggregation load balancer. If set, the prefill/decode server will register with the load balancer.",
         )
 
         parser.add_argument(

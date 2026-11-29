@@ -33,20 +33,6 @@ from tokenspeed_kernel.ops.residual import (  # noqa: E402
 )
 
 
-def _quantize_rows_amax_div(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """The registered amax-division token quantizer the FP8 copy matches."""
-    from tokenspeed_kernel.ops.quantization import quantize_fp8
-
-    codes, scales = quantize_fp8(
-        x,
-        granularity="token",
-        scale_encoding="float32",
-        enable_pdl=False,
-        required_features=frozenset({"token_fp8_amax_div"}),
-    )
-    return codes, scales.reshape(-1)
-
-
 @pytest.mark.parametrize("rows", [1, 17, 128, 172, 256])
 def test_boundary_fp8_next_input_matches_the_row_reference(rows: int) -> None:
     """The FP8 next input (post_norm_residual_pre_norm_bf16_fp8) is the
