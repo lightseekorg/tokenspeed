@@ -49,6 +49,13 @@ from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (  #
 )
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig  # noqa: E402
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig  # noqa: E402
+from tokenspeed.runtime.layers.dense.unquant import (  # noqa: E402
+    UnquantizedLinearMethod,
+)
+from tokenspeed.runtime.layers.dense.w8a8_fp8 import W8A8Fp8LinearMethod  # noqa: E402
+from tokenspeed.runtime.layers.quantization.w8a8_fp8 import (  # noqa: E402
+    W8A8Fp8Config,
+)
 from tokenspeed.runtime.models.monokernel import (  # noqa: E402
     NoMonokernel,
     unserved_error,
@@ -66,6 +73,7 @@ from tokenspeed.runtime.models.qwen4_exp_monokernel import (  # noqa: E402
     DeltaMonokernelLayer,
     QSAMonokernelLayer,
     Qwen4ExpMonokernelState,
+    _dense_all,
     enable_decode_monokernels,
     forward_chain,
 )
@@ -368,3 +376,38 @@ def test_a_draft_that_shares_the_index_builds_the_regular_layer(
         else Qwen4ExpMonokernelDraftAttentionDecoderLayer
     )
     assert model.decoder_layer_cls("attention") is expected
+
+
+def _linear(method, rows: int, cols: int) -> torch.nn.Module:
+    """A projection module as a linear layer holds it, its weights created
+    and processed after loading by ``method``."""
+    layer = torch.nn.Module()
+    layer.quant_method = method
+    method.create_weights(
+        layer, cols, [rows], cols, rows, torch.bfloat16, weight_loader=None
+    )
+    return layer
+
+
+def test_packing_reads_bf16_and_per_channel_fp8_projections() -> None:
+    """The kernels read a BF16 projection's weight, and a per-channel FP8
+    one (the AttnFP8 checkpoint's) as its row-major E4M3 weight and FP32
+    row scales; any other projection serves no kernel."""
+    bf16 = _linear(UnquantizedLinearMethod(), 32, 64)
+    fp8 = _linear(W8A8Fp8LinearMethod(W8A8Fp8Config(True)), 32, 64)
+    codes = torch.randn(32, 64).to(torch.float8_e4m3fn)
+    fp8.weight.data.copy_(codes)
+    fp8.weight_scale.data.copy_(torch.rand(32, 1))
+    scales = fp8.weight_scale.data.reshape(-1).clone()
+    fp8.quant_method.process_weights_after_loading(fp8)
+    weights = _dense_all((bf16, fp8))
+    # Read in place.
+    assert weights[0].data_ptr() == bf16.weight.data_ptr()
+    weight, scale = weights[1]
+    assert weight.shape == (32, 64) and weight.is_contiguous()
+    assert torch.equal(weight.view(torch.uint8), codes.view(torch.uint8))
+    assert torch.equal(scale, scales)
+    # A projection in another format (here BF16 kept as FP32) has no kernel.
+    other = _linear(UnquantizedLinearMethod(), 32, 64)
+    other.weight.data = other.weight.data.float()
+    assert _dense_all((bf16, other)) is None
