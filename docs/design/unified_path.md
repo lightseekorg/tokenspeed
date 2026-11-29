@@ -883,7 +883,9 @@ and optional `None` leaves. Each tensor lands in stable handoff storage before
 the next segment runs; same-shaped leaves that are live together have separate
 buffers. Replay of a tuple output rejects changed structure, dtype, device or
 trailing dimensions; any output may have shorter leading rows, and replay clears
-the padded tail on every leaf. Sequential
+the padded tail on every leaf. A buffer a break writes in place for a later
+segment is no leaf, so the break zeroes its padded tail itself (GLM-MoE-DSA's
+FP8 `o_proj` rows, `output_fp8`). Sequential
 breaks may reuse handoffs after their previous results are consumed, and captures
 that never replay concurrently may share those storage slots across token buckets.
 Tensor inputs keep their weak storage aliases and context arguments are rebound

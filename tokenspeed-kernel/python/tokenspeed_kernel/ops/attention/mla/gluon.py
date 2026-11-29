@@ -89,6 +89,9 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.mla.project_value import (
         launch_gluon_mla_project_value_gfx950 as _mla_project_value_impl,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.heads import (
+        launch_gluon_bmm_a16w16_heads_gfx950 as _heads_bmm_impl,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         gluon_grouped_mm_a16w16_decode_num_counters_gfx950 as _grouped_decode_counters,
     )
@@ -416,6 +419,53 @@ if current_platform().is_amd:
     )
     def gluon_mla_project_value_gfx950(*args, **kwargs):
         return _mla_project_value_impl(*args, **kwargs)
+
+    @register_kernel(
+        "attention",
+        "mla_project_value_fp8",
+        name="gluon_mla_project_value_fp8_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    attention=dense_tensor_format(torch.bfloat16),
+                    weight=dense_tensor_format(torch.bfloat16),
+                    out=dense_tensor_format(torch.float8_e4m3fn),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            # The per-head GEMM's measured (N, K): GLM-5.3's w_vc.
+            "value_head_dim": frozenset({256}),
+            "kv_lora_rank": frozenset({512}),
+            "weight_k_major": frozenset({True}),
+        },
+    )
+    def gluon_mla_project_value_fp8_gfx950(
+        *,
+        attention: torch.Tensor,
+        weight: torch.Tensor,
+        codes_out: torch.Tensor,
+        scales_out: torch.Tensor,
+    ) -> None:
+        """The per-head GEMM with its token-group quantizing epilogue: E4M3
+        codes and FP32 scales bit for bit as the quantizer writes them for
+        the BF16 projection, which is never materialized."""
+        batch, heads, _ = attention.shape
+        _heads_bmm_impl(
+            attention,
+            weight,
+            codes_out.view(batch, heads, weight.shape[2]),
+            scales=scales_out,
+            quant_group=128,
+            mla_write=None,
+        )
 
     @register_kernel(
         "attention",

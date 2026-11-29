@@ -279,6 +279,57 @@ counters or reduce kernel.
   time instead of overlapping it whatever the pipeline depth (3-7 stages), and
   the texture data unit is busy about 68% of the kernel.
 
+### gfx950 per-head BF16 GEMM (MLA absorption and value projection)
+
+`gluon_bmm_a16w16_heads_gfx950` (`gemm/fp16/heads.py`) computes
+`C[m, h] = A[m, h] @ W[h]` for every head in one launch: the MLA query
+absorption (`w_kc`) and value projection (`w_vc`) of a prefill chunk. The
+absorbing MLA prologue (`mla_absorb_rope_set_kv_buffer`, past 8192
+token-heads) and `attention.mla_project_value_fp8` call it.
+
+#### Contract
+
+- `A` is `[M, H, K]` BF16 with unit inner stride and any token and head
+  strides (the absorption reads `q_nope` inside `q_b_proj`'s rows); `W` is
+  `[H, K, N]` BF16 with K contiguous (the absorbed weights' gfx950 layout);
+  `C` is `[M, H, N]` with unit inner stride. Every row, head and weight
+  column starts 16-byte aligned; the launcher refuses others.
+- Only the `(N, K)` of `_HEADS_CONFIGS` run: GLM-5.3's absorption (512, 192)
+  and value projection (256, 512).
+- The FP32 accumulator is rounded to BF16 once; a BF16 `C` stores it, an
+  E4M3 `C` converts that BF16 value (exactly what an FP8 store of a BF16
+  result writes, as the MLA prologue's store conversion does).
+- `quant_group=128` instead writes E4M3 codes and FP32 scales
+  `[M, H * N / 128]` in the token-group quantizer's reciprocal form on the
+  BF16 result (`scale = max(amax, 1e-10) / 448`, `code = e4m3(clamp(y * (1 /
+  scale)))`), bit for bit as `fp8_group_quantize_into` writes them: the input
+  of the block-FP8 output projection, so the BF16 projection is never
+  materialized.
+- With the plain epilogue the absorption may also make the NoPE MLA write
+  of its rows (`MLAWriteFold`): the query's RoPE channels and the latent
+  rows into their cache slots (paged or flat, optional write mask), bytes
+  as `apply_rope_mla_set_kv_buffer_triton` writes them without rotation,
+  including its `sanitize` clamp.
+- M is a runtime argument (no recompiles across row counts); tile offsets
+  are int32 from per-program int64 bases, and the launcher bounds a tile's
+  row span below 2^31 bytes; latent rows and cache slots address in int64.
+- A row's bits depend only on that row and the weight; every output sums its
+  K tiles in order, so it may differ from a library `bmm` by one BF16 step.
+
+#### Algorithm
+
+- Program `pid` (after an XCD remap that keeps one head's programs on one
+  XCD, so its weight stays in that L2) computes head `pid // (row tiles *
+  column tiles)`, then a row tile, then a column tile, over all of K.
+- A and W tiles go straight to LDS `NUM_STAGES - 1` K tiles ahead of the
+  `16x16x32` MFMA that reads them, as in the pipelined GEMM; the short K walk
+  (6-16 tiles) is unrolled and issues no loads past the last tile.
+- 128x256 tiles with 32-deep K tiles in three stages hold 72 KB of LDS, so
+  two programs share a CU and one's epilogue overlaps the other's loads.
+- The E4M3 query and the quantized value projection leave from the
+  epilogue, so no BF16 intermediate is written and read back, as a library
+  BF16 `bmm` followed by the prologue or the quantizer would.
+
 ### gfx950 single- and few-row BF16 GEMV
 
 `gluon_rowcta_bf16_gemv_gfx950` (`gemm/fp16/decode_gemv.py`) computes

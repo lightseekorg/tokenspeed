@@ -36,6 +36,7 @@ from compressed_tensors.quantization import QuantizationStrategy
 from tokenspeed_kernel.ops.attention import attn_merge_state
 from tokenspeed_kernel.ops.attention.mla import (
     mla_project_value,
+    mla_project_value_fp8,
     mla_project_value_prefers_contiguous_weight,
     select_mla_query_fp8_kernel,
 )
@@ -1523,7 +1524,9 @@ class DeepseekV3AttentionMLA(nn.Module):
             )
         if use_projected_value_decode:
             return attn_output
-        return self.project_attended_heads(attn_output, ctx, output, gate=output_gate)
+        return self.project_attended_heads(
+            attn_output, ctx, output, gate=output_gate, output_fp8=None
+        )
 
     def sparse_prefill_attn_v_proj(
         self,
@@ -1535,6 +1538,7 @@ class DeepseekV3AttentionMLA(nn.Module):
         topk_slots: torch.Tensor,
         topk_lens: torch.Tensor,
         max_seq_len: int,
+        output_fp8: GroupFp8Rows | None,
         output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The sparse prefill core over this rank's extend rows, then
@@ -1544,7 +1548,8 @@ class DeepseekV3AttentionMLA(nn.Module):
         query shard attends the gathered history and is joined by an empty
         shard too; under head TP the tokens-to-heads exchange; the local
         ``w_vc``). ``topk_slots`` / ``topk_lens`` / ``kv_seq_lens`` are the
-        backend's sparse-prefill arguments for ``Q``'s rows. ``output_gate``
+        backend's sparse-prefill arguments for ``Q``'s rows; ``output_fp8``
+        is as :meth:`project_attended_heads` takes it. ``output_gate``
         optionally applies the raw sigmoid gate in the value projection."""
         attn_output = ctx.attn_backend.forward_sparse_prefill(
             q=Q,
@@ -1555,7 +1560,9 @@ class DeepseekV3AttentionMLA(nn.Module):
             topk_lens=topk_lens,
             max_seq_len=max_seq_len,
         )
-        return self.project_attended_heads(attn_output, ctx, output, gate=output_gate)
+        return self.project_attended_heads(
+            attn_output, ctx, output, gate=output_gate, output_fp8=output_fp8
+        )
 
     def project_attended_heads(
         self,
@@ -1564,6 +1571,7 @@ class DeepseekV3AttentionMLA(nn.Module):
         output: torch.Tensor,
         *,
         gate: torch.Tensor | None,
+        output_fp8: GroupFp8Rows | None,
     ) -> torch.Tensor:
         """The value projection of core attention's output into ``output``.
 
@@ -1573,7 +1581,9 @@ class DeepseekV3AttentionMLA(nn.Module):
         group's collective rows before the local ``w_vc``; the attention-TP
         slice otherwise, projected in place. A forward with no rows to
         project (an empty query shard, a wholly idle head group) returns
-        ``output`` untouched.
+        ``output`` untouched. With ``output_fp8`` (ungated) the projection
+        writes ``o_proj``'s E4M3 rows and per-128-column scales there instead
+        of ``output``, which it then leaves untouched.
         """
         if self.head_tp_exchanges(ctx):
             attn_output = self.head_tp_gather_heads(
@@ -1582,6 +1592,18 @@ class DeepseekV3AttentionMLA(nn.Module):
         else:
             attn_output = attn_output.view(-1, self.num_local_heads, self.kv_lora_rank)
         if attn_output.shape[0] == 0:
+            return output
+        if output_fp8 is not None:
+            if gate is not None:
+                raise ValueError("the quantizing value projection takes no gate")
+            mla_project_value_fp8(
+                attn_output,
+                self.w_vc,
+                codes_out=output_fp8.codes,
+                scales_out=output_fp8.scales,
+                override=None,
+                solution=None,
+            )
             return output
         return mla_project_value(attn_output, self.w_vc, gate=gate, out=output)
 

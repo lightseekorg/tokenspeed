@@ -42,6 +42,15 @@ operator over strided views: it reads the token-major `[tokens, heads, 512]`
 latents and writes the token-major output in place, where Torch's `bmm` would
 copy both.
 
+`mla_project_value_fp8` (ungated) writes the projection as the block-FP8
+output projection's input instead: E4M3 codes and FP32 scales per 128
+columns in the token-group quantizer's reciprocal form, the form
+`o_proj`'s own quantization of a prefill chunk takes. GLM DSA prefill chunks
+use it when `o_proj` takes producer-quantized rows. On gfx950
+`gluon_mla_project_value_fp8_gfx950` (the per-head GEMM's quantizing
+epilogue, for GLM-5.3's K-major 512 -> 256 `w_vc`) never materializes the
+BF16 values; other shapes project then quantize.
+
 ## KVP decode value tail (`DcpValueTail`)
 
 Under decode context parallelism a rank attends every gathered head over its

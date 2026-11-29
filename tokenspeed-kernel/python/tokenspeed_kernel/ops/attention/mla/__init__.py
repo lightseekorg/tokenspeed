@@ -427,6 +427,109 @@ def mla_project_value(
     return out
 
 
+# Columns per scale of the quantized value projection: the K128 activation
+# groups of the block-FP8 output projection that reads it.
+MLA_VALUE_FP8_GROUP = 128
+
+
+def mla_project_value_fp8(
+    attention: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    codes_out: torch.Tensor,
+    scales_out: torch.Tensor,
+    override: str | None,
+    solution: str | None,
+) -> None:
+    """Project per-head MLA values (no gate) and quantize them for a block-FP8
+    output projection, which then reads E4M3 rows instead of BF16.
+
+    Exactly :func:`mla_project_value`'s BF16 values quantized per 128
+    columns in the token-group quantizer's reciprocal form (``scale =
+    max(amax, 1e-10) / 448``, ``code = e4m3(clamp(y * (1 / scale)))``), the
+    form the block-FP8 linear applies to BF16 rows of a prefill chunk; a
+    registered kernel folds the quantization into the projection's epilogue,
+    otherwise the two run in turn.
+
+    Args:
+        attention: Absorbed values ``[batch, heads, latent_dim]``.
+        weight: Per-head projection ``[heads, latent_dim, value_dim]``.
+        codes_out: Contiguous E4M3 ``[batch, heads * value_dim]`` codes.
+        scales_out: Contiguous FP32 ``[batch, heads * value_dim / 128]``.
+        override: Optional exact registered kernel name.
+        solution: Optional registered solution name.
+    """
+    heads, latent_dim, value_dim = weight.shape
+    if (
+        attention.ndim != 3
+        or attention.shape[0] < 1
+        or attention.shape[1:] != (heads, latent_dim)
+    ):
+        raise ValueError("attention must have shape [batch, heads, latent_dim]")
+    batch = attention.shape[0]
+    width = heads * value_dim
+    if (
+        width % MLA_VALUE_FP8_GROUP
+        or tuple(codes_out.shape) != (batch, width)
+        or codes_out.dtype != torch.float8_e4m3fn
+        or not codes_out.is_contiguous()
+        or tuple(scales_out.shape) != (batch, width // MLA_VALUE_FP8_GROUP)
+        or scales_out.dtype != torch.float32
+        or not scales_out.is_contiguous()
+    ):
+        raise ValueError(
+            f"codes_out must be contiguous E4M3 [{batch}, {width}] and scales_out "
+            f"contiguous FP32 [{batch}, {width // MLA_VALUE_FP8_GROUP}]"
+        )
+    signature = format_signature(
+        attention=dense_tensor_format(attention.dtype),
+        weight=dense_tensor_format(weight.dtype),
+        out=dense_tensor_format(codes_out.dtype),
+    )
+    traits = {
+        "num_q_heads": heads,
+        "value_head_dim": value_dim,
+        "kv_lora_rank": latent_dim,
+        # [heads, value_dim, latent_dim] contiguous: the reduction dim is inner.
+        "weight_k_major": weight.transpose(1, 2).is_contiguous(),
+    }
+    try:
+        kernel = select_kernel(
+            "attention",
+            "mla_project_value_fp8",
+            signature,
+            traits=traits,
+            solution=solution,
+            override=override,
+        )
+    except NoKernelFoundError:
+        if override is not None or solution is not None:
+            raise
+        kernel = None
+    if kernel is not None:
+        with kernel_scope(
+            "attention",
+            "mla_project_value_fp8",
+            attention.dtype,
+            kernel_name=kernel.name,
+            batch_size=batch,
+            num_heads=heads,
+            latent_dim=latent_dim,
+            value_dim=value_dim,
+        ):
+            kernel(
+                attention=attention,
+                weight=weight,
+                codes_out=codes_out,
+                scales_out=scales_out,
+            )
+        return
+    from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
+
+    projected = mla_project_value(attention, weight, gate=None)
+    fp8_group_quantize_into(projected, codes_out, scales_out)
+
+
 def validate_mla_query_projection(
     query_norm_weight: torch.Tensor,
     kv_norm_weight: torch.Tensor,
@@ -1657,6 +1760,7 @@ __all__ = [
     "mla_project_value_prefers_contiguous_weight",
     "mla_project_value",
     "select_mla_query_fp8_kernel",
+    "mla_project_value_fp8",
     "mla_normalize_project_query",
     "validate_mla_query_projection",
     "mla_prefill",

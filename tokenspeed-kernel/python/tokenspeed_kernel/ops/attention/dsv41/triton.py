@@ -28,6 +28,7 @@ from tokenspeed_kernel.ops.embedding.triton import (
     MLARopeSetKVBufferLaunch,
     _mla_rope_set_kv_buffer_lanes,
     _mla_rope_set_kv_buffer_token,
+    launch_mla_rope_set_kv_buffer,
 )
 from tokenspeed_kernel.ops.kvcache.triton import (
     _index_k_layernorm_fp8_scatter_args,
@@ -50,6 +51,13 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
+
+if current_platform().is_cdna4:
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.heads import (
+        MLAWriteFold,
+        launch_gluon_bmm_a16w16_heads_gfx950,
+        supports_gluon_bmm_a16w16_heads_gfx950,
+    )
 
 # (decoded dimensions, quantization group, value bytes, total row bytes,
 #  quantized dimensions). QUANTIZED == D means the whole row is quantized. The
@@ -3293,6 +3301,15 @@ _ABSORB_MAX_TOKENS = 64
 _ABSORB_PROLOGUE_BLOCK_M = 32
 _ABSORB_PROLOGUE_BLOCK_N = 64
 _ABSORB_PROLOGUE_MAX_TOKENS = 1024
+# Past this many token-heads the absorption runs as the per-head GEMM
+# (``gluon_bmm_a16w16_heads_gfx950``) where it applies, writing the query's
+# absorbed part directly in its dtype; for a NoPE write the same launch makes
+# the prologue's RoPE part and latent write (``MLAWriteFold``), a rotary one
+# keeps the prologue's own launch. The two forms tie at 512 rows of 16 heads
+# and 1024 of 8 (GLM-5.3, NoPE, FP8 cache); past that the GEMM gains with the
+# row count over bmm then the assembling prologue, which writes the BF16
+# absorbed query and reads it back.
+_ABSORB_PROLOGUE_GEMM_MIN_TOKEN_HEADS = 8192
 
 
 def mla_query_absorb_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
@@ -3671,16 +3688,34 @@ def _mla_absorb_rope_set_kv_buffer_kernel(
     )
 
 
+def _absorbs_in_heads_gemm(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
+    """Whether the absorbing write absorbs in the per-head GEMM: past
+    ``_ABSORB_PROLOGUE_GEMM_MIN_TOKEN_HEADS`` token-heads, for a K-major
+    ``w_kc`` of a measured ``(N, K)`` and 16-byte aligned rows."""
+    tokens, heads, k = q_nope.shape
+    return (
+        tokens * heads > _ABSORB_PROLOGUE_GEMM_MIN_TOKEN_HEADS
+        and supports_gluon_bmm_a16w16_heads_gfx950(w_kc.shape[2], k)
+        and w_kc.stride(1) == 1
+        and q_nope.data_ptr() % 16 == 0
+        and q_nope.stride(0) % 8 == 0
+        and q_nope.stride(1) % 8 == 0
+    )
+
+
 def mla_absorb_prologue_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
     """Whether :func:`mla_absorb_rope_set_kv_buffer` absorbs ``q_nope``
-    with ``w_kc`` in its launch: decode-sized BF16 rows on gfx950 (up to
-    ``_ABSORB_PROLOGUE_MAX_TOKENS``), a K of 64, 128, 192 or 256 and an N in
-    whole 64-column tiles; ``w_kc`` may take any strides.
+    with ``w_kc`` in its launch: BF16 rows on gfx950, a K of 64, 128, 192 or
+    256 and an N in whole 64-column tiles; up to
+    ``_ABSORB_PROLOGUE_MAX_TOKENS`` rows with any ``w_kc`` strides, and any
+    rows the per-head GEMM takes (``_absorbs_in_heads_gemm``: many
+    token-heads, a K-major ``w_kc`` of a measured ``(N, K)`` and 16-byte
+    aligned rows).
 
-    The absorption sums each output as one MFMA chain over K in order, which
-    a GEMM library need not do: the absorbed query may differ from a
-    standalone ``bmm``'s by one BF16 step, so bitwise numerics (an
-    ``absorption_kernel_plan``) keep the standalone launches.
+    The absorption sums each output in K order, which a GEMM library need
+    not do: the absorbed query may differ from a standalone ``bmm``'s by one
+    BF16 step, so bitwise numerics (an ``absorption_kernel_plan``) keep the
+    standalone launches.
 
     Args:
         q_nope: ``[tokens, heads, K]`` BF16 query part with unit inner stride.
@@ -3689,15 +3724,17 @@ def mla_absorb_prologue_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
     if q_nope.ndim != 3 or w_kc.ndim != 3:
         return False
     tokens, heads, k = q_nope.shape
-    return (
+    if not (
         current_platform().is_cdna4
-        and 0 < tokens <= _ABSORB_PROLOGUE_MAX_TOKENS
+        and tokens > 0
         and q_nope.dtype == w_kc.dtype == torch.bfloat16
         and w_kc.shape[:2] == (heads, k)
         and k in (64, 128, 192, 256)
         and w_kc.shape[2] % _ABSORB_PROLOGUE_BLOCK_N == 0
         and q_nope.stride(2) == 1
-    )
+    ):
+        return False
+    return tokens <= _ABSORB_PROLOGUE_MAX_TOKENS or _absorbs_in_heads_gemm(q_nope, w_kc)
 
 
 def mla_absorb_rope_set_kv_buffer(
@@ -3709,7 +3746,10 @@ def mla_absorb_rope_set_kv_buffer(
     """:func:`apply_rope_mla_set_kv_buffer_triton`'s query RoPE part and
     latent write, plus the query absorption ``out = bmm(q_nope.transpose(0,
     1), w_kc).transpose(0, 1)`` rounded to ``q_nope``'s dtype before
-    ``out``'s store converts it, in one launch.
+    ``out``'s store converts it, in one launch -- or, where
+    ``_absorbs_in_heads_gemm`` holds (prefill-sized rows), in the per-head
+    GEMM, which also makes a NoPE write; a rotary one runs
+    ``apply_rope_mla_set_kv_buffer_triton``'s own launch beside it.
 
     The RoPE part and the latent rows are the bytes
     ``apply_rope_mla_set_kv_buffer_triton`` writes: the same per-token
@@ -3745,6 +3785,37 @@ def mla_absorb_rope_set_kv_buffer(
             f"{tuple(out.shape)} does not match the write's {launch.num_tokens} "
             f"tokens and {launch.num_q_heads} heads"
         )
+    if _absorbs_in_heads_gemm(q_nope, w_kc):
+        if launch.constexprs["APPLY_ROPE"]:
+            # The rotation keeps the prologue's own launch, whose FMA
+            # rounding the per-head GEMM does not reproduce.
+            launch_gluon_bmm_a16w16_heads_gfx950(
+                q_nope, w_kc, out, scales=None, quant_group=0, mla_write=None
+            )
+            launch_mla_rope_set_kv_buffer(launch, enable_pdl=False)
+            return
+        # mla_rope_set_kv_buffer_args' leading arguments are the write's
+        # tensors; its write mask follows the token count (args[10]).
+        q_rope, k_nope, k_rope, q_rope_out, kv_buffer, loc = launch.args[:6]
+        launch_gluon_bmm_a16w16_heads_gfx950(
+            q_nope,
+            w_kc,
+            out,
+            scales=None,
+            quant_group=0,
+            mla_write=MLAWriteFold(
+                q_pe=q_rope,
+                query_rope=q_rope_out,
+                k_nope=k_nope,
+                k_rope=k_rope,
+                kv_buffer=kv_buffer,
+                loc=loc,
+                write_mask=launch.args[10],
+                sanitize=launch.constexprs["SANITIZE"],
+                max_finite=launch.constexprs["MAX_FINITE"],
+            ),
+        )
+        return
     tiles = (
         triton.cdiv(tokens, _ABSORB_PROLOGUE_BLOCK_M)
         * heads
