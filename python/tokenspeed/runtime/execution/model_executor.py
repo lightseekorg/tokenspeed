@@ -878,6 +878,8 @@ class ModelExecutor:
             prepare_logits_communication(self.model_runner.model)
             if self._draft_model_runner is not None:
                 prepare_logits_communication(self._draft_model_runner.model)
+            if self.drafter is not None:
+                self.drafter.prepare_communication()
         self._build_graph_owners()
 
         # Encoder graphs are installed before KV-cache sizing and retained by
