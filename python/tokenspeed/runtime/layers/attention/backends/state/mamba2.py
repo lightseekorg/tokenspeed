@@ -112,6 +112,9 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
         # Retained capacity bounds are rewritten in place, so their plans are too.
         self._capacity_plans: list[tuple[torch.Tensor, Mamba2ChunkMetadata]] = []
 
+    def _prefill_scan_normalizes_qk(self) -> bool:
+        return False
+
     def _admits_capacity_prefill(self) -> bool:
         return True
 
@@ -186,6 +189,7 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
         seq_len: int,
         num_real_tokens: int,
         lower_bound: float | None,
+        qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
         state_checkpoints: GdnStateCheckpoints | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -198,6 +202,8 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
             raise NotImplementedError(
                 f"{type(self).__name__} stores no in-forward State checkpoints"
             )
+        if not qk_l2norm:
+            raise ValueError("Mamba2 has no q/k L2 norm for a convolution to take over")
         del seq_len, num_real_tokens
         D = _require_mamba2_inputs(
             D, b, g_raw, f_a_out, f_b_weight, beta_raw, lower_bound

@@ -2321,10 +2321,9 @@ impl TransferPeer for PrefillPeer {
             now,
         );
         if !stalled.is_empty() {
-            tracing::warn!(
-                ?stalled,
-                "PD source pages are waiting for transfers to stop"
-            );
+            self.shared
+                .transport
+                .report_retirement_stall("pd_send", &stalled);
         }
         Ok(events)
     }

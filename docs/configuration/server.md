@@ -424,7 +424,14 @@ kernel, or the Gluon kernel on gfx950), reload in place.
 For a safetensors checkpoint the shard headers are read before the first
 write. A shard shorter than its header declares (for example, one still being
 written) or a tensor whose shape differs from the same name in the checkpoint
-the model holds fails the request with the weights unchanged. A failure after
+the model holds fails the request with the weights unchanged. The held shapes
+are captured from the files selected at startup, so this check survives removal
+of the original source. A dummy/config-only startup snapshots already-local
+safetensors headers if readable; it does not download weights for this check.
+Unreadable optional dummy headers produce a warning and an empty snapshot.
+Without a snapshot (including object-store streams and loaders that do not
+provide canonical checkpoint shapes), only the new shards' header validity is
+checked, without a held-source shape comparison. A failure after
 the load has started says that the worker's weights may now mix the two
 checkpoints: reload a complete checkpoint or restart the engine before relying
 on its output. The weight version does not advance on any failure.
@@ -527,8 +534,16 @@ Trainer-side contract:
 
 Host L2 allocation honors PyTorch's original allocator environment variables;
 TokenSpeed does not temporarily override the user's registration or thread
-settings. With no allocator configuration, the original serial path is used.
-To opt into parallel page touching and `cudaHostRegister`, set before startup:
+settings. With no registration option set, NVIDIA uses the original serial
+path. On ROCm the launcher instead defaults to parallel registration
+(`pinned_use_hip_host_register:True,pinned_num_register_threads:64`), which
+page-locks large buffers faster than serial `hipHostMalloc`: about 3x on bare
+metal with the GPUs in IOMMU passthrough, and orders of magnitude on cloud VMs
+behind a virtualizing IOMMU, where serial allocation of a large Host L2 can hold
+startup for tens of minutes. Setting any registration
+option, in either the `cuda` or `hip` spelling, keeps your choice.
+To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
+startup:
 
 ```bash
 export PYTORCH_ALLOC_CONF="pinned_use_cuda_host_register:True,pinned_num_register_threads:8"

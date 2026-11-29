@@ -37,6 +37,7 @@ from monokernel_testing import (  # noqa: E402
     softplus,
 )
 from qwen4_exp_reference import bf  # noqa: E402
+from qwen4_exp_reference import fp8_rows  # noqa: E402
 from qwen4_exp_reference import cos_sin as _cos_sin  # noqa: E402
 from qwen4_exp_reference import gemma, index_norm, rotate  # noqa: E402
 from tokenspeed_kernel.ops.attention.gdn import gdn_replay_commit  # noqa: E402
@@ -60,6 +61,25 @@ EXPERTS, INTER = 512, 640
 
 def _bf16_weight(rows: int, cols: int, g, scale: float = 0.02) -> torch.Tensor:
     return (torch.randn(rows, cols, generator=g) * scale).bfloat16().cuda()
+
+
+def _dense(weight: torch.Tensor, weights_format: str):
+    """``(prepare tensor, reference weight)`` of a BF16 projection weight:
+    the weight itself, or for ``"fp8"`` its weight-only FP8 form (E4M3 rows
+    and FP32 row scales, the AttnFP8 checkpoint's) and the FP32 values that
+    form stands for."""
+    if weights_format == "bf16":
+        return weight, weight
+    codes, scale = fp8_rows(weight)
+    return (codes, scale), codes.float() * scale[:, None]
+
+
+def _same(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether ``a`` and ``b`` hold the same bits (FP8 caches compare as
+    bytes)."""
+    if a.dtype == torch.float8_e4m3fn:
+        a, b = a.view(torch.uint8), b.view(torch.uint8)
+    return torch.equal(a, b)
 
 
 class _Mixer:
@@ -277,8 +297,17 @@ class _Ple:
 
 
 # The PLE context is (t-2, t-1). An EOS t-1 blocks t-2 in the trigram heads.
-@pytest.mark.parametrize("ple_context", [None, (1717, 3131), (1717, _Ple.EOS)])
-def test_delta_layer_matches_tokenspeed_math(ple_context):
+# "fp8": weight-only FP8 in_proj_qkvzba and out_proj (the AttnFP8 checkpoint).
+@pytest.mark.parametrize(
+    ("ple_context", "weights_format"),
+    [
+        (None, "bf16"),
+        ((1717, 3131), "bf16"),
+        ((1717, _Ple.EOS), "bf16"),
+        ((1717, 3131), "fp8"),
+    ],
+)
+def test_delta_layer_matches_tokenspeed_math(ple_context, weights_format):
     with_ple = ple_context is not None
     g = torch.Generator().manual_seed(0)
     dev = "cuda"
@@ -297,14 +326,16 @@ def test_delta_layer_matches_tokenspeed_math(ple_context):
     ple_block = _Ple(g, 4242, ple_context) if with_ple else None
     conv_before, ssm_before = conv_state.clone(), ssm.clone()
 
+    qkvzba_in, qkvzba = _dense(qkvzba, weights_format)
+    out_in, out_w = _dense(out_w, weights_format)
     tensors = {
         "attn_mixer": attn_mixer.raw,
-        "qkvzba": qkvzba,
+        "qkvzba": qkvzba_in,
         "conv_w": conv_w,
         "a_log": a_log,
         "dt_bias": dt_bias,
         "norm_w": gdn_norm,
-        "out": out_w,
+        "out": out_in,
         "mlp_mixer": mlp_mixer.raw,
         **moe.tensors,
     }
@@ -390,8 +421,20 @@ def test_delta_layer_matches_tokenspeed_math(ple_context):
 # has 749 complete blocks, all with score 0 (the compressed cache is zero).
 # Thus the top-k keeps blocks 0 .. 511 (ties go to the lower block). With
 # ``final``, the layer also runs the model's final mixer (the last layer).
-@pytest.mark.parametrize(("L", "final"), [(999, False), (2998, False), (999, True)])
-def test_qsa_layer_matches_tokenspeed_math(L, final):
+# An FP8 E4M3 KV cache (unit scale) holds the token's k and v rounded once.
+@pytest.mark.parametrize(
+    ("L", "final", "kv_dtype"),
+    [
+        (999, False, torch.bfloat16),
+        (2998, False, torch.bfloat16),
+        (999, True, torch.bfloat16),
+        (999, False, torch.float8_e4m3fn),
+        (2998, True, torch.float8_e4m3fn),
+        # Weight-only FP8 projections: the AttnFP8 checkpoint's QSA layer.
+        pytest.param(2998, True, torch.float8_e4m3fn, id="fp8-proj"),
+    ],
+)
+def test_qsa_layer_matches_tokenspeed_math(request, L, final, kv_dtype):
     page, max_pos = 256, 4096
     g = torch.Generator().manual_seed(1)
     dev = "cuda"
@@ -408,8 +451,9 @@ def test_qsa_layer_matches_tokenspeed_math(L, final):
     table = _cos_sin(max_pos)
     n_pages = max_pos // page
     full_table = (torch.randperm(n_pages, generator=g) + 1).int().cuda()
-    k_cache = torch.randn((n_pages + 1) * page, 2, 256, generator=g).bfloat16().cuda()
-    v_cache = torch.randn((n_pages + 1) * page, 2, 256, generator=g).bfloat16().cuda()
+    k_cache = torch.randn((n_pages + 1) * page, 2, 256, generator=g).to(kv_dtype)
+    v_cache = torch.randn((n_pages + 1) * page, 2, 256, generator=g).to(kv_dtype)
+    k_cache, v_cache = k_cache.cuda(), v_cache.cuda()
     qsa_table = (torch.randperm(max_pos // 256, generator=g) + 1).int().cuda()
     compressed = torch.zeros(
         max_pos // 256 + 1, 64, 1, 128, dtype=torch.bfloat16
@@ -429,15 +473,19 @@ def test_qsa_layer_matches_tokenspeed_math(L, final):
     kt = torch.stack([k_cache[slot(t)].float() for t in attended])
     vt = torch.stack([v_cache[slot(t)].float() for t in attended])
 
+    weights_format = "fp8" if "fp8-proj" in request.node.callspec.id else "bf16"
+    qkv_in, qkv = _dense(qkv, weights_format)
+    idx_in, idx = _dense(idx, weights_format)
+    out_in, out_w = _dense(out_w, weights_format)
     tensors = {
         "attn_mixer": attn_mixer.raw,
-        "qkv": qkv,
-        "index_qk": idx,
+        "qkv": qkv_in,
+        "index_qk": idx_in,
         "q_norm_w": q_norm_w,
         "k_norm_w": k_norm_w,
         "iq_norm_w": iq_w,
         "ik_norm_w": ik_w,
-        "out": out_w,
+        "out": out_in,
         "mlp_mixer": mlp_mixer.raw,
         **moe.tensors,
     }
@@ -490,17 +538,16 @@ def test_qsa_layer_matches_tokenspeed_math(L, final):
         bf(rotate(gemma(proj[i * 512 : i * 512 + 256], q_norm_w), table, L))
         for i in range(24)
     ]
+    # The cache rounds the FP32 k once, and the BF16 v, to its dtype.
     k_new = torch.stack(
         [
-            bf(
-                rotate(
-                    gemma(proj[12288 + i * 256 : 12544 + i * 256], k_norm_w), table, L
-                )
-            )
+            rotate(gemma(proj[12288 + i * 256 : 12544 + i * 256], k_norm_w), table, L)
+            .to(kv_dtype)
+            .float()
             for i in range(2)
         ]
     )
-    v_new = proj[12800:13312].view(2, 256)
+    v_new = proj[12800:13312].view(2, 256).to(kv_dtype).float()
     keys = torch.cat([kt, k_new[None]])
     values = torch.cat([vt, v_new[None]])
     outs = []
@@ -512,9 +559,16 @@ def test_qsa_layer_matches_tokenspeed_math(L, final):
     w = bf(h.float().view(4, HIDDEN) + attn[None, :] * attn_gate[:, None])
     ref = _mlp_half(w, mlp_mixer, moe)
 
-    # Caches: the token's KV, its raw index key, the block it completes.
-    torch.testing.assert_close(k_cache[slot(L)].float(), k_new, rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(v_cache[slot(L)].float(), v_new, rtol=2e-2, atol=2e-2)
+    # Caches: the token's KV, its raw index key, the block it completes. The
+    # kernel's projections may differ from the reference's in the last BF16
+    # bit, which can move an FP8 value by one E4M3 step (3 mantissa bits).
+    kv_tol = (
+        {"rtol": 2e-2, "atol": 2e-2}
+        if kv_dtype == torch.bfloat16
+        else {"rtol": 2**-3 + 1e-3, "atol": 2**-8}
+    )
+    torch.testing.assert_close(k_cache[slot(L)].float(), k_new, **kv_tol)
+    torch.testing.assert_close(v_cache[slot(L)].float(), v_new, **kv_tol)
     k_raw = idx_proj[512:]
     torch.testing.assert_close(
         raw_key[ring, L % 4, 0].float(), k_raw, rtol=2e-2, atol=2e-2
@@ -1031,18 +1085,19 @@ def _qsa_tensors(g, final: bool, experts: str) -> dict:
 
 # Rows at different positions. 2998 needs the top-k (749 complete blocks).
 # Q6 merges at most 2 rows of tasks at once (qsa.MERGE_ROWS): 2 rows, and 4
-# and 8 rows with either experts' format.
+# and 8 rows with either experts' format, and with an FP8 KV cache.
 @pytest.mark.parametrize(
-    ("lengths", "final", "experts"),
+    ("lengths", "final", "experts", "kv_dtype"),
     [
-        ((999, 37), False, "mxfp4"),
-        ((999, 2998, 64, 1203), True, "mxfp4"),
-        ((999, 2998, 64, 1203), True, "bf16"),
-        ((999, 2998, 64, 1203, 37, 1500, 400, 2050), True, "mxfp4"),
-        ((999, 2998, 64, 1203, 37, 1500, 400, 2050), False, "bf16"),
+        ((999, 37), False, "mxfp4", torch.bfloat16),
+        ((999, 2998, 64, 1203), True, "mxfp4", torch.bfloat16),
+        ((999, 2998, 64, 1203), True, "bf16", torch.bfloat16),
+        ((999, 2998, 64, 1203, 37, 1500, 400, 2050), True, "mxfp4", torch.bfloat16),
+        ((999, 2998, 64, 1203, 37, 1500, 400, 2050), False, "bf16", torch.bfloat16),
+        ((999, 2998, 64, 1203), True, "mxfp4", torch.float8_e4m3fn),
     ],
 )
-def test_qsa_layer_rows_equal_one_row_launches(lengths, final, experts):
+def test_qsa_layer_rows_equal_one_row_launches(lengths, final, experts, kv_dtype):
     """Each request row of a multi-row launch computes and writes exactly
     what a launch of that row alone does."""
     rows, page, max_pos = len(lengths), 256, 4096
@@ -1069,10 +1124,10 @@ def test_qsa_layer_rows_equal_one_row_launches(lengths, final, experts):
     ring_pages = rows * (max_pos // 64) + 1
     initial = {
         "k_cache": torch.randn((rows * max_pos // page + 1) * page, 2, 256, generator=g)
-        .bfloat16()
+        .to(kv_dtype)
         .cuda(),
         "v_cache": torch.randn((rows * max_pos // page + 1) * page, 2, 256, generator=g)
-        .bfloat16()
+        .to(kv_dtype)
         .cuda(),
         "compressed": (
             torch.randn(rows * max_pos // 256 + 1, 64, 1, 128, generator=g) * 0.1
@@ -1126,29 +1181,37 @@ def test_qsa_layer_rows_equal_one_row_launches(lengths, final, experts):
     run(alone, 1, 200)
     for name in together:
         if name != "mixed" or final:
-            assert torch.equal(together[name], alone[name]), name
+            assert _same(together[name], alone[name]), name
 
 
 # Requests' first verified positions are block-aligned and not, and before
 # and past the top-k (2998 has 749 complete blocks). One case also
 # completes a block inside the verify window.
+# With an FP8 KV cache, the verify merges its own tokens' k and v as the
+# decode steps read them back from the cache.
 @pytest.mark.parametrize(
-    ("starts", "chain", "final"),
+    ("starts", "chain", "final", "kv_dtype"),
     [
-        ((997,), 4, False),
-        ((2996,), 4, False),
-        ((1001, 38), 2, True),
-        ((2998,), 3, False),
+        ((997,), 4, False, torch.bfloat16),
+        ((2996,), 4, False, torch.bfloat16),
+        ((1001, 38), 2, True, torch.bfloat16),
+        ((2998,), 3, False, torch.bfloat16),
         # Two requests' 4-token verifies (8 rows): an MTP verify of 2 requests.
-        ((997, 2996), 4, True),
+        ((997, 2996), 4, True, torch.bfloat16),
+        ((997,), 4, False, torch.float8_e4m3fn),
+        ((997, 2996), 4, True, torch.float8_e4m3fn),
+        # Past 130K tokens a Q3 task scores several key tiles, and the top-k
+        # runs over several chunks.
+        ((139997,), 4, False, torch.float8_e4m3fn),
     ],
 )
-def test_qsa_layer_verify_equals_decode_steps(starts, chain, final):
+def test_qsa_layer_verify_equals_decode_steps(starts, chain, final, kv_dtype):
     """A verify launch of ``chain`` tokens per request computes what as many
     one-token decode steps do (outputs, KV and compressed caches). It also
     stages each token's raw index key, positions and ring location instead
     of writing the recent ring."""
-    requests, page, max_pos = len(starts), 256, 4096
+    requests, page = len(starts), 256
+    max_pos = max(4096, -(-(max(starts) + chain) // page) * page)
     rows = requests * chain
     g = torch.Generator().manual_seed(60 + rows)
     dev = "cuda"
@@ -1173,12 +1236,12 @@ def test_qsa_layer_verify_equals_decode_steps(starts, chain, final):
         "k_cache": torch.randn(
             (requests * max_pos // page + 1) * page, 2, 256, generator=g
         )
-        .bfloat16()
+        .to(kv_dtype)
         .cuda(),
         "v_cache": torch.randn(
             (requests * max_pos // page + 1) * page, 2, 256, generator=g
         )
-        .bfloat16()
+        .to(kv_dtype)
         .cuda(),
         "compressed": (
             torch.randn(requests * max_pos // 256 + 1, 64, 1, 128, generator=g) * 0.1
@@ -1251,7 +1314,7 @@ def test_qsa_layer_verify_equals_decode_steps(starts, chain, final):
     for name in ("h_out", "k_cache", "v_cache", "compressed") + (
         ("mixed",) if final else ()
     ):
-        assert torch.equal(verify[name], steps[name]), name
+        assert _same(verify[name], steps[name]), name
     # The verify writes no ring. It stages what the decode steps wrote there.
     assert torch.equal(verify["raw_key"], initial["raw_key"])
     assert torch.equal(verify["rope_position"], initial["rope_position"])
@@ -1266,8 +1329,16 @@ def test_qsa_layer_verify_equals_decode_steps(starts, chain, final):
 # and from its third token (the completed block mixes ring and draft members).
 # The draft scratch is the attention's; the experts are the MTP draft layer's
 # BF16 ones (the decode tests cover MXFP4 experts at one row).
-@pytest.mark.parametrize("start", [1000, 1002, 2996])
-def test_qsa_layer_draft_steps_equal_decode_steps(start):
+@pytest.mark.parametrize(
+    ("start", "kv_dtype"),
+    [
+        (1000, torch.bfloat16),
+        (1002, torch.bfloat16),
+        (2996, torch.bfloat16),
+        (1002, torch.float8_e4m3fn),
+    ],
+)
+def test_qsa_layer_draft_steps_equal_decode_steps(start, kv_dtype):
     """MTP draft steps (one row, ``draft`` scratch) compute what decode steps
     compute (outputs, KV and compressed caches). They stage each index key
     and its group-start position in the draft scratch, which the next steps'
@@ -1291,10 +1362,10 @@ def test_qsa_layer_draft_steps_equal_decode_steps(start):
     ring_pages = max_pos // 64 + 1
     initial = {
         "k_cache": torch.randn((max_pos // page + 1) * page, 2, 256, generator=g)
-        .bfloat16()
+        .to(kv_dtype)
         .cuda(),
         "v_cache": torch.randn((max_pos // page + 1) * page, 2, 256, generator=g)
-        .bfloat16()
+        .to(kv_dtype)
         .cuda(),
         "compressed": (torch.randn(max_pos // 256 + 1, 64, 1, 128, generator=g) * 0.1)
         .bfloat16()
@@ -1345,7 +1416,7 @@ def test_qsa_layer_draft_steps_equal_decode_steps(start):
     for t in range(4):
         assert torch.equal(launch(decode, t, None), launch(drafted, t, draft)), t
         for name in ("k_cache", "v_cache", "compressed"):
-            assert torch.equal(decode[name], drafted[name]), (name, t)
+            assert _same(decode[name], drafted[name]), (name, t)
     assert torch.equal(drafted["raw_key"], initial["raw_key"])
     assert torch.equal(drafted["rope_position"], initial["rope_position"])
     for t in range(4):
@@ -1362,18 +1433,25 @@ def test_qsa_layer_draft_steps_equal_decode_steps(start):
 # mixer. The MXFP4 experts run in one case, whose live row is the third: it
 # completes the block, and the last row's index key is masked.
 @pytest.mark.parametrize(
-    ("accepted", "experts", "final"),
+    ("accepted", "experts", "final", "kv_dtype"),
     [
         *(
-            pytest.param(accepted, "bf16", final, id=f"{accepted}-bf16-{final}")
+            pytest.param(
+                accepted,
+                "bf16",
+                final,
+                torch.bfloat16,
+                id=f"{accepted}-bf16-{final}",
+            )
             for final in (False, True)
             for accepted in (1, 2, 3, 4)
         ),
-        pytest.param(3, "mxfp4", False, id="3-mxfp4-False"),
+        pytest.param(3, "mxfp4", False, torch.bfloat16, id="3-mxfp4-False"),
+        pytest.param(2, "bf16", True, torch.float8_e4m3fn, id="2-bf16-True-fp8"),
     ],
 )
 def test_qsa_layer_draft_first_step_writes_accepted_index_keys(
-    accepted, experts, final
+    accepted, experts, final, kv_dtype
 ):
     """The MTP draft's first step: a prefix launch over the verified rows as
     a chain, then the live row (the last accepted one, TokenSpeed's draft
@@ -1402,10 +1480,10 @@ def test_qsa_layer_draft_first_step_writes_accepted_index_keys(
     ring_pages = max_pos // 64 + 1
     initial = {
         "k_cache": torch.randn((max_pos // page + 1) * page, 2, 256, generator=g)
-        .bfloat16()
+        .to(kv_dtype)
         .cuda(),
         "v_cache": torch.randn((max_pos // page + 1) * page, 2, 256, generator=g)
-        .bfloat16()
+        .to(kv_dtype)
         .cuda(),
         "compressed": (torch.randn(max_pos // 256 + 1, 64, 1, 128, generator=g) * 0.1)
         .bfloat16()
@@ -1477,6 +1555,6 @@ def test_qsa_layer_draft_first_step_writes_accepted_index_keys(
         if t < accepted:
             launch(accepted_steps, t, 1, 200 + t, None)
     for name in ("k_cache", "v_cache"):
-        assert torch.equal(caught_up[name], every_step[name]), name
+        assert _same(caught_up[name], every_step[name]), name
     for name in ("raw_key", "rope_position", "compressed"):
         assert torch.equal(caught_up[name], accepted_steps[name]), name

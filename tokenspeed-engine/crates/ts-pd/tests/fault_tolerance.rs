@@ -199,12 +199,22 @@ fn decode_queue_wait_is_bounded_by_waiting_timeout() {
     let (mut mesh, group) = single_rank();
     let rid = "never-admitted";
     decode.register(rid, &pair.bootstrap).unwrap();
-    assert_eq!(
-        next_event(&mut decode, &mut mesh, &group),
-        PdEvent::Bootstrapped(rid.into())
-    );
-    let started = Instant::now();
+    // A delayed poll can observe bootstrap and the 200 ms timeout together.
+    // Preserve that batch instead of requiring one event per poll.
     let mut events = Vec::new();
+    let bootstrap_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        events.extend(decode.poll(&mut mesh, &group).unwrap());
+        if events.contains(&PdEvent::Bootstrapped(rid.into())) {
+            break;
+        }
+        assert!(
+            Instant::now() < bootstrap_deadline,
+            "no bootstrap event: {events:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let started = Instant::now();
     while started.elapsed() < Duration::from_millis(600) {
         events.extend(decode.poll(&mut mesh, &group).unwrap());
         thread::sleep(Duration::from_millis(5));

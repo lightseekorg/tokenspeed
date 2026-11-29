@@ -91,6 +91,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
 from tokenspeed.runtime.layers.dense.mxfp4 import Mxfp4LinearMethod
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
+from tokenspeed.runtime.layers.dense.w8a8_fp8 import W8A8Fp8LinearMethod
 from tokenspeed.runtime.models.monokernel import (
     NO_KERNEL,
     MonokernelLayer,
@@ -186,6 +187,41 @@ def _bf16_all(projections) -> list[torch.Tensor] | None:
     return None if any(w is None for w in weights) else weights
 
 
+def _fp8_channel(proj: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """``(E4M3 weight [N, K], FP32 scales [N])`` of a per-channel FP8 linear
+    (``W8A8Fp8LinearMethod`` of an FP8 checkpoint), else None. Its decode
+    rows run the FP8-weight GEMV with 16-bit activations, which the kernel
+    follows: the E4M3 values widen to BF16 and each FP32 sum scales once."""
+    if not isinstance(proj.quant_method, W8A8Fp8LinearMethod):
+        return None
+    scale = proj.weight_scale
+    if scale is None:
+        return None
+    # The method keeps the [K, N] view of a contiguous [N, K] weight.
+    weight = proj.weight.data.t()
+    if weight.dtype != torch.float8_e4m3fn or not weight.is_contiguous():
+        return None
+    scale = scale.data
+    if scale.dtype != torch.float32 or scale.numel() != weight.shape[0]:
+        return None
+    return weight, scale.reshape(-1)
+
+
+def _dense_all(projections) -> list | None:
+    """The kernel tensor of each projection (BF16 weight, or the FP8
+    ``(weight, scales)`` pair of :func:`_fp8_channel`) when each is one of
+    the two, else None."""
+    weights = []
+    for proj in projections:
+        weight = _bf16(proj)
+        if weight is None:
+            weight = _fp8_channel(proj)
+        if weight is None:
+            return None
+        weights.append(weight)
+    return weights
+
+
 def _mxfp4(proj: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor, str] | None:
     """``(weight, scale, layout)`` of an MXFP4 projection (MXFP4 weights and
     activations), else None."""
@@ -201,7 +237,11 @@ def _mxfp4(proj: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor, str] | No
 NOT_SHARED_MOE = "not a sparse MoE with a shared expert"
 ATTENTION_TP = "attention tensor parallelism"
 EXPERT_PARALLEL = "expert parallelism"
-NOT_BF16 = "an attention, GDN or PLE projection is not BF16"
+NOT_DENSE = (
+    "an attention or GDN projection is neither BF16 nor per-channel FP8 "
+    "(W8A8Fp8LinearMethod)"
+)
+NOT_BF16_PLE = "the PLE kv_proj is not BF16"
 NOT_MXFP4 = "the shared expert is not MXFP4 in one layout"
 NOT_BF16_SHARED = "the shared expert is not BF16"
 NOT_SUPPORTED_EXPERTS = (
@@ -381,8 +421,9 @@ class DeltaMonokernelLayer(_Qwen4ExpMonokernelLayer):
 
         * the conditions of :func:`_common_reasons`,
         * one fused ``in_proj_qkvzba``,
-        * BF16 GDN (and PLE) projections, as the Quark W4A4 checkpoint holds
-          them, and a shared expert in the routed experts' format.
+        * BF16 or per-channel FP8 GDN projections (the Quark W4A4 checkpoint
+          and its AttnFP8 variant), a BF16 PLE ``kv_proj``, and a shared
+          expert in the routed experts' format.
         """
         del final_mixer  # Always None: FOLDS_FINAL_MIXER is False.
         attn, mlp, ple = self.linear_attn, self.mlp, self.ple
@@ -391,14 +432,16 @@ class DeltaMonokernelLayer(_Qwen4ExpMonokernelLayer):
             reasons.append(NOT_SPLIT_IN_PROJ)
         if reasons:
             raise NoMonokernel(*reasons)
-        projections = [attn.in_proj_qkvzba, attn.out_proj]
-        if ple is not None:
-            projections.append(ple.kv_proj)
-        dense = _bf16_all(projections)
+        dense = _dense_all((attn.in_proj_qkvzba, attn.out_proj))
         if dense is None:
-            raise NoMonokernel(NOT_BF16)
+            raise NoMonokernel(NOT_DENSE)
+        ple_kv = None
+        if ple is not None:
+            ple_kv = _bf16(ple.kv_proj)
+            if ple_kv is None:
+                raise NoMonokernel(NOT_BF16_PLE)
         moe_tensors, tiled = _moe_tensors(mlp)
-        qkvzba, out, *ple_kv = dense
+        qkvzba, out = dense
         tensors = {
             "attn_mixer": _mixer(self.attn_hyper_connection),
             "qkvzba": qkvzba,
@@ -422,7 +465,7 @@ class DeltaMonokernelLayer(_Qwen4ExpMonokernelLayer):
             ):
                 raise NoMonokernel(NOT_PLE_TABLE)
             tensors["ple"] = {
-                "kv": ple_kv[0],
+                "kv": ple_kv,
                 "norm_key": ple.norm_key.gemma_weight,
                 "norm_query": ple.norm_query.gemma_weight,
                 "norm_conv": ple.norm_conv.gemma_weight,
@@ -524,9 +567,11 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
         * a QSA indexer,
         * the sigmoid output gate,
         * an FP32 rotary cache of 64 dims,
-        * BF16 attention and indexer projections, as the Quark W4A4 checkpoint
-          holds them, and a shared expert in the routed experts' format
-          (MXFP4 for the target's layers, BF16 for the MTP draft layer).
+        * BF16 or per-channel FP8 attention and indexer projections (the
+          Quark W4A4 checkpoint and its AttnFP8 variant; ``qkv_proj`` and
+          ``index_qk_proj`` in one format), and a shared expert in the routed
+          experts' format (MXFP4 for the target's layers; BF16 or MXFP4 for
+          the MTP draft layer).
         """
         mlp, indexer = self.mlp, self.indexer
         reasons = _common_reasons(self)
@@ -539,9 +584,9 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
             reasons.append(NOT_ROTARY)
         if reasons:
             raise NoMonokernel(*reasons)
-        dense = _bf16_all((self.qkv_proj, indexer.index_qk_proj, self.o_proj))
-        if dense is None:
-            raise NoMonokernel(NOT_BF16)
+        dense = _dense_all((self.qkv_proj, indexer.index_qk_proj, self.o_proj))
+        if dense is None or isinstance(dense[0], tuple) != isinstance(dense[1], tuple):
+            raise NoMonokernel(NOT_DENSE)
         moe_tensors, tiled = _moe_tensors(mlp)
         qkv, index_qk, out = dense
         tensors = {

@@ -1558,6 +1558,7 @@ pub struct KvTransferMetrics {
     request_size_bytes: Metric,
     timeouts: Metric,
     failures: Metric,
+    retirement_errors: Metric,
 }
 
 impl KvTransferMetrics {
@@ -1615,6 +1616,12 @@ impl KvTransferMetrics {
                 "KV transfers that timed out, by transfer stage.",
                 &["model_name", "app_key", "stage"],
             ),
+            retirement_errors: Metric::counter(
+                exporter,
+                "tokenspeed:transfer_retirement_errors",
+                "Failed deregistration attempts or periodic stalled-retirement reports, per rank.",
+                &["model_name", "app_key", "protocol", "stage", "rank"],
+            ),
             failures: Metric::counter(
                 exporter,
                 "tokenspeed:kv_transfer_failures",
@@ -1623,6 +1630,20 @@ impl KvTransferMetrics {
                 &names,
             ),
         }
+    }
+
+    /// One failed cleanup attempt or one throttled stall report, not a request count.
+    pub fn record_retirement_error(&self, protocol: &str, stage: &str, rank: i64) {
+        self.retirement_errors.inc(
+            &[
+                &self.labels[0],
+                &self.labels[1],
+                protocol,
+                stage,
+                &rank.to_string(),
+            ],
+            1.0,
+        );
     }
 
     /// One terminal handoff, emitted by the prefill replica's first member.
