@@ -952,7 +952,9 @@ class TestGDNStatePagingGPUTest:
                     assert torch.equal(slab[1], saved)
                     assert (slab[0].abs().max().item()) == (0.0)
 
-    @pytest.mark.parametrize("qkv_conv_override", [None, "triton"])
+    @pytest.mark.parametrize(
+        "qkv_conv_override", [None, "triton_causal_conv1d_prefill_qkv"]
+    )
     def test_prefill_conv_writing_qkv_matches_conv_then_split(
         self, monkeypatch, qkv_conv_override
     ):
