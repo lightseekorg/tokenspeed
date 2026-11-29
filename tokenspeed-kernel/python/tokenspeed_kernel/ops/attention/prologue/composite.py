@@ -283,7 +283,7 @@ def _rope_quantize(
 def composite_latent_store(
     latent: torch.Tensor, *, kv_lora_rank: int, cache: LatentKVCache, enable_pdl: bool
 ) -> None:
-    """Store rotated latent rows into a native latent cache.
+    """Store rotated latent rows into a native or packed MXFP8 latent cache.
 
     The composite prologue's own store step, for rows ``mla_prologue(cache=None)``
     rotated (and a caller may have gathered from other ranks since): the

@@ -51,11 +51,13 @@ def reference_rotate(x, table, positions, style):
 def reference_pack(x):
     width = x.shape[-1]
     groups = x.float().reshape(x.shape[0], width // 32, 32)
-    # A mathematical power-of-two ceiling, not the writer's bit encoding.
-    scale = torch.pow(
-        2.0, torch.ceil(torch.log2(groups.abs().amax(-1).clamp_min(1.0e-4) / 448.0))
-    )
-    codes = (torch.log2(scale) + 127).to(torch.uint8)
+    ratio = groups.abs().amax(-1).clamp_min(1.0e-4) * (1.0 / 448.0)
+    # frexp distinguishes exact powers of two from their next float32 value.
+    # log2 can round both to the same exponent before taking the ceiling.
+    fraction, exponent = torch.frexp(ratio)
+    exponent = exponent - (fraction == 0.5).to(exponent.dtype)
+    scale = torch.ldexp(torch.ones_like(ratio), exponent)
+    codes = (exponent + 127).to(torch.uint8)
     payload = (groups / scale[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn)
     size = ((width + width // 32 + 15) // 16) * 16
     packed = torch.zeros(x.shape[0], 1, size, dtype=torch.uint8, device=x.device)
@@ -161,6 +163,7 @@ def test_packed_store_graph_replay_and_token_count_no_compile():
     from tokenspeed_kernel.ops.kvcache._triton.mxfp8_latent import _store
     from utils import assert_no_triton_compile
 
+    torch.manual_seed(410)
     cache = torch.full((128, 1, 608), 0x5A, dtype=torch.uint8, device="cuda")
     latent = torch.randn(32, 576, dtype=torch.bfloat16, device="cuda")
     locations = torch.arange(32, dtype=torch.int64, device="cuda")
@@ -200,6 +203,7 @@ def test_packed_store_graph_replay_and_token_count_no_compile():
 def test_packed_store_writes_cache_past_int32_byte_offsets():
     """A real pool slot times its byte stride exceeds 2^31; int32 wrapping
     would overwrite the guard prefix instead of the final cache rows."""
+    torch.manual_seed(411)
     rank, rope, record, guard = 512, 64, 608, 2**31
     first_slot = (2**31 + record - 1) // record + 3
     capacity = first_slot + 3
