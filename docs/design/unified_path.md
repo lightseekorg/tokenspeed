@@ -1395,6 +1395,13 @@ where the clamp is the identity). What legitimately remains conditional on
 the drafter is the *draft model's existence* — draft backend refresh and the
 drafter loop itself — not the sampling or metadata shape of the target.
 
+### DFlash RoPE table extent
+
+DFlash draft forwards can index a full block beyond the accepted prefix,
+including when Prefill produces the initial candidates. For DeepSeek YaRN,
+`spec_rope_positions` sets the cache extent when the checkpoint covers the
+served context. The checkpoint still supplies the YaRN frequency parameters.
+
 ### Sampling positions are independent of the KV frontier
 
 `SamplingBatchInfo` borrows the accepted frontier (`valid_cache_lengths`)
