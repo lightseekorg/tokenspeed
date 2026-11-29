@@ -428,12 +428,16 @@ def test_gluon_qsa_block_topk_select_matches_reference(cols, topk) -> None:
     )
 
 
-def test_gluon_qsa_block_topk_select_matches_reference_in_large_batches() -> None:
-    # Large batches run the selection with fewer warps per row.
+@pytest.mark.parametrize("batch", [300, 1100])
+def test_gluon_qsa_block_topk_select_matches_reference_in_large_batches(
+    batch,
+) -> None:
+    # Batches from 256 rows read one score group per lane and iteration;
+    # from 1024 rows they also run fewer warps per row.
     generator = torch.Generator(device="cpu").manual_seed(11)
     cols = 9000
     rows = _selection_rows(cols, generator)
-    logits = rows.repeat(1100 // rows.shape[0] + 1, 1)[:1100].cuda()
+    logits = rows.repeat(batch // rows.shape[0] + 1, 1)[:batch].cuda()
     lengths = torch.randint(
         1, cols + 1, (logits.shape[0],), generator=generator, dtype=torch.int32
     ).cuda()
