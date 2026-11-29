@@ -979,13 +979,12 @@ class RowShardedEngramEmbedding(nn.Module):
         self.has_full_packed_table = (
             self.packed is not None and not self.needs_tp_reduce
         )
-        host_table = (
+        self.host_backed = (
             self.group.host if self.group is not None else host_alloc is not None
         )
         for param in (self.weight, self.scale):
             param.weight_loader = self.weight_loader
             param.engram_row_sharded = not shared_host
-            param.engram_host_table = host_table
             param.engram_row_start = self.row_start
             param.engram_row_end = self.row_end
         local_rows = self.row_end - self.row_start
