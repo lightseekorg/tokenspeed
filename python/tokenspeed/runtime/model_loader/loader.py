@@ -777,10 +777,9 @@ class DummyModelLoader(BaseModelLoader):
                 post_quant_warmup()
 
             # Post-processing can replace parameters (new layouts or dtypes);
-            # give those random values as well. This also overwrites the
-            # values a floating-point parameter's dummy initializer set, so a
-            # copy post-processing derived from such a parameter does not
-            # match it afterwards.
+            # give those random values as well. Parameters with custom dummy
+            # initializers keep their values, so post-processing copies and
+            # coupled quantized operands remain consistent.
             initialize_dummy_weights(model)
         return model.eval()
 
