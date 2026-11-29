@@ -35,7 +35,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import (
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (
     bf16_tiles,
-    mxfp4_scales,
     mxfp4_tiles,
     n32_scales,
 )
@@ -106,23 +105,6 @@ def pack_mixer(
     )
 
 
-def pack_dense(
-    weight: torch.Tensor, scale: torch.Tensor, k: int, tiled: bool
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """N16 tiles and ``k4`` scale dwords of an MXFP4 ``[N, K]`` projection.
-
-    Args:
-        weight: Packed E2M1 ``[N, K/2]``. When ``tiled``, it is already in N16
-            tile order (TokenSpeed's MFMA linear layout), and this function
-            uses it in place.
-        scale: UE8M0 ``[N, K/32]`` in checkpoint order.
-        k: K, a multiple of 128.
-        tiled: Whether ``weight`` is already in N16 tile order.
-    """
-    tiles = weight if tiled else mxfp4_tiles(weight, k)
-    return tiles, mxfp4_scales(scale, k)
-
-
 def alternate_gate_up(rows: torch.Tensor) -> torch.Tensor:
     """``[gate; up]`` rows (a weight, its N16 tiles or its scales) in the
     routed MoE banks' order: 16-row gate and up blocks alternate."""
@@ -185,7 +167,9 @@ def pack_moe(
         shared_gu, shared_dn: ``(weight, scale)`` of the shared expert's
             ``gate_up_proj`` (gate rows over up rows) and ``down_proj``
             (MXFP4, linear scales ``[N, K/32]``).
-        dense_tiled: See :func:`pack_dense`.
+        dense_tiled: Whether the shared expert's weights are already in N16
+            tile order (TokenSpeed's MFMA linear layout), so they are used in
+            place.
 
     Raises:
         ValueError: A tensor has an unexpected shape.
@@ -602,7 +586,6 @@ __all__ = [
     "QsaLayerWeights",
     "alternate_gate_up",
     "pack_delta_layer",
-    "pack_dense",
     "pack_mixer",
     "pack_moe",
     "pack_moe_bf16",

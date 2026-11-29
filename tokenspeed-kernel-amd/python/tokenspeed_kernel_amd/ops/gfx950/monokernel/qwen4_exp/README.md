@@ -266,9 +266,9 @@ dataclasses that the stages read (`DeltaLayerWeights`, `QsaLayerWeights`).
   GEMV's tile order (`bf16_tiles`): a wave loads 1 KiB of contiguous weights
   per instruction. The copies add about 6.7 GB per GPU. The regular path
   keeps its row-major weights for prefill.
-- MXFP4 dense projections in TokenSpeed's MFMA linear layout are already in
-  N16 tile order. `pack_dense` uses them in place and builds only the
-  `"k4"` scale dwords.
+- The shared expert's MXFP4 projections in TokenSpeed's MFMA linear layout
+  are already in N16 tile order. `pack_moe` uses them in place and builds
+  only their `"n32"` scale cells.
 - The routed MXFP4 experts are TokenSpeed's N16 MoE banks, read in place
   with their `"n32"` scales. BF16 experts (`pack_moe_bf16`) are read in
   place, row-major.
