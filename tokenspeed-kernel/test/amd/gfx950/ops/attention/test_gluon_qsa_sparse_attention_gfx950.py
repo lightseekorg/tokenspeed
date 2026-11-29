@@ -68,11 +68,16 @@ def _inputs(rows, num_heads, num_kv_heads, cache_dtype, seed=0):
     )
     # Invalid runs in the middle (as block top-k leaves them), scattered
     # invalid entries, a valid tail, a short row and a row without valid
+    # slots. The power-of-two head and the tail past it compact separately:
+    # with enough rows, row 1 has a hole in its tail and row 2 only tail
     # slots.
     selected[:, 900:1700] = -1
     selected[:, 7] = 0
     selected[:, 31] = -5
     selected[0, 20:] = -1
+    if rows > 3:
+        selected[1, 2049] = -1
+        selected[2, :2048] = -1
     selected[-1] = -1
     return q, k_cache, v_cache, selected.int()
 
@@ -113,7 +118,7 @@ def test_gluon_qsa_sparse_attention_matches_reference(
         k_scale=1.0 if cache_dtype == torch.float8_e4m3fn else None,
         v_scale=1.0 if cache_dtype == torch.float8_e4m3fn else None,
     )
-    check = [0, 1, rows // 2, rows - 2, rows - 1]
+    check = sorted({0, 1, 2, rows // 2, rows - 2, rows - 1})
     expected = _reference(q[check], k_cache, v_cache, selected[check], scale)
     torch.testing.assert_close(output[check], expected, atol=4e-3, rtol=1e-2)
     assert torch.all(output[-1] == 0)
@@ -147,6 +152,27 @@ def test_gluon_qsa_sparse_attention_reads_caches_beyond_2gib(cache_dtype) -> Non
     )
     expected = _reference(q, k_cache, v_cache, selected, scale)
     torch.testing.assert_close(output, expected, atol=4e-3, rtol=1e-2)
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_gluon_qsa_sparse_attention_rejects_unaligned_cache_rows(cache_dtype) -> None:
+    # K/V rows are gathered as 16-byte words.
+    q, k_cache, v_cache, selected = _inputs(3, 12, 1, cache_dtype)
+    unaligned = torch.empty((_SLOTS * 256 + 4,), dtype=cache_dtype, device="cuda")[
+        4:
+    ].view(_SLOTS, 1, 256)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        launch_gluon_qsa_sparse_attention_gfx950(
+            q,
+            unaligned,
+            v_cache,
+            selected,
+            scale=0.0625,
+            max_seqlen_q=None,
+            metadata_capacity_rows=None,
+            k_scale=None,
+            v_scale=None,
+        )
 
 
 def test_gluon_qsa_sparse_attention_does_not_recompile_per_batch() -> None:
