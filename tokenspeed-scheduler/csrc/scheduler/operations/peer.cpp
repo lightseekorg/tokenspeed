@@ -525,6 +525,18 @@ std::vector<PeerPageSlot> Scheduler::peerReusablePages(Request& request, std::in
 void Scheduler::preparePeer(Request& request) {
     auto* submitted = request.GetIf<fsm::Submitted>();
     if (submitted == nullptr || config_.role == Role::kD) return;
+    const bool storage_enabled = config_.peer_config->storage_min_fetch_tokens > 0;
+    if (!peer_frozen_targets_.empty() && (!request.PeerHolder().empty() || storage_enabled)) {
+        // A failed read still owns Device pages and may occupy the reader's
+        // transport workers. Do not add landings, including previously answered
+        // offers, until TargetRetired releases every frozen target. Normal local
+        // admission can use the remaining cache capacity (cache-concepts.md).
+        submitted->admission.peer_hit.reset();
+        submitted->admission.peer_prepared = true;
+        if (storage_enabled) submitted->admission.storage_prepared = true;
+        request.peer_local_reason = "reader_retirement_pending";
+        return;
+    }
     // A prompt its holder answered lands into Host before its admission; not
     // while frozen, so a flush or a weight update waits for no new landing.
     if (peer_host_landings_ && submitted->admission.peer_hit && forward_allowed_) {

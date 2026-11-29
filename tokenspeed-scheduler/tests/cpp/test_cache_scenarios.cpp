@@ -2923,8 +2923,17 @@ protected:
         cfg.cache_groups = {full, swa_sink};
         cfg.host_allocator.total_pages = 32;
         cfg.enable_l3_storage = true;
-        cfg.storage_config = StorageConfig{
-            16, 32, 31, 64, 32, 4, 100, 100, StoragePressure{16, 1048576, 1000}, StoragePressure{8, 524288, 500}};
+        cfg.storage_config = StorageConfig{/*restore_to_host=*/true,
+                                           16,
+                                           32,
+                                           31,
+                                           64,
+                                           32,
+                                           4,
+                                           100,
+                                           100,
+                                           StoragePressure{16, 1048576, 1000},
+                                           StoragePressure{8, 524288, 500}};
         return cfg;
     }
 
