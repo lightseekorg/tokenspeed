@@ -411,10 +411,8 @@ impl Shared {
                 .take(8)
                 .collect();
             if !stalled.is_empty() {
-                tracing::warn!(
-                    ?stalled,
-                    "EPD receive slots remain pinned awaiting write retirement"
-                );
+                self.transport
+                    .report_retirement_stall("epd_receive", &stalled);
                 state.last_warning = Some(now);
             }
         }
@@ -1017,5 +1015,103 @@ mod tests {
         // a no-op.
         state.record_key(99, 1, key("10.0.0.9:8998", 0, 0));
         assert!(!state.rooms.contains_key(&99));
+    }
+
+    #[test]
+    fn stalled_epd_retirement_reports_errors_with_throttling_and_no_reclamation() {
+        use crate::tests_support::NativeLibrary;
+        use std::{io::Read, os::unix::net::UnixStream};
+
+        let library = NativeLibrary::new();
+        let (incoming, _messages) = mpsc::channel();
+        let transport = Transport::start(
+            &PeerConfig {
+                library: library.path().to_owned(),
+                local_ip: "127.0.0.1".to_owned(),
+                protocol: "ascend_direct".to_owned(),
+                ib_device: String::new(),
+                regions: Vec::new(),
+                engine_rank: 2,
+                metrics: Some(library.retirement_metrics()),
+            },
+            incoming,
+        )
+        .unwrap();
+        let (incoming, _statuses) = mpsc::channel();
+        let shared = Shared {
+            receiver_id: "receiver".to_owned(),
+            transport,
+            sockets: net::Sockets::start("127.0.0.1", incoming).unwrap(),
+            tp_size: 4,
+            tp_rank: 2,
+            state: Mutex::new(State::default()),
+        };
+        let since = Instant::now() - crate::control::DRAIN_STALL;
+        shared.state().retiring.insert(
+            1,
+            Retiring {
+                info: TransferInfo {
+                    room: 42,
+                    receiver_id: "receiver".to_owned(),
+                    generation: 1,
+                    endpoint: "127.0.0.1".to_owned(),
+                    port: shared.sockets.port(),
+                    session_id: "session".to_owned(),
+                    embedding_ptr: 4096,
+                    deepstack_ptr: 0,
+                    rows: 1,
+                    hidden: 1,
+                    dtype: "torch.uint8".to_owned(),
+                    has_deepstack: false,
+                    fanout: 1,
+                    row_start: 0,
+                    span: 1,
+                },
+                target: ("127.0.0.1".to_owned(), shared.sockets.port()),
+                rank: 1,
+                slot: Some(0),
+                since,
+                last_sent: None,
+            },
+        );
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            shared.retry_cancellations();
+            shared.retry_cancellations();
+            assert_eq!(library.retirement_samples()[0]["value"], 1.0);
+            shared.state().last_warning = Some(since);
+            shared.retry_cancellations();
+        });
+        let samples = library.retirement_samples();
+        assert_eq!(
+            samples,
+            vec![serde_json::json!({"value": 2.0, "labels": {
+                "model_name": "model", "app_key": "app", "protocol": "ascend_direct",
+                "stage": "epd_receive", "rank": "2"
+            }})]
+        );
+        // A report never stands in for the expected writer's retirement ACK.
+        let info = shared.state().retiring[&1].info.clone();
+        shared.apply(&Reply::new(&info, 1, None).to_frames());
+        assert_eq!(shared.state().retired, vec![0]);
+        assert!(shared.state().retiring.is_empty());
+        shared.state().last_warning = Some(since);
+        shared.retry_cancellations();
+        assert_eq!(library.retirement_samples(), samples);
+        let mut log = String::new();
+        reader.read_to_string(&mut log).unwrap();
+        assert_eq!(
+            log.matches("event=ts_transfer_retirement_stalled").count(),
+            2
+        );
+        assert!(
+            log.contains("ERROR") && log.contains("ascend_direct") && log.contains("epd_receive")
+        );
+        assert!(log.contains("42") && log.contains("memory remains pinned"));
     }
 }

@@ -78,6 +78,34 @@ impl NativeLibrary {
         &self.path
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn retirement_metrics(&self) -> std::sync::Arc<ts_metrics::KvTransferMetrics> {
+        let directory = self.directory.join("metrics");
+        std::fs::create_dir_all(&directory).unwrap();
+        let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+            prometheus_dir: Some(directory),
+            relay_endpoint: None,
+        })
+        .unwrap();
+        std::sync::Arc::new(ts_metrics::KvTransferMetrics::new(
+            &exporter, "model", "app",
+        ))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn retirement_samples(&self) -> Vec<serde_json::Value> {
+        let output = Command::new("python3")
+            .env("PROMETHEUS_MULTIPROC_DIR", self.directory.join("metrics"))
+            .args(["-c", "import json; from prometheus_client import CollectorRegistry, multiprocess; r=CollectorRegistry(); multiprocess.MultiProcessCollector(r); print(json.dumps([{'value': s.value, 'labels': s.labels} for m in r.collect() for s in m.samples if s.name == 'tokenspeed:transfer_retirement_errors_total']))"])
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
     /// Hold native writes before they inspect or copy registered memory.
     /// Dropping this library fails held writes without copying after a panic.
     #[allow(dead_code)] // Shared by lifecycle tests that do not all hold native writes.
@@ -181,7 +209,7 @@ int ts_mooncake_abi_version(void) { return 1; }
 
 void *ts_mooncake_create(const char *host, const char *metadata,
                         const char *protocol, const char *devices) {
-    if (strcmp(protocol, "rdma") != 0) return NULL;
+    if (strcmp(protocol, "rdma") != 0 && strcmp(protocol, "ascend_direct") != 0) return NULL;
     pthread_mutex_lock(&mutex);
     Engine *engine = NULL;
     for (int slot = 0; slot < ENGINES; ++slot) {
