@@ -43,8 +43,9 @@ eval:
   install:
     - python3 -m uv venv --seed --clear /tmp/evalscope-perf && python3 -m uv pip install --python /tmp/evalscope-perf/bin/python 'evalscope[perf]'
   # AIME25 has 30 problems (1 problem = 0.0333). M3 centers on 27/30 = 0.90
-  # under temp-1.0 sampling and jitters ~26-29/30 run-to-run. The 0.86 floor
-  # below sits just under the observed 26/30 = 0.8667 minimum.
+  # under temp-1.0 sampling and jitters ~25-29/30 run-to-run; 25/30 = 0.8333
+  # shows up in about one run in eight. The 0.83 floor below admits it and
+  # still fails 24/30 = 0.80.
   command: >-
     HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
     /tmp/evalscope-perf/bin/evalscope eval
@@ -59,4 +60,4 @@ eval:
     --generation-config '{"do_sample":true,"temperature":1.0,"top_p":0.95,"max_tokens":163840,"timeout":1800}'
 report:
   github_step_summary: true
-score_threshold: 0.86
+score_threshold: 0.83
