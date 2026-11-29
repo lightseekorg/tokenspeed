@@ -895,6 +895,18 @@ TEST_F(ChunkStateCheckpointSuite, RejectsConfigurationsItCannotServe) {
                   [](const CacheGroupConfig& group) { return group.attn_kind == AttnKind::kState; });
     full_only.state_checkpoint_in_forward = false;
     EXPECT_THROW(full_only.Validate(), std::invalid_argument);
+    // Aligned State groups shape chunks themselves: the same config is valid
+    // without the interval and refused with it.
+    SchedulerConfig aligned = WithHostPackingFromDevice(MakeConfig());
+    for (CacheGroupConfig& group : aligned.cache_groups) {
+        if (group.attn_kind == AttnKind::kState) {
+            group.checkpoint_granularity = 2 * kP;
+        }
+    }
+    aligned.state_checkpoint_chunk_interval = 0;
+    EXPECT_NO_THROW(aligned.Validate());
+    aligned.state_checkpoint_chunk_interval = interval_;
+    EXPECT_THROW(aligned.Validate(), std::invalid_argument);
 }
 
 class RetainedCheckpointRetrySuite : public StateCheckpointInForwardSuite {
