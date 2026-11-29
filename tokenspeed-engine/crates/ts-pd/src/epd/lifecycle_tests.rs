@@ -493,6 +493,8 @@ fn delayed_destinations_and_cancellations_cannot_revive_a_retired_lease() {
     wait(|| sender.shared.state().rooms[&13].concluded);
     assert_eq!(sender.concluded(), vec![13]);
     prefill.release(&[0]);
+    // Replays must be fenced before a fresh destination arrives too.
+    sender.shared.handle(&old.to_frames(), &sender.queues);
     prefill.stage("new", &[item(&server, 13)]);
     assert!(sender.begin(13));
     let new = publish(&mut prefill, &sender, 13);
@@ -849,4 +851,213 @@ fn prefill_tp_row_shards_retire_before_reuse() {
 #[test]
 fn equal_encoder_and_prefill_tp_retire_before_reuse() {
     parallel_cancellation(2, 2, true, 7);
+}
+
+#[test]
+fn empty_shard_without_ack_must_not_hold_memory_drain() {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let server = BootstrapServer::start(0, Registry::Addresses).unwrap();
+    let mut encoder0 = Sender::start(SenderConfig {
+        peer: peer(&library, vec![(source.as_ptr() as usize, source.len())]),
+        bootstrap_url: format!("http://127.0.0.1:{}/route", server.port()),
+        tp_size: 2,
+        bootstrap_timeout: Duration::from_secs(60),
+        transfer_workers: 1,
+    })
+    .unwrap();
+    // Encoder rank 1 loses contact: its network boundary never returns a
+    // completion or cancellation reply, but records the actual control frames.
+    let (incoming, messages) = mpsc::channel();
+    let absent = crate::Sockets::start("127.0.0.1", incoming).unwrap();
+    http::put_json(
+        &format!("http://127.0.0.1:{}/route", server.port()),
+        &json!({"role": "Prefill", "world_size": 2, "dp_size": 1,
+            "rank_ip": "127.0.0.1", "rank_port": absent.port(), "engine_rank": 1}),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let pool0 = vec![0x5a; BYTES];
+    let pool1 = vec![0x5a; BYTES];
+    let mut rank0 = receiver_rank(&library, &pool0, Duration::from_secs(60), 2, 0, true);
+    let mut rank1 = receiver_rank(&library, &pool1, Duration::from_secs(60), 2, 1, true);
+    let image = EmbeddingItem {
+        rows: 1,
+        ..item(&server, 60)
+    };
+    assert!(encoder0.begin(60));
+    rank0.stage("one-row", std::slice::from_ref(&image));
+    rank1.stage("one-row", &[image]);
+    publish(&mut rank0, &encoder0, 60);
+    let mut empty = None;
+    wait(|| {
+        rank1.poll();
+        while let Ok(frames) = messages.try_recv() {
+            if let Ok(info) = TransferInfo::from_frames(&frames) {
+                empty = Some(info);
+            }
+        }
+        empty.is_some()
+    });
+    let empty = empty.unwrap();
+    assert_eq!((empty.row_start, empty.rows, empty.span), (1, 0, 1));
+    encoder0.send(EmbeddingChunk {
+        rows: 1,
+        nbytes: 1,
+        ..chunk(&source, 60)
+    });
+    wait(|| rank0.poll() == vec![2]);
+    assert_eq!(pool0[0], source[0]);
+    // Replica cancellation/failure settles both ranks even though rank 0's
+    // native copy finished. Neither rank has a local embedding copy pending.
+    assert!(rank0.settle(&[0]).is_empty());
+    assert!(rank1.settle(&[0]).is_empty());
+    assert!(!rank0.awaiting_release());
+    for _ in 0..2 {
+        let frames = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(TransferInfo::is_cancel(&frames));
+        assert_eq!(TransferInfo::from_frames(&frames[1..]).unwrap(), empty);
+        rank1.release(&[]);
+        assert!(rank1.poll().is_empty());
+    }
+    assert!(pool1.iter().all(|&byte| byte == 0x5a));
+    assert!(
+        !rank1.awaiting_release(),
+        "a slotless lease blocked the memory-drain gate"
+    );
+}
+
+#[test]
+fn replayed_empty_shards_cannot_fail_the_next_room_generation() {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let server = BootstrapServer::start(0, Registry::Addresses).unwrap();
+    let mut config = peer(&library, vec![(source.as_ptr() as usize, source.len())]);
+    config.engine_rank = 1;
+    let mut encoder = Sender::start(SenderConfig {
+        peer: config,
+        bootstrap_url: format!("http://127.0.0.1:{}/route", server.port()),
+        tp_size: 2,
+        bootstrap_timeout: Duration::from_secs(60),
+        transfer_workers: 1,
+    })
+    .unwrap();
+    let pool = vec![0x5a; BYTES];
+    let mut prefill = receiver_rank(&library, &pool, Duration::from_secs(60), 2, 1, true);
+    let image = EmbeddingItem {
+        rows: 1,
+        ..item(&server, 61)
+    };
+    let payload = || EmbeddingChunk {
+        rows: 1,
+        nbytes: 1,
+        ..chunk(&source, 61)
+    };
+    // A zero-row destination completes without ever entering the native write.
+    library.block_writes();
+    prefill.stage("old", std::slice::from_ref(&image));
+    assert!(encoder.begin(61));
+    let old = publish(&mut prefill, &encoder, 61);
+    assert_eq!(old.rows, 0);
+    encoder.send(payload());
+    wait(|| prefill.poll() == vec![2]);
+    let landed = prefill.settle(&[2]);
+    assert_eq!(landed[0].items[0].slot, None);
+    wait(|| encoder.shared.state().rooms[&61].concluded);
+    assert_eq!(encoder.concluded(), vec![61]);
+    assert!(!prefill.awaiting_release());
+    // Replay before the fresh destination can establish the new generation.
+    encoder.shared.handle(&old.to_frames(), &encoder.queues);
+    prefill.stage("new", &[image]);
+    assert!(encoder.begin(61));
+    encoder.send(payload());
+    let mut observed = 1;
+    wait(|| {
+        observed = prefill.poll()[0];
+        observed != 1
+    });
+    assert_eq!(
+        observed, 2,
+        "old empty destination poisoned the new room generation"
+    );
+    assert_eq!(prefill.settle(&[2])[0].items[0].slot, None);
+    wait(|| encoder.concluded() == vec![61]);
+    assert!(!prefill.awaiting_release());
+}
+
+#[test]
+fn empty_shard_retirement_does_not_fence_other_rooms_or_physical_slots() {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let server = BootstrapServer::start(0, Registry::Addresses).unwrap();
+    let mut config = peer(&library, vec![(source.as_ptr() as usize, source.len())]);
+    config.engine_rank = 1;
+    let mut encoder = Sender::start(SenderConfig {
+        peer: config,
+        bootstrap_url: format!("http://127.0.0.1:{}/route", server.port()),
+        tp_size: 2,
+        bootstrap_timeout: Duration::from_secs(60),
+        transfer_workers: 1,
+    })
+    .unwrap();
+    let pool = vec![0x5a; BYTES];
+    let mut prefill = receiver_rank(&library, &pool, Duration::from_secs(60), 2, 1, true);
+    let mut infos = Vec::new();
+    for (rid, room, rows) in [
+        ("nonempty", 62, 2),
+        ("pending-empty", 63, 1),
+        ("done-empty", 64, 1),
+    ] {
+        prefill.stage(
+            rid,
+            &[EmbeddingItem {
+                rows,
+                ..item(&server, room)
+            }],
+        );
+        assert!(encoder.begin(room));
+        infos.push(publish(&mut prefill, &encoder, room));
+    }
+    assert!(infos
+        .iter()
+        .all(|info| info.embedding_ptr == pool.as_ptr() as u64));
+    assert_eq!(
+        infos.iter().map(|info| info.rows).collect::<Vec<_>>(),
+        [1, 0, 0]
+    );
+    encoder.send(EmbeddingChunk {
+        rows: 1,
+        nbytes: 1,
+        ..chunk(&source, 64)
+    });
+    wait(|| prefill.poll() == vec![1, 1, 2]);
+    assert_eq!(prefill.settle(&[1, 1, 2])[0].items[0].slot, None);
+    wait(|| encoder.concluded() == vec![64]);
+
+    // A newer empty generation must not invalidate either older pending
+    // destination: its placeholder aliases both, but owns neither one.
+    for info in &infos[..2] {
+        encoder.shared.handle(&info.to_frames(), &encoder.queues);
+    }
+    for (room, rows) in [(62, 2), (63, 1)] {
+        encoder.send(EmbeddingChunk {
+            rows,
+            nbytes: rows as u64,
+            ..chunk(&source, room)
+        });
+    }
+    wait(|| {
+        let codes = prefill.poll();
+        assert!(
+            !codes.contains(&0),
+            "unrelated retirement failed a pending lease: {codes:?}"
+        );
+        codes == vec![2, 2]
+    });
+    let landed = prefill.settle(&[2, 2]);
+    assert_eq!(landed[0].items[0].slot, Some(0));
+    assert_eq!(landed[1].items[0].slot, None);
+    assert_eq!(pool[0], source[1]);
+    prefill.release(&[0]);
+    assert!(!prefill.awaiting_release());
 }

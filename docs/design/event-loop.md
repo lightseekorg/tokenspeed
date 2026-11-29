@@ -429,13 +429,17 @@ launch order. `epd_released`, a completion query, reports the slots whose
 copies finished, so the receiver leases them again.
 
 A failed embedding receive retains its published slots until the expected encode
-rank confirms that its writes retired. Cancellation retries continue without
-staged requests; elapsed time never releases a slot. Queued and executing writes
-own their retirement through RAII. Each fanout destination retires independently;
-unknown native-write outcomes pin only those destinations and the shared source,
-blocking memory release until the transport can be torn down safely.
+rank confirms that its writes retired. Empty shards hold no receive memory:
+their cancellation retries do not block memory drain. Cancellation retries
+continue without staged requests; elapsed time never releases a slot. Queued and
+executing writes own their retirement through RAII. Fanout destinations retire
+independently; unknown native-write outcomes pin those destinations and the shared
+source, blocking memory release until the transport can be torn down safely.
 Replies must match the receiver incarnation, room, lease generation and encode
 rank; retired generations and failed rooms cannot be revived by delayed messages.
+Empty-lease replay fences use the receiver incarnation and room, independently
+of physical slots. They remain until sender teardown, since messages have no
+bounded lifetime; their metadata grows with the number of distinct empty rooms.
 
 Duplicate rooms and conflicting destinations cannot replace existing ownership.
 Encode completion is consumed before its source admission is reused; successful

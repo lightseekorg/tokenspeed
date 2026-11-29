@@ -142,6 +142,7 @@ struct Retiring {
     info: TransferInfo,
     target: (String, u16),
     rank: i64,
+    /// Empty shards still retry cancellation but hold no receive memory.
     slot: Option<usize>,
     since: Instant,
     last_sent: Option<Instant>,
@@ -406,7 +407,9 @@ impl Shared {
             let stalled: Vec<_> = state
                 .retiring
                 .values()
-                .filter(|lease| now - lease.since >= crate::control::DRAIN_STALL)
+                .filter(|lease| {
+                    lease.slot.is_some() && now - lease.since >= crate::control::DRAIN_STALL
+                })
                 .map(|lease| (lease.info.room, lease.info.generation))
                 .take(8)
                 .collect();
@@ -913,7 +916,9 @@ impl EmbeddingReceiver for Receiver {
 
     fn awaiting_release(&self) -> bool {
         let state = self.shared.state();
-        !self.awaiting.is_empty() || !state.retiring.is_empty() || !state.retired.is_empty()
+        !self.awaiting.is_empty()
+            || state.retiring.values().any(|lease| lease.slot.is_some())
+            || !state.retired.is_empty()
     }
 }
 
@@ -1074,6 +1079,24 @@ mod tests {
                 last_sent: None,
             },
         );
+        let empty = TransferInfo {
+            room: 43,
+            generation: 2,
+            rows: 0,
+            row_start: 1,
+            ..shared.state().retiring[&1].info.clone()
+        };
+        shared.state().retiring.insert(
+            2,
+            Retiring {
+                info: empty,
+                target: ("127.0.0.1".to_owned(), shared.sockets.port()),
+                rank: 1,
+                slot: None,
+                since,
+                last_sent: None,
+            },
+        );
         let (writer, mut reader) = UnixStream::pair().unwrap();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
@@ -1099,7 +1122,10 @@ mod tests {
         let info = shared.state().retiring[&1].info.clone();
         shared.apply(&Reply::new(&info, 1, None).to_frames());
         assert_eq!(shared.state().retired, vec![0]);
-        assert!(shared.state().retiring.is_empty());
+        // The slotless cancellation still retries but cannot report pinned
+        // memory after the sole physical receive slot retired.
+        assert_eq!(shared.state().retiring.len(), 1);
+        assert!(shared.state().retiring[&2].last_sent.is_some());
         shared.state().last_warning = Some(since);
         shared.retry_cancellations();
         assert_eq!(library.retirement_samples(), samples);
@@ -1113,5 +1139,6 @@ mod tests {
             log.contains("ERROR") && log.contains("ascend_direct") && log.contains("epd_receive")
         );
         assert!(log.contains("42") && log.contains("memory remains pinned"));
+        assert!(!log.contains("43"));
     }
 }

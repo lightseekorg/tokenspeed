@@ -223,35 +223,50 @@ impl Room {
     }
 }
 
+/// Empty destinations have no physical slot: their placeholder pointer may
+/// alias a live slot or another empty room with an older pending generation.
+#[derive(Hash, PartialEq, Eq)]
+enum RetirementTarget {
+    Slot(u64),
+    EmptyRoom(u64),
+}
+
+impl From<&TransferInfo> for RetirementTarget {
+    fn from(info: &TransferInfo) -> Self {
+        if info.rows > 0 {
+            Self::Slot(info.embedding_ptr)
+        } else {
+            Self::EmptyRoom(info.room)
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     rooms: HashMap<u64, Room>,
     /// Failed rooms cannot be revived by delayed encode requests. No TTL
     /// establishes that those requests have disappeared.
     tombstones: HashSet<u64>,
-    /// Highest retired lease per receiver incarnation and physical slot.
-    /// Unlike room tombstones, normal success grows this only with pool size.
-    retired: HashMap<(String, u64), u64>,
+    /// Highest retired lease per receiver incarnation and target. Physical
+    /// slots bound their own records; empty rooms retain one record each
+    /// until sender teardown because control messages have no lifetime bound.
+    retired: HashMap<(String, RetirementTarget), u64>,
     concluded: Vec<u64>,
 }
 
 impl State {
     fn retired(&self, info: &TransferInfo) -> bool {
-        info.rows > 0
-            && self
-                .retired
-                .get(&(info.receiver_id.clone(), info.embedding_ptr))
-                .is_some_and(|generation| *generation >= info.generation)
+        self.retired
+            .get(&(info.receiver_id.clone(), RetirementTarget::from(info)))
+            .is_some_and(|generation| *generation >= info.generation)
     }
 
     fn retire(&mut self, info: &TransferInfo) {
-        if info.rows > 0 {
-            let generation = self
-                .retired
-                .entry((info.receiver_id.clone(), info.embedding_ptr))
-                .or_default();
-            *generation = (*generation).max(info.generation);
-        }
+        let generation = self
+            .retired
+            .entry((info.receiver_id.clone(), RetirementTarget::from(info)))
+            .or_default();
+        *generation = (*generation).max(info.generation);
     }
 
     fn conclude(&mut self, room: u64) {
