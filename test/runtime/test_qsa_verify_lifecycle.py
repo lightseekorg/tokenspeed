@@ -65,7 +65,7 @@ def _runner(
     has_drafter: bool,
     consumers: tuple[str, ...],
     fail_forward: bool,
-    packed_query_tokens: int | None = None,
+    packed_query_indptr: tuple[int, ...] | None = None,
 ):
     events = []
     commits = {"recurrent": [], "ple": [], "qsa": []}
@@ -141,9 +141,14 @@ def _runner(
         drafter.spec_num_tokens = 4
         drafter.decode_overlap = None
         drafter.attn_backend = draft_backend
-        if packed_query_tokens is not None:
+        if packed_query_indptr is not None:
             drafter.prepare_decode_graph_token_layout = lambda ctx, **kwargs: (
-                packed_query_tokens
+                packed_query_indptr[-1]
+            )
+            drafter.mark_packed_verify_rows = lambda mask, *, bs: torch.lt(
+                torch.arange(mask.numel(), device=mask.device),
+                packed_query_indptr[bs],
+                out=mask,
             )
         wrapper.drafter = drafter
     wrapper.max_tokens_per_req = 4
@@ -333,7 +338,7 @@ def test_packed_replay_does_not_apply_uniform_request_count_mask(fail_forward):
         has_drafter=True,
         consumers=(),
         fail_forward=fail_forward,
-        packed_query_tokens=6,
+        packed_query_indptr=(0, 4, 6),
     )
     live_requests = torch.ones(2, dtype=torch.int32)
     wrapper._mega_moe_live_requests = live_requests
