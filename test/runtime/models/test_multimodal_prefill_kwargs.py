@@ -42,6 +42,7 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.models.minimax_m3 import (
     MiniMaxM3SparseForConditionalGeneration,
 )
@@ -84,9 +85,8 @@ class _MultimodalContext:
 
 
 def _forward_ctx(*, decode: bool) -> SimpleNamespace:
-    return SimpleNamespace(
-        forward_mode=SimpleNamespace(is_decode_or_idle=lambda: decode)
-    )
+    mode = ForwardMode.DECODE if decode else ForwardMode.EXTEND
+    return SimpleNamespace(forward_mode=mode)
 
 
 def _model(model_cls, embedder_attr: str, embedder: _Embedder | None):
@@ -137,6 +137,7 @@ def test_decode_keeps_supplied_embeddings(model_cls, embedder_attr):
 @pytest.mark.parametrize(
     ("model_cls", "embedder_attr", "message"),
     [
+        (Qwen3_5ForConditionalGeneration, "vision_embedder", "disabled"),
         (Qwen3OmniMoeForConditionalGeneration, "multimodal_embedder", "disabled"),
         (MiniMaxM3SparseForConditionalGeneration, "multimodal_embedder", "only"),
     ],

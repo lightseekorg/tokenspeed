@@ -1537,6 +1537,11 @@ class Qwen3_5ForConditionalGeneration(BaseCausalLM):
             or ctx.forward_mode.is_decode_or_idle()
         ):
             return model_kwargs
+        if self.vision_embedder is None:
+            raise RuntimeError(
+                "Qwen3.5 received image or video input while its vision encoder "
+                "is disabled."
+            )
         input_embeds, embed_kwargs = self.vision_embedder.apply(
             input_ids=input_ids,
             text_embedding=self.model.get_input_embeddings(),
