@@ -250,7 +250,8 @@ pub trait EmbeddingReceiver {
     /// The data plane copied these slots' rows out: they take new receives.
     fn release(&mut self, slots: &[usize]);
 
-    /// Whether a landed slot still waits for its rows to be copied out.
+    /// Whether a slot awaits its local copy or remote write retirement.
+    /// Such slots also prevent a memory release, even after request failure.
     fn awaiting_release(&self) -> bool;
 }
 

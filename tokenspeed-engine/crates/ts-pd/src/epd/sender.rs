@@ -31,7 +31,7 @@
 //! concluded, whose slots it then reuses.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex, MutexGuard,
@@ -43,7 +43,7 @@ use std::{
 use bytes::Bytes;
 use serde_json::json;
 
-use super::{is_registration, status_frames, TransferInfo};
+use super::{is_registration, Reply, TransferInfo};
 use crate::{
     control::{EmbeddingChunk, EmbeddingSender},
     http,
@@ -162,24 +162,37 @@ pub fn validate_fanout(infos: &[TransferInfo], chunk: &EmbeddingChunk) -> Option
     None
 }
 
-/// A room ready to write: its rows and every prefill rank's request.
-type Ready = (EmbeddingChunk, Vec<TransferInfo>);
+/// A queued job owns the room's write lifetime, including unwinding and a
+/// stopped queue. A native error or panic cannot prove remote DMA retirement.
+struct Ready {
+    shared: Arc<Shared>,
+    chunk: EmbeddingChunk,
+    infos: Vec<TransferInfo>,
+    safe: bool,
+    outcome: Result<(), String>,
+    started: Instant,
+}
 
-/// One room as the sender tracks it.
+impl Drop for Ready {
+    fn drop(&mut self) {
+        self.shared.complete(self);
+    }
+}
+
 #[derive(Debug)]
 struct Room {
-    /// The prefill ranks' requests, by transfer session.
     infos: HashMap<String, TransferInfo>,
-    /// When the room appeared: an orphan's (requests without a request)
-    /// expiry counts from here.
     since: Instant,
-    /// The scheduling loop named it: its request arrived.
     begun: bool,
-    /// Its chunk, handed over and waiting for the rest of the fanout, and
-    /// how long it may wait.
+    /// Encoding still owns its admission; cancellation must wait for its
+    /// handoff before reporting the source slot reclaimable.
+    input_pending: bool,
     parked: Option<(EmbeddingChunk, Instant)>,
-    /// A worker writes it.
     sending: bool,
+    cancelled: bool,
+    uncertain: bool,
+    concluded: bool,
+    cancellation_replies: Vec<TransferInfo>,
 }
 
 impl Room {
@@ -188,28 +201,69 @@ impl Room {
             infos: HashMap::new(),
             since: now,
             begun: false,
+            input_pending: false,
             parked: None,
             sending: false,
+            cancelled: false,
+            uncertain: false,
+            concluded: false,
+            cancellation_replies: Vec::new(),
         }
     }
 
-    /// Every prefill rank of the block asked.
     fn complete(&self) -> bool {
         self.infos
             .values()
-            .map(|info| info.fanout)
-            .max()
-            .is_some_and(|fanout| self.infos.len() as i64 >= fanout)
+            .next()
+            .is_some_and(|info| self.infos.len() as i64 == info.fanout)
     }
 }
 
 #[derive(Default)]
 struct State {
     rooms: HashMap<u64, Room>,
-    /// Failed rooms and until when a late request gets the failure at once.
-    tombstones: HashMap<u64, Instant>,
-    /// Rooms that concluded since the scheduling loop last asked.
+    /// Failed rooms cannot be revived by delayed encode requests. No TTL
+    /// establishes that those requests have disappeared.
+    tombstones: HashSet<u64>,
+    /// Highest retired lease per receiver incarnation and physical slot.
+    /// Unlike room tombstones, normal success grows this only with pool size.
+    retired: HashMap<(String, u64), u64>,
     concluded: Vec<u64>,
+}
+
+impl State {
+    fn retired(&self, info: &TransferInfo) -> bool {
+        info.rows > 0
+            && self
+                .retired
+                .get(&(info.receiver_id.clone(), info.embedding_ptr))
+                .is_some_and(|generation| *generation >= info.generation)
+    }
+
+    fn retire(&mut self, info: &TransferInfo) {
+        if info.rows > 0 {
+            let generation = self
+                .retired
+                .entry((info.receiver_id.clone(), info.embedding_ptr))
+                .or_default();
+            *generation = (*generation).max(info.generation);
+        }
+    }
+
+    fn conclude(&mut self, room: u64) {
+        let Some(entry) = self.rooms.get_mut(&room) else {
+            return;
+        };
+        if entry.begun
+            && !entry.input_pending
+            && !entry.sending
+            && !entry.uncertain
+            && !entry.concluded
+        {
+            entry.concluded = true;
+            self.concluded.push(room);
+        }
+    }
 }
 
 struct Shared {
@@ -222,18 +276,17 @@ struct Shared {
 
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().expect("the EPD sender lock is poisoned")
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    fn push(&self, info: &TransferInfo, status: TransferPoll) {
+    fn reply(&self, info: &TransferInfo, status: Option<TransferPoll>) {
         let _ = self.transport.sockets.send_coalesced(
             &info.endpoint,
             info.port,
-            status_frames(info.room, status, self.engine_rank),
+            Reply::new(info, self.engine_rank, status).to_frames(),
         );
     }
 
-    /// Conclude `room` failed, telling every prefill rank that asked.
     fn fail(
         &self,
         state: &mut State,
@@ -242,43 +295,76 @@ impl Shared {
         transfer_failure: bool,
         timeout: bool,
     ) {
-        let entry = state.rooms.remove(&room);
         tracing::error!(room, reason, "EPD embedding send failed");
-        if let Some(entry) = &entry {
-            for info in entry.infos.values() {
-                self.push(info, TransferPoll::Failed);
-            }
-        }
-        state
-            .tombstones
-            .insert(room, Instant::now() + self.bootstrap_timeout);
-        if entry.as_ref().is_some_and(|entry| entry.begun) {
-            if transfer_failure {
+        state.tombstones.insert(room);
+        if let Some(entry) = state.rooms.get_mut(&room) {
+            if transfer_failure && !entry.cancelled {
                 if let Some(metrics) = &self.metrics {
                     metrics.failed(timeout);
                 }
             }
-            state.concluded.push(room);
+            entry.cancelled = true;
+            entry.parked = None;
+            for info in entry.infos.values() {
+                self.reply(info, Some(TransferPoll::Failed));
+            }
+        }
+        state.conclude(room);
+    }
+
+    /// Revoke only the matching destination lease. A stale cancellation
+    /// never cancels another receive of a reused room.
+    fn cancel(&self, info: TransferInfo) {
+        let mut state = self.state();
+        // Retain the fence even if Cancel overtook the destination message.
+        state.retire(&info);
+        let matches = state
+            .rooms
+            .get(&info.room)
+            .and_then(|entry| entry.infos.get(&info.session_id))
+            == Some(&info);
+        if !matches {
+            self.reply(&info, None);
+            return;
+        }
+        if !state.rooms[&info.room].cancelled {
+            self.fail(
+                &mut state,
+                info.room,
+                "receiver cancelled its embedding lease",
+                false,
+                false,
+            );
+        }
+        let entry = state.rooms.get_mut(&info.room).expect("matched room");
+        if entry.sending || entry.uncertain {
+            if !entry.cancellation_replies.contains(&info) {
+                entry.cancellation_replies.push(info);
+            }
+        } else {
+            self.reply(&info, None);
         }
     }
 
-    /// A prefill rank's message.
-    fn handle(&self, frames: &[Bytes], queues: &[mpsc::Sender<Ready>]) {
-        // A registration needs no state: the rank's requests carry where to
-        // push its statuses.
+    fn handle(self: &Arc<Self>, frames: &[Bytes], queues: &[mpsc::Sender<Ready>]) {
         if is_registration(frames) {
             return;
         }
-        let info = match TransferInfo::from_frames(frames) {
+        let cancel = TransferInfo::is_cancel(frames);
+        let info = match TransferInfo::from_frames(if cancel { &frames[1..] } else { frames }) {
             Ok(info) => info,
             Err(error) => {
                 tracing::error!(%error, "dropping a malformed EPD transfer request");
                 return;
             }
         };
+        if cancel {
+            self.cancel(info);
+            return;
+        }
         let mut state = self.state();
-        if state.tombstones.contains_key(&info.room) {
-            self.push(&info, TransferPoll::Failed);
+        if state.retired(&info) || state.tombstones.contains(&info.room) {
+            self.reply(&info, Some(TransferPoll::Failed));
             return;
         }
         let room = info.room;
@@ -286,65 +372,86 @@ impl Shared {
             .rooms
             .entry(room)
             .or_insert_with(|| Room::new(Instant::now()));
-        entry.infos.insert(info.session_id.clone(), info);
-        if entry.complete() {
-            if let Some((chunk, _)) = entry.parked.take() {
-                entry.sending = true;
-                let infos = entry.infos.values().cloned().collect();
-                dispatch(queues, chunk, infos);
+        if let Some(previous) = entry.infos.get(&info.session_id) {
+            // Idempotent retransmission never replaces a live destination.
+            if previous != &info {
+                self.reply(&info, Some(TransferPoll::Failed));
             }
+            return;
+        }
+        if entry.sending
+            || entry.concluded
+            || entry.cancelled
+            || info.fanout <= 0
+            || entry.infos.values().next().is_some_and(|first| {
+                first.fanout != info.fanout || entry.infos.len() as i64 >= first.fanout
+            })
+        {
+            self.reply(&info, Some(TransferPoll::Failed));
+            return;
+        }
+        entry.infos.insert(info.session_id.clone(), info);
+        let ready = if entry.complete() {
+            entry.parked.take().map(|(chunk, _)| {
+                entry.sending = true;
+                (chunk, entry.infos.values().cloned().collect())
+            })
+        } else {
+            None
+        };
+        drop(state);
+        if let Some((chunk, infos)) = ready {
+            self.dispatch(queues, chunk, infos);
         }
     }
 
-    /// Fail what waited too long: a parked chunk whose fanout never
-    /// completed, and drop the requests of a room no request arrived for.
     fn expire(&self) {
         let now = Instant::now();
         let mut state = self.state();
-        state.tombstones.retain(|_, until| *until > now);
-        let parked: Vec<u64> = state
+        let expired: Vec<_> = state
             .rooms
             .iter()
             .filter(|(_, entry)| {
-                entry
-                    .parked
-                    .as_ref()
-                    .is_some_and(|(_, until)| *until <= now)
+                !entry.cancelled
+                    && (entry
+                        .parked
+                        .as_ref()
+                        .is_some_and(|(_, until)| *until <= now)
+                        || (!entry.begun
+                            && now.duration_since(entry.since) > self.bootstrap_timeout))
             })
             .map(|(&room, _)| room)
             .collect();
-        for room in parked {
-            let reason = format!(
-                "the prefill ranks did not all ask within {:?}",
-                self.bootstrap_timeout
-            );
-            self.fail(&mut state, room, &reason, true, true);
+        for room in expired {
+            self.fail(&mut state, room, "EPD rendezvous timed out", true, true);
         }
-        let timeout = self.bootstrap_timeout;
-        state.rooms.retain(|&room, entry| {
-            let orphan = !entry.begun && now.duration_since(entry.since) > timeout;
-            if orphan {
-                tracing::warn!(
-                    room,
-                    "dropping EPD transfer requests no encode request claimed"
-                );
-            }
-            !orphan
-        });
+        state
+            .rooms
+            .retain(|_, entry| entry.begun || !entry.cancelled || entry.sending);
     }
 
-    /// Write one room's rows to every prefill rank that asked, then
-    /// conclude it.
-    fn transfer(&self, chunk: &EmbeddingChunk, infos: &[TransferInfo]) -> Result<(), String> {
+    /// Return both the outcome and whether every native call is known to
+    /// have retired. Error returns and panics are not remote DMA fences.
+    fn transfer(
+        &self,
+        chunk: &EmbeddingChunk,
+        infos: &[TransferInfo],
+    ) -> (Result<(), String>, bool) {
         if let Some(reason) = validate_fanout(infos, chunk) {
-            return Err(reason);
+            return (Err(reason), true);
         }
-        let write = |info: &TransferInfo| -> Result<(), String> {
+        let write = |info: &TransferInfo| -> (Result<(), String>, bool) {
+            if self
+                .state()
+                .rooms
+                .get(&chunk.room)
+                .is_none_or(|entry| entry.cancelled)
+            {
+                return (Err("embedding receive cancelled".to_owned()), true);
+            }
             let (source, bytes, deep_source, deep_bytes) = shard_payload(chunk, info);
             if bytes == 0 {
-                // An empty shard: its request only counted toward the
-                // fanout.
-                return Ok(());
+                return (Ok(()), true);
             }
             let mut sources = vec![source];
             let mut destinations = vec![info.embedding_ptr];
@@ -354,21 +461,25 @@ impl Shared {
                 destinations.push(info.deepstack_ptr);
                 lengths.push(deep_bytes);
             }
-            self.transport
-                .write(
-                    &info.session_id,
-                    &[Copy::Spans {
-                        sources,
-                        destinations,
-                        lengths,
-                    }],
-                )
-                .map_err(|error| {
-                    format!("Mooncake transfer to {} failed: {error}", info.session_id)
-                })
+            match self.transport.write(
+                &info.session_id,
+                &[Copy::Spans {
+                    sources,
+                    destinations,
+                    lengths,
+                }],
+            ) {
+                Ok(()) => (Ok(()), true),
+                Err(error) => (
+                    Err(format!(
+                        "Mooncake transfer to {} failed: {error}",
+                        info.session_id
+                    )),
+                    false,
+                ),
+            }
         };
-        // Each prefill rank is its own session: write them concurrently.
-        let written: Vec<Result<(), String>> = if infos.len() == 1 {
+        let written: Vec<_> = if infos.len() == 1 {
             vec![write(&infos[0])]
         } else {
             thread::scope(|scope| {
@@ -379,53 +490,107 @@ impl Shared {
                 handles
                     .into_iter()
                     .map(|handle| {
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("a write panicked".to_owned()))
+                        handle.join().unwrap_or_else(|_| {
+                            (Err("an embedding write panicked".to_owned()), false)
+                        })
                     })
                     .collect()
             })
         };
-        if let Some(error) = written.into_iter().find_map(Result::err) {
-            return Err(error);
+        let safe = written.iter().all(|(_, safe)| *safe);
+        let error = written.into_iter().find_map(|(result, _)| result.err());
+        (error.map_or(Ok(()), Err), safe)
+    }
+
+    fn complete(&self, job: &Ready) {
+        let mut state = self.state();
+        let entry = state
+            .rooms
+            .get_mut(&job.chunk.room)
+            .expect("job owns its room");
+        entry.sending = false;
+        entry.uncertain |= !job.safe;
+        let success = job.outcome.is_ok() && !entry.cancelled;
+        let replies = if entry.uncertain {
+            Vec::new()
+        } else {
+            std::mem::take(&mut entry.cancellation_replies)
+        };
+        if job.safe {
+            for info in &job.infos {
+                state.retire(info);
+            }
         }
-        for info in infos {
-            self.push(info, TransferPoll::Success);
+        if success {
+            for info in &job.infos {
+                self.reply(info, Some(TransferPoll::Success));
+            }
+            if let Some(metrics) = &self.metrics {
+                let bytes = job
+                    .infos
+                    .iter()
+                    .map(|info| {
+                        let (_, bytes, _, deep) = shard_payload(&job.chunk, info);
+                        bytes + if info.deepstack_ptr != 0 { deep } else { 0 }
+                    })
+                    .sum();
+                metrics.completed(job.started.elapsed().as_secs_f64(), bytes);
+            }
+        } else {
+            self.fail(
+                &mut state,
+                job.chunk.room,
+                job.outcome
+                    .as_ref()
+                    .err()
+                    .map_or("embedding receive cancelled", String::as_str),
+                true,
+                false,
+            );
         }
-        Ok(())
+        for info in replies {
+            self.reply(&info, None);
+        }
+        state.conclude(job.chunk.room);
     }
 
     fn run_worker(&self, queue: &mpsc::Receiver<Ready>) {
-        while let Ok((chunk, infos)) = queue.recv() {
-            let started = Instant::now();
-            let sent = self.transfer(&chunk, &infos);
-            let mut state = self.state();
-            match sent {
-                Ok(()) => {
-                    if let Some(metrics) = &self.metrics {
-                        let bytes = infos
-                            .iter()
-                            .map(|info| {
-                                let (_, bytes, _, deep) = shard_payload(&chunk, info);
-                                bytes + if info.deepstack_ptr != 0 { deep } else { 0 }
-                            })
-                            .sum();
-                        metrics.completed(started.elapsed().as_secs_f64(), bytes);
-                    }
-                    state.rooms.remove(&chunk.room);
-                    state.concluded.push(chunk.room);
-                }
-                Err(reason) => self.fail(&mut state, chunk.room, &reason, true, false),
+        while let Ok(mut job) = queue.recv() {
+            job.started = Instant::now();
+            if self
+                .state()
+                .rooms
+                .get(&job.chunk.room)
+                .is_none_or(|entry| entry.cancelled)
+            {
+                job.outcome = Err("queued embedding receive cancelled".to_owned());
+                continue;
             }
+            // Unwinding while a native call may be active must pin the lease.
+            job.safe = false;
+            (job.outcome, job.safe) = self.transfer(&job.chunk, &job.infos);
         }
     }
-}
 
-fn dispatch(queues: &[mpsc::Sender<Ready>], chunk: EmbeddingChunk, infos: Vec<TransferInfo>) {
-    // One worker per room keeps a room's writes in one place.
-    let queue = &queues[(chunk.room % queues.len() as u64) as usize];
-    if queue.send((chunk, infos)).is_err() {
-        tracing::error!("the EPD transfer workers stopped");
+    fn dispatch(
+        self: &Arc<Self>,
+        queues: &[mpsc::Sender<Ready>],
+        chunk: EmbeddingChunk,
+        infos: Vec<TransferInfo>,
+    ) {
+        let queue = &queues[(chunk.room % queues.len() as u64) as usize];
+        let job = Ready {
+            shared: self.clone(),
+            chunk,
+            infos,
+            safe: true,
+            outcome: Err("the EPD transfer queue stopped".to_owned()),
+            started: Instant::now(),
+        };
+        // No state lock is held: an undelivered job retires through Drop.
+        if queue.send(job).is_err() {
+            tracing::error!("the EPD transfer workers stopped");
+        }
     }
 }
 
@@ -479,6 +644,9 @@ impl Sender {
                 .spawn(move || {
                     let mut swept = Instant::now();
                     loop {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
                         match messages.recv_timeout(SOCKET_POLL) {
                             Ok(frames) => shared.handle(&frames, &queues),
                             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -547,25 +715,37 @@ impl Drop for Sender {
 impl EmbeddingSender for Sender {
     fn begin(&mut self, room: u64) -> bool {
         let mut state = self.shared.state();
-        let now = Instant::now();
-        let entry = state.rooms.entry(room).or_insert_with(|| Room::new(now));
+        if state.tombstones.contains(&room) {
+            return false;
+        }
+        let entry = state
+            .rooms
+            .entry(room)
+            .or_insert_with(|| Room::new(Instant::now()));
         if entry.begun {
             return false;
         }
         entry.begun = true;
+        entry.input_pending = true;
         true
     }
 
     fn send(&mut self, chunk: EmbeddingChunk) {
         let mut state = self.shared.state();
         let Some(entry) = state.rooms.get_mut(&chunk.room) else {
-            // Failed while it was being encoded.
             return;
         };
-        if entry.complete() {
+        if !entry.input_pending {
+            return;
+        }
+        entry.input_pending = false;
+        if entry.cancelled {
+            state.conclude(chunk.room);
+        } else if entry.complete() {
             entry.sending = true;
             let infos = entry.infos.values().cloned().collect();
-            dispatch(&self.queues, chunk, infos);
+            drop(state);
+            self.shared.dispatch(&self.queues, chunk, infos);
         } else {
             let until = Instant::now() + self.shared.bootstrap_timeout;
             entry.parked = Some((chunk, until));
@@ -574,15 +754,21 @@ impl EmbeddingSender for Sender {
 
     fn fail(&mut self, room: u64, reason: &str) {
         let mut state = self.shared.state();
-        if state.rooms.get(&room).is_some_and(|entry| entry.sending) {
-            // A worker writes it already and concludes it either way.
-            return;
+        if let Some(entry) = state.rooms.get_mut(&room) {
+            entry.input_pending = false;
         }
         self.shared.fail(&mut state, room, reason, false, false);
     }
 
     fn concluded(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.shared.state().concluded)
+        let mut state = self.shared.state();
+        let concluded = std::mem::take(&mut state.concluded);
+        // Keep ownership until the loop consumes the completion; a new
+        // begin cannot overwrite the admission that completion reclaims.
+        for room in &concluded {
+            state.rooms.remove(room);
+        }
+        concluded
     }
 }
 
@@ -607,6 +793,8 @@ mod tests {
     fn info(rows: i64, row_start: i64, span: i64) -> TransferInfo {
         TransferInfo {
             room: 7,
+            receiver_id: "receiver".to_owned(),
+            generation: 1,
             endpoint: "1.2.3.4".to_owned(),
             port: 5555,
             session_id: format!("s{row_start}"),
@@ -702,3 +890,7 @@ mod tests {
         assert_eq!(validate_fanout(&wants_deep, &deep), None);
     }
 }
+
+#[cfg(test)]
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;

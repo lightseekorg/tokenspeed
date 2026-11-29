@@ -3009,7 +3009,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         {
             return false;
         }
-        if !self.in_flight.is_empty() || self.replay_retirements_pending() {
+        if !self.in_flight.is_empty()
+            || self.replay_retirements_pending()
+            || self
+                .embeddings
+                .as_ref()
+                .is_some_and(|receiver| receiver.awaiting_release())
+        {
             return false;
         }
         // EPD: a request the drain cancelled (or its client aborted) ends

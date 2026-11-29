@@ -25,8 +25,8 @@
 //! the encode ranks' statuses. The scheduling loop stages requests, leases
 //! each item a slot of the receive pool, sends its pre-allocation once both
 //! are ready, and polls. A landed item's rows stay in its slot until the
-//! data plane copied them onto the item; a failed item's slot sits out a
-//! quarantine first.
+//! data plane copied them onto the item; a failed item's slot waits for a
+//! remote retirement fence first.
 //!
 //! The connect thread's cached resolutions (a node's parallel sizes, an
 //! encode rank's control address) carry a TTL and are dropped when a room
@@ -45,7 +45,7 @@ use std::{
 
 use bytes::Bytes;
 
-use super::{parse_status, pool::SlotPool, registration_frames, shard_rows, TransferInfo};
+use super::{pool::SlotPool, registration_frames, shard_rows, Reply, TransferInfo};
 use crate::{
     control::{EmbeddingItem, EmbeddingReceiver, LandedItem, LandedRequest},
     http, net,
@@ -56,9 +56,8 @@ use crate::{
 /// How long a bootstrap-server lookup may take.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a failed item's slot waits before another receive: longer than
-/// any write the encode node may still have in flight.
-const QUARANTINE: Duration = Duration::from_secs(10);
+/// Retry a lost cancellation or acknowledgment without blocking the loop.
+const CANCEL_RETRY: Duration = Duration::from_secs(1);
 
 /// How long a cached bootstrap resolution (a node's parallel sizes, an
 /// encode rank's control address) stays trusted: an encode node restart
@@ -127,6 +126,7 @@ struct Resolution {
 /// One item's room as the threads see it.
 #[derive(Debug, Clone)]
 struct Room {
+    generation: u64,
     status: TransferPoll,
     /// The encode rank's control address, once connected.
     target: Option<(String, u16)>,
@@ -138,9 +138,21 @@ struct Room {
     failure: Option<String>,
 }
 
+struct Retiring {
+    info: TransferInfo,
+    target: (String, u16),
+    rank: i64,
+    slot: Option<usize>,
+    since: Instant,
+    last_sent: Option<Instant>,
+}
+
 #[derive(Default)]
 struct State {
     rooms: HashMap<u64, Room>,
+    retiring: HashMap<u64, Retiring>,
+    retired: Vec<usize>,
+    last_warning: Option<Instant>,
     /// Bootstrap address -> its node's parallel sizes, with the time they
     /// were fetched; fetched again past RESOLUTION_TTL.
     parallel: HashMap<String, (Parallel, Instant)>,
@@ -187,8 +199,12 @@ impl State {
 
     /// The connections-cache key a room resolves through, so a failure can
     /// evict it. A no-op once the room is gone.
-    fn record_key(&mut self, room: u64, key: EncodeRankKey) {
-        if let Some(entry) = self.rooms.get_mut(&room) {
+    fn record_key(&mut self, room: u64, generation: u64, key: EncodeRankKey) {
+        if let Some(entry) = self
+            .rooms
+            .get_mut(&room)
+            .filter(|entry| entry.generation == generation)
+        {
             entry.key = Some(key);
         }
     }
@@ -205,12 +221,13 @@ impl State {
 /// What the receiver asks its connect thread to do.
 enum Connect {
     /// Connect a room to its encode rank through a bootstrap address.
-    Room(u64, String),
+    Room(u64, u64, String),
     /// Drop the cached resolution a failed room went through.
     Evict(EncodeRankKey),
 }
 
 struct Shared {
+    receiver_id: String,
     transport: Arc<Transport>,
     sockets: net::Sockets,
     tp_size: i64,
@@ -268,7 +285,12 @@ impl Shared {
     /// Connect `room` to the encode rank this rank pulls from: contiguous
     /// blocks of `fanout` prefill ranks share one encode rank. The first
     /// connection to an encode rank registers this rank with it.
-    fn connect(&self, room: u64, addr: &str) -> Result<((String, u16), i64), String> {
+    fn connect(
+        &self,
+        room: u64,
+        generation: u64,
+        addr: &str,
+    ) -> Result<((String, u16), i64), String> {
         let parallel = self.parallel(addr)?;
         if self.tp_size % parallel.tp_size != 0 {
             return Err(format!(
@@ -283,7 +305,7 @@ impl Shared {
         let key = (addr.to_owned(), dp_group, encode_rank);
         // The failure eviction drops this key when the room fails, so record
         // it whether the cache answers or the bootstrap does.
-        self.state().record_key(room, key.clone());
+        self.state().record_key(room, generation, key.clone());
         if let Some(target) = self.state().cached_connection(&key) {
             return Ok((target, fanout));
         }
@@ -320,27 +342,81 @@ impl Shared {
         Ok(((host, port), fanout))
     }
 
-    /// Apply one encode rank's status of a room this rank tracks: a rank
-    /// pulls from exactly one encode rank, so its success lands the room.
+    /// Only the lease's expected encode rank can establish success or
+    /// retirement. Failure is a request outcome, never a write fence.
     fn apply(&self, frames: &[Bytes]) {
-        let (room, status, _rank) = match parse_status(frames) {
-            Ok(status) => status,
+        let reply = match Reply::from_frames(frames) {
+            Ok(reply) => reply,
             Err(error) => {
-                tracing::error!(%error, "rejecting a malformed EPD status");
+                tracing::error!(%error, "rejecting a malformed EPD reply");
                 return;
             }
         };
+        if reply.receiver_id != self.receiver_id {
+            return;
+        }
         let mut state = self.state();
-        match status {
-            TransferPoll::Success => {
-                if let Some(entry) = state.rooms.get_mut(&room) {
-                    if entry.status != TransferPoll::Failed {
-                        entry.status = TransferPoll::Success;
-                    }
-                }
+        if let Some(retiring) = state.retiring.get(&reply.generation) {
+            if retiring.info.room == reply.room
+                && retiring.rank == reply.rank
+                && matches!(reply.status, None | Some(TransferPoll::Success))
+            {
+                let retiring = state
+                    .retiring
+                    .remove(&reply.generation)
+                    .expect("matched lease");
+                state.retired.extend(retiring.slot);
             }
-            TransferPoll::Failed => state.fail(room, "encode failed to send embedding"),
+            return;
+        }
+        let Some(entry) = state.rooms.get_mut(&reply.room).filter(|entry| {
+            entry.generation == reply.generation
+                && entry.key.as_ref().is_some_and(|key| key.2 == reply.rank)
+        }) else {
+            return;
+        };
+        match reply.status {
+            Some(TransferPoll::Success) if entry.status != TransferPoll::Failed => {
+                entry.status = TransferPoll::Success;
+            }
+            Some(TransferPoll::Failed) => state.fail(reply.room, "encode failed to send embedding"),
             _ => {}
+        }
+    }
+
+    /// The status thread owns retries, so retirement progresses even with
+    /// no staged requests and while the scheduler is paused.
+    fn retry_cancellations(&self) {
+        let now = Instant::now();
+        let mut state = self.state();
+        for retiring in state.retiring.values_mut() {
+            if retiring.last_sent.is_none_or(|at| now - at >= CANCEL_RETRY) {
+                let _ = self.sockets.send_coalesced(
+                    &retiring.target.0,
+                    retiring.target.1,
+                    retiring.info.cancel_frames(),
+                );
+                retiring.last_sent = Some(now);
+            }
+        }
+        if state
+            .last_warning
+            .is_none_or(|at| now - at >= crate::control::DRAIN_STALL)
+        {
+            let stalled: Vec<_> = state
+                .retiring
+                .values()
+                .filter(|lease| now - lease.since >= crate::control::DRAIN_STALL)
+                .map(|lease| (lease.info.room, lease.info.generation))
+                .take(8)
+                .collect();
+            if !stalled.is_empty() {
+                tracing::warn!(
+                    ?stalled,
+                    "EPD receive slots remain pinned awaiting write retirement"
+                );
+                state.last_warning = Some(now);
+            }
         }
     }
 }
@@ -349,16 +425,18 @@ impl Shared {
 #[derive(Debug)]
 struct StagedItem {
     item: EmbeddingItem,
+    generation: u64,
     row_start: i64,
     row_count: i64,
     sharded: bool,
     slot: Option<usize>,
-    preallocated: bool,
+    preallocated: Option<TransferInfo>,
     failure: Option<String>,
 }
 
 #[derive(Debug)]
 struct Staged {
+    failure: Option<String>,
     rid: String,
     since: Instant,
     items: Vec<StagedItem>,
@@ -375,6 +453,7 @@ pub struct Receiver {
     /// Landed slots whose rows the data plane has yet to copy out.
     awaiting: HashSet<usize>,
     timeout_logged: bool,
+    next_generation: u64,
 }
 
 impl Receiver {
@@ -401,6 +480,7 @@ impl Receiver {
         let (incoming, statuses) = mpsc::channel::<Vec<Bytes>>();
         let sockets = net::Sockets::start(&transport.local_ip, incoming)?;
         let shared = Arc::new(Shared {
+            receiver_id: crate::new_instance_id()?,
             transport,
             sockets,
             tp_size: config.tp_size,
@@ -414,6 +494,9 @@ impl Receiver {
             thread::Builder::new()
                 .name("ts-epd-status".to_owned())
                 .spawn(move || loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
                     match statuses.recv_timeout(SOCKET_POLL) {
                         Ok(frames) => shared.apply(&frames),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -423,6 +506,7 @@ impl Receiver {
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
+                    shared.retry_cancellations();
                 })?;
         }
         let (connect, messages) = mpsc::channel::<Connect>();
@@ -433,19 +517,34 @@ impl Receiver {
                 .spawn(move || {
                     while let Ok(message) = messages.recv() {
                         match message {
-                            Connect::Room(room, addr) => match shared.connect(room, &addr) {
-                                Ok((target, fanout)) => {
-                                    let mut state = shared.state();
-                                    if let Some(entry) = state.rooms.get_mut(&room) {
-                                        if entry.status == TransferPoll::Bootstrapping {
-                                            entry.status = TransferPoll::Bootstrapped;
+                            Connect::Room(room, generation, addr) => {
+                                match shared.connect(room, generation, &addr) {
+                                    Ok((target, fanout)) => {
+                                        let mut state = shared.state();
+                                        if let Some(entry) = state
+                                            .rooms
+                                            .get_mut(&room)
+                                            .filter(|entry| entry.generation == generation)
+                                        {
+                                            if entry.status == TransferPoll::Bootstrapping {
+                                                entry.status = TransferPoll::Bootstrapped;
+                                            }
+                                            entry.target = Some(target);
+                                            entry.fanout = fanout;
                                         }
-                                        entry.target = Some(target);
-                                        entry.fanout = fanout;
+                                    }
+                                    Err(reason) => {
+                                        let mut state = shared.state();
+                                        if state
+                                            .rooms
+                                            .get(&room)
+                                            .is_some_and(|entry| entry.generation == generation)
+                                        {
+                                            state.fail(room, reason);
+                                        }
                                     }
                                 }
-                                Err(reason) => shared.state().fail(room, reason),
-                            },
+                            }
                             Connect::Evict(key) => shared.state().evict(&key),
                         }
                     }
@@ -469,6 +568,7 @@ impl Receiver {
             staged: Vec::new(),
             awaiting: HashSet::new(),
             timeout_logged: false,
+            next_generation: 0,
         })
     }
 
@@ -485,7 +585,7 @@ impl Receiver {
 
     /// Advance one item: lease its slot, then send its pre-allocation once
     /// its encode rank is connected. Returns its room's state.
-    fn advance(&mut self, request: usize, index: usize, now: Instant) -> TransferPoll {
+    fn advance(&mut self, request: usize, index: usize) -> TransferPoll {
         let (main_bytes, deep_bytes) = self.bytes(self.staged[request].items[index].row_count);
         let item = &mut self.staged[request].items[index];
         if item.failure.is_some() {
@@ -519,7 +619,7 @@ impl Receiver {
                 ));
                 return TransferPoll::Failed;
             }
-            match pool.lease(main_bytes, now) {
+            match pool.lease(main_bytes) {
                 Ok(Some(slot)) => item.slot = Some(slot),
                 // Every slot is taken: wait, within the request's deadline.
                 Ok(None) => return room.status,
@@ -533,7 +633,7 @@ impl Receiver {
                 }
             }
         }
-        if !item.preallocated && room.status >= TransferPoll::Bootstrapped {
+        if item.preallocated.is_none() && room.status >= TransferPoll::Bootstrapped {
             if let Some((host, port)) = &room.target {
                 let pointer = |region: Option<PoolRegion>| {
                     region.map_or(0, |region| {
@@ -542,6 +642,8 @@ impl Receiver {
                 };
                 let info = TransferInfo {
                     room: item.item.room,
+                    receiver_id: self.shared.receiver_id.clone(),
+                    generation: item.generation,
                     endpoint: self.shared.transport.local_ip.clone(),
                     port: self.shared.sockets.port(),
                     session_id: self.shared.transport.session_id(),
@@ -567,38 +669,61 @@ impl Receiver {
                     self.shared.state().fail(item.item.room, error.to_string());
                     return TransferPoll::Failed;
                 }
-                item.preallocated = true;
+                item.preallocated = Some(info);
             }
         }
         room.status
     }
 
-    /// Return a settled request's slots: a landed one's await their copy, a
-    /// failed one's sit out the quarantine. A failed request also evicts the
-    /// resolution each of its rooms went through: the encode node may have
-    /// restarted onto new ports, and the next room must resolve it again
-    /// from the bootstrap server.
+    /// A failed published destination remains leased until its sender
+    /// retires it. Slots that were never published need no remote fence.
     fn forget(&mut self, staged: &Staged, landed: bool, now: Instant) {
         let mut state = self.shared.state();
         let mut failed_keys = Vec::new();
         for item in &staged.items {
-            let entry = state.rooms.get(&item.item.room);
+            let entry = state.rooms.remove(&item.item.room).expect("staged room");
+            debug_assert_eq!(entry.generation, item.generation);
             if !landed {
-                if let Some(key) = entry.and_then(|entry| entry.key.clone()) {
-                    failed_keys.push(key);
+                if let Some(key) = &entry.key {
+                    failed_keys.push(key.clone());
                 }
             }
-            state.rooms.remove(&item.item.room);
+            if landed {
+                self.awaiting.extend(item.slot);
+            } else if let Some(info) = &item.preallocated {
+                if entry.status == TransferPoll::Success {
+                    // This rank's writer retired even if another rank failed.
+                    state.retired.extend(item.slot);
+                } else {
+                    state.retiring.insert(
+                        item.generation,
+                        Retiring {
+                            info: info.clone(),
+                            target: entry.target.expect("published destination has a target"),
+                            rank: entry.key.expect("published destination has a rank").2,
+                            slot: item.slot,
+                            since: now,
+                            last_sent: None,
+                        },
+                    );
+                }
+            } else {
+                state.retired.extend(item.slot);
+            }
         }
         drop(state);
         for key in failed_keys {
             let _ = self.connect.send(Connect::Evict(key));
         }
-        for slot in staged.items.iter().filter_map(|item| item.slot) {
-            if landed {
-                self.awaiting.insert(slot);
-            } else if let Some(pool) = &mut self.pool {
-                pool.quarantine(slot, now + QUARANTINE);
+        self.shared.retry_cancellations();
+        self.reclaim_retired();
+    }
+
+    fn reclaim_retired(&mut self) {
+        let retired = std::mem::take(&mut self.shared.state().retired);
+        if let Some(pool) = &mut self.pool {
+            for slot in retired {
+                pool.release(slot);
             }
         }
     }
@@ -612,9 +737,40 @@ impl Drop for Receiver {
 
 impl EmbeddingReceiver for Receiver {
     fn stage(&mut self, rid: &str, items: &[EmbeddingItem]) {
+        // Reject the whole conflicting request before publishing any address.
+        // It must never overwrite or later remove the first request's room.
+        let mut seen = HashSet::new();
+        let conflict = {
+            let state = self.shared.state();
+            items
+                .iter()
+                .find(|item| {
+                    !seen.insert(item.room)
+                        || state.rooms.contains_key(&item.room)
+                        || state
+                            .retiring
+                            .values()
+                            .any(|lease| lease.info.room == item.room)
+                })
+                .map(|item| item.room)
+        };
+        if let Some(room) = conflict {
+            self.staged.push(Staged {
+                rid: rid.to_owned(),
+                since: Instant::now(),
+                items: Vec::new(),
+                failure: Some(format!("duplicate EPD room {room}")),
+            });
+            return;
+        }
         let sharded = self.config.shard && self.config.tp_size > 1;
         let mut staged_items = Vec::with_capacity(items.len());
         for item in items {
+            self.next_generation = self
+                .next_generation
+                .checked_add(1)
+                .expect("EPD lease counter exhausted");
+            let generation = self.next_generation;
             let (row_start, row_count) = if sharded {
                 shard_rows(item.rows, self.config.tp_rank, self.config.tp_size)
             } else {
@@ -623,6 +779,7 @@ impl EmbeddingReceiver for Receiver {
             self.shared.state().rooms.insert(
                 item.room,
                 Room {
+                    generation,
                     status: TransferPoll::Bootstrapping,
                     target: None,
                     key: None,
@@ -634,6 +791,7 @@ impl EmbeddingReceiver for Receiver {
                 .connect
                 .send(Connect::Room(
                     item.room,
+                    generation,
                     join_host_port(&item.host, item.port),
                 ))
                 .is_err()
@@ -644,15 +802,17 @@ impl EmbeddingReceiver for Receiver {
             }
             staged_items.push(StagedItem {
                 item: item.clone(),
+                generation,
                 row_start,
                 row_count,
                 sharded,
                 slot: None,
-                preallocated: false,
+                preallocated: None,
                 failure: None,
             });
         }
         self.staged.push(Staged {
+            failure: None,
             rid: rid.to_owned(),
             since: Instant::now(),
             items: staged_items,
@@ -660,13 +820,18 @@ impl EmbeddingReceiver for Receiver {
     }
 
     fn poll(&mut self) -> Vec<i64> {
+        self.reclaim_retired();
         let now = Instant::now();
         let mut codes = Vec::with_capacity(self.staged.len());
         for request in 0..self.staged.len() {
+            if self.staged[request].failure.is_some() {
+                codes.push(0);
+                continue;
+            }
             let mut landed = true;
             let mut failed = false;
             for index in 0..self.staged[request].items.len() {
-                match self.advance(request, index, now) {
+                match self.advance(request, index) {
                     TransferPoll::Success => {}
                     TransferPoll::Failed => failed = true,
                     _ => landed = false,
@@ -725,6 +890,7 @@ impl EmbeddingReceiver for Receiver {
                         .items
                         .iter()
                         .filter_map(|item| item.failure.as_deref())
+                        .chain(staged.failure.as_deref())
                         .collect();
                     tracing::warn!(rid = staged.rid, ?reasons, "EPD embedding receive failed");
                     self.forget(&staged, false, now);
@@ -737,6 +903,7 @@ impl EmbeddingReceiver for Receiver {
     }
 
     fn release(&mut self, slots: &[usize]) {
+        self.reclaim_retired();
         for &slot in slots {
             if self.awaiting.remove(&slot) {
                 if let Some(pool) = &mut self.pool {
@@ -747,7 +914,8 @@ impl EmbeddingReceiver for Receiver {
     }
 
     fn awaiting_release(&self) -> bool {
-        !self.awaiting.is_empty()
+        let state = self.shared.state();
+        !self.awaiting.is_empty() || !state.retiring.is_empty() || !state.retired.is_empty()
     }
 }
 
@@ -826,6 +994,7 @@ mod tests {
         state.rooms.insert(
             7,
             Room {
+                generation: 1,
                 status: TransferPoll::Bootstrapping,
                 target: None,
                 key: None,
@@ -834,7 +1003,7 @@ mod tests {
             },
         );
         let room = key("10.0.0.9:8998", 1, 2);
-        state.record_key(7, room.clone());
+        state.record_key(7, 1, room.clone());
         assert_eq!(state.rooms[&7].key, Some(room.clone()));
         // Evicting the key clears the caches but leaves the room alone; the
         // room's failure handler removed it already.
@@ -846,7 +1015,7 @@ mod tests {
         assert_eq!(state.rooms[&7].key, Some(room));
         // Recording for a room that settled before its connect completed is
         // a no-op.
-        state.record_key(99, key("10.0.0.9:8998", 0, 0));
+        state.record_key(99, 1, key("10.0.0.9:8998", 0, 0));
         assert!(!state.rooms.contains_key(&99));
     }
 }

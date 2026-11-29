@@ -428,6 +428,41 @@ same issuing thread as the model's collectives, which keeps the cross-rank
 launch order. `epd_released`, a completion query, reports the slots whose
 copies finished, so the receiver leases them again.
 
+An embedding receive failure is not a write-retirement fence. After publishing
+a destination, a failed receiver retains its slot and retries `CancelEmbedding`
+until its encode rank acknowledges retirement, or reports a matching successful
+write. Elapsed time never makes the slot reusable. Cancellation closes the
+sender's room; a queued job skips the write, and an executing job must return
+before the acknowledgment can go out. The job owns that retirement through
+RAII, including a stopped queue or unwinding. A native write error or panic
+cannot establish a DMA fence: its source and destination stay pinned. Missing
+acknowledgments keep the receive pool occupied and prevent memory release;
+the receiver logs stalled retirement and continues retrying even with no
+staged requests. This protocol does not revoke a lost peer's native write
+permission; recovery from an uncertain write requires tearing down the affected
+transport and its memory safely.
+
+Every destination and reply carries a receiver incarnation and a monotonically
+increasing lease generation. Replies also have to name the expected encode
+rank. The sender remembers the highest retired generation per receiver and
+physical slot, so a delayed destination cannot reopen a write into a reused
+slot. A cancellation for another lease never cancels the current room.
+Failed-room tombstones have no time-based expiry: a delayed encode request
+must not revive them. This failure metadata, and slot fences for old receiver
+incarnations, remain for the sender's lifetime; repeated failures or receiver
+restarts can grow them. A future collection protocol must prove that no old
+request or destination can arrive before discarding these fences.
+
+A receiver rejects a request with duplicate E rooms, including conflicts with
+another staged or retiring request, before publishing any of its destinations.
+The sender refuses conflicting destinations from the same session and retains
+a completed room until the encode loop consumes its completion. Cancellation
+during encoding can retire the destination immediately, but the source admission
+concludes only after the encoding handoff. A frontend should assign a fresh
+E room to each item; duplicate requests do not gain ownership of an existing
+room. The lease-aware EPD wire requires matching E/P versions. Legacy room-only
+statuses are rejected and cannot release a receive slot.
+
 An EPD encode rank's loop is its own, with the same split. Each round the
 attention-TP group's first rank relays the frontend's requests to the
 others, in one exchange that also agrees on the send-ring slots free on
