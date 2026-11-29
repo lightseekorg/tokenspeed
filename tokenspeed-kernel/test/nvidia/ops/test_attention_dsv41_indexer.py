@@ -26,6 +26,8 @@ import pytest
 import torch
 from tokenspeed_kernel._triton import triton
 from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
+    dsv41_clean_logits,
+    dsv41_mask_table_pages,
     torch_dsv41_sparse_scores,
 )
 from tokenspeed_kernel.ops.attention import dsv41
@@ -642,16 +644,6 @@ def test_mask_invalid_table_pages_matches_the_cleaned_copy(dtype):
         run(1, float("nan"))
 
 
-def _mask_table_pages_reference(values, lengths, table, pages, size):
-    capacity = table.shape[1] * size
-    column = torch.arange(capacity, device=values.device)
-    page = table[:, column // size]
-    hole = (column[None] < lengths.clamp(0, capacity)[:, None]) & (
-        (page < 0) | (page >= pages)
-    )
-    values[:, :capacity].masked_fill_(hole, -torch.inf)
-
-
 @pytest.mark.parametrize("strided", [False, True])
 def test_mask_invalid_table_pages_graph_replay_matches_the_reference(strided):
     """The chunk-parallel paged mask refreshes lengths, tables and logits on replay.
@@ -690,7 +682,7 @@ def test_mask_invalid_table_pages_graph_replay_matches_the_reference(strided):
         fill(storage, lengths, table, ends)
         expected = storage.clone()
         values = storage[:, : width * 64]
-        _mask_table_pages_reference(expected, lengths, table, pages, 64)
+        dsv41_mask_table_pages(expected, lengths, table, pages, 64)
         if graph is None:
             mask_invalid_table_pages(values, lengths, table, pages, 64)
         else:
@@ -1385,22 +1377,6 @@ def test_full_metadata_reuses_schedule_and_refreshes_live_inputs(monkeypatch):
         torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
 
-def _reference_clean(values, lengths, table, pages, capacity, width, page_size):
-    """Torch oracle: valid logits, -inf for future columns and invalid pages."""
-    columns = torch.arange(width, device=values.device)
-    valid = (columns[None, :] < capacity) & (
-        columns[None, :] < lengths.clamp(0, capacity)[:, None]
-    )
-    page_index = columns // page_size
-    page = table[:, page_index.clamp(max=table.shape[1] - 1)]
-    valid &= (page_index < table.shape[1])[None, :] & (page >= 0) & (page < pages)
-    padded = torch.full(
-        (values.shape[0], width), -float("inf"), dtype=values.dtype, device="cuda"
-    )
-    padded[:, :capacity] = values[:, :capacity]
-    return torch.where(valid, padded, -float("inf"))
-
-
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_wide_clean_logits_strides_each_row_over_its_tiles(dtype):
     # 256 rows of a 40-tile capacity launch 16 programs per row, each looping.
@@ -1419,7 +1395,7 @@ def test_wide_clean_logits_strides_each_row_over_its_tiles(dtype):
     table[1::4, 9::11] = pages + 2
     alignment = deep_select_alignment()[0] // values.element_size()
     width = triton.cdiv(capacity, alignment) * alignment
-    expected = _reference_clean(
+    expected = dsv41_clean_logits(
         values, lengths, table, pages, capacity, width, page_size
     )
     full = clean_logits(values, lengths, table, pages, capacity, page_size)

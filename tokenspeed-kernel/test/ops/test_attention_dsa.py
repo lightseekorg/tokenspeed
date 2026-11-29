@@ -25,6 +25,7 @@ import math
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.dsa import (
+    dsa_pack_fp8_sparse_kv,
     torch_dsa_logits_topk,
     torch_dsa_sparse_attention,
 )
@@ -441,28 +442,6 @@ def test_dsa_workspace_conversion_graph_replay(device: str) -> None:
     torch.testing.assert_close(captured, expected)
 
 
-def _pack_sparse_kv(
-    latent: torch.Tensor,
-    rope: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    kv_lora_rank = latent.shape[1]
-    qk_rope_head_dim = rope.shape[1]
-    scale = latent.float().abs().amax(dim=1, keepdim=True).clamp_min(1.0e-6) / 448.0
-    latent_fp8 = (latent.float() / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    row_bytes = kv_lora_rank + kv_lora_rank // 128 * 4 + qk_rope_head_dim * 2
-    sparse = torch.empty(
-        (latent.shape[0], row_bytes),
-        dtype=torch.uint8,
-        device=latent.device,
-    )
-    sparse[:, :kv_lora_rank].copy_(latent_fp8.view(torch.uint8))
-    scale_start = kv_lora_rank
-    scale_end = scale_start + kv_lora_rank // 128 * 4
-    sparse[:, scale_start:scale_end].view(torch.float32).copy_(scale)
-    sparse[:, scale_end:].view(torch.bfloat16).copy_(rope)
-    return sparse, latent_fp8.float() * scale
-
-
 @pytest.mark.parametrize(
     "mode,api_name",
     [
@@ -506,7 +485,7 @@ def test_dsa_with_kvcache(
     q = q_bf16.to(q_dtype)
     latent = torch.randn(num_slots, kv_lora_rank, device=device, dtype=torch.bfloat16)
     rope = torch.randn(num_slots, qk_rope_head_dim, device=device, dtype=torch.bfloat16)
-    sparse_kv, dequant_latent = _pack_sparse_kv(latent, rope)
+    sparse_kv, dequant_latent = dsa_pack_fp8_sparse_kv(latent, rope)
     topk_slots = torch.full((tokens, topk), -1, device=device, dtype=torch.int32)
     topk_lens = torch.tensor([5, 7, 4], device=device, dtype=torch.int32)
     for token in range(tokens):
@@ -620,7 +599,7 @@ def test_dsa_lse_partials_reconstruct_full_attention(packed, degree):
     query = torch.randn((3, 4, 576), device="cuda", dtype=torch.bfloat16)
     dense = torch.cat((latent, rope), dim=-1)
     sparse, reference_latent = (
-        _pack_sparse_kv(latent, rope) if packed else (None, latent)
+        dsa_pack_fp8_sparse_kv(latent, rope) if packed else (None, latent)
     )
     slots = torch.full((3, 512), -1, device="cuda", dtype=torch.int32)
     slots[0, :4] = torch.tensor([64, 65, 128, 193], device="cuda")
@@ -1279,7 +1258,7 @@ def test_dsa_tensor_core_tiles(
         tokens, heads, rank + rope_dim, device=device, dtype=torch.bfloat16
     ).to(q_dtype)
     sparse, reference_latent = (
-        _pack_sparse_kv(latent, rope) if packed else (None, latent)
+        dsa_pack_fp8_sparse_kv(latent, rope) if packed else (None, latent)
     )
     slots = torch.randperm(width, device=device).int().repeat(tokens, 1)
     slots[:, 11::17] = -1
@@ -1348,7 +1327,7 @@ def test_dsa_batch_shapes_reuse_compilation(device, packed):
 
     latent = torch.randn(64, 128, device=device, dtype=torch.bfloat16)
     rope = torch.empty(64, 0, device=device, dtype=torch.bfloat16)
-    sparse = _pack_sparse_kv(latent, rope)[0] if packed else None
+    sparse = dsa_pack_fp8_sparse_kv(latent, rope)[0] if packed else None
     query = torch.randn(1024, 2, 128, device=device, dtype=torch.bfloat16)
     slots = torch.full((1024, 512), -1, device=device, dtype=torch.int32)
     slots[:, :64] = torch.arange(64, device=device)

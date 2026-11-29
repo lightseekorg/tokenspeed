@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.numerics.torch.moe import fp8_block_scaled_moe_routes
 from utils import is_cdna4
 
 pytestmark = pytest.mark.skipif(not is_cdna4(), reason="requires AMD gfx950 GPU")
@@ -496,7 +497,6 @@ def test_gluon_block_fp8_warp_routed_reference(
     from test_gluon_fp8_packed_small import (
         _assert_numerics,
         _fixture,
-        _reference,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
         gluon_fp8_block_warp_decode_moe,
@@ -509,7 +509,7 @@ def test_gluon_block_fp8_warp_routed_reference(
         rows, ep_size, rank, True, 4096, intermediate
     )
     expert_start = rank * w13.shape[0]
-    expected = _reference(
+    expected = fp8_block_scaled_moe_routes(
         x,
         w13,
         w2,
@@ -517,8 +517,8 @@ def test_gluon_block_fp8_warp_routed_reference(
         s2,
         ids,
         weights,
-        expert_start,
-        7.0,
+        first_expert=expert_start,
+        limit=7.0,
         quantized_activations=False,
     )[0]
     actual = gluon_fp8_block_warp_decode_moe(
@@ -572,7 +572,6 @@ def test_gluon_block_fp8_packed_warp_stress(
     from test_gluon_fp8_packed_small import (
         _assert_numerics,
         _fixture,
-        _reference,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
         gluon_fp8_block_warp_decode_moe,
@@ -588,7 +587,7 @@ def test_gluon_block_fp8_packed_warp_stress(
         x[:, 1::2] = x[:, ::2]
         x[:, 0] += 0.125
         w13[:, :, 1::2] = (-w13[:, :, ::2].float()).to(w13.dtype)
-    expected = _reference(
+    expected = fp8_block_scaled_moe_routes(
         x,
         w13,
         w2,
@@ -596,8 +595,8 @@ def test_gluon_block_fp8_packed_warp_stress(
         s2,
         ids,
         weights,
-        0,
-        7.0,
+        first_expert=0,
+        limit=7.0,
         quantized_activations=False,
     )[0]
     raw = gluon_fp8_block_warp_decode_moe(

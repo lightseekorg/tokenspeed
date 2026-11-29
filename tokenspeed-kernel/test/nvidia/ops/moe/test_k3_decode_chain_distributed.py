@@ -32,6 +32,10 @@ import types
 import pytest
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_mxfp4,
+    fake_quantize_fp8_groups,
+)
 from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_support import (
     BATCHES,
     EXPERTS,
@@ -48,8 +52,6 @@ TIE_MARGIN = 1e-5
 pytestmark = pytest.mark.skipif(
     int(os.environ.get("WORLD_SIZE", "1")) != TP, reason="requires TP8"
 )
-
-FP4 = (0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6)
 
 
 def _setup():
@@ -75,23 +77,11 @@ def _require_multicast():
         pytest.skip("platform has no rank-agreed multicast support")
 
 
-def _dequant_fp4(packed, scales):
-    """[rows, k/2] E2M1 pairs and [rows, k/32] E8M0 scales to FP32 [rows, k]."""
-    table = torch.tensor(FP4, device=packed.device)
-    values = torch.stack((table[(packed & 15).long()], table[(packed >> 4).long()]), -1)
-    values = values.flatten(-2)
-    return values * torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
-
-
-def _mxfp8(x, *, floor):
-    """Per-32 MXFP8 E4M3 round trip; ``floor`` picks the floor(log2 amax) - 8 scale."""
+def _mxfp8_floor(x):
+    """Per-32 MXFP8 E4M3 round trip with the floor(log2 amax) - 8 scale."""
     blocks = x.float().unflatten(-1, (-1, 32))
     amax = blocks.abs().amax(-1, keepdim=True).clamp(min=2.0**-126)
-    if floor:
-        exponent = torch.floor(torch.log2(amax)) - 8
-    else:
-        exponent = torch.ceil(torch.log2(amax / 448))
-    scale = torch.exp2(exponent)
+    scale = torch.exp2(torch.floor(torch.log2(amax)) - 8)
     quantized = (blocks / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float()
     return (quantized * scale).flatten(-2)
 
@@ -175,15 +165,20 @@ def _reference(weights, x):
     routed = scores.gather(1, ids)
     routed = routed / (routed.sum(-1, keepdim=True) + 1e-20) * SCALE
 
-    latent = _mxfp8((x32 @ weights.down.float().T).bfloat16(), floor=False)
+    latent = fake_quantize_fp8_groups(
+        (x32 @ weights.down.float().T).bfloat16(),
+        32,
+        power_of_two_scale=True,
+        min_scale=2.0**-126 / 448,
+    )
     combined = torch.zeros(x.shape[0], LATENT, device=x.device)
     for t in range(x.shape[0]):
         chosen = ids[t]
         for r in range(TP):
-            w13 = _dequant_fp4(weights.w13[r][chosen], weights.w13_scale[r][chosen])
-            w2 = _dequant_fp4(weights.w2[r][chosen], weights.w2_scale[r][chosen])
+            w13 = dequantize_mxfp4(weights.w13[r][chosen], weights.w13_scale[r][chosen])
+            w2 = dequantize_mxfp4(weights.w2[r][chosen], weights.w2_scale[r][chosen])
             gate_up = w13 @ latent[t]
-            h = _mxfp8(_situ(gate_up[:, :I_RANK], gate_up[:, I_RANK:]), floor=True)
+            h = _mxfp8_floor(_situ(gate_up[:, :I_RANK], gate_up[:, I_RANK:]))
             out = (w2 @ h.unsqueeze(-1)).squeeze(-1)
             combined[t] += (routed[t].unsqueeze(-1) * out).sum(0)
     rms = torch.rsqrt(combined.pow(2).mean(-1, keepdim=True) + EPS)
