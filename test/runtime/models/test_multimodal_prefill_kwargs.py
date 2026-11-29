@@ -49,14 +49,6 @@ from tokenspeed.runtime.models.minimax_m3 import (
 from tokenspeed.runtime.models.qwen3_5 import Qwen3_5ForConditionalGeneration
 from tokenspeed.runtime.models.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
 
-# Each model's multimodal embedder attribute.
-MODELS = [
-    (Qwen3_5ForConditionalGeneration, "vision_embedder"),
-    (Qwen3OmniMoeForConditionalGeneration, "multimodal_embedder"),
-    (MiniMaxM3SparseForConditionalGeneration, "multimodal_embedder"),
-]
-
-
 class _TextModel(nn.Module):
     def __init__(self):
         super().__init__()
@@ -69,14 +61,12 @@ class _TextModel(nn.Module):
 class _Embedder:
     """Stands in for the vision/audio encoders, which need checkpoint weights."""
 
-    def __init__(self, input_embeds: torch.Tensor, extra: dict):
-        self.input_embeds = input_embeds
+    def __init__(self, media: torch.Tensor, extra: dict[str, torch.Tensor]):
+        self.media = media
         self.extra = extra
-        self.text_embeddings: list[nn.Embedding] = []
 
     def apply(self, *, input_ids, text_embedding, ctx, encoders, multimodal_model):
-        self.text_embeddings.append(text_embedding)
-        return self.input_embeds, dict(self.extra)
+        return text_embedding(input_ids) + self.media, dict(self.extra)
 
 
 class _MultimodalContext:
@@ -89,39 +79,58 @@ def _forward_ctx(*, decode: bool) -> SimpleNamespace:
     return SimpleNamespace(forward_mode=mode)
 
 
-def _model(model_cls, embedder_attr: str, embedder: _Embedder | None):
+def _bare_model(model_cls, embedder: _Embedder | None):
     model = model_cls.__new__(model_cls)
     nn.Module.__init__(model)
     model.model = _TextModel()
     model.is_multimodal_active = embedder is not None
     model.get_multimodal_encoder_specs = dict
-    setattr(model, embedder_attr, embedder)
     return model
 
 
-@pytest.mark.parametrize(("model_cls", "embedder_attr"), MODELS)
-def test_multimodal_prefill_passes_merged_embeddings(model_cls, embedder_attr):
-    merged = torch.randn(3, 4)
+def _qwen3_5(embedder: _Embedder | None) -> Qwen3_5ForConditionalGeneration:
+    model = _bare_model(Qwen3_5ForConditionalGeneration, embedder)
+    model.vision_embedder = embedder
+    return model
+
+
+def _qwen3_omni(embedder: _Embedder | None) -> Qwen3OmniMoeForConditionalGeneration:
+    model = _bare_model(Qwen3OmniMoeForConditionalGeneration, embedder)
+    model.multimodal_embedder = embedder
+    return model
+
+
+def _minimax_m3(embedder: _Embedder | None) -> MiniMaxM3SparseForConditionalGeneration:
+    model = _bare_model(MiniMaxM3SparseForConditionalGeneration, embedder)
+    model.multimodal_embedder = embedder
+    return model
+
+
+MODELS = [_qwen3_5, _qwen3_omni, _minimax_m3]
+
+
+@pytest.mark.parametrize("build_model", MODELS)
+def test_multimodal_prefill_passes_merged_embeddings(build_model):
+    input_ids = torch.tensor([1, 2, 3])
+    media = torch.randn(3, 4)
     extra = {"deepstack_input_embeds": torch.randn(2, 3, 4)}
-    embedder = _Embedder(merged, extra)
-    model = _model(model_cls, embedder_attr, embedder)
+    model = build_model(_Embedder(media, extra))
 
     kwargs = model.prepare_model_kwargs(
         _forward_ctx(decode=False),
-        torch.tensor([1, 2, 3]),
+        input_ids,
         {"multimodal_context": _MultimodalContext(), "spec_step_idx": 0},
     )
 
     assert kwargs.keys() == {"input_embeds", "deepstack_input_embeds"}
-    assert kwargs["input_embeds"] is merged
+    expected = model.model.embed_tokens(input_ids) + media
+    assert torch.equal(kwargs["input_embeds"], expected)
     assert kwargs["deepstack_input_embeds"] is extra["deepstack_input_embeds"]
-    assert embedder.text_embeddings == [model.model.embed_tokens]
 
 
-@pytest.mark.parametrize(("model_cls", "embedder_attr"), MODELS)
-def test_decode_keeps_supplied_embeddings(model_cls, embedder_attr):
-    embedder = _Embedder(torch.randn(3, 4), {})
-    model = _model(model_cls, embedder_attr, embedder)
+@pytest.mark.parametrize("build_model", MODELS)
+def test_decode_keeps_supplied_embeddings(build_model):
+    model = build_model(_Embedder(torch.randn(3, 4), {}))
     supplied = torch.randn(3, 4)
 
     kwargs = model.prepare_model_kwargs(
@@ -131,19 +140,14 @@ def test_decode_keeps_supplied_embeddings(model_cls, embedder_attr):
     )
 
     assert kwargs == {"input_embeds": supplied}
-    assert embedder.text_embeddings == []
 
 
 @pytest.mark.parametrize(
-    ("model_cls", "embedder_attr", "message"),
-    [
-        (Qwen3_5ForConditionalGeneration, "vision_embedder", "disabled"),
-        (Qwen3OmniMoeForConditionalGeneration, "multimodal_embedder", "disabled"),
-        (MiniMaxM3SparseForConditionalGeneration, "multimodal_embedder", "only"),
-    ],
+    ("build_model", "message"),
+    [(_qwen3_5, "disabled"), (_qwen3_omni, "disabled"), (_minimax_m3, "only")],
 )
-def test_language_only_model_rejects_media(model_cls, embedder_attr, message):
-    model = _model(model_cls, embedder_attr, None)
+def test_language_only_model_rejects_media(build_model, message):
+    model = build_model(None)
 
     with pytest.raises(RuntimeError, match=message):
         model.prepare_model_kwargs(
