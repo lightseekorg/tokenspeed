@@ -946,8 +946,7 @@ class DeepseekV41Indexer(nn.Module):
         ):
             rotary._prepare_cache(q.device)
             if self.n_local_heads == 32:
-                # The scorer chooses BF16 sparse or FP32 Full weights, so it
-                # fuses their conversion with RoPE and Q packing in one launch.
+                # The scorer fuses the head-weight conversion with RoPE and Q packing.
                 return (
                     IndexQueryInput(q, positions, rotary.cos_sin_cache, self.scale),
                     weights,
