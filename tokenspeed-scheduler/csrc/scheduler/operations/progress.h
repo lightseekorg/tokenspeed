@@ -91,8 +91,7 @@ public:
           checkpoint_lifecycle_{live.checkpoint_lifecycle},
           published_state_checkpoint_blocks_{live.published_state_checkpoint_blocks},
           published_checkpoint_lifecycle_{live.published_checkpoint_lifecycle},
-          published_state_checkpoint_tokens_{live.published_state_checkpoint_tokens},
-          chunk_state_checkpoint_tokens_{live.chunk_state_checkpoint_tokens} {}
+          published_state_checkpoint_tokens_{live.published_state_checkpoint_tokens} {}
     StagedCacheProgress(const StagedCacheProgress&) = delete;
     StagedCacheProgress& operator=(const StagedCacheProgress&) = delete;
     ~StagedCacheProgress() {
@@ -111,7 +110,6 @@ public:
         live_.published_state_checkpoint_blocks = std::move(published_state_checkpoint_blocks_);
         live_.published_checkpoint_lifecycle = std::move(published_checkpoint_lifecycle_);
         live_.published_state_checkpoint_tokens = published_state_checkpoint_tokens_;
-        live_.chunk_state_checkpoint_tokens = chunk_state_checkpoint_tokens_;
     }
 
     void Commit() noexcept { committed_ = true; }
@@ -128,7 +126,6 @@ private:
     std::vector<CacheBlockRef> published_state_checkpoint_blocks_;
     std::shared_ptr<CheckpointLifecycle> published_checkpoint_lifecycle_;
     std::int32_t published_state_checkpoint_tokens_;
-    std::int32_t chunk_state_checkpoint_tokens_;
     bool committed_{false};
 };
 

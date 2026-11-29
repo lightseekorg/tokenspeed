@@ -898,9 +898,6 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
     if (ends_at_state_checkpoint) {
         cache_progress.published_state_checkpoint_tokens = state_checkpoint;
     }
-    if (ends_at_periodic_checkpoint) {
-        cache_progress.chunk_state_checkpoint_tokens = first_pos;
-    }
     const RequestProgress progress = AdvanceRequestProgress(
         *request, cache_progress, request->NumComputedTokens(), coordinator_.PrefixGranularity(),
         config_.StreamsDeviceCacheToHost(),
@@ -952,6 +949,13 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
         return std::nullopt;
     }
     staged.Commit();
+    // The periodic checkpoint counts only once this admission publishes it:
+    // a step that does not fit may still commit its progress with the pages
+    // published alone (LoneRequestRecovery::publishCompletedPagesFirst), and
+    // its retry at the same frontier must still find the checkpoint due.
+    if (ends_at_periodic_checkpoint) {
+        cache_progress.chunk_state_checkpoint_tokens = first_pos;
+    }
     holdCopyInBlocks(request->CopyInBlocksRef(), std::move(admission->copy_in_blocks));
     const bool completes_prefill = prefill_tokens == unscheduled;
     const std::int32_t decode_reserve = completes_prefill ? reserve_num_tokens_in_next_schedule_event : 0;
