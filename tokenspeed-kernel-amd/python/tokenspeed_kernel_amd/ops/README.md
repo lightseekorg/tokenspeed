@@ -2213,6 +2213,39 @@ state's latency instead of following it. State writes (non-ReplaySSM
 verify) replay the tokens on the FP32 state in a blocked
 layout; the ReplaySSM verify writes none.
 
+### gfx950 GDN chunked prefill
+
+`gluon_gdn_chunk_prefill_gfx950` serves `gdn_chunk_prefill` in place of the
+seven-kernel Triton (FLA) pipeline (two L2 norms, gate cumsum, KK^T, the
+16x16 solve and its merge, the w/u recompute, the state recurrence and the
+output).
+
+#### Contract
+
+- q and k are `[1, T, HQ, 128]`, v is `[1, T, HV, 128]` (BF16) with `HV` a
+  multiple of `HQ`; value head `h` reads key head `h // (HV / HQ)`. g is the
+  log-space gate and beta the post-sigmoid coefficient, both `[1, T, HV]`.
+- `cu_seqlens` (`[N + 1]`) delimits the sequences, which may be empty.
+  `initial_state` is K-last `[N, HV, V, K]` in any float dtype; the final
+  state is FP32 K-last, as the Triton op returns it. `output_h` is not
+  supported; optional state checkpoints (`GdnStateCheckpoints`) are stored
+  from inside the walk.
+- The chunk plan is the Triton op's `prepare_chunk_indices`, which reads the
+  runtime's host chunk-count hint instead of synchronizing. Token, sequence,
+  chunk, time-group counts and the checkpoint interval are runtime values.
+
+#### Algorithm
+
+The KDA prefill's WY chunking with scalar decays. One prepare program per
+(chunk, value head) loads and L2-normalizes the key head's q/k, takes the
+chunk-local gate cumsum, builds `Akk` and `Aqk` from batched band MFMAs,
+inverts `I + Akk` by band in FP32, and writes w, u, Aqk (BF16), the cumsum
+(FP32) and, once per key head, the normalized q/k. The walk carries the state
+and writes the output in the same pass, so per-chunk states and new values
+never reach memory. Q/K stay per key head: the decays are applied to the new
+values (`e^(gc_last - gc)`) and to the output rows (`e^gc`), not to Q/K. Few
+long sequences use the KDA time-group split (summary, chain, walk).
+
 ### KDA chunked prefill (gfx950 / gfx1250)
 
 `gluon_kda_paged_prefill_gfx950` and `gluon_kda_paged_prefill_gfx1250` run
