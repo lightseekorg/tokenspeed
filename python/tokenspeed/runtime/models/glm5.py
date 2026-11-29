@@ -2359,7 +2359,6 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         where ``takes_group_fp8_rows`` selects producer quantization."""
         return takes_group_fp8_rows(self.fused_qkv_a_proj_with_mqa, rows)
 
-    @break_point
     def forward(
         self,
         positions: torch.Tensor,
@@ -2369,18 +2368,21 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         block_scale: torch.Tensor | None = None,
         hidden_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor:
-        """GLM-5 DSA attention, one COARSE breakable-graph break point.
+        """GLM-5 DSA attention with a NARROW prefill-graph break.
 
         ``hidden_fp8``: ``hidden_states`` as the input norm quantized them,
         or None; see
         :meth:`input_takes_group_fp8_rows`. The indexer still reads the BF16
         rows.
 
-        Like DeepSeek V4.1 it does cache-group writes, a data-dependent indexer
-        -> top-k stage and the FlashMLA sparse kernel (plus pre-attn
-        collectives), none capturable. Under a prefill-graph capture the whole
-        attention runs eager (reading the live ``ctx``) while the layer's
-        norms + MoE stay graphed; direct call otherwise (see ``break_point``).
+        The token-shaped projections (the fused q_a/kv_a projection and its
+        pre-attention communication, the q/kv LayerNorms, ``q_b_proj`` and
+        ``o_proj``) stay in the captured prefill graph. Every DSA operation
+        -- the indexer and its index-K write, the data-dependent top-k, the
+        MLA prologue's cache write and the sparse cores -- runs in the eager
+        break :meth:`_sparse_attention`, which narrows a padded replay to its
+        live rows (the contract ``ModelConfig.dsa_padded_prefill_replay``
+        declares); direct calls otherwise (see ``break_point``).
         """
         # Empty (idle / DP-idle) batch: explicit skip, like the sibling MLP/MoE forwards.
         if hidden_states.shape[0] == 0:
@@ -2429,6 +2431,8 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
                 ),
             )
 
+        # Token-shaped, so it may run before the eager break.
+        projected_q = apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
         # A decode round's value projection also quantizes o_proj's input.
         output_fp8 = (
             GroupFp8Rows.empty(
@@ -2437,15 +2441,16 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
             if ctx.num_extends == 0 and takes_group_fp8_rows(self.o_proj, q_a.shape[0])
             else None
         )
-        attn_output = self.forward_dsa_core(
+        attn_output = self._sparse_attention(
             positions,
             hidden_states,
             q_norm,
             latent_cache,
             ctx,
             comm_manager,
-            q_norm_fp8=q_norm_fp8,
-            output_fp8=output_fp8,
+            projected_q,
+            q_norm_fp8,
+            output_fp8,
         )
         if output_fp8 is not None:
             output_fp8 = output_fp8.head(attn_output.shape[0])
@@ -2461,6 +2466,41 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
             return self.o_proj(output_fp8.codes, output_fp8.scales)[0]
         output, _ = self.o_proj(attn_output)
         return output
+
+    @break_point
+    def _sparse_attention(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        q_norm: torch.Tensor,
+        latent_cache: torch.Tensor,
+        ctx: ForwardContext,
+        comm_manager: CommManager,
+        projected_q: torch.Tensor,
+        q_norm_fp8: GroupFp8Rows | None,
+        output_fp8: GroupFp8Rows | None,
+    ) -> torch.Tensor:
+        """The eager break: the indexer and its index-K write, the top-k, the
+        MLA prologue and the sparse cores (``forward_dsa_core``).
+
+        The cache writes and the data-dependent top-k read the live ``ctx``,
+        so every DSA operation stays here, and ``forward_dsa_core`` narrows a
+        padded prefill-graph replay to its live rows. Anything moved out of
+        the break must be token-shaped and read no backend metadata.
+        ``output_fp8`` serves decode rounds only, which no prefill graph
+        records.
+        """
+        return self.forward_dsa_core(
+            positions,
+            hidden_states,
+            q_norm,
+            latent_cache,
+            ctx,
+            comm_manager,
+            projected_q=projected_q,
+            q_norm_fp8=q_norm_fp8,
+            output_fp8=output_fp8,
+        )
 
 
 class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
