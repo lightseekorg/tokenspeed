@@ -49,9 +49,6 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
-from tokenspeed_kernel.ops.attention.dsa import (
-    MXFP4_INDEX_QUERY_FORMAT,
-)
 from tokenspeed_kernel.ops.attention.dsa import cute_dsl as dsa_cute_dsl
 from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode_dcp_records_workspace_bytes,
@@ -88,6 +85,7 @@ from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfi
 from tokenspeed.runtime.models.glm5 import (
     GlmDsaIndexerOutput,
     GlmDsaSparseAttentionMixin,
+    scorers_take_quantized_index_queries,
 )
 from tokenspeed.runtime.models.kimi_k3 import (
     KimiK3ForConditionalGeneration,
@@ -259,31 +257,13 @@ def _scorers_take_quantized_index_queries(
     """Whether both paged top-k scorers (prefill and decode) of an
     ``index_k_format`` plane are registered for this indexer's quantized
     queries on this platform: mxfp4 over an mxfp4 plane, else FP8 E4M3."""
-    if index_k_format == "mxfp4":
-        q_format = MXFP4_INDEX_QUERY_FORMAT
-    else:
-        q_format = dense_tensor_format(torch.float8_e4m3fn)
-    signature = format_signature(
-        q=q_format, weights=dense_tensor_format(torch.bfloat16)
+    return scorers_take_quantized_index_queries(
+        index_heads=indexer.index_n_heads,
+        head_dim=indexer.index_head_dim,
+        topk=indexer.index_topk,
+        index_k_format=index_k_format,
+        logits_dtype=logits_dtype,
     )
-    traits = {
-        "logits_dtype": logits_dtype,
-        "index_heads": indexer.index_n_heads,
-        "head_dim": indexer.index_head_dim,
-        "topk": indexer.index_topk,
-        "index_k_format": index_k_format,
-    }
-    try:
-        for mode in ("dsa_prefill_topk", "dsa_decode_topk"):
-            select_kernel(
-                "attention",
-                mode,
-                signature,
-                traits=traits,
-            )
-    except NoKernelFoundError:
-        return False
-    return True
 
 
 def _fused_decode_topk_solution(
