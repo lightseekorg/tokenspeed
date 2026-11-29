@@ -33,8 +33,10 @@ import logging
 import multiprocessing as mp
 import os
 import signal
+import socket
 import sys
 import threading
+import time
 
 import psutil
 import pytest
@@ -44,6 +46,10 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu")
 
+from tokenspeed.runtime.utils.network import (  # noqa: E402
+    get_free_port,
+    is_port_available,
+)
 from tokenspeed.runtime.utils.process import (  # noqa: E402
     register_child_failure_signals,
     start_process_with_ready_pipe,
@@ -75,6 +81,14 @@ def _wait_for_termination(ready, writer):
     writer.send({"status": "ready"})
     ready.set()
     threading.Event().wait(_TIMEOUT_S * 10)
+
+
+def _hold_port_until_killed(port, ready, writer):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", port))
+        listener.listen()
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        _wait_for_termination(ready, writer)
 
 
 def _report_and_exit(writer):
@@ -171,8 +185,6 @@ def _run_launcher(workers, server_args, path, logging_signal, writer):
                 # rank's readiness unwinds it this way; its process exits
                 # with 1.
                 status = 1
-        for proc, _ in started:
-            proc.join(_TIMEOUT_S)
         writer.send(
             {
                 "status": status,
@@ -260,6 +272,88 @@ def test_repeated_failure_signals_cannot_interrupt_cleanup():
     )
     assert result["status"] == 1
     assert result["alive"] == [False, False]
+
+
+def test_failed_launch_releases_rank_port_before_returning():
+    port = get_free_port()
+    peer_ready = mp.Event()
+    result = _launch(
+        [
+            (_fail_after_ready, ((signal.SIGQUIT,), peer_ready)),
+            (_hold_port_until_killed, (port, peer_ready)),
+        ]
+    )
+    assert result["status"] == 1
+    assert result["alive"] == [False, False]
+    assert result["exitcodes"][1] == -signal.SIGKILL
+    assert is_port_available(port)
+
+
+def _launch_native_rank():
+    from tokenspeed.runtime.entrypoints.engine import launch_scheduler_headless
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    launch_scheduler_headless(
+        ServerArgs(model="unused", device="cpu", world_size=1, nprocs_per_node=1)
+    )
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="requires Linux parent-death signals"
+)
+def test_head_node_rank_releases_port_when_supervisor_is_killed(tmp_path, monkeypatch):
+    # Substitute a port-holding executable for the model host, keeping the
+    # actual headless launcher and its subprocess setup.
+    marker = tmp_path / "rank-ready"
+    host = tmp_path / "test-host"
+    host.write_text(
+        f"#!{sys.executable}\n"
+        "import os, socket, sys, time\n"
+        "from multiprocessing.connection import Connection\n"
+        "from pathlib import Path\n"
+        "control = Connection(int(sys.argv[sys.argv.index('--control-fd') + 1]))\n"
+        "control.recv_bytes()\n"
+        "listener = socket.socket()\n"
+        "listener.bind(('127.0.0.1', 0))\n"
+        "listener.listen()\n"
+        "control.send({'status': 'ready'})\n"
+        f"marker = Path({str(marker)!r})\n"
+        "pending = marker.with_suffix('.tmp')\n"
+        "pending.write_text(f'{os.getpid()} {listener.getsockname()[1]}')\n"
+        "pending.replace(marker)\n"
+        f"time.sleep({_TIMEOUT_S * 10})\n"
+    )
+    host.chmod(0o700)
+    monkeypatch.setenv("TOKENSPEED_HOST_BINARY", str(host))
+
+    launcher = mp.Process(target=_launch_native_rank)
+    launcher.start()
+    rank = None
+    try:
+        deadline = time.monotonic() + _TIMEOUT_S
+        while (
+            not marker.exists() and launcher.is_alive() and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+        assert (
+            marker.exists()
+        ), f"rank did not start (launcher status {launcher.exitcode})"
+        pid, port = map(int, marker.read_text().split())
+        rank = psutil.Process(pid)
+        assert not is_port_available(port)
+
+        launcher.kill()
+        launcher.join(_TIMEOUT_S)
+        assert launcher.exitcode == -signal.SIGKILL
+        deadline = time.monotonic() + 5
+        while not is_port_available(port) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert is_port_available(port), "rank kept its port after its launcher died"
+    finally:
+        with contextlib.suppress(psutil.NoSuchProcess):
+            if rank is not None:
+                rank.kill()
+        _stop_supervisor(launcher)
 
 
 def test_a_launcher_installed_after_a_failure_receives_its_own():

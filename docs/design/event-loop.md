@@ -1718,6 +1718,14 @@ the original serving error.
 Failures outside generation serving use the same native notifier when
 they reach the host's final error handler; their cleanup timing is unchanged.
 
+On shutdown, the headless launcher gives its ranks a shared grace period.
+It kills any remaining local ranks and tracked descendants, then waits
+within a single deadline for them to exit. A cleanup timeout reports the
+remaining PIDs. The launcher can otherwise return the original failure
+status with the local ranks gone, so a restart can reuse the rendezvous port.
+On Linux, ranks on every node also receive a kill signal if their owning
+launcher dies before it can run cleanup.
+
 ### Startup requests
 
 Model warmup runs the model alone on a probe cache. It never reaches the
