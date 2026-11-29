@@ -2043,7 +2043,10 @@ def build_device_side(
     cache_observation_capacity = cache_observation_capacity_from_env(os.environ)
     # Imported here: these pull in the model/backend registries, which
     # import execution types — a module-level import would cycle.
-    from tokenspeed.runtime.distributed.comm_ops import prepare_all_reduce_runtime
+    from tokenspeed.runtime.distributed.comm_ops import (
+        prepare_all_reduce_runtime,
+        prepare_word_max,
+    )
     from tokenspeed.runtime.engine.scheduler_utils import log_gpu_memory_summary
     from tokenspeed.runtime.execution.distributed_initializer import (
         DistributedConfig,
@@ -2148,6 +2151,13 @@ def build_device_side(
         prepare_all_reduce_runtime(groups, model_config.dtype, backend=None)
         if draft_model_config is not None:
             prepare_all_reduce_runtime(groups, draft_model_config.dtype, backend=None)
+        # The greedy argmax over the vocab-sharded head (target and draft)
+        # reduces one packed key per sampled row.
+        prepare_word_max(
+            server_args.mapping.lm_head.tp_group,
+            max_batch_size * decode_input_tokens,
+            backend=None,
+        )
     if communication_first:
         prepare_multimodal()
 
