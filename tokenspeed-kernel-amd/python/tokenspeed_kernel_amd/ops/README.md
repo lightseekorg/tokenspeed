@@ -433,8 +433,18 @@ is fixed by the constexprs alone.
 - `gemm.mv_fp8_weight` selects it up to 32 rows, where it measured faster
   than the BF16 GEMVs on 8192-hidden MLP, output-projection and LM-head
   shards (MI355X, cold weights); larger calls run as 32-row chunks.
-- One binary per (shape, row bucket 16 / 32 / 64 / 128); `M` is a runtime
-  argument, and a row's bits do not depend on the other rows of its bucket.
+- `gemm.mm` also selects it, as `gluon_mm_fp8_channel_gemv_gfx950`, for the
+  16-bit rows of an online-quantized per-channel FP8 call
+  (`mm(x, w.t(), B_scales=s, quant="fp8")`, a W8A8 linear's decode rows) at
+  the weight shapes and rows of `_A16W8_PREFERRED_MAX_M`, where it measured
+  faster than the token quantizer plus the FP8 GEMM it stands in for. It has
+  the `a16_activations` feature: `mm` hands it the rows unquantized, so the
+  result is the weight-only product above (no activation rounding) and the
+  quantizer launch is skipped. Kernel warmup compiles every row bucket it
+  takes (`warm_gluon_gemv_a16w8_gfx950`).
+- One binary per (shape, row bucket 16 / 32 / 64 / 128; with measured tiles
+  1 / 2-4 / 5-8 / 9-16 / 17-32); `M` is a runtime argument, and a row's bits
+  do not depend on the other rows of its bucket.
 
 #### Algorithm
 
@@ -448,6 +458,12 @@ re-reads from L2 (2-17% faster at 1-32 rows on the 248320 x 2560 Qwen3.8
 head, MI350X; 1-8 rows stream the E4M3 weight at about 5 TB/s). Weights
 pass through LDS in E4M3 and upcast (`v_cvt_scalef32_pk_bf16_fp8`) in the
 MFMA operand layout.
+
+Weight shapes with measured tiles (`_A16W8_TILES`, the Qwen3.8-Flash-Next
+TP1 FP8 projections) take a 128-wide K step (256 at 1-4 rows of the
+6144-deep output projection) and 16-64 columns a program, 2-4 programs a
+CU; at decode rows these tiles beat the generic rule and the BF16 GEMVs of
+the same shapes.
 
 ### gfx950 skinny FP8 projection
 
@@ -467,16 +483,20 @@ FP8.
   `max(amax / 448, 1e-12)` and codes `x / scale` rounded once to nearest even,
   both by IEEE FP32 division. The token quantizer, the weight conversion
   (`prepare_fp8_channel_weight`) and the layer boundary's FP8 copy share it.
-- A config exists for `[4608, 8192]` at 17-128 rows; it is the problem
-  filter. It offers the `weight_streaming` feature. Offset, strided or
-  unaligned operands decline it through the traits. One split count per
+- Configs exist for `[4608, 8192]`, `[2560, 6144]` and `[640, 2560]` at
+  17-128 rows; they are the problem filter. Within its measured rows an
+  online-quantized call takes the FP8-weight GEMV instead (it ranks above).
+  It offers the `weight_streaming` feature. Offset, strided or unaligned
+  operands decline it through the traits. One split count per
   weight shape, so a row's bits do not depend on `M` or on the other rows;
   results are deterministic.
 
 #### Algorithm
 
 - A program owns one 64-column weight slab of one K slice (`SPLIT_K` 2 for
-  `[4608, 8192]`) and streams it once from HBM through
+  `[4608, 8192]` and `[640, 2560]`, 6 for `[2560, 6144]`, whose 40 column
+  tiles would otherwise fill a sixth of the CUs) and streams it once from
+  HBM through
   a three-buffer LDS ring of direct-to-LDS loads, two 256-byte K tiles ahead.
   It multiplies all rows of its row tile by the unscaled
   `v_mfma_f32_32x32x64_f8f6f4` (zero scale operands to the scaled MFMA
@@ -566,6 +586,35 @@ contract. Each block product receives its activation scale and then its
 weight scale before accumulation. This order avoids requiring a product of
 scales that could overflow or underflow even when the scaled block result
 is representable.
+
+### gfx950 per-token x per-channel FP8 projection
+
+`gluon_mm_fp8_channel_gfx950` (`launch_gluon_mm_fp8_channel_gfx950` in
+`gemm/mxfp8/mm.py`) is the prefill GEMM of a W8A8 linear with per-channel FP8
+weights: `(A * a_s) @ (B * b_s).T` with E4M3 codes, one FP32 scale per
+activation row (the token quantizer's) and per weight output channel.
+
+#### Contract
+
+- `A`: K-contiguous `[M, K]` E4M3 codes and `M` contiguous FP32 scales; `B`:
+  K-contiguous `[N, K]` E4M3 codes and `N` contiguous FP32 scales. Output
+  BF16 or FP16 with a unit inner stride.
+- `M >= 256` (a runtime argument), `N` divisible by 16, `K > 256` divisible
+  by 32, as for the MXFP8 GEMM.
+- Both scales multiply the FP32 accumulator once, the token scale first,
+  then the output rounds once; split-K partials are scaled before the reduce
+  adds them. Small integer codes with power-of-two scales are bit exact.
+- `gemm.mm` selects it for an FP8 call with row and channel scales (the
+  online-quantized calls of `mm(quant="fp8")` included) at the weight shapes
+  and row counts of `FP8_CHANNEL_PREFERRED_MIN_M`, where it measured faster
+  than the Triton row-wise GEMM.
+
+#### Algorithm
+
+It is the MXFP8 GEMM's native-scale walk (below) with `CHANNEL_SCALES`: the K
+loop passes constant zero scale operands, so the compiler emits the unscaled
+`v_mfma_f32_32x32x64_f8f6f4` and no scale is loaded or staged, and the
+epilogue loads the 256 row and 256 column scales of its tile once.
 
 ### gfx950 MXFP8 decode projection
 

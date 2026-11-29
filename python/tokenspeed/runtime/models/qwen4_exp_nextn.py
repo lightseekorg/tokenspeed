@@ -71,6 +71,9 @@ from tokenspeed.runtime.models.qwen4_exp_monokernel import (
 )
 from tokenspeed.runtime.utils import add_prefix
 
+# The draft's embedding input projection, BF16 in every Quark export.
+_MTP_FC_EMBEDDING = "mtp.fc_embedding"
+
 
 def _resolve_mtp_quant_config(
     quant_config: QuantizationConfig | None,
@@ -97,7 +100,14 @@ def _resolve_mtp_quant_config(
         )
     ):
         return None
-    return quant_config
+    # A quantized MTP layer (e.g. FP8 attention and MXFP4 experts) keeps the
+    # draft's input projection BF16, but Quark leaves ``fc_embedding`` out of
+    # the exclude list; exclude it here so it does not load as MXFP4.
+    if should_ignore_quant_layer(_MTP_FC_EMBEDDING, quant_config.ignored_layers):
+        return quant_config
+    draft_config = copy.copy(quant_config)
+    draft_config.ignored_layers = [*quant_config.ignored_layers, _MTP_FC_EMBEDDING]
+    return draft_config
 
 
 # The MTP layer's MoE block: the one module the draft's MXFP4 expert config
@@ -136,6 +146,7 @@ def _mtp_mxfp4_experts_config(quant_config: QuantizationConfig | None) -> Mxfp4C
         use_dynamic_mxfp4_activations=quant_config.use_dynamic_mxfp4_activations,
         quant_method=quant_config.quant_method,
         fp8_layer_patterns=[],
+        fp8_table_patterns=[],
     )
 
 
@@ -613,6 +624,7 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
             self.config,
             self.mapping,
             weights,
+            quant_config=self.quant_config,
             include_visual=False,
             remap_name=remap,
         )

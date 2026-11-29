@@ -65,7 +65,7 @@ waits for that load, which serialized the chunks (2x slower).
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 
 cdna4 = gl.amd.cdna4
 
@@ -82,11 +82,13 @@ __all__ = [
     "launch_gluon_gemv_a16w8_gfx950",
     "launch_gluon_rmsnorm_gemv_a16w16_gfx950",
     "prefers_gluon_gemv_a16w16_gfx950",
+    "prefers_gluon_gemv_a16w8_gfx950",
     "prefers_gluon_rmsnorm_gemv_a16w16_gfx950",
     "supports_gluon_gated_norm_gemv_a16w16_gfx950",
     "supports_gluon_gemv_a16w16_gfx950",
     "supports_gluon_gemv_a16w8_gfx950",
     "supports_gluon_rmsnorm_gemv_a16w16_gfx950",
+    "warm_gluon_gemv_a16w8_gfx950",
 ]
 
 NUM_WARPS = 4
@@ -152,6 +154,58 @@ _A16W8_WIDE_BLOCK_N = 64
 # and the weight tile (BLOCK_N x BLOCK_K bytes) each stay within 128 B a
 # lane (32 VGPRs; the next iteration's copies double that).
 _A16W8_TILE_BYTES_PER_LANE = 128
+# (N, K) -> {row bucket (_a16w8_row_bucket): (output columns a program,
+# BLOCK_K)} measured faster than the rule of _a16w8_config in cold-weight
+# graph-replay sweeps on MI355X (rows 8-64, BLOCK_K 64-512, 4 or 8 waves).
+# A 128-wide K step keeps two iterations in flight with registers to spare,
+# and 16-64 columns a program spread the weight over 2-4 programs a CU.
+_A16W8_TILES: dict[tuple[int, int], dict[int, tuple[int, int]]] = {
+    # Qwen3.8-Flash-Next TP1 GDN in_proj (q, k, v, z, b, a); faster than the
+    # rule at decode rows.
+    (16480, 2560): {
+        1: (16, 128),
+        4: (16, 128),
+        8: (32, 128),
+        16: (32, 128),
+        32: (64, 128),
+    },
+    # GDN out_proj and attention o_proj.
+    (2560, 6144): {
+        1: (16, 256),
+        4: (16, 256),
+        8: (16, 128),
+        16: (16, 128),
+        32: (16, 128),
+    },
+    # Attention q (with the output gate), k, v.
+    (13312, 2560): {
+        1: (32, 128),
+        4: (32, 128),
+        8: (32, 128),
+        16: (64, 128),
+        32: (64, 128),
+    },
+    # QSA indexer q/k.
+    (640, 2560): {
+        1: (16, 256),
+        4: (16, 256),
+        8: (16, 128),
+        16: (16, 128),
+        32: (16, 128),
+    },
+}
+# Rows the measured tiles cover (the largest bucket of _A16W8_TILES).
+_A16W8_TILES_MAX_M = 32
+# (N, K) -> most rows at which this GEMV (16-bit activations) measured faster
+# than the per-token FP8 W8A8 GEMM it stands in for under ``mm(quant="fp8")``
+# (the token quantizer plus the skinny FP8 GEMM where it has a config, else
+# the Triton row-wise GEMM), MI355X graph replay.
+_A16W8_PREFERRED_MAX_M: dict[tuple[int, int], int] = {
+    (16480, 2560): 16,  # the W8A8 GEMM is faster from 32 rows
+    (2560, 6144): 16,  # the W8A8 GEMM is faster from 32 rows
+    (13312, 2560): 32,
+    (640, 2560): 32,
+}
 
 
 def _gemv_launch_metadata(grid, kernel, args):
@@ -969,9 +1023,25 @@ def _config(m: int, n: int, k: int, cus: int) -> tuple[int, int, int, int, int, 
     return rows, _MFMA_BLOCK_M, block_n, block_k, 0, num_warps
 
 
+def _a16w8_row_bucket(m: int) -> int:
+    """Row bucket of ``_A16W8_TILES``: 1, 2-4, 5-8, 9-16 or 17-32 rows."""
+    return 1 if m == 1 else triton.next_power_of_2(max(m, 4))
+
+
 def _a16w8_config(m: int, n: int, k: int, cus: int) -> tuple[int, int, int, int, int]:
     """``(rows, BLOCK_M, BLOCK_N, BLOCK_K, num_warps)`` of the FP8-weight
     GEMV with ``m`` rows and ``n`` outputs on ``cus`` CUs."""
+    block_m = max(triton.next_power_of_2(m), _MFMA_BLOCK_M)
+    num_warps = _MFMA_LONG_K_WARPS if k >= _MFMA_LONG_K else NUM_WARPS
+    tile = (
+        _A16W8_TILES.get((n, k), {}).get(_a16w8_row_bucket(m))
+        if m <= _A16W8_TILES_MAX_M
+        else None
+    )
+    if tile is not None:
+        rows, block_k = tile
+        block_n = max(triton.next_power_of_2(rows), _MFMA_MIN_BLOCK_N)
+        return rows, block_m, block_n, block_k, NUM_WARPS
     per_cu = triton.cdiv(n, cus)
     max_block_n = (
         _A16W8_WIDE_BLOCK_N
@@ -980,11 +1050,16 @@ def _a16w8_config(m: int, n: int, k: int, cus: int) -> tuple[int, int, int, int,
     )
     rows = min(per_cu, max_block_n)
     block_n = max(triton.next_power_of_2(rows), _MFMA_MIN_BLOCK_N)
-    block_m = max(triton.next_power_of_2(m), _MFMA_BLOCK_M)
-    num_warps = _MFMA_LONG_K_WARPS if k >= _MFMA_LONG_K else NUM_WARPS
     lane_bytes = _A16W8_TILE_BYTES_PER_LANE * _WAVE
     block_k = min(lane_bytes // (2 * block_m), lane_bytes // block_n)
     return rows, block_m, block_n, block_k, num_warps
+
+
+def prefers_gluon_gemv_a16w8_gfx950(m: int, n: int, k: int) -> bool:
+    """Whether this GEMV measured faster than the per-token FP8 GEMM that
+    ``mm(quant="fp8")`` would otherwise run for ``m`` rows of an ``[n, k]``
+    weight (``_A16W8_PREFERRED_MAX_M``)."""
+    return 1 <= m <= _A16W8_PREFERRED_MAX_M.get((n, k), 0)
 
 
 def supports_gluon_gemv_a16w8_gfx950(m: int, n: int, k: int) -> bool:
@@ -1175,6 +1250,61 @@ def launch_gluon_gemv_a16w8_gfx950(
         num_warps=num_warps,
     )
     return out
+
+
+_a16w8_warmed: set[tuple[int, int, int, torch.dtype, torch.device]] = set()
+
+
+def warm_gluon_gemv_a16w8_gfx950(
+    n: int, k: int, max_m: int, dtype: torch.dtype, device: torch.device
+) -> None:
+    """Compile the FP8-weight GEMV for every row bucket up to ``max_m`` rows of
+    an ``[n, k]`` weight, once per shape, so no row count compiles in a graph
+    capture or while serving. Each bucket's tile is a different binary when
+    the shape has measured tiles (``_A16W8_TILES``).
+
+    Args:
+        n: Output columns of the weight.
+        k: Reduction width of the weight.
+        max_m: Most rows a launch takes, at most ``A16W8_MAX_M``.
+        dtype: Activation dtype (BF16 or FP16).
+        device: The GPU the kernel runs on.
+    """
+    key = (n, k, max_m, dtype, device)
+    if key in _a16w8_warmed:
+        return
+    if not supports_gluon_gemv_a16w8_gfx950(max_m, n, k):
+        raise ValueError(f"FP8-weight GEMV does not support M={max_m}, N={n}, K={k}")
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    x = torch.empty((max_m, k), dtype=dtype, device=device)
+    weight = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=device)
+    scale = torch.empty((n,), dtype=torch.float32, device=device)
+    out = torch.empty((max_m, n), dtype=dtype, device=device)
+    # One row count of every bucket (1, 2-4, 5-8, ... rows), the last one
+    # clipped to max_m.
+    for bucket_m in (1, 4, 8, 16, 32, 64, A16W8_MAX_M):
+        m = min(bucket_m, max_m)
+        rows, block_m, block_n, block_k, num_warps = _a16w8_config(m, n, k, cus)
+        compile_ahead(
+            gluon_gemv_a16w8_gfx950,
+            x,
+            weight,
+            scale,
+            out,
+            m,
+            n,
+            rows,
+            x.stride(0),
+            out.stride(0),
+            K=k,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            num_warps=num_warps,
+        )
+        if m == max_m:
+            break
+    _a16w8_warmed.add(key)
 
 
 def supports_gluon_gated_norm_gemv_a16w16_gfx950(
