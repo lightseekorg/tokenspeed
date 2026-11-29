@@ -79,6 +79,22 @@ def _supports_allocator_setting(setting: str) -> bool:
     )
 
 
+# Pinned-allocator options that choose how a buffer is page-locked; either
+# spelling of the registration switch counts as an explicit choice.
+_HOST_REGISTRATION_OPTIONS = (
+    "pinned_use_cuda_host_register",
+    "pinned_use_hip_host_register",
+    "pinned_num_register_threads",
+)
+# hipHostMalloc page-locks a large buffer serially; behind a virtualizing IOMMU
+# it ran at about 0.3 GB/s on MI355X, so a 200 GB Host L2 took about 40 minutes
+# to allocate. malloc plus parallel hipHostRegister locked 8 GB in about 1 s.
+ROCM_HOST_REGISTRATION_DEFAULT = (
+    "pinned_use_hip_host_register:True",
+    "pinned_num_register_threads:64",
+)
+
+
 def set_pinned_allocator_default() -> None:
     """Default the pinned host allocator for fresh worker processes.
 
@@ -86,8 +102,12 @@ def set_pinned_allocator_default() -> None:
     blocks' events: when the forward thread checks them itself, for its
     per-step staging copies, a CUDA host function in flight (the captured
     grammar fill) can hold its ``cudaEventQuery`` for tens of milliseconds.
-    Each setting applies only where the native allocator parses it.
+    On ROCm, buffers are also page-locked by parallel registration
+    (``ROCM_HOST_REGISTRATION_DEFAULT``) unless any registration option is
+    set. Each setting applies only where the native allocator parses it.
     """
+    import torch
+
     # PyTorch reads the first defined variable in this order.
     key = next(
         (
@@ -112,6 +132,13 @@ def set_pinned_allocator_default() -> None:
         ):
             config = f"{config},{default}" if config else default
             added = True
+    if (
+        torch.version.hip
+        and not any(option in config for option in _HOST_REGISTRATION_OPTIONS)
+        and _supports_allocator_setting(ROCM_HOST_REGISTRATION_DEFAULT[0])
+    ):
+        config = ",".join(filter(None, (config, *ROCM_HOST_REGISTRATION_DEFAULT)))
+        added = True
     if added:
         os.environ[key] = config
 

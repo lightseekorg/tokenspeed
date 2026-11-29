@@ -527,8 +527,15 @@ Trainer-side contract:
 
 Host L2 allocation honors PyTorch's original allocator environment variables;
 TokenSpeed does not temporarily override the user's registration or thread
-settings. With no allocator configuration, the original serial path is used.
-To opt into parallel page touching and `cudaHostRegister`, set before startup:
+settings. With no registration option set, NVIDIA uses the original serial
+path. On ROCm the launcher instead defaults to parallel registration
+(`pinned_use_hip_host_register:True,pinned_num_register_threads:64`): serial
+`hipHostMalloc` page-locks large buffers slowly behind a virtualizing IOMMU
+(about 0.3 GB/s measured on MI355X cloud VMs, or about 40 minutes for a 200 GB
+Host L2), while parallel registration takes seconds. Setting any registration
+option, in either the `cuda` or `hip` spelling, keeps your choice.
+To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
+startup:
 
 ```bash
 export PYTORCH_ALLOC_CONF="pinned_use_cuda_host_register:True,pinned_num_register_threads:8"
