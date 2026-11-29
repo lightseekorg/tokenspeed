@@ -918,9 +918,14 @@ optional advanced JSON overrides; it cannot select a different master or tenant.
 There is no separate L3 query port. Defaults are a 500 ms scheduler lookup wait,
 2 s per native RPC, 15 s record lifetime, 5 s required remaining read lifetime,
 4096 minimum extra tokens, at most 65536 restored tokens (also bounded by model
-context), 1024 query keys, 8 candidate boundaries, 4 retained records, a 256 MiB
+context), 1024 query keys, 8 candidate boundaries, 4 retained records, a 512 MiB
 source budget and per-request cap, and 128 MiB source batches (at most 8).
 These limits are conservative defaults, not predictions of every model's cost.
+The byte cap covers the complete checkpoint across all owners, including State
+and Draft dependencies, after deduplication. It is not a per-rank allowance:
+even an 8K prefix may exceed 256 MiB. Increasing this cap does not eagerly
+allocate source buffers or increase the inference Host cache; provider capacity
+and source credits still bound actual preparation.
 A no-hit, timeout, source-budget rejection or retired read failure resumes the
 ordinary compute path without repeatedly querying the same request.
 

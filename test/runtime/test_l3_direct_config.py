@@ -179,6 +179,22 @@ def test_omitted_deadlines_use_defaults_and_explicit_values_override():
     assert [resolved[key] for key in deadlines] == [750, 15000]
 
 
+def test_default_source_budget_accepts_a_large_complete_checkpoint():
+    # Full history plus all TP State shards can exceed 256 MiB even at 8K.
+    cap = 300 * 1024**2
+    values = json.loads(resolve({"max_prepare_bytes": cap}, settings()).config)
+    assert values["max_prepare_bytes"] == cap
+    assert values["source_budget_bytes"] >= cap
+    defaults = json.loads(resolve({}, settings()).config)
+    assert defaults["max_prepare_bytes"] >= cap
+    # A deliberately smaller explicit worker budget must still be enforced.
+    with pytest.raises(ValueError, match="worker budget"):
+        resolve(
+            {"max_prepare_bytes": cap, "source_budget_bytes": 256 * 1024**2},
+            settings(),
+        )
+
+
 @pytest.mark.parametrize(
     "key,value",
     [
