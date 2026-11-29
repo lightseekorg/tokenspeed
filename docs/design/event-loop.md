@@ -461,6 +461,25 @@ same issuing thread as the model's collectives, which keeps the cross-rank
 launch order. `epd_released`, a completion query, reports the slots whose
 copies finished, so the receiver leases them again.
 
+A failed embedding receive retains its published slots until the expected encode
+rank confirms that its writes retired. Empty shards hold no receive memory:
+their cancellation retries do not block memory drain. Cancellation retries
+continue without staged requests; elapsed time never releases a slot. Queued and
+executing writes own their retirement through RAII. Fanout destinations retire
+independently; unknown native-write outcomes pin those destinations and the shared
+source, blocking memory release until the transport can be torn down safely.
+Replies must match the receiver incarnation, room, lease generation and encode
+rank; retired generations and failed rooms cannot be revived by delayed messages.
+Empty-lease replay fences use the receiver incarnation and room, independently
+of physical slots. They remain until sender teardown, since messages have no
+bounded lifetime; their metadata grows with the number of distinct empty rooms.
+
+Duplicate rooms and conflicting destinations cannot replace existing ownership.
+Encode completion is consumed before its source admission is reused; successful
+receive slots wait for the data plane's local copy. These rules apply per rank
+under TP and row sharding, with replica-wide agreement on request admission.
+The lease-aware E/P wire requires matching versions.
+
 An EPD encode rank's loop is its own, with the same split. Each round the
 attention-TP group's first rank relays the frontend's requests to the
 others, in one exchange that also agrees on the send-ring slots free on
