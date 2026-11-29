@@ -416,6 +416,10 @@ OWNED_ATTENTION_OUTPUTS = ("reduce-scatter", "all-to-all")
 # Muse Spark's --prefill-collective-payload choices (the Iris state's
 # MUSE_PAYLOADS; a test checks they match).
 PREFILL_COLLECTIVE_PAYLOADS = ("bf16", "int8-block16")
+# --allreduce-quantization choices: the payload formats of the quantized fused
+# all-reduce + residual + RMSNorm (tokenspeed_kernel's
+# QUANTIZED_ALL_REDUCE_FORMATS), or none.
+ALLREDUCE_QUANTIZATIONS = ("none", "int8", "fp8")
 
 
 def _require_choice(flag: str, value: str, choices: tuple[str, ...]) -> None:
@@ -1069,6 +1073,10 @@ class ServerArgs:
     # For communication + norm fusion
     comm_fusion_max_num_tokens: int = 2048
     enable_allreduce_fusion: bool = False
+    # Payload format of the fused all-reduce + residual + RMSNorm launches
+    # past comm_fusion_max_num_tokens rows (ALLREDUCE_QUANTIZATIONS); "none"
+    # keeps those rows on the exact, unfused reduction.
+    allreduce_quantization: str = "none"
 
     enable_expert_parallel: bool = False
 
@@ -1672,6 +1680,11 @@ class ServerArgs:
             ("--logprob-order", self.logprob_order, LOGPROB_ORDERS),
             ("--moe-combine-order", self.moe_combine_order, MOE_COMBINE_ORDERS),
             ("--dsa-slot-order", self.dsa_slot_order, DSA_SLOT_ORDERS),
+            (
+                "--allreduce-quantization",
+                self.allreduce_quantization,
+                ALLREDUCE_QUANTIZATIONS,
+            ),
         ):
             _require_choice(flag, value, choices)
         if self.sampling_backend is None:
@@ -3858,11 +3871,31 @@ class ServerArgs:
                 "Engram group shards use one cuMem slice per GPU; use --engram-host-table to place it in host NUMA memory"
             )
 
+    def validate_allreduce_quantization(self):
+        """--allreduce-quantization quantizes the fused all-reduce + residual
+        + RMSNorm, so it needs that fusion after every veto, on gfx950."""
+        if self.allreduce_quantization == "none":
+            return
+        if not current_platform().is_cdna4:
+            raise ValueError(
+                f"--allreduce-quantization {self.allreduce_quantization} runs on "
+                "AMD gfx950 (Iris), not on this platform"
+            )
+        if not self.enable_allreduce_fusion or self.comm_fusion_max_num_tokens < 0:
+            raise ValueError(
+                f"--allreduce-quantization {self.allreduce_quantization} quantizes "
+                "the fused all-reduce + residual + RMSNorm, which this "
+                "configuration disables (--enable-allreduce-fusion, auto-enabled "
+                "for single-node attention TP, and the numerics switches that "
+                "veto it)"
+            )
+
     def validate(self):
         # Disaggregation resolution can disable caching (the encode role).
         self.validate_prefix_cache_eviction()
         self.validate_engram_group()
         self.validate_decode_extra_slots()
+        self.validate_allreduce_quantization()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
@@ -6680,6 +6713,21 @@ class ServerArgs:
             type=int,
             default=ServerArgs.comm_fusion_max_num_tokens,
             help="Max num tokens for communication fusion workspace",
+        )
+        parser.add_argument(
+            "--allreduce-quantization",
+            type=str,
+            choices=list(ALLREDUCE_QUANTIZATIONS),
+            default=ServerArgs.allreduce_quantization,
+            help="Payload format of fused tensor-parallel all-reduce + residual "
+            "+ RMSNorm launches with more rows than --comm-fusion-max-num-tokens "
+            "(prefill chunks): 'int8' or 'fp8' (E4M3) codes with an FP32 scale "
+            "per 32 elements, in both halves of a two-shot exchange, about 1.1 "
+            "instead of 2 bytes per element on the fabric. Changes numerics "
+            "(the reduced rows carry two quantization errors; int8 is the more "
+            "accurate) but keeps every rank's residual stream identical. "
+            "'none' (default) keeps those rows on the exact, unfused "
+            "reduction. AMD gfx950, TP4/TP8, with --enable-allreduce-fusion.",
         )
         parser.add_argument(
             "--enable-allreduce-fusion",

@@ -2043,7 +2043,11 @@ def build_device_side(
     cache_observation_capacity = cache_observation_capacity_from_env(os.environ)
     # Imported here: these pull in the model/backend registries, which
     # import execution types — a module-level import would cycle.
-    from tokenspeed.runtime.distributed.comm_ops import prepare_all_reduce_runtime
+    from tokenspeed.runtime.distributed.comm_ops import (
+        prepare_all_reduce_runtime,
+        prepare_quantized_allreduce,
+        reserve_quantized_allreduce,
+    )
     from tokenspeed.runtime.engine.scheduler_utils import log_gpu_memory_summary
     from tokenspeed.runtime.execution.distributed_initializer import (
         DistributedConfig,
@@ -2099,6 +2103,14 @@ def build_device_side(
         max_batch_size * decode_input_tokens,
     )
     with startup_phase("communication.prepare"):
+        if server_args.allreduce_quantization != "none":
+            # The quantized fused all-reduce's mailboxes join the Iris heap,
+            # which the preparations below create.
+            reserve_quantized_allreduce(
+                server_args.mapping.attn.tp_group,
+                model_config.hidden_size,
+                max_forward_tokens,
+            )
         target.prepare_communication_runtime(max_forward_tokens)
         if draft is not None:
             draft.prepare_communication_runtime(max_forward_tokens)
@@ -2148,6 +2160,15 @@ def build_device_side(
         prepare_all_reduce_runtime(groups, model_config.dtype, backend=None)
         if draft_model_config is not None:
             prepare_all_reduce_runtime(groups, draft_model_config.dtype, backend=None)
+        if server_args.allreduce_quantization != "none":
+            # The fused all-reduce + norm launches past the exact kernels'
+            # rows (CommManager.should_fuse), on the attention TP group.
+            prepare_quantized_allreduce(
+                server_args.mapping.attn.tp_group,
+                model_config.hidden_size,
+                max_forward_tokens,
+                server_args.allreduce_quantization,
+            )
     if communication_first:
         prepare_multimodal()
 
