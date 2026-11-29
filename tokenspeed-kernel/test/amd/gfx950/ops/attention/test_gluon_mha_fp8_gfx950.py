@@ -57,7 +57,6 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.mha.prefill import (  # noqa: E4
 FP8 = torch.float8_e4m3fn
 # The head dims prefill accepts; extend also takes 256.
 HEAD_DIMS = [64, 128]
-EXTEND_HEAD_DIMS = [64, 128, 256]
 Q_HEADS = 16
 KV_HEADS = 2
 PAGE_SIZE = 64
