@@ -616,12 +616,6 @@ loop passes constant zero scale operands, so the compiler emits the unscaled
 `v_mfma_f32_32x32x64_f8f6f4` and no scale is loaded or staged, and the
 epilogue loads the 256 row and 256 column scales of its tile once.
 
-#### Performance
-
-At the shapes and row counts it is selected for, it runs ahead of both the
-Triton row-wise GEMM and the BF16 hipBLASLt GEMM it replaces. The token
-quantizer before it is a separate, memory-bound launch.
-
 ### gfx950 MXFP8 decode projection
 
 The gfx950 package provides the weight-bandwidth-bound MXFP8 projection used
