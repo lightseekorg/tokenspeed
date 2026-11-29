@@ -263,8 +263,9 @@ Host allocations follow PyTorch's existing allocator configuration, including
 `PYTORCH_ALLOC_CONF` and its legacy `PYTORCH_CUDA_ALLOC_CONF` name. TokenSpeed
 never overrides an explicit registration method or thread count. Without one,
 NVIDIA keeps the original serial allocation policy, and ROCm defaults to
-parallel registration because serial `hipHostMalloc` of a large Host L2 can take
-tens of minutes on virtualized hosts (see the server configuration's
+parallel registration because it page-locks a large Host L2 faster than serial
+`hipHostMalloc`, modestly on bare metal and by orders of magnitude on hosts
+behind a virtualizing IOMMU (see the server configuration's
 "Scheduler and memory" section).
 
 An L2 buffer retains a 4 KiB-aligned tensor view when the Disk tier requires

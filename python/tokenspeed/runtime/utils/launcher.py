@@ -86,9 +86,11 @@ _HOST_REGISTRATION_OPTIONS = (
     "pinned_use_hip_host_register",
     "pinned_num_register_threads",
 )
-# hipHostMalloc page-locks a large buffer serially; behind a virtualizing IOMMU
-# it ran at about 0.3 GB/s on MI355X, so a 200 GB Host L2 took about 40 minutes
-# to allocate. malloc plus parallel hipHostRegister locked 8 GB in about 1 s.
+# hipHostMalloc page-locks a large buffer serially. malloc plus parallel
+# hipHostRegister was about 3x faster on bare metal with the GPUs in IOMMU
+# passthrough, and orders of magnitude faster on cloud VMs behind a virtualizing
+# IOMMU, where serial allocation of a large Host L2 held startup for tens of
+# minutes.
 ROCM_HOST_REGISTRATION_DEFAULT = (
     "pinned_use_hip_host_register:True",
     "pinned_num_register_threads:64",
