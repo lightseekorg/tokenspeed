@@ -189,6 +189,15 @@ async fn send_messages(
         let push = socket.as_mut().expect("connected above");
         match tokio::time::timeout(io_timeout, push.send(&message.frames)).await {
             Ok(Ok(())) => {}
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+                // Validation precedes every write, so the stream and queued
+                // messages are still usable. Drop only the rejected message.
+                tracing::warn!(
+                    endpoint = lease.address,
+                    %error,
+                    "invalid local PD message; skipping it"
+                );
+            }
             result => {
                 tracing::warn!(
                     endpoint = lease.address,
@@ -396,7 +405,7 @@ mod tests {
             ascii("CancelAck"),
             ascii(7),
             Bytes::new(),
-            Bytes::from(vec![42u8; 65536]),
+            Bytes::from(vec![42u8; 65537]),
         ];
         runtime.block_on(async {
             let mut push = zeromq::PushSocket::new();
@@ -452,9 +461,7 @@ mod tests {
         let mut ready = vec![0u8; usize::from(header[1])];
         stream.read_exact(&mut ready).unwrap();
         stream.write_all(&[0x06]).unwrap();
-        stream
-            .write_all(&u64::from_be_bytes(*b"ancelAck").to_be_bytes())
-            .unwrap();
+        stream.write_all(&65537u64.to_be_bytes()).unwrap();
         assert_disconnected(&mut stream);
         wait_until(|| sender.outgoing.lock().unwrap().is_empty());
     }
@@ -768,6 +775,54 @@ mod tests {
     }
 
     #[test]
+    fn invalid_local_messages_preserve_the_connection_and_backlog() {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let address = format!("tcp://127.0.0.1:{port}");
+        let (incoming, _) = mpsc::channel();
+        let sender = Sockets::start("127.0.0.1", incoming).unwrap();
+        sender
+            .send("127.0.0.1", port, vec![ascii("warmup")])
+            .unwrap();
+        let stream = accept_with_deadline(&listener);
+        // Hold the handshake so every message is queued before sending starts.
+        // Shared bodies exceed the byte budgets without allocating 64 MiB.
+        let chunk = Bytes::from(vec![0u8; 1 << 20]);
+        for frames in [
+            vec![],
+            vec![Bytes::new(); CONTROL_RECEIVE_LIMITS.max_frames + 1],
+            vec![chunk; CONTROL_RECEIVE_LIMITS.max_message_bytes / (1 << 20) + 1],
+        ] {
+            sender.send_coalesced("127.0.0.1", port, frames).unwrap();
+        }
+        for message in ["Cancel", "CancelAck"] {
+            sender
+                .send_coalesced("127.0.0.1", port, vec![ascii(message)])
+                .unwrap();
+        }
+        let pending = sender.outgoing.lock().unwrap()[&address].pending.clone();
+        assert_eq!(pending.lock().unwrap().len(), 5);
+
+        let ready = b"\x04\x1a\x05READY\x0bSocket-Type\x00\x00\x00\x04PULL";
+        let mut stream = raw_handshake(stream, ready);
+        let expected = b"\x00\x06warmup\x00\x06Cancel\x00\x09CancelAck";
+        let mut received = vec![0u8; expected.len()];
+        stream.read_exact(&mut received).unwrap();
+        assert_eq!(received, expected);
+        wait_until(|| pending.lock().unwrap().is_empty());
+
+        // A later retry also uses this stream after all reservations are freed.
+        sender
+            .send_coalesced("127.0.0.1", port, vec![ascii("CancelAck")])
+            .unwrap();
+        let mut retried = [0u8; 11];
+        stream.read_exact(&mut retried).unwrap();
+        assert_eq!(&retried, b"\x00\x09CancelAck");
+    }
+
+    #[test]
     fn a_send_timeout_retires_the_partial_connection_before_retry() {
         use std::io::Read;
 
@@ -805,12 +860,38 @@ mod tests {
     }
 
     #[test]
+    fn ready_at_the_handshake_limit_allows_larger_data_frames() {
+        use std::io::Write;
+
+        let (incoming, received) = mpsc::channel();
+        let receiver = Sockets::start("127.0.0.1", incoming).unwrap();
+        let mut body = b"\x05READY\x0bSocket-Type\x00\x00\x00\x04PUSH\x01x".to_vec();
+        let metadata_len = 65536 - body.len() - 4;
+        body.extend_from_slice(&(metadata_len as u32).to_be_bytes());
+        body.resize(65536, b'x');
+        let mut ready = vec![0x06];
+        ready.extend_from_slice(&(body.len() as u64).to_be_bytes());
+        ready.extend_from_slice(&body);
+        let mut stream = raw_peer(receiver.port(), &ready);
+
+        let payload = vec![42u8; 65537];
+        stream.write_all(&[0x02]).unwrap();
+        stream
+            .write_all(&(payload.len() as u64).to_be_bytes())
+            .unwrap();
+        stream.write_all(&payload).unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            vec![Bytes::from(payload)]
+        );
+    }
+
+    #[test]
     fn receive_limits_apply_before_the_ready_handshake() {
         let (incoming, received) = mpsc::channel();
         let receiver = Sockets::start("127.0.0.1", incoming).unwrap();
         let mut header = vec![0x06];
-        header
-            .extend_from_slice(&(CONTROL_RECEIVE_LIMITS.max_frame_bytes as u64 + 1).to_be_bytes());
+        header.extend_from_slice(&65537u64.to_be_bytes());
         let mut stream = raw_peer(receiver.port(), &header);
         assert_disconnected(&mut stream);
         let (unused, _) = mpsc::channel();

@@ -21,7 +21,7 @@
 //! The PD control channel's ZMTP 3.0 NULL handshake and PUSH/PULL framing.
 //!
 //! Length checks precede payload reads; buffers grow only with received bytes.
-//! A cancelled or failed operation must retire its connection: a partial TCP
+//! Cancelled or failed I/O must retire its connection: a partial TCP
 //! frame cannot be retried on the same stream. `net` owns that lifetime.
 
 use std::{io, sync::mpsc, time::Duration};
@@ -32,6 +32,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
 };
+
+const MAX_HANDSHAKE_FRAME_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct ReceiveLimits {
@@ -284,8 +286,13 @@ impl Connection {
         ready.extend_from_slice(socket_type.name());
         write_frame(&mut connection.io, 0x04, &ready).await?;
         connection.io.flush().await?;
-        let frame = connection
-            .receiver
+        // Bound pre-READY metadata before reading its body, independently of
+        // the larger data-frame budget retained by the connection's receiver.
+        let mut handshake = Receiver::new(ReceiveLimits {
+            max_frame_bytes: limits.max_frame_bytes.min(MAX_HANDSHAKE_FRAME_BYTES),
+            ..limits
+        });
+        let frame = handshake
             .read_frame(&mut connection.io)
             .await?
             .ok_or_else(|| invalid("peer closed before ZMTP READY"))?;
@@ -296,6 +303,8 @@ impl Connection {
         Ok(connection)
     }
 
+    /// InvalidData rejects a local message before any write; the connection
+    /// remains usable. I/O failures may leave a partial frame on the stream.
     pub(super) async fn send(&mut self, frames: &[Bytes]) -> io::Result<()> {
         if frames.is_empty() {
             return Err(invalid("empty PD multipart message"));
