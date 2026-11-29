@@ -69,6 +69,60 @@ row to every rank. It owns its mailboxes and needs no stage counters: an owner
 restores its scatter markers before it publishes the reduced row, and no rank
 starts its next launch before it has every reduced row, so row counts may
 change between launches.
+The generic fused all-reduce + residual + RMSNorm
+(`IrisAllReduceResidualRMSNorm`, behind `allreduce_residual_rmsnorm`) runs
+it wherever it serves the group and width, one launch per window of up to
+`MAX_ROWS` rows: each window is a complete exchange, so windows need nothing
+between them, and the caller's partial is read in place, with no staging copy
+or device barrier. Other groups and widths keep the sentinel mailbox for
+decode rows and the staged pull between two device barriers. Measured at TP4
+on MI355X, `[rows, 6144]` BF16, graph replay of back-to-back calls (us):
+
+| rows | staged path | row-owned | RCCL + RMSNorm |
+|-----:|------------:|----------:|---------------:|
+| 4    | 6.4         | 4.7       | 23.4           |
+| 16   | 9.3         | 5.5       | 44.1           |
+| 32   | 21.6        | 7.3       | 32.0           |
+| 128  | 62.2        | 18.6      | 38.2           |
+| 512  | 200.0       | 73.6      | 86.9           |
+| 2048 | -           | 297.0     | 277.6          |
+
+`run_moe_combine` (behind `moe_combine_allreduce_residual_rmsnorm`) is the
+same exchange on a MoE layer's deferred route outputs: each chunk workgroup
+computes its rank's partial as it reads it, the slot-sum finalize of a MoE
+kernel declaring `deferred_finalize_is_slot_sum` (token-order BF16 route rows,
+every row defined, times their FP32 weights, summed with FMAs in top-k slot
+order and rounded, then the shared expert's row of the routed launch added),
+so the partial is bitwise the kernel's own combine and that launch
+disappears. GLM-5's DeepSeek-V3 layers defer their MoE finalize to the next
+input norm (or the final norm) this way where the fused all-reduce runs.
+Measured on one MI355X with four mock ranks (one stream and graph of 50
+launches each, replayed together, so the times include the ranks sharing the
+GPU; `[rows, 6144]`, top-8 plus a shared expert), the finalize launch +
+row-owned reduction vs the folded one: 22.1 -> 17.5 us at 4 rows, 23.0 ->
+19.6 at 8, 26.6 -> 21.4 at 16. With every route row defined the folded
+finalize reads no expert ids, so its weight and route loads issue together:
+1.3-1.4 us faster at 1-4 rows than the variant that masked dropped routes by
+id, equal from 8.
+
+Both variants can also write the norm output quantized to FP8 for a
+following block-scale FP8 GEMM (`fp8_out`, `fp8_scales_out` on
+`allreduce_residual_rmsnorm` and `moe_combine_allreduce_residual_rmsnorm`):
+E4M3 codes and an FP32 scale per row and 128-column group. The normalizing
+workgroup quantizes the BF16 row it has just stored: each wave holds whole
+groups, so the group max is a cross-lane reduction, and the arithmetic is
+the standalone token-group quantizer's reciprocal form (`scale = max(amax,
+1e-10) / 448`, `code = e4m3(clamp(y * (1 / scale), -448, 448))`), so codes
+and scales are bitwise that quantizer's on the BF16 output, which is itself
+unchanged. Routes without the row-owned kernel (the sentinel mailbox, the
+staged pull, the symmetric-memory Triton fallback) run that quantizer after
+their launches instead. The epilogue adds about 75 instructions per wave
+and no shared memory; measured on one MI355X with four mock ranks
+(`[rows, 6144]`, kernel time of the last rank to arrive), it adds about
+0.5 us per launch (6.3 -> 6.8 us at 32 rows), where the standalone
+quantizer it replaces costs 1.8 us (1 row) to 2.3 us (128 rows) per call
+in graph replay.
+
 
 Muse Spark prepares its collectives for TP4/EP4 or TP8/EP8 on gfx950; its own
 ordinary all-reduces use the same `reduce_ordinary` policy. Its pre-expert
