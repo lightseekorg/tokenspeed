@@ -1462,6 +1462,41 @@ def _selected_slots(
 
 
 @gluon.jit
+def _gather_live_kv(
+    dest, kv, kv_bytes, entries, stride_kv_t, dims, q, q_base, KV_INT64: gl.constexpr
+):
+    """Copy columns ``dims`` of the KV rows ``entries`` into ``dest``
+    (``[dims, entries]``); an empty entry (-1) reads no pool row, whose
+    bytes a free or stale page may hold as NaN.
+
+    A pool under 2**32 bytes takes buffer copies through a descriptor of the
+    pool's ``kv_bytes`` with unsigned 32-bit offsets (they stay below the
+    pool's size) whose empty lanes read zeros. A larger pool takes 64-bit
+    global copies: a masked one would branch around a wholly masked wave and
+    break the async-wait counts, so every lane issues and an empty lane
+    reads the query row at ``q_base`` instead (finite; its probability is
+    exactly zero)."""
+    live = (entries >= 0)[None, :]
+    slots = gl.maximum(entries, 0)
+    if KV_INT64:
+        offs = slots[None, :].to(tl.int64) * stride_kv_t + dims[:, None].to(tl.int64)
+        gl.amd.cdna4.async_copy.global_load_to_shared(
+            dest,
+            gl.where(live, kv + offs, q + (q_base + dims[:, None].to(tl.int64))),
+        )
+    else:
+        offs = slots[None, :].to(tl.uint32) * stride_kv_t.to(tl.uint32) + dims[
+            :, None
+        ].to(tl.uint32)
+        gl.amd.cdna4.buffer.load_to_shared(
+            dest,
+            gl.amd.cdna4.buffer.make_buffer_descriptor(kv, kv_bytes),
+            offs,
+            mask=live,
+        )
+
+
+@gluon.jit
 def _gather_selected(
     dest_klora,
     dest_krope,
@@ -1471,20 +1506,37 @@ def _gather_selected(
     stride_kv_t,
     offs_v_klora,
     offs_r_krope,
+    q,
+    q_base,
     blk_klora: gl.constexpr,
     blk_krope: gl.constexpr,
     D_V: gl.constexpr,
     KV_INT64: gl.constexpr,
 ):
-    """Gather the KV rows of the staged tile's slots (``smem_entries``; slot
-    0, a pool row, where empty) into the two LDS buffers."""
-    slot_k = gl.maximum(smem_entries.load(gl.SliceLayout(0, blk_klora)), 0)
-    slot_r = gl.maximum(smem_entries.load(gl.SliceLayout(0, blk_krope)), 0)
-    _gather_kv_tile(
-        dest_klora, kv, kv_bytes, slot_k, stride_kv_t, offs_v_klora, KV_INT64
+    """Gather the KV rows of the staged tile's slots (``smem_entries``) into
+    the two LDS buffers; empty slots (-1) stage zeros, or the query row
+    ``q_base`` of ``q`` with 64-bit copies (``_gather_live_kv``)."""
+    _gather_live_kv(
+        dest_klora,
+        kv,
+        kv_bytes,
+        smem_entries.load(gl.SliceLayout(0, blk_klora)),
+        stride_kv_t,
+        offs_v_klora,
+        q,
+        q_base,
+        KV_INT64,
     )
-    _gather_kv_tile(
-        dest_krope, kv, kv_bytes, slot_r, stride_kv_t, D_V + offs_r_krope, KV_INT64
+    _gather_live_kv(
+        dest_krope,
+        kv,
+        kv_bytes,
+        smem_entries.load(gl.SliceLayout(0, blk_krope)),
+        stride_kv_t,
+        D_V + offs_r_krope,
+        q,
+        q_base,
+        KV_INT64,
     )
 
 
@@ -1606,6 +1658,8 @@ def _dsa_sparse_decode_fp8_kernel(
     head_q = hg_offset + offs_m_q
     mask_m_q = head_q < num_heads
     q_row_offs = token_idx.to(tl.int64) * stride_q_t + head_q.to(tl.int64) * stride_q_h
+    # The row's first head: what an empty slot's 64-bit gather reads.
+    q_fallback = token_idx.to(tl.int64) * stride_q_t
     q0 = _q_operand(q, q_row_offs, mask_m_q, 0, dot_q, PHASE)
     q1 = _q_operand(q, q_row_offs, mask_m_q, PHASE, dot_q, PHASE)
     q2 = _q_operand(q, q_row_offs, mask_m_q, 2 * PHASE, dot_q, PHASE)
@@ -1639,8 +1693,8 @@ def _dsa_sparse_decode_fp8_kernel(
     acc2 = gl.zeros([BLOCK_H, PHASE], dtype=gl.float32, layout=mfma)
     acc3 = gl.zeros([BLOCK_H, PHASE], dtype=gl.float32, layout=mfma)
     if KV_STAGES == 2:
-        # Stage 0 takes the split's first tile before the loop (pool row 0,
-        # unused, for an empty split).
+        # Stage 0 takes the split's first tile before the loop (no pool row
+        # for an empty split).
         smem_entries.index(0).store(entries)
         entries = _selected_slots(
             topk_indices, idx_row, tile_start + 1, valid_len, local_entry, TILE_K
@@ -1655,6 +1709,8 @@ def _dsa_sparse_decode_fp8_kernel(
             stride_kv_t,
             offs_v_klora,
             offs_r_krope,
+            q,
+            q_fallback,
             blk_klora,
             blk_krope,
             D_V,
@@ -1670,8 +1726,8 @@ def _dsa_sparse_decode_fp8_kernel(
                 topk_indices, idx_row, tile + 2, valid_len, local_entry, TILE_K
             )
             gl.barrier()
-            # Past the split's last tile this gathers pool row 0 (the empty
-            # slots), unused: a branch around the copies costs more.
+            # Past the split's last tile this stages empty slots, unused: a
+            # branch around the copies costs more.
             _gather_selected(
                 smem_klora.index(1 - stage),
                 smem_krope.index(1 - stage),
@@ -1681,6 +1737,8 @@ def _dsa_sparse_decode_fp8_kernel(
                 stride_kv_t,
                 offs_v_klora,
                 offs_r_krope,
+                q,
+                q_fallback,
                 blk_klora,
                 blk_krope,
                 D_V,
@@ -1704,6 +1762,8 @@ def _dsa_sparse_decode_fp8_kernel(
                 stride_kv_t,
                 offs_v_klora,
                 offs_r_krope,
+                q,
+                q_fallback,
                 blk_klora,
                 blk_krope,
                 D_V,
