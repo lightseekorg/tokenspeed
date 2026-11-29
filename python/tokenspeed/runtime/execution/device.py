@@ -1209,7 +1209,7 @@ class DeviceHandle:
                 return placement.snapshot_load()
 
     def set_expert_recording(self, enabled: bool) -> None:
-        """An ordered forward-thread command on the two edges of a short window."""
+        """Toggle expert-load recording at the edges of a short window."""
         self.settle()
         executor = self._executor
         with executor.device_module.stream(executor.execution_stream):

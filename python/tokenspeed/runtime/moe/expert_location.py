@@ -706,7 +706,7 @@ class ExpertLocationMetadata:
 def preserve_expert_load_for_warmup(
     placements: Sequence[ExpertLocationMetadata], execution_stream
 ) -> Iterator[None]:
-    """Restore the recording models' counters after synthetic forwards on this device."""
+    """Restore local expert-load counters after synthetic forwards."""
     if not placements:
         yield
         return
@@ -933,7 +933,10 @@ _global_expert_location_metadata: ExpertLocationMetadata | None = None
 def set_global_expert_location_metadata(
     metadata: ExpertLocationMetadata | None,
 ) -> None:
-    """Install the placement used to build the current model (None: trivial routing)."""
+    """Install the expert placement for the model being built.
+
+    Pass ``None`` for trivial routing.
+    """
     global _global_expert_location_metadata
     _global_expert_location_metadata = metadata
 

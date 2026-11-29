@@ -1227,7 +1227,7 @@ class HostDataPlane:
     def snapshot_expert_load(
         self,
     ) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
-        """Return each bank's physical counts, current slot map and logical load."""
+        """Return each bank's slot counts, slot map and logical load."""
         snapshot = self._device.snapshot_expert_load(draft=False)
         counts = snapshot.physical_count.tolist()
         placement = snapshot.physical_to_logical_map.tolist()

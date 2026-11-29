@@ -102,7 +102,7 @@ class ExpertLoadRowMask:
         return self.mask[:num_rows]
 
     def mark_local(self, capacity: int, live: int) -> None:
-        """Mark the real prefix of a rank-local routed batch before graph replay."""
+        """Mark the live prefix of a rank-local batch before graph replay."""
         if not 0 <= live <= capacity:
             raise ValueError(f"{live} live expert-load rows exceed capacity {capacity}")
         rows = self.rows(capacity)

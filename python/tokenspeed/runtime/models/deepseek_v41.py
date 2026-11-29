@@ -3194,11 +3194,12 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
 
     @property
     def routed_experts_weights_of_layer(self):
-        """Return contiguous views of the processed MXFP4 weight and UE8M0 scale slots.
+        """Return contiguous expert weight and scale slot views.
 
         Each layer maps to its gate/up weights and scales, then its down weights
-        and scales. The views share storage with the strided tensors used by
-        captured kernels, so overwriting a slot updates those kernels' inputs.
+        and scales. The processed weights use MXFP4 and the scales use UE8M0.
+        The views share storage with the strided tensors used by captured
+        kernels, so overwriting a slot updates those kernels' inputs.
         """
         return {
             layer.ffn.layer_index: (

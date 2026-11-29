@@ -368,7 +368,7 @@ class BaseDrafter:
         """Select physical target extent for capture; None restores eager policy."""
 
     def mark_packed_verify_rows(self, mask: torch.Tensor, *, bs: int) -> None:
-        """Mark the live target rows for ``bs`` requests in the selected packed graph."""
+        """Mark live target rows for ``bs`` requests in the packed graph."""
         raise ValueError(f"{type(self).__name__} does not support packed verification")
 
     def target_forward_context(self, ctx: ForwardContext) -> AbstractContextManager:
