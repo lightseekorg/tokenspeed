@@ -49,6 +49,7 @@ from tokenspeed.runtime.models.minimax_m3 import (
 from tokenspeed.runtime.models.qwen3_5 import Qwen3_5ForConditionalGeneration
 from tokenspeed.runtime.models.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
 
+
 class _TextModel(nn.Module):
     def __init__(self):
         super().__init__()
