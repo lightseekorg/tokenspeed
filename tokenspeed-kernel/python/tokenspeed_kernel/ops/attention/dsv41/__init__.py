@@ -411,7 +411,8 @@ def allocate_fp8_output(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Allocate E4M3 codes [rows, groups, 4096] and packed int32 UE8M0 scales.
 
-    Each group holds eight 512-wide query heads. Scales have shape [rows, groups, 32]
+    Return (codes, scales), both allocated on device. Each group holds eight
+    512-wide query heads. Scales have shape [rows, groups, 32]
     with row stride one and physical capacity rounded up to a multiple of four rows.
     Padding is always zero. Set zeroed=True for sparse writes. With zeroed=False
     the caller fills every logical row before projection.
