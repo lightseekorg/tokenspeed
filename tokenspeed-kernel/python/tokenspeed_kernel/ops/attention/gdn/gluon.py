@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Registration shims for the AMD Gluon GDN decode / MTP-verify kernels."""
+"""Registration shims for the AMD Gluon GDN decode, verify and prefill kernels."""
 
 from __future__ import annotations
 
@@ -37,6 +37,14 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
 
 if current_platform().is_amd:
+    from tokenspeed_kernel.ops.attention.gdn import (
+        GdnChunkPrefillResult,
+        GdnStateCheckpoints,
+    )
+    from tokenspeed_kernel.ops.attention.gdn._triton.index import (
+        prepare_chunk_indices,
+    )
+    from tokenspeed_kernel.ops.tuning import is_warming_up
     from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.decode_mtp import (
         GDN_DECODE_MTP_KEY_DIM,
         GDN_DECODE_MTP_MAX_TOKENS,
@@ -49,6 +57,12 @@ if current_platform().is_amd:
         GDN_DECODE_STEP_STATE_DTYPES,
         GDN_DECODE_STEP_VALUE_DIMS,
         launch_gluon_gdn_decode_step_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.prefill import (
+        GDN_CHUNK_PREFILL_CHUNK_SIZE,
+        GDN_CHUNK_PREFILL_KEY_DIM,
+        GDN_CHUNK_PREFILL_VALUE_DIM,
+        launch_gluon_gdn_chunk_prefill_gfx950,
     )
 
     _GFX950 = CapabilityRequirement(
@@ -194,4 +208,84 @@ if current_platform().is_amd:
             norm_gate=None if output_norm is None else output_norm.gate,
             norm_weight=None if output_norm is None else output_norm.weight,
             norm_eps=None if output_norm is None else output_norm.eps,
+        )
+
+    @register_kernel(
+        "attention",
+        "gdn_chunk_prefill",
+        name="gluon_gdn_chunk_prefill_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "head_dim": frozenset({GDN_CHUNK_PREFILL_KEY_DIM}),
+            "value_head_dim": frozenset({GDN_CHUNK_PREFILL_VALUE_DIM}),
+            "num_v_gte_num_q": frozenset({True}),
+            "output_h": frozenset({False}),
+            "qk_l2norm": frozenset({False, True}),
+            "state_checkpoints": frozenset({False, True}),
+        },
+    )
+    def gluon_gdn_chunk_prefill_gfx950(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        scale: float | None,
+        initial_state: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        qk_l2norm: bool = False,
+        output_final_state: bool = True,
+        output_h: bool = False,
+        state_checkpoints: GdnStateCheckpoints | None = None,
+    ) -> GdnChunkPrefillResult:
+        """gfx950 ``gdn_chunk_prefill``: a fused prepare kernel and a fused
+        state/output walk (see the kernel module).
+
+        The final state is FP32 K-last ``[N, HV, V, K]``, as the Triton
+        backend returns it. The chunk plan reuses the Triton backend's
+        ``prepare_chunk_indices``, which reads the host chunk-count hint the
+        runtime binds to ``cu_seqlens`` instead of synchronizing.
+        """
+        if output_h:
+            raise NotImplementedError("gfx950 GDN prefill returns no checkpoints h")
+        chunk_size = GDN_CHUNK_PREFILL_CHUNK_SIZE
+        checkpoint_kwargs = {}
+        if state_checkpoints is not None:
+            states = state_checkpoints.states
+            if (
+                state_checkpoints.every_n_tokens <= 0
+                or state_checkpoints.every_n_tokens % chunk_size
+                or states.dtype != torch.float32
+                or not states.is_contiguous()
+                or states.shape[1:] != (v.shape[-2], v.shape[-1], k.shape[-1])
+            ):
+                raise ValueError(
+                    f"state checkpoints need a positive multiple of {chunk_size} "
+                    "tokens and a contiguous FP32 K-last [rows, H, V, K] buffer"
+                )
+            checkpoint_kwargs = dict(
+                checkpoint_every_n_tokens=state_checkpoints.every_n_tokens,
+                checkpoint_states=states,
+                checkpoint_cu_starts=state_checkpoints.cu_starts,
+            )
+        out, final_state = launch_gluon_gdn_chunk_prefill_gfx950(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=k.shape[-1] ** -0.5 if scale is None else scale,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=prepare_chunk_indices(cu_seqlens, chunk_size),
+            qk_l2norm=qk_l2norm,
+            warm_variants=is_warming_up(),
+            **checkpoint_kwargs,
+        )
+        return GdnChunkPrefillResult(
+            out=out, final_state=final_state if output_final_state else None
         )
