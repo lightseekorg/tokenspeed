@@ -814,7 +814,8 @@ eviction takes it like any cached entry, and none of them is a demoted
 in-forward checkpoint. A step that does not fit and publishes only its completed
 pages (`LoneRequestRecovery::publishCompletedPagesFirst`) leaves the checkpoint
 due, so the retry at the same chunk end publishes it. Refused with
-`checkpoint_granularity > 1`, which shapes chunks itself.
+`checkpoint_granularity > 1`, which shapes chunks itself; a decode server, which
+computes no prompt, ignores it.
 
 **Aligned state checkpoints.** A State group can declare
 `checkpoint_granularity`, a multiple of the prefix-hash grain. Its published

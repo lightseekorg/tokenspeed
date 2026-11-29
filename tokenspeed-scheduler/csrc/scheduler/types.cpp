@@ -147,7 +147,10 @@ void SchedulerConfig::Validate() const {
     if (state_checkpoint_chunk_interval < 0) {
         throw std::invalid_argument("Scheduler: state_checkpoint_chunk_interval must be >= 0");
     }
-    if (state_checkpoint_chunk_interval > 0) {
+    // A decode server computes no prompt, so it ignores the interval, as it
+    // does state_checkpoint_in_forward: a flag template shared with the
+    // prefill peer must not stop it from starting.
+    if (state_checkpoint_chunk_interval > 0 && role != Role::kD) {
         if (disable_prefix_cache) {
             throw std::invalid_argument("Scheduler: state_checkpoint_chunk_interval requires prefix caching");
         }

@@ -909,6 +909,36 @@ TEST_F(ChunkStateCheckpointSuite, RejectsConfigurationsItCannotServe) {
     EXPECT_THROW(aligned.Validate(), std::invalid_argument);
 }
 
+// A decode server's prompts land from its prefill peer, so it accepts the
+// interval it ignores, as it does state_checkpoint_in_forward, where a
+// prefill server refuses it: a flag template shared with the peer must not
+// stop it from starting. A negative interval is still refused.
+TEST_F(ChunkStateCheckpointSuite, ADecodeServerAcceptsTheIntervalItIgnores) {
+    const auto decode_config = [&] {
+        SchedulerConfig cfg = WithHostPackingFromDevice(MakeConfig());
+        cfg.role = Role::kD;
+        for (CacheGroupConfig& group : cfg.cache_groups) {
+            group.transfer_policy = group.attn_kind == AttnKind::kState ? CacheTransferPolicy::LatestSnapshot
+                                                                        : CacheTransferPolicy::FullSuffix;
+        }
+        return cfg;
+    };
+    SchedulerConfig no_prefix_cache = decode_config();
+    no_prefix_cache.disable_prefix_cache = true;
+    EXPECT_NO_THROW(no_prefix_cache.Validate());
+    SchedulerConfig aligned = decode_config();
+    aligned.state_checkpoint_in_forward = false;
+    for (CacheGroupConfig& group : aligned.cache_groups) {
+        if (group.attn_kind == AttnKind::kState) {
+            group.checkpoint_granularity = 2 * kP;
+        }
+    }
+    EXPECT_NO_THROW(aligned.Validate());
+    SchedulerConfig negative = decode_config();
+    negative.state_checkpoint_chunk_interval = -1;
+    EXPECT_THROW(negative.Validate(), std::invalid_argument);
+}
+
 class RetainedCheckpointRetrySuite : public StateCheckpointInForwardSuite {
 protected:
     SchedulerConfig MakeConfig() override {

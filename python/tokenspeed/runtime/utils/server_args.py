@@ -4262,8 +4262,8 @@ class ServerArgs:
             "resumes at the last such chunk end before the divergence instead of "
             "recomputing from the previous checkpoint, often the start. Each "
             "checkpoint holds one state block until the cache evicts it. 0 (the "
-            "default) is off. Requires prefix caching. See "
-            "docs/design/scheduler.md section 1.2.",
+            "default) is off. Requires prefix caching; a decode server ignores "
+            "it. See docs/design/scheduler.md section 1.2.",
         )
 
         # KVStore

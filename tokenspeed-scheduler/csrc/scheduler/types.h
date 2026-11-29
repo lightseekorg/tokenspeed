@@ -268,7 +268,8 @@ struct SchedulerConfig {
     // one block per State group until eviction takes it like any cached
     // entry. 0 (the default) is off. Requires prefix caching and a cacheable
     // State group; refused with checkpoint_granularity > 1, which shapes
-    // chunks itself (docs/design/scheduler.md §1.2).
+    // chunks itself. A decode server ignores it (docs/design/scheduler.md
+    // §1.2).
     std::int32_t state_checkpoint_chunk_interval{0};
     // Under cache pressure, a State checkpoint more than
     // checkpoint_retention_leaf_distance from the newest checkpoint on its
