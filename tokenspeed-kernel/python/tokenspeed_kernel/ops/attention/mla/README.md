@@ -20,6 +20,12 @@ step, and the gate scales that step before rounding again.
 Row counts and row strides are runtime values; the gate may be a column view
 of a wider projection row.
 
+Shapes no registered kernel serves (GLM-5.3's 256-wide value heads, prefill
+chunks) take the unfused path. On AMD its batched GEMM is the `gemm.bmm`
+operator over strided views: it reads the token-major `[tokens, heads, 512]`
+latents and writes the token-major output in place, where Torch's `bmm` would
+copy both.
+
 ## KVP decode value tail (`DcpValueTail`)
 
 Under decode context parallelism a rank attends every gathered head over its
