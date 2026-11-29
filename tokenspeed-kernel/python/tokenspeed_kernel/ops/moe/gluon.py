@@ -46,6 +46,7 @@ from tokenspeed_kernel.signature import (
     format_signature,
     format_signatures,
 )
+from tokenspeed_kernel.workspace import add_state_region_setter
 
 platform = current_platform()
 
@@ -1546,6 +1547,7 @@ if platform.is_amd:
         gluon_mxfp_dynamic_mxfp4_fused_moe,
         gluon_mxfp_fused_moe,
         gluon_mxfp_precomputed_mxfp4_fused_moe,
+        set_sorted_ready_region,
         sorted_route_capacity,
         warm_gluon_mxfp4_situ_prefill_rows,
     )
@@ -1576,6 +1578,8 @@ if platform.is_amd:
         preprocess_gluon_mxfp4_gfx1250_moe_weights,
         preprocess_gluon_mxfp4_gfx1250_situ_moe_weights,
     )
+
+    add_state_region_setter(set_sorted_ready_region)
 
     def gluon_mxfp4_gfx950_moe_weights(plan: dict, w: torch.nn.Module):
         return preprocess_gluon_mxfp4_gfx950_moe_weights(plan, w, preshuffle=True)

@@ -113,9 +113,12 @@ Qwen3.8-Flash-Next decode batches.
   in `_PREFILL_SHAPES` when its workgroups, one 256x256 output block per CU,
   keep most CUs busy. Long reductions past two rounds of workgroups also need
   nearly every CU busy.
-- The decode kernel takes contiguous inputs with `2 <= M <= 256` and writes BF16
+- The decode kernel takes contiguous inputs with `2 <= M <= 512` and writes BF16
   or FP32 (the MoE router). It runs only `(N, K)` and M buckets
-  (`4, 8, 16, 32, 64, 128, 256`) with a measured config in `_DECODE_CONFIGS`; each
+  (`4, 8, 16, 32, 64, 128, 256, 512`) with a measured config in
+  `_DECODE_CONFIGS`. A shape may also list finer bounds inside a bucket
+  (`144, 160, 192, 288`), each serving the rows from the bucket below up to it,
+  so a few rows past a power of two do not take the next bucket's tiles. Each
   entry beat `torch.mm` (hipBLASLt) by at least 4%, at the row counts its
   model sends, in cold-cache sweeps at Kimi K3 TP8, Muse Spark TP4/TP8 and
   Qwen3.8-Flash-Next TP1/TP2 shapes; table comments note the exceptions.
@@ -149,16 +152,23 @@ columns onto the last valid one and mask them out of the stores. XCD-aware
 grouped tile ordering distributes adjacent output tiles across the eight XCDs.
 
 Decode GEMMs are weight-bandwidth bound, so the decode kernel uses 16- to
-64-row tiles over one- to three-buffer LDS pipelines and splits K when the
-output alone has too few tiles to fill the GPU. When a program's K range has at
+128-row tiles over one- to three-buffer LDS pipelines and splits K when the
+output alone has too few tiles to fill the GPU. Tiles whose operands fill
+`4096 / BLOCK_K` rows can run on eight waves. When a program's K range has at
 most eight tiles, it can instead give each tile its own LDS buffer and issue
 every copy up front, waiting on one memory round trip rather than one per
-refilled buffer. Each split writes an FP32 partial through to memory, waits for
-its stores, and bumps a per-tile counter with a relaxed atomic; the last split
-to arrive sums all partials in split order with cache-bypassing loads, writes
-C, and resets the counter, so one launch does both phases without an
-acquire-release fence and results are deterministic. The caller passes the
-counters zeroed and gets them back zeroed (`gemm/splitk.py`);
+refilled buffer; longer ranges run those buffers as a ring that keeps all but
+one K tile in flight. A row tail (`TAIL_M`, the ninth config element) gives each
+program a second accumulator of `TAIL_M` rows that reuses every weight tile
+the main one reads, so a row count such as 144 or 288 streams the weight once;
+it runs only in the ring. Each split writes an FP32 partial through to memory,
+each 16x16 MFMA block stored as 1 KiB in lane order so every store and uncached
+reload covers whole cache lines, waits for its stores, and bumps a per-tile
+counter with a relaxed atomic; the last split to arrive sums all partials in
+split order with cache-bypassing loads, writes C, and resets the counter, so
+one launch does both phases without an acquire-release fence and results are
+deterministic. The caller passes the counters zeroed and gets them back zeroed
+(`gemm/splitk.py`);
 `gluon_mm_a16w16_decode_num_counters_gfx950` sizes them. Tiles with at least
 eight outputs per lane store C through a row-contiguous layout, 16 bytes per
 lane. An optional XCD remap keeps the M tiles that share a weight tile on one
@@ -3097,6 +3107,31 @@ The A8W4 SiTU tensor-parallel experts on gfx950 also read MXFP4 banks in the
 N16 layout when a plan asks for it (`moe_plan(expert_layout="n16")`). Their
 results are bit-identical to the default gdot128 layout. The N16 prefill
 takes E2M1 activations only.
+
+### Expert-sorted A8W4 SiTU decode on gfx950
+
+With a 384-wide intermediate and every expert local (Kimi K3 TP8),
+`gluon_mxfp4_fp8_precomputed_situ` sorts 2-288 decode rows by expert into
+16-row blocks (`A8W4_SORTED_DECODE_ROWS`). The bound keeps 48 requests'
+6-token verify off package prefill, whose 16-row expert tiles are mostly
+padding at a few rows per expert. A stage-1 tile computes W13 and SiTU for one
+block and a stage-2 tile one W2 column slice of it. On the N16 bank:
+
+- 16-48 rows run both stages in one launch. Stage-1 programs come first in id
+  order; each writes its intermediate through to memory and counts itself in
+  its block's ready word (one 128-byte line per block). A stage-2 program
+  waits until its block's stage-1 tiles have counted; programs issue in id
+  order, so it only waits on programs already running. Every launch leaves
+  each counter at a multiple of its period, so a device's launches share one
+  buffer and must not run concurrently. The buffer is allocated at the first
+  eager call, inside the zeroed-state region registered through
+  `add_state_region_setter` so that it survives a memory release; a launch
+  captured before then takes the two-launch path.
+- In that launch and from 24 rows, stage 1 splits K across the CTA's four
+  warps and streams the weights straight into registers, without an LDS ring.
+- Each launch deals the valid blocks' tiles to the eight XCDs in contiguous
+  runs, so a block's tiles share one L2, and stage 2 reads its E8M0 scales as
+  aligned 32-bit words, each holding two N16 tiles' scales of two K tiles.
 
 ### gfx950 dynamic-MXFP4 (A4W4) SiLU experts
 
