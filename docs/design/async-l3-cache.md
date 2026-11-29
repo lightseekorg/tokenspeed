@@ -31,6 +31,11 @@ Host registration regions to the peer engine, preserving its Device regions.
 Separate overlapping partitions of one Host allocation can fail native memory
 registration even when each partition succeeds independently.
 
+The separate layout-metadata staging frame is page-aligned and registered during
+Store connection on the initialization thread. Background layout workers reuse
+that registration; they do not register memory without an Ascend device context.
+Its existing retirement and quarantine rules also apply during shutdown.
+
 The C++ cache subsystem selects reusable prefixes, allocates blocks and owns
 their references. The executor's workers receive immutable keys and Host byte
 ranges; they call neither the scheduler nor GPU APIs or collectives, and no

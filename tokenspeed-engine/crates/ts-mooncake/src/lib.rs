@@ -39,6 +39,7 @@ use std::{
     sync::Arc,
 };
 
+pub mod memory;
 pub mod offload;
 pub mod store;
 

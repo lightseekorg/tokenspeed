@@ -27,7 +27,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ts_mooncake::store::{regex_escape, Store as Client, StoreLibrary, StoreSetup};
+use ts_mooncake::{
+    memory::AlignedBuffer,
+    store::{regex_escape, Store as Client, StoreLibrary, StoreSetup},
+};
 
 use crate::{
     layout::Range,
@@ -143,10 +146,17 @@ pub(crate) fn registration_regions(
 }
 
 struct MetadataBuffer {
-    bytes: Box<[u8]>,
+    bytes: AlignedBuffer,
     retired: bool,
 }
 impl MetadataBuffer {
+    fn allocate() -> Self {
+        Self {
+            bytes: AlignedBuffer::zeroed(crate::store::MAX_METADATA_BYTES),
+            retired: true,
+        }
+    }
+
     fn host(&self) -> HostBuffer {
         HostBuffer {
             base: self.bytes.as_ptr() as usize,
@@ -160,17 +170,9 @@ impl MooncakeStore {
         &self,
         slot: &'a mut Option<MetadataBuffer>,
     ) -> Result<&'a mut MetadataBuffer, StoreError> {
-        if slot.is_none() {
-            let bytes = vec![0u8; crate::store::MAX_METADATA_BYTES].into_boxed_slice();
-            self.client
-                .register_buffer(bytes.as_ptr() as usize, bytes.len())
-                .map_err(failed)?;
-            *slot = Some(MetadataBuffer {
-                bytes,
-                retired: true,
-            });
-        }
-        let buffer = slot.as_mut().unwrap();
+        let buffer = slot
+            .as_mut()
+            .ok_or_else(|| StoreError("layout metadata staging is closed".into()))?;
         if !buffer.retired {
             return Err(StoreError("layout metadata staging is quarantined".into()));
         }
@@ -191,6 +193,11 @@ impl MooncakeStore {
         for &region in &registrations {
             client.register_buffer(host.address(region), region.size)?;
         }
+        // Registration needs the initialization thread's device context.
+        // Metadata I/O workers can use this registration without inheriting it.
+        let metadata = MetadataBuffer::allocate();
+        let buffer = metadata.host();
+        client.register_buffer(buffer.base, buffer.len)?;
         tracing::info!(
             protocol = %setup.protocol,
             master = %setup.master_server_address,
@@ -203,7 +210,7 @@ impl MooncakeStore {
             host,
             in_flight_puts: InFlightPuts::default(),
             registrations,
-            metadata: Mutex::new(None),
+            metadata: Mutex::new(Some(metadata)),
         })
     }
 
