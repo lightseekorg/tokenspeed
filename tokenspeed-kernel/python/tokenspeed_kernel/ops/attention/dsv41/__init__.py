@@ -319,10 +319,17 @@ def swa_rope_scatter(
 
 
 def snapshot_swa_prefix(cache, descriptor, cache_format):
-    """Gather the live SWA prefix before the in-graph cache insert.
+    """Gather the live SWA prefix into the caller's BF16 workspace.
 
-    The int64 descriptor holds slot and destination pointers, row count and
-    capacity, followed by the stage's prefill and live row counts.
+    Args:
+        cache: Paged uint8 field [pages, 64, row_bytes] with contiguous page bytes.
+        descriptor: Six contiguous int64 words on the cache device. They hold
+            pointers to the int64 slots and BF16 [capacity, 512] destination,
+            the row count and capacity, then the prefill and live row counts.
+        cache_format: "swa" (528 bytes per row) or "swa_v4" (584 bytes per row).
+
+    Writes to the descriptor's destination before the in-graph cache insert
+    and returns None.
     """
     _kernel("snapshot_swa_prefix", cache)(cache, descriptor, cache_format)
 
@@ -2146,8 +2153,25 @@ def verify_layout(
 def prepare_index_query(
     query: IndexQueryInput, weights, index_cache, *, candidate_consumer, num_live_rows
 ):
-    """Rotate Q and scale head weights for this cache's scorer.
-    MXFP4 packing masks padded rows. The BF16 path rotates Q in place."""
+    """Rotate queries and scale head weights for the index scorer.
+
+    Args:
+        query: Pre-RoPE BF16 queries and their RoPE inputs.
+        weights: Unscaled BF16 head weights [tokens, heads].
+        index_cache: Paged index key cache used to select the scorer and layout.
+        candidate_consumer: Whether the query is for sparse candidate scoring.
+        num_live_rows: Optional device int64 scalar giving the live prefix length.
+            The packed path writes neutral codes, scales and weights to padded
+            rows when this count is supplied.
+
+    Returns:
+        (PreparedIndexQuery, scaled_weights) if the selected native MXFP4 scorer
+        accepts packed queries. A candidate consumer with supported sparse
+        page geometry gets BF16 weights. Full scoring uses the dtype selected
+        by TOKENSPEED_DSV41_MQA_REDUCE_DTYPE (FP32 by default). The fallback
+        rotates query.values in place and returns (rotated_query, scaled_weights)
+        with BF16 weights.
+    """
     args = (
         query.values,
         weights,
