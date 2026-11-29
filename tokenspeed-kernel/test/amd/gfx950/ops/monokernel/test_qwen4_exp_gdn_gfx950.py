@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from qwen4_exp_reference import a16w8, fp8_rows
 from utils import is_cdna4
 
 if not is_cdna4():
@@ -79,12 +80,18 @@ def _gdn_kernel(
     trace.flush(table, trace_buf)
 
 
-def test_gated_deltanet_matches_tokenspeed_math():
+# "fp8": a weight-only FP8 in_proj_qkvzba (E4M3 rows, FP32 row scales), whose
+# projections match TokenSpeed's FP8-weight decode GEMV.
+@pytest.mark.parametrize("weights_format", ["bf16", "fp8"])
+def test_gated_deltanet_matches_tokenspeed_math(weights_format):
     torch.manual_seed(0)
     dev = "cuda"
     mixed = torch.randn(HIDDEN, device=dev).bfloat16()
     # in_proj_qkvzba: q | k | v, z, then b | a.
     in_proj = (torch.randn(QKV + VALUE + 96, HIDDEN, device=dev) * 0.02).bfloat16()
+    in_scale = None
+    if weights_format == "fp8":
+        in_proj, in_scale = fp8_rows(in_proj)
     conv_w = (torch.randn(QKV, 4, device=dev) * 0.5).bfloat16()
     conv_state = torch.randn(3, QKV, 3, device=dev).bfloat16()
     a_log = torch.randn(48, device=dev) * 0.5
@@ -112,6 +119,7 @@ def test_gated_deltanet_matches_tokenspeed_math():
             a_log,
             dt_bias,
             norm_w,
+            in_scale,
         ),
         # Decode: the window after the token goes to the output page.
         (
@@ -134,7 +142,10 @@ def test_gated_deltanet_matches_tokenspeed_math():
     torch.cuda.synchronize()
 
     # Projection and conv.
-    proj = (in_proj.float() @ mixed.float()).bfloat16()
+    if weights_format == "fp8":
+        proj = a16w8(mixed[None], in_proj, in_scale)[0]
+    else:
+        proj = (in_proj.float() @ mixed.float()).bfloat16()
     window = torch.cat([conv_before[1].float(), proj[:QKV, None].float()], 1)
     conv = window * conv_w.float()
     conv = conv[:, 0] + conv[:, 1] + conv[:, 2] + conv[:, 3]
@@ -144,6 +155,12 @@ def test_gated_deltanet_matches_tokenspeed_math():
     torch.testing.assert_close(
         got[QKV:].float(), proj[QKV : QKV + VALUE].float(), rtol=1e-2, atol=1e-2
     )
+    if weights_format == "fp8":
+        # The z rows against the regular FP8-weight GEMV: at most one BF16
+        # step apart (the FP32 sums run in another order).
+        torch.testing.assert_close(
+            got[QKV:].float(), proj[QKV : QKV + VALUE].float(), rtol=2**-7, atol=1e-5
+        )
     new_conv = torch.cat([conv_before[1][:, 1:], proj[:QKV, None]], 1)
     torch.testing.assert_close(
         conv_state[2].float(), new_conv.float(), rtol=1e-2, atol=1e-2
