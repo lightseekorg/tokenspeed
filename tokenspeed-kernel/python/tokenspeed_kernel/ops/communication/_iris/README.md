@@ -149,7 +149,11 @@ launch's epoch once the row's stores complete. Programs take rows from one
 work counter per phase (send, reduce, normalize) instead of a fixed share:
 the fabric serves CUs unevenly (with fixed shares the last program finished
 the first phase well after the first), and a row moves on as soon as its
-flags are set. The flags of one launch order every mailbox reuse in the next,
+flags are set. Once some program has more than one slot to send, only the
+first programs to start send (half of them; three quarters for the MoE
+combine below) and the rest normalize: fewer concurrent senders use the
+links better, and the local normalization runs under the transfers instead
+of after them. The flags of one launch order every mailbox reuse in the next,
 so launches need no barrier and may change row counts. Everything the state
 holds, mailboxes, flags, epochs and counters, lives on the heap; callers
 reserve its bytes before the heap exists.
@@ -161,6 +165,16 @@ partials: BF16 rounding alone 3.0e-3 / 2.8e-3; int8 g32 7.5e-3 / 1.3e-2; int8
 g128 8.9e-3 / 2.5e-2; fp8 g32 3.2e-2 / 8.6e-3; fp8 g128 3.4e-2 / 1.1e-2.
 Against a residual stream three times the update's RMS the new residual's
 error is 1.4e-3 / 1.8e-3 for int8 g32 (BF16: 6.7e-4 / 4.4e-4).
+
+A MoE layer's output can enter the quantized kernel unfinalized
+(`run_moe_combine`, behind `quantized_moe_combine_allreduce_residual_rmsnorm`
+and the runtime's deferred MoE combine): where phases 1 and 2 read a row of
+the partial, they compute it from the row's top-k route rows, weights and
+shared-expert row with `moe_finalize_add_shared`'s arithmetic, so the outputs
+are bitwise those of the separate finalize followed by `run`. The kernel then
+reads `top_k + 1` BF16 rows per partial row from local memory; that traffic
+mostly hides under the fabric, so the folded launch measured faster than the
+finalize and the reduction as two launches.
 
 Muse Spark prepares its collectives for TP4/EP4 or TP8/EP8 on gfx950; its own
 ordinary all-reduces use the same `reduce_ordinary` policy. Its pre-expert
