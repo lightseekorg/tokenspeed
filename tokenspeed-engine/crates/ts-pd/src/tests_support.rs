@@ -151,7 +151,7 @@ const NATIVE: &str = r#"
 #include <stdio.h>
 #include <unistd.h>
 
-#define ENGINES 4
+#define ENGINES 8
 #define REGIONS 8
 #define PORT_BASE 41000
 

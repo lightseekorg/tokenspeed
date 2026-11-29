@@ -65,15 +65,26 @@ fn sender(library: &NativeLibrary, source: &[u8]) -> (BootstrapServer, Sender) {
 }
 
 fn receiver(library: &NativeLibrary, pool: &[u8], timeout: Duration, tp_size: i64) -> Receiver {
+    receiver_rank(library, pool, timeout, tp_size, 0, false)
+}
+
+fn receiver_rank(
+    library: &NativeLibrary,
+    pool: &[u8],
+    timeout: Duration,
+    tp_size: i64,
+    tp_rank: i64,
+    shard: bool,
+) -> Receiver {
     Receiver::start_standalone(
         ReceiverConfig {
             tp_size,
-            tp_rank: 0,
+            tp_rank,
             hidden: 1,
             num_deepstack: 0,
             dtype: "torch.uint8".to_owned(),
             element_size: 1,
-            shard: false,
+            shard,
             pool: Some(PoolRegion {
                 base: pool.as_ptr() as u64,
                 slot_bytes: pool.len() as u64,
@@ -417,4 +428,273 @@ fn cancel_before_destination_and_duplicate_cancel_are_idempotent() {
     assert!(!sender.shared.state().rooms[&15].sending);
     sender.fail(15, "end test");
     assert_eq!(sender.concluded(), vec![15]);
+}
+
+/// Exercise the same replica-MIN decision as the control loop: a timeout
+/// fails every P rank, while retirement still belongs to each rank's writer.
+fn parallel_cancellation(encode_tp: usize, prefill_tp: usize, shard: bool, rows: i64) {
+    let libraries: Vec<_> = (0..encode_tp).map(|_| NativeLibrary::new()).collect();
+    let sources: Vec<_> = (0..encode_tp)
+        .map(|rank| {
+            [
+                vec![0x41 + rank as u8; BYTES],
+                vec![0x61 + rank as u8; BYTES],
+            ]
+            .concat()
+        })
+        .collect();
+    let server = BootstrapServer::start(0, Registry::Addresses).unwrap();
+    let mut senders: Vec<_> = (0..encode_tp)
+        .map(|rank| {
+            let mut config = peer(
+                &libraries[rank],
+                vec![(sources[rank].as_ptr() as usize, sources[rank].len())],
+            );
+            config.engine_rank = rank as i64;
+            Sender::start(SenderConfig {
+                peer: config,
+                bootstrap_url: format!("http://127.0.0.1:{}/route", server.port()),
+                tp_size: encode_tp as i64,
+                bootstrap_timeout: Duration::from_secs(60),
+                transfer_workers: 1,
+            })
+            .unwrap()
+        })
+        .collect();
+    let pools: Vec<_> = (0..prefill_tp).map(|_| vec![0x5a; BYTES]).collect();
+    let mut receivers: Vec<_> = (0..prefill_tp)
+        .map(|rank| {
+            receiver_rank(
+                &libraries[rank / (prefill_tp / encode_tp)],
+                &pools[rank],
+                Duration::from_secs(2),
+                prefill_tp as i64,
+                rank as i64,
+                shard,
+            )
+        })
+        .collect();
+    let make_item = |room| EmbeddingItem {
+        rows,
+        ..item(&server, room)
+    };
+    let make_chunk = |source: &[u8], room| EmbeddingChunk {
+        rows,
+        nbytes: rows as u64,
+        ..chunk(source, room)
+    };
+    let fanout = prefill_tp / encode_tp;
+    libraries[0].block_writes();
+    for sender in &mut senders {
+        assert!(sender.begin(20));
+        assert!(!sender.begin(20));
+    }
+    for receiver in &mut receivers {
+        receiver.stage("original", &[make_item(20)]);
+        receiver.stage("duplicate", &[make_item(20)]);
+        receiver.stage("duplicate-items", &[make_item(21), make_item(21)]);
+        assert_eq!(receiver.poll(), vec![1, 0, 0]);
+        assert!(receiver.settle(&[1, 0, 0]).is_empty());
+    }
+    wait(|| {
+        for receiver in &mut receivers {
+            receiver.poll();
+        }
+        senders
+            .iter()
+            .all(|sender| sender.shared.state().rooms[&20].complete())
+    });
+    let blocked_infos: Vec<_> = senders[0].shared.state().rooms[&20]
+        .infos
+        .values()
+        .cloned()
+        .collect();
+    for (rank, sender) in senders.iter_mut().enumerate() {
+        sender.send(make_chunk(&sources[rank], 20));
+    }
+    assert!(libraries[0].wait_write_entered(Duration::from_secs(5)));
+    // A successful writer may finish before another E rank's blocked write.
+    wait(|| {
+        receivers.iter_mut().enumerate().all(|(rank, receiver)| {
+            let code = receiver.poll()[0];
+            rank < fanout || code == 2
+        })
+    });
+    wait(|| {
+        receivers
+            .iter_mut()
+            .map(|receiver| receiver.poll()[0])
+            .min()
+            == Some(0)
+    });
+    for receiver in &mut receivers {
+        assert!(receiver.settle(&[0]).is_empty());
+    }
+    // Even an otherwise matching retirement from another E rank is no fence.
+    for info in &blocked_infos {
+        senders[0]
+            .shared
+            .transport
+            .sockets
+            .send(
+                &info.endpoint,
+                info.port,
+                Reply::new(info, 1, None).to_frames(),
+            )
+            .unwrap();
+    }
+    // Missing ACKs outlive a cancel retry; no staged request drives this wait.
+    thread::sleep(Duration::from_millis(1200));
+    for (rank, receiver) in receivers.iter_mut().enumerate() {
+        receiver.release(&[]);
+        assert_eq!(receiver.awaiting_release(), rank < fanout);
+        receiver.stage("fresh", &[make_item(22)]);
+    }
+    for (rank, sender) in senders.iter_mut().enumerate() {
+        assert!(sender.begin(22));
+        sender.send(make_chunk(&sources[rank][BYTES..], 22));
+    }
+    for receiver in &mut receivers[..fanout] {
+        assert_eq!(receiver.poll(), vec![1]);
+    }
+    assert!(senders[0].concluded().is_empty());
+    libraries[0].release_writes();
+    wait(|| {
+        receivers
+            .iter_mut()
+            .map(|receiver| receiver.poll()[0])
+            .min()
+            == Some(2)
+    });
+    for (rank, receiver) in receivers.iter_mut().enumerate() {
+        let landed = receiver.settle(&[2]);
+        let part = &landed[0].items[0];
+        let (start, count) = if shard {
+            crate::epd::shard_rows(rows, rank as i64, prefill_tp as i64)
+        } else {
+            (0, rows)
+        };
+        assert_eq!(
+            (part.row_start, part.row_count, part.sharded),
+            (start, count, shard)
+        );
+        assert_eq!(part.slot, (count > 0).then_some(0));
+        assert!(pools[rank][..count as usize]
+            .iter()
+            .all(|&byte| byte == 0x61 + (rank / fanout) as u8));
+        assert!(pools[rank][count as usize..]
+            .iter()
+            .all(|&byte| byte == 0x5a));
+        receiver.release(&part.slot.into_iter().collect::<Vec<_>>());
+        assert!(!receiver.awaiting_release());
+    }
+    for sender in &mut senders {
+        let mut concluded = sender.concluded();
+        concluded.sort_unstable();
+        assert_eq!(concluded, vec![20, 22]);
+    }
+}
+
+#[test]
+fn prefill_tp_full_copies_retire_before_reuse() {
+    parallel_cancellation(1, 4, false, 7);
+}
+
+#[test]
+fn encoder_and_prefill_tp_full_copies_retire_before_reuse() {
+    parallel_cancellation(2, 4, false, 7);
+}
+
+#[test]
+fn encoder_and_prefill_tp_row_shards_retire_before_reuse() {
+    parallel_cancellation(2, 4, true, 7);
+}
+
+#[test]
+fn empty_prefill_shards_join_parallel_retirement() {
+    parallel_cancellation(2, 4, true, 3);
+}
+
+#[test]
+fn lost_retirement_replies_keep_the_slot_until_a_retry_is_answered() {
+    let library = NativeLibrary::new();
+    let server = BootstrapServer::start(0, Registry::Addresses).unwrap();
+    // A network peer deliberately withholds ACKs. No native writer exists,
+    // so this peer can safely acknowledge any cancellation it receives.
+    let (incoming, messages) = mpsc::channel();
+    let remote = crate::Sockets::start("127.0.0.1", incoming).unwrap();
+    http::put_json(
+        &format!("http://127.0.0.1:{}/route", server.port()),
+        &json!({"role": "Prefill", "world_size": 1, "dp_size": 1,
+            "rank_ip": "127.0.0.1", "rank_port": remote.port(), "engine_rank": 0}),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let pool = vec![0x5a; BYTES];
+    let mut prefill = receiver(&library, &pool, Duration::from_secs(60), 1);
+    prefill.stage("unacknowledged", &[item(&server, 30)]);
+    let mut published = None;
+    wait(|| {
+        prefill.poll();
+        while let Ok(frames) = messages.try_recv() {
+            if let Ok(info) = TransferInfo::from_frames(&frames) {
+                published = Some(info);
+            }
+        }
+        published.is_some()
+    });
+    let info = published.unwrap();
+    assert!(prefill.settle(&[0]).is_empty());
+    // The request has left the staged list; background retries must continue.
+    for _ in 0..3 {
+        let frames = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(TransferInfo::is_cancel(&frames));
+        assert_eq!(TransferInfo::from_frames(&frames[1..]).unwrap(), info);
+        prefill.release(&[]);
+        assert_eq!(prefill.poll(), Vec::<i64>::new());
+        assert!(prefill.awaiting_release());
+    }
+    prefill.stage("fresh", &[item(&server, 31)]);
+    assert_eq!(prefill.poll(), vec![1]);
+    let acknowledge = |info: &TransferInfo| {
+        remote
+            .send(
+                &info.endpoint,
+                info.port,
+                Reply::new(info, 0, None).to_frames(),
+            )
+            .unwrap();
+    };
+    acknowledge(&info);
+    let mut fresh = None;
+    wait(|| {
+        prefill.poll();
+        while let Ok(frames) = messages.try_recv() {
+            if let Ok(info) = TransferInfo::from_frames(&frames) {
+                fresh = Some(info);
+            }
+        }
+        fresh.is_some()
+    });
+    let fresh = fresh.unwrap();
+    assert_eq!(fresh.room, 31);
+    assert_eq!(fresh.embedding_ptr, info.embedding_ptr);
+    assert!(fresh.generation > info.generation);
+    assert!(pool.iter().all(|&byte| byte == 0x5a));
+    assert!(prefill.settle(&[0]).is_empty());
+    acknowledge(&fresh);
+    wait(|| {
+        prefill.release(&[]);
+        !prefill.awaiting_release()
+    });
+}
+
+#[test]
+fn prefill_tp_row_shards_retire_before_reuse() {
+    parallel_cancellation(1, 4, true, 7);
+}
+
+#[test]
+fn equal_encoder_and_prefill_tp_retire_before_reuse() {
+    parallel_cancellation(2, 2, true, 7);
 }

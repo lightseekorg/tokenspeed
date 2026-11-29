@@ -280,21 +280,3 @@ cargo run --release --example generate -- tcp://127.0.0.1:30500 <N> <max-new-tok
 ```
 
 Each line of the prompts file is a comma-separated list of prompt token ids.
-
-
-### EPD lifecycle regressions
-
-Run the CPU transfer lifecycle suite from this directory:
-
-```sh
-cargo test --locked -p tokenspeed-pd --lib epd::sender::lifecycle_tests
-```
-
-It uses real sender/receiver state, bootstrap HTTP and control sockets with a
-native host-memory copy fixture (a C compiler is required). The queued-write
-case holds one worker, expires a second receive, waits past the former
-ten-second quarantine, and checks that the second write cannot touch a reused
-slot. Other cases cover cancellation during encoding and native writes,
-incomplete fanout, uncertain write failure, duplicate rooms and destinations,
-and stale replies. The optional RDMA tests in `epd::live_tests` separately
-require `TS_MOONCAKE_LIBRARY` and hardware.
