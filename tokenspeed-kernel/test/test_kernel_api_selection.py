@@ -4195,6 +4195,7 @@ def test_qsa_indexer_selects_gluon_on_gfx950(
         for name in (
             "gluon_qsa_block_scores_gfx950",
             "gluon_qsa_block_topk_select_gfx950",
+            "gluon_qsa_block_topk_stream_gfx950",
         )
     ]
     if None in gluon_specs:
@@ -4232,11 +4233,10 @@ def test_qsa_indexer_selects_gluon_on_gfx950(
         return scores, topk, stream
 
     assert all(spec.priority == Priority.SPECIALIZED for spec in gluon_specs)
-    # Streaming top-k has only the portable implementation.
     assert select(mi350_platform) == (
         "gluon_qsa_block_scores_gfx950",
         "gluon_qsa_block_topk_select_gfx950",
-        "triton_qsa_block_topk_stream",
+        "gluon_qsa_block_topk_stream_gfx950",
     )
     assert select(mi450_platform) == (
         "triton_qsa_block_scores",
@@ -8313,6 +8313,32 @@ def test_mha_plan_keeps_b300_prefill_prewrite(b300_platform):
         for solution in (None, "fa4"):
             plan = _attention_mha_pkg.mha_plan(torch.bfloat16, 64, solution=solution)
             assert plan["extend_mode"] == "prewrite"
+    finally:
+        Platform.override(host_platform)
+        registry.clear_cache()
+
+
+@pytest.mark.parametrize(
+    "arch_version,mixed_decode",
+    [
+        (ArchVersion(9, 5), False),
+        (ArchVersion(12, 0), True),
+        (ArchVersion(12, 5), False),
+    ],
+)
+def test_mha_plan_runs_mixed_batch_decode_rows_where_a_kernel_asks(
+    mi350_platform, arch_version, mixed_decode
+):
+    host_platform = Platform.get()
+    registry = KernelRegistry.get()
+    try:
+        Platform.override(replace(mi350_platform, arch_version=arch_version))
+        registry.clear_cache()
+        for solution in (None, "triton"):
+            plan = _attention_mha_pkg.mha_plan(torch.bfloat16, 64, solution=solution)
+            assert plan["mixed_decode"] == mixed_decode
+        plan = _attention_mha_pkg.mha_plan(torch.bfloat16, 64, solution="gluon")
+        assert not plan["mixed_decode"]
     finally:
         Platform.override(host_platform)
         registry.clear_cache()

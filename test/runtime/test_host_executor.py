@@ -1064,7 +1064,7 @@ class TestGroupAwareWireTest:
         assert (executor._transfer_geometry) is (bound_geometry)
         assert ([count for count, _ in trackers]) == ([3, 1])
 
-    def test_direct_keeps_host_geometry_and_npu_binds_device_geometry(self, subtests):
+    def test_direct_and_npu_init_keep_geometry_on_the_host(self, subtests):
         executor_module = self._executor_module()
         lanes_module = _lanes_module()
         HostCacheExecutor = executor_module.HostCacheExecutor
@@ -1094,10 +1094,14 @@ class TestGroupAwareWireTest:
         )
         tracker = Mock()
         tracker.event_sets = [object()]
-        bound_geometry = object()
-        unbound_geometry = SimpleNamespace(
-            device_rows=None, bind=Mock(return_value=bound_geometry)
-        )
+
+        bound_geometry = SimpleNamespace(device_rows="bound")
+
+        def _make_unbound_geometry(**_kwargs):
+            unbound = SimpleNamespace(
+                device_rows=None, bind=Mock(return_value=bound_geometry)
+            )
+            return unbound
 
         with (
             patch.object(
@@ -1121,19 +1125,23 @@ class TestGroupAwareWireTest:
             patch.object(
                 executor_module.device_module, "stream", return_value=nullcontext()
             ),
-            # NPU allocations and warmup kernels are unavailable in this geometry test.
-            patch.object(executor_module, "StagingBuffer", side_effect=Mock),
-            patch.object(HostCacheExecutor, "_warmup_restore_transfers"),
             patch.object(executor_module, "HostTransferWorkspace", side_effect=Mock),
+            patch.object(executor_module, "StagingBuffer", side_effect=Mock),
             patch.object(lanes_module, "HostTransferWorkspace", side_effect=Mock),
+            patch.object(HostCacheExecutor, "_warmup_restore_transfers"),
             patch.object(
                 lanes_module,
                 "build_host_transfer_geometry",
-                return_value=unbound_geometry,
+                side_effect=_make_unbound_geometry,
             ) as build_geometry,
         ):
-            for io_backend, device_type in (("direct", "cuda"), ("kernel", "npu")):
+            for io_backend, device_type, expect_bound in (
+                ("direct", "cuda", False),
+                ("direct", "npu", False),
+                ("kernel", "npu", True),
+            ):
                 with subtests.test(io_backend=io_backend, device_type=device_type):
+                    device = SimpleNamespace(type=device_type)
                     field = SimpleNamespace(
                         field_id="field",
                         device_buffer_index=0,
@@ -1143,9 +1151,7 @@ class TestGroupAwareWireTest:
                     )
                     layout = SimpleNamespace(
                         num_lcm_blocks=2,
-                        buffers=(
-                            SimpleNamespace(device=SimpleNamespace(type=device_type)),
-                        ),
+                        buffers=(SimpleNamespace(device=device),),
                         groups=(
                             SimpleNamespace(
                                 group_id="group",
@@ -1170,17 +1176,13 @@ class TestGroupAwareWireTest:
                         world_cpu_group=None,
                         block_alignment=1,
                     )
-                    if io_backend == "direct":
-                        assert executor._transfer_geometry is unbound_geometry
-                        assert executor._transfer_geometry.device_rows is None
-                        unbound_geometry.bind.assert_not_called()
+                    if expect_bound:
+                        assert (executor._transfer_geometry) is (bound_geometry)
                     else:
-                        assert executor._transfer_geometry is bound_geometry
-                        unbound_geometry.bind.assert_called_once_with(
-                            layout.buffers[0].device, non_blocking=False
-                        )
+                        assert (executor._transfer_geometry.device_rows) is None
+                        executor._transfer_geometry.bind.assert_not_called()
 
-        assert (build_geometry.call_count) == (2)
+        assert (build_geometry.call_count) == (3)
 
     def test_optional_dependency_shim_restores_existing_modules(self):
         protected_names = (

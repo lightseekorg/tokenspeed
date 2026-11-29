@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.ops.activation.triton import silu_and_mul
 from tokenspeed_kernel.ops.gemm import (
     KIMI3_HIDDEN_SIZE,
     KIMI3_QKVFAB_SIZE,
@@ -30,9 +31,14 @@ from tokenspeed_kernel.ops.gemm import (
     grouped_bf16_projection,
 )
 from tokenspeed_kernel.ops.gemm._gluon.gemv import gluon_simt_gemm_fp32
+from tokenspeed_kernel.ops.gemm._triton.mxfp4 import triton_mm_mxfp4
 from tokenspeed_kernel.ops.gemm.native import MV_FP8_WEIGHT_SIGNATURES
-from tokenspeed_kernel.ops.gemm.triton import MXFP4_LINEAR_SIGNATURES
+from tokenspeed_kernel.ops.gemm.triton import (
+    MXFP4_LINEAR_LINEAR_LAYOUT,
+    MXFP4_LINEAR_SIGNATURES,
+)
 from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.quantization.triton import mxfp4_quantize
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -157,6 +163,18 @@ if platform.is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         supports_gluon_mm_a16w16_decode_weight_gfx950 as _supports_decode_weight,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.pipelined import (
+        compile_gluon_mm_a16w16_pipelined_gfx950 as _compile_mm_a16w16_pipelined,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.pipelined import (
+        launch_gluon_mm_a16w16_pipelined_gfx950 as _mm_a16w16_pipelined_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.pipelined import (
+        supports_gluon_mm_a16w16_pipelined_gfx950 as _supports_mm_a16w16_pipelined,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.pipelined import (
+        supports_gluon_mm_a16w16_pipelined_weight_gfx950 as _supports_pipelined_weight,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.skinny import (
         compile_gluon_mm_a16w16_skinny_gfx950 as _compile_mm_a16w16_skinny,
@@ -590,6 +608,47 @@ if platform.is_amd:
             ``[M, N]`` output in ``x``'s dtype.
         """
         return _mm_a16w16_skinny_impl(x, weight, out=out)
+
+    @register_kernel(
+        "gemm",
+        "mv",
+        name="gluon_mm_a16w16_pipelined_gfx950",
+        solution="gluon",
+        capability=_GFX950_CAPABILITY,
+        signatures=frozenset(
+            {
+                format_signature(
+                    x=dense_tensor_format(torch.bfloat16),
+                    weight=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        # Ahead of the split-K decode GEMM, behind the GEMVs: its measured
+        # rows start where theirs end.
+        priority=Priority.SPECIALIZED + 1,
+        traits={
+            "mnk_problem_filter": frozenset({_supports_mm_a16w16_pipelined}),
+            "operands_aligned_16": frozenset({True}),
+            "out_aligned_16": frozenset({True}),
+        },
+    )
+    def gluon_mm_a16w16_pipelined_gfx950(
+        x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """``x @ weight.T`` in one whole-K tiled launch on measured shapes.
+
+        A row's bits do not depend on the other rows of the batch.
+
+        Args:
+            x: ``[M, K]`` contiguous bf16 activation, 16-byte aligned.
+            weight: ``[N, K]`` contiguous bf16 weight, 16-byte aligned.
+            out: optional ``[M, N]`` destination, contiguous and 16-byte
+                aligned.
+
+        Returns:
+            ``[M, N]`` output in ``x``'s dtype.
+        """
+        return _mm_a16w16_pipelined_impl(x, weight, out=out)
 
     @register_kernel(
         "gemm",
@@ -1326,6 +1385,130 @@ else:
         raise ImportError(
             "gluon_mxfp4_swiglu_linear_gfx950 requires tokenspeed-kernel-amd"
         )
+
+
+# ===-----------------------------------------------------------------------===#
+# MXFP4 linear and BF16 decode GEMM: Gluon (AMD gfx120x)
+# ===-----------------------------------------------------------------------===#
+
+
+if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx120x.gemm import (
+        launch_gluon_mm_bf16_decode_gfx120x as _mm_bf16_decode_gfx120x_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx120x.gemm import (
+        launch_gluon_mm_mxfp4_decode_gfx120x as _mm_mxfp4_decode_gfx120x_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx120x.gemm.bf16_decode import (
+        BLOCK_K as _BF16_DECODE_BLOCK_K,
+    )
+    from tokenspeed_kernel_amd.ops.gfx120x.gemm.bf16_decode import (
+        MAX_ROWS as _BF16_DECODE_MAX_ROWS,
+    )
+
+    _GFX120X_CAPABILITY = CapabilityRequirement(
+        min_arch_version=ArchVersion(12, 0),
+        max_arch_version=ArchVersion(12, 0),
+        vendors=frozenset({"amd"}),
+    )
+
+    def _mxfp4_linear_gfx120x(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if x.shape[0] <= 3 and x.stride(-1) == 1:
+            return _mm_mxfp4_decode_gfx120x_impl(x, weight, weight_scale, out=out)
+        x_fp4, x_scale = mxfp4_quantize(x)
+        return triton_mm_mxfp4(x_fp4, weight, x_scale, weight_scale, x.dtype, out=out)
+
+    @register_kernel(
+        "gemm",
+        "mxfp4_linear",
+        name="gluon_mxfp4_linear_gfx120x",
+        solution="gluon",
+        capability=_GFX120X_CAPABILITY,
+        signatures=MXFP4_LINEAR_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits={"weight_layout": frozenset({MXFP4_LINEAR_LINEAR_LAYOUT})},
+    )
+    def gluon_mxfp4_linear_gfx120x(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        *,
+        out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """``mxfp4(x) @ W.T``; 1-3 rows run the RDNA4 decode GEMM."""
+        return _mxfp4_linear_gfx120x(x, weight, weight_scale, out)
+
+    @register_kernel(
+        "gemm",
+        "mxfp4_swiglu_linear",
+        name="gluon_mxfp4_swiglu_linear_gfx120x",
+        solution="gluon",
+        capability=_GFX120X_CAPABILITY,
+        signatures=MXFP4_LINEAR_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits={"weight_layout": frozenset({MXFP4_LINEAR_LINEAR_LAYOUT})},
+    )
+    def gluon_mxfp4_swiglu_linear_gfx120x(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        *,
+        out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """``silu(gate) * up`` of ``mxfp4(x) @ W.T``; 1-3 rows run the RDNA4 decode GEMM."""
+        gate_up = _mxfp4_linear_gfx120x(x, weight, weight_scale, None)
+        if out is None:
+            out = torch.empty(
+                (x.shape[0], weight.shape[0] // 2), dtype=x.dtype, device=x.device
+            )
+        return silu_and_mul(gate_up, out)
+
+    @register_kernel(
+        "gemm",
+        "mm",
+        name="gluon_mm_bf16_decode_gfx120x",
+        solution="gluon",
+        capability=_GFX120X_CAPABILITY,
+        signatures=frozenset(
+            {
+                format_signature(
+                    a=dense_tensor_format(torch.bfloat16),
+                    b=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "m_max": frozenset({_BF16_DECODE_MAX_ROWS}),
+            "k_align": frozenset({_BF16_DECODE_BLOCK_K}),
+            "b_layout": frozenset({"NK"}),
+            "a_contiguous": frozenset({True}),
+            "b_contiguous": frozenset({True}),
+            "out_contiguous": frozenset({True}),
+            "out_dtype": frozenset({torch.bfloat16}),
+            "has_alpha": frozenset({False}),
+        },
+    )
+    def gluon_mm_bf16_decode_gfx120x(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        A_scales: torch.Tensor | None,
+        B_scales: torch.Tensor | None,
+        out_dtype: torch.dtype,
+        *,
+        alpha: torch.Tensor | None,
+        block_size: list[int] | None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """``A @ B.T`` for at most four BF16 rows (the decode LM head)."""
+        if A_scales is not None or B_scales is not None or block_size is not None:
+            raise ValueError("gluon_mm_bf16_decode_gfx120x takes no quantization")
+        return _mm_bf16_decode_gfx120x_impl(A, B, out=out)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -2085,6 +2268,34 @@ def warm_gluon_mm_a16w16_skinny(x: torch.Tensor, weight: torch.Tensor) -> None:
     ):
         return
     _compile_mm_a16w16_skinny(weight.detach())
+
+
+def warm_gluon_mm_a16w16_pipelined(x: torch.Tensor, weight: torch.Tensor) -> None:
+    """Compile the gfx950 pipelined GEMM's binary during startup kernel warmup.
+
+    Like :func:`warm_gluon_mm_a16w16_skinny`: the binary depends only on the
+    weight's shape, so warming it on any GEMM that meets the weight keeps
+    compilation out of graph capture and serving. Does nothing outside
+    :func:`~tokenspeed_kernel.ops.tuning.kernel_warmup`, while the current
+    stream is capturing, off gfx950, or for a weight with no pipelined config.
+
+    Args:
+        x: Activations of the encountered GEMM; only their dtype is used.
+        weight: ``[N, K]`` weight of the encountered GEMM.
+    """
+    if not is_warming_up() or not platform.is_cdna4:
+        return
+    if (
+        x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or weight.ndim != 2
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+        or not _supports_pipelined_weight(weight.shape[0], weight.shape[1])
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    _compile_mm_a16w16_pipelined(weight.detach())
 
 
 def warm_gluon_mm_a16w16_decode(x: torch.Tensor, weight: torch.Tensor) -> None:
