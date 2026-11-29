@@ -854,6 +854,7 @@ def test_block_drafter_binds_local_embedding_on_last_pipeline_stage():
 
 def test_deepseek_dspark_wire_target_only_binds_resources():
     drafter = DeepseekV41DSpark.__new__(DeepseekV41DSpark)
+    drafter.dp_local_graph = False
     draft_head = object()
     drafter.draft_model = SimpleNamespace(lm_head=draft_head)
     target = SimpleNamespace(
@@ -870,6 +871,10 @@ def test_deepseek_dspark_wire_target_only_binds_resources():
 
 class _WeightUpdatingRunner:
     """Stands in for ModelRunner: only the distributed update path succeeds."""
+
+    def __init__(self) -> None:
+        # Without peer expert weights, DeviceHandle admits distributed updates.
+        self.model = torch.nn.Module()
 
     def init_weights_update_group(self, req):
         raise AssertionError("not the request under test")
@@ -893,6 +898,7 @@ def test_device_weight_update_notifies_drafter_before_returning():
     # DeviceHandle reads off it.
     executor = SimpleNamespace(
         model_runner=_WeightUpdatingRunner(),
+        draft_model_runner=SimpleNamespace(model=torch.nn.Module()),
         drafter=SimpleNamespace(
             on_target_weights_updated=lambda: refreshed.append("refreshed")
         ),
@@ -960,6 +966,7 @@ def _sink_dflash(
 ) -> DFlash:
     """A DFlash with only the capture-sink state set up."""
     drafter = DFlash.__new__(DFlash)
+    drafter.draft_sampler = None
     drafter.target_model = _TapTarget(stores_taps)
     drafter.hidden_size = hidden
     drafter._tap_count = taps
@@ -1357,7 +1364,10 @@ def test_setup_configures_every_stage_without_creating_a_drafter(
     )
     target_config = object()
     factory.configure_draft_target(
-        SimpleNamespace(speculative_algorithm=algorithm),
+        SimpleNamespace(
+            speculative_algorithm=algorithm,
+            speculative_draft_lm_head_quantization="none",
+        ),
         SimpleNamespace(
             model=target, model_config=SimpleNamespace(hf_text_config=target_config)
         ),

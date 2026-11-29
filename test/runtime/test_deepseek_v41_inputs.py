@@ -62,6 +62,7 @@ from tokenspeed.runtime.multimodal.inputs import (
     MultimodalForwardContext,
     MultimodalInputs,
 )
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -993,10 +994,12 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     executor.drafter = None
     executor._samples_from_vocab_shard = False
     pg = PrefillGraph.__new__(PrefillGraph)
+    pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
     pg.config = executor.config
     pg.input_buffers = ib
     pg.attn_backend = SimpleNamespace(init_forward_metadata=init_metadata)
     pg.token_to_kv_pool = SimpleNamespace(arena=SimpleNamespace(cache_group_specs=()))
+    pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
     pg.dp_size = 1
     pg.drafter = None
     executor.prefill_graph = pg
@@ -1240,11 +1243,21 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
             trust_remote_code=False,
             revision="revision",
             architectures=["DeepseekV41ForCausalLM"],
+            download_dir=None,
         )
         events.append("tokenizer")
         return tokenizer
 
-    monkeypatch.setattr(weight_loader, "get_model", load)
+    class FixtureLoader:
+        def __init__(self):
+            self.checkpoint_shapes = {}
+
+        def load_model(self, **kwargs):
+            return load(**kwargs)
+
+    monkeypatch.setattr(
+        weight_loader, "get_model_loader", lambda config: FixtureLoader()
+    )
     monkeypatch.setattr(weight_loader, "get_tokenizer", get_tokenizer)
     monkeypatch.setattr(weight_loader, "get_available_gpu_memory", lambda *args: 1.0)
     monkeypatch.setattr(weight_loader, "set_cuda_arch", lambda: None)
@@ -1253,6 +1266,7 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
     args = SimpleNamespace(
         load_format="dummy",
         download_dir=None,
+        model_loader_extra_config={},
         ext_yaml=None,
         weight_loader_prefetch_checkpoints=False,
         weight_loader_prefetch_num_threads=1,

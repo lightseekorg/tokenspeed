@@ -23,6 +23,15 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel._triton import libdevice, tl, triton
 from tokenspeed_kernel.ops.attention.mla._triton.page_table import resolve_group_slot
+from tokenspeed_kernel.ops.embedding.triton import (
+    MLARopeSetKVBufferLaunch,
+    _mla_rope_set_kv_buffer_lanes,
+    _mla_rope_set_kv_buffer_token,
+)
+from tokenspeed_kernel.ops.kvcache.triton import (
+    _index_k_layernorm_fp8_scatter_args,
+    _index_k_layernorm_fp8_scatter_row,
+)
 from tokenspeed_kernel.ops.layernorm.triton import reference_rmsnorm_row
 from tokenspeed_kernel.ops.quantization._triton_mxfp4 import (
     _e2m1_decode,
@@ -31,7 +40,12 @@ from tokenspeed_kernel.ops.quantization._triton_mxfp4 import (
     _ue8m0_exponent,
     _ue8m0_word,
 )
-from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement, pdl_enabled
+from tokenspeed_kernel.platform import (
+    ArchVersion,
+    CapabilityRequirement,
+    current_platform,
+    pdl_enabled,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
@@ -2370,9 +2384,11 @@ def _dspark_anchors_kernel(
     POSITIONS,
     NEXT,
     START,
+    INDPTR,
     N0,
     EXTENDS,
     PREFILL_OUTPUTS,
+    RAGGED: tl.constexpr,
     WIDTH: tl.constexpr,
     SPEC: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -2381,7 +2397,15 @@ def _dspark_anchors_kernel(
     one = tl.arange(0, 1)
     decode = row >= EXTENDS
     index = row - EXTENDS
-    accepted = tl.minimum(tl.maximum(tl.load(ACCEPT + row).to(tl.int64), 1), WIDTH)
+    offset = index * WIDTH
+    query_length = tl.full((), WIDTH, tl.int64)
+    if RAGGED:
+        offset = tl.load(INDPTR + index, decode, 0).to(tl.int64)
+        end = tl.load(INDPTR + index + 1, decode, WIDTH).to(tl.int64)
+        query_length = end - offset
+    accepted = tl.minimum(
+        tl.maximum(tl.load(ACCEPT + row).to(tl.int64), 1), query_length
+    )
     active = (row < PREFILL_OUTPUTS) | decode
     verify = PREFILL_OUTPUTS + index * WIDTH + accepted - 1
     bonus = tl.load(TOKENS + tl.where(decode, verify, row), active, 0).to(tl.int32)
@@ -2392,7 +2416,7 @@ def _dspark_anchors_kernel(
         active & (columns < SPEC),
     )
     anchor_mask = decode & (one == 0)
-    anchor = tl.load(POSITIONS + index * WIDTH + accepted - 1 + one, anchor_mask, -1)
+    anchor = tl.load(POSITIONS + offset + accepted - 1 + one, anchor_mask, -1)
     tl.store(START + index + one, anchor.to(tl.int64), anchor_mask)
 
 
@@ -2415,6 +2439,7 @@ def triton_dsv41_dspark_anchors(
     width,
     next_tokens,
     start_pos,
+    decode_query_indptr,
 ):
     rows = accept_lengths.shape[0]
     if rows == 0:
@@ -2425,9 +2450,11 @@ def triton_dsv41_dspark_anchors(
         positions,
         next_tokens,
         start_pos,
+        decode_query_indptr,
         next_tokens.stride(0),
         num_extends,
         num_prefill_outputs,
+        RAGGED=decode_query_indptr is not None,
         WIDTH=width,
         SPEC=next_tokens.shape[1],
         BLOCK=triton.next_power_of_2(next_tokens.shape[1]),
@@ -2554,9 +2581,8 @@ def triton_dsv41_dspark_block(
     return ids, positions, pre_mix, request_indices, page, row, indices
 
 
-@triton.jit(do_not_specialize=["X0", "X1", "X2"])
-def _pack_index_queries(X, V, S, X0, X1, X2, HEADS: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
+@triton.jit
+def _pack_index_query_row(X, V, S, X0, X1, X2, row, HEADS: tl.constexpr):
     d = tl.arange(0, 128)
     # Widen before multiplication: large inner strides overflow int32 offsets.
     x = tl.load(X + (row // HEADS) * X0 + (row % HEADS) * X1 + d.to(tl.int64) * X2).to(
@@ -2567,6 +2593,291 @@ def _pack_index_queries(X, V, S, X0, X1, X2, HEADS: tl.constexpr):
     packed, exponent = _mxfp4_index_rows(grouped, tl.div_rn(amax, 6.0), 1)
     tl.store(V + row * 64 + tl.arange(0, 64), tl.reshape(packed, (64,)))
     tl.store(S + row + tl.arange(0, 1), _ue8m0_word(exponent))
+
+
+@triton.jit(do_not_specialize=["X0", "X1", "X2"])
+def _pack_index_queries(X, V, S, X0, X1, X2, HEADS: tl.constexpr):
+    _pack_index_query_row(X, V, S, X0, X1, X2, tl.program_id(0).to(tl.int64), HEADS)
+
+
+@triton.jit(do_not_specialize=["X0", "X1", "X2"])
+def _index_k_write_pack_query_kernel(
+    fp8_buf_ptr,
+    scale_buf_ptr,
+    x_ptr,
+    norm_weight_ptr,
+    norm_bias_ptr,
+    loc_ptr,
+    write_mask_ptr,
+    x_row_stride,
+    page_bytes,
+    scale_base_off,
+    eps,
+    X,
+    V,
+    S,
+    X0,
+    X1,
+    X2,
+    HAS_WRITE_MASK: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    HD: tl.constexpr,
+    GROUP: tl.constexpr,
+    NG: tl.constexpr,
+    BLOCK_NG: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    MXFP4: tl.constexpr,
+    UE8M0: tl.constexpr,
+    HEADS: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    _pack_index_query_row(X, V, S, X0, X1, X2, token * HEADS + head, HEADS)
+    # A row's first head also writes its key.
+    if head == 0:
+        _index_k_layernorm_fp8_scatter_row(
+            fp8_buf_ptr,
+            scale_buf_ptr,
+            x_ptr,
+            norm_weight_ptr,
+            norm_bias_ptr,
+            loc_ptr,
+            write_mask_ptr,
+            token,
+            x_row_stride,
+            page_bytes,
+            scale_base_off,
+            eps,
+            HAS_WRITE_MASK,
+            PAGE_SIZE,
+            HD,
+            GROUP,
+            NG,
+            BLOCK_NG,
+            FP8_MAX,
+            MXFP4,
+            UE8M0,
+        )
+
+
+@triton.jit
+def _absorb_query_tile(
+    A,
+    W,
+    O,
+    tile,
+    num_tokens,
+    A0: tl.constexpr,
+    A1: tl.constexpr,
+    W0: tl.constexpr,
+    W1: tl.constexpr,
+    O0: tl.constexpr,
+    O1: tl.constexpr,
+    HEADS: tl.constexpr,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Output tile ``tile`` of ``O[t, h] = A[t, h] @ W[h].T``: one chain of
+    16x16x32 MFMAs over K in order per element, rounded to ``A``'s dtype
+    before ``O``'s store converts it, as the grouped decode GEMM computes it."""
+    tl.static_assert(BLOCK_M == 16 and BLOCK_N == 16)
+    blocks: tl.constexpr = N // BLOCK_N
+    m = tile // (HEADS * blocks) * BLOCK_M + tl.arange(0, BLOCK_M)
+    h = tile // blocks % HEADS
+    n = tile % blocks * BLOCK_N + tl.arange(0, BLOCK_N)
+    k = tl.arange(0, K)
+    rows = m[:, None] < num_tokens
+    a = tl.load(A + m[:, None] * A0 + h * A1 + k[None, :], mask=rows, other=0.0)
+    w = tl.load(W + h * W0 + n[None, :] * W1 + k[:, None])
+    q = tl.dot(a, w).to(A.dtype.element_ty)
+    tl.store(O + m[:, None] * O0 + h * O1 + n[None, :], q, mask=rows)
+
+
+@triton.jit(do_not_specialize=["X0", "X1", "X2", "num_tokens"])
+def _index_k_write_pack_query_mla_kernel(
+    fp8_buf_ptr,
+    scale_buf_ptr,
+    x_ptr,
+    norm_weight_ptr,
+    norm_bias_ptr,
+    loc_ptr,
+    write_mask_ptr,
+    x_row_stride,
+    page_bytes,
+    scale_base_off,
+    eps,
+    X,
+    V,
+    S,
+    X0,
+    X1,
+    X2,
+    q_rope_ptr,
+    k_nope_ptr,
+    k_rope_ptr,
+    q_out_rope_ptr,
+    kv_buffer_ptr,
+    kv_loc_ptr,
+    cos_sin_cache_ptr,
+    positions_ptr,
+    q_nope_ptr,
+    num_tokens,
+    kv_write_mask_ptr,
+    kv_loc_stride: tl.constexpr,
+    q_rope_stride_t: tl.constexpr,
+    q_rope_stride_h: tl.constexpr,
+    k_nope_stride_t: tl.constexpr,
+    k_rope_stride_t: tl.constexpr,
+    q_out_rope_stride_t: tl.constexpr,
+    q_out_rope_stride_h: tl.constexpr,
+    kv_buffer_stride_t,
+    kv_buffer_stride_p,
+    KV_PAGE_SIZE: tl.constexpr,
+    cos_sin_stride_p: tl.constexpr,
+    q_nope_stride_t: tl.constexpr,
+    q_nope_stride_h: tl.constexpr,
+    num_q_heads: tl.constexpr,
+    nope_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    A,
+    W,
+    O,
+    A0: tl.constexpr,
+    A1: tl.constexpr,
+    W0: tl.constexpr,
+    W1: tl.constexpr,
+    O0: tl.constexpr,
+    O1: tl.constexpr,
+    HAS_WRITE_MASK: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    HD: tl.constexpr,
+    GROUP: tl.constexpr,
+    NG: tl.constexpr,
+    BLOCK_NG: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    MXFP4: tl.constexpr,
+    UE8M0: tl.constexpr,
+    HEADS: tl.constexpr,
+    NOPE_BLOCK: tl.constexpr,
+    HALF_BLOCK: tl.constexpr,
+    IS_NEOX: tl.constexpr,
+    ASSEMBLE_FULL_QUERY: tl.constexpr,
+    APPLY_ROPE: tl.constexpr,
+    INDEX_INT64: tl.constexpr,
+    SANITIZE: tl.constexpr,
+    MAX_FINITE: tl.constexpr,
+    ABSORB: tl.constexpr,
+    ABSORB_K: tl.constexpr,
+    ABSORB_N: tl.constexpr,
+    ABSORB_BLOCK_M: tl.constexpr,
+    ABSORB_BLOCK_N: tl.constexpr,
+):
+    """One program each: with ``ABSORB``, first the absorbed query's tiles
+    (:func:`_absorb_query_tile`); then a token's index query head, as
+    :func:`_index_k_write_pack_query_kernel` (a token's first head also
+    writing its key); then a token's NoPE ``_mla_rope_set_kv_buffer_kernel``
+    query head or latent row."""
+    pid = tl.program_id(0)
+    if ABSORB:
+        tiles = (
+            tl.cdiv(num_tokens, ABSORB_BLOCK_M)
+            * num_q_heads
+            * (ABSORB_N // ABSORB_BLOCK_N)
+        )
+        if pid < tiles:
+            _absorb_query_tile(
+                A,
+                W,
+                O,
+                pid,
+                num_tokens,
+                A0,
+                A1,
+                W0,
+                W1,
+                O0,
+                O1,
+                num_q_heads,
+                ABSORB_K,
+                ABSORB_N,
+                ABSORB_BLOCK_M,
+                ABSORB_BLOCK_N,
+            )
+            return
+        pid -= tiles
+    if pid < num_tokens * HEADS:
+        token = (pid // HEADS).to(tl.int64)
+        head = pid % HEADS
+        _pack_index_query_row(X, V, S, X0, X1, X2, token * HEADS + head, HEADS)
+        if head == 0:
+            _index_k_layernorm_fp8_scatter_row(
+                fp8_buf_ptr,
+                scale_buf_ptr,
+                x_ptr,
+                norm_weight_ptr,
+                norm_bias_ptr,
+                loc_ptr,
+                write_mask_ptr,
+                token,
+                x_row_stride,
+                page_bytes,
+                scale_base_off,
+                eps,
+                HAS_WRITE_MASK,
+                PAGE_SIZE,
+                HD,
+                GROUP,
+                NG,
+                BLOCK_NG,
+                FP8_MAX,
+                MXFP4,
+                UE8M0,
+            )
+        return
+    pid -= num_tokens * HEADS
+    token_idx = pid // (num_q_heads + 1)
+    if INDEX_INT64:
+        token_idx = token_idx.to(tl.int64)
+    _mla_rope_set_kv_buffer_token(
+        token_idx,
+        (pid % (num_q_heads + 1)).to(tl.int64),
+        _mla_rope_set_kv_buffer_lanes(
+            nope_dim, rope_dim, NOPE_BLOCK, HALF_BLOCK, IS_NEOX
+        ),
+        q_rope_ptr,
+        k_nope_ptr,
+        k_rope_ptr,
+        q_out_rope_ptr,
+        kv_buffer_ptr,
+        kv_loc_ptr,
+        cos_sin_cache_ptr,
+        positions_ptr,
+        q_nope_ptr,
+        kv_write_mask_ptr,
+        kv_loc_stride,
+        q_rope_stride_t,
+        q_rope_stride_h,
+        k_nope_stride_t,
+        k_rope_stride_t,
+        q_out_rope_stride_t,
+        q_out_rope_stride_h,
+        kv_buffer_stride_t,
+        kv_buffer_stride_p,
+        KV_PAGE_SIZE,
+        cos_sin_stride_p,
+        q_nope_stride_t,
+        q_nope_stride_h,
+        num_q_heads,
+        nope_dim,
+        rope_dim,
+        IS_NEOX,
+        ASSEMBLE_FULL_QUERY,
+        APPLY_ROPE,
+        SANITIZE,
+        MAX_FINITE,
+    )
 
 
 @triton.jit
@@ -2658,6 +2969,192 @@ def pack_index_queries(values):
             HEADS=heads,
             num_warps=4,
             enable_fp_fusion=False,
+        )
+    return data, scales
+
+
+_ABSORB_BLOCK_M = 16
+_ABSORB_BLOCK_N = 16
+# Larger batches absorb with the standalone bmm.
+_ABSORB_MAX_TOKENS = 64
+
+
+def mla_query_absorb_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
+    """Whether :func:`index_k_layernorm_scatter_and_pack_query` can absorb the
+    MLA query (``mla_absorb``), ``bmm(q_nope.transpose(0, 1),
+    w_kc.transpose(1, 2))``, on gfx950.
+
+    The absorb sums each output as one chain of 16x16x32 MFMAs over K in
+    order, so it matches a ``bmm`` that sums the same way (Kimi-K3.1's at TP8)
+    bit for bit for finite ``q_nope`` rows.
+
+    Args:
+        q_nope: ``[tokens, heads, K]`` BF16 query part with unit inner stride.
+        w_kc: ``[heads, K, N]`` BF16 absorption weight, K-major.
+    """
+    if q_nope.ndim != 3 or w_kc.ndim != 3:
+        return False
+    tokens, heads, k = q_nope.shape
+    return (
+        current_platform().is_cdna4
+        and 0 < tokens <= _ABSORB_MAX_TOKENS
+        and q_nope.dtype == w_kc.dtype == torch.bfloat16
+        and w_kc.shape[:2] == (heads, k)
+        and k in (64, 128, 256)
+        and w_kc.shape[2] % _ABSORB_BLOCK_N == 0
+        and q_nope.stride(2) == 1
+        and w_kc.stride(1) == 1
+    )
+
+
+def index_k_layernorm_scatter_and_pack_query(
+    buf: torch.Tensor,
+    index_k: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_bias: torch.Tensor,
+    loc: torch.Tensor,
+    q: torch.Tensor,
+    *,
+    eps: float,
+    page_size: int,
+    write_mask: torch.Tensor | None,
+    mla_rope: MLARopeSetKVBufferLaunch | None = None,
+    mla_absorb: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Write mxfp4 index keys and pack the same rows' index queries in one launch.
+
+    The plane's bytes are exactly those of ``index_k_layernorm_fp8_scatter(buf,
+    index_k, norm_weight, norm_bias, loc, ..., group_size=32,
+    index_k_format="mxfp4")`` and the outputs exactly ``pack_index_queries(q)``:
+    each program packs one query head with that kernel's row function, and a
+    row's first head also writes its key with the key kernel's, the LayerNorm
+    in one warp as there.
+
+    Args:
+        buf: uint8 mxfp4 index-K plane, as for ``index_k_layernorm_fp8_scatter``.
+        index_k: ``[tokens, 128]`` pre-norm keys with unit inner stride.
+        norm_weight: ``[128]`` LayerNorm weight.
+        norm_bias: ``[128]`` LayerNorm bias.
+        loc: ``[tokens]`` non-negative integer slot indices.
+        q: ``[tokens, heads, 128]`` BF16 index queries; may be strided.
+        eps: Positive LayerNorm epsilon.
+        page_size: Rows per page of the plane.
+        write_mask: Optional bool ``[tokens]`` ownership mask; False rows'
+            keys are not written. None writes every row.
+        mla_rope: Optional NoPE ``mla_rope_set_kv_buffer_args`` of the same
+            tokens, whose MLA query assembly and latent cache write the
+            launch then also makes, bit for bit as
+            ``apply_rope_mla_set_kv_buffer_triton`` does. A rotation is
+            refused: its FMA rounding depends on that kernel's compile
+            options, which the index pack does not take.
+        mla_absorb: Optional ``(q_nope, w_kc, out)`` with ``mla_rope``: the
+            launch also stores ``bmm(q_nope.transpose(0, 1), w_kc.transpose(1,
+            2))`` into ``out`` (``[tokens, heads, N]``, unit inner stride),
+            rounded to ``q_nope``'s dtype first, where
+            :func:`mla_query_absorb_folds` holds.
+
+    Returns:
+        uint8 ``[tokens, heads, 64]`` E2M1 codes and int32 ``[tokens, heads]``
+        UE8M0 scale words; ``buf`` is written in place.
+    """
+    key_args, key_constexprs = _index_k_layernorm_fp8_scatter_args(
+        buf,
+        index_k,
+        norm_weight,
+        norm_bias,
+        loc,
+        eps=eps,
+        page_size=page_size,
+        group_size=32,
+        write_mask=write_mask,
+        index_k_format="mxfp4",
+    )
+    if q.ndim != 3 or q.shape[-1] != 128 or q.dtype != torch.bfloat16:
+        raise ValueError("mxfp4 index queries pack BF16 [tokens, heads, 128]")
+    tokens, heads = q.shape[:2]
+    if index_k.shape[0] != tokens:
+        raise ValueError(
+            f"index_k has {index_k.shape[0]} rows and q has {tokens}; the "
+            "fused write packs the queries of its own rows"
+        )
+    if mla_rope is not None and mla_rope.num_tokens != tokens:
+        raise ValueError(
+            f"the MLA write has {mla_rope.num_tokens} tokens and q has {tokens}"
+        )
+    if mla_rope is not None and mla_rope.constexprs["APPLY_ROPE"]:
+        raise ValueError("the fused index-K write takes a NoPE MLA write only")
+    absorb = {"A": None, "W": None, "O": None, "A0": 0, "A1": 0}
+    absorb.update(W0=0, W1=0, O0=0, O1=0, ABSORB=False, ABSORB_K=0, ABSORB_N=0)
+    absorb_tiles = 0
+    if mla_absorb is not None:
+        q_nope, w_kc, out = mla_absorb
+        if mla_rope is None or not mla_query_absorb_folds(q_nope, w_kc):
+            raise ValueError(
+                "the fused index-K write absorbs with an MLA write, where "
+                "mla_query_absorb_folds holds"
+            )
+        q_heads, k = q_nope.shape[1:]
+        n = w_kc.shape[2]
+        if (
+            q_nope.shape[0] != tokens
+            or q_heads != mla_rope.num_q_heads
+            or out.shape != (tokens, q_heads, n)
+            or out.stride(2) != 1
+        ):
+            raise ValueError(
+                f"absorbing {tuple(q_nope.shape)} by {tuple(w_kc.shape)} into "
+                f"{tuple(out.shape)} does not match the write's {tokens} tokens "
+                f"and {mla_rope.num_q_heads} heads"
+            )
+        weight = w_kc.transpose(1, 2)
+        absorb = dict(
+            A=q_nope,
+            W=weight,
+            O=out,
+            A0=q_nope.stride(0),
+            A1=q_nope.stride(1),
+            W0=weight.stride(0),
+            W1=weight.stride(1),
+            O0=out.stride(0),
+            O1=out.stride(1),
+            ABSORB=True,
+            ABSORB_K=k,
+            ABSORB_N=n,
+            matrix_instr_nonkdim=16,
+        )
+        absorb_tiles = (
+            triton.cdiv(tokens, _ABSORB_BLOCK_M) * q_heads * (n // _ABSORB_BLOCK_N)
+        )
+    data = torch.empty((tokens, heads, 64), dtype=torch.uint8, device=q.device)
+    scales = torch.empty((tokens, heads), dtype=torch.int32, device=q.device)
+    if tokens and mla_rope is not None:
+        programs = absorb_tiles + tokens * (heads + mla_rope.num_q_heads + 1)
+        _index_k_write_pack_query_mla_kernel[(programs,)](
+            *key_args,
+            q,
+            data,
+            scales,
+            *q.stride(),
+            *mla_rope.args,
+            **key_constexprs,
+            HEADS=heads,
+            **mla_rope.constexprs,
+            **absorb,
+            ABSORB_BLOCK_M=_ABSORB_BLOCK_M,
+            ABSORB_BLOCK_N=_ABSORB_BLOCK_N,
+            num_warps=1,
+        )
+    elif tokens:
+        _index_k_write_pack_query_kernel[(tokens, heads)](
+            *key_args,
+            q,
+            data,
+            scales,
+            *q.stride(),
+            **key_constexprs,
+            HEADS=heads,
+            # One warp: the key's LayerNorm sums in the order of the scatter kernel's.
+            num_warps=1,
         )
     return data, scales
 
@@ -2810,6 +3307,86 @@ def mask_invalid_pages(values, lengths, history_pages, starts, pages, page_size)
             pages,
             page_size,
             256,
+            num_warps=4,
+        )
+    return values
+
+
+@triton.jit(
+    do_not_specialize=["X0", "L0", "T0", "TC", "NP"],
+)
+def _mask_invalid_table_pages(
+    X, L, T, X0, L0, T0, T1, TC, NP, P: tl.constexpr, B: tl.constexpr, G: tl.constexpr
+):
+    # Program (row, chunk) checks table pages [chunk * B, chunk * B + B) of its
+    # row, so a long row's chunks run in parallel instead of one CTA looping
+    # over them; chunks at or past the row's end do nothing. T1 is left
+    # specialized: the selection table has unit stride. This is the paged
+    # counterpart of _mask_invalid_pages.
+    row = tl.program_id(0).to(tl.int64)
+    first = tl.program_id(1) * B
+    end = tl.minimum(tl.maximum(tl.load(L + row * L0), 0), TC * P)
+    if first * P < end:
+        page_index = first + tl.arange(0, B)
+        live = page_index * P < end
+        page = tl.load(T + row * T0 + page_index * T1, live, other=0)
+        invalid = live & ((page < 0) | (page >= NP))
+        # Normally every live page is valid and nothing is written. Otherwise
+        # write -inf G pages at a time, rereading their ids in the store
+        # layout: a [B, P] tile would hold every register and convert the
+        # flags through shared memory even when nothing is stored.
+        if tl.max(invalid.to(tl.int32), axis=0) > 0:
+            last = tl.minimum(first + B, tl.cdiv(end, P))
+            for group in range(first, last, G):
+                index = group + tl.arange(0, G)
+                held = tl.load(T + row * T0 + index * T1, index < last, other=0)
+                hole = (index < last) & ((held < 0) | (held >= NP))
+                column = index[:, None] * P + tl.arange(0, P)[None, :]
+                tl.store(
+                    X + row * X0 + column,
+                    float("-inf"),
+                    hole[:, None] & (column < end),
+                )
+
+
+def mask_invalid_table_pages(values, lengths, table, pages, page_size):
+    """Set logits of invalid pages in [0, length) to -inf in place, per table row.
+
+    values is [rows, >= width * page_size] with unit column stride and table
+    is integer [rows, width]: row r scored its history through table row r
+    (paged scoring). A page outside [0, pages) is invalid, as
+    clean_logits_for_selection treats it, so [0, length) of every row ends up
+    bit-identical to that cleaned copy. Columns at or beyond length are left
+    untouched: consumers read [0, length). Nothing is copied. Rows are checked
+    in 1024-page chunks in parallel, so the longest row does not serialize the
+    launch. Returns values.
+    """
+    if (
+        values.ndim != 2
+        or values.stride(1) != 1
+        or table.ndim != 2
+        or values.shape[0] != lengths.numel()
+        or table.shape[0] != values.shape[0]
+        or values.shape[1] < table.shape[1] * page_size
+    ):
+        raise RuntimeError("DeepGEMM returned incompatible score geometry")
+    if values.shape[0] and table.shape[1]:
+        # 1024 pages per program keeps a 1M-token table (16385 pages) at 17
+        # programs per row, under one wave for 96 rows; 16-page store groups
+        # keep the kernel at about 30 registers.
+        _mask_invalid_table_pages[(values.shape[0], triton.cdiv(table.shape[1], 1024))](
+            values,
+            lengths,
+            table,
+            values.stride(0),
+            lengths.stride(0),
+            table.stride(0),
+            table.stride(1),
+            table.shape[1],
+            pages,
+            page_size,
+            1024,
+            max(1, 1024 // page_size),
             num_warps=4,
         )
     return values
@@ -3364,7 +3941,244 @@ def write_selection(selected, candidates, out):
     )
 
 
-@triton.jit(do_not_specialize=["BS", "ACTUAL", "EXTENDS"])
+@triton.jit
+def _finished_ids(
+    I,
+    S,
+    E,
+    C,
+    row,
+    i,
+    I0,
+    S0,
+    NC,
+    K,
+    W,
+    BLOCK_SIZE: tl.constexpr,
+    HAS_CANDIDATES: tl.constexpr,
+    SHORT_ROWS_UNSCORED: tl.constexpr,
+):
+    # _finish_selection's filter and position sort for one row, returning the
+    # IDs it stores: valid positions ascending, then -1.
+    end = tl.load(E + row)
+    if SHORT_ROWS_UNSCORED:
+        # Sparse scoring left pools that fit K unwritten; the dropped candidate
+        # mask scored them 0.0, which selects the whole pool [0, end). Take it
+        # without reading those logits or the selector's picks for them.
+        short = end <= K
+        selected = tl.load(I + row * I0 + i, (i < K) & (end > K), other=-1)
+        selected = tl.where(short, i, selected)
+        valid = (i < K) & (selected >= 0) & (selected < end)
+        score = tl.load(S + row * S0 + selected, valid & (end > K), other=-float("inf"))
+        valid &= short | (score > -float("inf"))
+    else:
+        selected = tl.load(I + row * I0 + i, i < K, other=-1)
+        valid = (i < K) & (selected >= 0) & (selected < end)
+        score = tl.load(S + row * S0 + selected, valid, other=-float("inf"))
+        valid &= score > -float("inf")
+    position = selected
+    if HAS_CANDIDATES:
+        candidate = tl.load(C + row * NC + selected // BLOCK_SIZE, valid, other=-1)
+        position = candidate * BLOCK_SIZE + selected % BLOCK_SIZE
+        valid &= (candidate >= 0) & (position < W)
+    position = tl.where(valid, position, 2147483647)
+    position = tl.sort(position, descending=False)
+    return tl.where(position != 2147483647, position, -1)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "I0",
+        "S0",
+        "NC",
+        "K",
+        "W",
+        "J0",
+        "T0",
+        "CK",
+        "TR",
+        "TC",
+        "TS0",
+        "TS1",
+        "PAGES",
+    ],
+    do_not_specialize_on_alignment=["Lengths", "BlockLengths", "P", "Req", "Table"],
+)
+def _finish_write_selection(
+    I,
+    S,
+    E,
+    C,
+    Rows,
+    Lengths,
+    J,
+    T,
+    F,
+    Blocks,
+    BlockLengths,
+    Slots,
+    P,
+    Req,
+    Table,
+    I0,
+    S0,
+    NC,
+    K,
+    W,
+    J0,
+    T0,
+    CK,
+    TR,
+    TC,
+    TS0,
+    TS1,
+    PAGES,
+    BLOCK_SIZE: tl.constexpr,
+    HAS_CANDIDATES: tl.constexpr,
+    SHORT_ROWS_UNSCORED: tl.constexpr,
+    POOL: tl.constexpr,
+    SLOTS: tl.constexpr,
+    RATIO: tl.constexpr,
+    PS: tl.constexpr,
+    RS: tl.constexpr,
+    ROW_BLOCK: tl.constexpr,
+    POOL_BLOCK: tl.constexpr,
+):
+    # Program (row, 0) finishes the row picks; (row, 1) the candidate-block
+    # picks of a pass that sources a pool, concurrently.
+    row = tl.program_id(0).to(tl.int64)
+    if tl.program_id(1) == 0:
+        i = tl.arange(0, ROW_BLOCK)
+        ids = _finished_ids(
+            I,
+            S,
+            E,
+            C,
+            row,
+            i,
+            I0,
+            S0,
+            NC,
+            K,
+            W,
+            BLOCK_SIZE,
+            HAS_CANDIDATES,
+            SHORT_ROWS_UNSCORED,
+        )
+        tl.store(Rows + row * K + i, ids, i < K)
+        tl.store(Lengths + row, tl.sum((ids >= 0).to(tl.int32)))
+        if SLOTS:
+            # _global_slots_kernel's causality bound and page lookup.
+            pos = tl.load(P + row * PS)
+            req = tl.load(Req + row * RS)
+            raw = tl.where(
+                (ids >= 0) & (ids < (pos + 1) // RATIO),
+                ids.to(tl.int64) * RATIO,
+                -1,
+            )
+            slots = resolve_group_slot(
+                Table, raw, req, TR, TC, TS0, TS1, 64, RATIO, 1, PAGES
+            )
+            tl.store(Slots + row * K + i, slots, i < K)
+        if not POOL:
+            # A pass that sources no candidates still owes empty pool counts.
+            tl.store(BlockLengths + row, tl.full((), 0, tl.int32))
+    if POOL:
+        if tl.program_id(1) == 1:
+            c = tl.arange(0, POOL_BLOCK)
+            # Candidate IDs carry no score order; publish them ascending.
+            ids = _finished_ids(J, T, F, J, row, c, J0, T0, 0, CK, 0, 1, False, False)
+            tl.store(Blocks + row * CK + c, ids, c < CK)
+            tl.store(BlockLengths + row, tl.sum((ids >= 0).to(tl.int32)))
+
+
+def finish_write_selection(rows, pool, out, slots, short_rows_unscored):
+    """Finish native picks straight into caller-owned selection outputs.
+
+    One launch replaces finish_selection, write_selection and global_slots.
+
+    Args:
+        rows: (indices, scores, ends, candidates, width, block_size) row picks,
+            as finish_selection takes them; rows are position-sorted.
+        pool: (indices, scores, ends) candidate-block picks of a pass that
+            sources candidates, or None. Without a pool, blocks must have no
+            columns and the block counts are zeroed.
+        out: Contiguous int32 (rows [N, K], lengths [N], blocks [N, CK],
+            block lengths [N]) tiles, with K and CK the pick widths.
+        slots: SelectionSlots for these N rows, or None for no slots.
+        short_rows_unscored: True when rows whose end is at most K were not
+            scored (sparse scoring with skip_score_topk = K): such rows select
+            their whole [0, end) without reading scores or picks. Their logits
+            may be uninitialized; DeepSelect skips its NaN check for them.
+
+    Bit-identical to write_selection of finish_selection(*rows, True) and
+    finish_selection(*pool, None, pool scores width, 8, False), followed by
+    global_slots of the written rows into slots.out; with
+    short_rows_unscored, to that composition run on the logits after
+    _mask_candidate_logits. Pool IDs come out ascending either way, since
+    write_selection sorts them.
+    """
+    indices, scores, ends, candidates, width, block_size = rows
+    row_ids, lengths, blocks, block_lengths = out
+    n, k = indices.shape
+    pool_indices, pool_scores, pool_ends = pool if pool is not None else (None,) * 3
+    pool_k = pool_indices.shape[1] if pool is not None else 0
+    if (
+        row_ids.shape != (n, k)
+        or lengths.shape != (n,)
+        or blocks.shape != (n, pool_k)
+        or block_lengths.shape != (n,)
+        or not all(t.is_contiguous() for t in out)
+        or (pool is not None and (pool_k == 0 or pool_indices.shape[0] != n))
+        or (slots is not None and slots.out.shape != (n, k))
+        or (slots is not None and not slots.out.is_contiguous())
+    ):
+        raise ValueError("selection outputs disagree with the picks they finish")
+    if n == 0:
+        return
+    table = slots.table if slots is not None else indices
+    kernel_launcher(_finish_write_selection, (n, 1 if pool is None else 2))(
+        indices,
+        scores,
+        ends,
+        candidates if candidates is not None else indices,
+        row_ids,
+        lengths,
+        pool_indices if pool is not None else indices,
+        pool_scores if pool is not None else scores,
+        pool_ends if pool is not None else ends,
+        blocks,
+        block_lengths,
+        slots.out if slots is not None else row_ids,
+        slots.positions if slots is not None else ends,
+        slots.requests if slots is not None else ends,
+        table,
+        indices.stride(0),
+        scores.stride(0),
+        candidates.shape[1] if candidates is not None else 0,
+        k,
+        width,
+        pool_indices.stride(0) if pool is not None else 0,
+        pool_scores.stride(0) if pool is not None else 0,
+        pool_k,
+        *(table.shape if slots is not None else (0, 0)),
+        *(table.stride() if slots is not None else (0, 0)),
+        slots.pages if slots is not None else 0,
+        block_size,
+        candidates is not None,
+        short_rows_unscored,
+        pool is not None,
+        slots is not None,
+        slots.ratio if slots is not None else 1,
+        slots.positions.stride(0) if slots is not None else 1,
+        slots.requests.stride(0) if slots is not None else 1,
+        triton.next_power_of_2(k),
+        triton.next_power_of_2(pool_k) if pool is not None else 1,
+        num_warps=8,
+    )
+
+
+@triton.jit(do_not_specialize=["BS", "ACTUAL", "EXTENDS", "TOKENS"])
 def _decode_rows_kernel(
     Seq,
     Req,
@@ -3372,24 +4186,51 @@ def _decode_rows_kernel(
     Requests,
     Lengths,
     PoolRows,
+    Indptr,
     BS,
+    TOKENS,
     ACTUAL,
     EXTENDS,
+    RAGGED: tl.constexpr,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    token = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    token = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     row = token // WIDTH
-    length = tl.load(Seq + row, row < ACTUAL, other=0).to(tl.int64)
-    length = tl.where(row < ACTUAL, tl.maximum(length, WIDTH), 0)
-    pool = tl.load(Req + row, row < ACTUAL, other=-1)
-    live = (row >= EXTENDS) & (row < ACTUAL)
-    position = length - WIDTH + token % WIDTH
-    tl.store(Positions + token, tl.where(live, position, -1), token < BS * WIDTH)
-    tl.store(Requests + token, tl.where(live, row, -1), token < BS * WIDTH)
-    request_row = (row < BS) & (token % WIDTH == 0)
-    tl.store(Lengths + row, length, request_row)
-    tl.store(PoolRows + row, pool, request_row)
+    offset = token % WIDTH
+    if RAGGED:
+        # Upper-bound search skips empty padded request intervals. All bounds
+        # stay on device and vary between replays of the same physical graph.
+        lo = tl.full((BLOCK,), 0, tl.int64)
+        hi = tl.full((BLOCK,), BS + 1, tl.int64)
+        while tl.sum((lo < hi).to(tl.int32), 0) > 0:
+            mid = (lo + hi) // 2
+            boundary = tl.load(Indptr + mid, mid <= BS, 2147483647)
+            right = boundary <= token
+            active = lo < hi
+            lo = tl.where(active & right, mid + 1, lo)
+            hi = tl.where(active & ~right, mid, hi)
+        row = lo - 1
+        begin = tl.load(Indptr + row, (row >= 0) & (row < ACTUAL), 0)
+        offset = token - begin
+    valid_request = (row >= EXTENDS) & (row < ACTUAL)
+    length = tl.load(Seq + row, valid_request, other=0).to(tl.int64)
+    position = tl.maximum(length, WIDTH) - WIDTH + offset
+    tl.store(Positions + token, tl.where(valid_request, position, -1), token < TOKENS)
+    tl.store(Requests + token, tl.where(valid_request, row, -1), token < TOKENS)
+
+    # Request vectors have their own extent; clear them even when graph token
+    # capacity is smaller than the padded request capacity.
+    live_request = token < ACTUAL
+    length = tl.load(Seq + token, live_request, other=0).to(tl.int64)
+    length = tl.where(live_request, tl.maximum(length, WIDTH), 0)
+    if RAGGED:
+        begin = tl.load(Indptr + token, token < BS, 0)
+        end = tl.load(Indptr + token + 1, token < BS, 0)
+        length = tl.where(live_request, length - WIDTH + end - begin, 0)
+    pool = tl.load(Req + token, live_request, other=-1)
+    tl.store(Lengths + token, length, token < BS)
+    tl.store(PoolRows + token, pool, token < BS)
 
 
 @register_kernel(
@@ -3411,19 +4252,24 @@ def decode_rows(
     actual_bs,
     num_extends,
     width,
+    query_start_loc,
 ):
     """Refresh request vectors and packed token coordinates, including padding."""
-    if positions.numel():
-        _decode_rows_kernel[(triton.cdiv(positions.numel(), 256),)](
+    extent = max(positions.numel(), lengths.numel())
+    if extent:
+        _decode_rows_kernel[(triton.cdiv(extent, 256),)](
             seq_lens,
             request_pool_indices,
             positions,
             requests,
             lengths,
             pool_rows,
+            query_start_loc,
             lengths.numel(),
+            positions.numel(),
             actual_bs,
             num_extends,
+            RAGGED=query_start_loc is not None,
             WIDTH=width,
             BLOCK=256,
         )
@@ -4773,9 +5619,144 @@ register_triton_warmup(
 register_triton_warmup(
     _write_selection, variants=({"CANDIDATE_BLOCK": _SELECTION_BLOCKS},)
 )
+register_triton_warmup(
+    _finish_write_selection,
+    variants=lambda args: ({"POOL_BLOCK": _SELECTION_BLOCKS},) if args["POOL"] else (),
+)
 # Canonical windows pass a row slice, reordered subsets an index tensor.
 register_triton_warmup(_prefill_indices_kernel, variants=({"HAS_ROWS": (False, True)},))
 register_triton_warmup(
     _selection_table_kernel,
     variants=lambda args: ({"RATIO": tuple(sorted({1, args["RATIO"]}))},),
 )
+
+
+@triton.jit(
+    do_not_specialize=["BS", "CAPACITY", "STRIDE", "LATEST_STRIDE", "LATEST_ROWS"]
+)
+def _verify_layout_kernel(
+    Scores,
+    Latest,
+    Slots,
+    ActiveCount,
+    Rows,
+    Indptr,
+    Counts,
+    Valid,
+    BS,
+    CAPACITY,
+    STRIDE,
+    LATEST_STRIDE,
+    LATEST_ROWS,
+    DRAFT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    USE_LATEST: tl.constexpr,
+    HAS_ACTIVE_COUNT: tl.constexpr,
+):
+    index = tl.arange(0, BLOCK).to(tl.int64)
+    request = index // DRAFT
+    column = index % DRAFT
+    active_bs = tl.load(ActiveCount).to(tl.int32) if HAS_ACTIVE_COUNT else BS
+    live = request < active_bs
+    if USE_LATEST:
+        slot = tl.load(Slots + request, request < BS, 0).to(tl.int64)
+        slot_valid = live & (slot >= 0) & (slot < LATEST_ROWS)
+        latest_finite = slot_valid
+        for j in tl.static_range(DRAFT):
+            value = tl.load(Latest + slot * LATEST_STRIDE + j, slot_valid, 0)
+            latest_finite = latest_finite & (tl.abs(value) < float("inf"))
+    finite = tl.full((BLOCK,), True, tl.int1)
+    survival = tl.full((BLOCK,), 1.0, tl.float32)
+    for j in tl.static_range(DRAFT):
+        score = tl.load(Scores + request * STRIDE + j, request < BS, 0)
+        if USE_LATEST:
+            value = tl.load(Latest + slot * LATEST_STRIDE + j, slot_valid, 0)
+            score = tl.where(latest_finite, value, score)
+        finite = finite & (tl.abs(score) < float("inf"))
+        score = tl.minimum(tl.maximum(score, -60.0), 60.0)
+        probability = tl.div_rn(1.0, 1.0 + libdevice.exp(-score))
+        survival = survival * tl.where(j <= column, probability, 1.0)
+    gain = tl.where(finite, survival, float("inf"))
+    # Positive IEEE float bits sort in numeric order. The low word makes
+    # ties deterministic in request/token order, preserving each prefix.
+    key = (gain.to(tl.uint32, bitcast=True).to(tl.uint64) << 32) | (
+        0xFFFFFFFF - index.to(tl.uint64)
+    )
+    key = tl.where(live, key, 0)
+    ordered = tl.sort(key, descending=True)
+    extra = CAPACITY - BS
+    cutoff = tl.sum(tl.where(index == extra - 1, ordered, 0), 0)
+    selected = live & (extra > 0) & (key >= cutoff)
+    unknown = tl.sum((live & ~finite & (column == 0)).to(tl.int32), 0)
+    valid = unknown * DRAFT <= extra
+    counts = tl.full((BLOCK,), 1, tl.int32)
+    for j in tl.static_range(DRAFT):
+        selected_index = tl.minimum(index * DRAFT + j, BLOCK - 1).to(tl.int32)
+        counts += tl.gather(selected.to(tl.int32), selected_index, axis=0)
+    counts = tl.where(index < BS, tl.where(valid, counts, 1), 0)
+    ends = tl.cumsum(counts, 0)
+    tl.store(Counts + index, counts.to(tl.int64), index < BS)
+    tl.store(Indptr + index + 1, ends.to(tl.int64), index < BS)
+    tl.store(Indptr, 0)
+    tl.store(Valid, valid)
+    # Upper bound over cumulative lengths maps each packed output to its owner.
+    lo = tl.full((BLOCK,), 0, tl.int32)
+    hi = tl.full((BLOCK,), BS, tl.int32)
+    while tl.sum((lo < hi).to(tl.int32), 0) > 0:
+        mid = (lo + hi) // 2
+        end = tl.gather(ends, tl.minimum(mid, BLOCK - 1), axis=0)
+        active = lo < hi
+        right = end <= index
+        lo = tl.where(active & right, mid + 1, lo)
+        hi = tl.where(active & ~right, mid, hi)
+    owner = tl.minimum(lo, BS - 1)
+    before = tl.gather(ends, tl.maximum(owner - 1, 0), axis=0)
+    before = tl.where(owner == 0, 0, before)
+    total = tl.sum(counts, 0)
+    rows = owner.to(tl.int64) * (DRAFT + 1) + index - before
+    tl.store(Rows + index, tl.where(index < total, rows, 0), index < CAPACITY)
+
+
+@register_kernel(
+    "attention",
+    "dsv41_verify_layout",
+    name="triton_dsv41_verify_layout",
+    solution="triton",
+    capability=_CAPABILITY,
+    signatures=[format_signature(x=dense_tensor_format(torch.float32))],
+    traits={},
+    priority=Priority.PORTABLE + 1,
+)
+def triton_dsv41_verify_layout(
+    scores,
+    query_capacity,
+    rows_out,
+    indptr_out,
+    counts_out,
+    valid_out,
+    latest_scores=None,
+    request_slots=None,
+    active_count=None,
+):
+    bs, draft = scores.shape
+    block = triton.next_power_of_2(bs * (draft + 1))
+    _verify_layout_kernel[(1,)](
+        scores,
+        latest_scores,
+        request_slots,
+        active_count,
+        rows_out,
+        indptr_out,
+        counts_out,
+        valid_out,
+        bs,
+        query_capacity,
+        scores.stride(0),
+        latest_scores.stride(0) if latest_scores is not None else 0,
+        latest_scores.shape[0] if latest_scores is not None else 0,
+        DRAFT=draft,
+        BLOCK=block,
+        USE_LATEST=latest_scores is not None,
+        HAS_ACTIVE_COUNT=active_count is not None,
+        num_warps=4,
+    )

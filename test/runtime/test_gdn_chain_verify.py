@@ -135,11 +135,17 @@ def _backend(state, *, width: int, max_bs: int, cls=GdnAttnBackend):
         kv_cache_quant_method="none",
         context_len=4096,
         max_bs=max_bs,
+        max_resident_requests=max_bs,
         speculative_num_draft_tokens=width,
         components=(spec, linear),
     )
     backend = (
-        GdnAttnBackend(config, spec, writes_state_checkpoints_in_forward=False)
+        GdnAttnBackend(
+            config,
+            spec,
+            writes_state_checkpoints_in_forward=False,
+            defer_recurrent_state=False,
+        )
         if cls is GdnAttnBackend
         else cls(config, spec)
     )

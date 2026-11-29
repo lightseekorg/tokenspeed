@@ -39,6 +39,7 @@ if current_platform().is_amd:
 
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
         gluon_dsa_decode_dcp_records_supported_gfx950,
+        gluon_dsa_decode_projected_value_supported_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
         launch_gluon_dsa_decode_dcp_records_gfx950 as _dsa_decode_records_impl,
@@ -47,7 +48,14 @@ if current_platform().is_amd:
         launch_gluon_dsa_decode_gfx950 as _dsa_decode_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
+        launch_gluon_dsa_decode_projected_value_gfx950 as _dsa_decode_projected_value_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
         launch_gluon_dsa_prefill_gfx950 as _dsa_prefill_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.candidate_merge import (
+        launch_gluon_dsa_merge_candidates_gfx950,
+        merge_candidates_supported,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.owned_selection import (
         gathered_owned_selection_supported,
@@ -118,7 +126,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 1,
         traits={
-            "q_len": frozenset({1, 2, 3, 4, 5, 6}),
+            "q_len": frozenset(range(1, 9)),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -185,7 +193,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 2,
         traits={
-            "q_len": frozenset({1, 2, 3, 4, 5, 6}),
+            "q_len": frozenset(range(1, 9)),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -221,7 +229,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 2,
         traits={
-            "q_len": frozenset({1, 2, 3, 4, 5, 6}),
+            "q_len": frozenset(range(1, 9)),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -319,7 +327,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 1,
         traits={
-            "q_len": frozenset({1, 2, 3, 4, 5, 6}),
+            "q_len": frozenset(range(1, 9)),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -387,7 +395,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
-            "q_len": frozenset({1, 2, 3, 4, 5, 6}),
+            "q_len": frozenset(range(1, 9)),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
             "topk": frozenset({512, 1024, 2048}),
@@ -451,7 +459,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
-            "q_len": frozenset({1, 2, 3, 4, 5, 6}),
+            "q_len": frozenset(range(1, 9)),
             "qk_nope_head_dim": frozenset({128, 192, 256}),
             "kv_lora_rank": frozenset({128, 512}),
             "qk_rope_head_dim": frozenset({0, 64}),
@@ -487,7 +495,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
-            "q_len": frozenset({1, 2, 3, 4, 5, 6}),
+            "q_len": frozenset(range(1, 9)),
             "qk_nope_head_dim": frozenset({128, 192, 256}),
             "kv_lora_rank": frozenset({512}),
             "qk_rope_head_dim": frozenset({0, 64}),
@@ -515,6 +523,57 @@ if current_platform().is_amd:
         """``gluon_dsa_decode_gfx950``'s dense core on a rank-major query,
         its split reduction writing the DCP records."""
         return _dsa_decode_records_impl(**kwargs)
+
+    @register_kernel(
+        "attention",
+        "dsa_decode_projected_value",
+        name="gluon_dsa_decode_projected_value_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(q=dense_tensor_format(torch.float8_e4m3fn)),
+                format_signature(q=dense_tensor_format(torch.float8_e5m2)),
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "q_len": frozenset(range(1, 9)),
+            "qk_nope_head_dim": frozenset({128, 192, 256}),
+            "kv_lora_rank": frozenset({512}),
+            "qk_rope_head_dim": frozenset({0, 64}),
+            "page_size": frozenset({64}),
+            "topk": _DSA_FULL_TOPK_WIDTHS,
+            "logit_cap": frozenset({False}),
+            "topk_layout": frozenset({"global_slots"}),
+            "gate_kind": frozenset({"none", "sigmoid"}),
+            "problem_filter": frozenset(
+                {
+                    traits_problem_filter(
+                        gluon_dsa_decode_projected_value_supported_gfx950,
+                        "tokens",
+                        "heads",
+                        "topk",
+                        "q_dtype",
+                        "kv_dtype",
+                        "kv_lora_rank",
+                        "qk_rope_head_dim",
+                        "value_head_dim",
+                    )
+                }
+            ),
+        },
+    )
+    def gluon_dsa_decode_projected_value_gfx950(**kwargs):
+        """``gluon_dsa_decode_gfx950``'s dense core, its split reduction
+        merging into the grouped decode GEMM's gated value projection."""
+        return _dsa_decode_projected_value_impl(
+            warm_split_variants=is_warming_up(), **kwargs
+        )
 
     @register_kernel(
         "attention",
@@ -1035,3 +1094,36 @@ if current_platform().is_amd:
             out=out,
             lens_out=lens_out,
         )
+
+    @register_kernel(
+        "attention",
+        "dsa_merge_candidates",
+        name="gluon_dsa_merge_candidates_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {format_signature(records=dense_tensor_format(torch.int32))}
+        ),
+        traits={
+            "problem_filter": frozenset(
+                {
+                    traits_problem_filter(
+                        merge_candidates_supported, "ranks", "candidates"
+                    )
+                }
+            ),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_dsa_merge_candidates_gfx950(
+        records: torch.Tensor, *, topk: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``dsa_merge_candidates`` in one launch: the radix-selected k-th
+        score and the candidate-order tie quota of
+        ``triton_dsa_merge_candidates``, bit for bit, without a ``torch.topk``,
+        for the sizes ``merge_candidates_supported`` admits."""
+        return launch_gluon_dsa_merge_candidates_gfx950(records, topk=topk)

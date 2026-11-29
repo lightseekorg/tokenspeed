@@ -26,12 +26,16 @@ import torch
 from tokenspeed_kernel.ops.attention.dsa.triton import (
     index_k_layernorm_fp8_scatter_and_quantize_query,
 )
+from tokenspeed_kernel.ops.attention.dsv41.triton import (
+    index_k_layernorm_scatter_and_pack_query,
+)
+from tokenspeed_kernel.ops.kvcache.index_k_scale import index_k_scale_dtype
 from tokenspeed_kernel.ops.kvcache.triton import (
     index_k_block_split_scatter,
     index_k_layernorm_fp8_scatter,
     index_k_layernorm_scatter,
+    quantize_index_k_rows,
 )
-from tokenspeed_kernel.ops.quantization import quantize_fp8
 
 from tokenspeed.runtime.layers.attention.configs.dsa import (
     index_k_plane_dtype,
@@ -43,6 +47,8 @@ from tokenspeed.runtime.layers.attention.kv_cache.mla import (
 )
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.embedding.triton import MLARopeSetKVBufferLaunch
+
     from tokenspeed.runtime.layers.layernorm import LayerNorm
 
 _INDEX_K_FP8_GROUP_SIZE = 128
@@ -68,8 +74,9 @@ def split_index_k_rows(
 
     Returns:
         ``fp8_scaled``: ``[rows, index_head_dim]`` uint8 FP8 keys and
-        ``[rows, groups]`` fp32 scales. ``bf16``: ``[rows, index_head_dim]``
-        bf16 keys and ``None``.
+        ``[rows, groups]`` scale words in the plane's encoding
+        (``tokenspeed_kernel.ops.kvcache.index_k_scale``). ``bf16``: ``[rows,
+        index_head_dim]`` bf16 keys and ``None``.
     """
     row_bytes = index_k_row_bytes(index_head_dim, index_k_format)
     if packed.dim() != 2 or packed.dtype != torch.uint8:
@@ -82,7 +89,7 @@ def split_index_k_rows(
     if index_k_format == "fp8_scaled":
         return (
             packed[:, :index_head_dim],
-            packed[:, index_head_dim:].view(torch.float32),
+            packed[:, index_head_dim:].view(index_k_scale_dtype()),
         )
     if index_k_format == "mxfp4":
         raise NotImplementedError("no top-k leaf takes mxfp4 workspace rows")
@@ -265,13 +272,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
                 f"index-K plane dtype {buf.dtype} has no write path: uint8 "
                 "(fp8_scaled) or bfloat16 (bf16)"
             )
-        index_k_fp8, index_k_scale = quantize_fp8(
-            index_k,
-            granularity="token_group",
-            group_size=_INDEX_K_FP8_GROUP_SIZE,
-            scale_encoding="float32",
+        index_k_fp8, index_k_scale = quantize_index_k_rows(
+            index_k, group_size=_INDEX_K_FP8_GROUP_SIZE
         )
-
         # Fused scatter; (page, slot_in_page) is derived from loc in-kernel.
         index_k_block_split_scatter(
             buf,
@@ -340,4 +343,63 @@ class DSATokenToKVPool(MLATokenToKVPool):
             group_size=_INDEX_K_FP8_GROUP_SIZE,
             write_mask=write_mask,
             softmax_scale=softmax_scale,
+        )
+
+    def set_index_k_buffer_and_pack_query(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        index_k: torch.Tensor,
+        *,
+        write_mask: torch.Tensor | None,
+        key_norm: LayerNorm,
+        query: torch.Tensor,
+        mla_rope: MLARopeSetKVBufferLaunch | None = None,
+        mla_absorb: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Write pre-norm index keys into an mxfp4 plane and pack the same rows'
+        queries to mxfp4 in one launch.
+
+        The plane receives exactly the bytes ``set_index_k_buffer(...,
+        key_norm=key_norm)`` writes, and the query comes back exactly as
+        ``dsa_quantize_index_query_mxfp4`` returns it.
+
+        Args:
+            layer_id: The indexer layer whose plane to write.
+            loc: ``[rows]`` cache slots of the keys.
+            index_k: ``[rows, index_head_dim]`` pre-norm keys in the model dtype.
+            write_mask: Optional bool ``[rows]`` ownership mask of the keys.
+            key_norm: The LayerNorm the keys still need.
+            query: ``[rows, heads, index_head_dim]`` BF16 index queries.
+            mla_rope: Optional NoPE MLA query assembly and latent write of the
+                same rows for the launch to make too
+                (``mla_rope_set_kv_buffer_args``).
+            mla_absorb: Optional ``(q_nope, w_kc, out)`` MLA query absorption
+                for the launch to make too, with ``mla_rope``.
+
+        Returns:
+            uint8 ``[rows, heads, index_head_dim / 2]`` E2M1 codes and int32
+            ``[rows, heads]`` UE8M0 scale words.
+        """
+        if self.index_k_format != "mxfp4":
+            raise ValueError(
+                "the fused index-K write and query pack takes an mxfp4 plane"
+            )
+        if index_k.dtype != self.model_dtype:
+            raise ValueError(
+                f"the fused index-K write takes {self.model_dtype} keys, got "
+                f"{index_k.dtype}"
+            )
+        return index_k_layernorm_scatter_and_pack_query(
+            self.get_index_k_buffer(layer_id),
+            index_k.view(-1, self.index_head_dim),
+            key_norm.weight,
+            key_norm.bias,
+            loc,
+            query,
+            eps=key_norm.variance_epsilon,
+            page_size=self.index_k_page_size,
+            write_mask=write_mask,
+            mla_rope=mla_rope,
+            mla_absorb=mla_absorb,
         )

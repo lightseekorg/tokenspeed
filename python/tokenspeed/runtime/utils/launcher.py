@@ -79,6 +79,24 @@ def _supports_allocator_setting(setting: str) -> bool:
     )
 
 
+# Pinned-allocator options that choose how a buffer is page-locked; either
+# spelling of the registration switch counts as an explicit choice.
+_HOST_REGISTRATION_OPTIONS = (
+    "pinned_use_cuda_host_register",
+    "pinned_use_hip_host_register",
+    "pinned_num_register_threads",
+)
+# hipHostMalloc page-locks a large buffer serially. malloc plus parallel
+# hipHostRegister was about 3x faster on bare metal with the GPUs in IOMMU
+# passthrough, and orders of magnitude faster on cloud VMs behind a virtualizing
+# IOMMU, where serial allocation of a large Host L2 held startup for tens of
+# minutes.
+ROCM_HOST_REGISTRATION_DEFAULT = (
+    "pinned_use_hip_host_register:True",
+    "pinned_num_register_threads:64",
+)
+
+
 def set_pinned_allocator_default() -> None:
     """Default the pinned host allocator for fresh worker processes.
 
@@ -86,8 +104,12 @@ def set_pinned_allocator_default() -> None:
     blocks' events: when the forward thread checks them itself, for its
     per-step staging copies, a CUDA host function in flight (the captured
     grammar fill) can hold its ``cudaEventQuery`` for tens of milliseconds.
-    Each setting applies only where the native allocator parses it.
+    On ROCm, buffers are also page-locked by parallel registration
+    (``ROCM_HOST_REGISTRATION_DEFAULT``) unless any registration option is
+    set. Each setting applies only where the native allocator parses it.
     """
+    import torch
+
     # PyTorch reads the first defined variable in this order.
     key = next(
         (
@@ -112,6 +134,13 @@ def set_pinned_allocator_default() -> None:
         ):
             config = f"{config},{default}" if config else default
             added = True
+    if (
+        torch.version.hip
+        and not any(option in config for option in _HOST_REGISTRATION_OPTIONS)
+        and _supports_allocator_setting(ROCM_HOST_REGISTRATION_DEFAULT[0])
+    ):
+        config = ",".join(filter(None, (config, *ROCM_HOST_REGISTRATION_DEFAULT)))
+        added = True
     if added:
         os.environ[key] = config
 
@@ -234,17 +263,22 @@ def interface_for_host(host: str) -> str | None:
         address the kernel would use.
     """
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        family, _, _, _, target = socket.getaddrinfo(
+            host.strip("[]"), 9, socket.AF_UNSPEC, socket.SOCK_DGRAM
+        )[0]
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
             # No packet is sent; this only asks the kernel which source
             # address it would route from.
-            sock.connect((host, 9))
+            sock.connect(target)
             source = sock.getsockname()[0]
     except OSError:
         return None
 
     for name, addrs in psutil.net_if_addrs().items():
         for addr in addrs:
-            if addr.family == socket.AF_INET and addr.address == source:
+            # psutil gives an IPv6 address with its zone ID (fe80::1%eth0).
+            address = addr.address.split("%", 1)[0]
+            if addr.family == family and address == source.split("%", 1)[0]:
                 return name
     return None
 

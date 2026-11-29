@@ -138,6 +138,7 @@ class TestPrefillCaptureArgsTest:
         )
 
         config_args = dict(
+            acl_graph_memory_policy="discard",
             max_req_pool_size=5,
             output_length=1,
             enforce_eager=False,
@@ -164,14 +165,21 @@ class TestPrefillCaptureArgsTest:
             query_shard_size=1,
             query_shard_rank=0,
             enable_memory_saver=False,
+            enable_dp_local_cuda_graph=False,
         )
         with pytest.raises((TypeError), match=("prefill_graph_capture_batch_sizes")):
             ModelExecutorConfig(**config_args)
 
-        for sizes, expected in ((None, [1]), ([1, 2, 4], [1, 2, 4])):
-            with subtests.test(capture_batch_sizes=sizes):
+        # Unset captures 4 requests, never more than max_num_seqs.
+        for sizes, max_num_seqs, expected in (
+            (None, 4, [4]),
+            (None, 2, [2]),
+            ([1, 2, 4], 4, [1, 2, 4]),
+        ):
+            with subtests.test(capture_batch_sizes=sizes, max_num_seqs=max_num_seqs):
                 config = ModelExecutorConfig(
-                    **config_args, prefill_graph_capture_batch_sizes=sizes
+                    **{**config_args, "max_num_seqs": max_num_seqs},
+                    prefill_graph_capture_batch_sizes=sizes,
                 )
                 assert (config.prefill_graph_capture_batch_sizes) is (sizes)
                 assert (resolve_prefill_capture_batch_sizes(config, 1024)) == (expected)
@@ -405,6 +413,9 @@ class TestDummyGroupTablesTest:
 
     def _bare(self, backend, pool):
         pg = self.PrefillGraph.__new__(self.PrefillGraph)
+        pg.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=False, device="cpu"
+        )
         pg.attn_backend = backend
         pg.token_to_kv_pool = pool
         pg.config = SimpleNamespace(
@@ -636,6 +647,7 @@ class TestDummyGroupTablesTest:
                     block_granularity=128,
                     kernel_page_size=64,
                     max_num_pages=max_num_pages,
+                    atom_pages_per_block=2,
                 )
             ],
             max_bs=1,
@@ -663,6 +675,7 @@ class TestDummyGroupTablesTest:
                     block_granularity=128,
                     kernel_page_size=64,
                     max_num_pages=130,
+                    atom_pages_per_block=2,
                 )
             ],
             max_bs=1,
@@ -723,6 +736,9 @@ class TestDummyGroupTablesTest:
             group_packing={str(sp.group_id): 1 for sp in specs},
         )
         pg = self.PrefillGraph.__new__(self.PrefillGraph)
+        pg.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=False, device="cpu"
+        )
         pg.attn_backend = _backend()
         pg.token_to_kv_pool = _fake_pool(specs=tuple(specs), runtime_contract=contract)
         pg.config = SimpleNamespace(
@@ -1035,7 +1051,9 @@ class TestDummyGroupTablesTest:
                 token_to_kv_pool=pool,
                 input_buffers=object(),
                 config=config,
-                memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False),
+                memory_saver_adapter=TorchMemorySaverAdapter.create(
+                    enable=False, device="cpu"
+                ),
             )
 
         assert not (graph.disable)
@@ -1055,7 +1073,9 @@ class TestDummyGroupTablesTest:
                 token_to_kv_pool=pool,
                 input_buffers=object(),
                 config=config,
-                memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False),
+                memory_saver_adapter=TorchMemorySaverAdapter.create(
+                    enable=False, device="cpu"
+                ),
             )
         assert graph.disable
 
@@ -1081,7 +1101,9 @@ class TestCaptureFailureIsLoudTest:
     def _bare(self, raises=None):
         pg = self.PrefillGraph.__new__(self.PrefillGraph)
         pg.disable = False
-        pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False)
+        pg.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=False, device="cpu"
+        )
         pg.capture_buckets = [4]
         pg._captures = {}
         pg._encoders = {}
@@ -1226,7 +1248,9 @@ class TestNarrowingPrefillGraphTest:
                     token_to_kv_pool=_fake_pool(runtime_contract=object()),
                     input_buffers=object(),
                     config=config,
-                    memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False),
+                    memory_saver_adapter=TorchMemorySaverAdapter.create(
+                        enable=False, device="cpu"
+                    ),
                 )
             assert not (graph.disable)
             assert (graph._narrowing) is (inner if expected_buckets else None)
@@ -1270,13 +1294,18 @@ class TestNarrowingPrefillGraphTest:
                     token_to_kv_pool=_fake_pool(runtime_contract=object()),
                     input_buffers=object(),
                     config=config,
-                    memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False),
+                    memory_saver_adapter=TorchMemorySaverAdapter.create(
+                        enable=False, device="cpu"
+                    ),
                 )
             assert (graph.disable) == (expected_disable)
             assert (graph.decoder_buckets) == ([])
 
     def _bare(self, model, State, decoder_buckets, calls):
         pg = self.mod.PrefillGraph.__new__(self.mod.PrefillGraph)
+        pg.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=False, device="cpu"
+        )
         pg._narrowing = model
         pg.decoder_buckets = decoder_buckets
         pg.dp_size = 1
@@ -1449,10 +1478,12 @@ class TestPrefillRoleGraphsTest:
             decode_only_attention=False,
             prefill_graph_capture_batch_sizes=None,
             enable_speculative_sampling=False,
+            enable_dp_local_cuda_graph=False,
             query_shard_size=1,
             query_shard_rank=0,
             enable_memory_saver=False,
             prefill_graph_max_tokens=256,
+            acl_graph_memory_policy="discard",
         )
 
     def _decode_runner(self, config):
@@ -1485,7 +1516,9 @@ class TestPrefillRoleGraphsTest:
                 token_to_kv_pool=_fake_pool(runtime_contract=object()),
                 input_buffers=object(),
                 config=config,
-                memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False),
+                memory_saver_adapter=TorchMemorySaverAdapter.create(
+                    enable=False, device="cpu"
+                ),
             )
 
     def test_placeholder_tables_give_a_state_group_its_two_slots(self):
@@ -1559,7 +1592,9 @@ class TestPrefillRoleGraphsTest:
                 token_to_kv_pool=_fake_pool(runtime_contract=object()),
                 input_buffers=object(),
                 config=self._config(prefill_only=True, enforce_eager=enforce_eager),
-                memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False),
+                memory_saver_adapter=TorchMemorySaverAdapter.create(
+                    enable=False, device="cpu"
+                ),
             )
 
     def _check_plan(

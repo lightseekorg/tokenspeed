@@ -21,9 +21,9 @@
 """Dense16 decode GEMV ``y = x @ w.T`` (M <= 16) for gfx950.
 
 One program computes ``rows`` consecutive output columns over the full K, so
-a launch has one program per CU (``rows = cdiv(N, CUs)``; two for the shapes
-in ``_HALF_TILE_MAX_M``) and every program issues its whole weight share
-without split-K or cross-CU reductions:
+a launch has one program per CU (``rows = cdiv(N, CUs)``, or the measured
+tile height in ``_ROWS_PER_PROGRAM``) and every program issues its whole
+weight share without split-K or cross-CU reductions:
 
 * M = 1, ``BLOCK_M == 1``: FMA tile. Waves split the rows, lanes split each
   K chunk with 16-byte loads (one load instruction reads a 1 KB contiguous
@@ -48,6 +48,11 @@ there only.
 wide as the per-wave K step, each wave normalizes and gates its own head,
 which saves the separate norm launch ahead of a decode output projection.
 
+``gluon_rmsnorm_gemv_a16w16_gfx950`` runs it on a plain RMSNorm over the
+whole row instead (an MLA query latent ahead of its up-projection), returns
+the normalized rows, and can normalize a second set of rows in place from one
+extra program (the KV latent the same norm launch covered).
+
 The summation order depends only on the constexprs, never on the row
 blocking, so any ``rows`` gives the same bits. Weights load with ``.cg``
 (``sc0 nt``: streamed, read once). The first K chunk of the weights is issued
@@ -60,22 +65,30 @@ waits for that load, which serialized the chunks (2x slower).
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 
 cdna4 = gl.amd.cdna4
 
 __all__ = [
     "NUM_WARPS",
     "gluon_gated_norm_gemv_a16w16_gfx950",
+    "gluon_gated_norm_gemv_a16w16_tiling_gfx950",
+    "gluon_gated_norm_gemv_tile_gfx950",
     "gluon_gemv_a16w16_gfx950",
     "gluon_gemv_a16w8_gfx950",
+    "gluon_rmsnorm_gemv_a16w16_gfx950",
     "launch_gluon_gated_norm_gemv_a16w16_gfx950",
     "launch_gluon_gemv_a16w16_gfx950",
     "launch_gluon_gemv_a16w8_gfx950",
+    "launch_gluon_rmsnorm_gemv_a16w16_gfx950",
     "prefers_gluon_gemv_a16w16_gfx950",
+    "prefers_gluon_gemv_a16w8_gfx950",
+    "prefers_gluon_rmsnorm_gemv_a16w16_gfx950",
     "supports_gluon_gated_norm_gemv_a16w16_gfx950",
     "supports_gluon_gemv_a16w16_gfx950",
     "supports_gluon_gemv_a16w8_gfx950",
+    "supports_gluon_rmsnorm_gemv_a16w16_gfx950",
+    "warm_gluon_gemv_a16w8_gfx950",
 ]
 
 NUM_WARPS = 4
@@ -103,21 +116,96 @@ _MFMA_BLOCK_M = 16
 _MFMA_MIN_BLOCK_N = 16
 _MFMA_LONG_K = 8192
 _MFMA_LONG_K_WARPS = 8
-# (N, K) -> largest M where two 16-row programs per CU beat one 28-row program.
-_HALF_TILE_MAX_M = {(7168, 768): 16, (7168, 1536): 4, (7168, 3584): 8}
+# (N, K) -> {row bucket (_row_bucket): output rows per program} where a
+# measured tile height beat one program per CU (``rows = cdiv(N, CUs)``) in
+# cold-cache sweeps on MI350X. Shorter tiles launch several programs per CU,
+# which keeps more weight bytes in flight on a CU and trims the power-of-2
+# padding of BLOCK_N: Qwen3.8-Flash-Next's 16480-wide in_proj takes 65 rows a
+# CU, a 128-row block half masked; 16-row programs avoid the masked half.
+_ROWS_PER_PROGRAM: dict[tuple[int, int], dict[int, int]] = {
+    # Kimi K3 TP8: two 16-row programs per CU beat one 28-row program.
+    (7168, 768): {4: 16, 8: 16, 16: 16},
+    (7168, 1536): {4: 16},
+    (7168, 3584): {4: 16, 8: 16},
+    # Qwen3.8-Flash-Next TP1 GDN in_proj (q, k, v, z, b, a).
+    (16480, 2560): {1: 8, 4: 16, 8: 16, 16: 32},
+    # Qwen3.8-Flash-Next TP1 attention q (with the output gate), k, v.
+    (13312, 2560): {1: 8, 4: 32, 8: 32, 16: 64},
+}
 # Gated GEMV: every K iteration's weights are in registers at once, and past 8
 # rows the norm each program repeats outlasts the weight stream.
 _GATED_MAX_ITERS = 3
 _GATED_MAX_M = 8
+# RMSNorm GEMV: the rows and every K iteration's weights are in registers at once.
+_RMSNORM_MAX_ITERS = 3
 # FP8-weight tile: rows up to 128 in one MFMA tile (BLOCK_M 16 to 128), and
 # at most 32 output columns a program, so wide outputs (an LM head) launch
 # several programs a CU instead of one tile too large for its registers.
 A16W8_MAX_M = 128
 _A16W8_MAX_BLOCK_N = 32
+# Outputs at least this many columns per CU (a whole-vocabulary LM head) take
+# 64 columns a program instead: every program re-reads all M activation rows
+# from L2, and with hundreds of columns per CU the halved re-reads outweigh
+# the coarser balance. Measured 2-17% faster at 1-32 rows on the 248320 x
+# 2560 Qwen3.8 head (MI350X, cold-weight graph replay).
+_A16W8_WIDE_COLUMNS_PER_CU = 256
+_A16W8_WIDE_BLOCK_N = 64
 # Per wave and K iteration, the activation tile (BLOCK_M x BLOCK_K 16-bit)
 # and the weight tile (BLOCK_N x BLOCK_K bytes) each stay within 128 B a
 # lane (32 VGPRs; the next iteration's copies double that).
 _A16W8_TILE_BYTES_PER_LANE = 128
+# (N, K) -> {row bucket (_a16w8_row_bucket): (output columns a program,
+# BLOCK_K)} measured faster than the rule of _a16w8_config in cold-weight
+# graph-replay sweeps on MI355X (rows 8-64, BLOCK_K 64-512, 4 or 8 waves).
+# A 128-wide K step keeps two iterations in flight with registers to spare,
+# and 16-64 columns a program spread the weight over 2-4 programs a CU.
+_A16W8_TILES: dict[tuple[int, int], dict[int, tuple[int, int]]] = {
+    # Qwen3.8-Flash-Next TP1 GDN in_proj (q, k, v, z, b, a); faster than the
+    # rule at decode rows.
+    (16480, 2560): {
+        1: (16, 128),
+        4: (16, 128),
+        8: (32, 128),
+        16: (32, 128),
+        32: (64, 128),
+    },
+    # GDN out_proj and attention o_proj.
+    (2560, 6144): {
+        1: (16, 256),
+        4: (16, 256),
+        8: (16, 128),
+        16: (16, 128),
+        32: (16, 128),
+    },
+    # Attention q (with the output gate), k, v.
+    (13312, 2560): {
+        1: (32, 128),
+        4: (32, 128),
+        8: (32, 128),
+        16: (64, 128),
+        32: (64, 128),
+    },
+    # QSA indexer q/k.
+    (640, 2560): {
+        1: (16, 256),
+        4: (16, 256),
+        8: (16, 128),
+        16: (16, 128),
+        32: (16, 128),
+    },
+}
+# Rows the measured tiles cover (the largest bucket of _A16W8_TILES).
+_A16W8_TILES_MAX_M = 32
+# (N, K) -> most rows at which this GEMV (16-bit activations) measured faster
+# than the per-token FP8 W8A8 GEMM it stands in for under ``mm(quant="fp8")``
+# (the token quantizer plus the skinny FP8 GEMM where it has a config, else
+# the Triton row-wise GEMM), MI355X graph replay.
+_A16W8_PREFERRED_MAX_M: dict[tuple[int, int], int] = {
+    (16480, 2560): 16,  # the W8A8 GEMM is faster from 32 rows
+    (2560, 6144): 16,  # the W8A8 GEMM is faster from 32 rows
+    (13312, 2560): 32,
+    (640, 2560): 32,
+}
 
 
 def _gemv_launch_metadata(grid, kernel, args):
@@ -171,11 +259,13 @@ def _fma_weight_offsets(
 
 @gluon.jit
 def _fma_load_chunk(w_ptr, offs, mask, k, chunk, K: gl.constexpr, KC: gl.constexpr):
+    # Masked lanes read out of bounds, which the hardware fills with zeros;
+    # an explicit `other` selects on the load right after it is issued, and
+    # loads retire in order, so that wait drained every load ahead of it.
     return cdna4.buffer_load(
         w_ptr,
         offs + chunk * KC,
         mask=mask & (k + chunk * KC < K),
-        other=0.0,
         cache=".cg",
     )
 
@@ -202,7 +292,7 @@ def _fma_tile(
         gl.arange(0, KC // 8, gl.SliceLayout(1, LX))[:, None] * 8
         + gl.arange(0, 8, gl.SliceLayout(0, LX))[None, :]
     )
-    x = cdna4.buffer_load(x_ptr, xk, mask=xk < K, other=0.0)
+    x = cdna4.buffer_load(x_ptr, xk, mask=xk < K)
     acc = gl.zeros((BLOCK_N, KC // 8), gl.float32, LW)
     # Unrolled, so values flow between chunks without loop-carried copies
     # (copying a pending load waits for it). Chunk c + 1 is in flight while
@@ -211,7 +301,7 @@ def _fma_tile(
         if c + 1 < CHUNKS:
             next_w = _fma_load_chunk(w_ptr, offs, mask, k, c + 1, K, KC)
             next_x = cdna4.buffer_load(
-                x_ptr, xk + (c + 1) * KC, mask=xk + (c + 1) * KC < K, other=0.0
+                x_ptr, xk + (c + 1) * KC, mask=xk + (c + 1) * KC < K
             )
         # Keep the scheduler from sinking those loads below the FMAs.
         gl.amd.hint.sched_barrier()
@@ -382,11 +472,11 @@ def _mfma_weight_offsets(
 
 @gluon.jit
 def _mfma_load_iter(w_ptr, offs, mask, k, it, K: gl.constexpr, KITER: gl.constexpr):
+    # Zero-filled out of bounds, without an `other` (see _fma_load_chunk).
     return cdna4.buffer_load(
         w_ptr,
         offs + it * KITER,
         mask=mask & (k + it * KITER < K),
-        other=0.0,
         cache=".cg",
     )
 
@@ -430,7 +520,7 @@ def _mfma_tile(
     ak = a_s[:, None, None] * BLOCK_K + a_k[None, None, :]
     a_offs = a_m[None, :, None] * stride_xm + ak
     a_mask = (a_m < M)[None, :, None] & (ak < K)
-    a = cdna4.buffer_load(x_ptr, a_offs, mask=a_mask, other=0.0)
+    a = cdna4.buffer_load(x_ptr, a_offs, mask=a_mask)
     acc = gl.zeros((KS, BLOCK_M, BLOCK_N), gl.float32, mfma)
     # Unrolled, one K iteration in flight ahead of the MFMAs (see _fma_tile).
     for it in gl.static_range(ITERS):
@@ -440,7 +530,6 @@ def _mfma_tile(
                 x_ptr,
                 a_offs + (it + 1) * KITER,
                 mask=a_mask & (ak + (it + 1) * KITER < K),
-                other=0.0,
             )
         b = gl.convert_layout(w, b_l)
         if W_FP8:
@@ -584,19 +673,27 @@ def _pow2_at_least(n: int) -> int:
     return triton.next_power_of_2(n)
 
 
-@gluon.jit(launch_metadata=_gemv_launch_metadata, do_not_specialize=("M",))
-def gluon_gated_norm_gemv_a16w16_gfx950(
+@gluon.constexpr_function
+def _norm_rows_layout(block: int, num_warps: int):
+    # [rows, block]: each row spread as rmsnorm_fused_parallel's one-row
+    # program spreads it (Triton's 1-D layout: up to 8 values a lane, then the
+    # lanes, then the warps), so every sum of squares runs in its order.
+    per_lane = max(1, min(8, block // (_WAVE * num_warps)))
+    return gl.BlockedLayout([1, per_lane], [1, _WAVE], [1, num_warps], [1, 0])
+
+
+@gluon.jit
+def gluon_gated_norm_gemv_tile_gfx950(
     x_ptr,
     gate_ptr,
     norm_w_ptr,
     w_ptr,
-    y_ptr,
+    tile,
     M,
     N,
     rows,
     stride_xm,
     stride_gm,
-    stride_ym,
     eps,
     K: gl.constexpr,
     BLOCK_M: gl.constexpr,
@@ -604,16 +701,9 @@ def gluon_gated_norm_gemv_a16w16_gfx950(
     BLOCK_K: gl.constexpr,
     NORM_M: gl.constexpr,
 ):
-    """The MFMA tile of ``gluon_gemv_a16w16_gfx950`` on the gated norm of ``x``.
-
-    The activations are ``rmsnorm_gated_sigmoid(x, gate, norm_w)`` with
-    ``BLOCK_K``-wide heads: wave ``s`` of every K iteration owns one head and
-    normalizes and gates its first ``NORM_M`` rows as that Triton kernel
-    rounds them into LDS, while every weight iteration is already in flight.
-    LDS rows from ``NORM_M`` on stay unwritten; they only feed output rows
-    that are never stored.
-    """
-    tile = gl.program_id(0)
+    """FP32 output tile ``tile`` of :func:`gluon_gated_norm_gemv_a16w16_gfx950`:
+    ``[BLOCK_M, BLOCK_N]`` in ``SliceLayout(0, _mfma_layout(num_warps))``,
+    rows past ``M`` and columns past the tile's ``rows`` unused."""
     KS: gl.constexpr = gl.num_warps()
     KITER: gl.constexpr = KS * BLOCK_K
     ITERS: gl.constexpr = K // KITER
@@ -667,6 +757,215 @@ def gluon_gated_norm_gemv_a16w16_gfx950(
     for it in gl.static_range(ITERS):
         a = heads.index(it).load(a_l)
         acc = cdna4.mfma(a, gl.convert_layout(ws[it], b_l), acc)
+    return gl.sum(acc, axis=0)
+
+
+@gluon.jit(launch_metadata=_gemv_launch_metadata, do_not_specialize=("M",))
+def gluon_gated_norm_gemv_a16w16_gfx950(
+    x_ptr,
+    gate_ptr,
+    norm_w_ptr,
+    w_ptr,
+    y_ptr,
+    M,
+    N,
+    rows,
+    stride_xm,
+    stride_gm,
+    stride_ym,
+    eps,
+    K: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NORM_M: gl.constexpr,
+):
+    """The MFMA tile of ``gluon_gemv_a16w16_gfx950`` on the gated norm of ``x``.
+
+    The activations are ``rmsnorm_gated_sigmoid(x, gate, norm_w)`` with
+    ``BLOCK_K``-wide heads: wave ``s`` of every K iteration owns one head and
+    normalizes and gates its first ``NORM_M`` rows as that Triton kernel
+    rounds them into LDS, while every weight iteration is already in flight.
+    LDS rows from ``NORM_M`` on stay unwritten; they only feed output rows
+    that are never stored.
+    """
+    tile = gl.program_id(0)
+    out = gluon_gated_norm_gemv_tile_gfx950(
+        x_ptr,
+        gate_ptr,
+        norm_w_ptr,
+        w_ptr,
+        tile,
+        M,
+        N,
+        rows,
+        stride_xm,
+        stride_gm,
+        eps,
+        K,
+        BLOCK_M,
+        BLOCK_N,
+        BLOCK_K,
+        NORM_M,
+    )
+    out_l: gl.constexpr = gl.SliceLayout(0, _mfma_layout(gl.num_warps()))
+    o_m = gl.arange(0, BLOCK_M, gl.SliceLayout(1, out_l))
+    o_n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, out_l))
+    col = tile * rows + o_n
+    col_ok = (o_n < rows) & (col < N)
+    cdna4.buffer_store(
+        out.to(y_ptr.dtype.element_ty),
+        y_ptr,
+        o_m[:, None] * stride_ym + col[None, :],
+        mask=(o_m < M)[:, None] & col_ok[None, :],
+    )
+
+
+@gluon.jit
+def _rmsnorm_rows_in_place(
+    ptr,
+    norm_w_ptr,
+    M,
+    stride_m,
+    eps,
+    WIDTH: gl.constexpr,
+    BLOCK: gl.constexpr,
+    NORM_M: gl.constexpr,
+):
+    """RMS-normalize the ``[M, WIDTH]`` rows at ``ptr`` in place as
+    ``rmsnorm_fused_parallel`` does, bit for bit."""
+    layout: gl.constexpr = _norm_rows_layout(BLOCK, gl.num_warps())
+    m = gl.arange(0, NORM_M, gl.SliceLayout(1, layout))
+    d = gl.arange(0, BLOCK, gl.SliceLayout(0, layout))
+    mask = (m < M)[:, None] & (d < WIDTH)[None, :]
+    offs = m[:, None] * stride_m + d[None, :]
+    values = cdna4.buffer_load(ptr, offs, mask=mask, other=0.0).to(gl.float32)
+    inverse_rms = gl.rsqrt(gl.sum(values * values, axis=1) / WIDTH + eps)
+    norm_w = cdna4.buffer_load(norm_w_ptr, d, mask=d < WIDTH, other=0.0)
+    normed = values * inverse_rms[:, None] * norm_w.to(gl.float32)[None, :]
+    cdna4.buffer_store(normed.to(ptr.dtype.element_ty), ptr, offs, mask=mask)
+
+
+@gluon.jit(launch_metadata=_gemv_launch_metadata, do_not_specialize=("M",))
+def gluon_rmsnorm_gemv_a16w16_gfx950(
+    x_ptr,
+    norm_w_ptr,
+    w_ptr,
+    y_ptr,
+    x_norm_ptr,
+    kv_ptr,
+    kv_norm_w_ptr,
+    M,
+    N,
+    rows,
+    tiles,
+    stride_xm,
+    stride_ym,
+    stride_nm,
+    stride_kvm,
+    eps,
+    K: gl.constexpr,
+    KV: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NORM_M: gl.constexpr,
+    BLOCK_KV: gl.constexpr,
+    KV_SPLIT: gl.constexpr,
+):
+    """The MFMA tile of ``gluon_gemv_a16w16_gfx950`` on ``rmsnorm(x, norm_w)``.
+
+    Every program loads the first ``NORM_M`` rows of ``x`` ahead of its
+    weights and normalizes them as ``rmsnorm_fused_parallel`` does, bit for
+    bit; all programs compute the same rows, and program 0 also stores them
+    to ``x_norm``. With ``KV > 0`` the ``[M, KV]`` rows of ``kv`` are
+    normalized in place with ``kv_norm_w``: row ``t`` by tile ``t`` beside
+    its weights with ``KV_SPLIT`` (every row a tile), else all of them by an
+    extra program ``tiles``. A row sums in the same order either way.
+    """
+    tile = gl.program_id(0)
+    if KV > 0 and not KV_SPLIT:
+        if tile == tiles:
+            _rmsnorm_rows_in_place(
+                kv_ptr, kv_norm_w_ptr, M, stride_kvm, eps, KV, BLOCK_KV, NORM_M
+            )
+            return
+    KS: gl.constexpr = gl.num_warps()
+    KITER: gl.constexpr = KS * BLOCK_K
+    ITERS: gl.constexpr = K // KITER
+    # The norm's power-of-two row block: whole K iterations, the last padded.
+    BLOCK_X: gl.constexpr = _pow2_at_least(ITERS) * KITER
+    mfma: gl.constexpr = _mfma_layout(KS)
+    a_l: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=8)
+    b_l: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=8)
+    x_l: gl.constexpr = _norm_rows_layout(BLOCK_X, KS)
+    x_m = gl.arange(0, NORM_M, gl.SliceLayout(1, x_l))
+    x_k = gl.arange(0, BLOCK_X, gl.SliceLayout(0, x_l))
+    k_ok = x_k < K
+    # Rows past M repeat row M - 1 (see gluon_gated_norm_gemv_a16w16_gfx950).
+    # They go out ahead of the weights, so the norm waits on them alone and
+    # runs under the weight stream.
+    x = cdna4.buffer_load(
+        x_ptr,
+        gl.minimum(x_m, M - 1)[:, None] * stride_xm + x_k[None, :],
+        mask=k_ok[None, :],
+        other=0.0,
+    )
+    norm_w = cdna4.buffer_load(norm_w_ptr, x_k, mask=k_ok, other=0.0)
+    if KV > 0 and KV_SPLIT:
+        # The tile's kv row also goes out ahead of the weights.
+        kv_l: gl.constexpr = _norm_rows_layout(BLOCK_KV, KS)
+        kv_m = gl.arange(0, 1, gl.SliceLayout(1, kv_l))
+        kv_d = gl.arange(0, BLOCK_KV, gl.SliceLayout(0, kv_l))
+        kv_mask = (kv_m < 1)[:, None] & (kv_d < KV)[None, :] & (tile < M)
+        kv_offs = (kv_m[:, None] + tile) * stride_kvm + kv_d[None, :]
+        kv_row = cdna4.buffer_load(kv_ptr, kv_offs, mask=kv_mask, other=0.0)
+        kv_w = cdna4.buffer_load(kv_norm_w_ptr, kv_d, mask=kv_d < KV, other=0.0)
+    # Weight rows past the tile's are masked: they would only feed the
+    # columns it never stores.
+    w_offs, w_mask, _ = _mfma_weight_offsets(tile, N, rows, K, BLOCK_N, BLOCK_K, 8)
+    gl.amd.hint.sched_barrier()
+    ws = ()
+    for it in gl.static_range(ITERS):
+        ws += (cdna4.buffer_load(w_ptr, w_offs + it * KITER, mask=w_mask, cache=".cg"),)
+    gl.amd.hint.sched_barrier()
+    values = x.to(gl.float32)
+    inverse_rms = gl.rsqrt(gl.sum(values * values, axis=1) / K + eps)
+    normed = (values * inverse_rms[:, None] * norm_w.to(gl.float32)[None, :]).to(
+        x_ptr.dtype.element_ty
+    )
+    if tile == 0:
+        cdna4.buffer_store(
+            normed,
+            x_norm_ptr,
+            x_m[:, None] * stride_nm + x_k[None, :],
+            mask=(x_m < M)[:, None] & k_ok[None, :],
+        )
+    if KV > 0 and KV_SPLIT:
+        if tile < M:
+            kv_values = kv_row.to(gl.float32)
+            kv_inverse_rms = gl.rsqrt(gl.sum(kv_values * kv_values, axis=1) / KV + eps)
+            kv_normed = (
+                kv_values * kv_inverse_rms[:, None] * kv_w.to(gl.float32)[None, :]
+            )
+            cdna4.buffer_store(
+                kv_normed.to(kv_ptr.dtype.element_ty), kv_ptr, kv_offs, mask=kv_mask
+            )
+    # [K iteration * wave, row, BLOCK_K]: a K iteration's slice is the MFMA
+    # tile's A operand, one BLOCK_K block of columns per wave.
+    blocks: gl.constexpr = BLOCK_X // BLOCK_K
+    normed_rows = gl.allocate_shared_memory(
+        x_ptr.dtype.element_ty,
+        [blocks, BLOCK_M, BLOCK_K],
+        _gated_shared_layout(blocks, BLOCK_M, BLOCK_K),
+    )
+    normed_rows.slice(0, NORM_M, 1).store(
+        gl.permute(gl.reshape(normed, [NORM_M, blocks, BLOCK_K]), (1, 0, 2))
+    )
+    acc = gl.zeros((KS, BLOCK_M, BLOCK_N), gl.float32, mfma)
+    for it in gl.static_range(ITERS):
+        a = normed_rows.slice(it * KS, KS).load(a_l)
+        acc = cdna4.mfma(a, gl.convert_layout(ws[it], b_l), acc)
     out = gl.sum(acc, axis=0)
     out_l: gl.constexpr = gl.SliceLayout(0, mfma)
     o_m = gl.arange(0, BLOCK_M, gl.SliceLayout(1, out_l))
@@ -688,10 +987,17 @@ def _mfma_k_step(k: int) -> tuple[int, int]:
     return (128 if k >= 128 * num_warps else 64), num_warps
 
 
+def _row_bucket(m: int) -> int:
+    """Row bucket of ``_ROWS_PER_PROGRAM``: 1, 2-4, 5-8 or 9-16 rows."""
+    return 1 if m == 1 else 4 if m <= 4 else 8 if m <= 8 else MAX_M
+
+
 def _config(m: int, n: int, k: int, cus: int) -> tuple[int, int, int, int, int, int]:
     """``(rows, BLOCK_M, BLOCK_N, BLOCK_K, STAGES, num_warps)`` of a GEMV
     with ``n`` outputs on ``cus`` CUs."""
-    rows = triton.cdiv(n, cus)
+    rows = _ROWS_PER_PROGRAM.get((n, k), {}).get(_row_bucket(m))
+    if rows is None:
+        rows = triton.cdiv(n, cus)
     if m == 1:
         block_n = max(triton.next_power_of_2(rows), NUM_WARPS)
         rows_per_wave = block_n // NUM_WARPS
@@ -713,22 +1019,47 @@ def _config(m: int, n: int, k: int, cus: int) -> tuple[int, int, int, int, int, 
             return rows, 1, block_n, _FMA_MIN_CHUNK, stages, NUM_WARPS
         return rows, 1, block_n, chunk, 0, NUM_WARPS
     block_k, num_warps = _mfma_k_step(k)
-    if rows > _MFMA_MIN_BLOCK_N and m <= _HALF_TILE_MAX_M.get((n, k), 0):
-        rows = _MFMA_MIN_BLOCK_N
     block_n = max(triton.next_power_of_2(rows), _MFMA_MIN_BLOCK_N)
     return rows, _MFMA_BLOCK_M, block_n, block_k, 0, num_warps
+
+
+def _a16w8_row_bucket(m: int) -> int:
+    """Row bucket of ``_A16W8_TILES``: 1, 2-4, 5-8, 9-16 or 17-32 rows."""
+    return 1 if m == 1 else triton.next_power_of_2(max(m, 4))
 
 
 def _a16w8_config(m: int, n: int, k: int, cus: int) -> tuple[int, int, int, int, int]:
     """``(rows, BLOCK_M, BLOCK_N, BLOCK_K, num_warps)`` of the FP8-weight
     GEMV with ``m`` rows and ``n`` outputs on ``cus`` CUs."""
-    rows = min(triton.cdiv(n, cus), _A16W8_MAX_BLOCK_N)
-    block_n = max(triton.next_power_of_2(rows), _MFMA_MIN_BLOCK_N)
     block_m = max(triton.next_power_of_2(m), _MFMA_BLOCK_M)
     num_warps = _MFMA_LONG_K_WARPS if k >= _MFMA_LONG_K else NUM_WARPS
+    tile = (
+        _A16W8_TILES.get((n, k), {}).get(_a16w8_row_bucket(m))
+        if m <= _A16W8_TILES_MAX_M
+        else None
+    )
+    if tile is not None:
+        rows, block_k = tile
+        block_n = max(triton.next_power_of_2(rows), _MFMA_MIN_BLOCK_N)
+        return rows, block_m, block_n, block_k, NUM_WARPS
+    per_cu = triton.cdiv(n, cus)
+    max_block_n = (
+        _A16W8_WIDE_BLOCK_N
+        if per_cu >= _A16W8_WIDE_COLUMNS_PER_CU
+        else _A16W8_MAX_BLOCK_N
+    )
+    rows = min(per_cu, max_block_n)
+    block_n = max(triton.next_power_of_2(rows), _MFMA_MIN_BLOCK_N)
     lane_bytes = _A16W8_TILE_BYTES_PER_LANE * _WAVE
     block_k = min(lane_bytes // (2 * block_m), lane_bytes // block_n)
     return rows, block_m, block_n, block_k, num_warps
+
+
+def prefers_gluon_gemv_a16w8_gfx950(m: int, n: int, k: int) -> bool:
+    """Whether this GEMV measured faster than the per-token FP8 GEMM that
+    ``mm(quant="fp8")`` would otherwise run for ``m`` rows of an ``[n, k]``
+    weight (``_A16W8_PREFERRED_MAX_M``)."""
+    return 1 <= m <= _A16W8_PREFERRED_MAX_M.get((n, k), 0)
 
 
 def supports_gluon_gemv_a16w8_gfx950(m: int, n: int, k: int) -> bool:
@@ -758,6 +1089,7 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     # Kimi K3 TP8.
     (1536, 1536): frozenset({4, 16}),
     (2304, 1536): frozenset({4, 16}),
+    (6400, 1536): frozenset({4, 16}),  # K3.1 stacked [q_b; wq_b]
     (3648, 7168): frozenset({4}),
     (6288, 7168): frozenset({4, 16}),
     (7168, 768): frozenset({4, 16}),
@@ -783,13 +1115,28 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (5120, 15360): frozenset({1, 4, 16}),  # draft fc
     (5120, 16384): frozenset({4, 16}),  # draft MLP down
     (5120, 17408): frozenset({1, 4, 16}),  # MLP down
+    # Qwen3.8-Flash-Next TP1 (tile heights in _ROWS_PER_PROGRAM).
+    (16480, 2560): frozenset({1, 4, 16}),  # GDN in_proj
+    (13312, 2560): frozenset({1, 4, 16}),  # attention QKV with the output gate
+    (2560, 6144): frozenset({1, 4, 16}),  # GDN out_proj, attention o_proj
+}
+
+
+# (N, K) -> last row count of the 5-16 bucket where this GEMV still beat the
+# default; past it the default is faster.
+_PREFERRED_LAST_M: dict[tuple[int, int], int] = {
+    # Qwen3.8-Flash-Next TP1 in_proj: 21-34% faster than hipBLASLt at 9-13
+    # rows, 2-6% slower at 14-16.
+    (16480, 2560): 13,
 }
 
 
 def prefers_gluon_gemv_a16w16_gfx950(m: int, n: int, k: int) -> bool:
     """Whether this GEMV measured faster than the default selection here."""
     bucket = 1 if m == 1 else 4 if m <= 4 else 16 if m <= MAX_M else None
-    return bucket in _PREFERRED_BUCKETS.get((n, k), frozenset())
+    return bucket in _PREFERRED_BUCKETS.get(
+        (n, k), frozenset()
+    ) and m <= _PREFERRED_LAST_M.get((n, k), MAX_M)
 
 
 def launch_gluon_gemv_a16w16_gfx950(
@@ -905,6 +1252,61 @@ def launch_gluon_gemv_a16w8_gfx950(
     return out
 
 
+_a16w8_warmed: set[tuple[int, int, int, torch.dtype, torch.device]] = set()
+
+
+def warm_gluon_gemv_a16w8_gfx950(
+    n: int, k: int, max_m: int, dtype: torch.dtype, device: torch.device
+) -> None:
+    """Compile the FP8-weight GEMV for every row bucket up to ``max_m`` rows of
+    an ``[n, k]`` weight, once per shape, so no row count compiles in a graph
+    capture or while serving. Each bucket's tile is a different binary when
+    the shape has measured tiles (``_A16W8_TILES``).
+
+    Args:
+        n: Output columns of the weight.
+        k: Reduction width of the weight.
+        max_m: Most rows a launch takes, at most ``A16W8_MAX_M``.
+        dtype: Activation dtype (BF16 or FP16).
+        device: The GPU the kernel runs on.
+    """
+    key = (n, k, max_m, dtype, device)
+    if key in _a16w8_warmed:
+        return
+    if not supports_gluon_gemv_a16w8_gfx950(max_m, n, k):
+        raise ValueError(f"FP8-weight GEMV does not support M={max_m}, N={n}, K={k}")
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    x = torch.empty((max_m, k), dtype=dtype, device=device)
+    weight = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=device)
+    scale = torch.empty((n,), dtype=torch.float32, device=device)
+    out = torch.empty((max_m, n), dtype=dtype, device=device)
+    # One row count of every bucket (1, 2-4, 5-8, ... rows), the last one
+    # clipped to max_m.
+    for bucket_m in (1, 4, 8, 16, 32, 64, A16W8_MAX_M):
+        m = min(bucket_m, max_m)
+        rows, block_m, block_n, block_k, num_warps = _a16w8_config(m, n, k, cus)
+        compile_ahead(
+            gluon_gemv_a16w8_gfx950,
+            x,
+            weight,
+            scale,
+            out,
+            m,
+            n,
+            rows,
+            x.stride(0),
+            out.stride(0),
+            K=k,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            num_warps=num_warps,
+        )
+        if m == max_m:
+            break
+    _a16w8_warmed.add(key)
+
+
 def supports_gluon_gated_norm_gemv_a16w16_gfx950(
     m: int, n: int, k: int, num_heads: int, head_dim: int
 ) -> bool:
@@ -989,10 +1391,9 @@ def launch_gluon_gated_norm_gemv_a16w16_gfx950(
         raise ValueError(
             f"gated GEMV does not support M={m}, N={n}, K={k}, head_dim={head_dim}"
         )
-    cus = torch.cuda.get_device_properties(x.device).multi_processor_count
-    rows = triton.cdiv(n, cus)
-    block_n = max(triton.next_power_of_2(rows), _MFMA_MIN_BLOCK_N)
-    block_k, num_warps = _mfma_k_step(k)
+    rows, num_warps, tiling = gluon_gated_norm_gemv_a16w16_tiling_gfx950(
+        m, n, k, x.device
+    )
     gluon_gated_norm_gemv_a16w16_gfx950[(triton.cdiv(n, rows),)](
         x,
         gate,
@@ -1006,11 +1407,171 @@ def launch_gluon_gated_norm_gemv_a16w16_gfx950(
         gate.stride(0),
         out.stride(0),
         eps,
+        **tiling,
+        num_warps=num_warps,
+    )
+    return out
+
+
+def gluon_gated_norm_gemv_a16w16_tiling_gfx950(
+    m: int, n: int, k: int, device: torch.device
+) -> tuple[int, int, dict[str, int]]:
+    """The gated GEMV's tiling of ``m`` rows into ``n`` outputs over ``k``.
+
+    Returns:
+        ``(rows, num_warps, constexprs)``: each program's output columns (one
+        program a CU), its warps, and the ``K``, ``BLOCK_M``, ``BLOCK_N``,
+        ``BLOCK_K`` and ``NORM_M`` that :func:`gluon_gated_norm_gemv_tile_gfx950`
+        takes.
+    """
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    rows = triton.cdiv(n, cus)
+    block_k, num_warps = _mfma_k_step(k)
+    return (
+        rows,
+        num_warps,
+        dict(
+            K=k,
+            BLOCK_M=_MFMA_BLOCK_M,
+            BLOCK_N=max(triton.next_power_of_2(rows), _MFMA_MIN_BLOCK_N),
+            BLOCK_K=block_k,
+            NORM_M=max(triton.next_power_of_2(m), 4),
+        ),
+    )
+
+
+def supports_gluon_rmsnorm_gemv_a16w16_gfx950(m: int, n: int, k: int) -> bool:
+    """Whether the RMSNorm GEMV runs ``m`` rows of width ``k`` into ``n``.
+
+    It is the MFMA tile (2 to 16 rows) over at most ``_RMSNORM_MAX_ITERS``
+    whole K iterations, on the four waves of ``rmsnorm_fused_parallel``'s
+    Triton launch (its row layout depends on them).
+    """
+    if not (m >= 2 and supports_gluon_gemv_a16w16_gfx950(m, n, k)):
+        return False
+    block_k, num_warps = _mfma_k_step(k)
+    k_iter = num_warps * block_k
+    return (
+        num_warps == NUM_WARPS and k % k_iter == 0 and k <= _RMSNORM_MAX_ITERS * k_iter
+    )
+
+
+# Decode shapes (N, K) and the most rows at which the RMSNorm GEMV beat
+# rmsnorm_fused_parallel followed by this GEMV, in MALL-cold graph replay on
+# MI355X. Every program normalizes all rows ahead of its MFMAs, so the win
+# turns into a loss as rows grow; shapes not listed keep the two launches.
+_RMSNORM_PREFERRED_MAX_M: dict[tuple[int, int], int] = {
+    (6400, 1536): 8,  # K3.1 stacked [q_b; wq_b]
+}
+
+
+def prefers_gluon_rmsnorm_gemv_a16w16_gfx950(m: int, n: int, k: int) -> bool:
+    """Whether the RMSNorm GEMV measured faster than its two launches here."""
+    return m <= _RMSNORM_PREFERRED_MAX_M.get((n, k), 0)
+
+
+def launch_gluon_rmsnorm_gemv_a16w16_gfx950(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    x_norm: torch.Tensor,
+    eps: float,
+    kv: torch.Tensor | None = None,
+    kv_norm_weight: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run ``x_norm = rmsnorm(x, norm_weight)`` and ``out = x_norm @ weight.T``.
+
+    ``x_norm`` (and ``kv``, normalized in place with ``kv_norm_weight`` when
+    given) are bitwise ``rmsnorm_fused_parallel``'s outputs with the same
+    ``eps`` where its rows are 16-byte aligned (its Triton launch then loads
+    them in 16-byte vectors), and ``out`` is bitwise
+    ``launch_gluon_gemv_a16w16_gfx950(x_norm, weight)``.
+
+    Args:
+        x: BF16 ``[M, K]`` rows with unit inner stride, ``2 <= M <= 16``.
+        norm_weight: Contiguous ``[K]`` RMSNorm weight.
+        weight: Contiguous BF16 projection weight ``[N, K]``.
+        out: ``[M, N]`` BF16 destination with unit inner stride.
+        x_norm: ``[M, K]`` BF16 destination of the normalized rows with unit
+            inner stride.
+        eps: Epsilon added to each row's variance.
+        kv: Optional BF16 ``[M, KV]`` rows with unit inner stride, normalized
+            in place.
+        kv_norm_weight: Contiguous ``[KV]`` RMSNorm weight of ``kv``.
+
+    Returns:
+        ``out``.
+    """
+    if x.ndim != 2 or weight.ndim != 2 or out.ndim != 2 or norm_weight.ndim != 1:
+        raise ValueError("RMSNorm GEMV expects 2D x, weight and out and a 1D norm")
+    if (kv is None) != (kv_norm_weight is None):
+        raise ValueError("kv and kv_norm_weight go together")
+    m, k = x.shape
+    n = weight.shape[0]
+    tensors = [x, norm_weight, weight, out, x_norm]
+    if kv is not None:
+        tensors += [kv, kv_norm_weight]
+        if (
+            kv.ndim != 2
+            or kv.shape[0] != m
+            or kv.stride(1) != 1
+            or tuple(kv_norm_weight.shape) != (kv.shape[1],)
+            or not kv_norm_weight.is_contiguous()
+        ):
+            raise ValueError(f"kv must be [{m}, KV] row-major with a [KV] norm")
+    if (
+        not x.is_cuda
+        or any(tensor.dtype != torch.bfloat16 for tensor in tensors)
+        or len({tensor.device for tensor in tensors}) != 1
+        or x.stride(1) != 1
+        or tuple(norm_weight.shape) != (k,)
+        or not norm_weight.is_contiguous()
+        or weight.shape[1] != k
+        or not weight.is_contiguous()
+        or tuple(out.shape) != (m, n)
+        or out.stride(1) != 1
+        or tuple(x_norm.shape) != (m, k)
+        or x_norm.stride(1) != 1
+    ):
+        raise ValueError(
+            "expected BF16 row-major [M, K] rows and x_norm, a [K] norm, "
+            "a contiguous [N, K] weight and a row-major [M, N] out"
+        )
+    if not supports_gluon_rmsnorm_gemv_a16w16_gfx950(m, n, k):
+        raise ValueError(f"RMSNorm GEMV does not support M={m}, N={n}, K={k}")
+    cus = torch.cuda.get_device_properties(x.device).multi_processor_count
+    rows = triton.cdiv(n, cus)
+    block_n = max(triton.next_power_of_2(rows), _MFMA_MIN_BLOCK_N)
+    block_k, num_warps = _mfma_k_step(k)
+    tiles = triton.cdiv(n, rows)
+    kv_width = 0 if kv is None else kv.shape[1]
+    kv_split = tiles >= m
+    gluon_rmsnorm_gemv_a16w16_gfx950[(tiles + (kv is not None and not kv_split),)](
+        x,
+        norm_weight,
+        weight,
+        out,
+        x_norm,
+        x if kv is None else kv,
+        norm_weight if kv is None else kv_norm_weight,
+        m,
+        n,
+        rows,
+        tiles,
+        x.stride(0),
+        out.stride(0),
+        x_norm.stride(0),
+        0 if kv is None else kv.stride(0),
+        eps,
         K=k,
+        KV=kv_width,
         BLOCK_M=_MFMA_BLOCK_M,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         NORM_M=max(triton.next_power_of_2(m), 4),
+        BLOCK_KV=triton.next_power_of_2(max(kv_width, 1)),
+        KV_SPLIT=kv_split,
         num_warps=num_warps,
     )
     return out

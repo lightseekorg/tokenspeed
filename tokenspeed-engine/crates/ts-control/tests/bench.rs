@@ -25,7 +25,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::CString;
-use std::sync::{mpsc, Once};
+use std::sync::{mpsc, Arc, Once};
 use std::time::{Duration, Instant};
 
 use pyo3::{prelude::*, types::PyDict};
@@ -75,6 +75,7 @@ fn result(tokens: &[i32], lengths: &[i32]) -> ForwardResult {
         output_logprobs: None,
         output_token_cumulative_probs: None,
         nan_flags: None,
+        request_ends: None,
         next_input_ids: None,
         serving_compiles: None,
         grammar_terminated_at: None,
@@ -98,6 +99,7 @@ fn bench_commit_decode() {
         1,
         Some(1 << 24),
         Role::Plain,
+        false,
         NO_FINISH_LOG,
         false,
         None,
@@ -106,6 +108,7 @@ fn bench_commit_decode() {
     for i in 0..bs {
         let rid = format!("r{i}");
         let mut state = RequestState::new(vec![0; 16], 1 << 30, BTreeSet::new(), true, None, false);
+        p.assign_admission(&mut state);
         p.assign_admission(&mut state);
         p.register(rid.clone(), state);
         let _ = p
@@ -186,6 +189,7 @@ cfg = ts.SchedulerConfig()
 cfg.prefix_granularity = {page}
 cfg.max_scheduled_tokens = {tokens}
 cfg.max_batch_size = {rows}
+cfg.max_resident_requests = {rows}
 cfg.num_device_pages = {pages} + 1
 cfg.num_snapshot_pages = 1
 cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granularity={page},
@@ -211,8 +215,24 @@ result = ts.Scheduler(cfg)
 /// decode row stores its verify window and keeps `accepted` tokens of it.
 /// Plans go to another thread, which frees them, as the host's forward
 /// thread does.
+enum PlanJob {
+    Plan(ExecutionPlan),
+    Fence(mpsc::Sender<()>),
+}
+
+fn free_plans(receiver: mpsc::Receiver<PlanJob>) {
+    for job in receiver {
+        match job {
+            PlanJob::Plan(plan) => drop(plan),
+            PlanJob::Fence(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+}
+
 struct InstantDevice {
-    plans: mpsc::Sender<ExecutionPlan>,
+    plans: mpsc::Sender<PlanJob>,
     verify_width: usize,
     accepted: i32,
 }
@@ -229,7 +249,7 @@ impl DataPlane for InstantDevice {
         plan: ExecutionPlan,
         dispatch: &Dispatch<'_>,
     ) -> Result<Option<ForwardResult>, DataPlaneError> {
-        let _ = self.plans.send(plan);
+        let _ = self.plans.send(PlanJob::Plan(plan));
         Ok(dispatch.forward.map(|batch| {
             let decodes = batch.request_ids.len() - batch.num_extends;
             let mut output_lengths = vec![1; batch.num_extends];
@@ -250,7 +270,15 @@ impl DataPlane for InstantDevice {
         Ok(Vec::new())
     }
 
-    fn release(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
+    fn replay_retirement_enabled(&self) -> bool {
+        false
+    }
+
+    fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError> {
+        unreachable!("no recurrent State in the benchmark")
+    }
+
+    fn release(&mut self, _: &[String], _: Option<u64>) -> Result<(), DataPlaneError> {
         Ok(())
     }
 
@@ -284,6 +312,14 @@ impl DataPlane for InstantDevice {
         unreachable!("no control operation in the benchmark")
     }
 
+    fn check_memory_transition(
+        &mut self,
+        _: &[String],
+        _: bool,
+    ) -> Result<(bool, String), DataPlaneError> {
+        unreachable!("no control operation in the benchmark")
+    }
+
     fn release_memory(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
         unreachable!("no control operation in the benchmark")
     }
@@ -293,6 +329,10 @@ impl DataPlane for InstantDevice {
     }
 
     fn resume_memory(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
+        unreachable!("no control operation in the benchmark")
+    }
+
+    fn finish_memory_resume(&mut self) -> Result<(), DataPlaneError> {
         unreachable!("no control operation in the benchmark")
     }
 
@@ -377,36 +417,8 @@ impl Frontend for ChurningFrontend {
     fn reply(&mut self, _: ControlOutput) {}
 }
 
-/// Run `shape`'s rounds on one rank and print the microseconds per round.
-fn bench_rounds(name: &str, shape: RoundShape) {
-    let generated = if shape.generate > 0 {
-        shape.generate
-    } else {
-        (shape.warmup_rounds + shape.rounds + 1) * shape.accepted
-    };
-    // Every row may hold its whole request, and a verify window past it.
-    let pages = shape.rows * (shape.prompt + generated + shape.verify_width + 2 * shape.page)
-        / shape.page
-        + 64;
-    let listener = Listener::bind("127.0.0.1").unwrap();
-    let address = format!("127.0.0.1:{}", listener.port().unwrap());
-    let ranks = Ranks {
-        mesh: Mesh::connect(0, listener, &[address], Duration::from_secs(5)).unwrap(),
-        replica: Group::new(1, vec![0], 0).unwrap(),
-        pp: None,
-        dp: None,
-        ep: None,
-    };
-    let (plans, freed) = mpsc::channel::<ExecutionPlan>();
-    let freeing = std::thread::spawn(move || freed.into_iter().for_each(drop));
-    let (encoder, batches) = mpsc::channel::<(Vec<StreamedOutput>, Load)>();
-    let encoding = std::thread::spawn(move || {
-        for (outputs, load) in batches {
-            let batch = ts_control::transport::output_batch(outputs, 0, load);
-            std::hint::black_box(EngineOutput::Batch(Box::new(batch)).to_frames());
-        }
-    });
-    let config = LoopConfig {
+fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
+    LoopConfig {
         in_flight_depth: 1,
         prefill_delay: None,
         limits: IngressLimits {
@@ -436,9 +448,11 @@ fn bench_rounds(name: &str, shape: RoundShape) {
         request_token_history: false,
         request_token_history_lookback: None,
         controls: ControlConfig {
+            backup_device_kv: false,
             memory_saver: false,
+            replica_memory_transitions: false,
             memory_regions: Vec::new(),
-            l3_weight_version: None,
+            shared_weight_version: None,
             allow_reload_forward: false,
         },
         batch_log: BatchLogConfig {
@@ -454,9 +468,41 @@ fn bench_rounds(name: &str, shape: RoundShape) {
         kv_events: false,
         epd_receive_enabled: false,
         eager_grammar: false,
+    }
+}
+
+/// Run `shape`'s rounds on one rank and print the microseconds per round.
+fn bench_rounds(name: &str, shape: RoundShape) {
+    let generated = if shape.generate > 0 {
+        shape.generate
+    } else {
+        (shape.warmup_rounds + shape.rounds + 1) * shape.accepted
     };
+    // Every row may hold its whole request, and a verify window past it.
+    let pages = shape.rows * (shape.prompt + generated + shape.verify_width + 2 * shape.page)
+        / shape.page
+        + 64;
+    let listener = Listener::bind("127.0.0.1").unwrap();
+    let address = format!("127.0.0.1:{}", listener.port().unwrap());
+    let ranks = Ranks {
+        mesh: Mesh::connect(0, listener, &[address], Duration::from_secs(5)).unwrap(),
+        replica: Group::new(1, vec![0], 0).unwrap(),
+        pp: None,
+        dp: None,
+        ep: None,
+    };
+    let (plans, freed) = mpsc::channel::<PlanJob>();
+    let freeing = std::thread::spawn(move || free_plans(freed));
+    let (encoder, batches) = mpsc::channel::<(Vec<StreamedOutput>, Load)>();
+    let encoding = std::thread::spawn(move || {
+        for (outputs, load) in batches {
+            let batch = ts_control::transport::output_batch(outputs, 0, load);
+            std::hint::black_box(EngineOutput::Batch(Box::new(batch)).to_frames());
+        }
+    });
+    let config = round_loop_config(&shape, pages);
     let mut event_loop = EventLoop::new(
-        round_scheduler(&shape, pages),
+        Arc::new(parking_lot::Mutex::new(round_scheduler(&shape, pages))),
         InstantDevice {
             plans,
             verify_width: shape.verify_width,
@@ -474,6 +520,7 @@ fn bench_rounds(name: &str, shape: RoundShape) {
             1,
             Some(1 << 24),
             Role::Plain,
+            false,
             NO_FINISH_LOG,
             false,
             None,
@@ -728,3 +775,7 @@ fn bench_round_decode_long_spec() {
         },
     );
 }
+
+#[cfg(target_os = "linux")]
+#[path = "support/finish_event_loop.rs"]
+mod finish_event_loop;

@@ -20,18 +20,19 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.ops.attention.mla import (
+    mla_decode_query_rows,
     mla_decode_with_kvcache,
     mla_extend_with_kvcache,
     mla_prefill,
     mla_use_absorbed_extend,
     supports_mla_decode_query_blocks,
+    supports_mla_decode_query_rows,
 )
 from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
     kvp_decode_visible_lengths,
@@ -42,11 +43,8 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.execution.query_shard import QueryShardPlan
-from tokenspeed.runtime.layers.attention.backends.base import reject_query_shard
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
-    PagedAttentionBackend,
+    PagedMLABackend,
 )
 from tokenspeed.runtime.layers.attention.backends.support import CudaGraphSupport
 from tokenspeed.runtime.layers.attention.chunk import (
@@ -136,8 +134,8 @@ class MLADecodeMetadata:
         return self.seq_lens
 
 
-class MLAAttnBackend(PagedAttentionBackend):
-    """Unified MLA leaf routed through tokenspeed_kernel MLA APIs."""
+class MLAMetadataBackend(PagedMLABackend):
+    """Prepare MLA cache and graph metadata for a backend that supplies attention."""
 
     supports_mla_projected_value_decode = True
     supports_mla_dcp = True
@@ -190,63 +188,15 @@ class MLAAttnBackend(PagedAttentionBackend):
         self.batch_invariant = global_server_args_dict["numerics"] in BITWISE_ENVELOPES
         self.extend_kernel_plan = None
         self.decode_kernel_plan = None
-        if self.batch_invariant:
-            if spec.sliding_window_tokens is not None:
-                raise ValueError(
-                    "Absorbed MLA extend does not yet carry a sliding-window mask"
-                )
-            signature = format_signature(
-                q=dense_tensor_format(self.q_data_type),
-                kv_cache=dense_tensor_format(self.data_type),
-            )
-            traits = {
-                "num_q_heads": self.num_local_heads,
-                "qk_nope_head_dim": self.qk_nope_head_dim,
-                "kv_lora_rank": self.kv_lora_rank,
-                "qk_rope_head_dim": self.qk_rope_head_dim,
-                "page_size": self.kernel_page_size,
-                "logit_cap": False,
-                "return_lse": False,
-            }
-            variable_traits = frozenset({"batch_size", "max_seqlen_q", "max_seqlen_k"})
-            self.extend_kernel_plan = KernelPlan.select(
-                "attention",
-                "mla_extend_with_kvcache",
-                signature,
-                features=frozenset({"batch_invariant"}),
-                static_traits={**traits, "is_causal": True},
-                variable_traits=variable_traits,
-                solution=self.kernel_solution,
-                declared_traits=frozenset(),
-                ignore_layout=False,
-            )
-            self.decode_kernel_plan = KernelPlan.select(
-                "attention",
-                "mla_decode_with_kvcache",
-                signature,
-                features=frozenset({"batch_invariant"}),
-                static_traits={
-                    **traits,
-                    "q_len": 1,
-                    "sliding_window": False,
-                    "noncausal_block_size": 1,
-                },
-                variable_traits=variable_traits,
-                solution=self.kernel_solution,
-                declared_traits=frozenset(),
-                ignore_layout=False,
-            )
         # The strict arithmetic materializes latent output before value projection.
         self.supports_mla_projected_value_decode = not self.batch_invariant
         self.supports_layer_sliding_window = not self.batch_invariant
-        self.cuda_graph_support = CudaGraphSupport.from_plans(
-            prefill=self.extend_kernel_plan, decode=self.decode_kernel_plan
-        )
 
         self.forward_decode_metadata: MLADecodeMetadata | None = None
         self.forward_prefill_metadata: MLAPrefillMetadata | None = None
         self.chunked_prefill_metadata: MLAPrefillMetadata | None = None
         self._query_block_decode: dict[tuple[int, int, bool], bool] = {}
+        self._query_rows: dict[tuple[torch.dtype, int, bool], bool] = {}
         self._block_page_table_buf: torch.Tensor | None = None
         self._block_seq_lens_buf: torch.Tensor | None = None
 
@@ -262,6 +212,16 @@ class MLAAttnBackend(PagedAttentionBackend):
         **kwargs,
     ) -> None:
         super().configure_runtime(**kwargs)
+        self._configure_cache_geometry(
+            block_granularity=block_granularity,
+            virtual_block_count=virtual_block_count,
+            shard_count=shard_count,
+        )
+
+    def _configure_cache_geometry(
+        self, *, block_granularity: int, virtual_block_count: int, shard_count: int
+    ) -> None:
+        """Bind the arena geometry for this backend's decode implementation."""
         if shard_count == 1:
             return
         if shard_count != len(self.kvp_group):
@@ -438,6 +398,34 @@ class MLAAttnBackend(PagedAttentionBackend):
             )
         return answer
 
+    def _takes_query_rows(
+        self, q_dtype: torch.dtype, q_len: int, *, return_lse: bool
+    ) -> bool:
+        """Whether a decode hands each request's rows, with their own lengths,
+        to one query-row kernel instead of one launch row per query (and head
+        group): the DCP decode with its local lengths (and LSE), or a causal
+        block draft with its backed-up entries."""
+        key = (q_dtype, q_len, return_lse)
+        answer = self._query_rows.get(key)
+        if answer is None:
+            answer = supports_mla_decode_query_rows(
+                q_dtype=q_dtype,
+                kv_dtype=self.data_type,
+                page_size=self.kernel_page_size,
+                q_len=q_len,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                return_lse=return_lse,
+                solution=self.kernel_solution,
+            )
+            self._query_rows[key] = answer
+            logger.info(
+                f"MLA {'DCP' if return_lse else 'block'} decode uses "
+                f"{'query rows' if answer else 'one launch row per query'} "
+                f"(q_len={q_len:d}, q={q_dtype!s}, kv={self.data_type!s})."
+            )
+        return answer
+
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         super()._publish_cache_pool(cache_pool)
         self.forward_decode_metadata = None
@@ -477,60 +465,6 @@ class MLAAttnBackend(PagedAttentionBackend):
     # Metadata
     # ------------------------------------------------------------------
 
-    def init_forward_metadata(
-        self,
-        bs: int,
-        num_extends: int,
-        seq_lens: torch.Tensor,
-        page_table: torch.Tensor,
-        forward_mode: ForwardMode,
-        *,
-        extend_seq_lens: torch.Tensor,
-        extend_seq_lens_cpu: torch.Tensor,
-        extend_prefix_lens: torch.Tensor,
-        extend_prefix_lens_cpu: torch.Tensor,
-        extend_with_prefix: bool,
-        query_shard: QueryShardPlan | None,
-        page_table_cpu: torch.Tensor | None,
-        **kwargs,
-    ) -> None:
-        reject_query_shard(query_shard, "MLAAttnBackend")
-        if not (forward_mode.is_extend_or_mixed() or forward_mode.is_idle()):
-            raise RuntimeError(
-                "MLA decode metadata goes through refresh_decode_metadata; "
-                f"init_forward_metadata only serves extend/mixed ({forward_mode})"
-            )
-        if forward_mode.is_extend_or_mixed():
-            self._init_prefill_metadata(
-                seq_lens=seq_lens[:num_extends],
-                extend_prefix_lens=extend_prefix_lens[:num_extends],
-                extend_prefix_lens_cpu=extend_prefix_lens_cpu[:num_extends],
-                extend_seq_lens=extend_seq_lens[:num_extends],
-                extend_seq_lens_cpu=extend_seq_lens_cpu[:num_extends],
-                page_table=page_table[:num_extends],
-                page_table_cpu=page_table_cpu,
-            )
-
-        # Target mixed/idle batches carry decode requests whose metadata this
-        # init must cover (verify decodes q_len tokens per request); the same
-        # in-place refresh serves them. A draft's decode metadata instead
-        # comes from the wrapper's refresh after this init (the unified draft
-        # contract).
-        if forward_mode.is_idle() or (forward_mode.is_mixed() and not self.is_draft):
-            self.refresh_decode_metadata(
-                bs, bs, seq_lens, page_table, num_extends=num_extends
-            )
-
-    @contextmanager
-    def override_num_extends(self, num_extends: int):
-        assert self.forward_decode_metadata is not None
-        prev = self.forward_decode_metadata.num_extends
-        self.forward_decode_metadata.num_extends = num_extends
-        try:
-            yield
-        finally:
-            self.forward_decode_metadata.num_extends = prev
-
     def _init_prefill_metadata(
         self,
         seq_lens: torch.Tensor,
@@ -540,7 +474,10 @@ class MLAAttnBackend(PagedAttentionBackend):
         extend_seq_lens_cpu: torch.Tensor,
         page_table: torch.Tensor,
         page_table_cpu: torch.Tensor | None,
+        *,
+        extend_with_prefix: bool,
     ):
+        del extend_with_prefix  # Unused: the prefix lengths pick the prefill path.
         extend_seq_lens_cpu_list = [int(x) for x in extend_seq_lens_cpu.tolist()]
         cum_extend_seq_lens = torch.zeros(
             extend_seq_lens.shape[0] + 1,
@@ -735,6 +672,68 @@ class MLAAttnBackend(PagedAttentionBackend):
     # Forward
     # ------------------------------------------------------------------
 
+    def forward_decode(self, *args, **kwargs):
+        raise NotImplementedError("MLA metadata delegates cannot compute attention")
+
+    def forward_extend(self, *args, **kwargs):
+        raise NotImplementedError("MLA metadata delegates cannot compute attention")
+
+
+class MLAAttnBackend(MLAMetadataBackend):
+    """Run MLA attention with the provider selected for this numerical policy."""
+
+    def __init__(self, config: AttnConfig, spec: MLAConfig, *, kernel_page_size: int):
+        super().__init__(config, spec, kernel_page_size=kernel_page_size)
+        if self.batch_invariant:
+            if spec.sliding_window_tokens is not None:
+                raise ValueError(
+                    "Absorbed MLA extend does not yet carry a sliding-window mask"
+                )
+            signature = format_signature(
+                q=dense_tensor_format(self.q_data_type),
+                kv_cache=dense_tensor_format(self.data_type),
+            )
+            traits = {
+                "num_q_heads": self.num_local_heads,
+                "qk_nope_head_dim": self.qk_nope_head_dim,
+                "kv_lora_rank": self.kv_lora_rank,
+                "qk_rope_head_dim": self.qk_rope_head_dim,
+                "page_size": self.kernel_page_size,
+                "logit_cap": False,
+                "return_lse": False,
+            }
+            variable_traits = frozenset({"batch_size", "max_seqlen_q", "max_seqlen_k"})
+            self.extend_kernel_plan = KernelPlan.select(
+                "attention",
+                "mla_extend_with_kvcache",
+                signature,
+                features=frozenset({"batch_invariant"}),
+                static_traits={**traits, "is_causal": True},
+                variable_traits=variable_traits,
+                solution=self.kernel_solution,
+                declared_traits=frozenset(),
+                ignore_layout=False,
+            )
+            self.decode_kernel_plan = KernelPlan.select(
+                "attention",
+                "mla_decode_with_kvcache",
+                signature,
+                features=frozenset({"batch_invariant"}),
+                static_traits={
+                    **traits,
+                    "q_len": 1,
+                    "sliding_window": False,
+                    "noncausal_block_size": 1,
+                },
+                variable_traits=variable_traits,
+                solution=self.kernel_solution,
+                declared_traits=frozenset(),
+                ignore_layout=False,
+            )
+        self.cuda_graph_support = CudaGraphSupport.from_plans(
+            prefill=self.extend_kernel_plan, decode=self.decode_kernel_plan
+        )
+
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -773,6 +772,7 @@ class MLAAttnBackend(PagedAttentionBackend):
                 q, layer, token_to_kv_pool, bs, q_len_per_req, num_extends
             )
 
+        query_rows = False
         if self.block_decode_active:
             if q_len_per_req == noncausal_block_size and self._takes_query_blocks(
                 layer.tp_q_head_num, q_len_per_req, window_left >= 0
@@ -784,6 +784,21 @@ class MLAAttnBackend(PagedAttentionBackend):
                 query = q.view(bs, q_len_per_req, layer.tp_q_head_num, layer.head_dim)
                 page_table = metadata.block_page_table
                 cache_seqlens = metadata.block_seq_lens
+            elif (
+                self.draft_block_causal
+                and q_len_per_req == self.block_decode_expansion
+                and window_left < 0
+                and layer.logit_cap == 0.0
+                and kwargs.get("value_weight") is None
+                and self.decode_kernel_plan is None
+                and self._takes_query_rows(q.dtype, q_len_per_req, return_lse=False)
+            ):
+                # Every row of a request shares its KV reads, each row stopping
+                # at the length its entry was backed off to.
+                query_rows = True
+                query = q.view(bs, q_len_per_req, layer.tp_q_head_num, layer.head_dim)
+                page_table = metadata.block_page_table
+                cache_seqlens = metadata.seq_lens.view(bs, q_len_per_req)
             else:
                 # One metadata row per block position already: each at the
                 # block-end length for a non-causal draft, or backed off to its
@@ -846,7 +861,18 @@ class MLAAttnBackend(PagedAttentionBackend):
         value_weight = kwargs.get("value_weight")
         gate = kwargs.get("output_gate")
         projected_out = kwargs.get("projected_output")
-        if value_weight is not None:
+        if query_rows:
+            result = mla_decode_query_rows(
+                query,
+                kv_cache,
+                page_table,
+                cache_seqlens,
+                max_seqlen_k,
+                softmax_scale,
+                kv_lora_rank=self.kv_lora_rank,
+                solution=self.kernel_solution,
+            )
+        elif value_weight is not None:
             # Fuse projection and gate into decode to avoid materializing latent output.
             result = mla_decode_with_kvcache(
                 query,
@@ -939,27 +965,40 @@ class MLAAttnBackend(PagedAttentionBackend):
             q.view(-1, layer.tp_q_head_num, layer.head_dim), self.kvp_group
         )
         rows = query.shape[0]
-        query = query.reshape(rows * groups, 1, kernel_heads, layer.head_dim)
-        page_table = dcp.local_page_table.repeat_interleave(
-            q_len_per_req * groups, dim=0
-        )
         kv_cache = token_to_kv_pool.get_key_buffer(layer.layer_id)
         if self.data_type != kv_cache.dtype:
             kv_cache = kv_cache.to(self.data_type)
         kv_cache = kv_cache.view(-1, self.kernel_page_size, 1, self.kv_cache_dim)
-        output, lse = mla_decode_with_kvcache(
-            q=query,
-            kv_cache=kv_cache,
-            page_table=page_table,
-            cache_seqlens=cache_seqlens,
-            max_seqlen_k=self.max_context_len,
-            qk_nope_head_dim=self.qk_nope_head_dim,
-            kv_lora_rank=self.kv_lora_rank,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            softmax_scale=layer.scaling,
-            return_lse=True,
-            solution=self.kernel_solution,
-        )
+        if self._takes_query_rows(query.dtype, q_len_per_req, return_lse=True):
+            # Every row of a request shares its KV reads, each row stopping at
+            # its own local length.
+            output, lse = mla_decode_query_rows(
+                query.reshape(bs, q_len_per_req, heads, layer.head_dim),
+                kv_cache,
+                dcp.local_page_table,
+                local_lengths.view(bs, q_len_per_req),
+                self.max_context_len,
+                layer.scaling,
+                kv_lora_rank=self.kv_lora_rank,
+                return_lse=True,
+                solution=self.kernel_solution,
+            )
+        else:
+            output, lse = mla_decode_with_kvcache(
+                q=query.reshape(rows * groups, 1, kernel_heads, layer.head_dim),
+                kv_cache=kv_cache,
+                page_table=dcp.local_page_table.repeat_interleave(
+                    q_len_per_req * groups, dim=0
+                ),
+                cache_seqlens=cache_seqlens,
+                max_seqlen_k=self.max_context_len,
+                qk_nope_head_dim=self.qk_nope_head_dim,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                softmax_scale=layer.scaling,
+                return_lse=True,
+                solution=self.kernel_solution,
+            )
         output, local_lse = normalize_dcp_partials(
             output.reshape(rows, heads, self.kv_lora_rank),
             lse.reshape(rows, heads),

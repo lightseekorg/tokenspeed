@@ -526,6 +526,23 @@ def test_prims_qsa_decode_matches_reference_and_refreshes_live_metadata(
         graph = torch.cuda.CUDAGraph()
         with capture_session(graph), torch.cuda.graph(graph, stream=stream):
             actual = qsa_sparse_attention(q, k, v, slots, **kwargs)
+    else:
+        first_inputs = (
+            weakref.ref(metadata.selected_blocks),
+            weakref.ref(metadata.block_table),
+            weakref.ref(metadata.token_to_request),
+            weakref.ref(metadata.query_positions),
+        )
+        with torch.cuda.stream(stream):
+            metadata = replace(
+                metadata,
+                selected_blocks=metadata.selected_blocks.clone(),
+                block_table=metadata.block_table.clone(),
+                token_to_request=metadata.token_to_request.clone(),
+                query_positions=metadata.query_positions.clone(),
+            )
+        kwargs["sparse_metadata"] = metadata
+        assert all(ref() is None for ref in first_inputs)
     with torch.cuda.stream(stream):
         metadata.selected_blocks[:query_width].copy_(
             torch.arange(512, 1024, dtype=torch.int32, device=device).expand(
@@ -768,7 +785,7 @@ def test_prims_qsa_interleaves_workspace_geometries(capture, smaller_first, devi
     first, second = (small, large) if smaller_first else (large, small)
     q, k, v, slots, metadata = first
     expected = _reference(q, k, v, slots, 1 / 16)
-    runner = prims._PrimTSQSARunner(q.device)
+    runner = prims._get_runner(metadata.workspace, q.device)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -812,7 +829,7 @@ def test_prims_qsa_keeps_warmed_layer_cache_bindings(device):
         device=device,
     )
     other_k, other_v = k * 0.5, -v
-    runner = prims._PrimTSQSARunner(q.device)
+    runner = prims._get_runner(metadata.workspace, q.device)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -1583,11 +1600,8 @@ def test_qsa_sparse_attention_blackwell_fp8_prefix_ends_at_last_valid_tile(
             bf16_kv: bool,
             sm_count: int,
             wide_cluster_capacity: int,
-            *,
-            fp8_wave_sizing: bool,
         ) -> tuple[int, int, int, bool]:
             del num_rows, head_tiles_per_row, bf16_kv, sm_count, wide_cluster_capacity
-            del fp8_wave_sizing
             return launch[0], launch[1], 1, False
 
         monkeypatch.setattr(sparse_module, "_select_launch_config", select_config)
@@ -1991,11 +2005,8 @@ def test_qsa_sparse_attention_blackwell_changed_kv_replay(
         bf16_kv: bool,
         sm_count: int,
         wide_cluster_capacity: int,
-        *,
-        fp8_wave_sizing: bool,
     ) -> tuple[int, int, int, bool]:
         del num_rows, head_tiles_per_row, bf16_kv, sm_count, wide_cluster_capacity
-        del fp8_wave_sizing
         return query_rows_per_cta, splits, bf16_smem_slots, bf16_async_ready
 
     monkeypatch.setattr(sparse_module, "_select_launch_config", select_config)
@@ -2094,11 +2105,8 @@ def test_qsa_sparse_attention_blackwell_large_kv_offsets(
         bf16_kv: bool,
         sm_count: int,
         wide_cluster_capacity: int,
-        *,
-        fp8_wave_sizing: bool,
     ) -> tuple[int, int, int, bool]:
         del num_rows, head_tiles_per_row, bf16_kv, sm_count, wide_cluster_capacity
-        del fp8_wave_sizing
         # Two BF16 buffers keep lookahead prefetch active at the large addresses.
         slots = 2 if cache_dtype is torch.bfloat16 else 3
         return 1, splits, slots, cache_dtype is torch.bfloat16
@@ -2191,36 +2199,45 @@ def test_qsa_sparse_attention_blackwell_output_tiling(
     sm_count: int,
     expected: tuple[int, int, int, bool],
 ) -> None:
-    if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
-        pytest.skip("CTA tiling requires NVIDIA SM100 or SM103")
+    if current_platform().arch_version not in (
+        ArchVersion(10, 0),
+        ArchVersion(10, 3),
+        ArchVersion(10, 7),
+    ):
+        pytest.skip("CTA tiling requires NVIDIA SM100, SM103 or SM107")
     from tokenspeed_kernel.thirdparty.cute_dsl.qsa_sparse import _select_launch_config
 
-    assert (
-        _select_launch_config(rows, head_tiles, bf16, sm_count, 7, fp8_wave_sizing=True)
-        == expected
-    )
+    assert _select_launch_config(rows, head_tiles, bf16, sm_count, 7) == expected
 
 
 @pytest.mark.parametrize(
-    ("sm107", "sm_count", "rows", "expected"),
+    ("sm_count", "rows", "expected"),
     [
-        # SM107 keeps tile8 below one tile per SM, and four KV splits.
-        (True, 212, 105, (8, 4, 1)),
-        (True, 212, 106, (16, 4, 1)),
-        # SM100/SM103 use tile16 at every size and size large grids by waves.
-        (False, 152, 8, (16, 4, 1)),
-        (False, 152, 72, (16, 1, 1)),
-        (False, 152, 288, (16, 1, 1)),
+        # 212 SMs (SM107). At 32, 64, 128, 256 and 512 rows these are the
+        # fastest of tile 8/16, splits 1/2/4/8 and rows/CTA 1/2 measured with
+        # 2048 selected slots per row; 105/106 rows straddle the former
+        # one-tile-per-SM threshold. 8 rows takes the shared small-grid split
+        # (4), 0.9 us behind the former tile 8 with four splits.
+        (212, 8, (16, 4, 1)),
+        (212, 32, (16, 2, 1)),
+        (212, 64, (16, 1, 1)),
+        (212, 105, (16, 1, 1)),
+        (212, 106, (16, 1, 1)),
+        (212, 128, (16, 2, 1)),
+        (212, 256, (16, 1, 1)),
+        (212, 512, (16, 1, 1)),
+        # 152 SMs (SM100/SM103): tile16 at every size, large grids by waves.
+        (152, 8, (16, 4, 1)),
+        (152, 72, (16, 1, 1)),
+        (152, 288, (16, 1, 1)),
     ],
 )
-def test_qsa_sparse_attention_blackwell_fp8_tile_and_grid_by_arch(
-    monkeypatch: pytest.MonkeyPatch,
-    sm107: bool,
+def test_qsa_sparse_attention_blackwell_fp8_tile_and_grid(
     sm_count: int,
     rows: int,
     expected: tuple[int, int, int],
 ) -> None:
-    """24q/2kv FP8 decode picks its head tile, KV splits and rows/CTA per arch."""
+    """24q/2kv FP8 decode picks its head tile, KV splits and rows/CTA by grid size."""
     if current_platform().arch_version not in (
         ArchVersion(10, 0),
         ArchVersion(10, 3),
@@ -2229,8 +2246,6 @@ def test_qsa_sparse_attention_blackwell_fp8_tile_and_grid_by_arch(
         pytest.skip("CTA tiling requires NVIDIA SM100, SM103 or SM107")
     import tokenspeed_kernel.thirdparty.cute_dsl.qsa_sparse as sparse_module
 
-    # Stand in for the other architecture; the real selectors run unchanged.
-    monkeypatch.setattr(sparse_module, "_is_sm107", lambda device: sm107)
     head_tile, _, kv_splits, query_rows_per_cta = sparse_module._configuration(
         rows, 24, 2, 1, False, sm_count, torch.cuda.current_device()
     )[:4]

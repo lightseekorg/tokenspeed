@@ -43,7 +43,25 @@ from tokenspeed.runtime.cache.l3.identity import (
     l3_checkpoint_id,
     share_l3_checkpoint_ids,
     storage_deployment_id,
+    warn_if_unpinned_peer_weights,
 )
+
+
+@pytest.mark.parametrize(
+    ("weight_version", "revisions", "warns"),
+    [
+        ("default", [""], True),
+        ("default", ["main"], True),
+        ("default", ["a" * 40], False),
+        ("default", ["a" * 40, ""], True),
+        ("default", ["", "b" * 40], True),
+        ("default", ["a" * 40, "b" * 40], False),
+        ("release-17", ["", ""], False),
+    ],
+)
+def test_live_peer_weight_identity_warning(weight_version, revisions, warns, caplog):
+    warn_if_unpinned_peer_weights(weight_version, revisions)
+    assert ("--weight-version" in caplog.text) == warns
 
 
 @contextmanager
@@ -78,6 +96,35 @@ def _deployment_facts():
 
 
 class TestStorageKeyTest:
+    @pytest.mark.parametrize(
+        ("for_peer", "numerics", "compatible"),
+        [(True, "auto", True), (True, "rl-bitwise", False), (False, "auto", False)],
+    )
+    def test_expert_placement_for_peer_and_persistent_kv(
+        self, for_peer, numerics, compatible
+    ):
+        facts = _deployment_facts()
+
+        def identity(ep, **overrides):
+            return storage_deployment_id(
+                **{
+                    **facts,
+                    "for_peer": for_peer,
+                    "kv_producer": {"numerics": numerics, "moe_ep_size": ep},
+                    **overrides,
+                }
+            )
+
+        assert (identity(16) == identity(32)) is compatible
+        for change in (
+            {"attn_tp_size": 2},
+            {"cache_signature": "other-layout"},
+            {"group_shard_counts": (2,)},
+            {"revision": "other-weights"},
+            {"cache_quantization": "other-quantization"},
+        ):
+            assert identity(16) != identity(32, **change)
+
     def test_cp_group_layouts_do_not_share_replica_keys(self):
         facts = _deployment_facts()
         facts.update(
@@ -1217,6 +1264,103 @@ class TestStorageKeyTest:
             assert (first) == (second)
             assert (digest.call_count) == (2)
 
+    def test_checkpoint_id_fingerprints_object_store_versions_without_heavy_imports(
+        self,
+    ):
+        from tokenspeed.runtime.cache.l3 import identity as l3_identity
+
+        uri = "gs://example-bucket/org/model"
+        base_entries = (
+            ("__pycache__/cached.py", "gen:1"),
+            ("config.json", "gen:10"),
+            ("hf_quant_config.json", "gen:20"),
+            ("model-00001-of-00002.safetensors", "gen:30"),
+            ("model-00002-of-00002.safetensors", "gen:40"),
+            ("model.safetensors.index.json", "gen:50"),
+            ("modeling_custom.py", "gen:60"),
+            ("README.md", "gen:70"),
+            ("unlisted.gguf", "gen:80"),
+        )
+
+        def compute(
+            entries,
+            *,
+            target_uri: str = uri,
+            load_format: str = "runai_streamer",
+            extra: dict | None = None,
+        ) -> str:
+            l3_identity._object_store_checkpoint_fingerprint.cache_clear()
+            with mock.patch.object(
+                l3_identity,
+                "_list_object_store_versions",
+                return_value=entries,
+            ):
+                return l3_checkpoint_id(
+                    target_uri,
+                    hf_config=SimpleNamespace(),
+                    revision="",
+                    load_format=load_format,
+                    model_loader_extra_config=extra or {},
+                    ext_yaml="",
+                )
+
+        id_prefill = compute(
+            base_entries,
+            target_uri=uri + "/",
+            extra={
+                "concurrency": 16,
+                "distributed": True,
+                "distributed_scope": "global",
+            },
+        )
+        id_decode = compute(
+            base_entries,
+            extra={
+                "concurrency": 8,
+                "memory_limit": 4 * 1024**3,
+                "distributed": False,
+            },
+        )
+        id_safetensors = compute(base_entries, load_format="safetensors")
+        assert id_prefill.startswith("objstore-")
+        assert id_prefill.endswith(":safetensors")
+        assert id_prefill == id_decode == id_safetensors
+
+        # Unrelated non-metadata / __pycache__ object changes must not split L3.
+        unrelated_changed = tuple(
+            (
+                rel,
+                (
+                    "gen:999"
+                    if rel in ("README.md", "unlisted.gguf", "__pycache__/cached.py")
+                    else ver
+                ),
+            )
+            for rel, ver in base_entries
+        )
+        assert compute(unrelated_changed) == id_prefill
+
+        # Weight, metadata, or custom Python version changes must rotate the id.
+        for critical in (
+            "config.json",
+            "hf_quant_config.json",
+            "model-00002-of-00002.safetensors",
+            "model.safetensors.index.json",
+            "modeling_custom.py",
+        ):
+            mutated = tuple(
+                (rel, "gen:999" if rel == critical else ver)
+                for rel, ver in base_entries
+            )
+            assert compute(mutated) != id_prefill
+
+        # Missing weight shards for non-dummy formats must fail explicitly.
+        metadata_only = tuple(
+            (rel, ver) for rel, ver in base_entries if not rel.endswith(".safetensors")
+        )
+        with pytest.raises(ValueError, match="no weight objects matched"):
+            compute(metadata_only)
+
     def test_share_l3_checkpoint_ids_combines_rank_local_digests(self):
         seen = []
 
@@ -1476,6 +1620,33 @@ class TestMooncakeConfigTest:
 
 
 class TestStorageRuntimeConfigTest:
+    def test_clear_cache_drain_uses_the_existing_500_ms_default(self):
+        config = StorageRuntimeConfig.from_extra_config(
+            None, host_blocks=32, prefix_granularity=2
+        )
+        assert config.clear_cache_drain_timeout_ms == 500
+
+    @pytest.mark.parametrize("timeout_ms", [123, 0, (2**63 - 1) // 1000])
+    def test_clear_cache_drain_accepts_custom_budget_or_no_wait(self, timeout_ms):
+        config = StorageRuntimeConfig.from_extra_config(
+            json.dumps({"async": {"clear_cache_drain_timeout_ms": timeout_ms}}),
+            host_blocks=32,
+            prefix_granularity=2,
+        )
+        assert config.clear_cache_drain_timeout_ms == timeout_ms
+
+    @pytest.mark.parametrize(
+        "timeout_ms",
+        [True, False, -1, 1.5, 0.0, "123", None, [], {}, (2**63 - 1) // 1000 + 1],
+    )
+    def test_clear_cache_drain_rejects_invalid_budget(self, timeout_ms):
+        with pytest.raises(ValueError, match="clear_cache_drain_timeout_ms"):
+            StorageRuntimeConfig.from_extra_config(
+                json.dumps({"async": {"clear_cache_drain_timeout_ms": timeout_ms}}),
+                host_blocks=32,
+                prefix_granularity=2,
+            )
+
     @pytest.mark.parametrize(
         "name",
         [

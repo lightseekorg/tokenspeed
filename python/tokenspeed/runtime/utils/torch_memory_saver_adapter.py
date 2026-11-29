@@ -20,31 +20,81 @@
 
 """Map runtime allocation owners to shared pools and memory-saver lifecycle tags."""
 
+import os
+import re
 from abc import ABC
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from threading import RLock
+from typing import ClassVar
 
 import torch
 
+_allocator_lock = RLock()
+_allocator_env = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
+
+
+@contextmanager
+def _non_expandable_allocation():
+    if (
+        torch.version.cuda is None
+        or torch.cuda.memory.get_allocator_backend() != "native"
+    ):
+        yield
+        return
+    # PyTorch's setting is process-wide. Serialize saver scopes at startup and
+    # during drained maintenance, when other CUDA allocators are idle.
+    with _allocator_lock:
+        settings = torch.cuda.memory._snapshot()["allocator_settings"]
+        config = settings["PYTORCH_CUDA_ALLOC_CONF"]
+        expandable = settings["expandable_segments"]
+        previous = {name: os.environ.get(name) for name in _allocator_env}
+        try:
+            if expandable:
+                torch.cuda.memory._set_allocator_settings(
+                    f"{config},expandable_segments:False"
+                )
+            for name, value in previous.items():
+                if value is not None:
+                    os.environ[name] = re.sub(
+                        r"(expandable_segments\s*:\s*)True\b", r"\g<1>False", value
+                    )
+            yield
+        finally:
+            for name, value in previous.items():
+                if value is not None:
+                    os.environ[name] = value
+            if expandable:
+                # The last config string may omit the still-active setting.
+                torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+                torch.cuda.memory._set_allocator_settings(config)
+
+
 _NAMED_REGION_POOLS = {
+    "cache_layout": "persistent_buffers",
+    "cache_transfer": "persistent_buffers",
     "executor_inputs": "persistent_buffers",
     "runtime_states": "persistent_buffers",
     "attention_state": "persistent_buffers",
     "workspace": "persistent_buffers",
 }
 
-try:
-    import torch_memory_saver
+# PTA uses a CPU Torch build. Keep its allocator independent of CUDA libraries.
+if not (
+    hasattr(torch, "npu") and torch.version.cuda is None and torch.version.hip is None
+):
+    try:
+        import torch_memory_saver
 
-    _primary_memory_saver = torch_memory_saver.TorchMemorySaver()
-    # A separate CUDA MemPool prevents allocator block reuse from mixing
-    # discardable weights/KV with persistent runtime buffers that must survive sleep.
-    _buffer_memory_savers = {
-        "persistent_buffers": torch_memory_saver.TorchMemorySaver()
-    }
-except ImportError:
-    pass
+        _primary_memory_saver = torch_memory_saver.TorchMemorySaver()
+        # A separate CUDA MemPool prevents allocator block reuse from mixing
+        # discardable weights/KV with persistent runtime buffers that must survive sleep.
+        _buffer_memory_savers = {
+            "persistent_buffers": torch_memory_saver.TorchMemorySaver()
+        }
+    except ImportError:
+        pass
 
 
 _active_buffer_pool: ContextVar[object | None] = ContextVar(
@@ -70,12 +120,49 @@ def initialize_communication(operation: Callable[[], None]) -> None:
         pending.append(operation)
 
 
+@contextmanager
+def _defer_communication_initializers():
+    pending: list[Callable[[], None]] = []
+    token = _communication_initializers.set(pending)
+    try:
+        yield
+    finally:
+        _communication_initializers.reset(token)
+    # A failed load never initializes communication. Callbacks run only after
+    # the managed allocator scope has exited.
+    for operation in pending:
+        operation()
+
+
 class TorchMemorySaverAdapter(ABC):
+    # Startup reads the selected class without constructing an allocator.
+    supports_replica_memory_transitions: ClassVar[bool] = False
+
     @staticmethod
-    def create(enable: bool):
-        return (
-            _TorchMemorySaverAdapterReal() if enable else _TorchMemorySaverAdapterNoop()
-        )
+    def adapter_class(enable: bool, *, device: str) -> type["TorchMemorySaverAdapter"]:
+        """Select the backend class without allocating or initializing a device."""
+        if not enable:
+            return _TorchMemorySaverAdapterNoop
+        if device.split(":", 1)[0] == "npu":
+            from tokenspeed.runtime.utils.ascend_memory_saver_adapter import (
+                AscendMemorySaverAdapter,
+            )
+
+            return AscendMemorySaverAdapter
+        return _TorchMemorySaverAdapterReal
+
+    @staticmethod
+    def create(enable: bool, *, device: str) -> "TorchMemorySaverAdapter":
+        adapter = TorchMemorySaverAdapter.adapter_class(enable, device=device)
+        if (
+            adapter is _TorchMemorySaverAdapterReal
+            and torch.version.cuda is None
+            and torch.version.hip is None
+        ):
+            raise RuntimeError(
+                "CUDA memory saver requires a CUDA or ROCm PyTorch build"
+            )
+        return adapter()
 
     def configure_subprocess(self):
         raise NotImplementedError
@@ -126,7 +213,9 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
             return
         token = _active_buffer_pool.set(pool)
         try:
-            with pool.region(tag="weights", enable_cpu_backup=True):
+            with _non_expandable_allocation(), pool.region(
+                tag="weights", enable_cpu_backup=True
+            ):
                 yield
         finally:
             _active_buffer_pool.reset(token)
@@ -134,45 +223,44 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
     def configure_subprocess(self):
         return torch_memory_saver.configure_subprocess()
 
+    @contextmanager
     def region(self, tag: str | None = None, enable_cpu_backup: bool = False):
-        # tag defaults to "default" in the library; pass it through explicitly so
-        # weights vs kv_cache regions can be paused/resumed independently.
-        # enable_cpu_backup=True offloads (and restores) contents to CPU on
-        # pause (weights); False discards them (kv_cache).
-        @contextmanager
-        def active_region():
-            pending: list[Callable[[], None]] = []
-            token = _communication_initializers.set(pending)
-            try:
-                with _primary_memory_saver.region(
-                    tag=tag or "default", enable_cpu_backup=enable_cpu_backup
-                ):
-                    yield
-            finally:
-                _communication_initializers.reset(token)
-            # A failed model load never initializes communication. The original
-            # allocator region has fully exited before these callbacks run.
-            for operation in pending:
-                operation()
+        with (
+            _defer_communication_initializers(),
+            _non_expandable_allocation(),
+            _primary_memory_saver.region(
+                tag=tag or "default", enable_cpu_backup=enable_cpu_backup
+            ),
+        ):
+            yield
 
-        return active_region()
-
+    @contextmanager
     def cuda_graph(self, graph, *, pool, stream, tag: str):
+        """Back up graph RNG state before capturing discardable graph buffers."""
+        # PyTorch creates seed/offset storage when the generator is first
+        # registered, before graph capture enters its private allocator pool.
+        with self.named_region("runtime_states"):
+            graph.register_generator_state(
+                torch.cuda.default_generators[torch.cuda.current_device()]
+            )
         # Requires the library's preload hook mode, which configure_subprocess
         # sets up for the scheduler processes.
-        return _primary_memory_saver.cuda_graph(
+        with _non_expandable_allocation(), _primary_memory_saver.cuda_graph(
             cuda_graph=graph,
             pool=pool,
             stream=stream,
             tag=tag,
             enable_cpu_backup=False,
-        )
+        ):
+            yield
 
     def pause(self, tag: str | None = None):
-        return _primary_memory_saver.pause(tag=tag)
+        with _non_expandable_allocation():
+            return _primary_memory_saver.pause(tag=tag)
 
     def resume(self, tag: str | None = None):
-        return _primary_memory_saver.resume(tag=tag)
+        with _non_expandable_allocation():
+            return _primary_memory_saver.resume(tag=tag)
 
 
 class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):

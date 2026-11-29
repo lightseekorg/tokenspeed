@@ -88,6 +88,11 @@ class CacheRecipe(ABC):
     # state set this; their ``workspace_bytes`` is that backend's staging.
     uses_paged_state_verify: ClassVar[bool] = False
 
+    @property
+    def peer_state_abi(self) -> dict | None:
+        """State encoding for cross-layout reads, when this recipe supports them."""
+        return None
+
     def __init__(
         self,
         *,
@@ -178,8 +183,12 @@ class CacheRecipe(ABC):
             None
             if policy is None
             else policy.bind(
-                request_slots=RequestSlotLayout(self.attn_config.max_bs).capacity,
-                device_rows=RequestSlotLayout(self.attn_config.max_bs).capacity
+                request_slots=RequestSlotLayout(
+                    self.attn_config.max_resident_requests
+                ).capacity,
+                device_rows=RequestSlotLayout(
+                    self.attn_config.max_resident_requests
+                ).capacity
                 * (policy.hot_tokens + policy.reserved_tokens),
             )
         )
@@ -497,13 +506,19 @@ class CacheRecipe(ABC):
         unless verify scratch lives in the pool, which then needs a row per
         request whatever pool is bound.
         """
+        serving_limits = self.probe_batch_rows is None or self.verify_scratch_in_pool()
+        max_batch_size = (
+            self.attn_config.max_bs
+            if serving_limits
+            else min(self.attn_config.max_bs, self.probe_batch_rows)
+        )
         return SchedulerLimits(
             role=scheduler_role(self.server_args.disaggregation_mode),
-            # One live request per fabricated row; serving concurrency is elsewhere.
-            max_live_requests=(
-                self.attn_config.max_bs
-                if self.probe_batch_rows is None or self.verify_scratch_in_pool()
-                else min(self.attn_config.max_bs, self.probe_batch_rows)
+            max_batch_size=max_batch_size,
+            max_resident_requests=(
+                self.attn_config.max_resident_requests
+                if serving_limits
+                else max_batch_size
             ),
             max_scheduled_tokens=int(self.server_args.chunked_prefill_size),
             max_context_len=self.attn_config.context_len,

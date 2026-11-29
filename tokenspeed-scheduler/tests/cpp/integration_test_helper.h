@@ -24,6 +24,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -46,6 +47,7 @@ namespace tokenspeed {
 // build does.
 struct SchedulerTestAccess {
     static CacheCoordinator& Coordinator(Scheduler& scheduler) { return scheduler.coordinator_; }
+    static StorageTransferManager& Storage(Scheduler& scheduler) { return *scheduler.storage_transfers_; }
     static const BlockPool& Pool(const Scheduler& scheduler) { return scheduler.block_pool_; }
     static BlockPool& Pool(Scheduler& scheduler) { return scheduler.block_pool_; }
     // A metadata-only fill still needs the same token descriptors as a real
@@ -54,14 +56,32 @@ struct SchedulerTestAccess {
                                      std::int32_t first_page) {
         scheduler.registerKvEventPrefixPages(request, hashes, first_page, static_cast<std::int32_t>(hashes.size()));
     }
-    static void RecordAdmittedPages(Scheduler& scheduler, ExecutionPlan& plan,
-                                    const CacheCoordinator::AdmissionResult& result) {
+    static void RecordAdmittedPages(Scheduler& scheduler, ExecutionPlan& plan, const AdmissionResult& result) {
         scheduler.recordAdmittedPages(plan, result);
     }
     static std::uint64_t DecodeAdmissions(const Scheduler& scheduler) { return scheduler.decode_admissions_; }
+    static std::int32_t ResultsInFlight(Scheduler& scheduler, const std::string& request_id) {
+        const Request* request = scheduler.findRequest(request_id);
+        return request == nullptr ? 0 : request->ResultsInFlight();
+    }
     // Whether the request's prompt prefix hashes have been computed.
     static bool PromptHashed(Scheduler& scheduler, const std::string& request_id) {
         return scheduler.findRequest(request_id)->prompt_prefix_hashes_.has_value();
+    }
+    // A capacity retraction of a quiescent resident past its victim probe
+    // (Scheduler::retractVictim), aborting it as its callers do when the image
+    // is refused, built into `plan`. Returns the refusal, if any.
+    static std::optional<ImageShortfall> RetractVictim(Scheduler& scheduler, const std::string& request_id,
+                                                       ExecutionPlan& plan) {
+        Request* victim = scheduler.findRequest(request_id);
+        Scheduler::PlanBuild build{plan,
+                                   Scheduler::PlanOptions{.allow_prefill = true, .apply_prefill_watermark = false}};
+        std::vector<WriteBackOperation> write_back_operations;
+        const std::optional<ImageShortfall> shortfall = scheduler.retractVictim(*victim, build, write_back_operations);
+        if (shortfall) {
+            scheduler.onImageDoesNotFit(*victim, *shortfall, build);
+        }
+        return shortfall;
     }
 };
 
@@ -95,6 +115,7 @@ protected:
         cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
         cfg.max_scheduled_tokens = 64;
         cfg.max_batch_size = 8;
+        cfg.max_resident_requests = cfg.max_batch_size;
         cfg.enable_l3_storage = false;
         cfg.cache_groups.push_back(CacheGroupConfig{
             .group_id = "full_attention",
@@ -188,6 +209,14 @@ protected:
             .tokens = tokens,
         });
         scheduler_->Advance(std::move(event));
+    }
+
+    // Cleanup for probes that cancel work after inspecting its plan. The
+    // queued forwards still land even when the request has been cancelled.
+    void DrainForwardResults(const std::string& request_id) {
+        while (SchedulerTestAccess::ResultsInFlight(*scheduler_, request_id) > 0) {
+            SendForwardDone(request_id);
+        }
     }
 
     // Send Finish (generation complete) to the scheduler. Finish-created
@@ -343,6 +372,7 @@ protected:
         cfg.host_allocator.total_pages = 0;
         cfg.max_scheduled_tokens = 64;
         cfg.max_batch_size = 8;
+        cfg.max_resident_requests = cfg.max_batch_size;
         cfg.enable_l3_storage = false;
         cfg.disable_l2_cache = true;
         cfg.disable_prefix_cache = false;

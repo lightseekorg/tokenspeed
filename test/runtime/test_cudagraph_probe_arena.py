@@ -46,6 +46,12 @@ from tokenspeed.runtime.execution.cudagraph_memory import (  # noqa: E402
 )
 from tokenspeed.runtime.layers.attention import registry  # noqa: E402
 from tokenspeed.runtime.layers.attention.kv_cache.recipes import setup  # noqa: E402
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (  # noqa: E402
+    CacheRuntimeContract,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa: E402
+    CacheGroupSpec,
+)
 from tokenspeed.runtime.pd.host_peer import build_host_peer  # noqa: E402
 
 RUNTIME = pathlib.Path(__file__).resolve().parents[2] / "python/tokenspeed/runtime"
@@ -252,7 +258,9 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
 
 
 def test_the_override_reaches_the_plan_through_the_factory_seam() -> None:
-    template = _kimi_k3_recipe()
+    from test.runtime.conftest import kimi_recipe
+
+    template = kimi_recipe(max_bs=8)
     built = setup.prepare_cache_setup(
         family="kimi_k3",
         server_args=template.server_args,
@@ -314,17 +322,22 @@ def test_the_floor_is_the_widest_row_count_the_probe_fabricates(
     "ceiling, capture_batch_sizes, context, rows_per_request, "
     "max_num_seqs, algorithm, expected",
     [
-        (None, None, 4096, None, 80, None, 2),
+        # Unset capture batch sizes fabricate the default 4 requests, up to max_num_seqs.
+        (None, None, 4096, None, 80, None, 4),
+        (None, None, 40960, None, 3, None, 3),
         # A graph ladder wider than the per-forward token budget.
         (65536, None, 4096, None, 80, None, 16),
         (None, [1, 8, 32], 40960, None, 80, None, 32),
+        (None, [1], 4096, None, 80, None, 2),
         # A narrowing decoder ladder fabricates a request per 128 rows, up to max_num_seqs.
         (None, None, 40960, 128, 80, None, 64),
         (None, None, 40960, 128, 16, None, 16),
-        # A chain drafter's decode steps fabricate min(16, max_num_seqs) requests.
+        # A chain drafter's decode steps and a block drafter's block draft
+        # fabricate min(16, max_num_seqs) requests.
         (None, None, 4096, None, 80, "MTP", 16),
         (None, None, 4096, None, 8, "EAGLE3", 8),
-        (None, None, 4096, None, 80, "DFLASH", 2),
+        (None, None, 4096, None, 80, "DFLASH", 16),
+        (None, None, 4096, None, 8, "DSPARK", 8),
     ],
 )
 def test_the_boot_floor_reads_both_knobs(
@@ -378,10 +391,17 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
             free[0] -= init_keeps
 
         def autotune(self, *, keep_loaded_tactics):
-            assert not keep_loaded_tactics
+            # Only the probe boot tunes; the final pools are warmed by warm_kernels.
+            assert not keep_loaded_tactics and not charged
             # Tried tactics also raise the stack limit, which reserves local memory.
             free[0] -= tune_keeps + (1 << 30)
             stack[0] += 1 << 30
+
+        def warm_kernels(self):
+            # After the rebind: its transient memory comes from the utilization
+            # headroom, not the reserve the rebind was charged for.
+            assert charged
+            free[0] -= 1 << 20
 
         def capture_graphs(self, *, entries, observer):
             raise _ServingCapture
@@ -396,10 +416,27 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         free[0] -= 1 << 30
         return probe, views(probe)
 
+    history = CacheGroupSpec(
+        group_id="history",
+        attn_kind="full_history",
+        rows_per_page=1,
+        entry_stride_tokens=1,
+        shard_count=1,
+        replayable=False,
+    )
+    contract = CacheRuntimeContract(
+        prefix_granularity=1,
+        num_lcm_blocks=1,
+        token_capacity=1,
+        group_specs=(history,),
+        group_page_counts={"history": 2},
+        group_packing={"history": 1},
+    )
+
     def views(attention):
         return SimpleNamespace(
             token_to_kv_pool=SimpleNamespace(
-                arena=SimpleNamespace(runtime_contract=None)
+                arena=SimpleNamespace(runtime_contract=contract)
             ),
             draft_token_to_kv_pool=None,
             cache_geometry=SimpleNamespace(prefix_granularity=1),
@@ -439,6 +476,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         lambda: SimpleNamespace(
             restore_stack_limit=restore_stack_limit,
             is_nvidia=is_nvidia,
+            is_amd=not is_nvidia,
             is_cdna4=False,
         ),
     )
@@ -473,6 +511,10 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         enable_prefix_caching=False,
         enable_memory_saver=False,
         enable_kvstore=False,
+        # Read where the Host cache executor is built: no Host tier and no
+        # shared L2 pool here.
+        has_host_tier=False,
+        shared_l2_config=None,
         spec_context_pad=0,
         device="cuda",
     )
@@ -481,6 +523,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
             server_args=server_args,
             # Kimi-K3.1-like: the aggregated role agrees on its prefill plan.
             model_config=SimpleNamespace(
+                dtype=torch.bfloat16,
                 context_len=4096,
                 is_multimodal_active=False,
                 dsa_padded_prefill_replay=True,
@@ -493,7 +536,10 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
             overlap_schedule_depth=0,
             decode_input_tokens=1,
             max_batch_size=8,
+            max_resident_requests=8,
             kv_transfer_builder=functools.partial(build_host_peer, outbox=None),
+            peer_outbox=None,
+            shared_l2_handle=None,
         )
     return charged, set(reads), stack[0]
 
@@ -546,6 +592,7 @@ def test_the_boot_probes_rebuilds_and_captures_in_order() -> None:
         "_cudagraph_probe_refusal",
         "build_components",
         "autotune",
+        "warm_kernels",
         "_rebind_under_reserve",
         "HostCacheExecutor",
         "_capture_serving_graphs",
@@ -561,10 +608,11 @@ def test_the_boot_probes_rebuilds_and_captures_in_order() -> None:
         "build_components",
         "autotune",
         "_rebind_under_reserve",
+        "warm_kernels",
         "HostCacheExecutor",
         "_capture_serving_graphs",
     ]
-    refusal, probe_build, _, _, _, _ = calls
+    refusal, probe_build, _, _, _, _, _ = calls
     # The serving capture, which a forward reload repeats, then reseeds the generator.
     capture = _function("execution/device.py", "_capture_serving_graphs")
     serving, seed = sorted(
@@ -669,7 +717,6 @@ def test_pool_staged_verify_scratch_keeps_the_serving_concurrency(monkeypatch) -
 
     for family in sorted(_RECIPES):
         assert _RECIPES[family]().verify_scratch_in_pool() is False, family
-    monkeypatch.setattr(kda_ops, "kda_replay_commit_supported", lambda *a, **k: True)
     monkeypatch.setattr(
         kda_ops, "kda_fused_paged_verify_uses_split_producers", lambda *a, **k: True
     )

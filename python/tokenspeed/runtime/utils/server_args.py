@@ -32,7 +32,9 @@ from typing import Literal
 
 from tokenspeed_kernel.platform import current_platform
 
+from tokenspeed.runtime.configs.checkpoints import CheckpointConfig
 from tokenspeed.runtime.configs.numerics import (
+    BITWISE_ENVELOPES,
     BLOCKWISE_LOGPROB_ORDERS,
     DSA_SLOT_ORDERS,
     LAYER_BOUNDARY_NORMS,
@@ -65,7 +67,11 @@ from tokenspeed.runtime.utils import (
     nullable_str,
 )
 from tokenspeed.runtime.utils.launcher import check_dist_init_port, detect_topology
-from tokenspeed.runtime.utils.network import is_port_available, join_host_port
+from tokenspeed.runtime.utils.network import (
+    is_port_available,
+    join_host_port,
+    split_host_port,
+)
 from tokenspeed.runtime.utils.spec_block_geometry import (
     BLOCK_SPEC_ALGORITHMS,
     BLOCK_SPEC_RULES,
@@ -81,7 +87,9 @@ logger = get_colorful_logger(__name__)
 # either.
 SPECULATIVE_SAMPLING_BACKENDS = frozenset({"flashinfer", "flashinfer_full", "sonic"})
 # The one backend whose verify reads the DFlash2 candidate selector's sparse
-# draft q (RuntimeStates.future_draft_q): DFLASH under the flag needs it.
+# draft q (RuntimeStates.future_draft_q): a DFlash2 draft needs it. A base DFLASH
+# draft records the dense q and takes SPECULATIVE_SAMPLING_BACKENDS; DFlash.
+# bind_sampling_backend checks the pairing once the draft is loaded.
 DFLASH_SPECULATIVE_SAMPLING_BACKEND = "triton"
 
 # Usable range of --spec-reject-draft-prob-threshold. The sentinel rows are
@@ -132,8 +140,10 @@ PIPELINE_SPEC_ALGORITHMS = ("DSPARK", "MTP")
 AUX_CAPTURE_SPEC_ALGORITHMS = ("EAGLE3", "EAGLE4")
 #: Drafters that propose one token per draft step (a chain of steps + 1 tokens, or a tree).
 STEP_SPEC_ALGORITHMS = ("EAGLE3", "EAGLE4", "MTP")
+#: Drafters whose prefill rounds replay graphs recorded at each request count.
+EXTEND_GRAPH_SPEC_ALGORITHMS = (*STEP_SPEC_ALGORITHMS, "DFLASH", "DSPARK")
 # Drafters whose topk=1 chain can record sampled proposals for block
-# verification or synthetic rejection on the flashinfer backend.
+# verification (flashinfer or triton) or synthetic rejection (flashinfer).
 BLOCK_REJECTION_ALGORITHMS = ("DSPARK", "EAGLE3")
 # Verify rules, named as vLLM's rejection_sample_method.
 REJECTION_SAMPLE_METHODS = ("standard", "block", "synthetic")
@@ -159,18 +169,35 @@ def expert_placement_requested(server_args) -> bool:
 
 
 def _checkpoint_architectures(
-    model: str, revision: str | None, download: bool = False
+    model: str,
+    revision: str | None,
+    download: bool = False,
+    download_dir: str | None = None,
 ) -> list[str] | None:
     """The ``architectures`` of ``model``'s ``config.json``: from the model
-    directory, else from the local Hugging Face cache, else, with ``download``,
-    by downloading that file alone as ``get_config`` resolves a hub id
-    (HF_HUB_OFFLINE keeps it to the cache; a ModelScope id is not looked up on
-    the Hugging Face Hub). None when it cannot be read.
+    directory (or synced object-store metadata cache), else from the local
+    Hugging Face cache, else, with ``download``, by downloading that file alone
+    as ``get_config`` resolves a hub id (HF_HUB_OFFLINE keeps it to the cache;
+    a ModelScope id is not looked up on the Hugging Face Hub). None when it
+    cannot be read.
     """
     if not model:
         return []
-    path = os.path.join(model, "config.json")
-    if not os.path.isdir(model):
+    from tokenspeed.runtime.model_loader.object_store import (
+        is_object_store_uri,
+        resolve_checkpoint_metadata_dir,
+    )
+
+    local_dir = resolve_checkpoint_metadata_dir(
+        model,
+        download_dir=download_dir,
+        sync=download,
+    )
+    if local_dir is not None:
+        path = os.path.join(local_dir, "config.json")
+    elif is_object_store_uri(model):
+        return None
+    else:
         import huggingface_hub.constants
         from huggingface_hub import hf_hub_download, try_to_load_from_cache
 
@@ -208,7 +235,17 @@ def _checkpoint_architectures(
 # Checkpoint architectures with decode monokernels (--decode-monokernel). A
 # model adds its architecture here with its monokernel seam.
 DECODE_MONOKERNEL_ARCHITECTURES = (
+    "Inkling2ForConditionalGeneration",
+    "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+)
+# Checkpoint architectures that run --dense-fp8-small-m's FP8 projections.
+DENSE_FP8_SMALL_M_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
+# Target architectures whose MTP drafts take --speculative-draft-lm-head-
+# quantization and --speculative-draft-moe-quantization.
+DRAFT_QUANTIZATION_ARCHITECTURES = (
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",
 )
@@ -248,6 +285,34 @@ def decode_monokernel_refusal(architectures: list[str]) -> str | None:
     return (
         f"--decode-monokernel: no decode monokernel for {architectures or 'this model'} "
         f"(models with one: {', '.join(DECODE_MONOKERNEL_ARCHITECTURES)})"
+    )
+
+
+def draft_quantization_refusal(
+    architectures: list[str], speculative_algorithm: str | None
+) -> str | None:
+    """Why the draft-only quantization options cannot serve a target of
+    ``architectures`` drafting with ``speculative_algorithm``, or None when
+    its MTP draft takes them."""
+    if speculative_algorithm == "MTP" and any(
+        a in DRAFT_QUANTIZATION_ARCHITECTURES for a in architectures
+    ):
+        return None
+    return (
+        f"no quantized draft for {architectures or 'this model'} with "
+        f"--speculative-algorithm {speculative_algorithm} (MTP drafts of: "
+        f"{', '.join(DRAFT_QUANTIZATION_ARCHITECTURES)})"
+    )
+
+
+def dense_fp8_small_m_refusal(architectures: list[str]) -> str | None:
+    """Why ``--dense-fp8-small-m`` cannot serve a checkpoint of
+    ``architectures``, or None when one of them runs its FP8 projections."""
+    if any(a in DENSE_FP8_SMALL_M_ARCHITECTURES for a in architectures):
+        return None
+    return (
+        f"no FP8 projections for {architectures or 'this model'} (models with "
+        f"them: {', '.join(DENSE_FP8_SMALL_M_ARCHITECTURES)})"
     )
 
 
@@ -338,6 +403,13 @@ def validate_context_parallel_roles(
         )
 
 
+# Muse Spark's --owned-attention-output choices.
+OWNED_ATTENTION_OUTPUTS = ("reduce-scatter", "all-to-all")
+# Muse Spark's --prefill-collective-payload choices (the Iris state's
+# MUSE_PAYLOADS; a test checks they match).
+PREFILL_COLLECTIVE_PAYLOADS = ("bf16", "int8-block16")
+
+
 def _require_choice(flag: str, value: str, choices: tuple[str, ...]) -> None:
     """Refuse a launch value outside ``flag``'s closed set of ``choices``.
 
@@ -418,6 +490,7 @@ class ServerArgs:
     tokenizer: str | None = None
     tokenizer_mode: str = "auto"
     load_format: str = "auto"
+    model_loader_extra_config: str | dict | None = None
     trust_remote_code: bool = True
     dtype: str = "auto"
     kv_cache_dtype: str = "auto"
@@ -446,6 +519,10 @@ class ServerArgs:
     # Memory and scheduling
     gpu_memory_utilization: float | None = None
     max_num_seqs: int | None = None
+    # Additional resident requests per attention-DP rank; forwards still use
+    # max_num_seqs. Omission adds one rank-local batch on decode; zero disables
+    # the extra capacity.
+    disaggregation_decode_extra_slots: int | None = None
     max_total_tokens: int | None = None
     chunked_prefill_size: int | None = None
     max_prefill_tokens: int = 8192
@@ -461,6 +538,15 @@ class ServerArgs:
     # Decode rounds owed to the running decodes after each prefill round; 0 is
     # off (docs/design/scheduler.md §3.3).
     prefill_decode_interval: int = 0
+    # The same, owed even while an overdue prompt suspends the interval.
+    prefill_decode_min_interval: int = 0
+    # The most back-to-back prefill rounds an overdue prompt may suspend the
+    # interval for; 0 keeps the unbounded suspension.
+    max_consecutive_prefill_rounds: int = 0
+    # The interval is owed only while at least this many requests are ready
+    # to decode; below it --max-consecutive-prefill-rounds still ends a run of
+    # prefill rounds that hold a decode back. 0 always owes the interval.
+    prefill_interval_min_decoding: int = 0
     enable_short_prefill_first: bool = False
     # The fused engine's prefill-delay gate (docs/design/prefill-delay.md):
     # prefill work is held for a window of decode rounds and then batched, so
@@ -472,6 +558,10 @@ class ServerArgs:
     # Rounds between ANY attempt points: one rank's backlog opens the gate,
     # bounding how long a prefill waits. Must be >= prefill_attempt_interval.
     prefill_any_attempt_interval: int | None = None
+    # One prefill round per window: the round after a prefill round is not
+    # an ALL point while any rank decodes, so a backlog does not drain in
+    # consecutive prefill rounds. Requires prefill_attempt_interval.
+    prefill_single_round: bool = False
     # Opt-in: the prefill forward that spans a long prompt's last prefix-page
     # boundary before its replay tail (normally the final token) also writes
     # the recurrent state there, where hybrid models publish a checkpoint;
@@ -488,6 +578,9 @@ class ServerArgs:
     # ranks, under cache pressure, as if last used this many new requests ago. None
     # is the scheduler's default, 16 times the per-rank batch size.
     checkpoint_retention_requests: int | None = None
+    prefix_cache_evict_policy: str = "lru"
+    prefix_cache_gds_prefill_cost: list[float] | None = None
+    prefix_cache_gds_disk_read_cost: list[float] | None = None
     # Checkpoints within this many later requests of the newest on their
     # branch rank as it does. None is the scheduler's default, 0.
     checkpoint_retention_leaf_distance: int | None = None
@@ -558,7 +651,6 @@ class ServerArgs:
     # "8,11,11,8"). Default None = even split, remainder to the front. Use to
     # lighten the embed (first) and lm_head (last) stages.
     pp_layer_partition: tuple[int, ...] | None = None
-    load_watch_interval: float = 0.02
 
     # Expert parallelism
     ep_size: int = 1
@@ -604,12 +696,38 @@ class ServerArgs:
     enable_kvstore: bool = False
     kvstore_ratio: float = 2.0
     kvstore_size: int = 0
+    kvstore_host_headroom_gib: int = 10
+    kvstore_release_checkpoint_cache: bool = False
     kvstore_io_backend: str = "kernel"
     # When Device prefix-cache pages are copied to Host L2 (--kvstore-write-policy).
     kvstore_write_policy: str = "write_through"
     # Optional L3 storage beneath the compact Host cache.
     kvstore_storage_backend: str | None = None
     kvstore_storage_backend_extra_config: str | None = None
+    # A paged L2 pool shared by every prefill rank, in place of their Host L2
+    # (--shared-l2-config, a JSON object).
+    shared_l2_config: str | None = None
+    # Peer prefix sharing (docs/rfcs/0004-peer-prefix-sharing.md): the port
+    # the node's replica leaders share for external control messages;
+    # None turns it off.
+    peer_prefix_port: int | None = None
+    # The host other replicas and the router reach this replica's endpoint at;
+    # its name is host:port. None takes this host's detected address.
+    peer_prefix_host: str | None = None
+    peer_prefix_answer_timeout_ms: int = 50
+    peer_prefix_min_fetch_tokens: int = 256
+    # Where a peer prefix lands: "device" (the request's admitted Device
+    # pages) or "host" (Host blocks before its admission). Required with
+    # peer sharing; no default.
+    peer_prefix_landing_tier: str | None = None
+    # The Disk tier: the node's local SSD below Host L2
+    # (docs/rfcs/0006-disk-tier.md). One directory per drive; None turns it
+    # off. The I/O backend and the write budget have no default.
+    disk_tier_paths: list[str] | None = None
+    disk_tier_size_gb: float = 0.0
+    disk_tier_io: str | None = None
+    disk_tier_write_mbps: int | None = None
+    disk_tier_config: str | None = None
     # Retraction snapshot pool (pinned Host, per rank) and its slot-state
     # arena rows: a retracted request is suspended with its image and
     # resumed by restore; a victim whose image does not fit is aborted
@@ -618,8 +736,8 @@ class ServerArgs:
     # explicit 0 disables the pool: every capacity block then aborts its
     # victim), else derived at device build -- 0.1 of the Device KV without
     # L2, the tails of ``retraction_snapshot_max_requests`` images with L2
-    # (cache/l2/sizing.py). The request cap derives from --max-num-seqs per
-    # attention-DP rank when 0 (resolve_retraction_snapshot_options).
+    # (cache/l2/sizing.py). When 0, the request cap derives from rank-local
+    # resident capacity, including decode extra slots (resolve_retraction_snapshot_options).
     retraction_snapshot_host_gb: float = 0.0
     retraction_snapshot_ratio: float | None = None
     retraction_snapshot_max_requests: int = 0
@@ -627,6 +745,9 @@ class ServerArgs:
     # Decoding (N > 0) or Prefilling (N < 0) request without capacity
     # pressure, to exercise the suspend/restore path. 0 (off) in serving.
     debug_force_retraction_interval: int = 0
+    # None preserves unlimited debug injection; a supplied cap is positive.
+    # Capacity-triggered retractions do not consume this per-admission budget.
+    debug_force_retraction_max_per_request: int | None = None
 
     # Multi-node distributed serving. ``None`` means "not given by the user",
     # which is what lets the launcher environment fill them in.
@@ -636,11 +757,15 @@ class ServerArgs:
 
     # Hugging Face model config overrides in JSON
     hf_overrides: str = "{}"
+    extra_server_args: dict[str, object] = dataclasses.field(default_factory=dict)
 
     # Kernel backend
     attention_backend: str | None = None
     min_kv_split: int | None = None
     kda_backend: str = "auto"
+    # Records a request keeps per KDA layer between dense-state folds,
+    # including the verify window; None keeps 16. At least the draft tokens.
+    kda_history_capacity: int | None = None
     drafter_attention_backend: str | None = None
     # BLASST skip-softmax sparsity, gluon MHA prefill only (gfx950). 0.0
     # (default) is exact dense attention; see --skip-softmax-threshold help.
@@ -648,11 +773,15 @@ class ServerArgs:
     # Opt-in: large QSA prefill calls over an FP8 KV cache attend a BF16 copy
     # of their pages, reserved from the KV cache budget; see the flag's help.
     enable_qsa_prefill_bf16_scratch: bool = False
+    enable_ple_hot_cache: bool = False
+    # Pack Qwen4-Exp target and draft cache fields into one physical plane.
+    qwen4_exp_flat_kv: bool = True
     sampling_backend: str | None = None
     # Random stream of the non-greedy rows of the FlashInfer sampling backends:
     # "batch" keys flashinfer's Philox stream by the batch row, so a request's
     # draw depends on its co-batch; "per-request" keys it by (request seed,
-    # position) through the Gumbel-max pool kernels. See
+    # position) through the Gumbel-max pool kernels and keys chain verify
+    # coins by the request seed and verify round's first position. See
     # docs/design/numerics.md, sampling.deterministic.
     sampling_stream: str = "batch"
     dp_sampling: bool = False
@@ -692,6 +821,11 @@ class ServerArgs:
     # A directory for each rank's decode monokernel stuck-poll record file
     # (None: the records stay in pinned memory).
     monokernel_stuck_record_dir: str | None = None
+    # A variable-loop Inkling2 checkpoint's loop passes (None: the
+    # checkpoint's num_passes), and whether all passes of a core layer share
+    # one KV cache (False: one per pass, the checkpoint's layout).
+    inkling2_loop_num_passes: int | None = None
+    inkling2_loop_share_cache: bool = False
 
     # Grammar backend. None means the checkpoint default has not been resolved.
     grammar_backend: str | None = None
@@ -715,9 +849,15 @@ class ServerArgs:
     speculative_draft_model_path: str | None = None
     speculative_draft_model_revision: str | None = None
     speculative_draft_model_quantization: str | None = "unquant"
+    # Draft-only quantization of an MTP draft's LM head and routed experts
+    # (docs/configuration/server.md); "none" keeps them as loaded.
+    speculative_draft_lm_head_quantization: str = "none"
+    speculative_draft_moe_quantization: str = "none"
     speculative_num_steps: int = 3
     speculative_eagle_topk: int = 1
     speculative_num_draft_tokens: int | None = None
+    enable_dsv41_adaptive_dspark: bool = False
+    dsv41_dspark_min_batch_size: int = 32
     synthetic_acceptance_length: float | None = None
     # Standard (draft-prob) rejection sampling for the chain drafters: the
     # drafter samples each step from its own distribution q and records it,
@@ -739,6 +879,7 @@ class ServerArgs:
     # [SPEC_REJECT_DRAFT_PROB_THRESHOLD_MIN, SPEC_REJECT_DRAFT_PROB_THRESHOLD_MAX].
     spec_reject_draft_prob_threshold: float = 2.0
     enable_replay_ssm: bool = True
+    enable_deferred_gdn_state: bool = False
     eagle3_layers_to_capture: str | None = None
     # EAGLE-Harness dynamic draft trees for EAGLE4 (see the flags' help).
     speculative_exec_mode: int = -1
@@ -763,6 +904,7 @@ class ServerArgs:
     enable_prefix_caching: bool = True
     disable_kvstore: bool = False
     enforce_eager: bool = False
+    enable_dp_local_cuda_graph: bool = False
     disable_cuda_graph_padding: bool = False
     disable_autotune: bool = False
     enable_startup_requests: bool = False
@@ -780,6 +922,25 @@ class ServerArgs:
     # switches below (resolve_numerics). Each folded switch can still be set
     # individually; the umbrella only ever tightens.
     numerics: str = "auto"
+    # Muse Spark: the payload encoding of the owned-row prefill collectives
+    # (the QKVG all-to-all and the attention and expert reduce-scatters) in
+    # extend forwards. "bf16" transfers the rows as produced. "int8-block16"
+    # transfers INT8 codes with an FP32 scale per 16 elements, decoded to BF16
+    # by the receiver before the collective's arithmetic: 1.25 bytes an
+    # element instead of 2, and a numerics change. Decode and verify forwards
+    # stay BF16.
+    prefill_collective_payload: str = "bf16"
+    # Muse Spark: how owned-row prefill (extend) forwards return attention
+    # outputs to the token owners. "reduce-scatter": every rank projects its
+    # heads of all rows and the partial sums are reduce-scattered.
+    # "all-to-all": each owner receives its rows of every rank's heads and
+    # projects them through the whole output projection, gathered on every
+    # rank after loading (128 MiB a layer, about 7.75 GiB a rank over 62
+    # layers); fewer bytes, a different summation order. Refused where Iris
+    # owned rows do not run.
+    owned_attention_output: str = "reduce-scatter"
+    # Muse Spark's dense FP8 projections on gfx950 (docs/configuration/server.md).
+    dense_fp8_small_m: str = "none"
     # Trainer-operation-order switches (docs/design/numerics.md,
     # alignment.trainer). Each keeps the engine's own form by default and is
     # folded to the trainer's form by --numerics rl-bitwise.
@@ -832,6 +993,9 @@ class ServerArgs:
     # Dev: permit the reload_forward control call; nothing reloads until it arrives.
     allow_reload_forward: bool = False
     weight_memory_policy: Literal["cpu_backup", "discard"] | None = None
+    acl_graph_memory_policy: Literal["discard", "cpu_backup"] = dataclasses.field(
+        default="discard", kw_only=True
+    )
     disable_cudagraph_memory_reserve: bool = False
     mla_disable_ragged: bool = False
 
@@ -848,6 +1012,7 @@ class ServerArgs:
     # scratch is allocated before graph capture, so larger forwards fall
     # back to the generic all-to-all instead of growing it at runtime.
     head_tp_exchange_max_rows: int = 256
+    ple_table_layout: str = "global_sharded"
     lm_head_tp_size: int | None = None
     tp_batch_invariant: Literal["none", "attn", "attn+dense"] = "none"
     dense_tp_size: int | None = None
@@ -863,11 +1028,12 @@ class ServerArgs:
     # For PD/EPD disaggregation: "null", "prefill", "decode", or "encode" (vision-tower-only).
     enable_external_encoder: bool = False
     disaggregation_mode: str = "null"
+    # Prefill role only; None resolves to "early" there (resolve_disaggregation).
+    disaggregation_decode_allocation_policy: str | None = None
     disaggregation_bootstrap_port: int = 8998
     disaggregation_transfer_backend: str = "mooncake"
     disaggregation_ib_device: str | None = None
     disaggregation_layerwise_interval: int = 1
-    pdlb_url: str | None = None
 
     # For communication + norm fusion
     comm_fusion_max_num_tokens: int = 2048
@@ -876,6 +1042,18 @@ class ServerArgs:
     enable_expert_parallel: bool = False
 
     # Resolved in __post_init__; not options.
+    _extra_server_args_ready: bool = dataclasses.field(
+        default=False, init=False, repr=False, compare=False
+    )
+    _extra_server_args_cache: dict = dataclasses.field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    def __getstate__(self):
+        # A worker reconstructs its shared plugin arguments from plain launch
+        # values. Do not pickle plugin classes or another process's cache.
+        return {**self.__dict__, "_extra_server_args_cache": {}}
+
     _grammar_backend_unset: bool = dataclasses.field(
         default=False, init=False, repr=False
     )
@@ -902,7 +1080,48 @@ class ServerArgs:
             return 0
         return _SPEC_OVERSHOOT_SPANS * int(self.speculative_num_draft_tokens)
 
+    def validate_prefix_cache_eviction(self) -> None:
+        if self.prefix_cache_evict_policy not in ("lru", "gds"):
+            raise ValueError("prefix-cache-evict-policy must be lru or gds")
+        cost = self.prefix_cache_gds_prefill_cost
+        disk_cost = self.prefix_cache_gds_disk_read_cost
+        if disk_cost is not None:
+            if self.prefix_cache_evict_policy != "gds" or self.disk_tier_paths is None:
+                raise ValueError(
+                    "prefix-cache-gds-disk-read-cost requires gds with a Disk tier"
+                )
+            if (
+                len(disk_cost) != 2
+                or not all(math.isfinite(v) for v in disk_cost)
+                or disk_cost[0] < 0
+                or disk_cost[1] <= 0
+            ):
+                raise ValueError("GDS Disk read cost requires finite A >= 0 and B > 0")
+        elif (
+            self.prefix_cache_evict_policy == "gds" and self.disk_tier_paths is not None
+        ):
+            raise ValueError(
+                "GDS with Disk requires explicit --prefix-cache-gds-disk-read-cost A B"
+            )
+        if self.prefix_cache_evict_policy == "lru":
+            if cost is not None:
+                raise ValueError(
+                    "prefix-cache-gds-prefill-cost requires the gds policy"
+                )
+            return
+        if not self.enable_prefix_caching:
+            raise ValueError("gds requires prefix caching")
+        if cost is None or len(cost) != 2:
+            raise ValueError(
+                "gds requires explicit --prefix-cache-gds-prefill-cost D E"
+            )
+        d, e = cost
+        if not math.isfinite(d) or d <= 0 or not math.isfinite(e) or e < 0:
+            raise ValueError("GDS prefill cost requires finite D > 0 and E >= 0")
+
     def __post_init__(self):
+        self.validate_prefix_cache_eviction()
+        self.validate_decode_extra_slots()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
         self.resolve_basic_defaults()
@@ -913,11 +1132,133 @@ class ServerArgs:
         self.resolve_kernel_backends()
         self.resolve_cache()
         self.resolve_speculative_decoding()
+        if self.enable_memory_saver and self.device == "npu":
+            from tokenspeed.runtime.utils.ascend_memory_saver_state import (
+                validate_memory_saver_scope,
+            )
+
+            validate_memory_saver_scope(
+                has_draft_weights=self.speculative_draft_model_path is not None,
+                weight_policy=self.weight_memory_policy,
+                draft_policy=self.model_update_draft_weights,
+            )
         self.resolve_communication()
         self.resolve_numerics()
         self.resolve_disaggregation()
         self.validate_output_cumulative_probs()
+        self.validate_dp_local_cuda_graph()
+        self.validate_dsv41_adaptive_dspark()
         self.validate()
+        self._extra_server_args_ready = True
+
+    def validate_dp_local_cuda_graph(self):
+        if not self.enable_dp_local_cuda_graph:
+            return
+        if self.disaggregation_mode in ("prefill", "encode"):
+            raise ValueError("DP-local CUDA graphs require a decode-capable worker")
+        if self.enforce_eager:
+            raise ValueError("DP-local CUDA graphs require CUDA graphs")
+        if self.speculative_algorithm != "DSPARK":
+            raise ValueError("DP-local CUDA graphs currently require DSPARK")
+        mega_moe_backends = ("mega_moe", "deep_gemm_mega_moe")
+        if (
+            self.moe_backend not in mega_moe_backends
+            or (self.draft_moe_backend or self.moe_backend) not in mega_moe_backends
+        ):
+            raise ValueError(
+                "DP-local CUDA graphs require MegaMoE for both target and draft"
+            )
+        if (
+            self.mapping.attn.tp_size != 1
+            or self.mapping.dense.tp_size != 1
+            or self.mapping.moe.tp_size != 1
+            or self.mapping.lm_head.tp_size != 1
+            or self.mapping.attn.has_head_tp
+            or self.pipeline_parallel_size != 1
+            or self.kv_parallel_size != 1
+            or self.decode_context_parallel_size != 1
+            or self.query_context_parallel_size != 1
+            or self.dp_sampling
+        ):
+            raise ValueError(
+                "DP-local CUDA graphs require attention/dense/MoE/LM-head TP1, "
+                "no head TP, PP1/KVP1/DCP1/QCP1 and no DP sampling"
+            )
+        if self.sampling_backend != "greedy" and not self.enable_dsv41_adaptive_dspark:
+            raise ValueError(
+                "DP-local CUDA graphs require greedy sampling "
+                "or adaptive DSpark sampling"
+            )
+
+    def validate_dsv41_adaptive_dspark(self):
+        if (
+            type(self.dsv41_dspark_min_batch_size) is not int
+            or self.dsv41_dspark_min_batch_size < 1
+        ):
+            raise ValueError("DSpark minimum batch size must be a positive integer")
+        if not self.enable_dsv41_adaptive_dspark:
+            return
+        if self.enforce_eager:
+            raise ValueError("adaptive DSpark requires CUDA graphs")
+        if self.synthetic_acceptance_length is not None:
+            raise ValueError("adaptive DSpark requires real acceptance")
+        from tokenspeed.runtime.utils.env import envs
+
+        if self.speculative_algorithm != "DSPARK" or self.sampling_backend not in (
+            "greedy",
+            "flashinfer",
+        ):
+            raise ValueError(
+                "V4.1 adaptive verification requires DSPARK and greedy "
+                "or flashinfer sampling"
+            )
+        if self.sampling_backend == "flashinfer" and (
+            not self.enable_speculative_sampling
+            or self.sampling_stream != "per-request"
+            or self.mapping.attn.tp_size != 1
+            or self.speculative_rejection_sample_method != "standard"
+        ):
+            raise ValueError(
+                "sampled adaptive DSpark requires --enable-speculative-sampling, "
+                "--sampling-stream per-request, standard rejection sampling "
+                "and attention TP1"
+            )
+        if not self.disable_prefill_graph:
+            raise ValueError(
+                "V4.1 adaptive verification requires --disable-prefill-graph"
+            )
+        if (
+            self.kv_parallel_size != 1
+            or self.decode_context_parallel_size != 1
+            or self.query_context_parallel_size != 1
+            or self.pipeline_parallel_size != 1
+            or self.dp_sampling
+        ):
+            raise ValueError(
+                "V4.1 adaptive verification requires QCP1/KVP1/DCP1 and PP1"
+            )
+        if (
+            self.mapping.attn.has_head_tp
+            or self.mapping.lm_head.tp_size != self.mapping.attn.tp_size
+        ):
+            raise ValueError(
+                "adaptive DSpark requires head and vocabulary groups to follow attention TP"
+            )
+        if self.enable_output_cumulative_probs:
+            raise ValueError(
+                "V4.1 adaptive verification does not support "
+                "--enable-output-cumulative-probs"
+            )
+        if (
+            (self.enable_speculative_sampling and self.sampling_backend == "greedy")
+            or self.speculative_draft_tree
+            or envs.TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN.get()
+            or self.disable_sampling_tp_sync
+        ):
+            raise ValueError(
+                "V4.1 adaptive verification requires chain sampling "
+                "and TP synchronization"
+            )
 
     def validate_output_cumulative_probs(self):
         from tokenspeed.runtime.utils.env import envs
@@ -985,11 +1326,44 @@ class ServerArgs:
         network, ``_beam_checkpoint`` is None for a hub id the cache does not
         hold yet; engine setup calls this again with ``download``.
         """
-        architectures = _checkpoint_architectures(self.model, self.revision, download)
+        architectures = _checkpoint_architectures(
+            self.model,
+            self.revision,
+            download,
+            download_dir=self.download_dir,
+        )
+        if (
+            (
+                self.owned_attention_output != "reduce-scatter"
+                or self.prefill_collective_payload != "bf16"
+            )
+            and architectures is not None
+            and "MuseSparkForConditionalGeneration" not in architectures
+        ):
+            raise ValueError(
+                "--prefill-collective-payload and --owned-attention-output apply "
+                "to Muse Spark's owned-row prefill only; this checkpoint is "
+                f"{architectures}"
+            )
         if self.decode_monokernel and architectures is not None:
             refusal = decode_monokernel_refusal(architectures)
             if refusal is not None:
                 raise ValueError(refusal)
+        if architectures is not None:
+            for flag, value in self._draft_quantization_options():
+                if value == "none":
+                    continue
+                refusal = draft_quantization_refusal(
+                    architectures, self.speculative_algorithm
+                )
+                if refusal is not None:
+                    raise ValueError(f"{flag} {value}: {refusal}")
+        if self.dense_fp8_small_m != "none" and architectures is not None:
+            refusal = dense_fp8_small_m_refusal(architectures)
+            if refusal is not None:
+                raise ValueError(
+                    f"--dense-fp8-small-m {self.dense_fp8_small_m}: {refusal}"
+                )
         self._beam_checkpoint = (
             None if architectures is None else "BeamForCausalLM" in architectures
         )
@@ -1188,6 +1562,13 @@ class ServerArgs:
             else:
                 self.max_num_seqs = 160
 
+        if self.disaggregation_decode_extra_slots is None:
+            self.disaggregation_decode_extra_slots = (
+                self.max_num_seqs // self.mapping.attn.dp_size
+                if self.disaggregation_mode == "decode"
+                else 0
+            )
+
     def resolve_kernel_backends(self):
         _require_choice(
             "--dense-gemm-backend",
@@ -1216,15 +1597,7 @@ class ServerArgs:
         ):
             _require_choice(flag, value, choices)
         if self.sampling_backend is None:
-            # ``flashinfer`` is the only built-in backend that respects per-request
-            # ``temperature`` / ``top_p`` / ``top_k``. ``greedy`` is argmax-only
-            # (see ``GreedySamplingBackend.sample``: *"sampling_info is ignored
-            # for single-step (always argmax)"*) — fast for hand-tuned greedy
-            # decoding but silently wrong for any serving deployment where
-            # requests carry sampling params, since the model collapses into
-            # repetition-mode loops within a few hundred steps. Default to the
-            # sampling-respecting backend on NVIDIA and Ascend; users can
-            # still opt into greedy explicitly via ``--sampling-backend greedy``.
+            # Choose the platform sampler that respects request-level parameters.
             if current_platform().is_nvidia:
                 self.sampling_backend = "flashinfer"
             elif current_platform().is_npu:
@@ -1374,19 +1747,29 @@ class ServerArgs:
         )
 
         if self.moe_weight_sharing_size is not None:
-            if self.load_format not in ("auto", "safetensors"):
+            allowed_load_formats = (
+                ("auto", "safetensors", "dummy")
+                if self.device == "npu"
+                else ("auto", "safetensors")
+            )
+            if self.load_format not in allowed_load_formats:
                 raise ValueError(
-                    "Peer expert weights require auto or safetensors checkpoint loading"
+                    "Peer expert weights require auto, safetensors, or dummy loading on NPU"
+                    if self.device == "npu"
+                    else "Peer expert weights require auto or safetensors checkpoint loading"
                 )
-            if self.enable_memory_saver:
-                raise ValueError("Peer expert weights do not support memory saver")
-            if self.disaggregation_mode != "prefill":
+            if self.enable_memory_saver and self.device != "npu":
+                raise ValueError(
+                    "Peer expert weights memory saver is currently supported on NPU only"
+                )
+            if self.device == "npu":
+                if self.disaggregation_mode not in ("prefill", "decode", "null"):
+                    raise ValueError(
+                        "Peer expert weights require prefill, decode, or aggregated serving"
+                    )
+            elif self.disaggregation_mode != "prefill":
                 raise ValueError(
                     "Peer expert weights currently require a prefill instance"
-                )
-            if self.prefill_graph_max_tokens != 0 or not self.enforce_eager:
-                raise ValueError(
-                    "Peer expert weights require --prefill-graph-max-tokens 0 and --enforce-eager"
                 )
             if self.mapping.requires_forward_coordination:
                 raise ValueError(
@@ -1583,6 +1966,21 @@ class ServerArgs:
         return self.disaggregation_mode not in ("prefill", "encode")
 
     @property
+    def has_host_tier(self) -> bool:
+        """Whether this engine's scheduler has a Host tier: the local Host L2,
+        or a shared L2 pool in its place."""
+        return self.enable_kvstore or self.shared_l2_config is not None
+
+    @property
+    def checkpoint_config(self) -> CheckpointConfig:
+        """Derive checkpoint rules without depending on startup phase ordering."""
+        return CheckpointConfig.resolve(
+            in_forward=self.enable_state_checkpoint_in_forward,
+            role=self.disaggregation_mode,
+            eviction_policy=self.prefix_cache_evict_policy,
+        )
+
+    @property
     def writes_state_checkpoints_in_forward(self) -> bool:
         """Whether this engine's prefill forwards write in-forward State checkpoints.
 
@@ -1591,10 +1989,7 @@ class ServerArgs:
         checkpoints and demotes superseded in-forward checkpoints; a decode
         server publishes the former as ever.
         """
-        return (
-            self.enable_state_checkpoint_in_forward
-            and self.disaggregation_mode != "decode"
-        )
+        return self.checkpoint_config.production.in_forward
 
     @property
     def drops_short_prompt_end_checkpoints(self) -> bool:
@@ -1603,10 +1998,7 @@ class ServerArgs:
         A prefill server does where it writes in-forward checkpoints; no other
         role does (a fused server keeps its short prompt ends).
         """
-        return (
-            self.writes_state_checkpoints_in_forward
-            and self.disaggregation_mode == "prefill"
-        )
+        return self.checkpoint_config.publication.drop_short_prompt_end
 
     @property
     def scheduler_prefill_chunk_yield_tokens(self) -> int:
@@ -1639,12 +2031,28 @@ class ServerArgs:
         a fraction of this rank's Device KV capacity, an explicit 0 disabling
         it; neither given means the device builder derives the size
         (``cache/l2/sizing.py``). ``--retraction-snapshot-max-requests`` 0
-        derives to the rank's running requests (``--max-num-seqs`` over the
-        attention-DP ranks), the most that can ever need an image at once.
+        derives to rank-local resident capacity C: max-num-seqs over the
+        attention-DP ranks plus decode extra slots. Explicit positive caps
+        are preserved; snapshot request rows and Host memory are separate limits.
         The prefill and encode roles never retract: their knobs are resolved
         to no pool here with a log, as the KVStore's are off on the encode
         role.
         """
+        forced_cap = self.debug_force_retraction_max_per_request
+        if forced_cap is not None:
+            if type(forced_cap) is not int or not 1 <= forced_cap <= 2**31 - 1:
+                raise ValueError(
+                    "--debug-force-retraction-max-per-request must be an integer in [1, INT32_MAX]"
+                )
+            if self.debug_force_retraction_interval == 0:
+                raise ValueError(
+                    "--debug-force-retraction-max-per-request requires a nonzero "
+                    "--debug-force-retraction-interval"
+                )
+            if not self.retracting_role:
+                raise ValueError(
+                    "--debug-force-retraction-max-per-request requires a role that can retract"
+                )
         host_gb = self.retraction_snapshot_host_gb
         ratio = self.retraction_snapshot_ratio
         max_requests = self.retraction_snapshot_max_requests
@@ -1669,6 +2077,22 @@ class ServerArgs:
                 )
             # Reuse the scheduler's no-pool capacity abort path. Host history
             # and fixed hot partitions follow the ordinary request ownership.
+            self.retraction_snapshot_host_gb = 0.0
+            self.retraction_snapshot_ratio = 0.0
+            self.retraction_snapshot_max_requests = 0
+            return
+        if self.shared_l2_config is not None and self.retracting_role:
+            # A retraction image's Host part would go to the pool's proxy
+            # tier, which holds no bytes.
+            forced = self.debug_force_retraction_interval != 0
+            if host_gb > 0 or ratio not in (None, 0) or max_requests > 0 or forced:
+                raise ValueError(
+                    "a rank with --shared-l2-config does not retract; remove the "
+                    "--retraction-snapshot-host-gb, --retraction-snapshot-ratio, "
+                    "--retraction-snapshot-max-requests and "
+                    "--debug-force-retraction-interval overrides (a ratio of 0 is "
+                    "allowed)."
+                )
             self.retraction_snapshot_host_gb = 0.0
             self.retraction_snapshot_ratio = 0.0
             self.retraction_snapshot_max_requests = 0
@@ -1700,22 +2124,30 @@ class ServerArgs:
                 )
             return
         if max_requests == 0:
-            # The cap is max_num_seqs per attention-DP rank: __post_init__
-            # resolves both before the cache.
-            if self.mapping is None or self.max_num_seqs is None:
+            # Extra slots are already rank-local; only the execution limit
+            # is divided by attention DP. __post_init__ resolves both first.
+            if (
+                self.mapping is None
+                or self.max_num_seqs is None
+                or self.disaggregation_decode_extra_slots is None
+            ):
                 raise ValueError(
                     "resolve_parallelism() and resolve_memory_and_scheduling() must "
                     "run before resolve_cache(): the derived "
-                    "--retraction-snapshot-max-requests is max_num_seqs per "
-                    "attention-DP rank"
+                    "--retraction-snapshot-max-requests uses rank-local "
+                    "execution capacity plus resolved decode extra slots"
                 )
             dp_size = max(self.mapping.attn.dp_size, 1)
-            self.retraction_snapshot_max_requests = self.max_num_seqs // dp_size
+            self.retraction_snapshot_max_requests = (
+                self.max_num_seqs // dp_size + self.disaggregation_decode_extra_slots
+            )
             if self.retraction_snapshot_max_requests == 0:
                 raise ValueError(
                     "the retraction snapshot pool derives its request cap from "
                     f"--max-num-seqs ({self.max_num_seqs}) per attention-DP rank "
-                    f"({dp_size}), which is 0 here; raise --max-num-seqs to at "
+                    f"({dp_size}) plus --disaggregation-decode-extra-slots "
+                    f"({self.disaggregation_decode_extra_slots}), which is 0 here; "
+                    "raise --max-num-seqs to at "
                     "least the attention-DP size or pass "
                     "--retraction-snapshot-max-requests"
                 )
@@ -1922,8 +2354,9 @@ class ServerArgs:
             )
 
         # Block verification, and synthetic rejection over sampled drafts, run
-        # the sampled-chain verify on the flashinfer backend; greedy and sonic
-        # force the synthetic length over their own verify.
+        # the sampled-chain verify on the flashinfer backend (block also on
+        # triton); greedy and sonic force the synthetic length over their own
+        # verify.
         sampled_chain_verify = self.speculative_rejection_sample_method == "block" or (
             self.speculative_rejection_sample_method == "synthetic"
             and self.sampling_backend not in ("greedy", "sonic")
@@ -1933,7 +2366,10 @@ class ServerArgs:
                 not self.enable_speculative_sampling
                 or self.speculative_algorithm not in BLOCK_REJECTION_ALGORITHMS
                 or self.speculative_eagle_topk != 1
-                or self.sampling_backend != "flashinfer"
+                or not (
+                    self.sampling_backend == "flashinfer"
+                    or self._block_verifies_on_triton
+                )
                 or self.dp_sampling
                 or self.mapping.has_attn_dp
                 or self.pipeline_parallel_size != 1
@@ -1944,8 +2380,9 @@ class ServerArgs:
                     f"{self.speculative_rejection_sample_method} with sampled drafts "
                     "requires a DSPARK or EAGLE3 chain "
                     "(--speculative-eagle-topk 1), --enable-speculative-sampling, "
-                    "the flashinfer sampling backend, and aggregate TP without attention DP, "
-                    "DP sampling, pipeline parallelism, or PD disaggregation"
+                    "the flashinfer sampling backend (or triton for block), and "
+                    "aggregate TP without attention DP, DP sampling, pipeline "
+                    "parallelism, or PD disaggregation"
                 )
             if self.speculative_rejection_sample_method == "synthetic":
                 # vLLM's draft_sample_method=probabilistic with
@@ -1959,6 +2396,14 @@ class ServerArgs:
                 )
         if self.enable_speculative_sampling:
             self._validate_speculative_sampling()
+
+    @property
+    def _block_verifies_on_triton(self) -> bool:
+        """Block verification on the triton backend, which reads the dense q."""
+        return (
+            self.speculative_rejection_sample_method == "block"
+            and self.sampling_backend == "triton"
+        )
 
     @property
     def eagle_harness(self) -> bool:
@@ -2024,15 +2469,15 @@ class ServerArgs:
 
         The accept test needs a proposal drawn from the recorded draft
         distribution q, so the drafter must propose one token per step from
-        its own logits (the Eagle family and the multi-depth MTP drafter) and
-        the verifier must be a backend that runs the draft-prob chain kernel:
-        ``greedy`` verifies by exact match and ``triton`` by a target-sampled
-        exact match, so a dense q never enters either. The one block drafter
-        served is DFLASH with the DFlash2 candidate selector: its walk samples
-        each step from the selector's q over its top-K candidates, which only
-        the ``triton`` backend verifies (sparse q); base DFLASH without the
-        selector is refused when the drafter binds the verifier, since only
-        the loaded checkpoint tells the two apart. The prefill role of a
+        its own logits (the Eagle family, the multi-depth MTP drafter, and
+        DSpark's Markov steps) and the verifier must be a backend that runs
+        the draft-prob chain kernel:
+        ``greedy`` verifies by exact match, so a dense q never enters it, and
+        ``triton`` by a target-sampled exact match unless it runs block
+        verification, which reads the dense q. DFLASH is admitted with either
+        ``triton`` (a DFlash2 draft's sparse q) or a draft-prob backend (a base
+        draft's dense q); only the loaded checkpoint says which, so the drafter
+        refuses the wrong pairing when it binds the verifier. The prefill role of a
         disaggregated deployment never verifies a chain of its own and its
         drafted candidates ship to the decode node without q, so there the
         flag would only allocate the per-slot distribution buffer; it is
@@ -2052,29 +2497,7 @@ class ServerArgs:
         if self.speculative_algorithm is None:
             raise ValueError(
                 "--enable-speculative-sampling needs speculative decoding: pass "
-                "--speculative-algorithm EAGLE3 or MTP, or DFLASH with a DFlash2 "
-                "draft and --sampling-backend triton"
-            )
-        # DFLASH samples its walk only with the DFlash2 candidate selector
-        # (the verifier is checked below); DSpark samples its Markov steps only
-        # for block verification or for synthetic rejection over sampled drafts.
-        if self.speculative_algorithm in BLOCK_SPEC_ALGORITHMS and not (
-            self.speculative_algorithm == "DFLASH"
-            or (
-                self.speculative_algorithm == "DSPARK"
-                and self.speculative_rejection_sample_method in ("block", "synthetic")
-            )
-        ):
-            raise ValueError(
-                "--enable-speculative-sampling needs a chain drafter that samples "
-                "one token per step from its own distribution; "
-                f"{self.speculative_algorithm} proposes a whole block greedily"
-                + (
-                    "; pass --speculative-rejection-sample-method block (or "
-                    "synthetic) for sampled DSPARK drafting"
-                    if self.speculative_algorithm == "DSPARK"
-                    else ""
-                )
+                "--speculative-algorithm EAGLE3, MTP, DSPARK, or DFLASH"
             )
         # EAGLE-Harness samples its trees (validate_eagle_harness_args).
         if self.speculative_eagle_topk != 1 and not self.eagle_harness:
@@ -2083,21 +2506,28 @@ class ServerArgs:
                 f"{self.speculative_eagle_topk=}"
             )
         if self.speculative_algorithm == "DFLASH":
-            if self.sampling_backend != DFLASH_SPECULATIVE_SAMPLING_BACKEND:
+            if (
+                self.sampling_backend != DFLASH_SPECULATIVE_SAMPLING_BACKEND
+                and self.sampling_backend not in SPECULATIVE_SAMPLING_BACKENDS
+            ):
                 raise ValueError(
-                    "--enable-speculative-sampling with DFLASH needs --sampling-backend "
-                    f"{DFLASH_SPECULATIVE_SAMPLING_BACKEND}, the one verifier that reads "
-                    "the DFlash2 selector's sparse draft distribution; got "
-                    f"--sampling-backend {self.sampling_backend}"
+                    "--enable-speculative-sampling with DFLASH needs "
+                    f"--sampling-backend {DFLASH_SPECULATIVE_SAMPLING_BACKEND} "
+                    f"(DFlash2) or one of {sorted(SPECULATIVE_SAMPLING_BACKENDS)} "
+                    f"(base draft); got --sampling-backend {self.sampling_backend}"
                 )
-        elif self.sampling_backend not in SPECULATIVE_SAMPLING_BACKENDS:
+        elif (
+            self.sampling_backend not in SPECULATIVE_SAMPLING_BACKENDS
+            and not self._block_verifies_on_triton
+        ):
             if self.sampling_backend == "greedy":
                 why = "verifies by exact match, so the draft distribution never enters"
             elif self.sampling_backend in ("triton", "triton_full"):
                 why = (
                     "verifies by target-sampled exact match and has no dense "
                     "draft-prob rejection kernel (triton reads only the DFlash2 "
-                    "selector's sparse q, under DFLASH)"
+                    "selector's sparse q, under DFLASH, and the dense q under "
+                    "--speculative-rejection-sample-method block)"
                 )
             else:
                 why = "has no draft-prob rejection kernel"
@@ -2181,8 +2611,82 @@ class ServerArgs:
         from tokenspeed.runtime.plugins import ensure_loaded
 
         ensure_loaded()
+        from tokenspeed.runtime.plugins.server_args import validate_extra_server_args
+
+        validate_extra_server_args(self)
         _require_choice("--numerics", self.numerics, NUMERICS_ENVELOPES)
+        _require_choice(
+            "--owned-attention-output",
+            self.owned_attention_output,
+            OWNED_ATTENTION_OUTPUTS,
+        )
+        if (
+            self.numerics == "rl-bitwise"
+            and self.owned_attention_output != "reduce-scatter"
+        ):
+            # It moves the attention output's sum to another order; the
+            # envelope promises the trainer's bits.
+            raise ValueError(
+                "--owned-attention-output all-to-all changes prefill numerics; "
+                "--numerics rl-bitwise needs reduce-scatter"
+            )
+        _require_choice(
+            "--prefill-collective-payload",
+            self.prefill_collective_payload,
+            PREFILL_COLLECTIVE_PAYLOADS,
+        )
+        if self.numerics == "rl-bitwise" and self.prefill_collective_payload != "bf16":
+            # The envelope promises the trainer's bits; the INT8 payload rounds
+            # every prefill collective's inputs.
+            raise ValueError(
+                "--prefill-collective-payload int8-block16 changes prefill "
+                "numerics; --numerics rl-bitwise needs bf16"
+            )
         resolve_numerics_envelope(self)
+        _require_choice(
+            "--speculative-draft-lm-head-quantization",
+            self.speculative_draft_lm_head_quantization,
+            ("none", "fp8_weight_only"),
+        )
+        _require_choice(
+            "--speculative-draft-moe-quantization",
+            self.speculative_draft_moe_quantization,
+            ("none", "mxfp4"),
+        )
+        for flag, value in self._draft_quantization_options():
+            if value != "none" and self.numerics in BITWISE_ENVELOPES:
+                # The batch-invariant logits path plans the dense head only,
+                # and the draft GEMV's summation order follows its row count.
+                raise ValueError(
+                    f"{flag} {value} is not batch-invariant: it cannot run "
+                    f"under --numerics {self.numerics}"
+                )
+        if self.speculative_draft_moe_quantization != "none" and self.decode_monokernel:
+            # The monokernel reads MXFP4 routed experts only next to an MXFP4
+            # shared expert, and the draft's shared expert stays BF16.
+            raise ValueError(
+                f"--speculative-draft-moe-quantization "
+                f"{self.speculative_draft_moe_quantization} cannot run with "
+                "--decode-monokernel: the draft layer's monokernel reads MXFP4 "
+                "routed experts only with an MXFP4 shared expert"
+            )
+        _require_choice(
+            "--dense-fp8-small-m",
+            self.dense_fp8_small_m,
+            ("none", "qkv"),
+        )
+        if self.dense_fp8_small_m != "none" and (
+            self.numerics in BITWISE_ENVELOPES or self.batch_invariant_collectives
+        ):
+            # Only batches inside the FP8 row windows project in FP8; other
+            # batches stay BF16, so a row's bits depend on the batch's row count.
+            # Run-to-run determinism (--force-deterministic-rsag) still holds
+            # and is not refused.
+            raise ValueError(
+                f"--dense-fp8-small-m {self.dense_fp8_small_m} is not "
+                f"batch-invariant: it cannot run under --numerics {self.numerics} "
+                f"or --batch-invariant-collectives"
+            )
         if self.batch_invariant_collectives:
             # The fused all-reduce+norm sums off the fold; some layers fuse by token count alone.
             self.enable_allreduce_fusion = False
@@ -2233,16 +2737,17 @@ class ServerArgs:
         self.moe_cutlass_fused_finalize = False
         # MoE keeps auto or the user's provider restriction. The expert
         # plan checks the batch_invariant feature against actual layer geometry.
-        # Sampling: greedy rows must break exact logit ties canonically, and
-        # sampled rows must draw from a stream the co-batch cannot move.
-        if self.sampling_backend not in RL_BITWISE_SAMPLING_BACKENDS:
-            raise ValueError(
-                f"--numerics {self.numerics} needs a sampling backend with "
-                "canonical greedy tie-breaking "
-                f"({sorted(RL_BITWISE_SAMPLING_BACKENDS)}); --sampling-backend "
-                f"{self.sampling_backend} resolves exact ties in reduction order"
-            )
-        self.sampling_stream = "per-request"
+        # The NPU alignment contract compares model logits for the same history.
+        # Serving keeps its configured sampler and random stream.
+        if self.device != "npu":
+            if self.sampling_backend not in RL_BITWISE_SAMPLING_BACKENDS:
+                raise ValueError(
+                    f"--numerics {self.numerics} needs a sampling backend with "
+                    "canonical greedy tie-breaking "
+                    f"({sorted(RL_BITWISE_SAMPLING_BACKENDS)}); --sampling-backend "
+                    f"{self.sampling_backend} resolves exact ties in reduction order"
+                )
+            self.sampling_stream = "per-request"
         # Keep the trainer's selection order. The envelope still requires
         # batch-invariant top-k and attention leaves.
         self.dsa_slot_order = "selection"
@@ -2367,6 +2872,47 @@ class ServerArgs:
             raise ValueError(
                 "--enable-external-encoder requires aggregated or prefill serving"
             )
+        # Only the prefill role has a decode allocation policy. Omitted, it is
+        # early: a prompt waits for its Decode destination before it is
+        # admitted, as every prefill server did before the flag existed.
+        if self.disaggregation_mode == "prefill":
+            if self.disaggregation_decode_allocation_policy is None:
+                self.disaggregation_decode_allocation_policy = "early"
+            _require_choice(
+                "--disaggregation-decode-allocation-policy",
+                self.disaggregation_decode_allocation_policy,
+                ("early", "deferred"),
+            )
+        elif self.disaggregation_decode_allocation_policy is not None:
+            raise ValueError(
+                "--disaggregation-decode-allocation-policy requires "
+                "--disaggregation-mode prefill"
+            )
+        if self.disaggregation_decode_allocation_policy == "deferred":
+            # Experimental: one attention rank per prompt, no external
+            # encoder, and the KV sent from the computed prompt rather than
+            # streamed during its forward. Refused, never rewritten; a
+            # multimodal model is refused by the rank, which reads the model
+            # (HostBootstrap).
+            unsupported = [
+                setting
+                for setting, refused in (
+                    ("attention TP > 1", self.mapping.attn.tp_size > 1),
+                    ("--kv-parallel-size > 1", self.mapping.attn.kvp_size > 1),
+                    ("--pipeline-parallel-size > 1", self.mapping.has_pp),
+                    ("--enable-external-encoder", self.enable_external_encoder),
+                    (
+                        "--disaggregation-layerwise-interval other than 0",
+                        self.disaggregation_layerwise_interval != 0,
+                    ),
+                )
+                if refused
+            ]
+            if unsupported:
+                raise ValueError(
+                    "--disaggregation-decode-allocation-policy deferred does "
+                    f"not support {', '.join(unsupported)}"
+                )
         # PD disaggregation. The prefill role keeps the ordinary graph flags:
         # it never runs a decode step, so the decode graph has nothing to
         # capture (ModelExecutorConfig.prefill_only), while its extend
@@ -2407,20 +2953,135 @@ class ServerArgs:
     def validate_startup_requests(self):
         if not self.enable_startup_requests:
             return
-        # A disaggregated node's requests need a peer node, and dropping the
-        # startup prefixes would delete an L3 store's shared namespace.
+        # A disaggregated node's requests need a peer node, dropping the
+        # startup prefixes would delete an L3 store's shared namespace, and it
+        # would leave them in a shared L2 pool.
         if self.disaggregation_mode != "null":
             raise ValueError(
-                "--enable-startup-requests is not supported with "
-                "--disaggregation-mode"
+                "--enable-startup-requests is not supported with --disaggregation-mode"
             )
         if self.kvstore_storage_backend is not None:
             raise ValueError(
                 "--enable-startup-requests is not supported with "
                 "--kvstore-storage-backend"
             )
+        if self.shared_l2_config is not None:
+            raise ValueError(
+                "--enable-startup-requests is not supported with --shared-l2-config"
+            )
+
+    def validate_peer_prefix_options(self):
+        """``--peer-prefix-port`` and its settings: what peer prefix sharing
+        runs with (``docs/rfcs/0004-peer-prefix-sharing.md``)."""
+        if self.peer_prefix_port is None:
+            if self.peer_prefix_landing_tier is not None:
+                raise ValueError(
+                    "--peer-prefix-landing-tier requires --peer-prefix-port"
+                )
+            return
+        _require_choice(
+            "--peer-prefix-landing-tier",
+            self.peer_prefix_landing_tier,
+            ("device", "host"),
+        )
+        unsupported = [
+            setting
+            for setting, refused in (
+                (
+                    "--disable-kvstore (device-only peer sharing requires decode "
+                    "TP1/KVP1 with --peer-prefix-landing-tier device)",
+                    not self.enable_kvstore
+                    # Match the Decode transfer-contract topology in build_device_side.
+                    and not (
+                        self.disaggregation_mode == "decode"
+                        and self.peer_prefix_landing_tier == "device"
+                        and self.mapping.attn.tp_size == 1
+                        and self.mapping.attn.kvp_size == 1
+                    ),
+                ),
+                ("--disable-prefix-caching", not self.enable_prefix_caching),
+                (
+                    "--kvstore-storage-backend",
+                    self.kvstore_storage_backend is not None,
+                ),
+                (
+                    "--pipeline-parallel-size > 1",
+                    self.pipeline_parallel_size > 1,
+                ),
+                (
+                    "--query-context-parallel-size > 1",
+                    self.query_context_parallel_size > 1,
+                ),
+                (
+                    "--enable-memory-saver (Peer Mooncake MRs do not yet re-register across TorchMemorySaver HBM unmap/remap)",
+                    self.enable_memory_saver,
+                ),
+            )
+            if refused
+        ]
+        if unsupported:
+            raise ValueError(
+                "--peer-prefix-port is not supported with " + ", ".join(unsupported)
+            )
+        if not 1 <= self.peer_prefix_port <= 65535:
+            raise ValueError(
+                f"--peer-prefix-port must be in 1..65535; got {self.peer_prefix_port}"
+            )
+        if self.peer_prefix_answer_timeout_ms <= 0:
+            raise ValueError("--peer-prefix-answer-timeout-ms must be positive")
+        if self.peer_prefix_min_fetch_tokens <= 0:
+            raise ValueError("--peer-prefix-min-fetch-tokens must be positive")
+
+    def validate_disk_tier_options(self):
+        """``--disk-tier-paths`` and its settings: what the Disk tier runs
+        with (``docs/rfcs/0006-disk-tier.md``)."""
+        if self.disk_tier_paths is None:
+            for flag, value in (
+                ("--disk-tier-io", self.disk_tier_io),
+                ("--disk-tier-write-mbps", self.disk_tier_write_mbps),
+                ("--disk-tier-config", self.disk_tier_config),
+            ):
+                if value is not None:
+                    raise ValueError(f"{flag} requires --disk-tier-paths")
+            return
+        unsupported = [
+            setting
+            for setting, refused in (
+                ("--disable-kvstore (no Host L2)", not self.enable_kvstore),
+                (
+                    "--kvstore-write-policy other than write_back",
+                    self.kvstore_write_policy != "write_back",
+                ),
+                ("--disable-prefix-caching", not self.enable_prefix_caching),
+                (
+                    "--kvstore-storage-backend",
+                    self.kvstore_storage_backend is not None,
+                ),
+                (
+                    "--pipeline-parallel-size > 1",
+                    self.pipeline_parallel_size > 1,
+                ),
+            )
+            if refused
+        ]
+        if unsupported:
+            raise ValueError(
+                "--disk-tier-paths is not supported with " + ", ".join(unsupported)
+            )
+        if not self.disk_tier_paths:
+            raise ValueError("--disk-tier-paths needs at least one directory")
+        if self.disk_tier_size_gb <= 0:
+            raise ValueError("--disk-tier-size-gb must be positive")
+        _require_choice("--disk-tier-io", self.disk_tier_io, ("io_uring", "psync"))
+        if self.disk_tier_write_mbps is None or self.disk_tier_write_mbps <= 0:
+            raise ValueError("--disk-tier-write-mbps must be a positive budget")
+        from tokenspeed.runtime.cache.disk import DiskTierTuning
+
+        DiskTierTuning.from_json(self.disk_tier_config)
 
     def validate_cache_options(self):
+        self.validate_peer_prefix_options()
+        self.validate_disk_tier_options()
         if self.kvstore_storage_backend is not None and self.pipeline_parallel_size > 1:
             raise ValueError(
                 "Asynchronous L3 currently requires --pipeline-parallel-size 1"
@@ -2447,14 +3108,52 @@ class ServerArgs:
                     "--enable-state-checkpoint-in-forward writes a checkpoint only "
                     "the prefix cache can reuse; it requires prefix caching"
                 )
+        if self.shared_l2_config is not None:
+            from tokenspeed.runtime.cache.shared_l2.client import SharedL2ClientConfig
+
+            SharedL2ClientConfig.from_json(self.shared_l2_config)
+            # The pool takes the Host L2's place on prefill and fused ranks
+            # of attention TP 1 (docs/configuration/server.md, "Shared L2
+            # pool"). Any other sharded cache group is refused when the cache
+            # is built.
+            unsupported = [
+                setting
+                for setting, refused in (
+                    ("the local Host L2 (pass --disable-kvstore)", self.enable_kvstore),
+                    (
+                        "--kvstore-storage-backend",
+                        self.kvstore_storage_backend is not None,
+                    ),
+                    ("--kv-offload-config", self.kv_offload_config is not None),
+                    (
+                        "--disaggregation-mode decode or encode",
+                        self.disaggregation_mode in ("decode", "encode"),
+                    ),
+                    ("attention TP > 1", self.mapping.attn.tp_size != 1),
+                    (
+                        "--kv-parallel-size > 1 (the first version of the pool "
+                        "holds replicated KV only)",
+                        self.kv_parallel_size > 1,
+                    ),
+                    ("--pipeline-parallel-size > 1", self.mapping.has_pp),
+                    ("disabled prefix caching", not self.enable_prefix_caching),
+                    # A sleep unmaps the Device cache, which the pool's client
+                    # registered for RDMA once, and a wake maps other memory.
+                    ("--enable-memory-saver", self.enable_memory_saver),
+                )
+                if refused
+            ]
+            if unsupported:
+                raise ValueError(
+                    f"--shared-l2-config does not support {', '.join(unsupported)}"
+                )
         _require_choice(
             "--kvstore-write-policy",
             self.kvstore_write_policy,
             ("write_through", "write_back"),
         )
         if self.kvstore_write_policy == "write_back":
-            # Decode's Host holds retraction images only, and L3 staging would
-            # split what is written back; pipeline stages and query context
+            # L3 staging would split what is written back; pipeline stages and query context
             # parallelism have not run write-back. Attention TP and
             # --kv-parallel-size need no refusal: a written-back segment
             # publishes once every rank of the replica has acknowledged it
@@ -2464,11 +3163,9 @@ class ServerArgs:
             unsupported = [
                 setting
                 for setting, refused in (
+                    # A pool is written when a page is published.
+                    ("--shared-l2-config", self.shared_l2_config is not None),
                     ("--disable-kvstore (no Host L2)", not self.enable_kvstore),
-                    (
-                        "--disaggregation-mode decode",
-                        self.disaggregation_mode == "decode",
-                    ),
                     (
                         "--kvstore-storage-backend",
                         self.kvstore_storage_backend is not None,
@@ -2526,6 +3223,15 @@ class ServerArgs:
                 "one request"
             )
 
+    @property
+    def backup_device_kv(self) -> bool:
+        """An Ascend CPU-backed target can reuse its prefixes across sleep."""
+        return (
+            self.device == "npu"
+            and self.enable_memory_saver
+            and self.weight_memory_policy == "cpu_backup"
+        )
+
     def validate_weight_memory_policy(self):
         """Memory saving chooses its weight semantics explicitly."""
         if self.weight_memory_policy not in (None, "cpu_backup", "discard"):
@@ -2533,20 +3239,47 @@ class ServerArgs:
         if self.enable_memory_saver and self.weight_memory_policy is None:
             raise ValueError("--enable-memory-saver requires --weight-memory-policy")
         if self.weight_memory_policy == "discard":
-            if not self.enable_memory_saver or self.model_update_config is None:
-                raise ValueError(
-                    "Weight discard requires memory saver and Model Updater configuration"
-                )
-            if self.model_update_draft_weights not in ("retain", "refresh"):
-                raise ValueError(
-                    "Weight discard requires an explicit draft update policy"
-                )
+            if self.device == "npu":
+                if not self.enable_memory_saver:
+                    raise ValueError("Weight discard requires memory saver")
+            else:
+                if not self.enable_memory_saver or self.model_update_config is None:
+                    raise ValueError(
+                        "Weight discard requires memory saver and Model Updater configuration"
+                    )
+                if self.model_update_draft_weights not in ("retain", "refresh"):
+                    raise ValueError(
+                        "Weight discard requires an explicit draft update policy"
+                    )
             # Quantization is checked against the resolved model config by
             # WeightMemoryState; CLI names alone cannot prove safe regeneration.
             if self.enable_eplb:
                 raise ValueError(
                     "Weight discard currently requires running without EPLB"
                 )
+            if self.dense_fp8_small_m != "none":
+                # The FP8 weight copies are made once, after loading, and a
+                # weight update refuses to start with them; discarding them
+                # would leave nothing that rebuilds them.
+                raise ValueError(
+                    f"--dense-fp8-small-m {self.dense_fp8_small_m} cannot run "
+                    "with --weight-memory-policy discard: its FP8 weight copies "
+                    "are made once after loading, and no weight update rebuilds "
+                    "them after a discard"
+                )
+
+    def _draft_quantization_options(self) -> tuple[tuple[str, str], ...]:
+        """The draft-only quantization flags and their values."""
+        return (
+            (
+                "--speculative-draft-lm-head-quantization",
+                self.speculative_draft_lm_head_quantization,
+            ),
+            (
+                "--speculative-draft-moe-quantization",
+                self.speculative_draft_moe_quantization,
+            ),
+        )
 
     def validate_model_update_options(self):
         """Require the Model Updater SDK flags together, or none of them.
@@ -2561,6 +3294,13 @@ class ServerArgs:
             "--model-update-draft-weights": self.model_update_draft_weights,
         }
         if self.model_update_config is None:
+            if (
+                self.device == "npu"
+                and self.enable_memory_saver
+                and self.weight_memory_policy == "discard"
+                and self.model_update_draft_weights == "retain"
+            ):
+                companions.pop("--model-update-draft-weights")
             given = [flag for flag, value in companions.items() if value is not None]
             if given:
                 raise ValueError(f"{', '.join(given)} require --model-update-config")
@@ -2578,6 +3318,81 @@ class ServerArgs:
             raise ValueError(
                 "--model-update-draft-weights must be 'retain' or 'refresh'"
             )
+        for flag, value in self._draft_quantization_options():
+            if value != "none":
+                # The draft's quantized copies are made once at startup from
+                # the target's head and the checkpoint's BF16 experts; no
+                # weight update rebuilds them.
+                raise ValueError(
+                    f"{flag} {value} cannot run with --model-update-config: "
+                    "the draft's quantized weights are made once at startup, "
+                    "and no weight update rebuilds them"
+                )
+        if self.dense_fp8_small_m != "none":
+            # Every weight update refuses to start while the FP8 copies exist
+            # (MuseSparkForConditionalGeneration.begin_weight_update).
+            raise ValueError(
+                f"--dense-fp8-small-m {self.dense_fp8_small_m} cannot run with "
+                "--model-update-config: its FP8 weight copies are made once "
+                "after loading, and no weight update rebuilds them"
+            )
+
+    def _validate_object_store_options(self) -> None:
+        from tokenspeed.runtime.model_loader.object_store import is_object_store_uri
+
+        for flag, value in (
+            ("--model", self.model),
+            ("--tokenizer", self.tokenizer),
+            ("--speculative-draft-model-path", self.speculative_draft_model_path),
+        ):
+            if not (isinstance(value, str) and is_object_store_uri(value)):
+                continue
+            if self.load_format != "runai_streamer":
+                raise ValueError(
+                    f"{flag}={value!r} is an object-store URI and requires "
+                    f"--load-format runai_streamer, got {self.load_format!r}"
+                )
+            if flag in ("--model", "--tokenizer") and self.revision is not None:
+                raise ValueError(
+                    f"--revision={self.revision!r} is not supported with "
+                    f"object-store URI {flag}={value!r}; object-store "
+                    "checkpoints always stream live bucket state"
+                )
+            if flag == "--speculative-draft-model-path":
+                if self.speculative_draft_model_revision is not None:
+                    raise ValueError(
+                        "--speculative-draft-model-revision="
+                        f"{self.speculative_draft_model_revision!r} is not "
+                        f"supported with object-store URI {flag}={value!r}; "
+                        "object-store checkpoints always stream live bucket state"
+                    )
+                if self.draft_model_path_use_base and self.revision is not None:
+                    raise ValueError(
+                        f"--revision={self.revision!r} is not supported with "
+                        f"object-store URI {flag}={value!r}; object-store "
+                        "checkpoints always stream live bucket state"
+                    )
+
+    def _parse_model_loader_extra_config(self) -> None:
+        raw = self.model_loader_extra_config
+        if raw is None or raw == "":
+            self.model_loader_extra_config = {}
+            return
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    "--model-loader-extra-config must be valid JSON"
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise ValueError("--model-loader-extra-config must be a JSON object")
+            self.model_loader_extra_config = parsed
+            return
+        if isinstance(raw, dict):
+            self.model_loader_extra_config = dict(raw)
+            return
+        raise ValueError("--model-loader-extra-config must be a JSON object or dict")
 
     def validate_petit_moe_options(self):
         """Validate shared backend, model, and scheduling options for Petit.
@@ -2794,6 +3609,9 @@ class ServerArgs:
             )
 
     def validate(self):
+        # Disaggregation resolution can disable caching (the encode role).
+        self.validate_prefix_cache_eviction()
+        self.validate_decode_extra_slots()
         if (
             type(self.ttft_trace_sampling_percentage) is not int
             or not 0 <= self.ttft_trace_sampling_percentage <= 100
@@ -2803,6 +3621,15 @@ class ServerArgs:
             )
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
+        if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
+            raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
+        if self.acl_graph_memory_policy == "cpu_backup" and (
+            self.device != "npu" or not self.enable_memory_saver
+        ):
+            raise ValueError(
+                "--acl-graph-memory-policy cpu_backup requires --device npu "
+                "and --enable-memory-saver"
+            )
         if self.low_latency_max_num_tokens_per_gpu <= 0:
             raise ValueError("--low-latency-max-num-tokens-per-gpu must be positive")
         if self.input_logprob_chunk_tokens <= 0:
@@ -2816,6 +3643,40 @@ class ServerArgs:
                 "--prefill-decode-interval needs --disaggregation-mode null: a "
                 "prefill engine runs no decodes and a decode engine no local "
                 "prefill rounds"
+            )
+        if self.prefill_decode_min_interval < 0:
+            raise ValueError("--prefill-decode-min-interval must be non-negative")
+        if self.prefill_decode_min_interval and self.disaggregation_mode != "null":
+            raise ValueError(
+                "--prefill-decode-min-interval needs --disaggregation-mode null: "
+                "a prefill engine runs no decodes and a decode engine no local "
+                "prefill rounds"
+            )
+        if self.max_consecutive_prefill_rounds < 0:
+            raise ValueError("--max-consecutive-prefill-rounds must be non-negative")
+        if (
+            self.moe_weight_sharing_size is not None
+            and self.disaggregation_mode != "prefill"
+            and not self.enforce_eager
+        ):
+            raise ValueError(
+                "Peer expert weights on decode or aggregated workers require --enforce-eager"
+            )
+        if self.max_consecutive_prefill_rounds and not self.prefill_decode_interval:
+            raise ValueError(
+                "--max-consecutive-prefill-rounds needs --prefill-decode-interval: "
+                "it bounds how long an overdue prompt suspends the interval"
+            )
+        if self.prefill_interval_min_decoding < 0:
+            raise ValueError("--prefill-interval-min-decoding must be non-negative")
+        if (
+            self.prefill_interval_min_decoding
+            and not self.max_consecutive_prefill_rounds
+        ):
+            raise ValueError(
+                "--prefill-interval-min-decoding needs "
+                "--max-consecutive-prefill-rounds: below the threshold the round "
+                "cap is what still bounds how long running decodes stall"
             )
         if self.monokernel_stuck_record_dir is not None:
             fs_type = _filesystem_type(self.monokernel_stuck_record_dir)
@@ -2833,6 +3694,13 @@ class ServerArgs:
             raise ValueError(
                 "--monokernel-stuck-record-dir needs --decode-monokernel: only "
                 "the monokernel launches write stuck-poll records"
+            )
+        if self.inkling2_loop_num_passes is not None and (
+            self.inkling2_loop_num_passes < 1
+        ):
+            raise ValueError(
+                "--inkling2-loop-num-passes must be at least 1, got "
+                f"{self.inkling2_loop_num_passes}"
             )
         if self.device == "npu":
             if not self.disable_prefill_graph:
@@ -2853,6 +3721,8 @@ class ServerArgs:
             )
 
         self.validate_model_update_options()
+        self._validate_object_store_options()
+        self._parse_model_loader_extra_config()
 
         if (
             self.speculative_algorithm is not None
@@ -2898,11 +3768,24 @@ class ServerArgs:
             os.environ.setdefault("TRTLLM_ENABLE_PDL", "1")
         os.environ.setdefault("TLLM_LOG_LEVEL", "INFO")
 
+    def validate_decode_extra_slots(self) -> None:
+        extra = self.disaggregation_decode_extra_slots
+        if extra is None:
+            return
+        if type(extra) is not int or extra < 0:
+            raise ValueError(
+                "--disaggregation-decode-extra-slots must be a non-negative integer"
+            )
+        if extra and self.disaggregation_mode != "decode":
+            raise ValueError(
+                "--disaggregation-decode-extra-slots requires --disaggregation-mode decode"
+            )
+
     def validate_prefill_delay(self) -> None:
         intervals = self.prefill_delay
         if intervals is None:
             return
-        attempt, any_attempt = intervals
+        attempt, any_attempt, _ = intervals
         if attempt < 1:
             raise ValueError(f"--prefill-attempt-interval must be >= 1, got {attempt}")
         if any_attempt < attempt:
@@ -2915,33 +3798,45 @@ class ServerArgs:
                 "the prefill delay gate applies to a fused engine "
                 "(--disaggregation-mode null) only"
             )
-        if self.prefill_decode_interval:
-            raise ValueError(
-                "--prefill-decode-interval cannot be combined with "
-                "--prefill-attempt-interval and --prefill-any-attempt-interval: "
-                "local decode intervals and the attention-DP gate use different "
-                "prefill windows"
-            )
+        for flag, interval in (
+            ("--prefill-decode-interval", self.prefill_decode_interval),
+            ("--prefill-decode-min-interval", self.prefill_decode_min_interval),
+        ):
+            if interval:
+                raise ValueError(
+                    f"{flag} cannot be combined with "
+                    "--prefill-attempt-interval and --prefill-any-attempt-interval: "
+                    "local decode intervals and the attention-DP gate use "
+                    "different prefill windows"
+                )
 
     @property
-    def prefill_delay(self) -> tuple[int, int] | None:
-        """The gate intervals, or None; reject an incompletely configured pair."""
+    def prefill_delay(self) -> tuple[int, int, bool] | None:
+        """The gate's (attempt, any, single_round) settings, or None; reject
+        an incompletely configured gate."""
         attempt = self.prefill_attempt_interval
         any_attempt = self.prefill_any_attempt_interval
         if attempt is None and any_attempt is None:
+            if self.prefill_single_round:
+                raise ValueError(
+                    "--prefill-single-round requires --prefill-attempt-interval "
+                    "and --prefill-any-attempt-interval"
+                )
             return None
         if attempt is None or any_attempt is None:
             raise ValueError(
                 "--prefill-attempt-interval and --prefill-any-attempt-interval "
                 "must be set together"
             )
-        return (attempt, any_attempt)
+        return (attempt, any_attempt, self.prefill_single_round)
 
     @staticmethod
     def add_cli_args(parser: argparse.ArgumentParser):
         from tokenspeed.runtime.plugins import ensure_loaded
+        from tokenspeed.runtime.plugins.server_args import add_extra_server_args
 
         ensure_loaded()
+        add_extra_server_args(parser)
         parser.allow_abbrev = False
 
         # Model and port args
@@ -3025,6 +3920,7 @@ class ServerArgs:
                 "pt",
                 "safetensors",
                 "instanttensor",
+                "runai_streamer",
                 "npcache",
                 "dummy",
                 "extensible",
@@ -3038,9 +3934,19 @@ class ServerArgs:
             '"instanttensor" accelerates safetensors loading on NVIDIA GPUs '
             "via distributed loading, pipelined prefetching, and direct I/O "
             "(with optional GPUDirect Storage support). "
+            '"runai_streamer" streams safetensors weights from local storage '
+            "or cloud object stores (gs://, s3://) via Run:ai Model Streamer. "
             '"npcache" will load the weights in pytorch format and store '
             "a numpy cache to speed up the loading. "
             '"dummy" will initialize the weights with random values.',
+        )
+        parser.add_argument(
+            "--model-loader-extra-config",
+            type=str,
+            default=ServerArgs.model_loader_extra_config,
+            help="Optional JSON object of extra options for the selected "
+            "model loader (e.g., concurrency, memory_limit, distributed for "
+            "--load-format runai_streamer).",
         )
         parser.add_argument(
             "--trust-remote-code",
@@ -3090,6 +3996,7 @@ class ServerArgs:
                 "mxfp4",
                 "nvfp4",
                 "w8a8_fp8",
+                "w8a16_fp8_block",
                 "compressed-tensors",
             ],
             help="The quantization method.",
@@ -3147,6 +4054,20 @@ class ServerArgs:
             help="Maximum number of sequences to process concurrently.",
         )
         parser.add_argument(
+            "--disaggregation-decode-extra-slots",
+            type=int,
+            default=ServerArgs.disaggregation_decode_extra_slots,
+            help="Additional resident request slots per attention-DP rank on a "
+            "decode server. These receive KV without increasing the execution "
+            "concurrency set by --max-num-seqs. If omitted, defaults to "
+            "--max-num-seqs divided by the attention DP size (integer division) "
+            "on decode, and zero on other roles. Set to zero to disable the "
+            "extra capacity. Persistent request state grows with resident "
+            "capacity and can reduce the KV budget; all requests share one KV "
+            "pool. The snapshot request limit defaults to resident capacity "
+            "unless explicitly configured.",
+        )
+        parser.add_argument(
             "--max-total-tokens",
             type=int,
             default=ServerArgs.max_total_tokens,
@@ -3171,8 +4092,10 @@ class ServerArgs:
             "run complete in the same forward instead of waiting for the long "
             "prompt's chunk to pass. The chunk ends on an earlier page and gives "
             "up fewer than N plus one page, only while such prompts wait and "
-            "only what they take. 0 (default) is off; at most half of "
-            "--chunked-prefill-size. A decode server ignores it. See "
+            "only what they take. 0 (default) is off: no chunk gives way; at "
+            "most half of --chunked-prefill-size. A decode server ignores it. "
+            "Whatever N, a prefill server fills the budget a chunk leaves on "
+            "its own with bootstrapped prompts that fit whole in it. See "
             "docs/design/scheduler.md section 1.1.",
         )
         parser.add_argument(
@@ -3201,6 +4124,41 @@ class ServerArgs:
             "more than this many decode rounds in total. Trades TTFT for "
             "fewer decode stalls. Aggregated serving only. 0 (the default) is "
             "off.",
+        )
+        parser.add_argument(
+            "--prefill-decode-min-interval",
+            type=int,
+            default=ServerArgs.prefill_decode_min_interval,
+            help="After every round that runs a prefill chunk, run at least "
+            "this many decode rounds before the next prefill round, unless no "
+            "decode can run, even while --prefill-decode-interval is suspended "
+            "for a prompt it has held back in full. A long prompt's chunks "
+            "then alternate with decode rounds instead of stalling the decodes "
+            "back to back. Aggregated serving only. 0 (the default) is off.",
+        )
+        parser.add_argument(
+            "--max-consecutive-prefill-rounds",
+            type=int,
+            default=ServerArgs.max_consecutive_prefill_rounds,
+            help="With --prefill-decode-interval: the most back-to-back prefill "
+            "rounds that hold a decode back while an overdue prompt suspends "
+            "the interval; the round that reaches it owes the decodes the whole "
+            "interval again, and a prompt's held-back count restarts whenever "
+            "one of its chunks runs. 0 (the default) keeps the unbounded "
+            "suspension.",
+        )
+        parser.add_argument(
+            "--prefill-interval-min-decoding",
+            type=int,
+            default=ServerArgs.prefill_interval_min_decoding,
+            help="With --max-consecutive-prefill-rounds (which needs "
+            "--prefill-decode-interval): owe the "
+            "--prefill-decode-interval and --prefill-decode-min-interval decode "
+            "rounds only while at least this many requests are ready to decode. "
+            "With fewer, waiting prompts are prefilled at once, but once "
+            "--max-consecutive-prefill-rounds prefill rounds in a row have held "
+            "a decode back, the next round decodes. Aggregated serving only. "
+            "0 (the default) always owes them.",
         )
         parser.add_argument(
             "--enable-state-checkpoint-in-forward",
@@ -3237,6 +4195,31 @@ class ServerArgs:
             "docs/design/scheduler.md section 1.2.",
         )
         parser.add_argument(
+            "--prefix-cache-evict-policy",
+            choices=("lru", "gds"),
+            default=ServerArgs.prefix_cache_evict_policy,
+            help="Prefix-cache retention policy. GDS jointly manages Device and "
+            "Host retention and requires State cache groups, prefix caching and "
+            "explicit prefill cost D E. Disk keeps its existing replacement policy.",
+        )
+        parser.add_argument(
+            "--prefix-cache-gds-prefill-cost",
+            type=float,
+            nargs=2,
+            metavar=("D", "E"),
+            default=None,
+            help="GDS cost C(a,b)=D*(b-a)+E*(b*b-a*a)/200000; finite D>0, E>=0.",
+        )
+        parser.add_argument(
+            "--prefix-cache-gds-disk-read-cost",
+            type=float,
+            nargs=2,
+            metavar=("A", "B"),
+            default=None,
+            help="Required with GDS and Disk: read cost A per block plus B per aligned byte, "
+            "in prefill-cost units; finite A>=0, B>0.",
+        )
+        parser.add_argument(
             "--checkpoint-retention-requests",
             type=int,
             dest="checkpoint_retention_requests",
@@ -3270,7 +4253,7 @@ class ServerArgs:
             default=ServerArgs.kv_offload_config,
             help='Sparse KV offload JSON object with explicit "layers", "hot_tokens", '
             '"host_gb" (GiB), and "overlap". Model-specific options remain in '
-            "--hf-overrides; unsupported cache recipes reject this configuration.",
+            "--extra-server-args; unsupported cache recipes reject this configuration.",
         )
         parser.add_argument(
             "--disable-kvstore",
@@ -3301,20 +4284,46 @@ class ServerArgs:
             help="The IO backend for KVStore transfer between CPU and GPU.",
         )
         parser.add_argument(
+            "--kvstore-release-checkpoint-cache",
+            action="store_true",
+            help="Advise Linux to evict local safetensors checkpoint pages after loading, before pinning the Host cache.",
+        )
+        parser.add_argument(
+            "--kvstore-host-headroom-gib",
+            type=int,
+            default=ServerArgs.kvstore_host_headroom_gib,
+            help="GiB of available Host memory per local rank to reserve outside the pinned cache and retraction pools.",
+        )
+        parser.add_argument(
             "--kvstore-write-policy",
             type=str,
             choices=["write_through", "write_back"],
             default=ServerArgs.kvstore_write_policy,
             help="What feeds Host L2 (the KVStore) from the GPU prefix cache. "
-            "'write_through' (the default) copies every page the fused or "
+            "'write_through' (the default) attempts to copy pages the fused or "
             "prefill role caches. "
             "'write_back' copies only the pages the GPU evicts, in the "
             "scheduling step that evicts them (that step's forward waits for "
-            "the copy), so the two tiers hold mostly different pages. "
-            "write_back is refused with --disaggregation-mode decode, "
+            "the copy), so the two tiers hold mostly different pages; on "
+            "--disaggregation-mode decode a remote admission then loads its "
+            "Host hit and the prefill node sends only the rest. "
+            "write_back is refused with "
             "--disable-kvstore, --kvstore-storage-backend, "
             "--pipeline-parallel-size > 1 or --query-context-parallel-size > 1, "
             "and at startup for a model with more than 64 cache groups; see "
+            "docs/configuration/server.md.",
+        )
+        parser.add_argument(
+            "--shared-l2-config",
+            type=str,
+            default=ServerArgs.shared_l2_config,
+            help="JSON object joining a shared L2 pool, which takes the place of "
+            "this rank's Host L2 (requires --disable-kvstore; prefill and fused "
+            "instances of attention TP 1; not with L3 storage, KV offloading, "
+            "retraction, --enable-memory-saver or --kvstore-write-policy "
+            "write_back). Fields: owner_address, device_names, "
+            "request_timeout_ms, join_timeout_s, read_workers, write_workers, "
+            "scheduler {max_writes_in_flight, max_keys_per_write}; see "
             "docs/configuration/server.md.",
         )
         parser.add_argument(
@@ -3334,6 +4343,103 @@ class ServerArgs:
             help="JSON object of extra L3 backend settings. For mooncake: "
             "master_server_address, local_hostname, metadata_server, "
             "global_segment_size, protocol, device_name, tenant_id.",
+        )
+        parser.add_argument(
+            "--peer-prefix-port",
+            type=int,
+            default=ServerArgs.peer_prefix_port,
+            help="Share prefix caches with other replicas: a request the router "
+            "sends with a peer holder reads the prefix that replica caches, in "
+            "its Device or Host cache, over RDMA, instead of computing it, and "
+            "this replica serves its own cache the same way. Its endpoint binds "
+            "one port shared by the node's attention-DP replicas. Needs the Host "
+            "tier (--enable-kvstore) and prefix caching; refused with "
+            "--kvstore-storage-backend, "
+            "--pipeline-parallel-size > 1 and --query-context-parallel-size > 1. "
+            "A --disaggregation-mode decode replica serves the history it "
+            "decoded but never reads: its prefill node sends what it lacks. "
+            "Replicas share only with replicas of "
+            "the same model, cache layout, weights and parallel layout. RDMA "
+            "devices come from --disaggregation-ib-device. See "
+            "docs/rfcs/0004-peer-prefix-sharing.md.",
+        )
+        parser.add_argument(
+            "--peer-prefix-host",
+            type=str,
+            default=ServerArgs.peer_prefix_host,
+            help="The host other replicas and the router reach this replica's peer "
+            "endpoint at; nonzero DP ranks append /rank to host:port. A holder hint "
+            "must name it exactly so. Defaults to this host's detected address.",
+        )
+        parser.add_argument(
+            "--peer-prefix-answer-timeout-ms",
+            type=int,
+            default=ServerArgs.peer_prefix_answer_timeout_ms,
+            help="How long a request waits for the peer holder's answer to each "
+            "step (lookup, pin, release) before it computes the prefix itself.",
+        )
+        parser.add_argument(
+            "--peer-prefix-min-fetch-tokens",
+            type=int,
+            default=ServerArgs.peer_prefix_min_fetch_tokens,
+            help="The fewest tokens past the local prefix hit worth reading from "
+            "a peer holder; a shorter peer hit is computed instead.",
+        )
+        parser.add_argument(
+            "--peer-prefix-landing-tier",
+            type=str,
+            choices=["device", "host"],
+            default=ServerArgs.peer_prefix_landing_tier,
+            help="Where a peer prefix lands: 'device' reads it into the Device "
+            "pages the request's admission allocates, which wait out the "
+            "transfer; 'host' reads it into Host blocks before the admission, "
+            "which then takes it as a Host hit at the cost of Host capacity and "
+            "one host-to-device copy. Required with --peer-prefix-port.",
+        )
+        parser.add_argument(
+            "--disk-tier-paths",
+            type=str,
+            nargs="+",
+            default=ServerArgs.disk_tier_paths,
+            help="Cache prefixes on the node's local SSD below Host L2: one "
+            "directory per drive, on a file system that supports O_DIRECT "
+            "(XFS or ext4, not tmpfs); each rank keeps one file in one of them. "
+            "Host L2 writes its entries back to the file in the background and "
+            "a request whose prefix only the file holds reads it into Host "
+            "before its admission. The file's contents never outlive the "
+            "process. Needs --kvstore-write-policy write_back and prefix "
+            "caching; refused with --kvstore-storage-backend and "
+            "--pipeline-parallel-size > 1. See docs/rfcs/0006-disk-tier.md.",
+        )
+        parser.add_argument(
+            "--disk-tier-size-gb",
+            type=float,
+            default=ServerArgs.disk_tier_size_gb,
+            help="The Disk tier's size per rank, in gigabytes.",
+        )
+        parser.add_argument(
+            "--disk-tier-io",
+            type=str,
+            choices=["io_uring", "psync"],
+            default=ServerArgs.disk_tier_io,
+            help="How the Disk tier reaches its file: 'io_uring' (needs a "
+            "kernel and seccomp policy that allow it) or 'psync', a pool of "
+            "threads calling pread/pwrite. Required with --disk-tier-paths.",
+        )
+        parser.add_argument(
+            "--disk-tier-write-mbps",
+            type=int,
+            default=ServerArgs.disk_tier_write_mbps,
+            help="The bytes per second, in MB, each rank may write to its Disk "
+            "tier file: the SSD's endurance budget. Required with "
+            "--disk-tier-paths.",
+        )
+        parser.add_argument(
+            "--disk-tier-config",
+            type=str,
+            default=ServerArgs.disk_tier_config,
+            help="JSON object of Disk tier tuning settings; see "
+            "docs/configuration/server.md for the keys and their defaults.",
         )
         # Retraction snapshot pool
         parser.add_argument(
@@ -3364,7 +4470,8 @@ class ServerArgs:
             "aborts its victim -- the only way to get abort-only behaviour. "
             "Unset (the default) derives the size: 0.1 of the Device KV without "
             "the KVStore (whole images; an on-by-default pool must stay cheap to "
-            "pin -- pass 1 to make every resident suspendable), else the tails "
+            "pin; 1 uses Device KV's usable LCM-block count, with image rows "
+            "limited separately), else the tails "
             "of --retraction-snapshot-max-requests images (one page per group "
             "that publishes to Host L2, a request's worst case for a group that "
             "never does), the slot-state arena coming on top.",
@@ -3375,9 +4482,12 @@ class ServerArgs:
             default=ServerArgs.retraction_snapshot_max_requests,
             help="Slot-state image rows of the retraction snapshot pool, i.e. the "
             "most requests suspended at once. 0 (the default) derives to this "
-            "rank's running requests, --max-num-seqs / attention-DP size, which "
-            "covers every resident; a victim that finds no free row is aborted "
-            "rather than imaged. Refused with --retraction-snapshot-ratio 0.",
+            "rank's resident capacity C: --max-num-seqs / attention-DP size "
+            "plus --disaggregation-decode-extra-slots. An explicit positive "
+            "limit is preserved. Image rows and "
+            "Host KV space are separate limits; when no eligible image fits, "
+            "capacity recovery aborts a resident rather than imaging it. "
+            "Refused with --retraction-snapshot-ratio 0.",
         )
         parser.add_argument(
             "--debug-force-retraction-interval",
@@ -3389,6 +4499,16 @@ class ServerArgs:
             "path runs on every request of a test run. Refused with "
             "--retraction-snapshot-ratio 0. 0 (the default) is off; never set it "
             "in serving.",
+        )
+        parser.add_argument(
+            "--debug-force-retraction-max-per-request",
+            type=int,
+            default=ServerArgs.debug_force_retraction_max_per_request,
+            help="TEST ONLY. Bound successfully imaged forced retractions per "
+            "request admission. Omission preserves unlimited forcing. An explicit "
+            "value must be positive and requires a nonzero "
+            "--debug-force-retraction-interval. Failed attempts and waits do not "
+            "consume it; ordinary capacity retractions are unaffected.",
         )
         # Mamba Cache
         parser.add_argument(
@@ -3443,6 +4563,17 @@ class ServerArgs:
             help="Prefill delay: rounds between ANY attempt points, where "
             "one rank's backlog opens the gate, bounding how long a prefill "
             "waits. Must be >= --prefill-attempt-interval.",
+        )
+        parser.add_argument(
+            "--prefill-single-round",
+            action="store_true",
+            default=ServerArgs.prefill_single_round,
+            help="Prefill delay: one prefill round per window. The round "
+            "after a prefill round is not an ALL point while any rank would "
+            "decode, so a backlog does not drain in consecutive prefill "
+            "rounds; the next ALL point is --prefill-attempt-interval rounds "
+            "later. An idle engine still admits at once. Requires "
+            "--prefill-attempt-interval.",
         )
         # Other runtime options
         parser.add_argument(
@@ -3633,13 +4764,6 @@ class ServerArgs:
             "and sum to the model's layer count. Default: even split with "
             "the remainder on the front stages.",
         )
-        parser.add_argument(
-            "--load-watch-interval",
-            type=float,
-            default=ServerArgs.load_watch_interval,
-            help="Heartbeat compatibility interval for load snapshots in seconds. "
-            "Changed load values publish immediately without debounce.",
-        )
 
         # Expert parallelism
         parser.add_argument(
@@ -3802,7 +4926,8 @@ class ServerArgs:
         parser.add_argument(
             "--dist-init-addr",
             type=str,
-            help="The host address for initializing distributed backend (e.g., `192.168.0.2:25000`). "
+            help="The host address for initializing distributed backend (e.g., `192.168.0.2:25000`, "
+            "or `[fd00::2]:25000` for IPv6). "
             "Derived from the launcher environment under a multi-node Slurm step.",
         )
         parser.add_argument(
@@ -3862,8 +4987,20 @@ class ServerArgs:
             "(cutedsl_kda > flashkda > fla). Named backends are NVIDIA-specific: "
             "'fla' uses the portable FLA scan, 'flashkda' uses the optional "
             "FlashKDA library (source build, SM90+), and 'cutedsl_kda' uses the "
-            "CuteDSL KDA AOT kernel (prebuilt, sm_103a). 'cudnn' uses FlashInfer's "
+            "FlashInfer CuTe DSL KDA prefill kernel on SM100/SM103. 'cudnn' uses FlashInfer's "
             "cuDNN KDA prefill engine on SM100/SM103. Decode is unaffected.",
+        )
+        parser.add_argument(
+            "--kda-history-capacity",
+            type=int,
+            default=ServerArgs.kda_history_capacity,
+            help="Accepted KDA records each request keeps per layer between "
+            "dense-state folds, counting the verify window (the speculative draft "
+            "tokens). Default: 16; it must be at least the draft tokens, so a "
+            "window wider than 16 needs this option. A smaller capacity shrinks "
+            "the per-request verify workspace but folds the records into the "
+            "dense state more often: at the draft tokens themselves, every round "
+            "that accepts any.",
         )
         parser.add_argument(
             "--drafter-attention-backend",
@@ -3914,19 +5051,31 @@ class ServerArgs:
             "which runs no prefill, reserves no scratch.",
         )
         parser.add_argument(
+            "--enable-ple-hot-cache",
+            action="store_true",
+            default=ServerArgs.enable_ple_hot_cache,
+            help="Cache frequently read rows of eligible offloaded Qwen4-Exp PLE "
+            "tables in GPU memory. Disabled by default. "
+            "Requires PLE offloading and a supported table format and CUDA kernel. "
+            "Small lookups and CUDA graphs use regular host gather. "
+            "TOKENSPEED_PLE_HOST_CACHE_SLOTS must be a power of two greater than one.",
+        )
+        parser.add_argument(
+            "--qwen4-exp-flat-kv",
+            action=argparse.BooleanOptionalAction,
+            dest="qwen4_exp_flat_kv",
+            default=ServerArgs.qwen4_exp_flat_kv,
+            help="Qwen4-Exp layout (on by default): target/draft KV, recurrent, PLE "
+            "and QSA caches share one plane, preserving logical groups. "
+            "Full-history block IDs translate to contiguous atom pages; state "
+            "and recent windows use explicit strides. Requires PP=1 and non-MXFP8 KV. "
+            "Use --no-qwen4-exp-flat-kv for the plane-based layout.",
+        )
+        parser.add_argument(
             "--sampling-backend",
             type=str,
-            choices=[
-                "greedy",
-                "flashinfer",
-                "flashinfer_full",
-                "triton",
-                "triton_full",
-                "ascend_full",
-                "sonic",
-            ],
             default=ServerArgs.sampling_backend,
-            help="Sampling backend. "
+            help="Sampling backend, including names registered by runtime plugins. "
             "'greedy': argmax + verify_chain_greedy, zero sampling-param plumbing. "
             "'flashinfer': temperature/top_k/top_p via fused softmax + top_k_top_p_sampling_from_probs; "
             "min_p and penalties silently ignored. "
@@ -3962,9 +5111,9 @@ class ServerArgs:
             "top_k_top_p / min_p sampling kernels, whose Philox stream is keyed "
             "by the batch row, so a request's draw depends on its co-batch. "
             "'per-request': the Gumbel-max pool kernels keyed by the request's "
-            "seed and position, so a request samples the same tokens alone and "
-            "inside any batch (finite top_k is capped at 128). Folded to "
-            "per-request by --numerics rl-bitwise.",
+            "seed and position (finite top_k is capped at 128). Chain verify "
+            "coins are keyed by the request's seed and the round's first "
+            "target position. Folded to per-request by --numerics rl-bitwise.",
         )
         parser.add_argument(
             "--dp-sampling",
@@ -4123,6 +5272,30 @@ class ServerArgs:
             ),
         )
         parser.add_argument(
+            "--inkling2-loop-num-passes",
+            type=int,
+            default=ServerArgs.inkling2_loop_num_passes,
+            help=(
+                "Loop passes per token for an inkling2_loop checkpoint with "
+                "loop_config.is_varloop=true (at least 1); each pass runs "
+                "the loop core's layers once more. Default: the "
+                "checkpoint's num_passes. A draft model needs the "
+                "checkpoint's count: it reads fixed layer visits."
+            ),
+        )
+        parser.add_argument(
+            "--inkling2-loop-share-cache",
+            action="store_true",
+            default=ServerArgs.inkling2_loop_share_cache,
+            help=(
+                "For an inkling2_loop checkpoint with loop_config.is_varloop="
+                "true: every loop pass of a core layer reads and writes that "
+                "layer's one KV cache, so later tokens attend to the last "
+                "pass's K/V, instead of one cache per pass. Cuts the loop "
+                "core's KV memory; convolution state stays one per pass."
+            ),
+        )
+        parser.add_argument(
             "--grammar-backend",
             type=str,
             choices=["xgrammar", "none"],
@@ -4180,6 +5353,31 @@ class ServerArgs:
 
         # Speculative decoding
         parser.add_argument(
+            "--enable-dp-local-cuda-graph",
+            action="store_true",
+            default=ServerArgs.enable_dp_local_cuda_graph,
+            help="Select decode CUDA graph capacities independently on attention-DP "
+            "ranks. Currently requires a supported DSPARK drafter, target and draft "
+            "MegaMoE, TP1 for attention/dense/MoE/LM head, and greedy or adaptive "
+            "DSpark sampling.",
+        )
+        parser.add_argument(
+            "--enable-dsv41-adaptive-dspark",
+            action="store_true",
+            default=ServerArgs.enable_dsv41_adaptive_dspark,
+            help="Adapt DeepSeek V4.1 DSpark verification capacity using confidence "
+            "and calibrated step costs. Requires CUDA graphs and greedy sampling "
+            "or flashinfer with --enable-speculative-sampling.",
+        )
+        parser.add_argument(
+            "--dsv41-dspark-min-batch-size",
+            type=int,
+            default=ServerArgs.dsv41_dspark_min_batch_size,
+            help="Enable adaptive DSpark when the maximum actual local decode "
+            "batch size across attention ranks reaches this threshold. Uneven "
+            "or idle DP ranks share the selected physical query capacity.",
+        )
+        parser.add_argument(
             "--draft-model-path-use-base",
             action="store_true",
             help="The path of the draft model weights use the path of the base model",
@@ -4217,6 +5415,27 @@ class ServerArgs:
             type=str,
             default=ServerArgs.speculative_draft_model_quantization,
             help="Quantization method for the draft model. Defaults to 'unquant'.",
+        )
+        parser.add_argument(
+            "--speculative-draft-lm-head-quantization",
+            type=str,
+            default=ServerArgs.speculative_draft_lm_head_quantization,
+            choices=["none", "fp8_weight_only"],
+            help="Qwen3.8 MTP: the draft steps project through a copy of the "
+            "target's LM head with E4M3 rows and one FP32 scale per vocabulary "
+            "row (fp8_weight_only), made at startup; the target's verify keeps "
+            "its BF16 head. A draft numerics change. none shares the target's "
+            "head.",
+        )
+        parser.add_argument(
+            "--speculative-draft-moe-quantization",
+            type=str,
+            default=ServerArgs.speculative_draft_moe_quantization,
+            choices=["none", "mxfp4"],
+            help="Qwen3.8 MTP: quantize the draft layer's BF16 routed experts "
+            "to MXFP4 at load, with the Quark scheme of the target's experts "
+            "(mxfp4), so the draft runs the target's MXFP4 MoE kernels. A "
+            "draft numerics change. none keeps them BF16.",
         )
         parser.add_argument(
             "--speculative-num-steps",
@@ -4296,15 +5515,14 @@ class ServerArgs:
             "drafter samples each step from its own distribution q (per-request "
             "temperature; greedy rows stay argmax) and verify accepts with "
             "coin * q(x) < p(x) instead of the target-only rule (vLLM's "
-            "draft_sample_method=probabilistic). Needs EAGLE3 or MTP, or DSPARK "
-            "with the block or synthetic rejection method, with "
-            "--speculative-eagle-topk 1 and the flashinfer or "
-            "flashinfer_full sampling backend, EAGLE4 on EAGLE-Harness "
-            "(--speculative-exec-mode 0 or 1, trees or chains) and the "
-            "flashinfer backend, or DFLASH with a DFlash2 (candidate selector) "
-            "draft and the triton backend; refused on the prefill role of "
-            "a disaggregated deployment. Every drafter but DFLASH costs a "
-            "per-request fp32 draft distribution buffer; see "
+            "draft_sample_method=probabilistic). Needs EAGLE3, MTP, DSPARK or "
+            "DFLASH with a base draft, with --speculative-eagle-topk 1 and the "
+            "flashinfer or flashinfer_full sampling backend, EAGLE4 on "
+            "EAGLE-Harness (--speculative-exec-mode 0 or 1, trees or chains) "
+            "and the flashinfer backend, or DFLASH with a DFlash2 (candidate "
+            "selector) draft and the triton backend; refused on the prefill "
+            "role of a disaggregated deployment. Every drafter but a DFlash2 "
+            "draft costs a per-request fp32 draft distribution buffer; see "
             "docs/configuration/server.md.",
         )
         parser.add_argument(
@@ -4328,6 +5546,12 @@ class ServerArgs:
             "above this value mark a request with no proposal yet (fresh "
             "admission, PD landing) and always reject. Must lie within "
             "[1.0, 2**20].",
+        )
+        parser.add_argument(
+            "--enable-deferred-gdn-state",
+            action="store_true",
+            default=ServerArgs.enable_deferred_gdn_state,
+            help="Defer accepted GDN recurrent replay to the next layer's WY (BF16 T4 chains).",
         )
         parser.add_argument(
             "--disable-replay-ssm",
@@ -4420,7 +5644,8 @@ class ServerArgs:
             "the engine's own (one short, one of a full prefill chunk, then a "
             "full batch) through the ordinary serving path, so the first client "
             "requests do not compile what that path reaches. Not supported with "
-            "--disaggregation-mode or --kvstore-storage-backend.",
+            "--disaggregation-mode, --kvstore-storage-backend or "
+            "--shared-l2-config.",
         )
         parser.add_argument(
             "--enable-cudagraph-gc",
@@ -4513,9 +5738,10 @@ class ServerArgs:
             nargs="+",
             help="Request capacities for inline prefill attention capture; "
             "replay rounds up to the smallest fitting captured batch size. "
-            "Unset: the minimum request count that fits each token bucket within "
-            "the model context. KDA captures a fixed request count, so each token "
-            "bucket needs one inline variant per configured request count. "
+            "Unset: 4, capped by --max-num-seqs per data-parallel rank and the "
+            "token bucket, and at least the request count that fits each token "
+            "bucket within the model context. KDA captures a fixed request count, "
+            "so each token bucket needs one inline variant per request count. "
             "Adding request counts increases capture time and memory. "
             "This does not replace the scheduler's --max-num-seqs limit. "
             "Batches without a fitting capacity retain the ordinary attention breaks.",
@@ -4576,8 +5802,15 @@ class ServerArgs:
             default=None,
             help=(
                 "Required with memory saver: back up weights to CPU, or discard "
-                "them until a complete SDK update. Frozen draft weights retain CPU backup."
+                "them until a complete update. Frozen draft weights retain CPU backup."
             ),
+        )
+        parser.add_argument(
+            "--acl-graph-memory-policy",
+            choices=["discard", "cpu_backup"],
+            default=ServerArgs.acl_graph_memory_policy,
+            help="Ascend memory saver policy for the decode graph private pool. "
+            "Discard temporaries on release (default), or back them up to CPU.",
         )
         parser.add_argument(
             "--disable-cudagraph-memory-reserve",
@@ -4655,6 +5888,14 @@ class ServerArgs:
             "o_proj rows). The symmetric-memory scratch is allocated before "
             "graph capture; larger forwards fall back to the generic all-to-all. "
             "Only used with --attn-head-tp-size > 1.",
+        )
+        parser.add_argument(
+            "--ple-table-layout",
+            choices=["global_sharded", "attn_tp_sharded", "shared", "peer_sharded"],
+            default=ServerArgs.ple_table_layout,
+            help="PLE vocabulary layout: global_sharded splits across stage ranks; "
+            "attn_tp_sharded splits within attention TP; shared maps one full host table "
+            "per node; peer_sharded directly reads mapped host shards on one node.",
         )
         parser.add_argument(
             "--lm-head-tp-size",
@@ -4807,6 +6048,40 @@ class ServerArgs:
             "with a row's offset in the buffer, so neither is "
             "batch-invariant. Gathers keep the multicast kernels. Turns off "
             "the fused all-reduce+norm. Folded in by --numerics rl-bitwise.",
+        )
+        parser.add_argument(
+            "--owned-attention-output",
+            type=str,
+            default=ServerArgs.owned_attention_output,
+            choices=list(OWNED_ATTENTION_OUTPUTS),
+            help="Muse Spark: how owned-row prefill (extend) forwards return "
+            "attention outputs to the token owners. all-to-all sends each owner "
+            "its rows of every rank's heads and projects them through the whole "
+            "output projection, gathered on every rank after loading: 128 MiB "
+            "(8192 x 8192 BF16) a layer, about 7.75 GiB a rank over 62 layers, "
+            "taken from the KV pool. A numerics change. Refused where Iris owned "
+            "rows do not run.",
+        )
+        parser.add_argument(
+            "--prefill-collective-payload",
+            type=str,
+            default=ServerArgs.prefill_collective_payload,
+            choices=list(PREFILL_COLLECTIVE_PAYLOADS),
+            help="Muse Spark: the payload encoding of the owned-row prefill "
+            "collectives in extend forwards. int8-block16 sends INT8 codes with "
+            "an FP32 scale per 16 elements (a numerics change); decode stays "
+            "BF16, and so do the heads of --owned-attention-output all-to-all.",
+        )
+        parser.add_argument(
+            "--dense-fp8-small-m",
+            type=str,
+            default=ServerArgs.dense_fp8_small_m,
+            choices=["none", "qkv"],
+            help="Muse Spark on gfx950: run decode and verify forwards' QKV "
+            "projection at 33-128 rows as an FP8 GEMM (qkv); prompt K / V "
+            "stays BF16. Startup refuses what it cannot serve. A numerics "
+            "change, refused under --numerics rl-bitwise and "
+            "--batch-invariant-collectives. none keeps BF16.",
         )
         parser.add_argument(
             "--numerics",
@@ -5004,6 +6279,25 @@ class ServerArgs:
             help='Used for PD/EPD disaggregation. "prefill" for prefill-only server, "decode" for decode-only server, and "encode" for a vision-tower-only server that ships image embeddings to a prefill server. If not specified, it is not disaggregated',
         )
         parser.add_argument(
+            "--disaggregation-decode-allocation-policy",
+            type=str,
+            choices=["early", "deferred"],
+            default=ServerArgs.disaggregation_decode_allocation_policy,
+            help="Prefill servers only: what a request's Decode allocation "
+            "gates. 'early' (the default) starts the prefill once every Decode "
+            "rank has allocated the destination; it is deprecated and will be "
+            "removed once 'deferred' supports the layouts that still need it. "
+            "'deferred' (experimental) starts the prefill without waiting for "
+            "the allocation, which the Decode server makes once the prefill "
+            "server holds every page of the prompt, and holds only its KV "
+            "transfer until then. deferred requires attention TP 1, "
+            "--kv-parallel-size 1, --pipeline-parallel-size 1, no "
+            "--enable-external-encoder, --disaggregation-layerwise-interval 0 "
+            "and a model without multimodal input (or --language-model-only). "
+            "Refused with any other --disaggregation-mode; see "
+            "docs/configuration/server.md.",
+        )
+        parser.add_argument(
             "--comm-fusion-max-num-tokens",
             type=int,
             default=ServerArgs.comm_fusion_max_num_tokens,
@@ -5041,19 +6335,15 @@ class ServerArgs:
             default=ServerArgs.disaggregation_layerwise_interval,
             help="The interval of layerwise transfer for disaggregation. Default is 1.",
         )
-        parser.add_argument(
-            "--pdlb-url",
-            type=str,
-            default=None,
-            help="The URL of the PD disaggregation load balancer. If set, the prefill/decode server will register with the load balancer.",
-        )
 
         parser.add_argument(
             "--weight-version",
             type=str,
             default=ServerArgs.weight_version,
             help="Initial model-weight version: the L3 cache's namespace, which a "
-            "flushed weight update naming a new version replaces.",
+            "flushed weight update naming a new version replaces. For sharded peer "
+            "sharing with a draft, explicitly version the target and draft as one pair; "
+            "change the version whenever either checkpoint changes.",
         )
         parser.add_argument(
             "--model-update-config",
@@ -5085,11 +6375,15 @@ class ServerArgs:
             default=ServerArgs.model_update_draft_weights,
             help="Whether a Mooncake weight update also streams the "
             "speculative draft model's weights: 'retain' updates the target "
-            "only, 'refresh' updates target and draft.",
+            "only, 'refresh' updates target and draft. For Ascend disk weight "
+            "discard with a draft model, pass 'retain' explicitly.",
         )
 
     @classmethod
     def from_cli_args(cls, args: argparse.Namespace):
+        from tokenspeed.runtime.plugins.server_args import collect_extra_server_args
+
+        args.extra_server_args = collect_extra_server_args(args)
         args.ep_size = args.expert_parallel_size
 
         # Resolve model (positional model arg vs --model)
@@ -5215,11 +6509,13 @@ class PortArgs:
                 "Example: --dist-init-addr <head-node-ip>:20000"
             )
         else:
-            dist_init_addr = server_args.dist_init_addr.split(":")
-        if len(dist_init_addr) != 2:
-            raise ValueError(
-                "please provide --dist-init-addr as host:port of head node"
-            )
+            try:
+                dist_init_addr = split_host_port(server_args.dist_init_addr)
+            except ValueError:
+                raise ValueError(
+                    "please provide --dist-init-addr as host:port (or [ipv6]:port) "
+                    "of head node"
+                ) from None
 
         dist_init_host, dist_init_port = dist_init_addr
         dist_init_port = int(dist_init_port)
@@ -5269,11 +6565,11 @@ class PortArgs:
             dist_init_port += 10
 
         return PortArgs(
-            tokenizer_ipc_name=f"tcp://{dist_init_host}:{port_base}",
-            scheduler_input_ipc_name=f"tcp://{dist_init_host}:{scheduler_input_port}",
+            tokenizer_ipc_name=f"tcp://{join_host_port(dist_init_host, port_base)}",
+            scheduler_input_ipc_name=f"tcp://{join_host_port(dist_init_host, scheduler_input_port)}",
             nccl_port=port,
-            dist_init_addr=f"{dist_init_host}:{dist_init_port}",
-            rpc_ipc_name=f"tcp://{dist_init_host}:{rpc_port}",
-            metrics_ipc_name=f"tcp://{dist_init_host}:{metrics_ipc_port}",
+            dist_init_addr=join_host_port(dist_init_host, dist_init_port),
+            rpc_ipc_name=f"tcp://{join_host_port(dist_init_host, rpc_port)}",
+            metrics_ipc_name=f"tcp://{join_host_port(dist_init_host, metrics_ipc_port)}",
             tokenizer_worker_ipc_name=None,
         )

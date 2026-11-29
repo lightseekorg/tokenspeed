@@ -16,7 +16,7 @@
 # SOFTWARE.
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 import torch
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -27,10 +27,8 @@ from tokenspeed_kernel.signature import (
     format_signature,
 )
 
-if TYPE_CHECKING:
-    from tokenspeed_kernel.ops.moe._cute_dsl.latent_down import MailboxPublish
-
 __all__ = [
+    "dequantize_fp8_block",
     "quantize_fp8",
     "output_fp8_quant_pack",
     "try_output_fp8_quant_pack",
@@ -844,7 +842,6 @@ def rmsnorm_nvfp4_quant(
     global_scale: torch.Tensor,
     mailbox_sentinel: int | None,
     enable_pdl: bool,
-    mailbox_publish: MailboxPublish | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """RMSNorm a BF16 row and quantize it to NVFP4 in one launch.
 
@@ -853,14 +850,16 @@ def rmsnorm_nvfp4_quant(
     result feeds the TRT-LLM FP4 MoE kernels directly.
 
     With ``mailbox_sentinel`` the rows are this rank's Lamport mailbox, still
-    being filled by the sharded projection's multicast stores: each program
-    polls its row until no BF16 element still holds the sentinel's half, then
-    re-arms the row, so no gather launch stands between the projection and
-    the experts.
+    being filled by the sharded projection's multicast stores, one block per
+    rank: each program polls its row until no BF16 element still holds the
+    sentinel's half, then re-arms the row, so no gather launch stands between
+    the projection and the experts.
 
     Args:
         x: BF16 rows ``[rows, width]`` with ``width`` a multiple of 16; with
-            a sentinel, the contiguous mailbox rows and a power-of-two width.
+            a sentinel, a ``[blocks, rows, block_width]`` view of each block's
+            first ``rows``, read as the blocks' rows side by side; the block
+            width and the side-by-side row width are powers of two.
         weight: Learned affine norm weight ``[width]``.
         eps: Epsilon added to the variance.
         weight_offset: Center added to the checkpoint weight.
@@ -869,8 +868,6 @@ def rmsnorm_nvfp4_quant(
         mailbox_sentinel: The 32-bit word ``x`` is armed with, whose 16-bit
             halves agree, or None for an ordinary tensor.
         enable_pdl: Enable NVIDIA programmatic dependent launch.
-        mailbox_publish: This rank's block for the kernel to store into the
-            mailbox before it polls, or None when the producer stored it.
 
     Returns:
         ``(packed, scales)``: E2M1 pairs as ``uint8 [rows, width // 2]`` and
@@ -889,7 +886,6 @@ def rmsnorm_nvfp4_quant(
         global_scale,
         mailbox_sentinel,
         enable_pdl,
-        mailbox_publish,
     )
 
 
@@ -1044,3 +1040,38 @@ def output_fp8_quant_pack(
         sigmoid_gate=sigmoid_gate,
         enable_pdl=enable_pdl,
     )
+
+
+def dequantize_fp8_block(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Decode contiguous [N,K] or [E,N,K] E4M3 with 128x128 FP32 scales.
+
+    Returns a temporary BF16 tensor. Multiplication takes place in FP32 before
+    BF16 rounding; codes and scales are never mutated or requantized.
+    """
+    if (
+        codes.ndim not in (2, 3)
+        or codes.dtype != torch.float8_e4m3fn
+        or scales.dtype != torch.float32
+        or scales.device != codes.device
+        or not codes.is_contiguous()
+        or not scales.is_contiguous()
+        or tuple(scales.shape)
+        != (
+            *codes.shape[:-2],
+            (codes.shape[-2] + 127) // 128,
+            (codes.shape[-1] + 127) // 128,
+        )
+    ):
+        raise ValueError(
+            "Expected contiguous E4M3 matrices and matching 128x128 FP32 block scales"
+        )
+    kernel = select_kernel(
+        "quantization",
+        "dequantize_fp8_block",
+        format_signature(x=dense_tensor_format(codes.dtype)),
+        traits={},
+        features=frozenset({"batch_invariant"}),
+        override=None,
+        solution=None,
+    )
+    return kernel(codes, scales)
