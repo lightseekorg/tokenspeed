@@ -1494,7 +1494,9 @@ the selected-index and single-buffer KV handoffs.
 `gluon_dsa_prefill_union_gfx950` (`dsa/union_prefill.py`) serves
 `dsa_prefill` for native FP8 (query and latent cache of one FP8 dtype) with
 512 latent and 64 RoPE dims, under `--dsa-slot-order selection`. It is
-GLM-5.3's long-context prefill core.
+GLM-5.3's long-context prefill core. Its staging layouts, gather and
+per-tile products live in `dsa/tile128.py`, which the 128-key-tile decode
+core below shares.
 
 #### Contract
 
