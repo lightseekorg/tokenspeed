@@ -1446,6 +1446,26 @@ share a lock so a new message cannot be stranded on a closing FIFO; an old
 task's teardown cannot erase its replacement. Socket retirement does not
 retire cache identities, room tombstones or possible remote writes.
 
+Before buffering PD/EPD control frames, the project-owned ZMTP reader validates flags and
+enforces a 64 MiB payload limit per frame and multipart message, plus at most
+1024 frames per message. These sockets carry metadata; KV and embedding data
+use the transfer engine. Limits apply before the READY handshake too. Receive
+storage grows only with bytes actually received, never with an untrusted
+advertised length. A protocol error disconnects that peer while the PULL socket
+continues serving others; it cannot authorize request or page retirement.
+[`ts-pd/src/net/zmtp.rs`](../../tokenspeed-engine/crates/ts-pd/src/net/zmtp.rs)
+owns these checks and the TCP ZMTP 3.0 NULL/PUSH/PULL wire, below business-message
+decoding. It shares no receive state across connections. Each peer task owns
+its stream and dies on protocol errors or partial I/O cancellation; a listener
+owns and reaps those tasks. Inbound handshakes share the five-second I/O deadline.
+Accept errors preserve the listener and existing peer tasks: aborted or
+interrupted accepts retry immediately, while other errors log and back off
+asynchronously so resource exhaustion cannot busy-loop. The listener and its
+peers close when their task or runtime is explicitly shut down.
+The send path validates a whole message before writing it. Outgoing frame writes
+are buffered until the multipart message is complete, and receive errors log
+the remote TCP address. Other engine ZMQ sockets keep the upstream dependency.
+
 A decode cache's registration with a route is therefore acknowledged. Each
 registration carries an id; a prefill rank acknowledges it once the
 registration is installed, so the manifests that follow find the cache. An
