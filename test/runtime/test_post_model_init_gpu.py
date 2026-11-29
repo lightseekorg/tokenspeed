@@ -239,7 +239,12 @@ def test_post_model_init_source_lifetime(tmp_path, launch, with_draft):
             [resumed] = driver.control(ResumeSchedulerReqInput())
             assert resumed.success, resumed.message
             assert _generate(driver) == outputs[-1]
-    assert outputs[0] == outputs[1]
+    # Separate launches are not bitwise reproducible on every GPU: B200 CUDA
+    # graph decode logprobs differ across launches by ~4e-5. Within a launch,
+    # reloads are compared exactly above.
+    (keep_ids, keep_logprobs), (retire_ids, retire_logprobs) = outputs
+    assert retire_ids == keep_ids
+    assert retire_logprobs == pytest.approx(keep_logprobs, abs=1e-3)
 
 
 def test_post_model_init_failure_stops_startup(tmp_path, launch, capfd):
