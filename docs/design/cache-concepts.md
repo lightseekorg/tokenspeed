@@ -15,6 +15,10 @@ Compute precision, fusion and parallelism are local choices. The transfer planne
 checks both descriptors before constructing member reads. Persistent storage has
 its own identity.
 
+Direct L3 startup receives the rank's prefix granularity and the resolved model
+context explicitly from bootstrap. These bounds belong to the cache geometry
+and model configuration, not process-global state.
+
 All source members must pin the proposed checkpoint before the holder grants a
 read. All reader members must report retirement before sending RELEASE.
 Only the original holder's matching CLOSED/COMPLETE reply can publish a hit.

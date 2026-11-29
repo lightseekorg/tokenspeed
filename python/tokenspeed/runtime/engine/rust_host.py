@@ -1326,6 +1326,8 @@ def _peer_sharing_settings(
     deployment_id: str,
     geometry,
     l3,
+    prefix_granularity: int,
+    max_model_len: int,
 ) -> PeerSharingSettings:
     """Build the live cache namespace and agree on the TP replica's settings."""
     mapping = server_args.mapping
@@ -1373,8 +1375,8 @@ def _peer_sharing_settings(
             DirectSourceSettings.resolve(
                 server_args.kvstore_storage_direct_config,
                 l3,
-                prefix_granularity=host_cache.memory_plan.prefix_granularity,
-                max_model_len=model_config.context_len,
+                prefix_granularity=prefix_granularity,
+                max_model_len=max_model_len,
             )
             if server_args.enable_kvstore_storage_direct
             else None
@@ -1586,6 +1588,8 @@ class HostBootstrap:
                     deployment_id=device.peer_deployment_id,
                     geometry=device.peer_geometry,
                     l3=l3,
+                    prefix_granularity=device.specs.cache_geometry.prefix_granularity,
+                    max_model_len=model_config.context_len,
                 )
                 peer_config = peer_scheduler_config(
                     name=self.peer_sharing.name,

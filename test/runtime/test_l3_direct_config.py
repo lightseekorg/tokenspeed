@@ -82,6 +82,54 @@ def settings():
     )
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("prefix_granularity", [128, 512])
+@pytest.mark.parametrize("max_model_len", [32768, 131072])
+def test_peer_bootstrap_uses_rank_cache_geometry(
+    monkeypatch, enabled, prefix_granularity, max_model_len
+):
+    from tokenspeed.runtime.cache.peer import PeerGeometry
+    from tokenspeed.runtime.engine.rust_host import _peer_sharing_settings
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    # Address discovery and native-library discovery are external startup inputs.
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.get_local_ip_by_remote",
+        lambda: "192.0.2.1",
+    )
+    monkeypatch.setenv("TOKENSPEED_MOONCAKE_LIBRARY", "test-transfer.so")
+    args = ServerArgs(
+        model="unavailable",
+        world_size=1,
+        nprocs_per_node=1,
+        peer_prefix_port=19680,
+        peer_prefix_landing_tier="device",
+        kvstore_storage_backend="mooncake" if enabled else None,
+        disaggregation_mode="prefill",
+        enable_kvstore_storage_direct=enabled,
+    )
+    args.mapping.rank = 0
+    geometry = PeerGeometry(device=(), host=None, regions=())
+    l3 = settings() if enabled else None
+    peer = _peer_sharing_settings(
+        args,
+        deployment_id="schema",
+        geometry=geometry,
+        l3=l3,
+        prefix_granularity=prefix_granularity,
+        max_model_len=max_model_len,
+    )
+    assert peer.geometry is geometry
+    if enabled:
+        assert peer.storage.l3 is l3
+        assert peer.storage.prefix_granularity == prefix_granularity
+        assert json.loads(peer.storage.config)["max_restore_tokens"] == min(
+            max_model_len - 1, 65536
+        )
+    else:
+        assert peer.storage is None
+
+
 def config():
     return dict(
         library="test-offload.so",
