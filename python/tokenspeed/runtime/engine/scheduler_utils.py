@@ -156,6 +156,7 @@ def make_config(
     max_kv_page_num: int = 0,
     checkpoint_retention_requests: int | None = None,
     checkpoint_retention_leaf_distance: int | None = None,
+    state_checkpoint_chunk_interval: int = 0,
     prefill_chunk_yield_tokens: int = 0,
     shared_l2_config: SharedL2Config | None = None,
 ) -> SchedulerConfig:
@@ -276,6 +277,11 @@ def make_config(
             ``--checkpoint-retention-leaf-distance``: checkpoints within this
             many later requests of the newest on their branch rank as it does. None keeps the
             scheduler's default, 0.
+        state_checkpoint_chunk_interval:
+            ``--state-checkpoint-chunk-interval``: a long prefill publishes its
+            State at page-aligned chunk ends at least this many tokens past
+            the request's previous State checkpoint, and its chunks end on
+            pages. 0 is off. Requires prefix caching and a State group.
         prefill_chunk_yield_tokens:
             ``--prefill-chunk-yield-tokens``: the most tokens a prefill chunk
             that cannot finish its prompt gives up, page-aligned, so that
@@ -365,6 +371,9 @@ def make_config(
         cfg.checkpoint_retention_requests = checkpoint_retention_requests
     if checkpoint_retention_leaf_distance is not None:
         cfg.checkpoint_retention_leaf_distance = checkpoint_retention_leaf_distance
+    if state_checkpoint_chunk_interval:
+        # Set only when on, as above.
+        cfg.state_checkpoint_chunk_interval = state_checkpoint_chunk_interval
     if prefill_chunk_yield_tokens:
         # Set only when on, for the same reason.
         cfg.prefill_chunk_yield_tokens = prefill_chunk_yield_tokens

@@ -256,6 +256,20 @@ struct SchedulerConfig {
     // Requires state_checkpoint_in_forward, except on the D role, where it has
     // no effect; so does a model without State groups.
     bool demote_superseded_state_checkpoints{false};
+    // A long prefill also publishes its live State at chunk ends: a chunk end
+    // on a prefix page boundary at least this many tokens past the request's
+    // previous State checkpoint (where it resumed, or the last chunk end this
+    // published) is a publication point like a junction, and a chunk that
+    // does not complete its prompt is cut down to a page boundary so that it
+    // can be one (PageAlignedChunkTokens). Without it a long prompt leaves a
+    // State checkpoint only at its pre-tail boundary and its prompt end, so a
+    // later prompt that diverges inside it -- a fork of a long context --
+    // resumes at the previous checkpoint, often 0. Each such checkpoint holds
+    // one block per State group until eviction takes it like any cached
+    // entry. 0 (the default) is off. Requires prefix caching and a cacheable
+    // State group; refused with checkpoint_granularity > 1, which shapes
+    // chunks itself (docs/design/scheduler.md §1.2).
+    std::int32_t state_checkpoint_chunk_interval{0};
     // Under cache pressure, a State checkpoint more than
     // checkpoint_retention_leaf_distance from the newest checkpoint on its
     // branch ranks as if last used this many new requests ago, or at its own

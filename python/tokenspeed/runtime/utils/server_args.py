@@ -584,6 +584,9 @@ class ServerArgs:
     # Checkpoints within this many later requests of the newest on their
     # branch rank as it does. None is the scheduler's default, 0.
     checkpoint_retention_leaf_distance: int | None = None
+    # Hybrid models: a long prefill publishes its State at page-aligned chunk
+    # ends at least this many tokens past its previous checkpoint. 0 is off.
+    state_checkpoint_chunk_interval: int = 0
     # JSON on the CLI, normalized once to generic runtime options.
     kv_offload_config: str | dict | None = None
     # special kv cache
@@ -4244,6 +4247,23 @@ class ServerArgs:
             "does under --checkpoint-retention-requests. 0 protects only the "
             "newest request's checkpoints; 1 also the previous turn's. From 0 "
             "to 4. Default: 0.",
+        )
+        parser.add_argument(
+            "--state-checkpoint-chunk-interval",
+            type=int,
+            dest="state_checkpoint_chunk_interval",
+            default=ServerArgs.state_checkpoint_chunk_interval,
+            help="Hybrid (recurrent-state) models: a long prefill also publishes "
+            "its recurrent state at chunk ends at least this many tokens past the "
+            "request's previous state checkpoint, and chunks that do not complete "
+            "their prompt end on a prefix page boundary so that they can. A later "
+            "prompt that diverges inside a long prompt (a fork of a long context, "
+            "or a next turn that changes the end of the previous prompt) then "
+            "resumes at the last such chunk end before the divergence instead of "
+            "recomputing from the previous checkpoint, often the start. Each "
+            "checkpoint holds one state block until the cache evicts it. 0 (the "
+            "default) is off. Requires prefix caching. See "
+            "docs/design/scheduler.md section 1.2.",
         )
 
         # KVStore

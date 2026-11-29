@@ -615,6 +615,18 @@ def test_checkpoint_retention_leaf_distance_is_passed_when_given(flags, leaf_dis
 
 
 @pytest.mark.parametrize(
+    "flags, interval",
+    [([], 0), (["--state-checkpoint-chunk-interval", "8192"], 8192)],
+)
+def test_the_chunk_state_checkpoint_interval_reaches_the_scheduler(flags, interval):
+    args = prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
+    cfg = _config(
+        args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    )
+    assert cfg.state_checkpoint_chunk_interval == interval
+
+
+@pytest.mark.parametrize(
     "flags, enabled",
     [([], False), (["--enable-state-checkpoint-in-forward"], True)],
 )

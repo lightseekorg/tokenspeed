@@ -352,6 +352,7 @@ def scheduler_config_from_args(
         ),
         checkpoint_retention_requests=server_args.checkpoint_retention_requests,
         checkpoint_retention_leaf_distance=server_args.checkpoint_retention_leaf_distance,
+        state_checkpoint_chunk_interval=server_args.state_checkpoint_chunk_interval,
         prefill_chunk_yield_tokens=server_args.scheduler_prefill_chunk_yield_tokens,
         shared_l2_config=shared_l2_config,
     )

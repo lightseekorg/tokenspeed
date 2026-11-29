@@ -144,6 +144,23 @@ void SchedulerConfig::Validate() const {
         throw std::invalid_argument(
             "Scheduler: demote_superseded_state_checkpoints requires state_checkpoint_in_forward");
     }
+    if (state_checkpoint_chunk_interval < 0) {
+        throw std::invalid_argument("Scheduler: state_checkpoint_chunk_interval must be >= 0");
+    }
+    if (state_checkpoint_chunk_interval > 0) {
+        if (disable_prefix_cache) {
+            throw std::invalid_argument("Scheduler: state_checkpoint_chunk_interval requires prefix caching");
+        }
+        if (std::ranges::none_of(cache_groups, [](const auto& group) {
+                return group.attn_kind == AttnKind::kState && !group.replayable;
+            })) {
+            throw std::invalid_argument("Scheduler: state_checkpoint_chunk_interval requires a cacheable State group");
+        }
+        if (std::ranges::any_of(cache_groups, [](const auto& group) { return group.checkpoint_granularity > 1; })) {
+            throw std::invalid_argument(
+                "Scheduler: state_checkpoint_chunk_interval does not apply to checkpoint_granularity > 1");
+        }
+    }
     if (prefill_chunk_yield_tokens < 0) {
         throw std::invalid_argument(
             "Scheduler: prefill_chunk_yield_tokens (--prefill-chunk-yield-tokens) must be >= 0");

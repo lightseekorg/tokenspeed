@@ -156,6 +156,35 @@ TEST(PrefillChunkTokensTest, DebitsTheHitReplayAndKeepsTheFinalWindow) {
     EXPECT_EQ(PrefillChunkTokens(hybrid, 3, false, 5, 7, 0), 5);
 }
 
+// With periodic chunk-end State checkpoints
+// (SchedulerConfig::state_checkpoint_chunk_interval) a chunk that cannot
+// finish its prompt ends on a page boundary.
+TEST(PageAlignedChunkTokensTest, AChunkThatCannotFinishEndsOnAPage) {
+    BlockPool plain_pool(16, {1});
+    const CacheCoordinator plain =
+        MakeCoordinator(FullOnlySpecs(), 4, plain_pool, /*enable_l3_storage=*/false, nullptr, /*disk_pool=*/nullptr,
+                        /*snapshot_pool=*/nullptr, false, /*write_back_evictions=*/false,
+                        /*checkpoint_retention_requests=*/0);
+    // (first_pos, tokens, unscheduled, junction)
+    EXPECT_EQ(PageAlignedChunkTokens(plain, 16, 8, 100, 0), 8) << "already on the page at 24";
+    EXPECT_EQ(PageAlignedChunkTokens(plain, 16, 7, 100, 0), 4) << "23 down to the page at 20";
+    EXPECT_EQ(PageAlignedChunkTokens(plain, 6, 8, 100, 0), 6) << "from a tail at 6, down to the page at 12";
+    EXPECT_EQ(PageAlignedChunkTokens(plain, 6, 1, 100, 0), 1) << "no page boundary past 6 within the chunk";
+    EXPECT_EQ(PageAlignedChunkTokens(plain, 16, 7, 7, 0), 7) << "the chunk completes its prompt";
+    EXPECT_EQ(PageAlignedChunkTokens(plain, 16, 5, 100, 21), 5) << "the chunk ends at its junction";
+    EXPECT_EQ(PageAlignedChunkTokens(plain, 16, 0, 100, 0), 0);
+
+    // The cut only lengthens the remainder: 62 of 70 leaves 8, a whole replay
+    // window, and its cut to the page at 60 leaves 10.
+    BlockPool pool(64, {1, 1, 1});
+    const CacheCoordinator replay =
+        MakeCoordinator(ReplayableSpecs(), 4, pool, /*enable_l3_storage=*/false, nullptr, /*disk_pool=*/nullptr,
+                        /*snapshot_pool=*/nullptr, false, /*write_back_evictions=*/false,
+                        /*checkpoint_retention_requests=*/0);
+    EXPECT_EQ(PageAlignedChunkTokens(replay, 0, 62, 70, 0), 60);
+    EXPECT_EQ(ChunkKeepingFinalWindow(60, 70, replay.ReplayWindowTokens()), 60);
+}
+
 // A chunk that cannot finish gives way to whole prompts behind it
 // (SchedulerConfig::prefill_chunk_yield_tokens): it ends on the last page at
 // least the yielded tokens before its budget's end.

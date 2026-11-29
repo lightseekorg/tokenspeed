@@ -127,6 +127,31 @@ std::int32_t inForwardStateCheckpoint(const CheckpointProductionConfig& producti
                                         config.prefix_replay_tokens);
 }
 
+// A local chunk of `tokens` from first_pos as its round's budget and junction
+// shaped it, cut down to a page boundary when chunk ends publish periodic
+// State checkpoints (SchedulerConfig::state_checkpoint_chunk_interval).
+std::int32_t periodicCheckpointChunkTokens(const SchedulerConfig& config, const CacheCoordinator& coordinator,
+                                           std::int32_t first_pos, std::int32_t tokens, std::int32_t unscheduled,
+                                           std::int32_t junction_tokens) {
+    if (config.state_checkpoint_chunk_interval == 0) {
+        return tokens;
+    }
+    return PageAlignedChunkTokens(coordinator, first_pos, tokens, unscheduled, junction_tokens);
+}
+
+// Whether a chunk that ended at `frontier` publishes the live State there as
+// a periodic checkpoint (SchedulerConfig::state_checkpoint_chunk_interval):
+// the frontier lies on a page boundary at least the interval past the
+// request's previous State checkpoint, where it resumed or the last chunk end
+// that published.
+bool endsAtPeriodicCheckpoint(const SchedulerConfig& config, const CacheCoordinator& coordinator,
+                              const fsm::CacheProgress& progress, std::int32_t frontier) {
+    const std::int32_t interval = config.state_checkpoint_chunk_interval;
+    return interval > 0 && frontier % coordinator.PrefixGranularity() == 0 &&
+           std::int64_t{frontier} - std::max(progress.resume_tokens, progress.chunk_state_checkpoint_tokens) >=
+               interval;
+}
+
 // Adds the copy-in blocks an admission reserved (AdmissionResult::
 // copy_in_blocks: null for the slots it allocated no block for) to the ones
 // the request holds, slot by slot.
@@ -551,7 +576,10 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     const auto local_chunk = [&](std::int32_t budget) {
         budget = static_cast<std::int32_t>(
             std::min<std::int64_t>(budget, std::max<std::int64_t>(0, kv_token_limit - hit_tokens)));
-        return PrefillChunkTokens(coordinator_, hit_tokens, /*resumes_hit=*/true, unscheduled, budget, junction_tokens);
+        return periodicCheckpointChunkTokens(
+            config_, coordinator_, hit_tokens,
+            PrefillChunkTokens(coordinator_, hit_tokens, /*resumes_hit=*/true, unscheduled, budget, junction_tokens),
+            unscheduled, junction_tokens);
     };
     const std::int32_t unyielded_budget = remaining;
     if (source == fsm::PrefillSource::kLocal) {
@@ -562,10 +590,13 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         std::min<std::int64_t>(remaining, std::max<std::int64_t>(0, kv_token_limit - hit_tokens)));
     // A landing fills its span in one transfer; no junction cut can shorten
     // it.
-    std::int32_t tokens_this_round = source != fsm::PrefillSource::kLocal
-                                         ? landing_end - hit_tokens
-                                         : PrefillChunkTokens(coordinator_, hit_tokens, /*resumes_hit=*/true,
-                                                              unscheduled, remaining, junction_tokens);
+    std::int32_t tokens_this_round =
+        source != fsm::PrefillSource::kLocal
+            ? landing_end - hit_tokens
+            : periodicCheckpointChunkTokens(config_, coordinator_, hit_tokens,
+                                            PrefillChunkTokens(coordinator_, hit_tokens, /*resumes_hit=*/true,
+                                                               unscheduled, remaining, junction_tokens),
+                                            unscheduled, junction_tokens);
     // The chunk gave way only if it ends before the one the whole budget
     // allowed: a junction or the KV limit may end both at the same place.
     if (source == fsm::PrefillSource::kLocal && remaining < unyielded_budget) {
@@ -823,8 +854,11 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
     const auto chunk = [&](std::int32_t budget) {
         budget = static_cast<std::int32_t>(
             std::min<std::int64_t>(budget, std::max<std::int64_t>(0, kv_token_limit - first_pos)));
-        const std::int32_t tokens = PrefillChunkTokens(coordinator_, first_pos, /*resumes_hit=*/false, unscheduled,
-                                                       budget, cache_progress.junction_tokens);
+        const std::int32_t tokens =
+            periodicCheckpointChunkTokens(config_, coordinator_, first_pos,
+                                          PrefillChunkTokens(coordinator_, first_pos, /*resumes_hit=*/false,
+                                                             unscheduled, budget, cache_progress.junction_tokens),
+                                          unscheduled, cache_progress.junction_tokens);
         return tokens == 0
                    ? 0
                    : PlanCheckpointMaterialization(state_checkpoint, first_pos, tokens, cache_progress.junction_tokens,
@@ -850,10 +884,13 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
     // The chunk that ended at the junction publishes its natural checkpoint
     // there: its state, under the tail's hash, but not the KV the junction
     // has cached already (PublicationPoint::kStateCheckpoint). So does one
-    // that happened to end at the in-forward checkpoint's boundary; every
-    // other chunk end publishes only its completed full pages.
+    // that happened to end at the in-forward checkpoint's boundary, and one
+    // that ended where a periodic checkpoint is due
+    // (SchedulerConfig::state_checkpoint_chunk_interval); every other chunk
+    // end publishes only its completed full pages.
     const bool ends_at_junction = cache_progress.junction_tokens > 0 && first_pos == cache_progress.junction_tokens;
     const bool ends_at_state_checkpoint = state_checkpoint > 0 && first_pos == state_checkpoint;
+    const bool ends_at_periodic_checkpoint = endsAtPeriodicCheckpoint(config_, coordinator_, cache_progress, first_pos);
     StagedCacheProgress staged{cache_progress};
     if (first_pos >= cache_progress.junction_tokens) {
         cache_progress.junction_tokens = 0;
@@ -861,10 +898,14 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
     if (ends_at_state_checkpoint) {
         cache_progress.published_state_checkpoint_tokens = state_checkpoint;
     }
+    if (ends_at_periodic_checkpoint) {
+        cache_progress.chunk_state_checkpoint_tokens = first_pos;
+    }
     const RequestProgress progress = AdvanceRequestProgress(
         *request, cache_progress, request->NumComputedTokens(), coordinator_.PrefixGranularity(),
         config_.StreamsDeviceCacheToHost(),
-        ends_at_junction || ends_at_state_checkpoint ? PublicationPoint::kStateCheckpoint : PublicationPoint::kChunk,
+        ends_at_junction || ends_at_state_checkpoint || ends_at_periodic_checkpoint ? PublicationPoint::kStateCheckpoint
+                                                                                    : PublicationPoint::kChunk,
         /*allow_state_checkpoint=*/true, /*preserve_source_blocks=*/config_.role == Role::kP,
         /*publish_to_cache=*/config_.PublishesCompletedPages());
 

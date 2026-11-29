@@ -97,6 +97,10 @@ struct CacheProgress {
     // zero without one. Kept after the blocks are let go: the finish reads it
     // (SchedulerConfig::demote_superseded_state_checkpoints).
     std::int32_t published_state_checkpoint_tokens{0};
+    // The last chunk end that published the live State as a periodic
+    // checkpoint (SchedulerConfig::state_checkpoint_chunk_interval); zero for
+    // none.
+    std::int32_t chunk_state_checkpoint_tokens{0};
     // One aligned input checkpoint and its non-replayable sliding windows.
     // Kept while the request runs: restricted State cannot publish a decode
     // frontier to replace it. Admission may release this optional hold for
