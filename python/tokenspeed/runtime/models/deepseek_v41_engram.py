@@ -77,6 +77,7 @@ import weakref
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from typing import TypeAlias
 
 import numpy as np
 import torch
@@ -848,7 +849,7 @@ def _dequant_fp8_e8m0(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor
 
 
 # None selects ordinary GPU storage sharded across attention TP.
-EngramStorage = EngramGroup | EngramHostAlloc | None
+EngramStorage: TypeAlias = EngramGroup | EngramHostAlloc | None
 
 
 class RowShardedEngramEmbedding(nn.Module):
