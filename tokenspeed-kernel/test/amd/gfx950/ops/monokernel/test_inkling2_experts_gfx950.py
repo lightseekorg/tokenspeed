@@ -31,10 +31,6 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from tokenspeed_kernel.numerics.torch.activation import (
-    deinterleave_gate_up,
-    torch_situ_and_mul,
-)
 from tokenspeed_kernel.numerics.torch.quantization import (
     dequantize_nvfp4_blocks,
     fake_quantize_block_scaled_nvfp4,
@@ -264,8 +260,17 @@ def _regular_swiglu(dims, gate_up, weights, ids):
 def _swiglu(gu, gamma):
     """Inkling's capped SwiGLU of interleaved FP32 ``gu``, times ``gamma``,
     rounded to BF16."""
-    h = torch_situ_and_mul(deinterleave_gate_up(gu), 4.0, 25.0)
-    return (h * gamma).bfloat16().float()
+    # Keep the strided views: on CPU, ATen's sigmoid takes a scalar loop for
+    # them, whose FP32 results the kernels match bit for bit. A contiguous
+    # copy (as torch_situ_and_mul's [gate | up] input) takes the SIMD loop,
+    # which differs by an ulp in about 3% of values and flips BF16 roundings.
+    g, u = gu[0::2], gu[1::2]
+    sg = torch.sigmoid(g)
+    return (
+        (((4 * torch.tanh(g / 4) * sg) * (25 * torch.tanh(u / 25))) * gamma)
+        .bfloat16()
+        .float()
+    )
 
 
 @pytest.mark.parametrize("dims,rows,chain", CASES, ids=IDS)
