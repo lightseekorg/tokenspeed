@@ -2554,14 +2554,9 @@ def _launch_pipeline_fp32_or_native(
 FP8_CHANNEL_MIN_M = 256
 # (N, K) -> fewest rows from which the per-channel GEMM measured faster than
 # the Triton row-wise GEMM (MI355X graph replay, cold weights; both after the
-# same token quantizer), the Qwen3.8-Flash-Next TP1 projections:
-#   GDN in_proj 16480 x 2560: 37 vs 45 us at 512 rows, 690 vs 933 at 16384
-#   attention QKV 13312 x 2560: 39 vs 49 us at 1024 rows (Triton is faster
-#     at 512), 519 vs 641 at 16384
-#   output projection 2560 x 6144: 68 vs 81 us at 4096 rows (Triton is
-#     faster at 512-2048), 220 vs 245 at 16384
-#   QSA indexer 640 x 2560: 36 vs 45 us at 16384 rows (Triton is faster at
-#     8192 and fewer, where 256-row tiles leave the CUs idle)
+# same token quantizer), the Qwen3.8-Flash-Next TP1 projections. Below each
+# bound the Triton GEMM is faster: the narrower the output, the more rows the
+# 256-row tiles need before they keep the CUs busy.
 FP8_CHANNEL_PREFERRED_MIN_M: dict[tuple[int, int], int] = {
     (16480, 2560): 512,
     (13312, 2560): 1024,

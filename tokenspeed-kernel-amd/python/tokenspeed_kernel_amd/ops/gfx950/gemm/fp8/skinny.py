@@ -390,12 +390,11 @@ _SKINNY_FP8_CONFIGS: dict[tuple[int, int], tuple[int, int]] = {
     # Muse Spark's TP4 QKV slice.
     (4608, 8192): (2, 128),
     # Qwen3.8-Flash-Next TP1 GDN out_proj and attention o_proj: six splits
-    # put 240 programs on the 40 column tiles; with the token quantizer,
-    # 10.0 us at 32 rows and 11.7 us at 64 (MI355X graph replay), against
-    # 23.5-23.9 us for the Triton row-wise GEMM and 13.1-15.8 us for BF16.
+    # put 240 programs on the 40 column tiles; with the token quantizer it
+    # beats the Triton row-wise GEMM and the BF16 GEMM at 32-64 rows.
     (2560, 6144): (6, 128),
-    # The QSA indexer's q/k projection: 9.0-11.4 us at 32-128 rows against
-    # 12.3-21.2 us for the Triton row-wise GEMM.
+    # The QSA indexer's q/k projection: faster than the Triton row-wise GEMM
+    # at 32-128 rows.
     (640, 2560): (2, 128),
 }
 

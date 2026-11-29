@@ -720,9 +720,9 @@ def triton_scaled_mm(
         elif next_power_of_2_M <= 128:
             tile_shape = (64, 128, 128)
         elif is_small_N and next_power_of_2_M <= 512 and current_platform().is_amd:
-            # Few output tiles: 64 x 64 keeps the CUs busy. A 2560 x 6144
-            # weight at 129-416 rows took 21 us against 41 us with 128 x 128
-            # tiles (MI355X graph replay, cold weights).
+            # Few output tiles: 64 x 64 keeps the CUs busy (a 2560 x 6144
+            # weight at 129-416 rows runs about twice as fast as with
+            # 128 x 128 tiles on MI355X).
             tile_shape = (64, 64, 256)
         else:
             tile_shape = (128, 128, 128)

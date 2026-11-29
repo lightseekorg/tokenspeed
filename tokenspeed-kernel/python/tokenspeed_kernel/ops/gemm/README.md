@@ -330,7 +330,7 @@ row and a prefill row of the same token can therefore differ in the last
 bits, as they already can between any two GEMMs. Past those rows, the skinny
 FP8 GEMM, the Triton row-wise GEMM or, for prefill rows of the measured
 shapes, the Gluon per-channel GEMM (`gluon_mm_fp8_channel_gfx950`) run on the
-quantized rows. The AMD ops README records the shapes and measurements.
+quantized rows. The AMD ops README documents these kernels and their shapes.
 
 ## Startup tuning coverage
 

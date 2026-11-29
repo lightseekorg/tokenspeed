@@ -462,8 +462,8 @@ MFMA operand layout.
 Weight shapes with measured tiles (`_A16W8_TILES`, the Qwen3.8-Flash-Next
 TP1 FP8 projections) take a 128-wide K step (256 at 1-4 rows of the
 6144-deep output projection) and 16-64 columns a program, 2-4 programs a
-CU: the GDN in_proj (16480 x 2560) streams at 3.9 TB/s at 4 rows (10.8 us,
-against 17.0 us for its BF16 GEMV), 16% faster than the generic rule.
+CU; at decode rows these tiles beat the generic rule and the BF16 GEMVs of
+the same shapes.
 
 ### gfx950 skinny FP8 projection
 
@@ -618,20 +618,9 @@ epilogue loads the 256 row and 256 column scales of its tile once.
 
 #### Performance
 
-MI355X graph replay, cold weights, GEMM only (the token quantizer adds 24 us
-at 16384 x 2560 and 50 us at 16384 x 6144; it streams at 5-6 TB/s):
-
-| N x K | rows | Gluon | Triton row-wise | hipBLASLt BF16 |
-|---|---|---|---|---|
-| 16480 x 2560 | 16384 | 690 us (2.00 PF) | 933 us (1.48 PF) | 1092 us |
-| 13312 x 2560 | 16384 | 519 us (2.15 PF) | 641 us (1.74 PF) | 870 us |
-| 2560 x 6144 | 16384 | 220 us (2.34 PF) | 245 us (2.11 PF) | 398 us |
-| 640 x 2560 | 16384 | 36 us (1.50 PF) | 45 us (1.19 PF) | 52 us |
-| 16480 x 2560 | 4096 | 189 us (1.83 PF) | 246 us (1.40 PF) | 328 us |
-
-For reference, hipBLASLt's row-wise scaled FP8 GEMM (`torch._scaled_mm`)
-takes 1367 us at 16384 x 16480 x 2560 untuned and 620 us (2.23 PF) with a
-TunableOp-tuned solution.
+At the shapes and row counts it is selected for, it runs ahead of both the
+Triton row-wise GEMM and the BF16 hipBLASLt GEMM it replaces. The token
+quantizer before it is a separate, memory-bound launch.
 
 ### gfx950 MXFP8 decode projection
 

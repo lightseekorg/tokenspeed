@@ -160,8 +160,8 @@ _A16W8_TILE_BYTES_PER_LANE = 128
 # A 128-wide K step keeps two iterations in flight with registers to spare,
 # and 16-64 columns a program spread the weight over 2-4 programs a CU.
 _A16W8_TILES: dict[tuple[int, int], dict[int, tuple[int, int]]] = {
-    # Qwen3.8-Flash-Next TP1 GDN in_proj (q, k, v, z, b, a): 10.7 us at 4
-    # rows (3.9 TB/s), 16% faster than the rule.
+    # Qwen3.8-Flash-Next TP1 GDN in_proj (q, k, v, z, b, a); faster than the
+    # rule at decode rows.
     (16480, 2560): {
         1: (16, 128),
         4: (16, 128),
@@ -201,10 +201,10 @@ _A16W8_TILES_MAX_M = 32
 # (the token quantizer plus the skinny FP8 GEMM where it has a config, else
 # the Triton row-wise GEMM), MI355X graph replay.
 _A16W8_PREFERRED_MAX_M: dict[tuple[int, int], int] = {
-    (16480, 2560): 16,  # 14.5 us vs 18.5 at 16 rows; 20.6 vs 18.7 at 32
-    (2560, 6144): 16,  # 9.0 us vs 9.5 at 16-17 rows; 14.1 vs 10.0 at 32
-    (13312, 2560): 32,  # 13.4 us vs 18.2 at 32 rows
-    (640, 2560): 32,  # 7.2 us vs 9.0 at 32 rows
+    (16480, 2560): 16,  # the W8A8 GEMM is faster from 32 rows
+    (2560, 6144): 16,  # the W8A8 GEMM is faster from 32 rows
+    (13312, 2560): 32,
+    (640, 2560): 32,
 }
 
 
