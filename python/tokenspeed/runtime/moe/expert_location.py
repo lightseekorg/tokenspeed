@@ -419,7 +419,7 @@ class ExpertLocationMetadata:
     # -------------------------------- load recording ---------------------------------
 
     def enable_load_recording(
-        self, mapping: Mapping, *, local_rows: bool = False, windowed: bool = False
+        self, mapping: Mapping, *, local_rows: bool, windowed: bool
     ) -> None:
         """Allocate the per-physical-expert route counters the router bumps.
 
@@ -432,6 +432,11 @@ class ExpertLocationMetadata:
         Args:
             mapping: The parallel layout, which lays out the ranks' rows in
                 the MoE input.
+            local_rows: Mark only rank-local rows when true. Otherwise use the
+                gathered MoE row layout described by mapping.
+            windowed: Start with recording disabled and use a device gate to
+                count only during an enabled window. Otherwise count on every
+                forward that uses this placement.
         """
         self.physical_load = torch.zeros(
             (self.num_layers, self.num_physical_experts),
@@ -944,7 +949,7 @@ def expert_load_recording_enabled() -> bool:
 
 
 def build_expert_placement(
-    server_args: ServerArgs, model_config: ModelConfig, *, draft: bool = False
+    server_args: ServerArgs, model_config: ModelConfig, *, draft: bool
 ) -> ExpertLocationMetadata | None:
     """Build the serving placement, or None when routing stays untouched.
 
@@ -954,6 +959,13 @@ def build_expert_placement(
     (``supports_expert_placement``): a placement only a model's MoE layers
     consume is otherwise a silent no-op, so any other model is refused. Load
     recording allocates the counters the router bumps.
+
+    Args:
+        server_args: Serving options that control placement and load recording.
+        model_config: Configuration for the runner whose placement is built.
+        draft: Build a separate trivial placement for a supported draft with
+            online draft EPLB enabled, or return None if that path is disabled
+            or unsupported. When false, use the target's configured placement.
     """
     if not expert_placement_requested(server_args) or (
         draft and (not server_args.enable_eplb or not server_args.eplb_balance_draft)

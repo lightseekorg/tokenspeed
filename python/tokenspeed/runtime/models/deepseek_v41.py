@@ -3194,8 +3194,12 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
 
     @property
     def routed_experts_weights_of_layer(self):
-        # The kernel interleaves MXFP4 and packs UE8M0 in place. These contiguous
-        # slot views own the bytes of the strided tensors held by captured kernels.
+        """Return contiguous views of the processed MXFP4 weight and UE8M0 scale slots.
+
+        Each layer maps to its gate/up weights and scales, then its down weights
+        and scales. The views share storage with the strided tensors used by
+        captured kernels, so overwriting a slot updates those kernels' inputs.
+        """
         return {
             layer.ffn.layer_index: (
                 layer.ffn.experts.w13_weight.data,

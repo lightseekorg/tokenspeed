@@ -207,7 +207,7 @@ def test_load_record_is_per_rank_and_merges_across_ranks(tmp_path):
     records = []
     for ep_rank in (0, 1):
         placement = _placement(ep_rank)
-        placement.enable_load_recording(_mapping())
+        placement.enable_load_recording(_mapping(), local_rows=False, windowed=False)
         assert placement.physical_load.dtype == torch.int64
         # Each rank counted its own tokens' routes (all-to-all EP).
         placement.physical_load.copy_(
@@ -239,7 +239,7 @@ def test_load_record_is_per_rank_and_merges_across_ranks(tmp_path):
     # Records of another placement cannot be merged in.
     other = _placement(0)
     other.physical_to_logical_map_cpu[0, 0] = 1
-    other.enable_load_recording(_mapping(1))
+    other.enable_load_recording(_mapping(1), local_rows=False, windowed=False)
     torch.save(other.load_record(other.physical_load), tmp_path / "x.expert-load.pt")
     with pytest.raises(ValueError, match="different expert placement"):
         merge_expert_load_records(records + [tmp_path / "x.expert-load.pt"])
@@ -248,7 +248,7 @@ def test_load_record_is_per_rank_and_merges_across_ranks(tmp_path):
 @pytest.mark.parametrize("windows", [(0, 0), (2, 2), (2, 0), (0, 2), (2, 3)])
 def test_init_expert_location_merges_a_directory_of_records(tmp_path, windows):
     placement = _placement(0)
-    placement.enable_load_recording(_mapping())
+    placement.enable_load_recording(_mapping(), local_rows=False, windowed=False)
     for ep_rank in (0, 1):
         placement.physical_load.fill_(ep_rank + 1)
         record = placement.load_record(placement.physical_load) | {"ep_rank": ep_rank}
@@ -290,7 +290,7 @@ def test_init_expert_location_form_is_decided_by_shape_not_by_glob_characters(
     """Inline JSON, a directory, a file and a glob each take their own path;
     JSON containing ``[``/``?`` is never mistaken for a pattern."""
     placement = _placement(0)
-    placement.enable_load_recording(_mapping())
+    placement.enable_load_recording(_mapping(), local_rows=False, windowed=False)
     placement.physical_load.fill_(2)
     record = placement.load_record(placement.physical_load)
     torch.save(record, tmp_path / "p-TP0.expert-load.pt")
@@ -417,7 +417,7 @@ def test_build_expert_placement_refuses_models_that_do_not_opt_in():
         expert_location, "get_model_architecture", return_value=(Plain, "Plain")
     ):
         with pytest.raises(ValueError, match="does not route through"):
-            build_expert_placement(args, model_config)
+            build_expert_placement(args, model_config, draft=False)
     with (
         mock.patch.object(
             expert_location, "get_model_architecture", return_value=(Placed, "Placed")
@@ -428,13 +428,13 @@ def test_build_expert_placement_refuses_models_that_do_not_opt_in():
             return_value=_placement(0),
         ),
     ):
-        placement = build_expert_placement(args, model_config)
+        placement = build_expert_placement(args, model_config, draft=False)
     assert placement.physical_load is not None  # stat recording allocated
     assert placement.load_rows is not None  # with its live-row mask
     # Without a request there is no placement, whatever the model.
     args.ep_num_redundant_experts = 0
     args.expert_distribution_recorder_mode = None
-    assert build_expert_placement(args, model_config) is None
+    assert build_expert_placement(args, model_config, draft=False) is None
 
 
 @pytest.mark.parametrize(
@@ -485,7 +485,9 @@ def test_build_expert_placement_owns_the_all_to_all_static_dispatch_map(
             return_value=_placement(0),
         ),
     ):
-        placement = build_expert_placement(args, SimpleNamespace(hf_config=None))
+        placement = build_expert_placement(
+            args, SimpleNamespace(hf_config=None), draft=False
+        )
     assert (placement._rank_dispatch_map is not None) == built
     if built:
         info = ExpertLocationDispatchInfo.init_new(
@@ -544,7 +546,7 @@ def test_replica_table_has_the_fixed_width_r_plus_one():
 
 def test_update_layers_rewrites_rows_in_place_and_reaches_the_views():
     placement = _placement(ep_rank=1)
-    placement.enable_load_recording(_mapping())
+    placement.enable_load_recording(_mapping(), local_rows=False, windowed=False)
     static_before = placement.rank_dispatch_map()
     # The router's views: the per-layer slices it indexes during a forward.
     replicas_view = placement.logical_to_all_physical_map[1]
@@ -598,7 +600,7 @@ def test_update_layers_rewrites_rows_in_place_and_reaches_the_views():
 
 def test_snapshot_load_reads_then_zeroes_the_counters_with_their_map():
     placement = _placement(ep_rank=0)
-    placement.enable_load_recording(_mapping())
+    placement.enable_load_recording(_mapping(), local_rows=False, windowed=False)
     placement.physical_load.copy_(
         torch.tensor([[1, 0, 0, 0, 1, 0], [0, 0, 1, 0, 1, 1]])
     )

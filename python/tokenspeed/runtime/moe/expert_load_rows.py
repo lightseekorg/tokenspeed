@@ -59,7 +59,7 @@ class ExpertLoadRowMask:
             out in the MoE input (``moe_input_row_segments``).
     """
 
-    def __init__(self, mapping: Mapping, *, local_rows: bool = False) -> None:
+    def __init__(self, mapping: Mapping, *, local_rows: bool) -> None:
         self._mapping = mapping
         self.local_rows = local_rows
         # [max_rows] bool on the placement's device; None until reserved.

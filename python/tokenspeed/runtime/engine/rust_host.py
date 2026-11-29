@@ -1217,13 +1217,18 @@ class HostDataPlane:
         return self._epd.released()
 
     def set_expert_recording(self, enabled: bool) -> None:
+        """Start a fresh expert-load window or stop counting for that window.
+
+        On the forward thread, this runs after the in-flight forward and
+        before the next one. Enabling clears the counters for each EPLB runner.
+        """
         self._device.set_expert_recording(enabled)
 
     def snapshot_expert_load(
         self,
     ) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
         """Return each bank's physical counts, current slot map and logical load."""
-        snapshot = self._device.snapshot_expert_load()
+        snapshot = self._device.snapshot_expert_load(draft=False)
         counts = snapshot.physical_count.tolist()
         placement = snapshot.physical_to_logical_map.tolist()
         logical = snapshot.logical_count.tolist()

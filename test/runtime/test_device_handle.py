@@ -1658,7 +1658,9 @@ def test_expert_load_reset_and_dump_ride_the_execution_stream(tmp_path):
         ep_rank=1,
         ep_rank_nodes=(0, 0),
     )
-    placement.enable_load_recording(Mapping(rank=1, world_size=2, moe_ep_size=2))
+    placement.enable_load_recording(
+        Mapping(rank=1, world_size=2, moe_ep_size=2), local_rows=False, windowed=False
+    )
     placement.physical_load.copy_(torch.tensor([[3, 1, 2, 5], [0, 4, 0, 4]]))
     streams: list = []
 
@@ -1713,12 +1715,12 @@ def test_first_expert_load_window_excludes_startup_routes(windowed):
     placement = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
         torch.tensor([[0, 1, 2, 0]]), 3, ep_size=2, ep_rank=0, ep_rank_nodes=(0, 0)
     )
-    placement.enable_load_recording(mapping, windowed=windowed)
+    placement.enable_load_recording(mapping, local_rows=False, windowed=windowed)
     placement.physical_load.copy_(torch.tensor([[3, 1, 2, 5]]))  # startup routes
     draft = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
         torch.tensor([[1, 0]]), 2, ep_size=2, ep_rank=0, ep_rank_nodes=(0, 0)
     )
-    draft.enable_load_recording(mapping, windowed=windowed)
+    draft.enable_load_recording(mapping, local_rows=False, windowed=windowed)
     draft.physical_load.fill_(3)
     trace: list = []
 
@@ -1768,7 +1770,9 @@ def test_expert_load_snapshot_reads_then_zeroes_on_the_execution_stream():
         ep_rank=1,
         ep_rank_nodes=(0, 0),
     )
-    placement.enable_load_recording(Mapping(rank=1, world_size=2, moe_ep_size=2))
+    placement.enable_load_recording(
+        Mapping(rank=1, world_size=2, moe_ep_size=2), local_rows=False, windowed=False
+    )
     placement.physical_load.copy_(torch.tensor([[3, 1, 2, 5], [0, 4, 0, 4]]))
     streams: list = []
 
@@ -1791,7 +1795,7 @@ def test_expert_load_snapshot_reads_then_zeroes_on_the_execution_stream():
         with mock.patch.object(
             torch.distributed, "all_reduce", side_effect=AssertionError("collective")
         ):
-            snapshot = handle.snapshot_expert_load()
+            snapshot = handle.snapshot_expert_load(draft=False)
     finally:
         expert_location.set_global_expert_location_metadata(None)
     assert streams == ["execution-stream"]
@@ -1840,7 +1844,7 @@ def test_expert_placement_chunk_applies_then_synchronizes_the_execution_stream()
             complete_pending_drafting=lambda: None,
         )
     )
-    handle.apply_expert_placement((0,), rows, moves)
+    handle.apply_expert_placement((0,), rows, moves, draft=False)
     assert trace == [
         ("stream", stream),
         ("apply", (0,), [[0, 0, 1, 2]], moves),
@@ -1854,7 +1858,7 @@ def test_expert_placement_chunk_applies_then_synchronizes_the_execution_stream()
         )
     )
     with pytest.raises(RuntimeError, match="--enable-eplb"):
-        handle.apply_expert_placement((0,), rows, moves)
+        handle.apply_expert_placement((0,), rows, moves, draft=False)
 
 
 def test_device_rejects_storage_commands_before_submitting_any_work():

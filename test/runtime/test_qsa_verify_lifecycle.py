@@ -304,7 +304,7 @@ def test_padded_replay_marks_filler_rows_then_restores(fail_forward, has_drafter
     live_requests = torch.ones(2, dtype=torch.int32)
     wrapper._mega_moe_live_requests = live_requests
     # One rank's expert load row mask: 4 padded requests of 4 rows each.
-    load_rows = ExpertLoadRowMask(Mapping(rank=0, world_size=1))
+    load_rows = ExpertLoadRowMask(Mapping(rank=0, world_size=1), local_rows=False)
     load_rows.reserve(16, "cpu")
     wrapper._expert_load_rows = load_rows
     wrapper.world_size = 1
@@ -342,7 +342,7 @@ def test_packed_replay_does_not_apply_uniform_request_count_mask(fail_forward):
     )
     live_requests = torch.ones(2, dtype=torch.int32)
     wrapper._mega_moe_live_requests = live_requests
-    load_rows = ExpertLoadRowMask(Mapping(rank=0, world_size=1))
+    load_rows = ExpertLoadRowMask(Mapping(rank=0, world_size=1), local_rows=False)
     load_rows.reserve(16, "cpu")
     load_rows.mask.zero_()
     wrapper._expert_load_rows = load_rows

@@ -1180,7 +1180,7 @@ class DeviceHandle:
         torch.save(record, path)
         return record
 
-    def snapshot_expert_load(self, *, draft: bool = False) -> ExpertLoadSnapshot:
+    def snapshot_expert_load(self, *, draft: bool) -> ExpertLoadSnapshot:
         """Read this rank's sampled expert load and reset the window's counters.
 
         The online rebalance's recording window: the counters are copied to
@@ -1189,6 +1189,10 @@ class DeviceHandle:
         boundary is exact at forward granularity. Rank-local like
         ``dump_expert_load``; the caller reduces the result over the EP group
         where that is needed (inside the same-round gate, never here).
+
+        Args:
+            draft: Read and reset the draft runner's counters when true, or
+                the target's recording placement when false.
 
         Returns:
             Per-slot counts, the current placement and per-expert counts at dispatch.
@@ -1222,7 +1226,7 @@ class DeviceHandle:
         new_rows: torch.Tensor,
         moves_by_layer: Mapping[int, SlotMoves],
         *,
-        draft: bool = False,
+        draft: bool,
     ) -> None:
         """Move one chunk of layers' expert weights and switch their routing tables.
 
@@ -1238,6 +1242,8 @@ class DeviceHandle:
             new_rows: ``[len(layer_ids), num_physical]`` host rows of the
                 committed placement.
             moves_by_layer: This rank's ``SlotMoves`` per layer.
+            draft: Apply the chunk to the draft runner when true or the target
+                runner when false. Layer IDs are relative to that runner.
 
         Raises:
             RuntimeError: The server did not start with ``--enable-eplb``.
