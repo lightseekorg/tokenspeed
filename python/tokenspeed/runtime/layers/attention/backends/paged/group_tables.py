@@ -46,6 +46,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.metadata.decode_tables import prepare_decode_tables
@@ -57,10 +58,19 @@ from tokenspeed.runtime.layers.attention.backends.paged.write_locations import (
 )
 from tokenspeed.runtime.utils.triton import tl, triton
 
+if TYPE_CHECKING:
+    from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
+
+# Token write slots for the ordinary paged router.
+GROUP_WRITE_SLOT_DTYPE = torch.int32
+
 
 @dataclass(frozen=True)
 class GroupTableSpec:
     """Geometry of one routed group's kernel page table.
+
+    Bind cache-backed groups with :meth:`from_pool`. A raw spec with no
+    explicit width describes int32 write slots.
 
     Attributes:
         group_id: The cache group id (the key in every delivered dict).
@@ -72,6 +82,7 @@ class GroupTableSpec:
         atom_pages_per_block: Physical atom pages per scheduler block. Equals
             ``block_granularity / kernel_page_size`` for tightly packed fields;
             a shared plane folds its field page stride into this multiplier.
+        write_slot_dtype: Integer width validated for this group's token slots.
     """
 
     group_id: str
@@ -79,8 +90,34 @@ class GroupTableSpec:
     kernel_page_size: int
     max_num_pages: int
     atom_pages_per_block: int
+    write_slot_dtype: torch.dtype = GROUP_WRITE_SLOT_DTYPE
+
+    @classmethod
+    def from_pool(
+        cls,
+        cache_pool: CachePool,
+        *,
+        group_id: str,
+        block_granularity: int,
+        kernel_page_size: int,
+        max_num_pages: int,
+        write_slot_dtype: torch.dtype,
+    ) -> GroupTableSpec:
+        """Bind the group's physical stride and slot width to its cache pool."""
+        return cls(
+            group_id=group_id,
+            block_granularity=block_granularity,
+            kernel_page_size=kernel_page_size,
+            max_num_pages=max_num_pages,
+            atom_pages_per_block=cache_pool.atom_pages_per_block(
+                group_id, kernel_page_size, write_slot_dtype=write_slot_dtype
+            ),
+            write_slot_dtype=write_slot_dtype,
+        )
 
     def __post_init__(self) -> None:
+        if self.write_slot_dtype not in (torch.int32, torch.int64):
+            raise ValueError("write slots require int32 or int64")
         if self.atom_pages_per_block < self.ratio:
             raise ValueError(
                 f"cache group {self.group_id!r}: atom pages per block "
@@ -100,8 +137,6 @@ class GroupTableSpec:
 
 # Groups one packed fill serves; a router with more launches once per group.
 _PACKED_MAX_GROUPS = 8
-# The type of the decode and extend write slots GroupTableStacks computes (router K/V).
-GROUP_WRITE_SLOT_DTYPE = torch.int32
 
 
 @triton.jit
@@ -275,8 +310,8 @@ def _packed_layout(
 class GroupTableStacks:
     """Stacked kernel page tables and token write slots.
 
-    The default keeps the int32 router ABI. Consumers requesting wide locations
-    must use the same dtype here and at pool binding. Page tables stay int32.
+    Slot buffers use the widest integer width in the bound group specs.
+    Page tables stay int32.
 
     Attributes:
         tables: ``[G, max_bs, stack_max_num_pages]`` int32 kernel page
@@ -298,12 +333,14 @@ class GroupTableStacks:
         max_tokens_per_req: int,
         max_extend_tokens: int,
         device,
-        write_slot_dtype: torch.dtype = GROUP_WRITE_SLOT_DTYPE,
     ) -> None:
-        if write_slot_dtype not in (torch.int32, torch.int64):
-            raise ValueError("write slots require int32 or int64")
         if not groups:
             raise ValueError("GroupTableStacks needs at least one group")
+        write_slot_dtype = (
+            torch.int64
+            if any(g.write_slot_dtype == torch.int64 for g in groups)
+            else torch.int32
+        )
         self.group_ids: tuple[str, ...] = tuple(spec.group_id for spec in groups)
         if len(set(self.group_ids)) != len(self.group_ids):
             raise ValueError(f"duplicate cache group ids: {self.group_ids}")

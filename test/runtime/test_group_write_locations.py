@@ -119,12 +119,11 @@ def test_int64_write_slots_across_kernel_page_boundary(device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
     stacks = GroupTableStacks(
-        [GroupTableSpec(FULL, 128, 64, 4, 2)],
+        [GroupTableSpec(FULL, 128, 64, 4, 2, write_slot_dtype=torch.int64)],
         max_bs=2,
         max_tokens_per_req=2,
         max_extend_tokens=1,
         device=device,
-        write_slot_dtype=torch.int64,
     )
     # The two raw IDs and their expanded 64-token page IDs fit int32.
     # The trailing write window crosses 2**31 between its two tokens.

@@ -152,18 +152,28 @@ def test_flat_kv_pool_validates_atom_capacity_without_allocating(
         layer_num=1,
         rank=0,
     )
-    if error is None:
-        assert (
-            pool.atom_pages_per_block(
-                "history", kernel_page_size, write_slot_dtype=write_slot_dtype
-            )
-            == 32 * 256 // kernel_page_size
+
+    def bind():
+        return GroupTableSpec.from_pool(
+            pool,
+            group_id="history",
+            block_granularity=256,
+            kernel_page_size=kernel_page_size,
+            max_num_pages=1,
+            write_slot_dtype=write_slot_dtype,
         )
-    else:
+
+    if error is not None:
         with pytest.raises(ValueError, match=error):
-            pool.atom_pages_per_block(
-                "history", kernel_page_size, write_slot_dtype=write_slot_dtype
-            )
+            bind()
+        return
+
+    table_spec = bind()
+    assert table_spec.atom_pages_per_block == 32 * 256 // kernel_page_size
+    stacks = GroupTableStacks(
+        [table_spec], max_bs=1, max_tokens_per_req=1, max_extend_tokens=0, device="cpu"
+    )
+    assert stacks.decode_locs.dtype == write_slot_dtype
 
 
 @requires_cuda
@@ -942,6 +952,9 @@ def test_shared_plane_qsa_compression_and_recent_write(graph):
         qwen4_exp_qsa_recent_write,
     )
 
+    from tokenspeed.runtime.layers.attention.backends.specific.qsa_indexer import (
+        qsa_indexer_table_specs,
+    )
     from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
         QWEN4_EXP_QSA_CACHE_GROUP,
         QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
@@ -961,24 +974,13 @@ def test_shared_plane_qsa_compression_and_recent_write(graph):
     weight = torch.ones(128, device="cuda")
     cos_sin = torch.cat((torch.ones(8, 64), torch.zeros(8, 64)), dim=-1).cuda()
     stacks = GroupTableStacks(
-        [
-            GroupTableSpec(
-                gid,
-                grain,
-                grain,
-                1,
-                pool.atom_pages_per_block(gid, grain, write_slot_dtype=slot_dtype),
-            )
-            for gid, grain, slot_dtype in (
-                (QWEN4_EXP_QSA_CACHE_GROUP, 256, torch.int64),
-                (QWEN4_EXP_QSA_RECENT_CACHE_GROUP, 64, torch.int32),
-            )
-        ],
+        qsa_indexer_table_specs(pool, max_context_len=256),
         max_bs=1,
         max_tokens_per_req=4,
         max_extend_tokens=0,
         device="cuda",
     )
+    assert stacks.decode_locs.dtype == torch.int64
     raw_tables = {
         gid: torch.full(
             (1, 1),

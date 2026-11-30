@@ -378,16 +378,13 @@ class CacheGroupRouter(AttentionBackend):
 
     def _table_specs(self) -> list[GroupTableSpec]:
         return [
-            GroupTableSpec(
+            GroupTableSpec.from_pool(
+                self.cache_pool,
                 group_id=gid,
                 block_granularity=self.geometry.granularity_of(gid),
                 kernel_page_size=leaf.kernel_page_size,
                 max_num_pages=leaf.max_num_pages,
-                atom_pages_per_block=self.cache_pool.atom_pages_per_block(
-                    gid,
-                    leaf.kernel_page_size,
-                    write_slot_dtype=GROUP_WRITE_SLOT_DTYPE,
-                ),
+                write_slot_dtype=GROUP_WRITE_SLOT_DTYPE,
             )
             for gid, leaf in self.leaves.items()
         ]

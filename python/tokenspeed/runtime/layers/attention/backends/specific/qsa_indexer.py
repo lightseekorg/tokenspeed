@@ -98,17 +98,14 @@ def qsa_indexer_table_specs(
         QWEN4_EXP_QSA_RECENT_CACHE_GROUP: QWEN4_EXP_QSA_RECENT_LOCATION_DTYPE,
     }
     return tuple(
-        GroupTableSpec(
+        GroupTableSpec.from_pool(
+            cache_pool,
             group_id=gid,
             block_granularity=specs[gid].block_granularity,
             kernel_page_size=specs[gid].block_granularity,
             max_num_pages=(max_context_len + specs[gid].block_granularity - 1)
             // specs[gid].block_granularity,
-            atom_pages_per_block=cache_pool.atom_pages_per_block(
-                gid,
-                specs[gid].block_granularity,
-                write_slot_dtype=slot_dtypes[gid],
-            ),
+            write_slot_dtype=slot_dtypes[gid],
         )
         for gid in groups
     )
@@ -190,8 +187,8 @@ class QSAIndexerBackend(AttentionBackend):
                     "QSA metadata capacity cannot change after allocation"
                 )
             return
-        # Ratio one preserves scheduler block IDs. The shared fill only copies,
-        # normalizes holes to zero, and clears padded requests and column tails.
+        # The indexer reads the physical page tables. Its metadata kernel
+        # writes compressed and recent locations into separate typed buffers.
         self._tables = GroupTableStacks(
             self._table_specs,
             max_bs=max_bs,

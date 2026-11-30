@@ -2513,7 +2513,9 @@ geometry fails at startup before any table value is narrowed.
 Cache groups default to 32-bit token write slots. A backend using int64
 write locations can declare `token_write_slot_bits=64`. The page table stays
 int32 and its range includes every virtual owner. Slot width is local to
-execution and does not change the PD wire format.
+execution and does not change the PD wire format. `GroupTableSpec.from_pool`
+records the width used at binding. A stack with multiple groups allocates
+its shared write locations at the widest bound width.
 The recipe also caps the agreed parent capacity at the largest count every
 target and draft field can address: K/V and recent-QSA write slots, and
 compressed-QSA atom-page IDs. This keeps a larger GPU
