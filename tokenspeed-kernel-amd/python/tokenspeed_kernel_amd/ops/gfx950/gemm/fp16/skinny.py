@@ -600,7 +600,11 @@ def launch_gluon_mm_a16w16_skinny_gfx950(
     *,
     out: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Compute a few rows of dense ``A @ B.T`` by streaming the weight once.
+    """Compute a few rows of dense ``A @ B.T`` by streaming the weight.
+
+    Up to 128 rows the launch is one row tile and streams the weight once.
+    Past 128 rows it runs ceil(M / 128) row tiles of 128 rows, each streaming
+    the weight again.
 
     Args:
         A: Contiguous ``[M, K]`` BF16 activation at a 16-byte aligned address.
