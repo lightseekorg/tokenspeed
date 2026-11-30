@@ -1238,7 +1238,7 @@ does not start a Prometheus endpoint.
 
 ### Prometheus metrics
 
-For L3 series, aggregation, and alerts, see
+For more information about L3 series, aggregation, and alerts, see
 [Observing the L3 cache tier](../operations/l3-observability.md).
 
 With `--enable-metrics` and the `prometheus` reporter, every engine rank on a
