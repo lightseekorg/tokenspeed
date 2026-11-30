@@ -25,7 +25,9 @@ Covers the per-solution wrappers behind ``deep_gemm_dsa_decode_topk``:
   * ``deterministic_decode_topk`` (flashinfer) pre-masked fallback path.
   * ``cute_dsl_decode_topk`` (CuTe DSL cluster radix): per-row causal-window
     ``torch.topk`` accuracy across batch / next_n / top-k / context length /
-    compression ratio, plus row-aligned (widened) logits equivalence.
+    compression ratio, back-to-back launches on rows past the cluster capacity
+    (the non-cluster multi-CTA kernel resets its own state), plus row-aligned
+    (widened) logits equivalence.
   * ``combine_topk_weights`` (Triton): bit-exactness against the unfused
     ``weights.float() * q_scale * softmax_scale`` reference chain.
   * ``quantize_index_query_weights`` (Triton): one compile per heads-per-program
@@ -197,6 +199,46 @@ def test_cute_dsl_decode_topk(
     got = _gathered_topk_values(logits, ret, seq_lens, index_topk, next_n)
     ref = _reference_topk_values(logits, seq_lens, index_topk, next_n)
     assert torch.equal(got, ref), "selected top-k values differ from reference"
+
+
+@requires_kernel
+def test_cute_dsl_decode_topk_beyond_cluster_capacity():
+    """Rows wider than one cluster holds select exactly, launch after launch.
+
+    A 1M-token block table gives 1,049,088-column logits rows, past the
+    cluster kernel's shared-memory capacity, so selection falls back to the
+    non-cluster multi-CTA kernel, whose CTAs meet at barriers counted in a
+    shared ``row_states`` buffer. The wrapper's call zeroes that buffer; the
+    later launches, made on the runner directly, start from the state the
+    previous launch left, so they select exactly only if each launch resets
+    it on exit.
+    """
+    # The CuTe DSL runners import only where requires_kernel holds.
+    from tokenspeed_kernel.thirdparty.cute_dsl.topk import (
+        CuteDSLTopKDecodeSinglePassMultiCTARunner,
+    )
+
+    batch_size, num_cols, index_topk = 8, 1049088, 2048
+    torch.manual_seed(2)
+    seq_lens = torch.tensor(
+        [num_cols - 512 - 97 * i for i in range(batch_size)],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    out = torch.empty(batch_size, index_topk, device="cuda", dtype=torch.int32)
+    for launch in range(3):
+        logits = torch.randn(batch_size, num_cols, device="cuda")
+        if launch == 0:
+            cute_dsl_decode_topk(
+                logits, seq_lens, index_topk, out=out, scan_cols=num_cols - 512
+            )
+        else:
+            CuteDSLTopKDecodeSinglePassMultiCTARunner.forward(
+                logits, seq_lens, index_topk, 1, output_indices=out
+            )
+        got = _gathered_topk_values(logits, out, seq_lens, index_topk, 1)
+        ref = _reference_topk_values(logits, seq_lens, index_topk, 1)
+        assert torch.equal(got, ref), f"launch {launch}: top-k values differ"
 
 
 @requires_kernel

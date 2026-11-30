@@ -1742,6 +1742,8 @@ struct Setup {
     eplb: Option<fn(usize, usize) -> EplbConfig>,
     /// An EPD prefill node.
     epd_receive_enabled: bool,
+    /// Real embedding receivers for native transfer lifecycle tests.
+    epd_receivers: Option<Arc<Mutex<Vec<Option<ts_pd::epd::receiver::Receiver>>>>>,
     /// Grammar-constrained decoding over the toy vocabulary.
     grammar: bool,
     /// Grammar (`Setup::grammar`): the compile timeouts each rank recorded
@@ -1951,6 +1953,7 @@ fn run_rank<F: Frontend>(
         grammar,
         grammar_timeouts,
         epd_receive_enabled,
+        epd_receivers,
         startup,
         pool,
         scheduler: scheduler_handle,
@@ -2017,6 +2020,10 @@ fn run_rank<F: Frontend>(
         Subsystems {
             transfer,
             embeddings: epd_receive_enabled.then(|| {
+                if let Some(receivers) = &epd_receivers {
+                    return Box::new(receivers.lock().unwrap()[rank].take().unwrap())
+                        as Box<dyn EmbeddingReceiver + Send>;
+                }
                 Box::new(FakeReceiver {
                     rank,
                     staged: Vec::new(),
@@ -8864,10 +8871,11 @@ fn a_drain_cancels_the_requests_still_receiving_their_embeddings() {
         let mut script = vec![Vec::new(); 16];
         script[0].push(EngineRequest::Add(Box::new(epd_request("pending"))));
         // The receive lands on the third poll. Drain on the second round
-        // while it is pending, then resume once the receive has settled.
+        // while it is pending, then wait for the landed rows' copy to release
+        // their receive slot before resuming the drained engine.
         script[1].push(EngineRequest::Control(Box::new(drain)));
-        script[3].push(EngineRequest::Control(Box::new(undo)));
-        script[4].push(EngineRequest::Add(Box::new(epd_request("img-1"))));
+        script[4].push(EngineRequest::Control(Box::new(undo)));
+        script[5].push(EngineRequest::Add(Box::new(epd_request("img-1"))));
         let ranks = run_scripted(
             Layout::Single,
             1,
@@ -10445,3 +10453,6 @@ fn with_a_pool_weight_loads_and_forward_reloads_are_refused_as_they_arrive() {
         .any(|(_, rid, prefix)| rid == "again" && *prefix == 48));
     assert_scripted_tokens(&rank, "again", 2);
 }
+
+#[path = "serving/test_epd_retirement.rs"]
+mod test_epd_retirement;

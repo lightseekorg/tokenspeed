@@ -40,6 +40,14 @@ aligned block reads through the serving Disk executor for offline cost fitting.
 
 ## Wire conformance
 
+PD/EPD control sockets use the project-owned
+[`net/zmtp.rs`](crates/ts-pd/src/net/zmtp.rs) transport: ZMTP 3.0 NULL over TCP
+with PUSH/PULL multipart framing, compatible with ZeroMQ peers. It validates
+frame headers and message budgets before reading bodies, and buffers only
+received bytes. The [event-loop design](../docs/design/event-loop.md) defines
+its failure isolation. Other engine sockets use the unmodified `zeromq`
+dependency; no third-party source fork is required.
+
 The native frontend's `abort(rid)` sends the engine's abort and ends the
 local stream with a terminal chunk whose `finish_reason` is `"abort"`.
 `cancel(rid)` delivers `StreamError::Cancelled` in Rust and

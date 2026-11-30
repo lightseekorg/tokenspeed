@@ -24,6 +24,11 @@ import json
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.attention.gdn import (
+    gdn_gate,
+    gdn_l2norm,
+    torch_gdn_recurrence,
+)
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, shape_capture
 
@@ -84,45 +89,40 @@ def make_case(*, batch, tokens, dtype, state_dtype, tree, strided, heads, vheads
     )
 
 
-def reference(case):
+def recurrence(case):
+    """FP64 token-recurrence outputs and per-node K-last states of ``case``;
+    a negative state index starts from zeros."""
     q, k, v = (case[name].double() for name in ("q", "k", "v"))
     if case["use_qk_l2norm"]:
-        q = q / (q.square().sum(-1, keepdim=True) + 1e-6).sqrt()
-        k = k / (k.square().sum(-1, keepdim=True) + 1e-6).sqrt()
-    group = v.shape[2] // q.shape[2]
-    q, k = (x.repeat_interleave(group, 2) for x in (q, k))
-    gate = -case["A_log"].double().exp() * torch.nn.functional.softplus(
-        case["a"].double() + case["dt_bias"].double()
+        q, k = gdn_l2norm(q, 1e-6), gdn_l2norm(k, 1e-6)
+    gate = gdn_gate(
+        case["a"].double(), case["dt_bias"].double(), case["A_log"].double()
     )
-    decay = gate.exp()
-    beta = case["b"].double().sigmoid()
     indices = case["initial_state_indices"].long()
     initial = case["initial_state"][indices.clamp_min(0)].double()
     initial = torch.where((indices >= 0)[:, None, None, None], initial, 0)
-    tokens = q.shape[1]
-    if case["tree_ancestors"] is None:
-        masks = [
-            [(1 << (node + 1)) - 1 for node in range(tokens)] for _ in range(q.shape[0])
+    parents = None
+    if case["tree_ancestors"] is not None:
+        # A node's parent is its deepest ancestor other than itself.
+        parents = [
+            [(mask ^ (1 << node)).bit_length() - 1 for node, mask in enumerate(row)]
+            for row in case["tree_ancestors"].cpu().tolist()
         ]
-    else:
-        masks = case["tree_ancestors"].cpu().tolist()
-    outputs = []
-    for request in range(q.shape[0]):
-        states = []
-        result = []
-        for node in range(tokens):
-            parent = (masks[request][node] ^ (1 << node)).bit_length() - 1
-            h = initial[request] if parent < 0 else states[parent]
-            h = h * decay[request, node, :, None, None]
-            delta = (
-                v[request, node] - (h * k[request, node, :, None, :]).sum(-1)
-            ) * beta[request, node, :, None]
-            h = h + delta[..., None] * k[request, node, :, None, :]
-            scale = 128**-0.5 if case["scale"] is None else case["scale"]
-            result.append((h * q[request, node, :, None, :]).sum(-1) * scale)
-            states.append(h)
-        outputs.append(torch.stack(result))
-    return torch.stack(outputs)
+    return torch_gdn_recurrence(
+        q,
+        k,
+        v,
+        gate,
+        case["b"].double().sigmoid(),
+        initial,
+        scale=128**-0.5 if case["scale"] is None else case["scale"],
+        parents=parents,
+        compute_dtype=torch.float64,
+    )
+
+
+def reference(case):
+    return recurrence(case)[0]
 
 
 @pytest.mark.parametrize(

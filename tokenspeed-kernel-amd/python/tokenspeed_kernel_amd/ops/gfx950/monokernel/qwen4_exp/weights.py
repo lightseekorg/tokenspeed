@@ -35,7 +35,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import (
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (
     bf16_tiles,
-    mxfp4_scales,
     mxfp4_tiles,
     n32_scales,
 )
@@ -106,23 +105,6 @@ def pack_mixer(
     )
 
 
-def pack_dense(
-    weight: torch.Tensor, scale: torch.Tensor, k: int, tiled: bool
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """N16 tiles and ``k4`` scale dwords of an MXFP4 ``[N, K]`` projection.
-
-    Args:
-        weight: Packed E2M1 ``[N, K/2]``. When ``tiled``, it is already in N16
-            tile order (TokenSpeed's MFMA linear layout), and this function
-            uses it in place.
-        scale: UE8M0 ``[N, K/32]`` in checkpoint order.
-        k: K, a multiple of 128.
-        tiled: Whether ``weight`` is already in N16 tile order.
-    """
-    tiles = weight if tiled else mxfp4_tiles(weight, k)
-    return tiles, mxfp4_scales(scale, k)
-
-
 def alternate_gate_up(rows: torch.Tensor) -> torch.Tensor:
     """``[gate; up]`` rows (a weight, its N16 tiles or its scales) in the
     routed MoE banks' order: 16-row gate and up blocks alternate."""
@@ -185,7 +167,9 @@ def pack_moe(
         shared_gu, shared_dn: ``(weight, scale)`` of the shared expert's
             ``gate_up_proj`` (gate rows over up rows) and ``down_proj``
             (MXFP4, linear scales ``[N, K/32]``).
-        dense_tiled: See :func:`pack_dense`.
+        dense_tiled: Whether the shared expert's weights are already in N16
+            tile order (TokenSpeed's MFMA linear layout), so they are used in
+            place.
 
     Raises:
         ValueError: A tensor has an unexpected shape.
@@ -318,6 +302,33 @@ def _bf16_weight(
     return bf16_tiles(weight)
 
 
+# A dense projection as the prepare ops take it: a BF16 weight ``[N, K]``,
+# or a weight-only FP8 one as ``(E4M3 weight [N, K], FP32 scales [N])``
+# (TokenSpeed's per-channel FP8 linears, whose decode GEMV keeps the
+# activations in BF16).
+DenseWeight = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+
+
+def _dense_weight(
+    name: str, weight: DenseWeight, shape: tuple[int, int]
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """``(tiles, scales)`` of a dense projection (:data:`DenseWeight`): the
+    weight in the GEMV's tile order (``bf16_tiles``), BF16 or FP8 E4M3, and
+    the FP32 scale of each row for an FP8 weight (None for BF16)."""
+    if isinstance(weight, torch.Tensor):
+        return _bf16_weight(name, weight, shape), None
+    codes, scales = weight
+    _check_shapes({name: (codes, shape)})
+    if codes.dtype != torch.float8_e4m3fn or not codes.is_contiguous():
+        raise ValueError(f"{name} must be contiguous FP8 E4M3, got {codes.dtype}")
+    if scales.dtype != torch.float32 or scales.numel() != shape[0]:
+        raise ValueError(
+            f"{name} needs {shape[0]} FP32 row scales, got {scales.dtype} "
+            f"{tuple(scales.shape)}"
+        )
+    return bf16_tiles(codes), scales.reshape(-1).contiguous()
+
+
 @dataclass(frozen=True)
 class PleWeights:
     """The PLE block of a decoder layer, in the layouts ``ple.py`` reads."""
@@ -433,13 +444,18 @@ class DeltaLayerWeights:
     """One Gated DeltaNet decoder layer, in the layouts ``layer.py`` reads."""
 
     attn_mixer: MixerWeights
-    # in_proj_qkvzba, BF16 [QKV + VALUE + 2 * VALUE_HEADS, HIDDEN]
+    # in_proj_qkvzba, BF16 or FP8 E4M3 [QKV + VALUE + 2 * VALUE_HEADS,
+    # HIDDEN] (bf16_tiles), and for FP8 the FP32 scale of each row.
     qkvzba: torch.Tensor
+    qkvzba_s: torch.Tensor | None
     conv_w: torch.Tensor  # BF16 [QKV, 4]
     a_log: torch.Tensor  # FP32 [VALUE_HEADS]
     dt_bias: torch.Tensor  # FP32 [VALUE_HEADS]
     norm_w: torch.Tensor  # BF16 [HEAD], gated RMS norm
-    out_w: torch.Tensor  # out_proj, BF16 [HIDDEN, VALUE]
+    # out_proj, BF16 or FP8 E4M3 [HIDDEN, VALUE] (bf16_tiles), and its FP8
+    # row scales.
+    out_w: torch.Tensor
+    out_s: torch.Tensor | None
     mlp_mixer: MixerWeights
     moe: MoeWeights | MoeBf16Weights
     ple: PleWeights | None  # the PLE block, for the layer that has one
@@ -452,18 +468,23 @@ class DeltaLayerWeights:
             self.a_log,
             self.dt_bias,
             self.norm_w,
+            self.qkvzba_s,
         )
+
+    def out_args(self) -> tuple:
+        """The output projection operand ``(weight, scales)`` of C1."""
+        return (self.out_w, self.out_s)
 
 
 def pack_delta_layer(
     *,
     attn_mixer: MixerWeights,
-    qkvzba: torch.Tensor,
+    qkvzba: DenseWeight,
     conv_w: torch.Tensor,
     a_log: torch.Tensor,
     dt_bias: torch.Tensor,
     norm_w: torch.Tensor,
-    out: torch.Tensor,
+    out: DenseWeight,
     mlp_mixer: MixerWeights,
     moe: MoeWeights | MoeBf16Weights,
     ple: PleWeights | None,
@@ -472,9 +493,10 @@ def pack_delta_layer(
 
     Args:
         attn_mixer, mlp_mixer: The two hyper-connection mixers (``pack_mixer``).
-        qkvzba, out: The BF16 ``in_proj_qkvzba`` (``q | k | v``, ``z``, then
-            ``b``, ``a``) and ``out_proj`` weights. The kernel reads tiled
-            copies (``bf16_tiles``).
+        qkvzba, out: The ``in_proj_qkvzba`` (``q | k | v``, ``z``, then
+            ``b``, ``a``) and ``out_proj`` weights, BF16 or weight-only FP8
+            (:data:`DenseWeight`). The kernel reads tiled copies
+            (``bf16_tiles``).
         conv_w: Conv weight ``[QKV, 4]``.
         a_log, dt_bias: Decay parameters ``[VALUE_HEADS]``.
         norm_w: Gated RMS norm weight ``[HEAD]``.
@@ -487,14 +509,18 @@ def pack_delta_layer(
     hidden, value = int(gdn.HIDDEN), int(gdn.VALUE)
     rows = int(gdn.QKV + gdn.VALUE + 2 * gdn.VALUE_HEADS)
     _check_shapes({"conv_w": (conv_w, (int(gdn.QKV), int(gdn.CONV)))})
+    qkvzba_w, qkvzba_s = _dense_weight("qkvzba", qkvzba, (rows, hidden))
+    out_w, out_s = _dense_weight("out", out, (hidden, value))
     return DeltaLayerWeights(
         attn_mixer=attn_mixer,
-        qkvzba=_bf16_weight("qkvzba", qkvzba, (rows, hidden)),
+        qkvzba=qkvzba_w,
+        qkvzba_s=qkvzba_s,
         conv_w=conv_w.to(torch.bfloat16).contiguous(),
         a_log=a_log.float().contiguous(),
         dt_bias=dt_bias.float().contiguous(),
         norm_w=norm_w.to(torch.bfloat16).contiguous(),
-        out_w=_bf16_weight("out", out, (hidden, value)),
+        out_w=out_w,
+        out_s=out_s,
         mlp_mixer=mlp_mixer,
         moe=moe,
         ple=ple,
@@ -506,13 +532,19 @@ class QsaLayerWeights:
     """One QSA full-attention decoder layer, in the layouts ``layer.py`` reads."""
 
     attn_mixer: MixerWeights
-    qkv_w: torch.Tensor  # qkv_proj ([q | gate] per head, k, v), BF16
-    idx_w: torch.Tensor  # index_qk_proj, BF16
+    # qkv_proj ([q | gate] per head, k, v) and index_qk_proj, BF16 or FP8
+    # E4M3 (bf16_tiles), with FP32 row scales for FP8 (else None).
+    qkv_w: torch.Tensor
+    qkv_s: torch.Tensor | None
+    idx_w: torch.Tensor
+    idx_s: torch.Tensor | None
     q_norm_w: torch.Tensor  # BF16 [HEAD], raw Gemma weight
     k_norm_w: torch.Tensor  # BF16 [HEAD], raw Gemma weight
     iq_norm_w: torch.Tensor  # BF16 [IDX_DIM], 1 + w rounded to BF16
     ik_norm_w: torch.Tensor  # BF16 [IDX_DIM], 1 + w rounded to BF16
-    out_w: torch.Tensor  # o_proj, BF16 [HIDDEN, HEADS * HEAD]
+    # o_proj, BF16 or FP8 E4M3 [HIDDEN, HEADS * HEAD], and its FP8 row scales.
+    out_w: torch.Tensor
+    out_s: torch.Tensor | None
     mlp_mixer: MixerWeights
     moe: MoeWeights | MoeBf16Weights
     # The model's final mixer when this is the last layer (it then runs in
@@ -528,19 +560,25 @@ class QsaLayerWeights:
             self.k_norm_w,
             self.iq_norm_w,
             self.ik_norm_w,
+            self.qkv_s,
+            self.idx_s,
         )
+
+    def out_args(self) -> tuple:
+        """The output projection operand ``(weight, scales)`` of C1."""
+        return (self.out_w, self.out_s)
 
 
 def pack_qsa_layer(
     *,
     attn_mixer: MixerWeights,
-    qkv: torch.Tensor,
-    index_qk: torch.Tensor,
+    qkv: DenseWeight,
+    index_qk: DenseWeight,
     q_norm_w: torch.Tensor,
     k_norm_w: torch.Tensor,
     iq_norm_w: torch.Tensor,
     ik_norm_w: torch.Tensor,
-    out: torch.Tensor,
+    out: DenseWeight,
     mlp_mixer: MixerWeights,
     moe: MoeWeights | MoeBf16Weights,
     final_mixer: MixerWeights | None,
@@ -549,9 +587,10 @@ def pack_qsa_layer(
 
     Args:
         attn_mixer, mlp_mixer: The two hyper-connection mixers (``pack_mixer``).
-        qkv, index_qk, out: The BF16 ``qkv_proj``, ``index_qk_proj`` and
-            ``o_proj`` weights. The kernel reads tiled copies
-            (``bf16_tiles``).
+        qkv, index_qk, out: The ``qkv_proj``, ``index_qk_proj`` and
+            ``o_proj`` weights, BF16 or weight-only FP8 (:data:`DenseWeight`;
+            ``qkv`` and ``index_qk`` in one format). The kernel reads tiled
+            copies (``bf16_tiles``).
         q_norm_w, k_norm_w: ``q_norm`` / ``k_norm`` weights ``[HEAD]`` (raw
             Gemma ``w``). The kernel forms ``1 + w`` in FP32 as TokenSpeed's
             attention prologue does.
@@ -578,15 +617,26 @@ def pack_qsa_layer(
     def plus_one(w):
         return (w.to(torch.bfloat16) + 1.0).to(torch.bfloat16).contiguous()
 
+    qkv_w, qkv_s = _dense_weight("qkv", qkv, (int(qsa.QKV_N), hidden))
+    idx_w, idx_s = _dense_weight(
+        "index_qk", index_qk, (int(qsa.PROJ_N - qsa.QKV_N), hidden)
+    )
+    if (qkv_s is None) != (idx_s is None):
+        # Q1 tasks pick either weight at run time: one format.
+        raise ValueError("qkv and index_qk must both be BF16 or both FP8")
+    out_w, out_s = _dense_weight("out", out, (hidden, int(qsa.HEADS) * int(qsa.HEAD)))
     return QsaLayerWeights(
         attn_mixer=attn_mixer,
-        qkv_w=_bf16_weight("qkv", qkv, (int(qsa.QKV_N), hidden)),
-        idx_w=_bf16_weight("index_qk", index_qk, (int(qsa.PROJ_N - qsa.QKV_N), hidden)),
+        qkv_w=qkv_w,
+        qkv_s=qkv_s,
+        idx_w=idx_w,
+        idx_s=idx_s,
         q_norm_w=q_norm_w.to(torch.bfloat16).contiguous(),
         k_norm_w=k_norm_w.to(torch.bfloat16).contiguous(),
         iq_norm_w=plus_one(iq_norm_w),
         ik_norm_w=plus_one(ik_norm_w),
-        out_w=_bf16_weight("out", out, (hidden, int(qsa.HEADS) * int(qsa.HEAD))),
+        out_w=out_w,
+        out_s=out_s,
         mlp_mixer=mlp_mixer,
         moe=moe,
         final_mixer=final_mixer,
@@ -595,6 +645,7 @@ def pack_qsa_layer(
 
 __all__ = [
     "DeltaLayerWeights",
+    "DenseWeight",
     "MixerWeights",
     "MoeBf16Weights",
     "MoeWeights",
@@ -602,7 +653,6 @@ __all__ = [
     "QsaLayerWeights",
     "alternate_gate_up",
     "pack_delta_layer",
-    "pack_dense",
     "pack_mixer",
     "pack_moe",
     "pack_moe_bf16",

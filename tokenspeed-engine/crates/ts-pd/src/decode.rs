@@ -1701,10 +1701,9 @@ impl TransferPeer for DecodePeer {
             now,
         );
         if !stalled.is_empty() {
-            tracing::warn!(
-                ?stalled,
-                "PD destination pages are waiting for cancellation acknowledgments"
-            );
+            self.shared
+                .transport
+                .report_retirement_stall("pd_receive", &stalled);
         }
         Ok(events)
     }

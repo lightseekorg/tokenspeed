@@ -261,8 +261,12 @@ pages share parents by their group's packing.
 
 Host allocations follow PyTorch's existing allocator configuration, including
 `PYTORCH_ALLOC_CONF` and its legacy `PYTORCH_CUDA_ALLOC_CONF` name. TokenSpeed
-never overrides the registration method or thread count. Without an explicit
-configuration, the original serial allocation policy remains in effect.
+never overrides an explicit registration method or thread count. Without one,
+NVIDIA keeps the original serial allocation policy, and ROCm defaults to
+parallel registration because it page-locks a large Host L2 faster than serial
+`hipHostMalloc`, modestly on bare metal and by orders of magnitude on hosts
+behind a virtualizing IOMMU (see the server configuration's
+"Scheduler and memory" section).
 
 An L2 buffer retains a 4 KiB-aligned tensor view when the Disk tier requires
 direct I/O alignment, or on NVIDIA CUDA with the native allocator and
@@ -3388,7 +3392,7 @@ Verified end to end for this round: DeepSeek V3.2, R1, and V4-Flash, each
 **Configuration and placement.** `ServerArgs.resolve_kv_offload()` normalizes
 `--kv-offload-config`: target attention layer IDs, per-request hot capacity,
 Host GiB budget and prefetch overlap. The plugin recipe interprets model
-options, including the explicit `kv_offload_window_ring` HF override, and
+options, including `kv_offload_window_ring` from the flat `extra_server_args`, and
 declares a `KVOffloadPolicy` with field IDs, verify width, reserved/ring rows
 and selection dependencies. The common `CacheRecipe.setup()` binds request
 slots and the extend chunk bound. Recipes without offloading support reject
