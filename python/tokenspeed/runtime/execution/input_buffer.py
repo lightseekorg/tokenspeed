@@ -120,20 +120,17 @@ class InputBuffers:
             row_slots = torch.zeros((3, max_bs), dtype=torch.int64)
             row_slots[1].fill_(self.execution_slot_padding)
             self._row_slots_flat = row_slots.view(-1)
-            self.fresh_execution_slots_buf = row_slots[0]
+            self._fresh_execution_slots = self._row_slots_flat[:0]
             # Each row's execution slot (1..max_bs): the record row a backend
             # keeps per-forward-row workspace in (a PD decode node's decode
             # permit, the request-pool row on every other role). Rows past the
             # batch, graph padding included, hold execution_slot_padding.
             self.execution_slots_buf = row_slots[1]
             self.req_pool_indices_buf = row_slots[2]
-            self.fresh_execution_slot_count = 0
             # What a dummy forward reads from the last two segments: every
             # execution slot padding, every request-pool row 0. One device
             # copy of a prefix restores them (_reset_row_slots).
             self._dummy_row_slots = row_slots[1:].clone().view(-1)
-            # Whether a served forward's slots may still be in the buffer.
-            self._row_slots_served = False
             self.state_write_req_pool_indices_buf = torch.full(
                 (max_bs,), state_write_padding_pool_index, dtype=torch.int64
             )
@@ -415,11 +412,11 @@ class InputBuffers:
 
         ``staging`` is this step's pinned int64 vector of
         ``k + max_bs + bs`` entries, laid out like the device range it fills:
-        the k fresh execution slots (the last k entries of
-        ``fresh_execution_slots_buf``), every row's execution slot followed by
+        the k fresh execution slots (the last k entries of the first
+        ``_row_slots_flat`` segment), every row's execution slot followed by
         the padding slot up to ``max_bs`` (all of ``execution_slots_buf``, so
         graph padding rows read ``execution_slot_padding`` with no separate
-        fill), then the bs request-pool rows. Records the fresh count for
+        fill), then the bs request-pool rows. Saves the fresh-slot slice for
         :meth:`fresh_execution_slots`.
 
         Returns:
@@ -437,8 +434,7 @@ class InputBuffers:
         self._row_slots_flat[start : start + staging.numel()].copy_(
             staging, non_blocking=True
         )
-        self.fresh_execution_slot_count = num_fresh
-        self._row_slots_served = True
+        self._fresh_execution_slots = self._row_slots_flat[start : self.max_bs]
         return staging[num_fresh + self.max_bs :]
 
     def _reset_row_slots(self, batch_size: int) -> None:
@@ -448,17 +444,13 @@ class InputBuffers:
         One device copy of the packed template does both, the whole execution
         slot vector included: a dummy batch smaller than the last served one
         (a DP-idle replay at a smaller graph bucket, a capture) must read no
-        served slot past its rows either. With no request row to write and no
-        served slot left, nothing is launched.
+        served slot past its rows either.
         """
-        self.fresh_execution_slot_count = 0
-        if batch_size == 0 and not self._row_slots_served:
-            return
+        self._fresh_execution_slots = self._row_slots_flat[:0]
         end = self.max_bs + batch_size
         self._row_slots_flat[self.max_bs : self.max_bs + end].copy_(
             self._dummy_row_slots[:end]
         )
-        self._row_slots_served = False
 
     def forget_served_slots(self) -> None:
         """Return the execution slots to their startup state: all padding, no
@@ -473,9 +465,7 @@ class InputBuffers:
         (``ForwardBatch.execution_slot_fresh``); its workspace still holds
         whatever the slot's previous owner left. Empty when no row is fresh.
         """
-        return self.fresh_execution_slots_buf[
-            self.max_bs - self.fresh_execution_slot_count :
-        ]
+        return self._fresh_execution_slots
 
     def set_mm_pad_substitute_ids(
         self, substitute_ids: dict[Modality, int], vocab_size: int

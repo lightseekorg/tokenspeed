@@ -734,7 +734,7 @@ def test_graph_replays_and_recaptures_read_the_scheduled_slots_or_padding(
     with torch.cuda.stream(executor.execution_stream):
         torch.cuda._sleep(1_000_000_000)
         executor._fill_batch_inputs(smaller, sum(smaller.input_lengths))
-    assert ib.fresh_execution_slot_count == 1
+    assert ib.fresh_execution_slots().numel() == 1
     executor.forget_served_inputs()
     # Not vacuous: the upload had not landed when the reset was issued.
     assert not executor.execution_stream.query()
@@ -892,9 +892,6 @@ def _check_a_dummy_fill_pads_every_slot(bucket: int) -> None:
         dummy = _device_work(
             lambda: ib.fill_dummy_decode_buffers(batch_size=bucket, total_tokens=bucket)
         )
-        idle = _device_work(
-            lambda: ib.fill_dummy_decode_buffers(batch_size=0, total_tokens=0)
-        )
         with pytest.MonkeyPatch.context() as monkeypatch:
             monkeypatch.setattr(InputBuffers, "_reset_row_slots", request_rows_zeroed)
             before = _device_work(
@@ -905,7 +902,6 @@ def _check_a_dummy_fill_pads_every_slot(bucket: int) -> None:
 
     assert before.operations > 0, before
     assert dummy.operations == before.operations, (dummy, before)
-    assert idle.operations == 0, idle
 
 
 @pytest.mark.parametrize("bucket", [1, 3])
@@ -913,7 +909,7 @@ def test_a_dummy_fill_pads_every_slot_in_the_request_row_launch(bucket):
     """A capture's or DP-idle replay's dummy fill after a served round, at a
     bucket of any size: every execution slot padding and no fresh slot left,
     for the device work of zeroing the request rows alone (what the fill did
-    before execution slots); with no row and nothing served, no work."""
+    before execution slots)."""
     _in_fresh_process("_check_a_dummy_fill_pads_every_slot", bucket)
 
 
@@ -946,7 +942,7 @@ def _check_slots_survive_release_and_resume() -> None:
         # The row-slot vectors the graphs and the backends read, and the
         # dummy forwards' template: persistent, in the executor_inputs region.
         persistent = (
-            ib.fresh_execution_slots_buf,
+            ib._row_slots_flat[: ib.max_bs],
             ib.execution_slots_buf,
             ib.req_pool_indices_buf,
             ib._dummy_row_slots,
