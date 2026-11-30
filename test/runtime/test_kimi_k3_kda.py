@@ -211,7 +211,7 @@ def _backend(
 def _stage_execution_slots(backend: KdaAttnBackend, slots) -> None:
     """Stage a forward's rows' execution slots into the bound vector, as the
     executor's input fill does: the padding slot past the batch."""
-    bound = backend._record_slots
+    bound = backend._execution_slots
     staged = torch.full(
         (bound.numel(),), RequestSlotLayout(backend.max_bs).padding, dtype=torch.int64
     )
@@ -391,6 +391,7 @@ def test_retained_records_take_one_row_per_execution_slot() -> None:
     assert backend._retained_records.shape[0] == rows
     assert backend._replay_length.shape == (rows, 1)
     # The commit's request rows, which it reads the stop flags by.
+    assert backend._record_slots.shape == (backend.max_bs,)
     assert backend._commit_request_slots.shape == (backend.max_bs,)
 
 

@@ -437,7 +437,7 @@ def test_outer_graph_replays_lengths_pages_and_states(
     # each row's execution slot, the padding slot 9 past the batch. The
     # captured gather reads it in place.
     execution_slots = torch.full((8,), 9, device="cuda", dtype=torch.int64)
-    backend._record_slots = execution_slots
+    backend._execution_slots = execution_slots
     backend._state_layer_ids = lambda: [0]
     backend.__dict__.update(
         is_draft=False,

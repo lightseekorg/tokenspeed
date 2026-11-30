@@ -1694,7 +1694,6 @@ def test_decode_capture_after_an_interrupted_mixed_forward_reads_rows_from_zero(
             torch.full((batch,), 8 + width, dtype=torch.int32, device=DEV),
             ForwardMode.DECODE,
         )
-        assert backend._mixed_forward_metadata is None
         capture_inputs = {
             name: value[: batch * width] for name, value in stable_inputs.items()
         }
@@ -1711,7 +1710,7 @@ def test_decode_capture_after_an_interrupted_mixed_forward_reads_rows_from_zero(
     # slots from row 0.
     assert backend._retained_histories
     for history in backend._retained_histories.values():
-        assert history.record_slots.data_ptr() == actual.execution_slots.data_ptr()
+        assert history.record_slots.data_ptr() == backend._record_slots.data_ptr()
 
     # Replay each graph over execution slots that differ from the request
     # rows; slots past the live rows read the padding slot.
@@ -2201,7 +2200,9 @@ def test_retained_workspace_matches_recipe_and_rebind_invalidates_history():
     assert old_history.length.dtype == torch.int32
     assert old_history.length.numel() == harness.config.max_bs + 2
     assert old_history.length.untyped_storage().data_ptr() != arena_storage
-    assert old_history.record_slots.data_ptr() == harness.execution_slots.data_ptr()
+    assert (
+        old_history.record_slots.data_ptr() == harness.backend._record_slots.data_ptr()
+    )
     for records in (old_history.correction, old_history.key, old_history.decay):
         assert records.untyped_storage().data_ptr() != arena_storage
         assert records.shape == (harness.config.max_bs + 2, H, 16, D)

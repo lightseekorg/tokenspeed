@@ -233,11 +233,11 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # by the executor (bind_request_stop_flags).
         self._request_stopped: torch.Tensor | None = None
         self._request_ends: torch.Tensor | None = None
-        # INT64 [max_bs]: each forward row's execution slot, the record row it
-        # reads and writes. The executor's InputBuffers.execution_slots_buf,
-        # bound once (bind_execution_slots) and refreshed before every
-        # forward; a pool rebind keeps it.
-        self._record_slots: torch.Tensor | None = None
+        # INT64 [max_bs]: each forward row's execution slot, from the
+        # executor's InputBuffers.execution_slots_buf, bound once
+        # (bind_execution_slots) and refreshed before every forward; a pool
+        # rebind keeps it.
+        self._execution_slots: torch.Tensor | None = None
         # The first decode row of a mixed forward while its decode rows'
         # verify refresh runs (_prepare_mixed_verify_metadata); 0 otherwise.
         self._decode_row_offset = 0
@@ -284,9 +284,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # it before its first forward. A verify round applies it only within
         # [0, capacity - window]; past that its prepare folds the records.
         self._replay_length: torch.Tensor | None = None
-        # INT64 [max_bs]: the round's decode rows' request rows, which the
-        # commit reads the stop flags by. Copied at the verify refresh, so no
-        # view of a step-runner temporary outlives it.
+        # INT64 [max_bs]: this verify round's decode rows' execution slots
+        # (left-aligned from 0, padding tail included) and request rows (for
+        # stop-flag lookup in the commit), copied at the verify refresh.
+        self._record_slots: torch.Tensor | None = None
         self._commit_request_slots: torch.Tensor | None = None
         # The recurrent state dtype every layer shares (validate_cache_pool).
         self._retained_state_dtype: torch.dtype | None = None
@@ -413,42 +414,22 @@ class KdaAttnBackend(CapacityPrefillBackend):
         )
 
     def _execution_rows(self, first_row: int, count: int) -> torch.Tensor:
-        """The bound execution slots of forward rows [first_row, first_row + count).
-
-        A view of the executor's buffer: rows past the batch read the padding
-        slot, and a CUDA graph keeps reading the rows each forward refreshes.
-        """
-        if self._record_slots is None:
+        """The bound execution slots of forward rows [first_row, first_row + count)."""
+        if self._execution_slots is None:
             raise RuntimeError(
                 "KDA retained records need the forward rows' execution slots "
                 "(bind_execution_slots)"
             )
-        if first_row + count > self._record_slots.numel():
+        if first_row + count > self._execution_slots.numel():
             raise ValueError("KDA rows exceed the bound execution slots")
-        return self._record_slots[first_row : first_row + count]
-
-    def _decode_row_start(self) -> int:
-        """The first decode row of the forward: a mixed forward's decode rows
-        follow its extend rows in the bound execution slots."""
-        mixed = self._mixed_forward_metadata
-        return self._decode_row_offset if mixed is None else mixed.num_extends
+        return self._execution_slots[first_row : first_row + count]
 
     def _retained_history(self, layer_id, live_indices):
-        first_row = self._decode_row_start()
         key = (layer_id, live_indices.numel())
         history = self._retained_histories.get(key)
-        if (
-            history is None
-            or history.live_state_indices is not live_indices
-            or self._record_slots is None
-            or history.record_slots.storage_offset()
-            != self._record_slots.storage_offset()
-            + first_row * self._record_slots.stride(0)
-        ):
+        if history is None or history.live_state_indices is not live_indices:
             history = self._history_for_rows(
-                layer_id,
-                live_indices,
-                self._execution_rows(first_row, live_indices.numel()),
+                layer_id, live_indices, self._record_slots[: live_indices.numel()]
             )
             self._retained_histories[key] = history
         return history
@@ -463,9 +444,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             raise ValueError(
                 "execution slots must be an INT64 vector of at least max_bs rows"
             )
-        self._record_slots = execution_slots
-        # Histories built over a previous binding must not be reused.
-        self._retained_histories = {}
+        self._execution_slots = execution_slots
 
     @override
     def reset_execution_workspace(
@@ -659,6 +638,9 @@ class KdaAttnBackend(CapacityPrefillBackend):
             self._replay_length = torch.zeros(
                 (self._record_slot_count, 1), dtype=torch.int32, device=self.device
             )
+            self._record_slots = torch.zeros(
+                self.max_bs, dtype=torch.int64, device=self.device
+            )
             self._commit_request_slots = torch.zeros(
                 self.max_bs, dtype=torch.int64, device=self.device
             )
@@ -740,7 +722,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                     padding,
                     padding,
                     torch.zeros(2, dtype=torch.int32, device=self.device),
-                    torch.zeros(1, dtype=torch.int64, device=self.device),
+                    self._record_slots[:1],
                 )
 
         self._replay_workspace_ready = True
@@ -864,31 +846,18 @@ class KdaAttnBackend(CapacityPrefillBackend):
             # forward's decode rows. Each reaches its verify only after this
             # point.
             if self._verify_commit_ctx is not None:
+                # Left-align the round's decode rows (and any graph-bucket
+                # padding tail) from the bound execution slots so prepare,
+                # verify and commit all index _record_slots from row 0.
+                self._record_slots[:bs].copy_(
+                    self._execution_rows(self._decode_row_offset, bs)
+                )
                 self._prepare_retained_history(bs, actual_bs)
         except BaseException:
             # A refresh that fails after arming leaves no commit armed over a
             # partly prepared round.
             self._verify_commit_ctx = None
             raise
-
-    @override
-    def init_forward_metadata_capture_cuda_graph(
-        self,
-        bs: int,
-        req_pool_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
-        forward_mode: ForwardMode,
-        **kwargs,
-    ):
-        # A captured decode's rows start at execution row 0. A mixed forward
-        # that raised before its commit leaves its metadata behind; its
-        # extend-row offset must not shift the execution slots the captured
-        # verify binds, which every replay of the graph keeps reading.
-        self._mixed_forward_metadata = None
-        self._decode_row_offset = 0
-        super().init_forward_metadata_capture_cuda_graph(
-            bs, req_pool_indices, seq_lens, forward_mode, **kwargs
-        )
 
     @override
     def _prepare_mixed_verify_metadata(
@@ -901,9 +870,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
         *,
         state_checkpoints: InForwardStateCheckpoints | None,
     ) -> None:
-        # The decode rows' refresh prepares their records by the execution
-        # slots that follow the extend rows'; their verify and commit find
-        # the offset in the mixed metadata this publishes.
+        # The decode rows' refresh copies their execution slots starting
+        # after the extend rows into _record_slots[:decode_bs].
         self._decode_row_offset = num_extends
         try:
             super()._prepare_mixed_verify_metadata(
@@ -938,7 +906,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             self.state_in_tables[bs - 1][:, :actual_bs],
             self.state_out_tables[bs - 1][:, :actual_bs],
             self.forward_metadata.query_start_loc[: actual_bs + 1],
-            self._execution_rows(self._decode_row_start(), actual_bs),
+            self._record_slots[:actual_bs],
         )
 
     def _prepare_retained_rows(
@@ -1038,6 +1006,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 self._replay_commit_steps,
                 self._replay_record_metadata,
                 self._replay_record_stamps,
+                self._record_slots,
                 self._commit_request_slots,
             )
             if tensor is not None
@@ -1226,10 +1195,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 "(bind_request_stop_flags)"
             )
         correction, key, decay = self._retained_records.unbind(2)
-        # Records and counts by the rows' bound execution slots, which no
-        # later forward has restaged yet (the commit precedes the next fill
-        # on the stream); stop flags by the request rows the refresh copied.
-        record_slots = self._execution_rows(first_row, bs)
+        # Records and counts by the execution slots left-copied at refresh;
+        # stop flags by the request rows copied there too.
         # The planner clamps each active interval to at least one accepted
         # token. Every layer of a request shares its count, which the second
         # launch writes once from the round's acceptance. A request that
@@ -1245,7 +1212,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             write_indices=write_stack,
             accepted_length=steps,
             query_start_loc=metadata.query_start_loc[: bs + 1],
-            record_slots=record_slots,
+            record_slots=self._record_slots[:bs],
             record_slot_count=self._record_slot_count,
             record_metadata=self._replay_record_metadata[:bs],
             record_stamps=self._replay_record_stamps,

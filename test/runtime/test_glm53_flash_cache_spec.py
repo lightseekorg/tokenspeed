@@ -415,7 +415,7 @@ def test_glm_workspace_reserves_retained_verify_and_kpool_tail(
         + layers * (12 * 8 + 4)
         + groups * 4 * 8
         + (2 * groups + 1) * batch * 4
-        + batch * 4 * 8
+        + batch * 5 * 8
         + layers * batch * width * 2 * 8
     )
     assert recipe.workspace_bytes() == recipe.pool_options().workspace_bytes + expected
