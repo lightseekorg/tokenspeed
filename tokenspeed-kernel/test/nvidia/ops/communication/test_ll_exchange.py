@@ -279,9 +279,9 @@ def _spawn(target, tmp_path):
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.cuda.device_count() < 2
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7))
     or not kernel_supported("cute_dsl_ll_all_gather"),
-    reason="requires two SM100 or SM103 GPUs",
+    reason="requires two SM100, SM103 or SM107 GPUs",
 )
 
 

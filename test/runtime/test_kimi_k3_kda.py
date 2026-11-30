@@ -1104,10 +1104,13 @@ def test_kda_prefill_fused_staging_matches_pytorch(
     prefix, backend_name, state_dtype, monkeypatch
 ):
     """Native KDA outputs and persistent state match the old staging ops."""
+    from tokenspeed_kernel.ops.attention.kda.cudnn import cudnn_kda_supported
     from tokenspeed_kernel.ops.attention.kda.cute_dsl import cutedsl_kda_supported
 
     if not cutedsl_kda_supported():
         pytest.skip("requires the native CuteDSL KDA prefill package")
+    if backend_name == "cudnn" and not cudnn_kda_supported():
+        pytest.skip("requires the cuDNN KDA prefill")
 
     contract = _stub_contract(prefix_granularity=1024, usable_pages=8)
     pools = [

@@ -21,10 +21,14 @@
 """FlashInfer LL/BT/HT behind one workspace.
 
 The pinned FlashInfer version includes the H3584 HT kernel and tuning presets.
-LL/BT routes cap at 1024 tokens; HT covers the full serving capacity.
+LL/BT routes cap at 1024 tokens; HT covers the full serving capacity. SM107
+routes every M above 32 to BT, which measured faster there than the GB300 HT
+presets at each M above 1024.
 """
 
 from __future__ import annotations
+
+import dataclasses
 
 import torch
 import torch.distributed as dist
@@ -41,8 +45,8 @@ def allreduce_fusion_support_error(group, hidden_size, top_k, max_num_tokens, dt
     if not torch.cuda.is_available():
         return "CUDA is unavailable"
     device = torch.device("cuda", torch.cuda.current_device())
-    if not (10, 0) <= torch.cuda.get_device_capability(device) <= (10, 3):
-        return "allreduce fusion requires data-center Blackwell"
+    if not (10, 0) <= torch.cuda.get_device_capability(device) <= (10, 7):
+        return "allreduce fusion requires an SM100 to SM107 GPU"
     try:
         import torch.distributed._symmetric_memory as symm_mem
         from flashinfer.comm import allreduce_fusion
@@ -168,6 +172,16 @@ class MNNVLAllReduceFusionBackend:
                 ),
             ),
         )
+        sm107_profile = dataclasses.replace(
+            profile,
+            finalize_routes=MRangeDispatch(
+                upper_bounds=(32, None), targets=profile.finalize_routes.targets[:2]
+            ),
+            all_reduce_routes=MRangeDispatch(
+                upper_bounds=(32, None), targets=profile.all_reduce_routes.targets[:2]
+            ),
+            compute_capability=(10, 7),
+        )
         self._workspace = MNNVLCuteDSLAllReduceFusionWorkspace(
             tp_size=group.size(),
             tp_rank=group.rank(),
@@ -182,7 +196,7 @@ class MNNVLAllReduceFusionBackend:
             include_shared_expert=False,
             add_residual=False,
             write_residual_output=False,
-            config=MNNVLCuteDSLConfig(profiles=(profile,)),
+            config=MNNVLCuteDSLConfig(profiles=(sm107_profile, profile)),
         )
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.output = torch.empty(

@@ -33,7 +33,7 @@ from tokenspeed_kernel.numerics.torch.moe import mxfp4_situ_moe_experts
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
-from utils import make_mxfp4_moe_weights
+from utils import kernel_supported, make_mxfp4_moe_weights
 
 NUM_EXPERTS = 8
 TOP_K = 2
@@ -44,16 +44,14 @@ SITU_LINEAR_BETA = 25.0  # K3 activation_situ_linear_beta
 ROUTING_SCALE = 1.25
 
 
-def _situ_runtime_reason() -> str | None:
-    if not torch.cuda.is_available():
-        return "requires CUDA"
-    if not (10, 0) <= torch.cuda.get_device_capability() <= (10, 3):
-        return "flashinfer TRTLLM-Gen SiTU targets the sm_100 family"
-    return None
-
-
-_reason = _situ_runtime_reason()
-requires_flashinfer_situ = pytest.mark.skipif(_reason is not None, reason=str(_reason))
+requires_flashinfer_situ = pytest.mark.skipif(
+    not kernel_supported("flashinfer_trtllm_mxfp4_situ_moe_apply"),
+    reason="requires the FlashInfer TRTLLM-Gen MXFP4 SiTU MoE kernel",
+)
+requires_flashinfer_swiglu = pytest.mark.skipif(
+    not kernel_supported("flashinfer_trtllm_mxfp4_moe_apply"),
+    reason="requires the FlashInfer TRTLLM-Gen MXFP4 MoE kernel",
+)
 
 
 class _MoEWeights(torch.nn.Module):
@@ -279,7 +277,7 @@ def test_situ_owner_shards_rebuild_resident_weights(precomputed) -> None:
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@requires_flashinfer_situ
+@requires_flashinfer_swiglu
 def test_swiglu_defaults_match_silu_times_up() -> None:
     from tokenspeed_kernel.ops.moe.flashinfer import (
         flashinfer_trtllm_mxfp4_moe_apply,
@@ -316,7 +314,7 @@ def test_swiglu_defaults_match_silu_times_up() -> None:
     )
 
 
-@requires_flashinfer_situ
+@requires_flashinfer_swiglu
 @pytest.mark.parametrize("num_tokens", [0, 4, 1025])
 @pytest.mark.parametrize("precomputed", [False, True])
 def test_swiglu_deferred_finalize(num_tokens, precomputed, monkeypatch) -> None:
@@ -472,7 +470,7 @@ def test_moe_plan_selects_mxfp4_situ_hybrid_routing() -> None:
     assert plan["supports_precomputed_topk"] is True
 
 
-@requires_flashinfer_situ
+@requires_flashinfer_swiglu
 def test_swiglu_quantizer_keeps_native_padding(monkeypatch) -> None:
     from tokenspeed_kernel.ops.moe import flashinfer as flashinfer_moe
 
