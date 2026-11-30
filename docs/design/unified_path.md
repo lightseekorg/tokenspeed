@@ -1488,6 +1488,13 @@ DP-local buffers): one emitted token per row and its identity output index. The 
 accepted-draft count before the common communication/logprob epilogue. Both paths
 therefore hand that epilogue emitted-token lengths. Full sampling reuses `sample()`
 for penalties and count updates exactly once, then packs its result.
+In Triton full chain verification, penalty counts for row `j` include the committed
+output history and draft columns 1 through `j`. Column zero anchors the window.
+In mixed batches the prefill token count determines the candidate window's starting
+address. The penalty kernel reuses its compiled specialization across those offsets.
+Only emitted tokens, including the bonus token, update the committed counts.
+Scoring uses the agreed output IDs for emitted rows
+and the sampled target IDs for unused rows. The returned lengths delimit the emitted scores.
 
 This fixes the previous coupling to the number of `prepare_step` calls, including
 open prefill chunks that emitted nothing. Batch order, pool-slot reuse, prefix

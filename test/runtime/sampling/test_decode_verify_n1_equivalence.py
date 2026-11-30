@@ -36,6 +36,8 @@ the equivalence that licenses routing non-spec decode through verify():
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -196,3 +198,53 @@ def test_verify_n1_ignores_candidate_content(backend_name):
         torch.testing.assert_close(accept.cpu(), torch.ones(bs, dtype=torch.int32))
         outs.append(predict.view(bs).clone())
     torch.testing.assert_close(outs[0].cpu(), outs[1].cpu())
+
+
+@requires_cuda
+def test_triton_full_chain_penalties_match_sequential_decode():
+    from tokenspeed.runtime.sampling.backends.triton_full import (
+        TritonFullSamplingBackend,
+    )
+
+    width = 8
+    config = replace(_make_config(), enable_output_logprobs=True)
+    sequential = TritonFullSamplingBackend(config)
+    chain = TritonFullSamplingBackend(replace(config, max_draft_tokens_per_req=width))
+    slots = [3, 1, 4]
+    params = [
+        SamplingParams(temperature=0, seed=0, frequency_penalty=1),
+        SamplingParams(temperature=0, seed=0, presence_penalty=1),
+        SamplingParams(temperature=0, seed=0, repetition_penalty=2),
+    ]
+    info = _info(
+        torch.tensor(slots, device="cuda"),
+        torch.zeros(POOL + 1, device="cuda", dtype=torch.int32),
+    )
+    logits = torch.full((len(slots), VOCAB), -16.0, device="cuda")
+    logits[:, 1:3] = torch.tensor([2.0, 1.5], device="cuda")
+    logits[2, 1:3] = torch.tensor([-1.0, -1.5], device="cuda")
+    sequential.prepare_step(slots, slots, params)
+    chain.prepare_step(slots, slots, params, num_tokens_per_req=width)
+
+    # Reject a tail, then accept a full window using the same request slots.
+    for emitted in (3, width):
+        tokens, scores = [], []
+        for _ in range(emitted):
+            output = _logits_output(logits.clone())
+            token, _ = sequential.sample(output, info)
+            tokens.append(token.clone())
+            scores.append(output.next_token_logprobs.clone())
+        expected = torch.stack(tokens, dim=1)
+        candidates = torch.zeros((len(slots), width), device="cuda", dtype=torch.int32)
+        candidates[:, 0] = 1  # Anchor, already accounted for in committed history.
+        candidates[:, 1:emitted] = expected[:, :-1]
+        output = _logits_output(logits.repeat_interleave(width, dim=0))
+        actual, lengths = chain.verify(output, info, candidates, tree=None)
+        assert lengths.tolist() == [emitted] * len(slots)
+        torch.testing.assert_close(actual.view(-1, width)[:, :emitted], expected)
+        torch.testing.assert_close(
+            output.next_token_logprobs.view(-1, width)[:, :emitted],
+            torch.stack(scores, dim=1),
+            atol=0,
+            rtol=0,
+        )
