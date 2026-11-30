@@ -56,7 +56,7 @@ class CacheContractError(ValueError):
 def _dump_wire_json(value: object, *, name: str, maximum: int) -> bytes:
     try:
         result = json.dumps(
-            value,
+            asdict(value),  # type: ignore[arg-type]
             separators=(",", ":"),
         ).encode()
     except (TypeError, ValueError, OverflowError) as exc:
@@ -107,12 +107,8 @@ class CacheTransferContract:
                 raise CacheContractError("field addresses must be nonzero uint64")
 
     def to_wire_bytes(self) -> bytes:
-        payload = asdict(self)
-        for spec in payload["group_specs"]:
-            # Token-slot width is local to a consumer and is not part of the PD ABI.
-            del spec["token_write_slot_bits"]
         return _dump_wire_json(
-            payload,
+            self,
             name="cache transfer contract",
             maximum=MAX_CACHE_CONTRACT_WIRE_BYTES,
         )

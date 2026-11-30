@@ -29,14 +29,12 @@ from tokenspeed_kernel.ops.metadata.decode_tables import (
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
-@pytest.mark.parametrize(
-    ("slot_dtype", "block_id"), [(torch.int32, 7), (torch.int64, 1 << 22)]
-)
-def test_dynamic_shapes_do_not_compile(slot_dtype, block_id):
+@pytest.mark.parametrize("block_id", [7, 1 << 22])
+def test_dynamic_shapes_do_not_compile(block_id):
     from utils import assert_no_triton_compile
 
     tables = torch.empty((1, 17, 80), dtype=torch.int32, device="cuda")
-    locations = torch.empty((1, 17 * 8), dtype=slot_dtype, device="cuda")
+    locations = torch.empty((1, 17 * 8), dtype=torch.int64, device="cuda")
     lengths = torch.full((17,), 65, dtype=torch.int32, device="cuda")
 
     def refresh(bs, columns, width, offset):
@@ -66,7 +64,7 @@ def test_dynamic_shapes_do_not_compile(slot_dtype, block_id):
     torch.testing.assert_close(
         locations[0, :3],
         torch.tensor(
-            [first_slot + p for p in (62, 63, 64)], device="cuda", dtype=slot_dtype
+            [first_slot + p for p in (62, 63, 64)], device="cuda", dtype=torch.int64
         ),
         atol=0,
         rtol=0,
@@ -84,7 +82,7 @@ def test_source_offsets_beyond_int32():
     raw = storage.as_strided((2, 4), (stride, 1))
     raw.fill_(7)
     tables = torch.empty((1, 2, 16), dtype=torch.int32, device="cuda")
-    locations = torch.empty((1, 8), dtype=torch.int32, device="cuda")
+    locations = torch.empty((1, 8), dtype=torch.int64, device="cuda")
     lengths = torch.full((2,), 65, dtype=torch.int32, device="cuda")
     prepare_decode_tables(
         (raw,),
@@ -105,7 +103,7 @@ def test_source_offsets_beyond_int32():
     torch.testing.assert_close(tables[0], expected, atol=0, rtol=0)
     torch.testing.assert_close(
         locations[0],
-        torch.tensor([3645, 3646, 3647, 3648] * 2, dtype=torch.int32, device="cuda"),
+        torch.tensor([3645, 3646, 3647, 3648] * 2, dtype=torch.int64, device="cuda"),
         atol=0,
         rtol=0,
     )
@@ -119,7 +117,7 @@ def test_cpu_decode_buffers(actual_bs, width, atoms):
     raw = torch.tensor([[-1, 3, 0, 4], [5, 0, -1, 7], [2, 3, 4, 5]], dtype=torch.int32)
     source = raw.repeat_interleave(2, dim=1)[:, ::2]
     tables = torch.full((3, 4, 7), -99, dtype=torch.int32)
-    locations = torch.full((3, 3 * width + 4), -99, dtype=torch.int32)
+    locations = torch.full((3, 3 * width + 4), -99, dtype=torch.int64)
     lengths = torch.tensor([1, 9, 100], dtype=torch.int32)
     targets = tuple(
         (

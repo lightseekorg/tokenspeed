@@ -93,14 +93,8 @@ class CacheGroupSpec:
     checkpoint_granularity: int | None = None
     # Initial tokens retained alongside the trailing window. Zero adds no sink.
     sink_tokens: int = 0
-    # Width of the execution backend's flattened token slots; page IDs remain int32.
-    token_write_slot_bits: Literal[32, 64] = 32
 
     def __post_init__(self) -> None:
-        if type(
-            self.token_write_slot_bits
-        ) is not int or self.token_write_slot_bits not in (32, 64):
-            raise ValueError("token_write_slot_bits must be 32 or 64")
         if (
             isinstance(self.sink_tokens, bool)
             or not isinstance(self.sink_tokens, int)

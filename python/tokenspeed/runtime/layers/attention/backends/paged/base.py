@@ -390,6 +390,11 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
                 a shared in-place refresh cannot express.
         """
 
+    def validate_cache_group_read_range(
+        self, cache_pool: CachePool, group_id: str
+    ) -> None:
+        """Check a leaf-specific read index limit for the group bound by its router."""
+
     def decode_buffer_targets(
         self, bs: int
     ) -> tuple[torch.Tensor, torch.Tensor] | None:

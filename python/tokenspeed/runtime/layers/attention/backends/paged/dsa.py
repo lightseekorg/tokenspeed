@@ -1265,6 +1265,17 @@ class DSABackend(PagedAttentionBackend):
             raise RuntimeError("DSA KPool slot state needs a bound cache pool")
         return self.cache_pool.kpool_tail_slot_rows(slot)
 
+    def validate_cache_group_read_range(
+        self, cache_pool: CachePool, group_id: str
+    ) -> None:
+        # Sparse selection stores virtual slots in int32 before KVP ownership
+        # compaction; the separate index-K projection writes remain int64.
+        cache_pool.validate_int32_read_slots(
+            group_id,
+            self.kernel_page_size,
+            consumer="DSA selected",
+        )
+
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         super()._publish_cache_pool(cache_pool)
         self._prefill_page_table = None

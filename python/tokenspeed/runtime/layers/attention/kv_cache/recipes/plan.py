@@ -324,7 +324,7 @@ class CacheMemoryPlan:
         max_slot = max_atom * kernel_page_size + kernel_page_size - 1
         for name, value, limit in (
             ("atom page id", max_atom, _MAX_KERNEL_PAGE_ID),
-            ("kernel write slot", max_slot, max_write_slot),
+            ("kernel token slot", max_slot, max_write_slot),
         ):
             if value > limit:
                 raise ValueError(

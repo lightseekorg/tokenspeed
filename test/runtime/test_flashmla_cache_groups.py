@@ -277,3 +277,67 @@ def test_flashmla_draft_consumes_staged_page_table(flashmla, device) -> None:
     meta = backend.forward_decode_metadata
     got_row0 = meta.page_table[0, : len(staged_rows[0])].tolist()
     assert got_row0 == staged_rows[0], (got_row0, staged_rows[0])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA metadata required")
+@pytest.mark.parametrize("degree", [1, 4])
+def test_flashmla_prefill_read_range_checks_planned_virtual_slots(flashmla, degree):
+    from test.runtime.cache_pool_test_utils import make_mla_pool_at_read_limit
+
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
+    )
+
+    spec = _flashmla_spec()
+    config = AttnConfig(
+        device="cuda",
+        dtype=torch.bfloat16,
+        kv_cache_dtype=torch.bfloat16,
+        kernel_page_size=_KERNEL_PAGE,
+        context_len=512,
+        max_bs=2,
+        max_resident_requests=2,
+        kv_cache_quant_method="",
+        kvp_size=degree,
+        kvp_group=tuple(range(degree)),
+        components=(spec,),
+    )
+    router = CacheGroupRouter(
+        lambda gid, grain: flashmla.FlashMLABackend(
+            config, spec, kernel_page_size=_KERNEL_PAGE
+        ),
+        is_draft=False,
+        spec_num_tokens=1,
+        device="cuda",
+        consumed_group_ids=("history",),
+    )
+    invalid = make_mla_pool_at_read_limit(degree, overflow=True)
+    with pytest.raises(ValueError, match="FlashMLA prefill read slots"):
+        router.set_cache_pool(invalid)
+    assert router.cache_pool is None
+    assert router.leaves == {}
+
+    valid = make_mla_pool_at_read_limit(degree, overflow=False)
+    router.set_cache_pool(valid)
+    router.configure_runtime()
+    router.init_cuda_graph_state(max_bs=2)
+    geometry, leaves, stacks = router.geometry, router.leaves, router.stacks
+    leaf = leaves["history"]
+    pages, lengths = leaf.page_table_buf, leaf.seq_lens_buf
+    wrapper = leaf.prefill_wrapper_paged
+    pages.fill_(7)
+    lengths.fill_(11)
+
+    with pytest.raises(ValueError, match="FlashMLA prefill read slots"):
+        router.set_cache_pool(invalid)
+    assert router.cache_pool is valid and leaf.cache_pool is valid
+    assert router.geometry is geometry and router.leaves is leaves
+    assert router.leaves["history"] is leaf and router.stacks is stacks
+    assert leaf.page_table_buf is pages and leaf.seq_lens_buf is lengths
+    assert leaf.prefill_wrapper_paged is wrapper
+    assert pages.eq(7).all() and lengths.eq(11).all()
+
+    # The final page representable by the int32 per-token read mapping.
+    table = torch.tensor([[(1 << 31) // 64 - 1]], dtype=torch.int32)
+    slots = flashmla._per_token_kv_indices(table, torch.tensor([64]), page_size=64)
+    assert slots[-1].item() == torch.iinfo(torch.int32).max

@@ -125,7 +125,7 @@ The entries validate each request once, from metadata only, and raise
   carry any stride), since a solution may write any of them; activations start
   their rows and heads on 16-byte boundaries, which the CUDA kernels read in
   vectors;
-* write slots are a dense 1-D int32 or int64 vector with at most one slot per
+* the runtime supplies write slots as a dense 1-D int64 vector with at most one slot per
   token, and an MLA write mask, when given, is a dense bool vector over those
   slots (per-token-head planes take none);
 * positions are `num_tokens` dense int32 or int64 entries, or, for GQA, T/H/W

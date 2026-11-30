@@ -43,6 +43,7 @@ from tokenspeed.runtime.layers.attention.backends.paged.base import (
 )
 from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
 from tokenspeed.runtime.layers.attention.qsa.bf16_scratch import (
     QSABf16PrefillScratch,
     QSABf16ScratchPlan,
@@ -99,6 +100,15 @@ class QSAAttnBackend(MHAAttnBackend):
         self._bf16_scratch: QSABf16PrefillScratch | None = None
         # Host lengths of the current forward while the scratch is in use.
         self._extend_lengths: QSAExtendLengths | None = None
+
+    def validate_cache_pool(self, cache_pool: CachePool) -> None:
+        super().validate_cache_pool(cache_pool)
+        # Selected slots feed int32 TMA coordinates for full-KV reads.
+        cache_pool.validate_int32_read_slots(
+            FULL_ATTENTION,
+            self.kernel_page_size,
+            consumer="QSA sparse",
+        )
 
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         super()._publish_cache_pool(cache_pool)

@@ -26,10 +26,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.attention.qsa.triton import (
-    QWEN4_EXP_QSA_COMPRESSED_LOCATION_DTYPE,
-    QWEN4_EXP_QSA_RECENT_LOCATION_DTYPE,
-)
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -93,19 +89,16 @@ def qsa_indexer_table_specs(
             "QSA indexer cache view requires compressed and recent fields"
         )
     specs = {spec.group_id: spec for spec in cache_pool.arena.cache_group_specs}
-    slot_dtypes = {
-        QWEN4_EXP_QSA_CACHE_GROUP: QWEN4_EXP_QSA_COMPRESSED_LOCATION_DTYPE,
-        QWEN4_EXP_QSA_RECENT_CACHE_GROUP: QWEN4_EXP_QSA_RECENT_LOCATION_DTYPE,
-    }
     return tuple(
-        GroupTableSpec.from_pool(
-            cache_pool,
+        GroupTableSpec(
             group_id=gid,
             block_granularity=specs[gid].block_granularity,
             kernel_page_size=specs[gid].block_granularity,
             max_num_pages=(max_context_len + specs[gid].block_granularity - 1)
             // specs[gid].block_granularity,
-            write_slot_dtype=slot_dtypes[gid],
+            atom_pages_per_block=cache_pool.atom_pages_per_block(
+                gid, specs[gid].block_granularity, write_slot_dtype=torch.int64
+            ),
         )
         for gid in groups
     )

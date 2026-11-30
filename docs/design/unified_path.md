@@ -608,10 +608,10 @@ never captured (above-ladder decode, enforce-eager) builds its views lazily
 on first refresh — no new storage, one-time cost. Views must be
 pointer-stable: a captured graph holds their addresses forever.
 
-Kernel page tables and router write-slot buffers retain int32. Cache binding
-bounds local and virtual token slots to the int32 range, including sharded
-groups. Ascend adapters accept int32 router slots and prepare
-int64 buffers only for native consumers that require them.
+Kernel page tables store int32 page IDs. Token write slots are computed in
+int64 before multiplying a page by its size. Eager, captured and draft
+windows all publish int64 slots, including after ownership translation.
+Cache binding checks the translated page and slot ranges before allocation.
 
 Helpers that memoize tensors created inside capture must not return those
 tensors to eager callers. Keeping a Python reference preserves the allocation,
