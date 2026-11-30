@@ -1013,7 +1013,8 @@ def test_every_dflash_target_answers_whether_it_stores_the_taps():
     # A block drafter asks each round, so a target it can attach to must answer.
     missing = sorted(
         name
-        for name, cls in ModelRegistry.models.items()
+        for name in ModelRegistry.models
+        for cls, _ in (ModelRegistry.resolve_model_cls([name]),)
         if hasattr(cls, "set_dflash_layers_to_capture")
         and not hasattr(cls, "stores_capture_taps")
     )

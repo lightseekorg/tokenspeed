@@ -77,10 +77,14 @@ from tokenspeed_kernel.platform import current_platform  # noqa: E402
 from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
     SamplingBackendConfig,
 )
+from tokenspeed.runtime.sampling.registry import (  # noqa: E402
+    get_sampling_backend_class,
+)
 from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
     SamplingBatchInfo,
 )
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams  # noqa: E402
+from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
 
 requires_nvidia = pytest.mark.skipif(
     not (torch.cuda.is_available() and current_platform().is_nvidia),
@@ -193,12 +197,9 @@ def _allow_only(tokens: torch.Tensor, vocab: int = VOCAB) -> torch.Tensor:
 # registry
 # --------------------------------------------------------------------- #
 def test_registry_resolves_sonic():
-    from tokenspeed.runtime.sampling import registry
-
-    # Importing the backend module registers it.
     backend_cls = _backend_cls()
-    assert registry._is_sampling_backend_available("sonic")
-    assert registry._BACKEND_REGISTRY["sonic"] is backend_cls
+    args = ServerArgs(model="unused", sampling_backend="sonic")
+    assert get_sampling_backend_class(args) is backend_cls
 
 
 # --------------------------------------------------------------------- #

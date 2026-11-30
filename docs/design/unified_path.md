@@ -1488,6 +1488,15 @@ DP-local buffers): one emitted token per row and its identity output index. The 
 accepted-draft count before the common communication/logprob epilogue. Both paths
 therefore hand that epilogue emitted-token lengths. Full sampling reuses `sample()`
 for penalties and count updates exactly once, then packs its result.
+In full-backend chain verification, penalty counts for row `j` include the committed
+output history and draft columns 1 through `j`. Column zero anchors the window.
+In mixed batches the prefill token count determines the candidate window's starting
+address. The Triton penalty and shared chain verification kernels reuse their compiled specializations across those offsets.
+Only emitted tokens, including the bonus token, update the committed counts.
+Only the emitted prefix has a token and logprob contract. Its length includes the
+bonus token, and each score uses the agreed ID and its corresponding target row.
+Packed chain verification fills unused token slots with zero so fixed-width
+consumers can index them safely. Scores for those placeholders are unspecified.
 
 This fixes the previous coupling to the number of `prepare_step` calls, including
 open prefill chunks that emitted nothing. Batch order, pool-slot reuse, prefix
@@ -1509,6 +1518,11 @@ phases, batch/slot permutations, and graph replay; it fails if CUDA is absent.
 These are sampler tests with constructed logits, not full-model acceptance tests.
 
 ### Outputs are persistent-buffer slices on both paths
+
+The forward's fifth output slot may carry fixed-width binary full-vocabulary
+rows and their sampled logprobs. Eager and graph decode use the same live-row
+slice; prompt and JSON Top-K lists remain eager-only. See
+[full-vocabulary-output.md](full-vocabulary-output.md) for the row contract and cost.
 
 Optional sampled-token cumulative probabilities (`--enable-output-cumulative-probs`)
 follow the sampled logprobs' rows and lifetime: the forward returns them beside
@@ -2960,7 +2974,10 @@ cumulative output probabilities remain rejected at startup. Chain
 logprob scoring subtracts the request base before adding the packed CSR start.
 A `-1` tail entry uses the request anchor and remains excluded by the accepted
 length. This mapping is required for requests after the first whenever the
-packed and fixed-width bases differ.
+packed and fixed-width bases differ. Trailing empty requests use the last
+available row for unused slots. An entirely empty batch yields zero scores.
+FlashInfer uses the same bounded row indices when reusing a compatible
+full-vocabulary normalizer.
 After target forward, borrowed input storage and collective counts are restored.
 The context's input_num_tokens keeps the packed target extent until sampling and
 NaN checks consume the target outputs.

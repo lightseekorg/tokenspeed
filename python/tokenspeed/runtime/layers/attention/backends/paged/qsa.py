@@ -33,7 +33,6 @@ from tokenspeed_kernel.ops.attention.qsa import (
     qsa_sparse_attention,
 )
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     current_valid_rows,
     slice_to_real_tokens,
@@ -56,7 +55,6 @@ from tokenspeed.runtime.layers.attention.qsa.metadata import (
     QSASelection,
     decode_query_lengths,
 )
-from tokenspeed.runtime.layers.attention.registry import register_backend
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -379,6 +377,3 @@ class QSAAttnBackend(MHAAttnBackend):
                 q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
             )
         return self._sparse_attention(q, layer, token_to_kv_pool, topk_indices, ctx)
-
-
-register_backend("qsa", {AttentionArch.MHA}, QSAAttnBackend)

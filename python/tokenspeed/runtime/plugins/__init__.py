@@ -43,9 +43,7 @@ import importlib.metadata as importlib_metadata
 import os
 import threading
 import warnings
-from collections.abc import Callable
 from dataclasses import dataclass
-from importlib import import_module
 
 from tokenspeed.runtime.utils import get_colorful_logger
 
@@ -62,7 +60,6 @@ __all__ = [
     "PLUGIN_API_VERSION",
     "PluginInfo",
     "ensure_loaded",
-    "finish_headless_plugins",
     "list_plugins",
 ]
 
@@ -95,9 +92,7 @@ class PluginInfo:
 
 _loaded_plugins: dict[tuple[str, str, str, str], PluginInfo] = {}
 _loaded = False
-_deferred_plugins: (
-    tuple[tuple[importlib_metadata.EntryPoint, ...], list[Callable[[], None]]] | None
-) = None
+
 # Reentrant: a plugin that builds a ModelConfig while registering re-enters
 # ensure_loaded on the same thread and must observe the _loaded flag instead
 # of deadlocking on the loader lock.
@@ -149,74 +144,21 @@ def _activate_plugin(ep: importlib_metadata.EntryPoint) -> bool:
     return True
 
 
-def _prepare_headless_configuration(
-    entries: list[importlib_metadata.EntryPoint],
-) -> tuple[tuple[importlib_metadata.EntryPoint, ...], list[Callable[[], None]]] | None:
-    """Prepare all enabled plugins only when each opts into lightweight startup.
-
-    A plugin's hook must register its complete argument policy without relying
-    on any runtime or kernel plugin's execution registrations. If any plugin
-    lacks that contract, preserve eager kernel-before-runtime activation for
-    the entire set, including plugins that might depend on each other.
-    """
-    if not entries:
-        return None
-
-    from tokenspeed.runtime.plugins.registry import recording
-
-    try:
-        hooks = [
-            getattr(import_module(ep.module), "register_extra_server_args", None)
-            for ep in entries
-        ]
-        if any(hook is None for hook in hooks):
-            return None
-        with recording() as record:
-            for hook in hooks:
-                hook()
-    except Exception:
-        logger.warning(
-            "Plugin server argument registration failed; loading plugins eagerly",
-            exc_info=True,
-        )
-        return None
-    return tuple(entries), record.undo
-
-
-def finish_headless_plugins() -> None:
-    """Complete the supervisor's registration after independently loading ranks."""
-    global _deferred_plugins
-    with _lock:
-        if _deferred_plugins is None:
-            return
-        entries, undo = _deferred_plugins
-        _deferred_plugins = None
-        for unregister in reversed(undo):
-            unregister()
-        _discover_kernel_plugins()
-        for ep in entries:
-            if not _activate_plugin(ep):
-                raise RuntimeError(f"Deferred plugin {ep.name!r} failed to load")
-
-
-def ensure_loaded(*, headless_config: bool = False) -> list[PluginInfo]:
+def ensure_loaded() -> list[PluginInfo]:
     """Load kernel and runtime plugins once per process.
 
-    Imports the kernel package (built-in kernels register on import), runs
-    its plugin discovery, then calls each ``tokenspeed.plugins`` entry point
+    Discovers kernel declarations, then calls each ``tokenspeed.plugins`` entry point
     in name order. A plugin whose loading or ``register()`` raises is
     reported with a ``UserWarning``, its partial registrations are undone,
     and startup continues. Each loaded plugin is logged once with what it
-    registered.
-
-    Args:
-        headless_config: Allow CLI preparation to defer a compatible plugin's GPU
-            execution registration until ``finish_headless_plugins``.
+    registered. Registration publishes profiles, policies and implementation
+    references; execution components resolve their implementations at construction
+    or planning. The same lifecycle serves every launcher.
 
     Returns:
         The runtime plugins loaded in this process.
     """
-    global _loaded, _deferred_plugins
+    global _loaded
     # No unlocked fast path: _loaded is set when loading STARTS, so another
     # thread reading it outside the lock would return with registries still
     # being populated. Other threads block here until the load completes.
@@ -232,12 +174,6 @@ def ensure_loaded(*, headless_config: bool = False) -> list[PluginInfo]:
             importlib_metadata.entry_points(group=ENTRY_POINT_GROUP),
             key=lambda ep: ep.name,
         )
-        if headless_config:
-            _deferred_plugins = _prepare_headless_configuration(
-                [ep for ep in entry_points if ep.name not in disabled]
-            )
-        if _deferred_plugins is not None:
-            return list_plugins()
         _discover_kernel_plugins()
         for ep in entry_points:
             if ep.name in disabled:

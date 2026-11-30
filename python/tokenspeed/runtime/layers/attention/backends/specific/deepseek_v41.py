@@ -50,7 +50,6 @@ from typing import NamedTuple
 import torch
 from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import normalize_dcp_partials
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.distributed.comm_ops import all_gather, token_all_gather
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -91,7 +90,6 @@ from tokenspeed.runtime.layers.attention.prefill_head_exchange import (
     should_exchange_prefill_heads,
 )
 from tokenspeed.runtime.layers.attention.query_partition import InterleavedQueryPlan
-from tokenspeed.runtime.layers.attention.registry import register_backend
 from tokenspeed.runtime.layers.paged_attention import QueryShardGather
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
 
@@ -3367,6 +3365,3 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             if cacheable:
                 self._index_geometry[key] = geometry
         return geometry
-
-
-register_backend("deepseek_v41", {AttentionArch.MLA}, DeepseekV41AttentionBackend)
