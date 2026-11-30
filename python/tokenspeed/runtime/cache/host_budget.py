@@ -39,10 +39,10 @@ contract the runtime's own startup check uses.
 
 from __future__ import annotations
 
+import collections
+import dataclasses
 import json
 import re
-from collections import Counter
-from dataclasses import dataclass, replace
 from typing import Any
 
 SCHEMA_VERSION = 1
@@ -119,7 +119,7 @@ def pinned_reservation_bytes(nbytes: int, *, round_limit_bytes: int | None) -> i
     return 1 << (nbytes - 1).bit_length()
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class ManifestIssue:
     """One reason a manifest cannot be evaluated.
 
@@ -152,7 +152,7 @@ def parse_manifest_json(text: str) -> Any:
     """
 
     def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        counts = Counter(key for key, _ in pairs)
+        counts = collections.Counter(key for key, _ in pairs)
         duplicated = sorted(key for key, count in counts.items() if count > 1)
         if duplicated:
             raise ValueError(f"duplicate JSON key(s): {', '.join(duplicated)}")
@@ -271,21 +271,21 @@ def _check_unique(ids: list[tuple[str, str]], what: str, issues: _Issues) -> Non
         seen.add(identifier)
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class _Node:
     id: str
     memory_bytes: int
     system_reserved_bytes: int
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class _Container:
     id: str
     node: str
     memory_limit_bytes: int
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class _Process:
     key: str
     job: str
@@ -295,7 +295,7 @@ class _Process:
     container: str | None
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class _Declaration:
     """One allocation entry of one process entry."""
 
@@ -449,7 +449,7 @@ def _check_process_allocations(
         and isinstance(raw.get("kind"), str)
         and raw["kind"] in KINDS
     ]
-    counts = Counter(kinds)
+    counts = collections.Counter(kinds)
     allowed = set(ROLE_REQUIRED_KINDS[role]) | {"other"}
     for index, raw in enumerate(raw_allocations):
         if (
@@ -645,7 +645,7 @@ def _parse_job(
         if replica_id is None:
             continue
         replica_ids.append((f"{replica_path}.id", replica_id))
-        role_counts: Counter[str] = Counter()
+        role_counts: collections.Counter[str] = collections.Counter()
         process_ids = []
         complete = True
         for process_index, raw_process in enumerate(processes):
@@ -677,11 +677,13 @@ def _parse_job(
     return parsed
 
 
-def _parse_role_counts(value: Any, path: str, issues: _Issues) -> Counter[str] | None:
+def _parse_role_counts(
+    value: Any, path: str, issues: _Issues
+) -> collections.Counter[str] | None:
     if not isinstance(value, dict) or not value:
         issues.add(path, "must be a non-empty JSON object of role to process count")
         return None
-    counts: Counter[str] = Counter()
+    counts: collections.Counter[str] = collections.Counter()
     for role in sorted(value):
         if role not in ROLE_REQUIRED_KINDS:
             issues.add(f"{path}.{role}", "unknown process role")
@@ -693,11 +695,11 @@ def _parse_role_counts(value: Any, path: str, issues: _Issues) -> Counter[str] |
     return counts
 
 
-def _format_roles(counts: Counter[str]) -> str:
+def _format_roles(counts: collections.Counter[str]) -> str:
     return ", ".join(f"{counts[role]} {role}" for role in sorted(counts)) or "nothing"
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class _Manifest:
     nodes: dict[str, _Node]
     containers: dict[str, _Container]
@@ -842,7 +844,7 @@ def _domain_name(process: _Process) -> str:
     return f"node {process.node} outside any container"
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class _Charge:
     """One counted allocation: once if shared, once per process if private."""
 
@@ -912,7 +914,7 @@ def _charges(manifest: _Manifest) -> list[_Charge]:
         )
     for shared_id, users in shared_users.items():
         key = f"shared/{shared_id}"
-        charges[key] = replace(
+        charges[key] = dataclasses.replace(
             charges[key],
             users=tuple(sorted({user.key for user in users})),
             user_processes=sum(user.count for user in users),
@@ -921,8 +923,8 @@ def _charges(manifest: _Manifest) -> list[_Charge]:
 
 
 def _usage(charges: list[_Charge]) -> dict[str, Any]:
-    by_kind: Counter[str] = Counter()
-    by_job: Counter[str] = Counter()
+    by_kind: collections.Counter[str] = collections.Counter()
+    by_job: collections.Counter[str] = collections.Counter()
     shared = 0
     for charge in charges:
         by_kind[charge.kind] += charge.total_bytes

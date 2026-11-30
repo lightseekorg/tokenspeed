@@ -24,23 +24,18 @@ from __future__ import annotations
 
 import copy
 import json
+import pathlib
 import sys
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tokenspeed.cli import main as cli_main
-from tokenspeed.runtime.cache.host_budget import (
-    ManifestInvalidError,
-    evaluate_manifest,
-    parse_manifest_json,
-    pinned_reservation_bytes,
-)
+from tokenspeed import cli
+from tokenspeed.runtime.cache import host_budget
 
 GIB = 1 << 30
 EXAMPLE = (
-    Path(__file__).resolve().parents[2]
+    pathlib.Path(__file__).resolve().parents[2]
     / "docs"
     / "configuration"
     / "host-memory-budget.example.json"
@@ -154,8 +149,8 @@ def by_id(entries: list[dict[str, Any]], entry_id: str) -> dict[str, Any]:
 
 
 def issues_of(document: Any) -> list[tuple[str, str]]:
-    with pytest.raises(ManifestInvalidError) as raised:
-        evaluate_manifest(document)
+    with pytest.raises(host_budget.ManifestInvalidError) as raised:
+        host_budget.evaluate_manifest(document)
     return [(issue.path, issue.message) for issue in raised.value.issues]
 
 
@@ -164,13 +159,13 @@ def run_cli(argv: list[str], capsys) -> tuple[int, str]:
     sys.argv = ["tokenspeed", *argv]
     try:
         with pytest.raises(SystemExit) as raised:
-            cli_main()
+            cli.main()
     finally:
         sys.argv = old_argv
     return raised.value.code, capsys.readouterr().out
 
 
-def write_manifest(tmp_path: Path, document: Any) -> str:
+def write_manifest(tmp_path: pathlib.Path, document: Any) -> str:
     path = tmp_path / "manifest.json"
     path.write_text(json.dumps(document))
     return str(path)
@@ -182,20 +177,23 @@ def write_manifest(tmp_path: Path, document: Any) -> str:
 def test_pinned_rounding_contract():
     threshold = GIB
     # Up to the threshold a request rounds up to a power of two...
-    assert pinned_reservation_bytes(400_000_000, round_limit_bytes=threshold) == (
-        512 << 20
+    assert host_budget.pinned_reservation_bytes(
+        400_000_000, round_limit_bytes=threshold
+    ) == (512 << 20)
+    assert (
+        host_budget.pinned_reservation_bytes(threshold, round_limit_bytes=threshold)
+        == GIB
     )
-    assert pinned_reservation_bytes(threshold, round_limit_bytes=threshold) == GIB
     # ...above it the request is reserved as is.
     assert (
-        pinned_reservation_bytes(threshold + 1, round_limit_bytes=threshold)
+        host_budget.pinned_reservation_bytes(threshold + 1, round_limit_bytes=threshold)
         == threshold + 1
     )
     # An allocator without a limit rounds every request.
-    assert pinned_reservation_bytes(140_000_000_000, round_limit_bytes=None) == (
-        1 << 38
-    )
-    assert pinned_reservation_bytes(0, round_limit_bytes=None) == 0
+    assert host_budget.pinned_reservation_bytes(
+        140_000_000_000, round_limit_bytes=None
+    ) == (1 << 38)
+    assert host_budget.pinned_reservation_bytes(0, round_limit_bytes=None) == 0
 
 
 def test_rounding_basis_charges_the_reservation_not_the_tensor_bytes():
@@ -212,7 +210,7 @@ def test_rounding_basis_charges_the_reservation_not_the_tensor_bytes():
         [container("c", "n", 4 * GIB)],
         [job("j", [[ranks("r", 2, {"container": "c"}, allocations)]], 2)],
     )
-    report = evaluate_manifest(document)
+    report = host_budget.evaluate_manifest(document)
     assert by_id(report["containers"], "c")["by_kind"]["snapshot_pool"] == 2 * (
         512 << 20
     )
@@ -334,7 +332,7 @@ def test_container_limit_boundary(extra, fits):
         [container("c", "n", 6 * GIB + 2)],
         [job("j", [[ranks("r", 2, {"container": "c"}, allocations)]], 2)],
     )
-    report = evaluate_manifest(document)
+    report = host_budget.evaluate_manifest(document)
     entry = by_id(report["containers"], "c")
     assert entry["total_bytes"] == 6 * GIB + 2 + 2 * extra
     assert entry["fits"] is fits
@@ -348,7 +346,7 @@ def test_node_limit_includes_system_reservation(extra, fits):
         [],
         [one_rank_job("j", {"node": "n"}, 9 * GIB + extra)],
     )
-    report = evaluate_manifest(document)
+    report = host_budget.evaluate_manifest(document)
     entry = by_id(report["nodes"], "n")
     assert entry["total_bytes"] == 12 * GIB + extra
     assert entry["free_bytes"] == -extra
@@ -366,7 +364,7 @@ def test_container_allocations_count_once_toward_their_node():
         [container("c", "n", 50 * GIB)],
         [one_rank_job("j", {"container": "c"}, 10 * GIB)],
     )
-    report = evaluate_manifest(document)
+    report = host_budget.evaluate_manifest(document)
     entry = by_id(report["nodes"], "n")
     assert entry["allocated_bytes"] == 11 * GIB
     assert entry["total_bytes"] == 13 * GIB
@@ -388,7 +386,7 @@ def test_node_and_container_are_both_enforced():
             one_rank_job("bare", {"node": "n"}, 9 * GIB),
         ],
     )
-    report = evaluate_manifest(document)
+    report = host_budget.evaluate_manifest(document)
     assert by_id(report["containers"], "c")["fits"]
     node_entry = by_id(report["nodes"], "n")
     assert node_entry["total_bytes"] == 21 * GIB
@@ -405,10 +403,10 @@ def test_independent_jobs_that_each_fit_alone_overcommit_their_node():
     job_a = one_rank_job("job-a", {"container": "a"}, 11 * GIB)
     job_b = one_rank_job("job-b", {"container": "b"}, 11 * GIB)
     for alone in (job_a, job_b):
-        assert evaluate_manifest(manifest(nodes, containers, [alone]))["status"] == (
-            "fits"
-        )
-    report = evaluate_manifest(manifest(nodes, containers, [job_a, job_b]))
+        assert host_budget.evaluate_manifest(manifest(nodes, containers, [alone]))[
+            "status"
+        ] == ("fits")
+    report = host_budget.evaluate_manifest(manifest(nodes, containers, [job_a, job_b]))
     assert report["status"] == "overcommitted"
     entry = by_id(report["nodes"], "n")
     assert entry["by_job"] == {"job-a": 12 * GIB, "job-b": 12 * GIB}
@@ -434,7 +432,7 @@ def test_replicas_count_separately_in_their_containers():
             )
         ],
     )
-    report = evaluate_manifest(document)
+    report = host_budget.evaluate_manifest(document)
     for container_id in ("c0", "c1"):
         assert by_id(report["containers"], container_id)["total_bytes"] == 16 * GIB
     assert by_id(report["nodes"], "n")["by_job"] == {"j": 32 * GIB}
@@ -465,7 +463,7 @@ def test_shared_allocation_counts_once_in_its_container():
             )
         ],
     )
-    report = evaluate_manifest(document)
+    report = host_budget.evaluate_manifest(document)
     entry = by_id(report["containers"], "c")
     assert entry["total_bytes"] == 4 * GIB + 4 * GIB
     assert entry["shared_bytes"] == 4 * GIB
@@ -692,8 +690,8 @@ def test_unknown_fields_and_roles_are_rejected():
     ],
 )
 def test_manifest_text_must_be_strict_json(text, message):
-    with pytest.raises(ManifestInvalidError) as raised:
-        parse_manifest_json(text)
+    with pytest.raises(host_budget.ManifestInvalidError) as raised:
+        host_budget.parse_manifest_json(text)
     assert message in raised.value.issues[0].message
 
 

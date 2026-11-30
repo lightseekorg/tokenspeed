@@ -50,7 +50,6 @@ from typing import NamedTuple
 import torch
 from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import normalize_dcp_partials
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.distributed.comm_ops import all_gather, token_all_gather
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -91,7 +90,6 @@ from tokenspeed.runtime.layers.attention.prefill_head_exchange import (
     should_exchange_prefill_heads,
 )
 from tokenspeed.runtime.layers.attention.query_partition import InterleavedQueryPlan
-from tokenspeed.runtime.layers.attention.registry import register_backend
 from tokenspeed.runtime.layers.paged_attention import QueryShardGather
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
 
@@ -440,6 +438,26 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         for gid in (V41_SWA_GROUP_ID, V41_COMPRESSOR_TAIL_GROUP_ID):
             if not specs[gid].replayable:
                 raise ValueError(f"V4.1 {gid} must be a replayable group")
+
+        # V4.1 readers consume raw group page IDs at stored-row granularity,
+        # not the router's logical-token atom pages. Limit only the fields this
+        # layer view actually reads; compressor tails are addressed in int64.
+        read_groups = {
+            cache_pool.arena.plan.field(field_id).group_id
+            for (_, plane), field_id in cache_pool.layer_fields.items()
+            if plane in {"swa", "global_kv"}
+        }
+        for gid in read_groups:
+            page_count = (
+                cache_pool.arena.runtime_contract.virtual_block_counts[gid]
+                if gid in (V41_GLOBAL_R1_GROUP_ID, V41_GLOBAL_R2_GROUP_ID)
+                else cache_pool.arena.cache_group_page_counts[gid]
+            )
+            max_read_slot = page_count * V41_GROUP_GEOMETRY[gid][0] - 1
+            if max_read_slot > torch.iinfo(torch.int32).max:
+                raise ValueError(
+                    f"V4.1 {gid} attention read slot {max_read_slot} exceeds int32"
+                )
 
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         super()._publish_cache_pool(cache_pool)
@@ -3347,6 +3365,3 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             if cacheable:
                 self._index_geometry[key] = geometry
         return geometry
-
-
-register_backend("deepseek_v41", {AttentionArch.MLA}, DeepseekV41AttentionBackend)

@@ -49,9 +49,9 @@ def _reload_forward(args: argparse.Namespace) -> None:
 
 
 def _cache_budget(args: argparse.Namespace) -> None:
-    from tokenspeed.cli.cache_budget import main as cache_budget_main
+    from tokenspeed.cli import cache_budget
 
-    cache_budget_main(args)
+    cache_budget.main(args)
 
 
 def _version(args: argparse.Namespace) -> None:
@@ -119,9 +119,9 @@ def main() -> None:
         "snapshot pool, L3 client and provider buffers) against its node and "
         "container limits, offline.",
     )
-    from tokenspeed.cli.cache_budget import add_arguments as add_budget_arguments
+    from tokenspeed.cli import cache_budget
 
-    add_budget_arguments(cache_budget_parser)
+    cache_budget.add_arguments(cache_budget_parser)
     cache_budget_parser.set_defaults(func=_cache_budget)
 
     version_parser = subparsers.add_parser(

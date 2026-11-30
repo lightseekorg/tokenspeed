@@ -28,16 +28,10 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
+import pathlib
 from typing import Any
 
-from tokenspeed.runtime.cache.host_budget import (
-    ManifestInvalidError,
-    ManifestIssue,
-    evaluate_manifest,
-    invalid_report,
-    parse_manifest_json,
-)
+from tokenspeed.runtime.cache import host_budget
 
 EXIT_CODES = {"fits": 0, "overcommitted": 1, "invalid": 2}
 
@@ -46,7 +40,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     """Add cache-budget arguments to the supplied parser."""
     parser.add_argument(
         "manifest",
-        type=Path,
+        type=pathlib.Path,
         help="The deployment's JSON Host memory manifest "
         "(docs/configuration/host-memory-budget.md).",
     )
@@ -59,22 +53,22 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def build_report(manifest_path: Path) -> dict[str, Any]:
+def build_report(manifest_path: pathlib.Path) -> dict[str, Any]:
     """The report for the manifest at ``manifest_path``, valid or not."""
     try:
         text = manifest_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
-        return invalid_report(
+        return host_budget.invalid_report(
             [
-                ManifestIssue(
+                host_budget.ManifestIssue(
                     path="$", message=f"cannot read manifest {manifest_path}: {error}"
                 )
             ]
         )
     try:
-        return evaluate_manifest(parse_manifest_json(text))
-    except ManifestInvalidError as invalid:
-        return invalid_report(invalid.issues)
+        return host_budget.evaluate_manifest(host_budget.parse_manifest_json(text))
+    except host_budget.ManifestInvalidError as invalid:
+        return host_budget.invalid_report(invalid.issues)
 
 
 def _row(indent: str, label: str, value: int) -> str:

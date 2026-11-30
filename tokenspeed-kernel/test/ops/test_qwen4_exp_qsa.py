@@ -122,7 +122,7 @@ def test_qwen4_exp_qsa_prepare_metadata_matches_torch(
     )
     expected_recent = torch.where(
         (expected_positions >= 0) & (recent_pages > 0), expected_recent, 0
-    ).to(torch.int32)
+    )
     expected_blocks = ((expected_positions + 1).clamp_min(0) // ratio).to(torch.int32)
 
     references = (
@@ -145,8 +145,9 @@ def test_qwen4_exp_qsa_prepare_metadata_slots_pass_int32(device: str) -> None:
     far_page = (1 << 23) + 5
     seq_lens = torch.tensor([300], device=device, dtype=torch.int32)
     qsa_table = torch.tensor([[7, far_page]], device=device, dtype=torch.int32)
-    recent_table = torch.arange(1, 6, device=device, dtype=torch.int32).reshape(1, 5)
-    _, _, qsa_locs, _, _ = qwen4_exp_qsa_prepare_metadata(
+    far_recent_page = (1 << 25) + 7
+    recent_table = torch.full((1, 5), far_recent_page, device=device, dtype=torch.int32)
+    _, _, qsa_locs, recent_locs, _ = qwen4_exp_qsa_prepare_metadata(
         seq_lens,
         2,
         2,
@@ -160,6 +161,9 @@ def test_qwen4_exp_qsa_prepare_metadata_slots_pass_int32(device: str) -> None:
     expected = far_page * 256 + torch.tensor([42, 43], device=device)
     assert int(expected.min()) > torch.iinfo(torch.int32).max
     torch.testing.assert_close(qsa_locs, expected)
+    expected_recent = far_recent_page * 64 + torch.tensor([42, 43], device=device)
+    assert int(expected_recent.min()) > torch.iinfo(torch.int32).max
+    torch.testing.assert_close(recent_locs, expected_recent)
 
 
 def test_qwen4_exp_qsa_compress_writes_slots_past_int32(device: str) -> None:
@@ -216,6 +220,132 @@ def test_qwen4_exp_qsa_compress_writes_slots_past_int32(device: str) -> None:
     written = buffer[far_offset : far_offset + head_dim]
     torch.testing.assert_close(written, near[1, 0, 0], rtol=0, atol=0)
     assert torch.count_nonzero(buffer) == torch.count_nonzero(written)
+
+
+@pytest.mark.parametrize("stage", ["recent", "draft", "verify"])
+@pytest.mark.parametrize("graph", [False, True])
+def test_qwen4_exp_qsa_recent_write_slots_past_int32(
+    device: str, stage: str, graph: bool
+) -> None:
+    torch.manual_seed(17)
+    ratio, head_dim = 4, 16
+    logical = torch.arange(ratio, device=device, dtype=torch.int64)
+    requests = torch.zeros(ratio, device=device, dtype=torch.int32)
+    keys = torch.randn(ratio, 1, head_dim, device=device, dtype=torch.bfloat16)
+    positions = logical[:, None].expand(-1, 3).contiguous()
+    weight = torch.rand(head_dim, device=device) + 0.5
+    rope = torch.randn(16, 8, device=device)
+
+    def run(page):
+        recent_locs = page * 64 + logical
+        qsa_locs = 256 + logical
+        # Raw and position caches honor page strides. Reuse their backing page
+        # to isolate recent-slot width without allocating a multi-GiB pool.
+        # Compressed keys use flattened rows, so keep that cache contiguous.
+        raw_storage = torch.zeros(
+            1, ratio, 1, head_dim, device=device, dtype=keys.dtype
+        )
+        position_storage = torch.zeros(1, 3, device=device, dtype=torch.int64)
+        compressed_storage = torch.zeros(
+            2, 64, 1, head_dim, device=device, dtype=keys.dtype
+        )
+        raw = raw_storage.expand(page + 1, -1, -1, -1)
+        position_cache = position_storage.expand(page + 1, -1)
+        compressed = compressed_storage
+        draft_raw = torch.zeros_like(raw_storage)
+        draft_tags = torch.full((1, ratio), -1, device=device, dtype=torch.int64)
+        draft_positions = torch.zeros_like(position_storage)
+        staged_k = torch.empty(
+            (1, 1, ratio, 1, head_dim), device=device, dtype=keys.dtype
+        )
+        staged_positions = torch.empty_like(positions)
+        staged_logical = torch.empty_like(logical)
+        staged_recent = torch.empty_like(recent_locs)
+        raw_addresses = torch.tensor(
+            [raw.data_ptr()], device=device, dtype=torch.uint64
+        )
+        position_addresses = torch.tensor(
+            [position_cache.data_ptr()], device=device, dtype=torch.uint64
+        )
+        accepted = torch.tensor([ratio], device=device, dtype=torch.int32)
+
+        def forward():
+            qwen4_exp_qsa_compress_and_store(
+                keys,
+                logical,
+                requests,
+                recent_locs,
+                raw,
+                positions,
+                position_cache,
+                weight,
+                1e-6,
+                rope,
+                qsa_locs,
+                compressed,
+                64,
+                ratio,
+                256,
+                draft_raw_cache=draft_raw if stage == "draft" else None,
+                draft_logical_positions=draft_tags if stage == "draft" else None,
+                draft_position_cache=draft_positions if stage == "draft" else None,
+                stage_verify_buffers=(
+                    (staged_k[0], staged_positions, staged_logical, staged_recent)
+                    if stage == "verify"
+                    else None
+                ),
+                stage_draft=stage == "draft",
+            )
+            if stage == "recent":
+                qwen4_exp_qsa_recent_write(
+                    keys,
+                    logical,
+                    requests,
+                    recent_locs,
+                    positions,
+                    raw,
+                    position_cache,
+                    64,
+                    ratio,
+                )
+            elif stage == "verify":
+                qwen4_exp_qsa_commit_verify_layers(
+                    raw_addresses,
+                    position_addresses,
+                    staged_k,
+                    staged_logical,
+                    staged_recent,
+                    staged_positions,
+                    accepted,
+                    raw,
+                    position_cache,
+                    64,
+                    ratio,
+                    verify_width=ratio,
+                )
+
+        forward()
+        if graph:
+            captured = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(captured):
+                forward()
+            raw_storage.zero_()
+            draft_raw.zero_()
+            compressed_storage.zero_()
+            captured.replay()
+        if stage == "verify":
+            torch.testing.assert_close(staged_recent, recent_locs)
+        if stage == "draft":
+            torch.testing.assert_close(draft_raw[0], keys, rtol=0, atol=0)
+            torch.testing.assert_close(draft_tags[0], logical)
+        else:
+            torch.testing.assert_close(raw_storage[0], keys, rtol=0, atol=0)
+        return compressed_storage.clone(), draft_raw.clone(), raw_storage.clone()
+
+    near = run(1)
+    far = run((1 << 25) + 3)
+    for actual, expected in zip(far, near, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def _ref_compress_pool(
@@ -2427,7 +2557,7 @@ def test_qsa_metadata_warmup_covers_page_table_strides(
             positions,
             owners,
             qsa_table[owners, 0].long() * 64 + positions,
-            (recent_table[owners, 0].long() * 64 + positions).int(),
+            recent_table[owners, 0].long() * 64 + positions,
             ((positions + 1) // 4).int(),
         )
         for value, reference in zip(actual, expected, strict=True):
