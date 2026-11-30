@@ -121,14 +121,23 @@ def pinned_reservation_bytes(nbytes: int, *, round_limit_bytes: int | None) -> i
 
 @dataclass(frozen=True)
 class ManifestIssue:
-    """One reason a manifest cannot be evaluated."""
+    """One reason a manifest cannot be evaluated.
+
+    Attributes:
+        path: JSON path of the invalid manifest location.
+        message: Description of the validation problem at that location.
+    """
 
     path: str
     message: str
 
 
 class ManifestInvalidError(Exception):
-    """The manifest is malformed, incomplete or contradictory."""
+    """The manifest is malformed, incomplete, or contradictory.
+
+    Attributes:
+        issues: Individual ``ManifestIssue`` failures that prevent evaluation.
+    """
 
     def __init__(self, issues: list[ManifestIssue]) -> None:
         super().__init__(f"{len(issues)} manifest error(s)")

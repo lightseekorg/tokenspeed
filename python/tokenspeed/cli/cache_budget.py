@@ -43,6 +43,7 @@ EXIT_CODES = {"fits": 0, "overcommitted": 1, "invalid": 2}
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add cache-budget arguments to the supplied parser."""
     parser.add_argument(
         "manifest",
         type=Path,
@@ -145,6 +146,7 @@ def render_json(report: dict[str, Any]) -> str:
 
 
 def main(args: argparse.Namespace) -> None:
+    """Render ``args.manifest`` in ``args.format`` and exit with its status."""
     report = build_report(args.manifest)
     if args.format == "json":
         print(render_json(report), end="")
