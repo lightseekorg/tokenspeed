@@ -922,14 +922,14 @@ def test_trace_context_provider_rejects_async_and_generators():
         registry.get_trace_provider("test-async-trace")
 
 
-def test_non_ascend_backend_discovery_without_ascend_helpers():
+def test_non_ascend_backend_resolution_without_ascend_helpers():
     import subprocess
     import sys
 
     from tokenspeed_kernel.platform import current_platform
 
     if current_platform().is_npu:
-        pytest.skip("This check covers non-Ascend backend discovery")
+        pytest.skip("This check covers non-Ascend backend resolution")
     program = """
 import importlib.abc
 import sys
@@ -944,7 +944,11 @@ class MissingAscendHelpers(importlib.abc.MetaPathFinder):
             raise ModuleNotFoundError("Ascend helpers are unavailable", name=fullname)
 
 sys.meta_path.insert(0, MissingAscendHelpers())
-from tokenspeed.runtime.layers.attention import backends
+from tokenspeed.runtime.configs.attention import AttentionArch
+from tokenspeed.runtime.layers.attention.registry import _get_backend_cls
+
+for arch in (AttentionArch.MHA, AttentionArch.MLA, AttentionArch.DSA):
+    _get_backend_cls(None, arch)
 """
     result = subprocess.run(
         [sys.executable, "-c", program],

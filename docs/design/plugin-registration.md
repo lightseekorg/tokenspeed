@@ -49,6 +49,11 @@ registrations follow the same declaration/implementation boundary. Their native
 names remain known before optional implementations are imported, so duplicate
 names and permitted overrides do not depend on import order.
 
+Tests that inspect backend capabilities resolve the declaration through the same
+registry lookup as runtime consumers. Tests simulating another platform declare
+each backend choice they exercise, including backends expected to reject the
+configuration; importing an implementation does not register it.
+
 ## References and ownership
 
 `ImportRef(module, qualname)` identifies an importable object; omitting `qualname`
