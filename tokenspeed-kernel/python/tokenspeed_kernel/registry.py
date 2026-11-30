@@ -209,7 +209,8 @@ class KernelSpec:
     weight_preprocessor: Callable | tuple[tuple[str, ...], Callable] | None = None
     availability: Callable[[], bool] | None = None
     prepare_implementation: Callable[[], None] | None = None
-    registration_module: str = ""
+    # A plugin can register an implementation imported from the host.
+    registration_module: str = field(default="", compare=False, repr=False)
     traits_factory: Callable[[], dict[str, frozenset[Any]]] | None = None
     # Module whose top-level code replays this declaration on reload. Plugin
     # activation calls register() explicitly and is not replayed by module exec.
@@ -689,7 +690,7 @@ def _module_body_owner(frame: FrameType) -> str | None:
     namespace = frame.f_globals
     while frame is not None and frame.f_globals is namespace:
         if frame.f_code.co_name == "<module>":
-            return namespace["__name__"]
+            return namespace.get("__name__")
         frame = frame.f_back
     return None
 
@@ -759,7 +760,7 @@ def register_kernel(
     """
     priority_int = _validate_priority(priority)
     normalized_weight_preprocessor = _validate_weight_preprocessor(weight_preprocessor)
-    registration_module = sys._getframe(1).f_globals["__name__"]
+    registration_module = sys._getframe(1).f_globals.get("__name__", "")
 
     def decorator(impl: Callable) -> Callable:
         kernel_name = name or f"{solution}_{family}_{mode}"
@@ -818,8 +819,6 @@ def describe_kernel(name: str) -> str:
 
 
 def load_builtin_kernels() -> None:
-    import sys
-
     if not KernelRegistry.get().list_kernels():
         # Registry was reset; clear cached ops modules so decorators re-run.
         for key in list(sys.modules.keys()):

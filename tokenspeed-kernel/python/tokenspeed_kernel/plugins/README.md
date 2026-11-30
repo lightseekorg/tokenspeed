@@ -207,9 +207,14 @@ for info in list_plugins():
   Plugin authors who want to override a built-in should choose
   a value strictly higher than the built-in they replace.
 - `discover_plugins()` walks entry points in alphabetical order by
-  entry-point name. When two registrations land at the same priority for
-  the same `(family, mode)`, discovery emits a warning and selection becomes
-  load-order-dependent — set explicit, distinct priorities to avoid this.
+  entry-point name. Plugin ownership follows the registration's declaring
+  module; lazy host imports are excluded from `PluginInfo` counts.
+- On a heuristic cache miss, `select_kernel()` warns when the top applicable
+  candidates tie on `(oracle, priority)` and include a discovered plugin kernel.
+  The warning reports the request, candidate sources and registration-order
+  winner. When binding imports new declarations, the diagnostic uses the
+  final ranking. Cache hits stay silent.
+  `explain_selection()` also shows each candidate's declaring module.
 - A plugin whose `register()` raises does not crash discovery; discovery
   emits a `UserWarning` and other plugins continue loading.
 
@@ -217,11 +222,6 @@ for info in list_plugins():
 
 - **No discovery call → no plugin kernels.** Forgetting to call
   `discover_plugins()` is silent.
-- **Plugin loaded before built-ins.** If you call `discover_plugins()`
-  before `import tokenspeed_kernel`, plugins that intend to override
-  built-ins appear to win, but the built-in modules import later and may
-  overwrite the plugin's slot. Always import
-  `tokenspeed_kernel` first.
 - **Stale registry.** Calling `KernelRegistry.reset()` clears registered
   kernels but leaves `_loaded_plugins` populated; re-discovery skips
   already-loaded plugins. Use `discover_plugins(force=True)` after a

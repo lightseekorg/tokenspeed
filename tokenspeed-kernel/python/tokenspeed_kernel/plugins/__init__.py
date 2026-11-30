@@ -138,28 +138,18 @@ def _resolve_package_and_version(ep) -> tuple[str, str]:
     return package, version
 
 
-def _new_kernel_names(before: set[str], after: set[str]) -> tuple[str, ...]:
-    return tuple(sorted(after - before))
-
-
-def _check_priority_collisions(
-    registry: KernelRegistry, new_names: tuple[str, ...]
-) -> None:
-    for name in new_names:
-        spec = registry.get_by_name(name)
-        if spec is None:
-            continue
-        # Discovery compares declarations. Availability and SDK-derived limits
-        # are probed only when execution selects a provider.
-        peers = registry.list_kernels(family=spec.family, mode=spec.mode)
-        same = [s for s in peers if s.priority == spec.priority and s.name != name]
-        for other in same:
-            warnings.warn(
-                f"Plugin kernel '{name}' has equal priority ({spec.priority}) with "
-                f"existing kernel '{other.name}' for {spec.family}.{spec.mode}. "
-                "Set explicit priorities to make selection deterministic.",
-                stacklevel=3,
-            )
+def _new_kernel_names(before: set[str], registry: KernelRegistry) -> tuple[str, ...]:
+    # Entry-point imports may lazily register host kernels. Keep them in the
+    # registry without attributing them to the plugin or changing import order.
+    return tuple(
+        sorted(
+            name
+            for name, spec in registry._by_name.items()
+            if name not in before
+            and spec.registration_module != "tokenspeed_kernel"
+            and not spec.registration_module.startswith("tokenspeed_kernel.")
+        )
+    )
 
 
 def _owned_imports(ep: importlib_metadata.EntryPoint, names: set[str]) -> set[str]:
@@ -246,8 +236,7 @@ def discover_plugins(*, force: bool = False) -> list[PluginInfo]:
             with registry.record_imported_kernels() as declarations:
                 register_fn = ep.load()
                 register_fn()
-            new_names = _new_kernel_names(before, set(registry._by_name.keys()))
-            _check_priority_collisions(registry, new_names)
+            new_names = _new_kernel_names(before, registry)
             info = PluginInfo(
                 name=ep.name,
                 package=package,

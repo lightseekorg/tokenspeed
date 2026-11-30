@@ -300,19 +300,17 @@ def set_autotune_max_num_tokens(num_tokens: int) -> None:
     resolve to the wrong bucket.
 
     Args:
-        num_tokens: Largest token count a single forward can carry (the
-            runtime's ``chunked_prefill_size``). Raised to flashinfer's own
-            default floor when smaller.
+        num_tokens: Token ceiling supplied by the runtime at startup.
     """
     global _autotune_max_num_tokens
-    _autotune_max_num_tokens = max(int(num_tokens), _DEFAULT_AUTOTUNE_MAX_NUM_TOKENS)
+    _autotune_max_num_tokens = int(num_tokens)
 
 
 def get_autotune_max_num_tokens() -> int:
     """Token ceiling for MoE and token-row GEMM tuning buckets.
 
     Returns:
-        The value set by :func:`set_autotune_max_num_tokens`, or the default floor.
+        The configured token ceiling, or the default before startup configuration.
     """
     return _autotune_max_num_tokens
 
