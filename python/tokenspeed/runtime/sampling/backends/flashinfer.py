@@ -70,10 +70,10 @@ from tokenspeed.runtime.sampling.dp_sampling_config import (
 from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.tree_verify import (
     accepted_path_rows,
-    packed_accepted_path_rows,
 )
 from tokenspeed.runtime.sampling.utils import (
     coin_eps,
+    gather_packed_token_logprobs,
     gather_token_logprobs,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -1172,11 +1172,12 @@ class FlashInferSamplingBackend(SamplingBackend):
         )
         self.broadcast_verify_outputs()
         if self.config.enable_output_logprobs:
-            path_logits = logits.index_select(
-                0, packed_accepted_path_rows(indices, query_start_loc)
-            )
-            logits_output.next_token_logprobs = gather_token_logprobs(
-                path_logits, predict, logprob_order=self.config.logprob_order
+            logits_output.next_token_logprobs = gather_packed_token_logprobs(
+                logits,
+                predict,
+                indices,
+                query_start_loc,
+                logprob_order=self.config.logprob_order,
             )
         return predict, lengths
 

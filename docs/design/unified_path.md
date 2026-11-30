@@ -1493,8 +1493,10 @@ output history and draft columns 1 through `j`. Column zero anchors the window.
 In mixed batches the prefill token count determines the candidate window's starting
 address. The Triton penalty and shared chain verification kernels reuse their compiled specializations across those offsets.
 Only emitted tokens, including the bonus token, update the committed counts.
-Scoring uses the agreed output IDs for emitted rows
-and valid IDs from the current window for unused rows. Native chain samplers that draw only the emitted prefix can use the target distribution’s argmax for the unused rows. The returned lengths delimit the emitted scores.
+Only the emitted prefix has a token and logprob contract. Its length includes the
+bonus token, and each score uses the agreed ID and its corresponding target row.
+Packed chain verification fills unused token slots with zero so fixed-width
+consumers can index them safely. Scores for those placeholders are unspecified.
 
 This fixes the previous coupling to the number of `prepare_step` calls, including
 open prefill chunks that emitted nothing. Batch order, pool-slot reuse, prefix

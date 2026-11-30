@@ -40,9 +40,11 @@ from tokenspeed.runtime.sampling.backends.base import (
 from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.tree_verify import (
     accepted_path_rows,
-    packed_accepted_path_rows,
 )
-from tokenspeed.runtime.sampling.utils import gather_token_logprobs
+from tokenspeed.runtime.sampling.utils import (
+    gather_packed_token_logprobs,
+    gather_token_logprobs,
+)
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
@@ -213,10 +215,10 @@ def verify_packed_chain_greedy(
         width,
     )
     accept_length.copy_(torch.minimum(accept_length + 1, lengths))
-    accept_index.masked_fill_(columns >= accept_length[:, None], -1)
-    # The OOV guard audits the whole fixed output window, including unused
-    # columns. Keep those IDs valid; acceptance indices still mark them absent.
-    predicts.view(bs, width).masked_fill_(columns >= lengths[:, None], 0)
+    unused = columns >= accept_length[:, None]
+    accept_index.masked_fill_(unused, -1)
+    # The fused verifier leaves the rejected suffix of a reused buffer unwritten.
+    predicts.view(bs, width).masked_fill_(unused, 0)
 
 
 class GreedySamplingBackend(SamplingBackend):
@@ -381,17 +383,20 @@ class GreedySamplingBackend(SamplingBackend):
         self.broadcast_verify_outputs()
 
         if self.config.enable_output_logprobs:
-            if tree is not None:
-                # predict is packed along the path; score it against the path's own rows.
-                logits = logits.index_select(0, accepted_path_rows(accept_index))
-            elif query_start_loc is not None:
-                logits = logits.index_select(
-                    0,
-                    packed_accepted_path_rows(accept_index, query_start_loc),
+            if query_start_loc is not None:
+                logits_output.next_token_logprobs = gather_packed_token_logprobs(
+                    logits,
+                    predict,
+                    accept_index,
+                    query_start_loc,
+                    logprob_order=self.config.logprob_order,
                 )
-            logits_output.next_token_logprobs = gather_token_logprobs(
-                logits, predict, logprob_order=self.config.logprob_order
-            )
+            else:
+                if tree is not None:
+                    logits = logits.index_select(0, accepted_path_rows(accept_index))
+                logits_output.next_token_logprobs = gather_token_logprobs(
+                    logits, predict, logprob_order=self.config.logprob_order
+                )
 
         return predict, accept_length
 
