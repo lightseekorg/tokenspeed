@@ -170,12 +170,24 @@ impl PrefixPlan {
     }
 }
 
+/// A State object's checkpoint and stable physical shard identity.
+pub struct Checkpoint {
+    /// Prefix boundary in tokens.
+    pub num_tokens: i32,
+    /// Source layout containing the complete checkpoint.
+    pub layout: usize,
+    /// Physical key identity with its content hash removed.
+    pub family: usize,
+}
+
 /// One linear object inventory and the native matcher's interpretation of hits.
 pub struct LookupPlan {
+    /// Absolute logical bound of this inventory, including its resource budget.
+    pub max_tokens: i32,
     /// Physical objects in logical prefix order, possibly shared across ranks.
     pub objects: Vec<Object>,
-    /// Source key to (boundary, group, layout); native inventories retain State only.
-    pub fallback_tokens: HashMap<String, (i32, u32, usize)>,
+    /// Source checkpoint objects; native inventories retain State only.
+    pub fallback_tokens: HashMap<String, Checkpoint>,
     /// Prefix-closed Full groups; sliding-window holes do not bound State search.
     pub full_history_groups: HashSet<u32>,
     /// Resolve available physical keys and already supplied hot pages into one prefix.
@@ -190,16 +202,28 @@ pub struct LookupPlan {
 }
 impl From<Vec<PrefixPlan>> for LookupPlan {
     fn from(candidates: Vec<PrefixPlan>) -> Self {
-        let mut fallback_tokens: HashMap<String, (i32, u32, usize)> = HashMap::new();
+        let mut fallback_tokens: HashMap<String, Checkpoint> = HashMap::new();
+        let mut families = HashMap::new();
         for candidate in &candidates {
             for object in &candidate.objects {
+                let next = families.len();
+                let family = *families
+                    .entry((object.group_id, object.rank))
+                    .or_insert(next);
                 fallback_tokens
                     .entry(object.key.clone())
-                    .and_modify(|bound| bound.0 = bound.0.min(candidate.num_tokens))
-                    .or_insert((candidate.num_tokens, object.group_id, 0));
+                    .and_modify(|bound| {
+                        bound.num_tokens = bound.num_tokens.min(candidate.num_tokens)
+                    })
+                    .or_insert(Checkpoint {
+                        num_tokens: candidate.num_tokens,
+                        layout: 0,
+                        family,
+                    });
             }
         }
         Self {
+            max_tokens: candidates.iter().map(|p| p.num_tokens).max().unwrap_or(0),
             objects: candidates.iter().flat_map(|p| p.objects.clone()).collect(),
             fallback_tokens,
             full_history_groups: HashSet::new(),
@@ -233,25 +257,51 @@ pub fn query_inventory<B: Backend>(
     }
     let reused_pages: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
     let is_reused = |o: &Object| o.slot >= 0 && reused_pages.contains(&(o.group_id, o.slot));
+    struct ObjectIndex {
+        bytes: u64,
+        position: usize,
+    }
     let mut keys = Vec::new();
-    let mut sizes = HashMap::new();
+    let mut inventory: HashMap<String, ObjectIndex> = HashMap::new();
+    let mut checkpoint_families: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
     for object in &plan.objects {
         if is_reused(object) {
             continue;
         }
-        if let Some(bytes) = sizes.insert(object.key.clone(), object.bytes) {
-            if bytes != object.bytes {
+        if let Some(index) = inventory.get(&object.key) {
+            if index.bytes != object.bytes {
                 return Err(Error("conflicting object sizes".into()));
             }
         } else {
+            let position = keys.len();
+            inventory.insert(
+                object.key.clone(),
+                ObjectIndex {
+                    bytes: object.bytes,
+                    position,
+                },
+            );
+            if let Some(checkpoint) = plan.fallback_tokens.get(&object.key) {
+                checkpoint_families
+                    .entry((checkpoint.layout, checkpoint.family))
+                    .or_default()
+                    .push(position);
+            }
             keys.push(object.key.clone());
         }
     }
     let mut locations = HashMap::new();
     let mut checked = HashSet::new();
+    let mut missed_checkpoints: Vec<&Checkpoint> = Vec::new();
     let mut selected = (plan.resolve)(&HashSet::new(), reused)?;
     loop {
-        let potential: HashSet<String> = sizes
+        if selected
+            .as_ref()
+            .is_some_and(|hit| hit.num_tokens >= plan.max_tokens)
+        {
+            break;
+        }
+        let potential: HashSet<String> = inventory
             .keys()
             .filter(|key| !checked.contains(*key) || locations.contains_key(*key))
             .cloned()
@@ -275,12 +325,13 @@ pub fn query_inventory<B: Backend>(
             .filter(|o| !is_reused(o))
             .map(|o| o.key.as_str())
             .collect();
-        let mut batch: Vec<_> = keys
+        let mut positions: Vec<_> = needed
             .iter()
-            .filter(|key| !checked.contains(*key) && needed.contains(key.as_str()))
-            .take(limits.max_query_keys)
-            .cloned()
+            .filter_map(|key| (!checked.contains(*key)).then(|| inventory[*key].position))
             .collect();
+        positions.sort_unstable();
+        positions.truncate(limits.max_query_keys);
+        let mut batch: Vec<_> = positions.into_iter().map(|i| keys[i].clone()).collect();
         // Once the history is confirmed, batch lower checkpoints so sparse
         // State does not cost one RPC per boundary. A cold complete prefix
         // first queries only its own dependencies, without speculative keys.
@@ -301,24 +352,34 @@ pub fn query_inventory<B: Backend>(
             let source = possible
                 .objects
                 .iter()
-                .find_map(|o| plan.fallback_tokens.get(&o.key).map(|entry| entry.2));
-            let mut fallback_groups = HashSet::new();
-            batch.extend(
-                keys.iter()
-                    .filter(|key| {
-                        !checked.contains(*key)
-                            && !needed.contains(key.as_str())
-                            && plan.fallback_tokens.get(*key).is_some_and(
-                                |&(bound, group, layout)| {
-                                    Some(layout) == source
-                                        && bound < possible.num_tokens
-                                        && fallback_groups.insert((bound, group))
-                                },
-                            )
-                    })
-                    .take(limits.max_query_keys - batch.len())
-                    .cloned(),
-            );
+                .find_map(|o| plan.fallback_tokens.get(&o.key).map(|entry| entry.layout));
+            // Probe the same physical shard that ruled out a higher checkpoint.
+            // Other groups and owners remain mandatory in the selected plan.
+            let family = missed_checkpoints
+                .iter()
+                .copied()
+                .filter(|entry| {
+                    Some(entry.layout) == source && entry.num_tokens >= possible.num_tokens
+                })
+                .min_by_key(|entry| (entry.num_tokens, entry.family))
+                .map(|entry| (entry.layout, entry.family));
+            if let Some(family) = family.and_then(|key| checkpoint_families.get(&key)) {
+                batch.extend(
+                    family
+                        .iter()
+                        .map(|&i| &keys[i])
+                        .filter(|key| {
+                            !checked.contains(*key)
+                                && !needed.contains(key.as_str())
+                                && plan.fallback_tokens.get(*key).is_some_and(|entry| {
+                                    Some(entry.layout) == source
+                                        && entry.num_tokens < possible.num_tokens
+                                })
+                        })
+                        .take(limits.max_query_keys - batch.len())
+                        .cloned(),
+                );
+            }
         }
         if batch.is_empty() {
             return Err(Error(
@@ -332,10 +393,12 @@ pub fn query_inventory<B: Backend>(
         for (key, row) in batch.iter().zip(rows) {
             if let Some(replica) = row
                 .into_iter()
-                .filter(|r| r.bytes == sizes[key] && !r.endpoint.is_empty())
+                .filter(|r| r.bytes == inventory[key].bytes && !r.endpoint.is_empty())
                 .min_by(|a, b| a.endpoint.cmp(&b.endpoint))
             {
                 locations.insert(key.clone(), replica);
+            } else if let Some(checkpoint) = plan.fallback_tokens.get(key) {
+                missed_checkpoints.push(checkpoint);
             }
         }
         checked.extend(batch.iter().cloned());
@@ -391,6 +454,7 @@ impl LookupContext {
         prompt: &super::wire::Prompt,
         weight_version: &str,
         prefix: &str,
+        reused: &[ts_scheduler::PeerPageSlotView],
     ) -> Result<LookupPlan, Error> {
         let scheduler = &self.scheduler;
         let layouts = &self.layouts;
@@ -404,19 +468,133 @@ impl LookupContext {
             .as_ref()
             .map(|c| c.snapshot())
             .unwrap_or_default();
-        let boundary = prompt.max_tokens.min(max_restore) / grain * grain;
-        if boundary <= 0 {
+        let mut boundary = prompt.max_tokens.min(max_restore) / grain * grain;
+        if boundary <= 0 || members == 0 {
             return Ok(Vec::<PrefixPlan>::new().into());
         }
-        let (metadata, state_groups, full_history_groups) = {
+        let (mut metadata, state_groups, full_history_groups) = {
             let scheduler = scheduler.lock();
             let metadata = scheduler
                 .storage_query_objects_from_hashes(&prompt.tokens, &prompt.prefix_hashes, boundary)
                 .map_err(|e| Error(e.to_string()))?;
             let state_groups: HashSet<_> = scheduler.state_cache_groups().into_iter().collect();
-            let full_history_groups = scheduler.full_history_cache_groups().into_iter().collect();
+            let full_history_groups: HashSet<_> =
+                scheduler.full_history_cache_groups().into_iter().collect();
             (metadata, state_groups, full_history_groups)
         };
+        // Bound physical expansion by the existing byte budget before making
+        // one object per checkpoint and reader rank. Costs are optimistic over
+        // source layouts; actual presence and per-layout costs are checked later.
+        let reused: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
+        let mut group_costs = HashMap::new();
+        for object in &metadata.objects {
+            let group = object.key.group_id;
+            if group_costs.contains_key(&group) {
+                continue;
+            }
+            let mut physical = HashMap::new();
+            for layout in layouts {
+                let rank = layout.key_rank(group).map_err(|e| Error(e.to_string()))?;
+                let bytes = layout
+                    .block_bytes(group)
+                    .map_err(|e| Error(e.to_string()))? as u64;
+                if physical.insert(rank, bytes).is_some_and(|old| old != bytes) {
+                    return Err(Error("conflicting source group sizes".into()));
+                }
+            }
+            let bytes = physical
+                .values()
+                .try_fold(0u64, |sum, &bytes| sum.checked_add(bytes))
+                .ok_or_else(|| Error("source cost overflow".into()))?;
+            group_costs.insert(group, bytes);
+        }
+        // Full history and one State checkpoint are a cheap admission trigger.
+        // The exact matcher below includes window ranges and current local hits.
+        let base_cost = |costs: &HashMap<u32, u64>| -> Result<u64, Error> {
+            let mut states = HashSet::new();
+            metadata.objects.iter().try_fold(0u64, |sum, object| {
+                let group = object.key.group_id;
+                if !state_groups.contains(&group) && !full_history_groups.contains(&group) {
+                    return Ok(sum);
+                }
+                if reused.contains(&(group, object.slot))
+                    || (state_groups.contains(&group) && !states.insert(group))
+                {
+                    return Ok(sum);
+                }
+                sum.checked_add(costs[&group])
+                    .ok_or_else(|| Error("source cost overflow".into()))
+            })
+        };
+        if base_cost(&group_costs)? > limits.max_prepare_bytes {
+            if let Some(target) = registered {
+                for layout in &stored {
+                    if layout.semantic != target.semantic || layout.weight_version != weight_version
+                    {
+                        continue;
+                    }
+                    let Ok(source) = layout.parsed() else {
+                        continue;
+                    };
+                    for (&group, bytes) in &mut group_costs {
+                        let Some(target_group) = target.contract.group_specs.get(group as usize)
+                        else {
+                            continue;
+                        };
+                        if let Some(index) = source
+                            .group_specs
+                            .iter()
+                            .position(|g| g.group_id == target_group.group_id)
+                        {
+                            *bytes = (*bytes).min(layout.groups[index].bytes);
+                        }
+                    }
+                }
+            }
+            if base_cost(&group_costs)? > limits.max_prepare_bytes {
+                let hits: Vec<_> = metadata
+                    .objects
+                    .iter()
+                    .map(|object| object.key.clone())
+                    .collect();
+                let costs: Vec<_> = metadata
+                    .objects
+                    .iter()
+                    .map(|object| {
+                        if reused.contains(&(object.key.group_id, object.slot)) {
+                            0
+                        } else {
+                            group_costs[&object.key.group_id]
+                        }
+                    })
+                    .collect();
+                let scheduler = scheduler.lock();
+                let feasible = scheduler
+                    .resumable_storage_objects_with_budget(
+                        &prompt.tokens,
+                        &prompt.prefix_hashes,
+                        boundary,
+                        &hits,
+                        &costs,
+                        limits.max_prepare_bytes,
+                    )
+                    .map_err(|e| Error(e.to_string()))?
+                    .max_tokens;
+                if feasible <= 0 {
+                    return Ok(Vec::<PrefixPlan>::new().into());
+                }
+                if feasible < boundary {
+                    boundary = feasible;
+                    metadata = scheduler
+                        .storage_query_objects_from_hashes(
+                            &prompt.tokens,
+                            &prompt.prefix_hashes,
+                            boundary,
+                        )
+                        .map_err(|e| Error(e.to_string()))?;
+                }
+            }
+        }
         let inventory_limit = 1_048_576;
         let mut variants = Vec::new();
         if let Some(plan) =
@@ -437,7 +615,17 @@ impl LookupContext {
         }
         // Group all target ranks of one logical key before querying the next.
         // This also preserves the physical field routes for cross-layout reads.
-        let mut choices: HashMap<(u32, String, i32), Vec<Vec<Object>>> = HashMap::new();
+        struct PhysicalKeys {
+            indices: Vec<usize>,
+            bytes: u64,
+        }
+        struct Dependencies {
+            objects: Vec<Object>,
+            physical: Arc<PhysicalKeys>,
+            slot: i32,
+        }
+        let mut choices: HashMap<(u32, String, i32), Vec<Dependencies>> = HashMap::new();
+        let mut physical_groups = HashMap::new();
         let boundaries: HashMap<_, _> = prompt
             .prefix_hashes
             .iter()
@@ -445,6 +633,23 @@ impl LookupContext {
             .map(|(index, hash)| (hash.as_str(), (index as i32 + 1) * grain))
             .collect();
         let mut fallback_tokens = HashMap::new();
+        let mut families: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+        let mut shard_families = HashMap::new();
+        let state_boundaries: Vec<_> = metadata
+            .objects
+            .iter()
+            .map(|object| {
+                if state_groups.contains(&object.key.group_id) {
+                    boundaries
+                        .get(object.key.content_hash.as_str())
+                        .copied()
+                        .map(Some)
+                        .ok_or_else(|| Error("checkpoint hash has no prompt boundary".into()))
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect::<Result<_, _>>()?;
         let mut ordered = Vec::new();
         for (variant, plan) in variants.into_iter().enumerate() {
             if metadata.objects.is_empty() {
@@ -454,18 +659,33 @@ impl LookupContext {
             for (index, object) in plan.objects.into_iter().enumerate() {
                 let dependency = &metadata.objects[index % metadata.objects.len()];
                 let logical = &dependency.key;
-                if state_groups.contains(&logical.group_id) {
+                if let Some(boundary) = state_boundaries[index % metadata.objects.len()] {
+                    let shard = (variant, logical.group_id, object.rank, logical.page_offset);
+                    let family = if let Some(&family) = shard_families.get(&shard) {
+                        family
+                    } else {
+                        let (_, suffix) = object
+                            .key
+                            .rsplit_once(logical.content_hash.as_str())
+                            .ok_or_else(|| Error("checkpoint key has no content hash".into()))?;
+                        let families = families.entry(variant).or_default();
+                        let family = if let Some(&family) = families.get(suffix) {
+                            family
+                        } else {
+                            let family = families.len();
+                            families.insert(suffix.to_owned(), family);
+                            family
+                        };
+                        shard_families.insert(shard, family);
+                        family
+                    };
                     fallback_tokens.insert(
                         object.key.clone(),
-                        (
-                            *boundaries
-                                .get(logical.content_hash.as_str())
-                                .ok_or_else(|| {
-                                    Error("checkpoint hash has no prompt boundary".into())
-                                })?,
-                            logical.group_id,
-                            variant,
-                        ),
+                        Checkpoint {
+                            num_tokens: boundary,
+                            layout: variant,
+                            family,
+                        },
                     );
                 }
                 per_key
@@ -484,7 +704,39 @@ impl LookupContext {
                     object.key.page_offset,
                 );
                 if let Some(objects) = per_key.remove(&key) {
-                    choices.entry(key).or_default().push(objects);
+                    let slot = objects[0].slot;
+                    if objects
+                        .iter()
+                        .any(|o| o.group_id != key.0 || o.slot != slot)
+                    {
+                        return Err(Error("logical dependency has inconsistent slots".into()));
+                    }
+                    // Shard aliases and packed sizes depend on group geometry,
+                    // not on the checkpoint's content hash or page slot.
+                    let physical = match physical_groups.entry((variant, key.0)) {
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            Arc::clone(entry.get())
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let keys: HashMap<_, _> = objects
+                                .iter()
+                                .enumerate()
+                                .map(|(i, o)| (o.key.as_str(), (i, o.bytes)))
+                                .collect();
+                            let bytes = keys
+                                .values()
+                                .try_fold(0u64, |n, &(_, size)| n.checked_add(size))
+                                .ok_or_else(|| Error("source cost overflow".into()))?;
+                            let mut indices: Vec<_> = keys.into_values().map(|(i, _)| i).collect();
+                            indices.sort_unstable();
+                            Arc::clone(entry.insert(Arc::new(PhysicalKeys { indices, bytes })))
+                        }
+                    };
+                    choices.entry(key).or_default().push(Dependencies {
+                        objects,
+                        physical,
+                        slot,
+                    });
                 }
             }
         }
@@ -496,13 +748,14 @@ impl LookupContext {
             );
             if let Some(variants) = choices.get(&key) {
                 for objects in variants {
-                    ordered.extend(objects.iter().cloned());
+                    ordered.extend(objects.objects.iter().cloned());
                 }
             }
         }
         let prompt = prompt.clone();
         let resolver = scheduler.clone();
         Ok(LookupPlan {
+            max_tokens: boundary,
             objects: ordered,
             fallback_tokens,
             full_history_groups,
@@ -517,29 +770,26 @@ impl LookupContext {
                     let mut hits = Vec::new();
                     let mut costs = Vec::new();
                     for (logical, alternatives) in &choices {
-                        let Some(objects) = alternatives.get(variant) else {
+                        let Some(dependencies) = alternatives.get(variant) else {
                             continue;
                         };
+                        let objects = &dependencies.objects;
                         // The native hot-prefix page list contains KV only, never State.
-                        let reused =
-                            |o: &Object| o.slot >= 0 && reused.contains(&(o.group_id, o.slot));
-                        if objects
-                            .iter()
-                            .all(|o| available.contains(&o.key) || reused(o))
+                        let reused = dependencies.slot >= 0
+                            && reused.contains(&(logical.0, dependencies.slot));
+                        if reused
+                            || dependencies
+                                .physical
+                                .indices
+                                .iter()
+                                .all(|&i| available.contains(&objects[i].key))
                         {
-                            let mut physical = HashMap::new();
-                            for object in objects {
-                                if !reused(object) {
-                                    physical.insert(&object.key, object.bytes);
-                                }
-                            }
-                            costs.push(
-                                physical
-                                    .values()
-                                    .try_fold(0u64, |n, &size| n.checked_add(size))
-                                    .ok_or_else(|| Error("source cost overflow".into()))?,
-                            );
-                            chosen.insert(logical.clone(), objects);
+                            costs.push(if reused {
+                                0
+                            } else {
+                                dependencies.physical.bytes
+                            });
+                            chosen.insert((logical.0, logical.1.as_str(), logical.2), objects);
                             hits.push(ts_scheduler::StorageKeyView {
                                 group_id: logical.0,
                                 content_hash: logical.1.clone(),
@@ -565,7 +815,7 @@ impl LookupContext {
                     for dependency in matched.objects {
                         let key = (
                             dependency.key.group_id,
-                            dependency.key.content_hash,
+                            dependency.key.content_hash.as_str(),
                             dependency.key.page_offset,
                         );
                         let Some(sources) = chosen.get(&key) else {

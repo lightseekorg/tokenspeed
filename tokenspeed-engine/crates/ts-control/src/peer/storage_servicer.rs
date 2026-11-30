@@ -47,7 +47,9 @@ use crate::peer::{
 /// Planner callbacks inspect scheduler metadata only. The source worker must
 /// release any scheduler guard before invoking the backend.
 /// Complete prefix dependency plans for the specified identity contract.
-pub type Planner = Arc<dyn Fn(&Prompt, &str) -> Result<storage::LookupPlan, Error> + Send + Sync>;
+pub type Planner = Arc<
+    dyn Fn(&Prompt, &str, &[PeerPageSlotView]) -> Result<storage::LookupPlan, Error> + Send + Sync,
+>;
 /// The reader's actual all-group local match; holds no pages or source lease.
 pub type LocalPrefix = Arc<dyn Fn(&Prompt) -> Result<i32, Error> + Send + Sync>;
 
@@ -565,7 +567,7 @@ fn handle<B: Backend>(
                 if prompt.max_tokens - local < settings.min_extra_tokens {
                     return Ok(None);
                 }
-                let plan = planner(&prompt, &settings.weight_version)?;
+                let plan = planner(&prompt, &settings.weight_version, &reused_pages)?;
                 let Some(hit) = storage::query_inventory(
                     backend,
                     plan,
@@ -787,7 +789,7 @@ mod tests {
                     min_extra_tokens: 1,
                     record_lifetime: Duration::from_secs(15),
                 },
-                Arc::new(|prompt, _| {
+                Arc::new(|prompt, _, _| {
                     Ok(vec![storage::PrefixPlan {
                         num_tokens: prompt.max_tokens,
                         members: 1,

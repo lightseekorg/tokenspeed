@@ -140,7 +140,7 @@ impl Settings {
             max_restore,
             limits,
         };
-        let planner: storage_servicer::Planner = Arc::new(move |prompt, weight_version| {
+        let planner: storage_servicer::Planner = Arc::new(move |prompt, weight_version, reused| {
             let prefix = ts_l3::keys::key_prefix(
                 &namespace.deployment_id,
                 weight_version,
@@ -150,7 +150,7 @@ impl Settings {
                     ""
                 },
             );
-            context.plan(prompt, weight_version, &prefix)
+            context.plan(prompt, weight_version, &prefix, reused)
         });
 
         let name = format!("l3@{}", peer.name);

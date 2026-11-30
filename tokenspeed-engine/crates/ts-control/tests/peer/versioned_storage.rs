@@ -361,7 +361,7 @@ fn check_landing(hot: bool, missing: bool, fail_storage: bool, cross_layout: boo
             min_extra_tokens: GRAIN,
             record_lifetime: Duration::from_secs(10),
         },
-        Arc::new(move |_, _| Ok(vec![candidate.clone()].into())),
+        Arc::new(move |_, _, _| Ok(vec![candidate.clone()].into())),
         Arc::new(move |p| {
             local
                 .lock()

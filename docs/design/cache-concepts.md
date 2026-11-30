@@ -20,6 +20,10 @@ context explicitly from bootstrap. These bounds belong to the cache geometry
 and model configuration, not process-global state.
 Direct L3 queries follow the request and model context without an additional
 fixed token cap. RPC key counts and prepared bytes bound each batch independently.
+Before expanding objects across ranks, the native matcher uses optimistic source
+byte costs to bound the feasible prefix. Confirmed Peer pages cost no L3 bytes in
+this calculation. Actual key presence and source-layout costs still determine
+the final complete hit.
 Persistent field slices are immutable per reader rank and cache group; candidate
 objects share these slices until the selected read is encoded for its readers.
 Each L3 query batch covers dependencies of the longest still-feasible prefix
@@ -27,9 +31,14 @@ selected by the native matcher. A history gap or byte budget can shorten that
 prefix before the next RPC. State checkpoints above that bound are excluded.
 After probing, once its Full-history dependencies are confirmed, remaining
 batch capacity can cover lower checkpoints so sparse snapshots do not require
-one RPC per boundary. Lower checkpoints initially probe one object per State
-group; a selected checkpoint still requires every owner. Sliding windows are
+one RPC per boundary. Lower checkpoints probe the physical shard that most
+recently ruled out a higher checkpoint; a hit still requires every State group
+and owner. This also handles one missing owner among otherwise dense snapshots.
+Unique physical dependencies and their byte costs are computed once per query,
+and reused during native prefix matching. Required keys retain inventory indexes;
+selecting a batch does not scan unrelated checkpoints. Sliding windows are
 validated at each selected checkpoint.
+Once a complete hit reaches the inventory's logical bound, matching stops.
 A cold full hit first queries only its own dependencies. Peer KV pages are
 indexed once per match rather than scanned for every persistent object.
 Group kinds come from the native scheduler configuration; their live page
