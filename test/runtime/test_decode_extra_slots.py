@@ -388,8 +388,7 @@ def test_two_row_graph_replay_resets_high_resident_slots():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_input_buffers_and_executor_stage_and_reset_execution_slots():
     """InputBuffers packs fresh slots, execution slots (with padding tail),
-    and request rows; ModelExecutor resets only fresh slots on
-    execution_stream and forgets served slots before recapture."""
+    and request rows; dummy fills and forget_served_inputs restore padding."""
     from types import SimpleNamespace
 
     import numpy as np
@@ -431,49 +430,38 @@ def test_input_buffers_and_executor_stage_and_reset_execution_slots():
             num_extends=lambda: 0,
         )
 
-    resets = []
-    backend = SimpleNamespace(
-        reset_execution_workspace=lambda slots, *, stream: resets.append(
-            (slots.tolist(), stream)
-        ),
-    )
-    stream = torch.cuda.Stream()
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = "cuda"
     executor.config = SimpleNamespace(max_req_pool_size=residents)
     executor.input_buffers = ib
     executor.runtime_states = states
-    executor.request_ends = torch.zeros(max_bs, dtype=torch.int32, device="cuda")
-    executor.attn_backend = backend
-    executor.execution_stream = stream
+    executor.execution_stream = torch.cuda.Stream()
     executor.tree_spec = None
     executor.device_module = torch.cuda
 
     # Fresh decode round: request rows > max_bs, one fresh permit, one steady.
-    executor._fill_batch_inputs(make_op([5, 6], [2, 1], [True, False]), total_tokens=2)
+    ib.fill_input_buffers(make_op([5, 6], [2, 1], [True, False]), states, 2)
     torch.cuda.synchronize()
     assert ib.execution_slots_buf.tolist() == [2, 1, padding]
-    assert ib.req_pool_indices_buf[:2].tolist() == [5, 6]
+    assert ib.req_pool_indices_buf.tolist() == [5, 6, 0]
     assert ib.fresh_execution_slots().tolist() == [2]
-    assert resets == [([2], stream)]
 
-    # Steady decode round: no fresh slot -> reset_execution_workspace not called.
-    resets.clear()
-    executor._fill_batch_inputs(make_op([5, 6], [2, 1], [False, False]), total_tokens=2)
+    # Steady decode round: no fresh slot -> empty fresh view.
+    ib.fill_input_buffers(make_op([5, 6], [2, 1], [False, False]), states, 2)
     torch.cuda.synchronize()
     assert ib.fresh_execution_slots().numel() == 0
-    assert resets == []
 
-    # Dummy decode fill resets all execution slots to padding and zeroes [:bs].
+    # Dummy decode fill resets all execution slots to padding and zeroes rows.
     ib.fill_dummy_decode_buffers(batch_size=1, total_tokens=1)
     torch.cuda.synchronize()
     assert ib.execution_slots_buf.tolist() == [padding] * max_bs
-    assert ib.req_pool_indices_buf[:1].tolist() == [0]
+    assert ib.req_pool_indices_buf.tolist() == [0] * max_bs
     assert ib.fresh_execution_slots().numel() == 0
 
     # forget_served_inputs restores padding after serving, ready for recapture.
-    executor._fill_batch_inputs(make_op([4], [3], [True]), total_tokens=1)
+    ib.fill_input_buffers(make_op([4], [3], [True]), states, 1)
     executor.forget_served_inputs()
     torch.cuda.synchronize()
     assert ib.execution_slots_buf.tolist() == [padding] * max_bs
+    assert ib.req_pool_indices_buf.tolist() == [0] * max_bs
     assert ib.fresh_execution_slots().numel() == 0

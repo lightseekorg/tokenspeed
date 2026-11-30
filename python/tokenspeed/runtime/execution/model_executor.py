@@ -2732,29 +2732,6 @@ class ModelExecutor:
             )
         return rows
 
-    def _fill_batch_inputs(self, forward_op, total_tokens: int) -> list[int] | None:
-        """Stage what the batch fixes on its own and clear its fresh slots.
-
-        Runs on ``execution_stream`` ahead of every launch of the forward and
-        behind the plan's ``fold_deferred_state``, which the data plane
-        enqueued on the same stream first: a slot a retraction released in
-        this plan is folded from before its new owner's reset clears it. A
-        batch without fresh rows resets nothing. Returns
-        ``fill_input_buffers``' decode-input overrides.
-        """
-        decode_input_ids = self.input_buffers.fill_input_buffers(
-            forward_op=forward_op,
-            runtime_states=self.runtime_states,
-            total_tokens=total_tokens,
-        )
-        fresh_execution_slots = self.input_buffers.fresh_execution_slots()
-        if fresh_execution_slots.numel():
-            # The slots' previous owners left their workspace behind.
-            self.attn_backend.reset_execution_workspace(
-                fresh_execution_slots, stream=self.execution_stream
-            )
-        return decode_input_ids
-
     def execute_forward_op(
         self,
         forward_op,
@@ -2840,7 +2817,18 @@ class ModelExecutor:
                         cache_metadata.tables_cpu(active_forward_op=forward_op)
                     )
             # What the batch fixes on its own is staged while a pending round still drafts.
-            decode_input_ids = self._fill_batch_inputs(forward_op, total_tokens)
+            decode_input_ids = self.input_buffers.fill_input_buffers(
+                forward_op=forward_op,
+                runtime_states=self.runtime_states,
+                total_tokens=total_tokens,
+            )
+            fresh_execution_slots = self.input_buffers.fresh_execution_slots()
+            if fresh_execution_slots.numel():
+                # Runs on execution_stream after any fold_deferred_state in this
+                # plan; clear workspace left behind by each slot's prior owner.
+                self.attn_backend.reset_execution_workspace(
+                    fresh_execution_slots, stream=self.execution_stream
+                )
             state_group_ids = self._state_group_ids()
             if (
                 self.config.overlap_schedule_depth > 0
