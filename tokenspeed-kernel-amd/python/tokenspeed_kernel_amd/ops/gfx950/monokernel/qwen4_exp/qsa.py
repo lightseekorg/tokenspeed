@@ -656,8 +656,8 @@ def _index_key(mb, L, tok, weights, cache, STAGE: gl.constexpr):
         gl.store(cache.staged_k + d, k3.to(gl.bfloat16))
         gl.store(cache.staged_positions + a, pos, mask=a < 3)
         gl.store(cache.staged_logical + a, (L + a * 0).to(gl.int64), mask=a < 1)
-        recent_loc = gl.where(recent_ok, rpage * 64 + L % 64, 0)
-        gl.store(cache.staged_recent + a, (recent_loc + a * 0).to(gl.int32), mask=a < 1)
+        recent_loc = gl.where(recent_ok, ring * 64 + L % 64, 0)
+        gl.store(cache.staged_recent + a, recent_loc + a * 0, mask=a < 1)
 
 
 @gluon.jit

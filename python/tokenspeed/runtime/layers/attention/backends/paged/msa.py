@@ -53,9 +53,6 @@ from tokenspeed.runtime.layers.attention.configs.msa import (
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     MSA_PAGE_SIZE,
 )
-from tokenspeed.runtime.layers.attention.registry import (
-    register_backend,
-)
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
@@ -588,11 +585,3 @@ class MSAHybridAttnBackend(AttentionBackend):
                 forward_mode=forward_mode,
                 **kwargs,
             )
-
-
-register_backend("msa_leaf", {AttentionArch.MSA}, MSAAttnBackend)
-register_backend(
-    "msa",
-    {AttentionArch.MSA},
-    MSAHybridAttnBackend,
-)

@@ -93,6 +93,10 @@ class Completion:
     # Prompt tokens served from the prefix cache.
     cached_tokens: int = 0
     output_token_logprobs: list[float] = dataclasses.field(default_factory=list)
+    output_full_vocab_topk: bytes = b""
+    _full_vocab_chunks: list[bytes] = dataclasses.field(
+        default_factory=list, init=False, repr=False
+    )
     # Selected-token cumulative probability diagnostics, parallel to logprobs.
     output_token_cumulative_probs: list[float] = dataclasses.field(default_factory=list)
     # The prompt logprobs (None for the first position) and their tokens.
@@ -114,6 +118,11 @@ class Completion:
             )
         self.output_ids.extend(chunk["output_ids"])
         self.output_token_logprobs.extend(chunk["output_token_logprobs"])
+        if chunk["output_full_vocab_topk"]:
+            self._full_vocab_chunks.append(chunk["output_full_vocab_topk"])
+        if chunk["finish_reason"] is not None:
+            self.output_full_vocab_topk = b"".join(self._full_vocab_chunks)
+            self._full_vocab_chunks.clear()
         self.output_token_cumulative_probs.extend(cumulative_probs)
         self.finish_reason = chunk["finish_reason"]
         self.finish_details = chunk["finish_details"]
@@ -253,6 +262,20 @@ class WireDriver:
                 completions[rid].add(chunk)
                 if chunk["finish_reason"] is not None:
                     unfinished.discard(rid)
+        for request in requests:
+            if request.return_full_vocab_topk:
+                completion = completions[request.rid]
+                expected_bytes = (
+                    len(completion.output_ids) * 4 * (2 + 2 * request.top_logprobs_num)
+                )
+                received_bytes = len(completion.output_full_vocab_topk)
+                if received_bytes != expected_bytes:
+                    raise ValueError(
+                        f"Request {request.rid}: full-vocabulary output has "
+                        f"{received_bytes} bytes, expected {expected_bytes} for "
+                        f"{len(completion.output_ids)} delivered tokens "
+                        f"with K={request.top_logprobs_num}"
+                    )
         return [completions[request.rid] for request in requests]
 
     def control(self, operation) -> list:

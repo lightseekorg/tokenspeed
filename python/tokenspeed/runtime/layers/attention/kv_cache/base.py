@@ -271,8 +271,9 @@ class CachePool(ABC):
 
         Full-history fields on the shared plane fold their physical stride
         into atom IDs. State and sliding-window groups retain scheduler IDs.
-        ``write_slot_dtype`` is the integer type the caller's token write
-        slots are stored in; the plan checks they fit it.
+        The plan checks flattened rows against ``write_slot_dtype``. The
+        router stores int64 slots; a narrow reader can use the same geometry
+        to validate its own address limit.
         """
         specs = {spec.group_id: spec for spec in self.arena.cache_group_specs}
         spec = specs[group_id]
@@ -323,8 +324,20 @@ class CachePool(ABC):
             kernel_subpages=ratio,
             kernel_page_size=kernel_page_size,
             max_write_slot=torch.iinfo(write_slot_dtype).max,
+            shard_count=spec.shard_count,
         )
         return multiplier
+
+    def validate_int32_read_slots(
+        self, group_id: str, kernel_page_size: int, *, consumer: str
+    ) -> None:
+        """Check the flattened rows of a reader that consumes the group's virtual table."""
+        try:
+            self.atom_pages_per_block(
+                group_id, kernel_page_size, write_slot_dtype=torch.int32
+            )
+        except ValueError as exc:
+            raise ValueError(f"{consumer} read slots must fit int32: {exc}") from exc
 
     def history_group_by_layer(self) -> dict[int, str]:
         """View-local layer id -> the history group its KV planes
