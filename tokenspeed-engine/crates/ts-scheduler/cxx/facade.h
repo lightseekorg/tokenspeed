@@ -116,6 +116,10 @@ std::int32_t local_prefix_tokens(const tokenspeed::Scheduler& scheduler, rust::S
 std::int32_t local_prefix_tokens_from_hashes(const tokenspeed::Scheduler& scheduler,
                                              rust::Slice<const std::int32_t> input_ids,
                                              rust::Slice<const rust::String> hashes, std::int32_t max_prefix_tokens);
+StoragePrefixPlanView storage_query_objects_from_hashes(const tokenspeed::Scheduler& scheduler,
+    rust::Slice<const std::int32_t> ids, rust::Slice<const rust::String> hashes, std::int32_t max_tokens);
+StoragePrefixPlanView resumable_storage_objects_from_hashes(const tokenspeed::Scheduler& scheduler,
+    rust::Slice<const std::int32_t> ids, rust::Slice<const rust::String> hashes, std::int32_t max_tokens, rust::Slice<const StorageKeyView> hits, rust::Slice<const std::uint64_t> sizes, std::uint64_t max_bytes);
 StoragePrefixPlanView storage_prefix_plan(const tokenspeed::Scheduler& scheduler,
                                           rust::Slice<const std::int32_t> input_ids, std::int32_t max_prefix_tokens,
                                           std::size_t max_keys);

@@ -2397,3 +2397,125 @@ fn a_pool_refuses_what_is_not_its_own_as_an_error() {
         .unwrap_err();
     assert!(error.what().contains("reserves nothing"), "{error}");
 }
+
+#[test]
+fn storage_inventory_matches_shorter_prefixes_without_a_candidate_limit() {
+    interpreter();
+    let scheduler = Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let tokens: Vec<_> = (1..=512).collect();
+    let hashes: Vec<_> = (0..32).map(|i| format!("{i:064x}")).collect();
+    let inventory = scheduler
+        .storage_query_objects_from_hashes(&tokens, &hashes, 512)
+        .unwrap();
+    assert_eq!(inventory.objects.len(), 32);
+    let hits: Vec<_> = inventory
+        .objects
+        .iter()
+        .take(4)
+        .map(|o| o.key.clone())
+        .collect();
+    let matched = scheduler
+        .resumable_storage_objects_from_hashes(&tokens, &hashes, 512, &hits)
+        .unwrap();
+    assert_eq!(
+        matched.max_tokens, 64,
+        "a short cached prefix far below the last eight pages"
+    );
+    let mut gap = hits.clone();
+    gap.remove(1);
+    assert_eq!(
+        scheduler
+            .resumable_storage_objects_from_hashes(&tokens, &hashes, 512, &gap)
+            .unwrap()
+            .max_tokens,
+        16
+    );
+    assert_eq!(scheduler.active_lcm_blocks(), 0);
+    assert_eq!(scheduler.sizes().waiting, 0);
+}
+
+#[test]
+fn storage_inventory_requires_only_the_selected_boundary_state() {
+    interpreter();
+    let code = format!("{NEW_SCHEDULER}\nstate = ts.CacheGroupConfig('state', 0, 64, ts.AttnKind.State, checkpoint_granularity=16)\ncfg.state_checkpoint_in_forward = True\ncfg.cache_groups = [*cfg.cache_groups, state]\nresult = ts.Scheduler(cfg)\n");
+    let scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    let tokens: Vec<_> = (1..=128).collect();
+    let hashes: Vec<_> = (0..8).map(|i| format!("{i:064x}")).collect();
+    let inventory = scheduler
+        .storage_query_objects_from_hashes(&tokens, &hashes, 128)
+        .unwrap();
+    assert_eq!(
+        inventory.objects.len(),
+        16,
+        "each KV block and boundary state appears once"
+    );
+    let mut hits: Vec<_> = inventory
+        .objects
+        .iter()
+        .filter(|o| o.key.group_id == 0)
+        .map(|o| o.key.clone())
+        .collect();
+    assert_eq!(
+        scheduler
+            .resumable_storage_objects_from_hashes(&tokens, &hashes, 128, &hits)
+            .unwrap()
+            .max_tokens,
+        0
+    );
+    let state = inventory
+        .objects
+        .iter()
+        .find(|o| o.key.group_id == 1 && o.key.content_hash == hashes[5])
+        .unwrap();
+    hits.push(state.key.clone());
+    assert_eq!(
+        scheduler
+            .resumable_storage_objects_from_hashes(&tokens, &hashes, 128, &hits)
+            .unwrap()
+            .max_tokens,
+        96
+    );
+    let state = inventory
+        .objects
+        .iter()
+        .find(|o| o.key.group_id == 1 && o.key.content_hash == hashes[7])
+        .unwrap();
+    hits.push(state.key.clone());
+    assert_eq!(
+        scheduler
+            .resumable_storage_objects_from_hashes(&tokens, &hashes, 128, &hits)
+            .unwrap()
+            .max_tokens,
+        128,
+        "earlier absent snapshots do not break KV continuity"
+    );
+    let state64 = inventory
+        .objects
+        .iter()
+        .find(|o| o.key.group_id == 1 && o.key.content_hash == hashes[3])
+        .unwrap();
+    hits.push(state64.key.clone());
+    let costs: Vec<_> = hits
+        .iter()
+        .map(|key| if key.group_id == 0 { 16 } else { 100 })
+        .collect();
+    assert_eq!(
+        scheduler
+            .resumable_storage_objects_with_budget(&tokens, &hashes, 128, &hits, &costs, 164)
+            .unwrap()
+            .max_tokens,
+        64
+    );
+    assert!(scheduler
+        .resumable_storage_objects_with_budget(&tokens, &hashes, 128, &hits, &[], 164)
+        .is_err());
+    hits.retain(|key| key.group_id != 0 || key.content_hash != hashes[2]);
+    assert_eq!(
+        scheduler
+            .resumable_storage_objects_from_hashes(&tokens, &hashes, 128, &hits)
+            .unwrap()
+            .max_tokens,
+        0,
+        "a true early KV hole invalidates both later states"
+    );
+}

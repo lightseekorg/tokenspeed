@@ -25,12 +25,12 @@
 //! `ReadingLease` exposes addresses: dropping it without proof of retirement
 //! leaves cleanup to the provider's GC, rather than freeing a DMA source early.
 
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
 use std::{
-    ffi::{CStr, CString, c_char, c_int},
+    ffi::{c_char, c_int, CStr, CString},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -66,11 +66,42 @@ pub struct Ready {
 type Call = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) -> *mut c_char;
 type Free = unsafe extern "C" fn(*mut c_char);
 
+/// Optional observer for native metadata discovery, connect and RPC durations.
+pub type QueryObserver = Arc<dyn Fn(&str, f64) + Send + Sync>;
+
 /// The separately loaded, SDK-compatible RPC bridge. No device resources.
 pub struct Client {
     call: Call,
     free: Free,
+    observer: Mutex<Option<QueryObserver>>,
     _library: libloading::Library,
+}
+
+fn query_rows(objects: Vec<Value>) -> Result<Vec<Vec<Replica>>, Error> {
+    objects
+        .into_iter()
+        .map(|row| {
+            if matches!(row.get("error").and_then(Value::as_i64), Some(-704 | -703)) {
+                return Ok(Vec::new());
+            }
+            if let Some(error) = row.get("error") {
+                return Err(Error(error.to_string()));
+            }
+            let replicas: Vec<Replica> = serde_json::from_value(
+                row.get("ssd")
+                    .cloned()
+                    .ok_or_else(|| Error("missing replica list".into()))?,
+            )
+            .map_err(|e| Error(e.to_string()))?;
+            if replicas
+                .iter()
+                .any(|r| r.endpoint.is_empty() || r.bytes == 0)
+            {
+                return Err(Error("malformed SSD descriptor".into()));
+            }
+            Ok(replicas)
+        })
+        .collect()
 }
 
 impl Client {
@@ -93,9 +124,15 @@ impl Client {
                 free: *library
                     .get(b"ts_mooncake_offload_free")
                     .map_err(|e| Error(e.to_string()))?,
+                observer: Mutex::new(None),
                 _library: library,
             }))
         }
+    }
+
+    /// Install query timing observation independently of the storage protocol.
+    pub fn set_query_observer(&self, observer: Option<QueryObserver>) {
+        *self.observer.lock().unwrap() = observer;
     }
 
     fn invoke<T: DeserializeOwned>(&self, endpoint: &str, request: Value) -> Result<T, Error> {
@@ -155,6 +192,8 @@ impl Client {
         #[derive(Deserialize)]
         struct Reply {
             objects: Vec<Value>,
+            #[serde(default)]
+            timing_seconds: std::collections::HashMap<String, f64>,
         }
         let reply: Reply = self.invoke(
             endpoint,
@@ -164,31 +203,18 @@ impl Client {
         if reply.objects.len() != keys.len() {
             return Err(Error("query column mismatch".into()));
         }
-        reply
-            .objects
-            .into_iter()
-            .map(|row| {
-                if row.get("error").and_then(Value::as_i64) == Some(-704) {
-                    return Ok(Vec::new());
-                }
-                if let Some(error) = row.get("error") {
-                    return Err(Error(error.to_string()));
-                }
-                let replicas: Vec<Replica> = serde_json::from_value(
-                    row.get("ssd")
-                        .cloned()
-                        .ok_or_else(|| Error("missing replica list".into()))?,
-                )
-                .map_err(|e| Error(e.to_string()))?;
-                if replicas
-                    .iter()
-                    .any(|r| r.endpoint.is_empty() || r.bytes == 0)
+        if let Some(observer) = self.observer.lock().unwrap().as_ref() {
+            for stage in ["discovery", "connect", "rpc"] {
+                if let Some(&seconds) = reply
+                    .timing_seconds
+                    .get(stage)
+                    .filter(|s| s.is_finite() && **s >= 0.)
                 {
-                    return Err(Error("malformed SSD descriptor".into()));
+                    observer(stage, seconds);
                 }
-                Ok(replicas)
-            })
-            .collect()
+            }
+        }
+        query_rows(reply.objects)
     }
 
     /// Prepare packed objects without supplying or allocating any L1/L2
@@ -376,6 +402,7 @@ mod tests {
         let client = Arc::new(Client {
             call: release,
             free,
+            observer: Mutex::new(None),
             _library: libloading::os::unix::Library::this().into(),
         });
         let lease = |expires| PreparedLease {
@@ -493,6 +520,24 @@ mod tests {
         let mut reading = lease.begin_read().unwrap();
         reading.0.expires = Instant::now();
         assert!(!reading.retired().release().unwrap());
+    }
+
+    #[test]
+    fn unavailable_object_rows_do_not_discard_other_complete_results() {
+        let rows = query_rows(vec![
+            json!({"error":-703}),
+            json!({"ssd":[{"endpoint":"provider:1","bytes":16,"generation":[1,2]}]}),
+            json!({"error":-704}),
+        ])
+        .unwrap();
+        assert!(rows[0].is_empty());
+        assert_eq!(rows[1][0].bytes, 16);
+        assert!(rows[2].is_empty());
+        assert!(query_rows(vec![json!({"error":-800})]).is_err());
+        assert!(query_rows(vec![
+            json!({"ssd":[{"endpoint":"","bytes":16,"generation":[1,2]}]})
+        ])
+        .is_err());
     }
 
     #[test]

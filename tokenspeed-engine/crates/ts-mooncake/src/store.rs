@@ -108,6 +108,25 @@ type BatchPutFrom = unsafe extern "C" fn(
     *const c_void,
     *mut c_int,
 ) -> c_int;
+type BatchPutFromWithRetirement = unsafe extern "C" fn(
+    *mut c_void,
+    *const *const c_char,
+    *const *mut c_void,
+    *const usize,
+    usize,
+    *const c_void,
+    *mut c_int,
+    *mut u8,
+) -> c_int;
+
+/// Native per-key PUT status and optional proof of source retirement.
+pub struct PutResults {
+    /// Store acknowledgment, independently of source ownership.
+    pub results: Vec<i32>,
+    /// Present only when the SDK supplies per-source completion evidence.
+    pub retired: Option<Vec<u8>>,
+}
+
 type RemoveByRegex = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> i64;
 
 /// The loaded store library.
@@ -122,6 +141,7 @@ pub struct StoreLibrary {
     batch_get_into: BatchGetInto,
     batch_get_into_with_retirement: Option<BatchGetIntoWithRetirement>,
     batch_put_from: BatchPutFrom,
+    batch_put_from_with_retirement: Option<BatchPutFromWithRetirement>,
     remove_by_regex: RemoveByRegex,
     /// Keeps the functions above mapped.
     _library: libloading::Library,
@@ -164,6 +184,12 @@ impl StoreLibrary {
                 batch_get_into_with_retirement: library
                     .get::<BatchGetIntoWithRetirement>(
                         b"mooncake_store_batch_get_into_with_retirement",
+                    )
+                    .ok()
+                    .map(|symbol| *symbol),
+                batch_put_from_with_retirement: library
+                    .get::<BatchPutFromWithRetirement>(
+                        b"mooncake_store_batch_put_from_with_retirement",
                     )
                     .ok()
                     .map(|symbol| *symbol),
@@ -442,6 +468,17 @@ impl Store {
         addrs: &[usize],
         sizes: &[usize],
     ) -> Result<Vec<i32>, Error> {
+        self.batch_put_from_with_retirement(keys, addrs, sizes)
+            .map(|r| r.results)
+    }
+
+    /// Return source retirement separately from publication acknowledgment.
+    pub fn batch_put_from_with_retirement(
+        &self,
+        keys: &[String],
+        addrs: &[usize],
+        sizes: &[usize],
+    ) -> Result<PutResults, Error> {
         if keys.len() != addrs.len() || keys.len() != sizes.len() {
             return Err(Error::Shape("keys, addresses and sizes"));
         }
@@ -450,16 +487,33 @@ impl Store {
         let mut results = vec![0 as c_int; keys.len()];
         // SAFETY: as in `batch_get_into`; a null config is the default
         // replication.
+        let mut retired = self
+            .library
+            .batch_put_from_with_retirement
+            .map(|_| vec![0u8; keys.len()]);
         let status = unsafe {
-            (self.library.batch_put_from)(
-                self.raw.as_ptr(),
-                keys_c.pointers.as_ptr(),
-                buffers.as_ptr(),
-                sizes.as_ptr(),
-                keys.len(),
-                std::ptr::null(),
-                results.as_mut_ptr(),
-            )
+            if let Some(put) = self.library.batch_put_from_with_retirement {
+                put(
+                    self.raw.as_ptr(),
+                    keys_c.pointers.as_ptr(),
+                    buffers.as_ptr(),
+                    sizes.as_ptr(),
+                    keys.len(),
+                    std::ptr::null(),
+                    results.as_mut_ptr(),
+                    retired.as_mut().unwrap().as_mut_ptr(),
+                )
+            } else {
+                (self.library.batch_put_from)(
+                    self.raw.as_ptr(),
+                    keys_c.pointers.as_ptr(),
+                    buffers.as_ptr(),
+                    sizes.as_ptr(),
+                    keys.len(),
+                    std::ptr::null(),
+                    results.as_mut_ptr(),
+                )
+            }
         };
         if status != 0 {
             return Err(Error::Call {
@@ -467,7 +521,7 @@ impl Store {
                 status: i64::from(status),
             });
         }
-        Ok(results)
+        Ok(PutResults { results, retired })
     }
 
     /// Remove every object whose key matches `pattern`; the count removed,

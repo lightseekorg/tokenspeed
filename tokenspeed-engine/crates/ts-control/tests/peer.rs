@@ -24,22 +24,22 @@
 
 use std::{
     ffi::CString,
-    sync::{Arc, Once, mpsc},
+    sync::{mpsc, Arc, Once},
     time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
 use pyo3::{prelude::*, types::PyDict};
+use ts_control::peer::{geometry::Spans, read::PageReader};
 use ts_control::peer::{
-    Peer, PeerListener, PeerProgress, PeerSettings, PeerTransfers,
     geometry::{DeviceField, HostGroup, HostPool, RankGeometry},
     landing::Timeouts,
     net::{Inbound, PeerNet},
     push::{PagePusher, PushItem},
     read::Arena,
     wire::{Reply, Request},
+    Peer, PeerListener, PeerProgress, PeerSettings, PeerTransfers,
 };
-use ts_control::peer::{geometry::Spans, read::PageReader};
 use ts_scheduler::{
     ForwardEvent, ForwardEventKind, PeerFetchView, PeerTier, RequestSpec, Scheduler,
 };
@@ -878,7 +878,7 @@ fn a_reader_landing_into_host_admits_the_prefix_as_a_host_hit() {
 fn prepared_storage_objects_land_through_ordinary_admission_without_host_destinations() {
     use ts_control::peer::{
         geometry::{HostGroup, HostPool},
-        prepared::{PreparedObject, read_spans},
+        prepared::{read_spans, PreparedObject},
         read::PageReader,
         servicer::empty_event,
     };
@@ -923,12 +923,10 @@ fn prepared_storage_objects_land_through_ordinary_admission_without_host_destina
         .unwrap();
     scheduler.advance_peer(0, &[]).unwrap();
     let looking = scheduler.next_execution_plan(true, false);
-    assert!(
-        looking
-            .forward_batches()
-            .iter()
-            .all(|batch| batch.request_ids.is_empty())
-    );
+    assert!(looking
+        .forward_batches()
+        .iter()
+        .all(|batch| batch.request_ids.is_empty()));
     assert!(looking.peer_fetches().is_empty());
     assert_eq!(
         scheduler.admission_snapshot(PAGE).available_blocks,
@@ -947,22 +945,18 @@ fn prepared_storage_objects_land_through_ordinary_admission_without_host_destina
         )
         .unwrap();
     let admitted = scheduler.next_execution_plan(true, false);
-    assert!(
-        admitted
-            .forward_batches()
-            .iter()
-            .all(|batch| batch.request_ids.is_empty())
-    );
+    assert!(admitted
+        .forward_batches()
+        .iter()
+        .all(|batch| batch.request_ids.is_empty()));
     let fetches = admitted.peer_fetches();
     assert_eq!(fetches.len(), 1);
     let fetch = &fetches[0];
     assert_eq!(fetch.end_tokens, dependency.max_tokens);
-    assert!(
-        fetch
-            .destinations
-            .iter()
-            .all(|page| page.tier == ts_scheduler::PeerTier::Device)
-    );
+    assert!(fetch
+        .destinations
+        .iter()
+        .all(|page| page.tier == ts_scheduler::PeerTier::Device));
     assert_eq!(
         scheduler.admission_snapshot(PAGE).host_free_blocks,
         before.host_free_blocks
@@ -1486,7 +1480,7 @@ mod storage_restore {
                 &tokens,
                 8 * PAGE,
                 "test-namespace",
-                &[layout],
+                &[layout.clone()],
                 64,
             )
             .unwrap()
@@ -1512,6 +1506,21 @@ mod storage_restore {
             };
             let budget = SourceBudget::new(6 * PAGE_BYTES).unwrap();
             let local_scheduler = reader.scheduler.clone();
+            let context = LookupContext {
+                scheduler: reader.scheduler.clone(),
+                layouts: vec![layout.clone()],
+                registered: None,
+                catalog: None,
+                grain: PAGE,
+                max_restore: 8 * PAGE,
+                limits: Limits {
+                    max_query_keys: 64,
+                    max_candidates: 1,
+                    max_prepare_bytes: 6 * PAGE_BYTES,
+                    max_source_batch_bytes: 6 * PAGE_BYTES,
+                    max_source_batches: 4,
+                },
+            };
             let service = storage_servicer::Service::start(
                 storage_servicer::Settings {
                     stamp: Stamp {
@@ -1529,10 +1538,12 @@ mod storage_restore {
                         max_source_batches: 1,
                     },
                     max_records: 8,
+                    query_workers: 2,
+                    query_timeout: Duration::from_secs(2),
                     min_extra_tokens: PAGE,
                     record_lifetime: Duration::from_secs(10),
                 },
-                Arc::new(move |_, _| Ok(vec![candidate.clone()])),
+                Arc::new(move |prompt, weight| context.plan(prompt, weight, "test-namespace")),
                 Arc::new(move |prompt| {
                     local_scheduler
                         .lock()
@@ -1640,7 +1651,7 @@ mod storage_restore {
                 &tokens,
                 4 * PAGE,
                 "test-namespace",
-                &[layout],
+                &[layout.clone()],
                 64,
             )
             .unwrap()
@@ -1666,6 +1677,21 @@ mod storage_restore {
             let expected = tokens.clone();
             let local_scheduler = reader.scheduler.clone();
             let source_budget = SourceBudget::new(4096).unwrap();
+            let context = LookupContext {
+                scheduler: reader.scheduler.clone(),
+                layouts: vec![layout.clone()],
+                registered: None,
+                catalog: None,
+                grain: PAGE,
+                max_restore: 8 * PAGE,
+                limits: Limits {
+                    max_query_keys: 64,
+                    max_candidates: 1,
+                    max_prepare_bytes: 4096,
+                    max_source_batch_bytes: 4096,
+                    max_source_batches: 4,
+                },
+            };
             let service = storage_servicer::Service::start(
                 storage_servicer::Settings {
                     stamp: Stamp {
@@ -1683,12 +1709,14 @@ mod storage_restore {
                         max_source_batches: 4,
                     },
                     max_records: 8,
+                    query_workers: 2,
+                    query_timeout: Duration::from_secs(2),
                     min_extra_tokens: PAGE,
                     record_lifetime: Duration::from_secs(5),
                 },
                 Arc::new(move |prompt, _weight_version| {
                     assert_eq!(prompt.tokens, expected[..prompt.tokens.len()]);
-                    Ok(vec![candidate.clone()])
+                    context.plan(prompt, _weight_version, "test-namespace")
                 }),
                 Arc::new(move |prompt| {
                     local_scheduler
@@ -1701,6 +1729,15 @@ mod storage_restore {
             )
             .unwrap();
             let before = reader.scheduler.lock().admission_snapshot(PAGE);
+            let hashes: Vec<_> = reader
+                .scheduler
+                .lock()
+                .storage_prefix_plan(&tokens, 4 * PAGE, 64)
+                .unwrap()
+                .objects
+                .into_iter()
+                .map(|o| o.key.content_hash)
+                .collect();
             let probe = ts_control::peer::wire::Request::Lookup {
                 lease: ts_scheduler::PeerLeaseView {
                     reader: reader.name.clone(),
@@ -1708,7 +1745,7 @@ mod storage_restore {
                 },
                 prompt: ts_control::peer::wire::Prompt {
                     tokens: tokens.clone(),
-                    prefix_hashes: Vec::new(),
+                    prefix_hashes: hashes,
                     max_tokens: 4 * PAGE,
                 },
             };
@@ -2658,12 +2695,10 @@ fn slow_disk_push_does_not_penalize_host_only_reads() {
                     }],
                 )
                 .unwrap();
-            assert!(
-                !reader
-                    .next_execution_plan(true, false)
-                    .forward_batches()
-                    .is_empty()
-            );
+            assert!(!reader
+                .next_execution_plan(true, false)
+                .forward_batches()
+                .is_empty());
         }
         reader
             .advance(&[

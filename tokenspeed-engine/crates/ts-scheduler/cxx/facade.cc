@@ -552,6 +552,29 @@ std::int32_t local_prefix_tokens_from_hashes(const tokenspeed::Scheduler& schedu
     return scheduler.GetLocalPrefixTokensFromHashes({input_ids.data(), input_ids.size()}, chain, max_prefix_tokens);
 }
 
+namespace {
+StoragePrefixPlanView storage_plan_view(const tokenspeed::StoragePrefixPlan& plan) {
+    StoragePrefixPlanView out;
+    out.max_tokens = plan.max_tokens;
+    for (const auto& object : plan.objects) out.objects.push_back(StoragePrefixObjectView{StorageKeyView{object.key.group_id, rust::String(object.key.content_hash.ToString()), object.key.page_offset}, object.slot});
+    return out;
+}
+}
+StoragePrefixPlanView storage_query_objects_from_hashes(const tokenspeed::Scheduler& scheduler,
+    rust::Slice<const std::int32_t> ids, rust::Slice<const rust::String> hashes, std::int32_t max_tokens) {
+    std::vector<std::string> chain;
+    for (const auto& hash : hashes) chain.emplace_back(hash);
+    return storage_plan_view(scheduler.GetStorageQueryObjectsFromHashes({ids.data(), ids.size()}, chain, max_tokens));
+}
+StoragePrefixPlanView resumable_storage_objects_from_hashes(const tokenspeed::Scheduler& scheduler,
+    rust::Slice<const std::int32_t> ids, rust::Slice<const rust::String> hashes, std::int32_t max_tokens, rust::Slice<const StorageKeyView> hits, rust::Slice<const std::uint64_t> sizes, std::uint64_t max_bytes) {
+    std::vector<std::string> chain;
+    for (const auto& hash : hashes) chain.emplace_back(hash);
+    std::vector<tokenspeed::CacheKey> keys;
+    for (const auto& key : hits) keys.push_back(tokenspeed::CacheKey{.group_id = key.group_id, .content_hash = tokenspeed::ContentHash{std::string(key.content_hash)}, .page_offset = key.page_offset});
+    return storage_plan_view(scheduler.GetResumableStorageObjectsFromHashes({ids.data(), ids.size()}, chain, max_tokens, keys, {sizes.data(), sizes.size()}, max_bytes));
+}
+
 StoragePrefixPlanView storage_prefix_plan(const tokenspeed::Scheduler& scheduler,
                                           rust::Slice<const std::int32_t> input_ids, std::int32_t max_prefix_tokens,
                                           std::size_t max_keys) {

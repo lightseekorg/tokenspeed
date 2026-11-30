@@ -1159,6 +1159,21 @@ mod ffi {
             hashes: &[String],
             max_prefix_tokens: i32,
         ) -> Result<i32>;
+        fn storage_query_objects_from_hashes(
+            scheduler: &Scheduler,
+            input_ids: &[i32],
+            hashes: &[String],
+            max_tokens: i32,
+        ) -> Result<StoragePrefixPlanView>;
+        fn resumable_storage_objects_from_hashes(
+            scheduler: &Scheduler,
+            input_ids: &[i32],
+            hashes: &[String],
+            max_tokens: i32,
+            hits: &[StorageKeyView],
+            sizes: &[u64],
+            max_bytes: u64,
+        ) -> Result<StoragePrefixPlanView>;
         fn storage_prefix_plan(
             scheduler: &Scheduler,
             input_ids: &[i32],
@@ -1697,6 +1712,52 @@ impl Scheduler {
         ffi::local_prefix_tokens_from_hashes(self.get(), input_ids, hashes, max_prefix_tokens)
     }
 
+    /// Linear, ordered inventory of immutable KV and checkpoint keys.
+    pub fn storage_query_objects_from_hashes(
+        &self,
+        input_ids: &[i32],
+        hashes: &[String],
+        max_tokens: i32,
+    ) -> Result<StoragePrefixPlanView, cxx::Exception> {
+        ffi::storage_query_objects_from_hashes(self.get(), input_ids, hashes, max_tokens)
+    }
+    /// Native all-group prefix matcher over external object availability.
+    pub fn resumable_storage_objects_from_hashes(
+        &self,
+        input_ids: &[i32],
+        hashes: &[String],
+        max_tokens: i32,
+        hits: &[StorageKeyView],
+    ) -> Result<StoragePrefixPlanView, cxx::Exception> {
+        self.resumable_storage_objects_with_budget(
+            input_ids,
+            hashes,
+            max_tokens,
+            hits,
+            &vec![0; hits.len()],
+            u64::MAX,
+        )
+    }
+    /// Match complete prefixes within a physical source-byte budget.
+    pub fn resumable_storage_objects_with_budget(
+        &self,
+        input_ids: &[i32],
+        hashes: &[String],
+        max_tokens: i32,
+        hits: &[StorageKeyView],
+        sizes: &[u64],
+        max_bytes: u64,
+    ) -> Result<StoragePrefixPlanView, cxx::Exception> {
+        ffi::resumable_storage_objects_from_hashes(
+            self.get(),
+            input_ids,
+            hashes,
+            max_tokens,
+            hits,
+            sizes,
+            max_bytes,
+        )
+    }
     /// Describe a complete legal prefix without acquiring L1/L2 references.
     /// The caller must query storage and admit destinations separately.
     pub fn storage_prefix_plan(

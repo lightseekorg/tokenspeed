@@ -96,6 +96,11 @@ public:
     StorageQuery SharedPrefixKeys(const PromptPrefix& prompt, std::size_t max_keys) const;
     // The same complete dependency with logical slots for a direct Device
     // landing. Pure metadata: neither Host nor Device references are acquired.
+    // Linear inventory: each history/window block once, plus checkpoint keys.
+    StoragePrefixPlan PrefixQueryObjects(const PromptPrefix& prompt) const;
+    // Ordinary matcher over external availability; returns only nonlocal dependencies.
+    StoragePrefixPlan ResumablePrefixObjects(const PromptPrefix& prompt, std::span<const CacheKey> hits,
+                                             std::span<const std::uint64_t> sizes, std::uint64_t max_bytes) const;
     StoragePrefixPlan SharedPrefixObjects(const PromptPrefix& prompt, std::size_t max_keys) const;
     // Host destinations for a storage read: the longest boundary that the
     // storage `hits` (with the Host) extend the Device-only hit to, under the

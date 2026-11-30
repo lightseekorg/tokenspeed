@@ -854,8 +854,17 @@ both the descriptor and the complete source checkpoint to remain available.
 Live weight changes retain the existing Peer invalidation policy; restart with
 the new generation to advertise and discover its layouts.
 
-Within the existing query budgets, each boundary tries the reader namespace
-first and compatible Decode layouts next. A hit must contain all dependencies
+Direct lookup builds each logical history block once, plus the aligned State
+checkpoint keys, then queries unique physical objects in prefix order. The native
+recovery matcher first bounds Full-attention coverage at the first real hole,
+then checks State and window dependencies at legal boundaries. Per-group byte
+prefix sums enforce source credits without rebuilding each complete dependency
+list. Ordered query batches stop when checked gaps prove that unchecked objects
+cannot extend the already complete prefix. It does not limit
+fallback to eight boundaries; `max_candidates` remains accepted for old startup
+configurations but does not truncate direct lookup. A not-ready object row is
+unavailable, like a missing object, rather than a whole-batch transport failure.
+Each reader or compatible Decode source layout is matched independently. A hit must contain all dependencies
 from one physical layout, including the State checkpoint and retained Draft
 window; it cannot combine an MLA object from one namespace with a missing State
 object from another. Prepared replies carry bounded source/destination field
@@ -907,8 +916,14 @@ foreground and background completion facts still pass through the single
 joined landing before the scheduler sees a reusable prefix. The
 local Disk tier and external Store remain mutually exclusive on one worker.
 
-The source coordinator is an in-process I/O thread with a bounded queue, not a
-separate process or TCP service. Lookup queries complete persistent dependencies
+The source coordinator uses an unbounded metadata waiting queue with two query
+workers by default (`query_workers`), independent of source preparation. It is
+not a separate process or TCP service. Queue age counts toward the lookup soft
+deadline; cancelled and expired waiting tasks skip storage. Query records hold
+metadata only and do not consume the bounded preparation slots (`max_records`).
+Lookup enqueue failure and expiry publish an empty lookup completion through
+replica agreement, including with the versioned asynchronous Peer driver. Late
+answers cannot reopen finished attempts. Lookup queries complete persistent dependencies
 and retains metadata only: it allocates neither Device pages nor source buffers.
 After a hit, ordinary peer admission reserves Device destinations under the
 existing capacity rules. Pin then reserves source credits and asks SSD providers
@@ -922,9 +937,9 @@ namespace. The native bridge is found beside the Store library, or through
 `TOKENSPEED_MOONCAKE_OFFLOAD_LIBRARY`. `--kvstore-storage-direct-config` is now
 optional advanced JSON overrides; it cannot select a different master or tenant.
 There is no separate L3 query port. Defaults are a 500 ms scheduler lookup wait,
-2 s per native RPC, 15 s record lifetime, 5 s required remaining read lifetime,
+2 s per native RPC, 15 s record lifetime, provider-owned source lifetime,
 4096 minimum extra tokens, at most 65536 restored tokens (also bounded by model
-context), 1024 query keys, 8 candidate boundaries, 4 retained records, a 512 MiB
+context), 1024 keys per query batch, 4 concurrent preparations, a 512 MiB
 source budget and per-request cap, and 128 MiB source batches (at most 8).
 These limits are conservative defaults, not predictions of every model's cost.
 The byte cap covers the complete checkpoint across all owners, including State
@@ -937,8 +952,10 @@ ordinary compute path without repeatedly querying the same request.
 
 For HA, the inherited master entry may be `etcd://https://host:port,...`.
 The discovery adapter uses the installed Mooncake SDK's cluster namespace,
-TLS authentication and ready-leader view. It re-resolves the Master for each
-metadata query; an existing provider lease keeps its original connection.
+TLS authentication and ready-leader view. A ready address is cached for at most
+one second. Metadata RPCs reuse idle connections without sharing a client
+between concurrent calls. Failed connections are discarded; prepared source
+leases always keep their own original connection.
 `MOONCAKE_ETCD_CERT_DIR` may contain a CA bundle (`ca*.crt`), one client
 certificate and one private key (`*.key`). TokenSpeed resolves it into the
 SDK's `MOONCAKE_ETCD_CA_CERT`, `MOONCAKE_ETCD_CLIENT_CERT` and
@@ -985,3 +1002,13 @@ read budget. Source leases are checked again after native retirement, before
 publishing a reusable prefix. Expired or unconfirmed sources force a retired
 read to fall back; unretired native reads continue to quarantine destinations.
 The Provider owns reclamation; broker record lifetime only bounds metadata.
+
+The additive Mooncake PUT retirement API distinguishes rejected PutStart calls
+from submitted I/O. A source proven unused can be released after a transient
+rejection without latching executor isolation. Explicit native uncertainty still
+quarantines the source, even when a legacy status-only heuristic would allow it;
+SDKs without the optional API retain the audited conservative compatibility path.
+The queue depth (`l3_query_queued`), active preparations (`l3_active_prepares`),
+query queue wait, discovery, connection, RPC and metadata service duration are
+reported separately through
+Peer metrics.

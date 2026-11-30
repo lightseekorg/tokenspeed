@@ -120,7 +120,8 @@ impl PrefixPlan {
         Self::from_metadata(metadata, key_prefix, layouts, max_keys)
     }
 
-    fn from_metadata(
+    /// Expand logical metadata through the existing rank/packed-block layout.
+    pub fn from_metadata(
         metadata: ts_scheduler::StoragePrefixPlanView,
         key_prefix: &str,
         layouts: &[HostLayout],
@@ -169,6 +170,327 @@ impl PrefixPlan {
     }
 }
 
+/// One linear object inventory and the native matcher's interpretation of hits.
+pub struct LookupPlan {
+    /// Physical objects in logical prefix order, possibly shared across ranks.
+    pub objects: Vec<Object>,
+    /// Resolve available physical keys and already supplied hot pages into one prefix.
+    pub resolve: Arc<
+        dyn Fn(
+                &HashSet<String>,
+                &[ts_scheduler::PeerPageSlotView],
+            ) -> Result<Option<PrefixPlan>, Error>
+            + Send
+            + Sync,
+    >,
+}
+impl From<Vec<PrefixPlan>> for LookupPlan {
+    fn from(candidates: Vec<PrefixPlan>) -> Self {
+        Self {
+            objects: candidates.iter().flat_map(|p| p.objects.clone()).collect(),
+            resolve: Arc::new(move |hits, reused| {
+                Ok(candidates
+                    .iter()
+                    .find(|p| {
+                        p.objects.iter().all(|o| {
+                            hits.contains(&o.key)
+                                || (o.slot >= 0
+                                    && reused
+                                        .iter()
+                                        .any(|p| p.group_id == o.group_id && p.slot == o.slot))
+                        })
+                    })
+                    .cloned())
+            }),
+        }
+    }
+}
+
+/// Query each physical key once, in bounded RPC batches. Failed object rows are
+/// unavailable facts; only the native matcher decides whether a prefix resumes.
+pub fn query_inventory<B: Backend>(
+    backend: &B,
+    plan: LookupPlan,
+    reused: &[ts_scheduler::PeerPageSlotView],
+    limits: Limits,
+    deadline: std::time::Instant,
+) -> Result<Option<Hit>, Error> {
+    if limits.max_query_keys == 0 || limits.max_query_keys > 1024 {
+        return Err(Error("invalid query batch size".into()));
+    }
+    let is_reused = |o: &Object| {
+        o.slot >= 0
+            && reused
+                .iter()
+                .any(|p| p.group_id == o.group_id && p.slot == o.slot)
+    };
+    let mut keys = Vec::new();
+    let mut sizes = HashMap::new();
+    for object in &plan.objects {
+        if is_reused(object) {
+            continue;
+        }
+        if let Some(bytes) = sizes.insert(object.key.clone(), object.bytes) {
+            if bytes != object.bytes {
+                return Err(Error("conflicting object sizes".into()));
+            }
+        } else {
+            keys.push(object.key.clone());
+        }
+    }
+    let mut locations = HashMap::new();
+    let mut checked = HashSet::new();
+    let mut selected = None;
+    for batch in keys.chunks(limits.max_query_keys) {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        let rows = backend.query(batch)?;
+        if rows.len() != batch.len() {
+            return Err(Error("query result shape mismatch".into()));
+        }
+        for (key, row) in batch.iter().zip(rows) {
+            if let Some(replica) = row
+                .into_iter()
+                .filter(|r| r.bytes == sizes[key] && !r.endpoint.is_empty())
+                .min_by(|a, b| a.endpoint.cmp(&b.endpoint))
+            {
+                locations.insert(key.clone(), replica);
+            }
+        }
+        checked.extend(batch.iter().cloned());
+        let available = locations.keys().cloned().collect();
+        selected = (plan.resolve)(&available, reused)?;
+        let potential: HashSet<String> = sizes
+            .keys()
+            .filter(|key| !checked.contains(*key) || locations.contains_key(*key))
+            .cloned()
+            .collect();
+        let possible = (plan.resolve)(&potential, reused)?;
+        if possible.as_ref().map_or(0, |p| p.num_tokens)
+            <= selected.as_ref().map_or(0, |p| p.num_tokens)
+        {
+            break;
+        }
+    }
+    let Some(mut selected) = selected else {
+        return Ok(None);
+    };
+    selected.objects.retain(|o| !is_reused(o));
+    let mut unique = BTreeMap::new();
+    for object in &selected.objects {
+        let Some(replica) = locations.get(&object.key) else {
+            return Err(Error("matched dependency absent from query results".into()));
+        };
+        unique.insert(object.key.clone(), replica.clone());
+    }
+    let bytes = unique
+        .values()
+        .try_fold(0u64, |n, r| n.checked_add(r.bytes))
+        .ok_or_else(|| Error("prefix byte count overflow".into()))?;
+    if unique.is_empty() || bytes > limits.max_prepare_bytes {
+        return Ok(None);
+    }
+    Ok(Some(Hit {
+        plan: selected,
+        unique: unique.into_iter().collect(),
+        bytes,
+    }))
+}
+
+/// Immutable layout context shared by metadata queries and CPU integration tests.
+pub struct LookupContext {
+    /// Scheduler metadata; never held during backend calls.
+    pub scheduler: Arc<parking_lot::Mutex<Scheduler>>,
+    /// Reader member layouts.
+    pub layouts: Vec<HostLayout>,
+    /// Registered field/ownership contract for cross-layout reads.
+    pub registered: Option<Arc<super::registered::Replica>>,
+    /// Bounded address-free source layout catalog.
+    pub catalog: Option<super::catalog::Catalog>,
+    /// Shared prefix hash granularity.
+    pub grain: i32,
+    /// Maximum logical restoration boundary.
+    pub max_restore: i32,
+    /// Backend batch and source limits.
+    pub limits: Limits,
+}
+impl LookupContext {
+    /// Build one ordered inventory and use the native recovery matcher on results.
+    pub fn plan(
+        &self,
+        prompt: &super::wire::Prompt,
+        weight_version: &str,
+        prefix: &str,
+    ) -> Result<LookupPlan, Error> {
+        let scheduler = &self.scheduler;
+        let layouts = &self.layouts;
+        let registered = &self.registered;
+        let members = layouts.len();
+        let grain = self.grain;
+        let max_restore = self.max_restore;
+        let limits = self.limits;
+        let stored = self
+            .catalog
+            .as_ref()
+            .map(|c| c.snapshot())
+            .unwrap_or_default();
+        let boundary = prompt.max_tokens.min(max_restore) / grain * grain;
+        if boundary <= 0 {
+            return Ok(Vec::<PrefixPlan>::new().into());
+        }
+        let metadata = scheduler
+            .lock()
+            .storage_query_objects_from_hashes(&prompt.tokens, &prompt.prefix_hashes, boundary)
+            .map_err(|e| Error(e.to_string()))?;
+        let inventory_limit = 1_048_576;
+        let mut variants = Vec::new();
+        if let Some(plan) =
+            PrefixPlan::from_metadata(metadata.clone(), &prefix, &layouts, inventory_limit)?
+        {
+            variants.push(plan);
+        }
+        if let Some(target) = &registered {
+            for layout in &stored {
+                match layout.plan(&metadata, target, weight_version, inventory_limit) {
+                    Ok(Some(plan)) => variants.push(plan),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(%error, "incompatible persistent source layout")
+                    }
+                }
+            }
+        }
+        // Group all target ranks of one logical key before querying the next.
+        // This also preserves the physical field routes for cross-layout reads.
+        let mut choices: HashMap<(u32, String, i32), Vec<Vec<Object>>> = HashMap::new();
+        let mut ordered = Vec::new();
+        for plan in variants {
+            if metadata.objects.is_empty() {
+                continue;
+            }
+            let mut per_key: HashMap<(u32, String, i32), Vec<Object>> = HashMap::new();
+            for (index, object) in plan.objects.into_iter().enumerate() {
+                let logical = &metadata.objects[index % metadata.objects.len()].key;
+                per_key
+                    .entry((
+                        logical.group_id,
+                        logical.content_hash.clone(),
+                        logical.page_offset,
+                    ))
+                    .or_default()
+                    .push(object);
+            }
+            for object in &metadata.objects {
+                let key = (
+                    object.key.group_id,
+                    object.key.content_hash.clone(),
+                    object.key.page_offset,
+                );
+                if let Some(objects) = per_key.remove(&key) {
+                    choices.entry(key).or_default().push(objects);
+                }
+            }
+        }
+        for logical in &metadata.objects {
+            let key = (
+                logical.key.group_id,
+                logical.key.content_hash.clone(),
+                logical.key.page_offset,
+            );
+            if let Some(variants) = choices.get(&key) {
+                for objects in variants {
+                    ordered.extend(objects.iter().cloned());
+                }
+            }
+        }
+        let prompt = prompt.clone();
+        let resolver = scheduler.clone();
+        Ok(LookupPlan {
+            objects: ordered,
+            resolve: Arc::new(move |available, reused| {
+                let variants = choices.values().next().map_or(0, Vec::len);
+                let mut best: Option<PrefixPlan> = None;
+                // A persistent checkpoint must be complete in one source layout.
+                // Hot Peer pages are the explicitly composed, independent prefix.
+                for variant in 0..variants {
+                    let mut chosen = HashMap::new();
+                    let mut hits = Vec::new();
+                    let mut costs = Vec::new();
+                    for (logical, alternatives) in &choices {
+                        let Some(objects) = alternatives.get(variant) else {
+                            continue;
+                        };
+                        // The native hot-prefix page list contains KV only, never State.
+                        let reused = |o: &Object| {
+                            reused
+                                .iter()
+                                .any(|p| p.group_id == o.group_id && p.slot == o.slot)
+                        };
+                        if objects
+                            .iter()
+                            .all(|o| available.contains(&o.key) || reused(o))
+                        {
+                            let mut physical = HashMap::new();
+                            for object in objects {
+                                if !reused(object) {
+                                    physical.insert(&object.key, object.bytes);
+                                }
+                            }
+                            costs.push(
+                                physical
+                                    .values()
+                                    .try_fold(0u64, |n, &size| n.checked_add(size))
+                                    .ok_or_else(|| Error("source cost overflow".into()))?,
+                            );
+                            chosen.insert(logical.clone(), objects);
+                            hits.push(ts_scheduler::StorageKeyView {
+                                group_id: logical.0,
+                                content_hash: logical.1.clone(),
+                                page_offset: logical.2,
+                            });
+                        }
+                    }
+                    let matched = resolver
+                        .lock()
+                        .resumable_storage_objects_with_budget(
+                            &prompt.tokens,
+                            &prompt.prefix_hashes,
+                            boundary,
+                            &hits,
+                            &costs,
+                            limits.max_prepare_bytes,
+                        )
+                        .map_err(|e| Error(e.to_string()))?;
+                    if matched.max_tokens <= best.as_ref().map_or(0, |p| p.num_tokens) {
+                        continue;
+                    }
+                    let mut objects = Vec::new();
+                    for dependency in matched.objects {
+                        let key = (
+                            dependency.key.group_id,
+                            dependency.key.content_hash,
+                            dependency.key.page_offset,
+                        );
+                        let Some(sources) = chosen.get(&key) else {
+                            return Err(Error(
+                                "native match requires an unavailable dependency".into(),
+                            ));
+                        };
+                        objects.extend(sources.iter().cloned());
+                    }
+                    best = Some(PrefixPlan {
+                        num_tokens: matched.max_tokens,
+                        members,
+                        objects,
+                    });
+                }
+                Ok(best)
+            }),
+        })
+    }
+}
+
 /// Backend source ownership before the read. Dropping this releases unused
 /// staging; implementations must not expose addresses before `begin_read`.
 pub trait PreparedSource: Send {
@@ -203,6 +525,8 @@ impl ReadingSource for offload::ReadingLease {
 
 /// Only the storage network is abstracted; planning and lifetime logic are shared.
 pub trait Backend: Send + Sync {
+    /// Observe optional native metadata stages without exposing scheduler state.
+    fn observe_queries(&self, _observer: Option<offload::QueryObserver>) {}
     /// Prepared source ownership.
     type Prepared: PreparedSource;
     /// Complete SSD replicas, in input key order. Empty rows are misses.
@@ -230,6 +554,9 @@ pub struct Mooncake {
 }
 
 impl Backend for Mooncake {
+    fn observe_queries(&self, observer: Option<offload::QueryObserver>) {
+        self.client.set_query_observer(observer);
+    }
     type Prepared = offload::PreparedLease;
     fn query(&self, keys: &[String]) -> Result<Vec<Vec<Replica>>, Error> {
         self.client
@@ -736,6 +1063,7 @@ mod tests {
     // the same scatter planner used for native reads, using a real CPU arena.
     #[derive(Default)]
     struct State {
+        queries: usize,
         next: u64,
         live: HashSet<u64>,
         calls: usize,
@@ -784,6 +1112,7 @@ mod tests {
     impl Backend for Store {
         type Prepared = Prepared;
         fn query(&self, keys: &[String]) -> Result<Vec<Vec<Replica>>, Error> {
+            self.state.lock().unwrap().queries += 1;
             Ok(keys
                 .iter()
                 .map(|key| {
@@ -889,6 +1218,58 @@ mod tests {
     fn prepared(store: &Store, budget: &SourceBudget, members: usize) -> PreparedPrefix<Prepared> {
         let hit = query(store, &[plan(members)], LIMITS).unwrap().unwrap();
         prepare(store, hit, LIMITS, budget).unwrap().unwrap()
+    }
+
+    #[test]
+    fn inventory_stops_after_checked_dependencies_rule_out_the_suffix() {
+        let backend = store();
+        let mut candidate = plan(1);
+        candidate.objects[0].key = "missing-first-kv".into();
+        for slot in 2..32 {
+            candidate.objects.push(Object {
+                key: format!("later-{slot}"),
+                rank: 0,
+                group_id: 0,
+                slot,
+                bytes: 16,
+                fragments: vec![],
+            });
+        }
+        let limits = Limits {
+            max_query_keys: 2,
+            ..LIMITS
+        };
+        let result = query_inventory(
+            &backend,
+            vec![candidate].into(),
+            &[],
+            limits,
+            std::time::Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert_eq!(backend.state.lock().unwrap().queries, 1);
+    }
+
+    #[test]
+    fn inventory_batches_unique_physical_keys_without_losing_rank_coverage() {
+        let backend = store();
+        let limits = Limits {
+            max_query_keys: 1,
+            ..LIMITS
+        };
+        let hit = query_inventory(
+            &backend,
+            vec![plan(2)].into(),
+            &[],
+            limits,
+            std::time::Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit.num_tokens(), 128);
+        assert_eq!(hit.bytes(), 32);
+        assert_eq!(backend.state.lock().unwrap().queries, 2);
     }
 
     #[test]

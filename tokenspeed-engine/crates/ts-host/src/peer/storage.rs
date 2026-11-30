@@ -23,7 +23,7 @@
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 use serde_json::Value;
-use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 use ts_control::peer::{storage as source, storage_servicer, wire::Stamp, PeerSettings};
 use ts_scheduler::Scheduler;
 
@@ -131,6 +131,15 @@ impl Settings {
                 )
                 .map_err(|error| source::Error(error.to_string()))
         });
+        let context = source::LookupContext {
+            scheduler,
+            layouts,
+            registered,
+            catalog,
+            grain,
+            max_restore,
+            limits,
+        };
         let planner: storage_servicer::Planner = Arc::new(move |prompt, weight_version| {
             let prefix = ts_l3::keys::key_prefix(
                 &namespace.deployment_id,
@@ -141,65 +150,9 @@ impl Settings {
                     ""
                 },
             );
-            let stored = catalog.as_ref().map(|c| c.snapshot()).unwrap_or_default();
-            let scheduler = scheduler.lock();
-            let mut boundary = prompt.max_tokens.min(max_restore) / grain * grain;
-            let mut candidates = Vec::new();
-            let mut keys = HashSet::new();
-            for _ in 0..limits.max_candidates {
-                if boundary <= 0 || candidates.len() >= limits.max_candidates {
-                    break;
-                }
-                let mut variants = Vec::new();
-                if let Some(plan) = source::PrefixPlan::from_prompt(
-                    &scheduler,
-                    prompt,
-                    boundary,
-                    &prefix,
-                    &layouts,
-                    limits.max_query_keys,
-                )? {
-                    variants.push(plan);
-                }
-                if let Some(target) = &registered {
-                    let metadata = scheduler
-                        .storage_prefix_plan_from_hashes(
-                            &prompt.tokens,
-                            &prompt.prefix_hashes,
-                            boundary,
-                            limits.max_query_keys,
-                        )
-                        .map_err(|e| source::Error(e.to_string()))?;
-                    for layout in &stored {
-                        match layout.plan(&metadata, target, weight_version, limits.max_query_keys)
-                        {
-                            Ok(Some(plan)) => variants.push(plan),
-                            Ok(None) => {}
-                            Err(error) => {
-                                tracing::debug!(%error,"incompatible persistent source layout")
-                            }
-                        }
-                    }
-                }
-                for plan in variants {
-                    if candidates.len() >= limits.max_candidates {
-                        break;
-                    }
-                    let extra: HashSet<_> = plan
-                        .objects
-                        .iter()
-                        .map(|o| o.key.clone())
-                        .filter(|k| !keys.contains(k))
-                        .collect();
-                    if keys.len() + extra.len() <= limits.max_query_keys {
-                        keys.extend(extra);
-                        candidates.push(plan);
-                    }
-                }
-                boundary -= grain;
-            }
-            Ok(candidates)
+            context.plan(prompt, weight_version, &prefix)
         });
+
         let name = format!("l3@{}", peer.name);
         let settings = storage_servicer::Settings {
             stamp: Stamp {
@@ -211,6 +164,8 @@ impl Settings {
             members,
             limits,
             max_records: number("max_records")? as usize,
+            query_workers: number("query_workers")? as usize,
+            query_timeout: Duration::from_millis(number("query_timeout_ms")?),
             min_extra_tokens: i32::try_from(number("min_fetch_tokens")?)
                 .map_err(|e| e.to_string())?,
             record_lifetime: Duration::from_millis(number("record_lifetime_ms")?),

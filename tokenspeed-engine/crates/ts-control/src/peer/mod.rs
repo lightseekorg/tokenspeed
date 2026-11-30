@@ -582,6 +582,8 @@ struct Protocol {
     read_metrics: Option<Arc<ts_metrics::PeerMetrics>>,
     // Only the endpoint owner measures logical attempts.
     lookup_times: HashMap<u64, (String, Instant, i64)>,
+    // L3 completion ownership is independent of optional metrics and Peer driver mode.
+    pending_storage_lookups: HashMap<u64, (String, PeerLeaseView, i64)>,
     decisions: Vec<(String, &'static str)>,
     /// Reads that could not be placed, to report as failed.
     unplaced: Vec<(String, ReadOutcome)>,
@@ -638,6 +640,7 @@ impl Protocol {
             metrics: None,
             read_metrics: None,
             lookup_times: HashMap::new(),
+            pending_storage_lookups: HashMap::new(),
             decisions: Vec::new(),
             reads: Arc::new(Mutex::new(Reads::start(
                 transfers.reader,
@@ -706,6 +709,15 @@ impl Protocol {
 
     /// Drop an unanswered lookup when its owning request terminates.
     pub fn end_lookup(&mut self, rid: &str, outcome: &str) {
+        self.pending_storage_lookups.retain(|_, (owner, lease, _)| {
+            if owner != rid {
+                return true;
+            }
+            if let Some(storage) = &self.storage_source {
+                storage.cancel_lookup(lease);
+            }
+            false
+        });
         if let Some(metrics) = &self.metrics {
             self.lookup_times.retain(|_, (owner, start, _)| {
                 if owner != rid {
@@ -736,8 +748,10 @@ impl Protocol {
             report.replies = endpoint.replies.lock().drain(..).map(|(_, r)| r).collect();
         }
         if let Some(storage) = &self.storage_source {
+            storage.set_metrics(self.metrics.clone());
             report.replies.extend(storage.poll());
         }
+        report.changes.append(&mut self.self_lookup_answers);
         report.encode()
     }
 
@@ -757,11 +771,41 @@ impl Protocol {
         let now_us = first.now_us;
         self.asked.retain(|_, deadline_us| now_us < *deadline_us);
         let mut events = first.changes.clone();
-        events.append(&mut self.self_lookup_answers);
+        for event in &events {
+            if event.kind == PeerEventKind::LookupAnswered {
+                if self
+                    .pending_storage_lookups
+                    .remove(&event.lease.id)
+                    .is_some()
+                {
+                    if let Some((rid, start, _)) = self.lookup_times.remove(&event.lease.id) {
+                        self.decisions.push((rid, "lookup_miss"));
+                        if let Some(metrics) = &self.metrics {
+                            metrics.stage("lookup", "miss", start.elapsed().as_secs_f64());
+                        }
+                    }
+                }
+            }
+        }
         let mut actions = Vec::new();
         for reply in &first.replies {
             self.take_reply(reply, now_us, &mut events, &mut actions);
         }
+        self.pending_storage_lookups
+            .retain(|_, (_, lease, deadline)| {
+                if now_us < *deadline {
+                    return true;
+                }
+                if let Some(storage) = &self.storage_source {
+                    storage.cancel_lookup(lease);
+                }
+                events.push(PeerEventView {
+                    kind: PeerEventKind::LookupAnswered,
+                    lease: lease.clone(),
+                    ..empty_event()
+                });
+                false
+            });
         if let Some(metrics) = &self.metrics {
             self.lookup_times.retain(|_, (rid, start, deadline)| {
                 if now_us < *deadline {
@@ -901,6 +945,16 @@ impl Protocol {
                 });
                 continue;
             }
+            if lookup.holder.starts_with("l3@") {
+                self.pending_storage_lookups.insert(
+                    lookup.lease.id,
+                    (
+                        lookup.request_id.clone(),
+                        lookup.lease.clone(),
+                        lookup.deadline_us,
+                    ),
+                );
+            }
             if let Some(endpoint) = &self.endpoint {
                 if self.metrics.is_some() {
                     self.lookup_times.insert(
@@ -919,7 +973,7 @@ impl Protocol {
                     .filter(|s| s.name() == lookup.holder)
                 {
                     storage
-                        .lookup(lookup.lease, prompt, lookup.reused_pages)
+                        .lookup(lookup.lease.clone(), prompt, lookup.reused_pages)
                         .map_err(|e| e.to_string())
                 } else {
                     endpoint
@@ -927,14 +981,22 @@ impl Protocol {
                         .request(
                             &lookup.holder,
                             &Request::Lookup {
-                                lease: lookup.lease,
+                                lease: lookup.lease.clone(),
                                 prompt,
                             },
                         )
                         .map_err(|e| e.to_string())
                 };
                 if let Err(error) = result {
-                    // The lookup's wait ends at its deadline.
+                    // No query was accepted, so no I/O retirement is needed.
+                    // Publish through the leader's report for identical rank decisions.
+                    if lookup.holder.starts_with("l3@") {
+                        self.self_lookup_answers.push(PeerEventView {
+                            kind: PeerEventKind::LookupAnswered,
+                            lease: lookup.lease,
+                            ..empty_event()
+                        });
+                    }
                     tracing::warn!(holder = lookup.holder, %error, "peer lookup not sent");
                 }
             }
@@ -1110,6 +1172,14 @@ impl Protocol {
                 let trusted = self.trust(stamp);
                 match answer.kind {
                     PeerAnswerKind::Lookup => {
+                        if stamp.name.starts_with("l3@")
+                            && self
+                                .pending_storage_lookups
+                                .remove(&answer.lease.id)
+                                .is_none()
+                        {
+                            return; // A late answer cannot reopen a finished lookup.
+                        }
                         let valid_peer = stamp.identity == self.identity && !self_reply;
                         if self_reply {
                             tracing::warn!(

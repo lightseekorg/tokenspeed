@@ -273,6 +273,7 @@ def test_content_identity_remains_the_default_and_release_ids_are_explicit(
             ext_yaml=None,
         )
 
+    monkeypatch.delenv("TOKENSPEED_SKIP_CHECKPOINT_HASH", raising=False)
     monkeypatch.delenv("TOKENSPEED_CHECKPOINT_IDENTITY_MODE", raising=False)
     default = identify()
     monkeypatch.setenv("TOKENSPEED_CHECKPOINT_IDENTITY_MODE", "content")
@@ -290,3 +291,14 @@ def test_content_identity_remains_the_default_and_release_ids_are_explicit(
     monkeypatch.setenv("TOKENSPEED_CHECKPOINT_RELEASES", "{}")
     with pytest.raises(KeyError):
         identify()
+
+
+def test_direct_query_workers_default_to_two_and_can_be_overridden():
+    assert json.loads(resolve({}, settings()).config)["query_workers"] == 2
+    assert (
+        json.loads(resolve({"query_workers": 4}, settings()).config)["query_workers"]
+        == 4
+    )
+    for value in [0, -1, 129, True, "2"]:
+        with pytest.raises(ValueError):
+            resolve({"query_workers": value}, settings())

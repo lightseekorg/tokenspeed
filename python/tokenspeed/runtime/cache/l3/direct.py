@@ -70,6 +70,7 @@ class DirectSourceSettings:
             "tenant": store.tenant_id,
             "rpc_timeout_ms": 2000,
             "query_timeout_ms": 500,
+            "query_workers": 2,
             "record_lifetime_ms": 15000,
             "max_query_keys": 1024,
             "max_candidates": 8,
@@ -92,6 +93,7 @@ class DirectSourceSettings:
         strings = {"library", "master", "tenant"}
         numbers = {
             "query_timeout_ms",
+            "query_workers",
             "min_fetch_tokens",
             "rpc_timeout_ms",
             "max_query_keys",
@@ -118,6 +120,8 @@ class DirectSourceSettings:
         for name in numbers:
             if type(values[name]) is not int or not 0 < values[name] <= 2**63 - 1:
                 raise ValueError(f"Direct L3 {name} must be a positive int64")
+        if values["query_workers"] > 128:
+            raise ValueError("Direct L3 query_workers cannot exceed 128")
         if values["max_query_keys"] > 1024 or values["rpc_timeout_ms"] > 10000:
             raise ValueError("Direct L3 exceeds native RPC key/timeout limits")
         if values["max_source_batch_bytes"] > 2**31:

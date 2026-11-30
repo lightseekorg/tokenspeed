@@ -305,6 +305,19 @@ fn put_outcome(exists: Vec<bool>, missing: &[usize], results: &[i32]) -> IoResul
     }
 }
 
+fn put_outcome_with_retirement(
+    exists: Vec<bool>,
+    missing: &[usize],
+    results: &[i32],
+    retired: Option<&[u8]>,
+) -> IoResult {
+    let mut outcome = put_outcome(exists, missing, results);
+    if let Some(proof) = retired {
+        outcome.retired = proof.len() == results.len() && proof.iter().all(|&value| value == 1);
+    }
+    outcome
+}
+
 /// The objects of the namespace `prefix`, as the store's regular expression.
 fn namespace_pattern(prefix: &str) -> String {
     format!("^{}.*", regex_escape(prefix))
@@ -437,9 +450,14 @@ impl Store for MooncakeStore {
         claim.native_started();
         let results = self
             .client
-            .batch_put_from(&put_keys, &addrs, &sizes)
+            .batch_put_from_with_retirement(&put_keys, &addrs, &sizes)
             .map_err(failed)?;
-        let result = put_outcome(exists, &missing, &results);
+        let result = put_outcome_with_retirement(
+            exists,
+            &missing,
+            &results.results,
+            results.retired.as_deref(),
+        );
         claim.native_finished(result.retired);
         Ok(result)
     }
@@ -545,6 +563,22 @@ mod tests {
         drop(next);
         drop(second);
         assert!(registry.keys.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn native_put_retirement_distinguishes_rejected_start_from_unknown_io() {
+        for code in [-703, RPC_FAIL, RPC_TIMEOUT] {
+            let rejected = put_outcome_with_retirement(vec![false], &[0], &[code], Some(&[1]));
+            assert!(rejected.retired);
+            assert_eq!(rejected.success, [false]);
+            assert!(!put_outcome_with_retirement(vec![false], &[0], &[code], Some(&[0])).retired);
+        }
+        assert!(
+            !put_outcome_with_retirement(vec![false], &[0], &[0], Some(&[0])).retired,
+            "explicit native uncertainty overrides legacy assumptions"
+        );
+        assert!(!put_outcome_with_retirement(vec![false], &[0], &[-703], None).retired);
+        assert!(!put_outcome_with_retirement(vec![false], &[0], &[-703], Some(&[])).retired);
     }
 
     #[test]

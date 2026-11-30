@@ -260,6 +260,14 @@ public:
     StoragePrefixPlan GetStoragePrefixPlanFromHashes(std::span<const std::int32_t> tokens,
                                                      std::span<const std::string> hashes,
                                                      std::int32_t max_prefix_tokens, std::size_t max_keys) const;
+    StoragePrefixPlan GetStorageQueryObjectsFromHashes(std::span<const std::int32_t> tokens,
+                                                       std::span<const std::string> hashes,
+                                                       std::int32_t max_tokens) const;
+    StoragePrefixPlan GetResumableStorageObjectsFromHashes(std::span<const std::int32_t> tokens,
+                                                           std::span<const std::string> hashes, std::int32_t max_tokens,
+                                                           std::span<const CacheKey> hits,
+                                                           std::span<const std::uint64_t> sizes,
+                                                           std::uint64_t max_bytes) const;
     struct SharedPrefixPublication {
         std::string status;
         std::int32_t confirmed_prefix_tokens{0};

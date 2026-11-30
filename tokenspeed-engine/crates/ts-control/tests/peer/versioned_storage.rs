@@ -102,6 +102,7 @@ impl Group {
             .map(|(rank, g)| {
                 Member {
                     geometry: g.clone(),
+                    disk_bounds: Vec::new(),
                     bounds: vec![(1 + (LOCAL_PAGES - 1) * width as u64) as i64],
                     regions: vec![(g.device[0].address, LOCAL_PAGES * PAGE_BYTES)],
                 }
@@ -132,7 +133,7 @@ impl Group {
                     },
                 )
                 .unwrap();
-                peer.enable_versioned(layout.clone(), name.clone(), 1, channel.take(), 0);
+                peer.enable_versioned(layout.clone(), name.clone(), 1, channel.take(), 0).unwrap();
                 Node { peer, scheduler }
             })
             .collect();
@@ -355,10 +356,12 @@ fn check_landing(hot: bool, missing: bool, fail_storage: bool, cross_layout: boo
                 max_source_batches: 1,
             },
             max_records: 8,
+                    query_workers: 2,
+                    query_timeout: Duration::from_secs(2),
             min_extra_tokens: GRAIN,
             record_lifetime: Duration::from_secs(10),
         },
-        Arc::new(move |_, _| Ok(vec![candidate.clone()])),
+        Arc::new(move |_, _| Ok(vec![candidate.clone()].into())),
         Arc::new(move |p| {
             local
                 .lock()
@@ -504,4 +507,30 @@ fn versioned_reader_restores_decode_namespace_without_hot_data() {
 #[test]
 fn versioned_reader_combines_hot_peer_with_decode_storage_namespace() {
     check_landing(true, false, false, true);
+}
+
+#[test]
+fn versioned_reader_exits_an_unanswered_l3_lookup_without_metrics() {
+    let arena = Arena::new(1_000_000);
+    let mut reader = Group::new(8, TARGET, true, Arc::new(arena));
+    // No source service is attached: the L3 lookup cannot produce an answer.
+    // The native async Peer mode still must finish this metadata-only wait.
+    reader.submit("unanswered", (1..=2 * GRAIN + 1).collect(), "");
+    let until = Instant::now() + Duration::from_secs(4);
+    let mut rows = Vec::new();
+    while rows.is_empty() && Instant::now() < until {
+        rows = reader.round(true).0;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(rows, vec![("unanswered".into(), 0)]);
+    for node in &reader.nodes {
+        assert_eq!(node.scheduler.lock().peer_stats().looking_requests, 0);
+    }
+    for node in &reader.nodes {
+        node.scheduler.lock().advance(&[
+            event(ForwardEventKind::ExtendResult, "unanswered", vec![7]),
+            event(ForwardEventKind::Abort, "unanswered", vec![]),
+        ]).unwrap();
+    }
+    reader.round(true);
 }
