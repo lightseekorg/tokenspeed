@@ -1206,8 +1206,9 @@ def test_skinny_gemm_rounds_the_exact_product_once_past_one_row_tile(
 
 
 def test_skinny_gemm_rows_do_not_depend_on_the_row_tile(wide_skinny):
-    """A row has the same bits in the first or second row tile of a launch,
-    and in a launch of one tile: the K split and order never depend on M."""
+    """A row has the same bits in either row tile and in a one-tile launch.
+
+    The K split and its summation order never depend on M or the row tile."""
     a, weight = _skinny_problem(rows=skinny_module.SKINNY_MAX_M)
 
     def run(rows: torch.Tensor) -> torch.Tensor:
@@ -1238,8 +1239,9 @@ def test_skinny_gemm_writes_only_its_rows_past_one_row_tile(wide_skinny, m: int)
 
 
 def test_skinny_gemm_row_count_past_one_row_tile_does_not_recompile(wide_skinny):
-    """M and the row-tile count are runtime: 129-256 rows reuse the 128-row
-    tile's binary."""
+    """M and the row-tile count are runtime.
+
+    Rows 129-256 reuse the 128-row tile's binary."""
     a, weight = _skinny_problem(rows=skinny_module.SKINNY_MAX_M)
     _skinny(a[:129].contiguous(), weight)
     with assert_no_triton_compile(gluon_mm_a16w16_skinny_gfx950):
