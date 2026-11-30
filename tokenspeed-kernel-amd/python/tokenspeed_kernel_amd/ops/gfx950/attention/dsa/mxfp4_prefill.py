@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops.gfx950.attention._common import select_kv_splits
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
     _GFX950_COMPUTE_UNITS,
     _dsa_dense_mfma_reduce_kernel,
@@ -54,7 +55,6 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
     _load_selected,
     _value_output_layout,
 )
-from tokenspeed_kernel_amd.ops.gfx950.attention._common import select_kv_splits
 
 __all__ = ["launch_gluon_mxfp4_sparse_mla_prefill_gfx950"]
 
@@ -110,9 +110,9 @@ def _row_offset(slots, page_size, page_stride, ROW_BYTES: gl.constexpr):
     """Byte offset of cache slot ``slots`` within the cache view; 16-byte
     aligned (the launcher checks the page stride), which the 16-byte async
     copies need."""
-    offset = (slots // page_size).to(tl.int64) * page_stride + (
-        slots % page_size
-    ).to(tl.int64) * ROW_BYTES
+    offset = (slots // page_size).to(tl.int64) * page_stride + (slots % page_size).to(
+        tl.int64
+    ) * ROW_BYTES
     return gl.multiple_of(offset, [16])
 
 
@@ -296,7 +296,9 @@ def _mxfp4_sparse_prefill_kernel(
     smem_codes = gl.allocate_shared_memory(
         gl.uint8, [CODE_BYTES, TILE_K], layout=sh_codes
     )
-    smem_scales = gl.allocate_shared_memory(gl.uint8, [GROUPS, TILE_K], layout=sh_scales)
+    smem_scales = gl.allocate_shared_memory(
+        gl.uint8, [GROUPS, TILE_K], layout=sh_scales
+    )
     smem_krope = gl.allocate_shared_memory(
         gl.bfloat16, [D_ROPE, TILE_K], layout=sh_krope
     )
@@ -334,8 +336,12 @@ def _mxfp4_sparse_prefill_kernel(
         valid_r = live & ((tile * TILE_K + local_offs_krope) < valid_len) & (idx_r >= 0)
         # Masked keys copy in as zero bytes (buffer loads' out-of-bounds
         # value): zero scores the softmax drops and zero values.
-        row_c = _row_offset(gl.where(valid_c, idx_c, 0), page_size, page_stride, ROW_BYTES)
-        row_s = _row_offset(gl.where(valid_s, idx_s, 0), page_size, page_stride, ROW_BYTES)
+        row_c = _row_offset(
+            gl.where(valid_c, idx_c, 0), page_size, page_stride, ROW_BYTES
+        )
+        row_s = _row_offset(
+            gl.where(valid_s, idx_s, 0), page_size, page_stride, ROW_BYTES
+        )
         # The BF16 view's element offset; page strides are even.
         row_r = (
             _row_offset(gl.where(valid_r, idx_r, 0), page_size, page_stride, ROW_BYTES)
@@ -402,14 +408,10 @@ def _mxfp4_sparse_prefill_kernel(
                 .permute([1, 0])
                 .load(blk_group_scale)
             )
-            values = gl.amd.cdna4.scaled_upcast(
-                packed, group_exp, gl.bfloat16, axis=1
-            )
+            values = gl.amd.cdna4.scaled_upcast(packed, group_exp, gl.bfloat16, axis=1)
             value_t.store(gl.convert_layout(values, blk_decoded, assert_trivial=True))
             value_tile = gl.zeros([BLOCK_H, PHASE], dtype=gl.float32, layout=mfma_acc)
-            value_tile = gl.amd.cdna4.mfma(
-                probs_dot, value_t.load(dot_v_b), value_tile
-            )
+            value_tile = gl.amd.cdna4.mfma(probs_dot, value_t.load(dot_v_b), value_tile)
             value_tile = gl.convert_layout(
                 value_tile, blk_out_phase, assert_trivial=True
             )
@@ -589,9 +591,7 @@ def launch_gluon_mxfp4_sparse_mla_prefill_gfx950(
         stride_o_t, stride_o_h, stride_o_s = stage_out.stride()[:3]
         stride_lse_t, stride_lse_h, stride_lse_s = partial_lse.stride()
 
-    _mxfp4_sparse_prefill_kernel[
-        (tokens, triton.cdiv(heads, _BLOCK_H), num_kv_splits)
-    ](
+    _mxfp4_sparse_prefill_kernel[(tokens, triton.cdiv(heads, _BLOCK_H), num_kv_splits)](
         q,
         q_fp8,
         q_scale,

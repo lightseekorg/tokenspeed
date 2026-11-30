@@ -66,6 +66,7 @@ from tokenspeed_kernel.platform import current_platform
 __all__ = [
     "MXFP4_QK_FORMATS",
     "mxfp4_sparse_mla_attention",
+    "mxfp4_sparse_mla_decode",
     "mxfp4_sparse_mla_prefill",
 ]
 
@@ -345,7 +346,8 @@ def mxfp4_sparse_mla_attention(
     return out
 
 
-def mxfp4_sparse_mla_prefill(
+def _mxfp4_sparse_mla_gluon(
+    launch,
     q: torch.Tensor,
     kv_cache: torch.Tensor,
     topk_slots: torch.Tensor,
@@ -353,25 +355,8 @@ def mxfp4_sparse_mla_prefill(
     *,
     kv_lora_rank: int,
     softmax_scale: float,
-    out: torch.Tensor | None = None,
+    out: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Sparse MLA prefill over MXFP4 latent rows on gfx950's Gluon kernel.
-
-    The arithmetic of ``mxfp4_sparse_mla_attention(qk_format="mxfp8")`` --
-    MXFP8 query times the MXFP4 codes on the block-scaled MFMA, BF16 RoPE,
-    BF16 ``p . v`` on the exactly decoded values -- scheduled for prefill
-    rows (``launch_gluon_mxfp4_sparse_mla_prefill_gfx950``). It serves the
-    DeepSeek/Kimi MLA geometry only: a BF16 query of 512 latent and 64 RoPE
-    channels and dense cache rows; anything else raises.
-
-    Args and return value as ``mxfp4_sparse_mla_attention``'s.
-    """
-    if not current_platform().is_cdna4:
-        raise RuntimeError("the MXFP4 sparse MLA prefill kernel runs on gfx950")
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_prefill import (
-        launch_gluon_mxfp4_sparse_mla_prefill_gfx950,
-    )
-
     if q.dim() != 3:
         raise ValueError(f"q must be [tokens, heads, rank + rope], got {q.shape}")
     tokens, num_heads, head_dim = q.shape
@@ -402,7 +387,7 @@ def mxfp4_sparse_mla_prefill(
         if direct
         else torch.empty(shape, dtype=q.dtype, device=q.device)
     )
-    launch_gluon_mxfp4_sparse_mla_prefill_gfx950(
+    launch(
         q,
         kv_cache,
         topk_slots,
@@ -418,3 +403,81 @@ def mxfp4_sparse_mla_prefill(
     if not direct:
         out.copy_(result.view(out.shape))
     return out
+
+
+def mxfp4_sparse_mla_prefill(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor | None,
+    *,
+    kv_lora_rank: int,
+    softmax_scale: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Sparse MLA prefill over MXFP4 latent rows on gfx950's Gluon kernel.
+
+    The arithmetic of ``mxfp4_sparse_mla_attention(qk_format="mxfp8")`` --
+    MXFP8 query times the MXFP4 codes on the block-scaled MFMA, BF16 RoPE,
+    BF16 ``p . v`` on the exactly decoded values -- scheduled for prefill
+    rows (``launch_gluon_mxfp4_sparse_mla_prefill_gfx950``). It serves the
+    DeepSeek/Kimi MLA geometry only: a BF16 query of 512 latent and 64 RoPE
+    channels and dense cache rows; anything else raises.
+
+    Args and return value as ``mxfp4_sparse_mla_attention``'s.
+    """
+    if not current_platform().is_cdna4:
+        raise RuntimeError("the MXFP4 sparse MLA prefill kernel runs on gfx950")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_prefill import (
+        launch_gluon_mxfp4_sparse_mla_prefill_gfx950,
+    )
+
+    return _mxfp4_sparse_mla_gluon(
+        launch_gluon_mxfp4_sparse_mla_prefill_gfx950,
+        q,
+        kv_cache,
+        topk_slots,
+        topk_lens,
+        kv_lora_rank=kv_lora_rank,
+        softmax_scale=softmax_scale,
+        out=out,
+    )
+
+
+def mxfp4_sparse_mla_decode(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor | None,
+    *,
+    kv_lora_rank: int,
+    softmax_scale: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Sparse MLA decode over MXFP4 latent rows on gfx950's Gluon kernel.
+
+    The prefill kernel's products for a few query rows
+    (``launch_gluon_mxfp4_sparse_mla_decode_gfx950``): the query is
+    quantized to MXFP8 inside the attention kernel, the next tile's rows are
+    copied into LDS while the current one computes, and the top-k range is
+    split across CTAs and merged. Same geometry contract as
+    ``mxfp4_sparse_mla_prefill``; anything else raises.
+
+    Args and return value as ``mxfp4_sparse_mla_attention``'s.
+    """
+    if not current_platform().is_cdna4:
+        raise RuntimeError("the MXFP4 sparse MLA decode kernel runs on gfx950")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_decode import (
+        launch_gluon_mxfp4_sparse_mla_decode_gfx950,
+    )
+
+    return _mxfp4_sparse_mla_gluon(
+        launch_gluon_mxfp4_sparse_mla_decode_gfx950,
+        q,
+        kv_cache,
+        topk_slots,
+        topk_lens,
+        kv_lora_rank=kv_lora_rank,
+        softmax_scale=softmax_scale,
+        out=out,
+    )

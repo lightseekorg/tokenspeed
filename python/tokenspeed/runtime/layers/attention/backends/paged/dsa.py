@@ -46,7 +46,7 @@ from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     trtllm_sparse_mla_query_heads,
 )
 from tokenspeed_kernel.ops.attention.dsa.mxfp4 import (
-    mxfp4_sparse_mla_attention,
+    mxfp4_sparse_mla_decode,
     mxfp4_sparse_mla_prefill,
 )
 from tokenspeed_kernel.ops.attention.mla import mla_project_value
@@ -406,8 +406,9 @@ class DSABackend(PagedAttentionBackend):
         self.kv_row_elements = dsa_kv_cache_row_elements(config)
         self.scaling = spec.scaling
         self.data_type = config.kv_cache_dtype
-        # MXFP4 latent rows (uint8): one Triton core attends them directly
-        # (``mxfp4_sparse_mla_attention``), outside the registry's cores.
+        # MXFP4 latent rows (uint8): gfx950's Gluon kernels attend them
+        # directly (``mxfp4_sparse_mla_prefill`` / ``_decode``), outside the
+        # registry's cores.
         self.kv_cache_mxfp4 = config.kv_cache_mxfp4
         self.q_data_type = config.dtype
         self.num_attention_heads = spec.num_attention_heads
@@ -814,7 +815,7 @@ class DSABackend(PagedAttentionBackend):
         weights against packed index-K pages of this leaf's page size,
         without a solution pin (``select_dsa_topk``); an mxfp4 plane's
         scorers take mxfp4 queries only. An MXFP4 latent cache selects no
-        core: its forward launches ``mxfp4_sparse_mla_attention``.
+        core: its forward launches ``mxfp4_sparse_mla_prefill`` / ``_decode``.
         """
         if self.kv_cache_mxfp4:
             return []
@@ -942,7 +943,7 @@ class DSABackend(PagedAttentionBackend):
                 logger.info(
                     "DSA sparse leaves (kv_cache=mxfp4): "
                     "dsa_prefill=mxfp4_sparse_mla_prefill (Gluon gfx950), "
-                    "dsa_decode=mxfp4_sparse_mla (Triton); both MXFP8 x MXFP4 "
+                    "dsa_decode=mxfp4_sparse_mla_decode (Gluon gfx950); both MXFP8 x MXFP4 "
                     "block-scaled QK, BF16 PV"
                 )
             return
@@ -2109,9 +2110,9 @@ class DSABackend(PagedAttentionBackend):
     ) -> torch.Tensor:
         """Sparse MLA of ``q_view`` over the MXFP4 latent rows ``kv_cache``
         at ``topk_slots``: the latent product on gfx950's block-scaled MFMA
-        (MXFP8 query, MXFP4 keys), the values decoded to BF16. Prefill rows
-        run the Gluon prefill kernel, decode rows the Triton kernel; both
-        compute the same products."""
+        (MXFP8 query, MXFP4 keys), the values decoded to BF16. Prefill and
+        decode rows run gfx950's Gluon prefill and decode kernels, the
+        products of the Triton ``mxfp4_sparse_mla_attention``."""
         if layer.logit_cap and layer.logit_cap > 0:
             raise RuntimeError("the MXFP4 latent cache's core has no logit cap")
         if prefill:
@@ -2123,14 +2124,13 @@ class DSABackend(PagedAttentionBackend):
                 kv_lora_rank=self.kv_lora_rank,
                 softmax_scale=layer.scaling,
             )
-        return mxfp4_sparse_mla_attention(
+        return mxfp4_sparse_mla_decode(
             q_view,
             kv_cache,
             topk_slots,
             topk_lens,
             kv_lora_rank=self.kv_lora_rank,
             softmax_scale=layer.scaling,
-            qk_format="mxfp8",
         )
 
     def forward_sparse_prefill(
