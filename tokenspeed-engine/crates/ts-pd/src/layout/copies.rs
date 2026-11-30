@@ -103,9 +103,13 @@ impl<'a> FieldRows<'a> {
     }
 }
 
-/// An address as a copy row's signed 64-bit value.
+/// An address as a copy row's 64-bit value. The row is int64 on the
+/// transfer library's C ABI, which reads it back as unsigned, so an address
+/// keeps its bits: some devices map memory at or above 2^63.
 fn signed(value: i128) -> Result<i64, LayoutError> {
-    i64::try_from(value).map_err(|_| LayoutError::new("a cache transfer address overflows int64"))
+    u64::try_from(value)
+        .map(|address| address as i64)
+        .map_err(|_| LayoutError::new("a cache transfer address overflows uint64"))
 }
 
 /// A span's unsigned 64-bit value.
@@ -422,4 +426,20 @@ fn strided_page_spans(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::signed;
+
+    #[test]
+    fn a_row_address_keeps_its_bits_above_2_pow_63() {
+        assert_eq!(signed(0x7f12_3456_7000).unwrap(), 0x7f12_3456_7000);
+        assert_eq!(signed(1 << 63).unwrap(), i64::MIN);
+        let device = 0xff00_0000_0012_3000_u64;
+        assert_eq!(signed(i128::from(device)).unwrap() as u64, device);
+        assert_eq!(signed(i128::from(u64::MAX)).unwrap(), -1);
+        assert!(signed(1 << 64).is_err());
+        assert!(signed(-1).is_err());
+    }
 }
