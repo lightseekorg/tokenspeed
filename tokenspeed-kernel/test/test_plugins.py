@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.metadata
 import io
 import sys
@@ -28,8 +29,10 @@ from contextlib import redirect_stderr, redirect_stdout
 from typing import Callable
 
 import pytest
+import tokenspeed_kernel
 import tokenspeed_kernel.plugins as plugins_mod
 import torch
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.plugins import (
     DISABLE_ENV_VAR,
@@ -616,6 +619,30 @@ class TestSelectionTie:
         )
         assert not caplog.records
 
+    def test_binding_new_winner_does_not_report_superseded_tie(
+        self, patch_entry_points, h100_platform, caplog
+    ):
+        def register():
+            @register_kernel(
+                "gemm",
+                "mm",
+                name="first",
+                solution="first",
+                signatures={self.signature},
+                priority=12,
+                prepare_implementation=_make_register("preferred", priority=19),
+            )
+            def first():
+                return "first"
+
+            _make_register("second")()
+
+        patch_entry_points([_FakeEntryPoint("plugin", register)])
+        discover_plugins()
+        selected = select_kernel("gemm", "mm", self.signature, platform=h100_platform)
+        assert selected() == "preferred"
+        assert not caplog.records
+
     def test_required_features_filter_before_tie(
         self, patch_entry_points, h100_platform, caplog
     ):
@@ -844,3 +871,186 @@ class TestCli:
         assert rc == 0
         assert "auto" in out
         assert "auto_kernel" in out
+
+
+def test_failed_activation_restores_existing_implementation(
+    fresh_plugins, patch_entry_points
+):
+    registry = KernelRegistry.get()
+    original = KernelSpec(name="stable", family="fixture", mode="run")
+    registry.register(original, lambda value: value + 3)
+
+    def broken():
+        registry.register(original, lambda value: value * 100)
+        registry.register(
+            KernelSpec(name="partial", family="fixture", mode="run"),
+            ImportRef("missing_fixture_execution", "run"),
+        )
+        raise RuntimeError("registration failed")
+
+    patch_entry_points([_FakeEntryPoint("broken", broken)])
+    with pytest.warns(UserWarning, match="Failed to load kernel plugin"):
+        assert discover_plugins() == []
+    assert registry.get_impl("stable")(4) == 7
+    assert registry.get_impl("partial") is None
+
+
+def test_discovery_does_not_probe_execution_availability(
+    fresh_plugins, patch_entry_points
+):
+    def register():
+        registry = KernelRegistry.get()
+        registry.register(
+            KernelSpec(
+                name="optional",
+                family="fixture",
+                mode="run",
+                availability=ImportRef("missing_fixture_device_probe", "available"),
+            ),
+            ImportRef("missing_fixture_execution", "run"),
+        )
+
+    patch_entry_points([_FakeEntryPoint("optional", register)])
+    assert len(discover_plugins()) == 1
+    with pytest.raises(ModuleNotFoundError, match="missing_fixture_device_probe"):
+        KernelRegistry.get().get_for_operator("fixture", "run")
+
+
+@pytest.mark.parametrize(
+    "register_on_import", [False, True], ids=["explicit", "side-effect"]
+)
+@pytest.mark.parametrize("builtin", [False, True], ids=["shared", "builtin"])
+@pytest.mark.parametrize("import_at_load", [False, True], ids=["register", "load"])
+def test_failed_plugin_preserves_first_imported_dependency(
+    fresh_plugins, tmp_path, monkeypatch, builtin, import_at_load, register_on_import
+):
+    # Real entry-point metadata and import side effects reproduce the cached-
+    # module case: importing the dependency again cannot repeat its registration.
+    for entry in importlib.metadata.entry_points(group=plugins_mod.ENTRY_POINT_GROUP):
+        disable_plugin(entry.name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    if builtin:
+        monkeypatch.setattr(
+            tokenspeed_kernel, "__path__", [*tokenspeed_kernel.__path__, str(tmp_path)]
+        )
+    dependency = (
+        "tokenspeed_kernel.activation_dependency"
+        if builtin
+        else "activation_dependency"
+    )
+    (tmp_path / "activation_dependency.py").write_text(f"""
+from tokenspeed_kernel.registry import register_kernel
+
+def register():
+    @register_kernel("fixture", "dependency", name="imported_dependency", solution="base", signatures=())
+    def implementation(value):
+        return value + 7
+
+{"register()" if register_on_import else ""}
+""")
+    dependency_import = f"import {dependency}"
+    (tmp_path / "activation_fixture.py").write_text(f"""
+from tokenspeed_kernel.registry import register_kernel
+{dependency_import if import_at_load else ""}
+
+def register():
+    register_kernel("fixture", "dependency", name="imported_dependency", solution="override", signatures=())(lambda value: value * 100)
+    register_kernel("fixture", "partial", name="partial_plugin_kernel", solution="fixture", signatures=())(lambda value: value)
+    {dependency_import if not import_at_load else ""}
+    {f"{dependency}.register()" if not register_on_import else ""}
+    raise RuntimeError("activation fixture failed")
+""")
+    distribution = tmp_path / "activation_fixture-1.0.dist-info"
+    distribution.mkdir()
+    (distribution / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: activation-fixture\nVersion: 1.0\n"
+    )
+    (distribution / "entry_points.txt").write_text(
+        "[tokenspeed_kernel.plugins]\nactivation_fixture = activation_fixture:register\n"
+    )
+    try:
+        with pytest.warns(UserWarning, match="activation fixture failed"):
+            assert discover_plugins() == []
+        module = importlib.import_module(dependency)
+        registry = KernelRegistry.get()
+        if not register_on_import:
+            assert registry.get_impl("imported_dependency") is None
+            module.register()
+        assert registry.get_impl("imported_dependency")(5) == 12
+        assert registry.get_impl("partial_plugin_kernel") is None
+    finally:
+        sys.modules.pop(dependency, None)
+        sys.modules.pop("activation_fixture", None)
+
+
+@pytest.mark.parametrize("layout", ["wheel", "top_level", "shared_namespace"])
+def test_failed_distribution_does_not_publish_its_sibling_package(
+    fresh_plugins, tmp_path, monkeypatch, layout
+):
+    for entry in importlib.metadata.entry_points(group=plugins_mod.ENTRY_POINT_GROUP):
+        disable_plugin(entry.name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    shared = layout == "shared_namespace"
+    entry_module = "rollback_ns.entry" if shared else "rollback_entry"
+    owned = "rollback_ns.kernels" if shared else "rollback_kernels"
+    external = "rollback_ns.peer" if shared else "rollback_peer"
+
+    def module_file(module, source):
+        p = tmp_path.joinpath(*module.split(".")).with_suffix(".py")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(source)
+        return p.relative_to(tmp_path).as_posix()
+
+    def declaration(name, value):
+        return f"""
+from tokenspeed_kernel.registry import register_kernel
+@register_kernel("fixture", "run", name={name!r}, solution="fixture", signatures=())
+def run():
+    return {value!r}
+"""
+
+    registry = KernelRegistry.get()
+    registry.register(
+        KernelSpec(name="stable", family="fixture", mode="run"), lambda: "base"
+    )
+    flag = tmp_path / "retry"
+    entry_file = module_file(
+        entry_module,
+        f"""
+from pathlib import Path
+def register():
+    import {external}
+    import {owned}
+    if not Path({str(flag)!r}).exists():
+        raise ValueError("activation rejected")
+""",
+    )
+    owned_file = module_file(owned, declaration("stable", "override"))
+    module_file(external, declaration("independent", "peer"))
+    dist = tmp_path / "rollback_dist-1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: rollback-dist\nVersion: 1.0\n"
+    )
+    (dist / "entry_points.txt").write_text(
+        f"[tokenspeed_kernel.plugins]\nrollback_dist = {entry_module}:register\n"
+    )
+    if layout != "top_level":
+        (dist / "RECORD").write_text(f"{entry_file},,\n{owned_file},,\n")
+    if layout != "wheel":
+        (dist / "top_level.txt").write_text(
+            "rollback_ns\n" if shared else f"{entry_module}\n{owned}\n"
+        )
+    try:
+        for _ in range(2):
+            with pytest.warns(UserWarning, match="activation rejected"):
+                assert discover_plugins() == []
+            assert registry.get_impl("stable")() == "base"
+            assert registry.get_impl("independent")() == "peer"
+        flag.touch()
+        assert [info.name for info in discover_plugins()] == ["rollback_dist"]
+        assert registry.get_impl("stable")() == "override"
+        assert registry.get_impl("independent")() == "peer"
+    finally:
+        for module in (entry_module, owned, external, "rollback_ns"):
+            sys.modules.pop(module, None)

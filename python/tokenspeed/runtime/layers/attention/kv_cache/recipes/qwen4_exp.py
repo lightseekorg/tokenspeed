@@ -251,32 +251,57 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
 
     @override
     def parent_id_limit(self, layout: CacheLayout) -> int:
-        """Keep every int32 kernel address of the target and draft fields in range."""
+        """Bound physical page IDs and QSA sparse readers' int32 token slots."""
         limit = super().parent_id_limit(layout)
         if not self._flat_kv:
             return limit
+        from tokenspeed.runtime.layers.attention.backends.paged.mha import (
+            MHAAttnBackend,
+        )
+        from tokenspeed.runtime.layers.attention.backends.paged.qsa import (
+            QSAAttnBackend,
+        )
+
         specs = {spec.group_id: spec for spec in self._group_specs}
         packing = dict(layout.group_packing)
+        qsa_layers = {layer for layer, _ in self._qsa_layers}
         for field in layout.fields:
             spec = specs[field.group_id]
-            if spec.attn_kind == "state":
-                continue
-            # The last slot or atom ID is block * stride / payload * block_tokens
-            # + block_tokens - 1, independent of the kernel page size.
-            # Include each view's payload and the final page's token span.
-            block_tokens = spec.block_granularity
-            stride, payload = field.page_stride_bytes, field.payload_bytes
             if spec.attn_kind != "full_history":
-                # Raw scheduler IDs carry no atom multiplier.
-                stride = payload
-            if spec.group_id == QWEN4_EXP_QSA_CACHE_GROUP:
-                # Its write slots are int64; its int32 atom IDs assume binding at block granularity.
-                block_tokens = 1
+                # These tables retain raw scheduler IDs, bounded by the base recipe.
+                continue
+            kernel_page_size = spec.block_granularity
+            if spec.group_id == FULL_ATTENTION:
+                layer = cache_field_layer_id(field.field_id)
+                config = (
+                    self.attn_config
+                    if layer < self.num_target_layers
+                    else self.draft_attn_config
+                )
+                backend = QSAAttnBackend if layer in qsa_layers else MHAAttnBackend
+                kernel_page_size = backend.resolve_kernel_page_size(
+                    config, spec.block_granularity
+                )
+                if layer in qsa_layers:
+                    # QSA selected-slot rows and TMA use int32 read addresses.
+                    # This does not constrain a non-QSA side's int64 writes.
+                    limit = min(
+                        limit,
+                        ((1 << 31) - spec.block_granularity)
+                        * field.payload_bytes
+                        // (
+                            packing[field.group_id]
+                            * spec.shard_count
+                            * field.page_stride_bytes
+                            * spec.block_granularity
+                        ),
+                    )
+            ratio = spec.block_granularity // kernel_page_size
+            atom_pages = field.page_stride_bytes // (field.payload_bytes // ratio)
             limit = min(
                 limit,
-                ((1 << 31) - block_tokens)
-                * payload
-                // (packing[field.group_id] * stride * block_tokens),
+                ((1 << 31) - ratio)
+                // (packing[field.group_id] * spec.shard_count * atom_pages),
             )
         return limit
 
@@ -484,7 +509,7 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
 
         Mirrors ``QSAVerifyState.preallocate_verify_workspace``: one
         layer-major key buffer (model dtype) plus the three shared tensors
-        (int64 positions, int64 logical positions, int32 recent locations),
+        (int64 positions, int64 logical positions, int64 recent locations),
         sized once for the verify batch bound and the single verify width,
         plus two uint64 cache addresses per layer for the batched commit.
         """
@@ -496,7 +521,7 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         index_dim = layers[0][1]
         dtype_bytes = torch.empty((), dtype=self.attn_config.dtype).element_size()
         key_bytes = len(layers) * capacity * width * index_dim * dtype_bytes
-        shared_bytes = capacity * width * ((3 + 1) * 8 + 4)
+        shared_bytes = capacity * width * (3 + 1 + 1) * 8
         address_bytes = len(layers) * 2 * 8
         return key_bytes + shared_bytes + address_bytes
 

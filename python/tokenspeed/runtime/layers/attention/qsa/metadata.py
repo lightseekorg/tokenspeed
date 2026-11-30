@@ -88,6 +88,8 @@ class QSALayout:
     """Layer-invariant cache geometry for one QSA model forward.
 
     `request_indices` stores the int32 batch-local request ID of each query row.
+    Compressed and recent write locations are int64 token slots; their page
+    tables retain int32 physical IDs.
     """
 
     seq_lens: torch.Tensor

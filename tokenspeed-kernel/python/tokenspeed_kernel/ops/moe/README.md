@@ -511,6 +511,8 @@ layer of 24,576 rows on one GB300 GPU holding all 896 experts: 9.8 ms against
 11.4 ms) and the slower one at a couple of thousand rows, so it is meant for
 prefill ranks.
 
+- SM103 (B300/GB300) only: FlashInfer builds the Cake kernels for `sm_103a`,
+  which SM100 cannot load, so the plan is not selected elsewhere.
 - Routing is precomputed top-k; the kernel always finalizes.
 - One rank holds every expert it routes to (`supports_ep` is false); DWDP prefill
   ranks qualify, and the preprocessor returns expert-major weights for the
