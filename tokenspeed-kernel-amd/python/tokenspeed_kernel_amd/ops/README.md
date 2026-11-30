@@ -3378,9 +3378,10 @@ no atomics are needed. The search replaces byte-wise `gl.histogram` passes,
 which cost several count reductions per element on gfx950.
 
 The tail runs one workgroup per row, with one element per gathered candidate.
-For `R > 1` it runs the same select in registers and scatters the NC kept
-candidates into the output. A barrier orders those writes before the
-softmax reads them back in slot order. The softmax repeats torch's
+For `R > 1` it runs a two-byte select in registers with `gl.histogram` and
+scatters the NC kept candidates into the output. At `R * NC <= 1024` that is
+cheaper than the shard top-k's 16-step search. A barrier orders those writes
+before the softmax reads them back in slot order. The softmax repeats torch's
 64-lane-wave reduction. Lane `l` of a `min(NC, 64)`-wide warp adds
 `exp(x - max)` over slots `l`, `l + warp`, and so on. The lanes then combine
 by xor butterfly, written as repeated half folds of a reshaped vector, with
