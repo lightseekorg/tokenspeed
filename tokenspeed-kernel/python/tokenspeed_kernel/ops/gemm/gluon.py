@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.ops.activation.triton import silu_and_mul
 from tokenspeed_kernel.ops.gemm import (
     KIMI3_HIDDEN_SIZE,
     KIMI3_QKVFAB_SIZE,
@@ -30,9 +31,14 @@ from tokenspeed_kernel.ops.gemm import (
     grouped_bf16_projection,
 )
 from tokenspeed_kernel.ops.gemm._gluon.gemv import gluon_simt_gemm_fp32
+from tokenspeed_kernel.ops.gemm._triton.mxfp4 import triton_mm_mxfp4
 from tokenspeed_kernel.ops.gemm.native import MV_FP8_WEIGHT_SIGNATURES
-from tokenspeed_kernel.ops.gemm.triton import MXFP4_LINEAR_SIGNATURES
+from tokenspeed_kernel.ops.gemm.triton import (
+    MXFP4_LINEAR_LINEAR_LAYOUT,
+    MXFP4_LINEAR_SIGNATURES,
+)
 from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.quantization.triton import mxfp4_quantize
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -45,6 +51,7 @@ from tokenspeed_kernel.signature import (
     ScaleFormat,
     dense_tensor_format,
     format_signature,
+    format_signatures,
     tensor_format,
 )
 from tokenspeed_kernel.workspace import zeroed_state
@@ -61,6 +68,7 @@ _FP8_BLOCK_SCALE = ScaleFormat(
     granularity="block",
     block_shape=(128, 128),
 )
+_FP8_CHANNEL_SCALE = ScaleFormat(storage_dtype=torch.float32, granularity="channel")
 _GFX950_CAPABILITY = CapabilityRequirement(
     min_arch_version=ArchVersion(9, 5),
     max_arch_version=ArchVersion(9, 5),
@@ -96,6 +104,9 @@ if platform.is_amd:
         supports_gluon_mm_bf16_fp32_gfx950 as _supports_mm_bf16_fp32,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
+        A16W8_MAX_M as _A16W8_MAX_M,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
         launch_gluon_gated_norm_gemv_a16w16_gfx950 as _gated_norm_gemv_a16w16_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
@@ -106,6 +117,9 @@ if platform.is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
         launch_gluon_rmsnorm_gemv_a16w16_gfx950 as _rmsnorm_gemv_a16w16_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
+        prefers_gluon_gemv_a16w8_gfx950 as _prefers_gemv_a16w8,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
         prefers_gluon_gemv_a16w16_gfx950 as _prefers_gemv_a16w16,
@@ -124,6 +138,9 @@ if platform.is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
         supports_gluon_rmsnorm_gemv_a16w16_gfx950 as _supports_rmsnorm_gemv,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
+        warm_gluon_gemv_a16w8_gfx950 as _warm_gemv_a16w8,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
         launch_gluon_mm_a16w16_prefill_gfx950 as _mm_a16w16_prefill_impl,
@@ -157,6 +174,18 @@ if platform.is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         supports_gluon_mm_a16w16_decode_weight_gfx950 as _supports_decode_weight,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.pipelined import (
+        compile_gluon_mm_a16w16_pipelined_gfx950 as _compile_mm_a16w16_pipelined,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.pipelined import (
+        launch_gluon_mm_a16w16_pipelined_gfx950 as _mm_a16w16_pipelined_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.pipelined import (
+        supports_gluon_mm_a16w16_pipelined_gfx950 as _supports_mm_a16w16_pipelined,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.pipelined import (
+        supports_gluon_mm_a16w16_pipelined_weight_gfx950 as _supports_pipelined_weight,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.skinny import (
         compile_gluon_mm_a16w16_skinny_gfx950 as _compile_mm_a16w16_skinny,
@@ -593,6 +622,47 @@ if platform.is_amd:
 
     @register_kernel(
         "gemm",
+        "mv",
+        name="gluon_mm_a16w16_pipelined_gfx950",
+        solution="gluon",
+        capability=_GFX950_CAPABILITY,
+        signatures=frozenset(
+            {
+                format_signature(
+                    x=dense_tensor_format(torch.bfloat16),
+                    weight=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        # Ahead of the split-K decode GEMM, behind the GEMVs: its measured
+        # rows start where theirs end.
+        priority=Priority.SPECIALIZED + 1,
+        traits={
+            "mnk_problem_filter": frozenset({_supports_mm_a16w16_pipelined}),
+            "operands_aligned_16": frozenset({True}),
+            "out_aligned_16": frozenset({True}),
+        },
+    )
+    def gluon_mm_a16w16_pipelined_gfx950(
+        x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """``x @ weight.T`` in one whole-K tiled launch on measured shapes.
+
+        A row's bits do not depend on the other rows of the batch.
+
+        Args:
+            x: ``[M, K]`` contiguous bf16 activation, 16-byte aligned.
+            weight: ``[N, K]`` contiguous bf16 weight, 16-byte aligned.
+            out: optional ``[M, N]`` destination, contiguous and 16-byte
+                aligned.
+
+        Returns:
+            ``[M, N]`` output in ``x``'s dtype.
+        """
+        return _mm_a16w16_pipelined_impl(x, weight, out=out)
+
+    @register_kernel(
+        "gemm",
         "dsv4_linear_fp32",
         name="gluon_dsv4_linear_fp32_gfx950",
         solution="gluon",
@@ -868,6 +938,103 @@ if platform.is_amd:
         and one FP32 scale per weight row; 8-32 rows measured 1.1-1.5x faster
         than the BF16 GEMVs on 8192-hidden decode shapes (MI355X)."""
         return _gemv_a16w8_impl(x, weight, weight_scale, out)
+
+    def _mm_fp8_channel_gemv_filter(m: int, n: int, k: int) -> bool:
+        return _supports_gemv_a16w8(m, n, k) and _prefers_gemv_a16w8(m, n, k)
+
+    def _gemv_a16w8_max_m(n: int, k: int) -> int:
+        """Most rows _mm_fp8_channel_gemv_filter admits for an [n, k] weight."""
+        return max(
+            m
+            for m in range(1, _A16W8_MAX_M + 1)
+            if _mm_fp8_channel_gemv_filter(m, n, k)
+        )
+
+    @register_kernel(
+        "gemm",
+        "mm",
+        name="gluon_mm_fp8_channel_gemv_gfx950",
+        solution="gluon",
+        capability=_GFX950_CAPABILITY,
+        signatures=format_signatures(
+            ("a", "b"), "scaled-fp8", {_FP8_DTYPE}, scale=_FP8_CHANNEL_SCALE
+        ),
+        traits={
+            # Only for 16-bit rows mm would quantize per token: the kernel
+            # reads them itself (feature a16_activations).
+            "a_online_fp8": frozenset({True}),
+            "b_scales_per_channel": frozenset({True}),
+            "b_scales_contiguous": frozenset({True}),
+            "b_layout": frozenset({"KN"}),
+            "b_t_contiguous": frozenset({True}),
+            "out_inner_stride_one": frozenset({True}),
+            "has_alpha": frozenset({False}),
+            "mnk_problem_filter": frozenset({_mm_fp8_channel_gemv_filter}),
+        },
+        features=frozenset({"a16_activations"}),
+        # Above the skinny FP8 GEMM: within its measured rows this GEMV skips
+        # the token quantizer launch as well.
+        priority=Priority.SPECIALIZED + 1,
+    )
+    def gluon_mm_fp8_channel_gemv_gfx950(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        A_scales: torch.Tensor | None,
+        B_scales: torch.Tensor,
+        out_dtype: torch.dtype,
+        *,
+        alpha: torch.Tensor | None = None,
+        block_size: list[int] | None = None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Decode rows of a per-channel FP8 linear through the FP8-weight GEMV.
+
+        Selected under ``mm(quant="fp8")`` for 16-bit rows mm would quantize
+        per token; the rows stay 16-bit instead (the weight read sets the
+        time, so rounding them buys nothing), and the only roundings past
+        the weight's are the FP32 sums' and the output's.
+
+        Args:
+            A: ``[M, K]`` BF16/FP16 activations (not quantized).
+            B: ``[K, N]`` E4M3 weight, a transposed contiguous ``[N, K]``.
+            A_scales: Must be None.
+            B_scales: FP32 per-output-channel scales, ``[N]`` or ``[N, 1]``.
+            out_dtype: Must be ``A``'s dtype.
+            alpha: Must be None.
+            block_size: Must be None.
+            out: Optional ``[M, N]`` output with a unit inner stride.
+
+        Returns:
+            ``[M, N]`` ``(A @ B) * B_scales^T`` in ``A``'s dtype.
+        """
+        if A_scales is not None or alpha is not None or block_size is not None:
+            raise ValueError(
+                "the FP8-weight GEMV takes 16-bit rows without A_scales, alpha "
+                "or block_size"
+            )
+        if out_dtype != A.dtype:
+            raise ValueError(
+                f"the FP8-weight GEMV writes {A.dtype} rows, not {out_dtype}"
+            )
+        weight = B.t()
+        if is_warming_up():
+            # Every row bucket the filter admits, so no row count compiles
+            # in a graph capture or while serving.
+            _warm_gemv_a16w8(
+                weight.shape[0],
+                weight.shape[1],
+                _gemv_a16w8_max_m(weight.shape[0], weight.shape[1]),
+                A.dtype,
+                A.device,
+            )
+        if out is None:
+            out = A.new_empty((A.shape[0], weight.shape[0]))
+        return _gemv_a16w8_impl(
+            A if A.stride(-1) == 1 else A.contiguous(),
+            weight,
+            B_scales.reshape(-1),
+            out,
+        )
 
     @register_kernel(
         "gemm",
@@ -1326,6 +1493,130 @@ else:
         raise ImportError(
             "gluon_mxfp4_swiglu_linear_gfx950 requires tokenspeed-kernel-amd"
         )
+
+
+# ===-----------------------------------------------------------------------===#
+# MXFP4 linear and BF16 decode GEMM: Gluon (AMD gfx120x)
+# ===-----------------------------------------------------------------------===#
+
+
+if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx120x.gemm import (
+        launch_gluon_mm_bf16_decode_gfx120x as _mm_bf16_decode_gfx120x_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx120x.gemm import (
+        launch_gluon_mm_mxfp4_decode_gfx120x as _mm_mxfp4_decode_gfx120x_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx120x.gemm.bf16_decode import (
+        BLOCK_K as _BF16_DECODE_BLOCK_K,
+    )
+    from tokenspeed_kernel_amd.ops.gfx120x.gemm.bf16_decode import (
+        MAX_ROWS as _BF16_DECODE_MAX_ROWS,
+    )
+
+    _GFX120X_CAPABILITY = CapabilityRequirement(
+        min_arch_version=ArchVersion(12, 0),
+        max_arch_version=ArchVersion(12, 0),
+        vendors=frozenset({"amd"}),
+    )
+
+    def _mxfp4_linear_gfx120x(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if x.shape[0] <= 3 and x.stride(-1) == 1:
+            return _mm_mxfp4_decode_gfx120x_impl(x, weight, weight_scale, out=out)
+        x_fp4, x_scale = mxfp4_quantize(x)
+        return triton_mm_mxfp4(x_fp4, weight, x_scale, weight_scale, x.dtype, out=out)
+
+    @register_kernel(
+        "gemm",
+        "mxfp4_linear",
+        name="gluon_mxfp4_linear_gfx120x",
+        solution="gluon",
+        capability=_GFX120X_CAPABILITY,
+        signatures=MXFP4_LINEAR_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits={"weight_layout": frozenset({MXFP4_LINEAR_LINEAR_LAYOUT})},
+    )
+    def gluon_mxfp4_linear_gfx120x(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        *,
+        out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """``mxfp4(x) @ W.T``; 1-3 rows run the RDNA4 decode GEMM."""
+        return _mxfp4_linear_gfx120x(x, weight, weight_scale, out)
+
+    @register_kernel(
+        "gemm",
+        "mxfp4_swiglu_linear",
+        name="gluon_mxfp4_swiglu_linear_gfx120x",
+        solution="gluon",
+        capability=_GFX120X_CAPABILITY,
+        signatures=MXFP4_LINEAR_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits={"weight_layout": frozenset({MXFP4_LINEAR_LINEAR_LAYOUT})},
+    )
+    def gluon_mxfp4_swiglu_linear_gfx120x(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        *,
+        out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """``silu(gate) * up`` of ``mxfp4(x) @ W.T``; 1-3 rows run the RDNA4 decode GEMM."""
+        gate_up = _mxfp4_linear_gfx120x(x, weight, weight_scale, None)
+        if out is None:
+            out = torch.empty(
+                (x.shape[0], weight.shape[0] // 2), dtype=x.dtype, device=x.device
+            )
+        return silu_and_mul(gate_up, out)
+
+    @register_kernel(
+        "gemm",
+        "mm",
+        name="gluon_mm_bf16_decode_gfx120x",
+        solution="gluon",
+        capability=_GFX120X_CAPABILITY,
+        signatures=frozenset(
+            {
+                format_signature(
+                    a=dense_tensor_format(torch.bfloat16),
+                    b=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "m_max": frozenset({_BF16_DECODE_MAX_ROWS}),
+            "k_align": frozenset({_BF16_DECODE_BLOCK_K}),
+            "b_layout": frozenset({"NK"}),
+            "a_contiguous": frozenset({True}),
+            "b_contiguous": frozenset({True}),
+            "out_contiguous": frozenset({True}),
+            "out_dtype": frozenset({torch.bfloat16}),
+            "has_alpha": frozenset({False}),
+        },
+    )
+    def gluon_mm_bf16_decode_gfx120x(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        A_scales: torch.Tensor | None,
+        B_scales: torch.Tensor | None,
+        out_dtype: torch.dtype,
+        *,
+        alpha: torch.Tensor | None,
+        block_size: list[int] | None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """``A @ B.T`` for at most four BF16 rows (the decode LM head)."""
+        if A_scales is not None or B_scales is not None or block_size is not None:
+            raise ValueError("gluon_mm_bf16_decode_gfx120x takes no quantization")
+        return _mm_bf16_decode_gfx120x_impl(A, B, out=out)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1968,7 +2259,6 @@ register_kernel(
 
 
 if platform.is_amd:
-    from tokenspeed_kernel.signature import format_signatures
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8.skinny import (
         launch_gluon_mm_fp8_skinny_gfx950 as _mm_fp8_skinny_impl,
     )
@@ -1978,8 +2268,12 @@ if platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8.skinny import (
         warm_gluon_mm_fp8_skinny_gfx950 as _warm_mm_fp8_skinny,
     )
-
-    _FP8_CHANNEL_SCALE = ScaleFormat(storage_dtype=torch.float32, granularity="channel")
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
+        launch_gluon_mm_fp8_channel_gfx950 as _mm_fp8_channel_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
+        prefers_gluon_mm_fp8_channel_gfx950 as _prefers_mm_fp8_channel,
+    )
 
     @register_kernel(
         "gemm",
@@ -2056,6 +2350,68 @@ if platform.is_amd:
         )
 
 
+if platform.is_amd:
+
+    @register_kernel(
+        "gemm",
+        "mm",
+        name="gluon_mm_fp8_channel_gfx950",
+        solution="gluon",
+        capability=_GFX950_CAPABILITY,
+        signatures=format_signatures(
+            ("a", "b"), "scaled-fp8", {_FP8_DTYPE}, scale=_FP8_CHANNEL_SCALE
+        ),
+        traits={
+            "mnk_problem_filter": frozenset({_prefers_mm_fp8_channel}),
+            "a_inner_stride_one": frozenset({True}),
+            "a_scales_per_row": frozenset({True}),
+            "a_scales_contiguous": frozenset({True}),
+            "b_scales_per_channel": frozenset({True}),
+            "b_scales_contiguous": frozenset({True}),
+            "b_inner_stride_one": frozenset({False}),
+            "b_layout": frozenset({"KN"}),
+            "b_t_contiguous": frozenset({True}),
+            "out_inner_stride_one": frozenset({True}),
+            "out_dtype": frozenset({torch.bfloat16, torch.float16}),
+            "has_alpha": frozenset({False}),
+        },
+        # The measured prefill shapes and row counts (its problem filter);
+        # decode rows keep the GEMV and the skinny GEMM.
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mm_fp8_channel_gfx950(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        A_scales: torch.Tensor,
+        B_scales: torch.Tensor,
+        out_dtype: torch.dtype,
+        *,
+        alpha: torch.Tensor | None = None,
+        block_size: list[int] | None = None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Prefill FP8 GEMM with per-row and per-output-channel FP32 scales.
+
+        Args:
+            A: ``[M, K]`` FP8 E4M3 activation codes with a unit inner stride.
+            B: ``[K, N]`` FP8 E4M3 weight, a transposed contiguous ``[N, K]``.
+            A_scales: FP32 per-row scales, ``[M]`` or ``[M, 1]``, contiguous.
+            B_scales: FP32 per-output-channel scales, ``[N]`` or ``[N, 1]``.
+            out_dtype: BF16 or FP16.
+            alpha: Must be None; the scales carry the dequantization.
+            block_size: Must be None.
+            out: Optional ``[M, N]`` output with a unit inner stride.
+
+        Returns:
+            ``[M, N]`` ``(A * A_scales) @ (B * B_scales^T)`` in ``out_dtype``.
+        """
+        if alpha is not None or block_size is not None:
+            raise ValueError("the FP8 channel GEMM takes no alpha or block_size")
+        return _mm_fp8_channel_impl(
+            A, A_scales.reshape(-1), B.t(), B_scales.reshape(-1), out_dtype, out=out
+        )
+
+
 def warm_gluon_mm_a16w16_skinny(x: torch.Tensor, weight: torch.Tensor) -> None:
     """Compile the gfx950 skinny GEMM's binaries during startup kernel warmup.
 
@@ -2085,6 +2441,34 @@ def warm_gluon_mm_a16w16_skinny(x: torch.Tensor, weight: torch.Tensor) -> None:
     ):
         return
     _compile_mm_a16w16_skinny(weight.detach())
+
+
+def warm_gluon_mm_a16w16_pipelined(x: torch.Tensor, weight: torch.Tensor) -> None:
+    """Compile the gfx950 pipelined GEMM's binary during startup kernel warmup.
+
+    Like :func:`warm_gluon_mm_a16w16_skinny`: the binary depends only on the
+    weight's shape, so warming it on any GEMM that meets the weight keeps
+    compilation out of graph capture and serving. Does nothing outside
+    :func:`~tokenspeed_kernel.ops.tuning.kernel_warmup`, while the current
+    stream is capturing, off gfx950, or for a weight with no pipelined config.
+
+    Args:
+        x: Activations of the encountered GEMM; only their dtype is used.
+        weight: ``[N, K]`` weight of the encountered GEMM.
+    """
+    if not is_warming_up() or not platform.is_cdna4:
+        return
+    if (
+        x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or weight.ndim != 2
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+        or not _supports_pipelined_weight(weight.shape[0], weight.shape[1])
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    _compile_mm_a16w16_pipelined(weight.detach())
 
 
 def warm_gluon_mm_a16w16_decode(x: torch.Tensor, weight: torch.Tensor) -> None:

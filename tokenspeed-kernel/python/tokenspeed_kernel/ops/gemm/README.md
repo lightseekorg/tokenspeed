@@ -97,7 +97,11 @@ Like every `mv` kernel it is selected by the row count alone, in any forward.
 Startup kernel warmup compiles its binaries from any `mm` call that meets
 such a weight (`warm_gluon_mm_a16w16_skinny`, beside the TGV warm hook), so
 the row counts it takes need not run before serving; outside warmup the
-hooks cost `mm` one `is_warming_up()` check. `warm_gluon_mm_a16w16_decode`
+hooks cost `mm` one `is_warming_up()` check. The gfx950 pipelined GEMM,
+`gluon_mm_a16w16_pipelined_gfx950`, is an `mv` kernel of the same kind (row
+ranges per weight shape, alignment traits, `warm_gluon_mm_a16w16_pipelined`);
+it ranks ahead of the decode GEMM and behind the GEMVs.
+`warm_gluon_mm_a16w16_decode`
 does the same for the gfx950 decode GEMM: it compiles every config measured
 for the weight, whose row buckets a startup may not all reach. Both hooks
 fire on `mm`'s plain BF16 path only: a startup that reaches the weight no
@@ -312,6 +316,21 @@ channel and dynamically quantize activations per token. This scale format is
 distinct from block scaling. Native FP8 matrix arithmetic uses FP32
 accumulators but need not match sequential FP32 arithmetic.
 The small-row Triton and PyTorch rowwise GEMMs support NVIDIA SM100 and newer.
+
+`mm(x, w.t(), B_scales=s, quant="fp8")` with 16-bit `x` quantizes the rows
+per token (`quantize_fp8(granularity="token")`) and then runs the selected
+FP8 GEMM, which receives the `a_online_fp8` trait. A kernel with the
+`a16_activations` feature takes the 16-bit rows instead and multiplies them
+as they are. On gfx950 that is the FP8-weight decode GEMV
+(`gluon_mm_fp8_channel_gemv_gfx950`) at the decode rows where it measured
+faster: there the weight read sets the time, so quantizing the activations
+would only add a launch and a rounding. The result is the weight-only FP8
+product (more precise than the W8A8 one, not bit-identical to it); a decode
+row and a prefill row of the same token can therefore differ in the last
+bits, as they already can between any two GEMMs. Past those rows, the skinny
+FP8 GEMM, the Triton row-wise GEMM or, for prefill rows of the measured
+shapes, the Gluon per-channel GEMM (`gluon_mm_fp8_channel_gfx950`) run on the
+quantized rows. The AMD ops README documents these kernels and their shapes.
 
 ## Startup tuning coverage
 

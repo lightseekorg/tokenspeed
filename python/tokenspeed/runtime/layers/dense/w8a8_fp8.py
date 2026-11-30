@@ -41,8 +41,13 @@ def w8a8_fp8_per_channel_mm(
 ) -> torch.Tensor:
     """FP8 GEMM with dynamic per-token activations and per-channel weights.
 
+    ``mm`` quantizes the rows per token before the selected FP8 GEMM, or,
+    where a weight-streaming decode kernel is selected (gfx950 at few rows),
+    hands them to it in 16 bits (tokenspeed-kernel's gemm README,
+    "Per-token/per-channel FP8").
+
     Args:
-        x: ``[M, K]`` activations; quantized to FP8 E4M3 per token.
+        x: ``[M, K]`` 16-bit activations.
         weight_kn: ``[K, N]`` FP8 E4M3 weight (a transposed ``[N, K]`` view).
         weight_scale: FP32 ``[N, 1]`` per-output-channel dequant scales.
         out_dtype: Output dtype.
@@ -50,12 +55,9 @@ def w8a8_fp8_per_channel_mm(
     Returns:
         ``[M, N]`` output in ``out_dtype``.
     """
-    # One quantization group spanning the row is per-token scaling.
-    qinput, x_scale = quantize_fp8(x, granularity="token")
     return mm(
-        qinput,
+        x,
         weight_kn,
-        A_scales=x_scale,
         B_scales=weight_scale,
         out_dtype=out_dtype,
         quant="fp8",

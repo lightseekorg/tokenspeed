@@ -51,25 +51,9 @@ _GLUON_COMBINE_BLOCK_N = 128
 
 
 @dataclass
-class InFlexData:
-    dtype: torch.dtype | None = None
-    scale: torch.Tensor | None = None
-
-
-@dataclass
-class FlexCtx:
-    lhs_data: InFlexData | None = None
-    rhs_data: InFlexData | None = None
-
-
-@dataclass
 class PrecisionConfig:
-    flex_ctx: FlexCtx | None = None
     b_mx_scale: Any | None = None
-    b_microblock_size: int | None = None
     out_dtype: torch.dtype | None = None
-    a_mx_scale: Any | None = None
-    a_microblock_size: int | None = None
 
 
 def _make_k_packed_mxfp4_weight(quant_tensor: torch.Tensor) -> torch.Tensor:
@@ -92,12 +76,11 @@ def _make_k_packed_mxfp4_weight(quant_tensor: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def _swizzle_mxfp4(quant_tensor: torch.Tensor, scale: torch.Tensor, num_warps: int):
+def _swizzle_mxfp4(quant_tensor: torch.Tensor, scale: torch.Tensor):
     """Weight swizzle for mxfp4 MoE, used for OAI mxfp4 kernel."""
-    del num_warps
     quant_tensor = _make_k_packed_mxfp4_weight(quant_tensor)
     scale = _swizzle_cdna4_mxfp4_scale(scale)
-    return quant_tensor, InFlexData(), scale
+    return quant_tensor, scale
 
 
 def _release_parameter(module: torch.nn.Module, name: str) -> None:
@@ -345,13 +328,8 @@ def preprocess_gluon_mxfp4_gfx950_moe_weights(
         w._gluon_w2_bias_is_zero = not bool(torch.count_nonzero(w2_weight_bias).item())
         w.w2_weight_bias = torch.nn.Parameter(w2_weight_bias, requires_grad=False)
 
-    num_warps = 8
-    w13_weight, w13_flex, w13_scale = _swizzle_mxfp4(
-        w13_weight, w13_weight_scale, num_warps
-    )
-    w2_weight, w2_flex, w2_scale = _swizzle_mxfp4(
-        w.w2_weight, w.w2_weight_scale, num_warps
-    )
+    w13_weight, w13_scale = _swizzle_mxfp4(w13_weight, w13_weight_scale)
+    w2_weight, w2_scale = _swizzle_mxfp4(w.w2_weight, w.w2_weight_scale)
 
     quant_config = getattr(w, "quant_config", None)
     use_dynamic_mxfp4_activations = bool(
@@ -379,27 +357,10 @@ def preprocess_gluon_mxfp4_gfx950_moe_weights(
         )
         w.w13_act_scale = w13_in_scale
         w.w2_act_scale = w2_in_scale
-
-        fp8_dtype = torch.float8_e4m3fn
-        w13_lhs = InFlexData(dtype=fp8_dtype, scale=w13_in_scale)
-        w2_lhs = InFlexData(dtype=fp8_dtype, scale=w2_in_scale)
-    else:
-        w13_lhs = InFlexData()
-        w2_lhs = InFlexData()
     out_dtype = torch.bfloat16
 
-    w.w13_precision_config = PrecisionConfig(
-        flex_ctx=FlexCtx(lhs_data=w13_lhs, rhs_data=w13_flex),
-        b_mx_scale=w13_scale,
-        b_microblock_size=_MXFP_BLOCK_SIZE,
-        out_dtype=out_dtype,
-    )
-    w.w2_precision_config = PrecisionConfig(
-        flex_ctx=FlexCtx(lhs_data=w2_lhs, rhs_data=w2_flex),
-        b_mx_scale=w2_scale,
-        b_microblock_size=_MXFP_BLOCK_SIZE,
-        out_dtype=out_dtype,
-    )
+    w.w13_precision_config = PrecisionConfig(b_mx_scale=w13_scale, out_dtype=out_dtype)
+    w.w2_precision_config = PrecisionConfig(b_mx_scale=w2_scale, out_dtype=out_dtype)
 
     w.w13_weight_triton_tensor = w13_weight
     w.w2_weight_triton_tensor = w2_weight

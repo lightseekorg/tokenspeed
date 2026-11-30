@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
 from tokenspeed_kernel.ops.residual import (
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
@@ -111,17 +112,6 @@ def test_shifted_mhc_matches_reference(tokens, hidden, iters):
         torch.testing.assert_close(args[name], original, atol=0, rtol=0)
 
 
-def _group32_reference(y):
-    """UE8M0 exponents and E4M3 codes the group-32 quantizers write for y."""
-    groups = y.float().unflatten(-1, (-1, 32))
-    raw = groups.abs().amax(-1).clamp_min(1e-4) * (1.0 / 448.0)
-    bits = raw.view(torch.int32)
-    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
-    inverse = (exponent << 23).view(torch.float32)
-    codes = (groups / inverse[..., None]).flatten(-2).to(torch.float8_e4m3fn)
-    return exponent, codes
-
-
 @pytest.mark.parametrize(
     "tokens,hidden", [(1, 1024), (17, 5120), (257, 5120), (2048, 5120)]
 )
@@ -139,7 +129,7 @@ def test_shifted_mhc_quantize_fp8_matches_group32_reference(tokens, hidden):
     assert packed.stride() == (1, (tokens + 3) // 4 * 4)
     shifts = torch.arange(4, device=packed.device) * 8
     exponent = ((packed[..., None] >> shifts) & 255).flatten(-2).to(torch.int32)
-    expected_exponent, expected_codes = _group32_reference(y)
+    expected_codes, expected_exponent = quantize_fp8_ue8m0_groups(y, 32, min_amax=1e-4)
     torch.testing.assert_close(exponent, expected_exponent, atol=0, rtol=0)
     torch.testing.assert_close(
         codes.view(torch.uint8), expected_codes.view(torch.uint8), atol=0, rtol=0

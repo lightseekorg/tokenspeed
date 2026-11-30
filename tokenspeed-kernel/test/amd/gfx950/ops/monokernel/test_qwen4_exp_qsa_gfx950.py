@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import pytest
 import torch
+from qwen4_exp_reference import a16w8
 from qwen4_exp_reference import bf as _bf
 from qwen4_exp_reference import cos_sin as _cos_sin
+from qwen4_exp_reference import fp8_rows
 from qwen4_exp_reference import gemma as _gemma
 from qwen4_exp_reference import index_norm as _index_norm
 from qwen4_exp_reference import rotate
@@ -78,7 +80,7 @@ def _qsa_kernel(scratch, step, qsa_weights, cache, trace_buf, PLAN: gl.constexpr
         qsa.prologue_stage(mb, task, 0, weights, row, "q2")
     task, active = schedule.stage_task(PLAN, "q3")
     if active:
-        qsa.score_stage(mb, task, 0, row, "q3")
+        qsa.score_stage(mb, task, 0, row, 1, "q3")
     task, active = schedule.stage_task(PLAN, "q4")
     if active:
         qsa.topk_stage(mb, task, row.length(), "q4")
@@ -95,21 +97,39 @@ def _qsa_kernel(scratch, step, qsa_weights, cache, trace_buf, PLAN: gl.constexpr
 
 
 # The far case compresses into a QSA page whose slot and element offset pass 2^31.
+# An FP8 E4M3 KV cache (unit scale) holds the k and v rounded once from FP32.
+# At 140003 tokens a Q3 task scores two key tiles over pages it stages in
+# LDS, and the top-k runs over five chunks and their final selection.
 @pytest.mark.parametrize(
-    ("L", "far_qsa_page"),
-    [(999, False), (2601, False), (2603, False), (1023, True)],
+    ("L", "far_qsa_page", "kv_dtype"),
+    [
+        (999, False, torch.bfloat16),
+        (2601, False, torch.bfloat16),
+        (2603, False, torch.bfloat16),
+        (1023, True, torch.bfloat16),
+        (999, False, torch.float8_e4m3fn),
+        (2603, False, torch.float8_e4m3fn),
+        (140003, False, torch.float8_e4m3fn),
+        # Weight-only FP8 projections (and an FP8 KV cache): the AttnFP8
+        # checkpoint's QSA layer.
+        pytest.param(2603, False, torch.float8_e4m3fn, id="fp8-proj"),
+    ],
 )
-def test_qsa_stages_match_tokenspeed_math(L, far_qsa_page):
+def test_qsa_stages_match_tokenspeed_math(request, L, far_qsa_page, kv_dtype):
     g = torch.Generator().manual_seed(L)
     dev = "cuda"
     mixed = (torch.randn(HIDDEN, generator=g) * 0.5).bfloat16()
     # qkv_proj, then index_qk_proj.
     proj_w = (torch.randn(13952, HIDDEN, generator=g) * 0.02).bfloat16().cuda()
+    fp8_proj = "fp8-proj" in request.node.callspec.id
+    proj_s = None
+    if fp8_proj:
+        proj_w, proj_s = fp8_rows(proj_w)
     q_norm_w = (torch.randn(HEAD, generator=g) * 0.1).bfloat16().cuda()
     k_norm_w = (torch.randn(HEAD, generator=g) * 0.1).bfloat16().cuda()
     iq_w = (1 + 0.1 * torch.randn(IDX, generator=g)).bfloat16().cuda()
     ik_w = (1 + 0.1 * torch.randn(IDX, generator=g)).bfloat16().cuda()
-    max_pos = 4096
+    max_pos = max(4096, -(-(L + 1) // PAGE) * PAGE)
     cos_sin = _cos_sin(max_pos)
     positions = torch.full((3, 1), L, dtype=torch.int64, device=dev)
     seq_len = torch.tensor([L + 1], dtype=torch.int32, device=dev)
@@ -118,8 +138,8 @@ def test_qsa_stages_match_tokenspeed_math(L, far_qsa_page):
     n_pages = (max_pos + PAGE - 1) // PAGE
     full_table = (torch.randperm(n_pages, generator=g) + 1).int().cuda()
     slots = (n_pages + 1) * PAGE
-    k_cache = (torch.randn(slots, 2, HEAD, generator=g)).bfloat16().cuda()
-    v_cache = (torch.randn(slots, 2, HEAD, generator=g)).bfloat16().cuda()
+    k_cache = torch.randn(slots, 2, HEAD, generator=g).to(kv_dtype).cuda()
+    v_cache = torch.randn(slots, 2, HEAD, generator=g).to(kv_dtype).cuda()
     q_pages = (max_pos + 255) // 256
     qsa_table = (torch.randperm(q_pages, generator=g) + 1).int().cuda()
     compressed = (
@@ -146,12 +166,14 @@ def test_qsa_stages_match_tokenspeed_math(L, far_qsa_page):
         scratch,
         torch.full((1,), STEP, dtype=torch.int32, device=dev),
         (
-            bf16_tiles(proj_w[:13312]),
-            bf16_tiles(proj_w[13312:]),
+            bf16_tiles(proj_w[:13312].contiguous()),
+            bf16_tiles(proj_w[13312:].contiguous()),
             q_norm_w,
             k_norm_w,
             iq_w,
             ik_w,
+            None if proj_s is None else proj_s[:13312].contiguous(),
+            None if proj_s is None else proj_s[13312:].contiguous(),
         ),
         # One row: nothing uses the per-row strides.
         (
@@ -193,9 +215,15 @@ def test_qsa_stages_match_tokenspeed_math(L, far_qsa_page):
     torch.cuda.synchronize()
 
     # Projection.
-    proj = _bf(proj_w.float() @ mixed.cuda().float())
     got = payloads(scratch, PLAN, "qp", 6976, TAG).view(torch.bfloat16).float()
-    torch.testing.assert_close(got, proj, rtol=1e-2, atol=1e-2)
+    if fp8_proj:
+        # Against the regular FP8-weight GEMV: at most one BF16 step apart
+        # (the FP32 sums run in another order).
+        proj = a16w8(mixed[None].cuda(), proj_w, proj_s)[0].float()
+        torch.testing.assert_close(got, proj, rtol=2**-7, atol=1e-5)
+    else:
+        proj = _bf(proj_w.float() @ mixed.cuda().float())
+        torch.testing.assert_close(got, proj, rtol=1e-2, atol=1e-2)
     proj = got  # downstream stages run on the kernel's own projections
 
     slot = lambda t: int(full_table[t // PAGE]) * PAGE + t % PAGE  # noqa: E731
@@ -207,19 +235,26 @@ def test_qsa_stages_match_tokenspeed_math(L, far_qsa_page):
     )
     k_new = torch.stack(
         [
-            _bf(
-                rotate(
-                    _gemma(proj[12288 + kh * 256 : 12544 + kh * 256], k_norm_w),
-                    cos_sin,
-                    L,
-                )
+            rotate(
+                _gemma(proj[12288 + kh * 256 : 12544 + kh * 256], k_norm_w),
+                cos_sin,
+                L,
             )
             for kh in range(2)
         ]
     )
     v_new = proj[12800:13312].view(2, HEAD)
-    torch.testing.assert_close(k_cache[slot(L)].float(), k_new, rtol=1e-2, atol=1e-2)
-    assert torch.equal(v_cache[slot(L)].float(), v_new)
+    if kv_dtype == torch.bfloat16:
+        torch.testing.assert_close(
+            k_cache[slot(L)].float(), _bf(k_new), rtol=1e-2, atol=1e-2
+        )
+    else:
+        # Rounded once from FP32: within half an E4M3 step (3 mantissa bits)
+        # of the FP32 key.
+        torch.testing.assert_close(
+            k_cache[slot(L)].float(), k_new, rtol=2**-4 + 1e-3, atol=2**-9
+        )
+    assert torch.equal(v_cache[slot(L)].float(), v_new.to(kv_dtype).float())
     got_q = (
         payloads(scratch, PLAN, "qn", 3072, TAG)
         .view(torch.bfloat16)
@@ -255,15 +290,15 @@ def test_qsa_stages_match_tokenspeed_math(L, far_qsa_page):
             .float()
             .view(4, IDX)
         )
-        rows = torch.tensor(
-            [int(qsa_table[b // 64]) * 64 + b % 64 for b in range(complete)], device=dev
-        )
+        b = torch.arange(complete, device=dev)
+        rows = qsa_table[b // 64].long() * 64 + b % 64
         keys = comp_ref.view(-1, IDX)[rows].float()
         score = torch.relu(keys @ iq.T).sum(-1)
         got_score = payloads(scratch, PLAN, "isc", complete, TAG).view(torch.float32)
         torch.testing.assert_close(got_score, score, rtol=1e-4, atol=1e-4)
         # Rank on the kernel's own scores: ties go to the lower block.
-        order = sorted(range(complete), key=lambda b: (-float(got_score[b]), b))
+        host_score = got_score.tolist()
+        order = sorted(range(complete), key=lambda b: (-host_score[b], b))
         sel = sorted(order[:512])
         assert payloads(scratch, PLAN, "sel", 512, TAG).tolist() == sel
         tokens = [4 * b + i for b in sel for i in range(4)]

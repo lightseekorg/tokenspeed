@@ -48,7 +48,11 @@ import tokenspeed.runtime.layers.attention.qsa.metadata as qsa_metadata_module
 import tokenspeed.runtime.layers.logits_processor as logits_module
 from tokenspeed.runtime.cache.transfer.layout import select_layer_fields
 from tokenspeed.runtime.configs.load_config import LoadConfig
-from tokenspeed.runtime.configs.model_config import AttentionArch, is_qwen4_exp
+from tokenspeed.runtime.configs.model_config import (
+    AttentionArch,
+    ModelConfig,
+    is_qwen4_exp,
+)
 from tokenspeed.runtime.configs.qwen4_exp_config import (
     Qwen4ExpConfig,
     Qwen4ExpTextConfig,
@@ -138,6 +142,7 @@ from tokenspeed.runtime.models.qwen4_exp import (
     _Qwen4ExpRMSNormGated,
     load_qwen4_exp_weights,
 )
+from tokenspeed.runtime.utils.server_args import prepare_server_args
 
 _requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires a CUDA device"
@@ -210,6 +215,29 @@ def test_qwen4_exp_nextn_resolves_mtp_linear_exclusions() -> None:
         {"quant_method": "mxfp4", "ignored_layers": ["lm_head", *mtp_linear_modules]}
     )
     assert qwen4_exp_nextn._resolve_mtp_quant_config(quantized) is quantized
+
+
+def test_qwen4_exp_nextn_keeps_quark_fc_embedding_bf16() -> None:
+    # Quark's FP8-attention export quantizes the MTP layer (FP8 attention,
+    # MXFP4 experts) and lists fc_hidden but not fc_embedding as excluded.
+    target = Mxfp4Config(
+        quant_method="quark",
+        ignored_layers=["lm_head", "mtp.fc_hidden"],
+        fp8_layer_patterns=["re:.*self_attn\\..*"],
+    )
+
+    draft = qwen4_exp_nextn._resolve_mtp_quant_config(target)
+
+    assert draft is not target
+    assert draft.ignored_layers == ["lm_head", "mtp.fc_hidden", "mtp.fc_embedding"]
+    assert target.ignored_layers == ["lm_head", "mtp.fc_hidden"]
+    assert draft.fp8_override_route("mtp.layers.0.self_attn.qkv_proj") == "w8a8"
+    assert draft.fp8_override_route("mtp.fc_embedding") is None
+    # A config that already excludes it is used as is.
+    listed = Mxfp4Config(
+        quant_method="quark", ignored_layers=["mtp.fc_embedding", "mtp.fc_hidden"]
+    )
+    assert qwen4_exp_nextn._resolve_mtp_quant_config(listed) is listed
 
 
 def test_qwen4_exp_gdn_norm_uses_sigmoid_output_gate() -> None:
@@ -605,6 +633,7 @@ def _qsa_root(
         num_layers=4,
         num_lcm_blocks=7,
         kv_head_dim=8,
+        enable_memory_saver=False,
     )
     backend = Qwen4ExpBackend(config, router, None, QSAIndexerBackend(config, router))
     backend.set_cache_pool(pool)
@@ -1062,7 +1091,7 @@ def test_qwen4_exp_qsa_reuses_per_forward_metadata_across_layers(monkeypatch) ->
     )
     outputs = (
         torch.tensor([4, 5, 6, 7, 8, 9, 10, 11]),
-        torch.tensor([0, 0, 0, 0, 1, 1, 1, 1]),
+        torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int32),
         torch.arange(8, dtype=torch.int32),
         torch.arange(8, dtype=torch.int32),
         torch.tensor([1, 1, 1, 2, 2, 2, 2, 3], dtype=torch.int32),
@@ -1588,6 +1617,7 @@ def test_attention_dp_mtp_shares_target_head_layout(monkeypatch, rank, attn_tp):
         rms_norm_eps=1e-6,
         num_hidden_layers=1,
         tie_word_embeddings=False,
+        draft_moe_quantization="none",
     )
     # The GPU transformer and CUDA cache management are outside this test;
     # the head, logits processors and factory layout check are real classes.
@@ -1637,6 +1667,7 @@ def test_attention_dp_mtp_shares_vocab_sharded_head(
         rms_norm_eps=1e-6,
         num_hidden_layers=1,
         tie_word_embeddings=False,
+        draft_moe_quantization="none",
     )
     monkeypatch.setattr(qwen4_exp_nextn, "Qwen4ExpDraftModel", _EmbeddingOnlyDraft)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
@@ -2243,6 +2274,8 @@ def test_qwen4_exp_ple_in_forward_checkpoint_matches_a_forward_ending_there() ->
         checkpoints=InForwardStateCheckpoints(
             rows=torch.tensor([0]),
             offsets=torch.tensor([8]),
+            device_rows=torch.tensor([0]),
+            device_offsets=torch.tensor([8]),
             token_index=torch.tensor([8]),
             blocks_by_group={
                 QWEN4_EXP_PLE_CACHE_GROUP: torch.tensor([2], dtype=torch.int32)
@@ -3432,6 +3465,8 @@ def _ple_checkpoint_loader_stub(
     torch.nn.Module.__init__(ple)
     ple.lookup = PLELookup.__new__(PLELookup)
     torch.nn.Module.__init__(ple.lookup)
+    ple.lookup.shared_table = None
+    ple.lookup.peer_ptrs = None
     ple.lookup.table_group = (0,)
     ple.lookup.head_dim = 4
     ple.lookup.embed_store_dtype = (
@@ -3491,6 +3526,7 @@ def test_ple_offload_loader_records_scalar_scale_without_row_buffer() -> None:
         SimpleNamespace(num_experts=None, split_ngram_parts=1),
         SimpleNamespace(),
         weights,
+        quant_config=None,
         include_visual=False,
     )
 
@@ -3535,6 +3571,7 @@ def test_ple_online_fp8_checkpoint_prescan(tmp_path, draft, offload):
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(num_experts=None, split_ngram_parts=2)
     model.mapping = Mapping(rank=0, world_size=1)
+    model.quant_config = None
     model.model = torch.nn.Module()
     model.model.ple = ple
 
@@ -3605,6 +3642,7 @@ def test_ple_prequantized_checkpoint_scale_is_applied(
         SimpleNamespace(num_experts=None, split_ngram_parts=1),
         SimpleNamespace(),
         weights,
+        quant_config=None,
         include_visual=False,
     )
 
@@ -3686,7 +3724,6 @@ def _tiny_ple_config(**overrides) -> Qwen4ExpTextConfig:
 @pytest.mark.parametrize("enabled", [False, True])
 def test_ple_hot_cache_cli_reaches_model_config(tmp_path, enabled):
     from tokenspeed.runtime.engine.rank_setup import load_model_config
-    from tokenspeed.runtime.utils.server_args import prepare_server_args
 
     _tiny_ple_config(
         architectures=["Qwen4ExpForCausalLM"], ple_offload_embedding=True
@@ -3714,7 +3751,6 @@ def test_ple_hot_cache_cli_rejects_targets_without_ple(tmp_path, qwen4_exp):
     from transformers import LlamaConfig
 
     from tokenspeed.runtime.engine.rank_setup import load_model_config
-    from tokenspeed.runtime.utils.server_args import prepare_server_args
 
     config = (
         _tiny_ple_config(architectures=["Qwen4ExpForCausalLM"], ple_layer_ids=[])
@@ -3760,6 +3796,50 @@ def test_ple_table_storage_follows_checkpoint(
 
     expected = torch.float8_e4m3fn if expect_fp8 else torch.get_default_dtype()
     assert layer.ple_embedding.lookup.ngram_embedding.weight.dtype == expected
+
+
+@pytest.mark.parametrize("layout", [None, "attn_tp_sharded", "shared", "peer_sharded"])
+def test_ple_sharding_from_server_args(tmp_path, layout):
+
+    Qwen4ExpConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        text_config=_tiny_ple_config(ple_offload_embedding=False).to_dict(),
+    ).save_pretrained(tmp_path)
+    argv = [
+        "--model",
+        str(tmp_path),
+        "--world-size",
+        "8",
+        "--attn-tp-size",
+        "2",
+        "--data-parallel-size",
+        "4",
+    ]
+    if layout:
+        argv.extend(["--ple-table-layout", layout])
+    args = prepare_server_args(argv)
+    args.mapping.rank = 5
+    model = ModelConfig(
+        str(tmp_path),
+        trust_remote_code=False,
+        model_override_args="{}",
+        server_args=args,
+        dtype="float32",
+    )
+    assert model.hf_text_config.ple_table_layout == (layout or "global_sharded")
+
+    def build():
+        return Qwen4ExpNGramEmbedding(
+            model.hf_text_config, args.mapping, 64, 0, None, "ple_embedding"
+        ).lookup
+
+    if layout in ("shared", "peer_sharded"):
+        with pytest.raises(ValueError, match="requires host offloading"):
+            build()
+    else:
+        assert build().table_group == (
+            (4, 5) if layout == "attn_tp_sharded" else tuple(range(8))
+        )
 
 
 def test_ple_table_rejects_unsupported_storage_dtype() -> None:
@@ -3835,6 +3915,7 @@ def test_ple_fp8_checkpoint_table_reads_like_dequantized_table(
             config,
             mapping,
             [scale, shard] if scale_first else [shard, scale],
+            quant_config=None,
             include_visual=False,
         )
 
@@ -3876,6 +3957,7 @@ def test_ple_unsplit_checkpoint_key_maps_to_lookup():
         SimpleNamespace(num_experts=None, split_ngram_parts=1),
         SimpleNamespace(),
         [("ple.ngram_embedding.weight", source)],
+        quant_config=None,
         include_visual=False,
     )
     assert loaded == {"ple.lookup.ngram_embedding.weight"}
@@ -3909,6 +3991,7 @@ def test_ple_ngram_reciprocals_are_derived_buffer() -> None:
         SimpleNamespace(num_experts=None, split_ngram_parts=1),
         SimpleNamespace(),
         [("ngram_heads_vocab_sizes", sizes)],
+        quant_config=None,
         include_visual=False,
     )
     expected = prepare_ngram_reciprocals(sizes.cpu().tolist(), device=sizes.device)
@@ -4119,6 +4202,7 @@ def test_qwen4_exp_nextn_shares_unquantized_target_head(monkeypatch, attention_d
         rms_norm_eps=1e-6,
         num_hidden_layers=1,
         tie_word_embeddings=False,
+        draft_moe_quantization="none",
     )
     mapping = Mapping(
         rank=0,
