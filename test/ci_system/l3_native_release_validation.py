@@ -893,6 +893,11 @@ def _interrupted_by_signal(signum: int, frame: FrameType | None) -> None:
     raise KeyboardInterrupt(f"received signal {signum}")
 
 
+def _receipt_file_name(iteration: int) -> str:
+    """Return the receipt file name for the 1-based iteration index."""
+    return f"iteration-{iteration:03d}.json"
+
+
 def run_iteration(
     iteration: int,
     config: ValidationConfig,
@@ -919,7 +924,7 @@ def run_iteration(
             a receipt whose final path exists.
     """
     log_name = f"iteration-{iteration:03d}.log"
-    receipt_name = f"iteration-{iteration:03d}.json"
+    receipt_name = _receipt_file_name(iteration)
     log_path = output_dir / log_name
     print(
         f"[l3-validation] iteration {iteration}/{config.iterations}: "
@@ -1085,7 +1090,7 @@ def run_validation(
             print(f"[l3-validation] {stop_reason}", flush=True)
         else:
             for iteration in range(1, config.iterations + 1):
-                receipt_path = output_dir / f"iteration-{iteration:03d}.json"
+                receipt_path = output_dir / _receipt_file_name(iteration)
                 try:
                     receipt_name, status, reasons = run_iteration(
                         iteration, config, command, output_dir, executor
