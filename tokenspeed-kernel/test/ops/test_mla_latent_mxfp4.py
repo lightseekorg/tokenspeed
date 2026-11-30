@@ -589,6 +589,249 @@ def test_gluon_decode_refuses_other_geometries():
         )
 
 
+_VALUE = 128
+
+
+def _value_weight(heads: int, seed: int) -> torch.Tensor:
+    """W_UV as the projected decode reads it: the K-major ``[heads, 512,
+    128]`` view of a contiguous ``[heads, 128, 512]`` BF16 weight."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    weight = torch.randn(heads, _VALUE, RANK, device="cuda", generator=g) * 0.05
+    return weight.to(torch.bfloat16).transpose(1, 2)
+
+
+def _gate(tokens: int, heads: int, seed: int) -> torch.Tensor:
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    return torch.randn(tokens, heads * _VALUE, device="cuda", generator=g).to(
+        torch.bfloat16
+    )
+
+
+def _project_fp32(latent, weight, gate):
+    """FP32 ``(latent @ W_UV[h]) * sigmoid(gate)`` rows."""
+    out = torch.einsum("thr,hrv->thv", latent.float(), weight.float())
+    out = out.reshape(latent.shape[0], -1)
+    return out if gate is None else out * torch.sigmoid(gate.float())
+
+
+def _check_projected(out, q, cache, topk_slots, topk_lens, scale, weight, gate):
+    """``out`` against the unfused decode + value GEMM (the path it replaces)
+    and against FP32 attention over the decoded rows projected in FP32."""
+    from tokenspeed_kernel.ops.attention.mla import mla_project_value
+
+    tokens, heads = q.shape[:2]
+    latent = mxfp4_sparse_mla_decode(
+        q, cache, topk_slots, topk_lens, kv_lora_rank=RANK, softmax_scale=scale
+    )
+    unfused = mla_project_value(latent, weight, gate=gate)
+    # Same products; the fused merge reads BF16 partials and its order and
+    # FMA contraction differ, so the BF16 latent can round an ulp or two apart.
+    diff = (out.float() - unfused.float()).abs().max().item()
+    assert diff <= 1e-2 * unfused.float().abs().max().item(), diff
+    checked = torch.arange(tokens, device="cuda")[: min(tokens, 24)]
+    ref_latent = _reference_attention(
+        q[checked],
+        _rows(cache, _all_slots()),
+        topk_slots[checked],
+        topk_lens[checked],
+        scale,
+    )
+    ref = _project_fp32(ref_latent, weight, None if gate is None else gate[checked])
+    err = (out[checked].float() - ref).abs().max().item()
+    assert err <= 6e-2 * ref.abs().max().item(), err
+
+
+@_gfx950
+@pytest.mark.parametrize("tokens", [1, 4, 16, 32, 64, 128])
+@pytest.mark.parametrize("gated", [False, True])
+def test_gluon_decode_projected_value_matches_unfused_and_fp32(tokens, gated):
+    from tokenspeed_kernel.ops.attention.dsa.mxfp4 import (
+        mxfp4_sparse_mla_decode_projected_value,
+        mxfp4_sparse_mla_decode_projected_value_supported,
+    )
+
+    heads, topk = 12, 2048
+    assert mxfp4_sparse_mla_decode_projected_value_supported(
+        tokens=tokens, heads=heads, topk=topk, kv_lora_rank=RANK, value_head_dim=_VALUE
+    )
+    cache, q, topk_slots, topk_lens, scale = _attention_inputs(
+        tokens, heads, topk, True
+    )
+    if tokens > 2:
+        topk_lens[1] = 0  # a row with no key projects to zero
+    weight = _value_weight(heads, 31 + tokens)
+    gate = _gate(tokens, heads, 77 + tokens) if gated else None
+    out = torch.full(
+        (tokens, heads * _VALUE), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    returned = mxfp4_sparse_mla_decode_projected_value(
+        q,
+        cache,
+        topk_slots,
+        topk_lens,
+        weight,
+        kv_lora_rank=RANK,
+        softmax_scale=scale,
+        gate=gate,
+        out=out,
+    )
+    assert returned is out
+    if tokens > 2:
+        assert not out[1].any()
+    _check_projected(out, q, cache, topk_slots, topk_lens, scale, weight, gate)
+
+
+@_gfx950
+@pytest.mark.parametrize(
+    "num_kv_splits,partial_dtype",
+    [
+        (2, torch.bfloat16),
+        (3, torch.bfloat16),
+        (16, torch.bfloat16),
+        (32, torch.bfloat16),
+        (64, torch.bfloat16),
+        (3, torch.float32),
+        (32, torch.float32),
+    ],
+)
+def test_gluon_decode_projected_value_split_counts_agree(num_kv_splits, partial_dtype):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_decode import (
+        launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950,
+    )
+
+    tokens, heads = 4, 12
+    cache, q, topk_slots, topk_lens, scale = _attention_inputs(
+        tokens, heads, 2048, True
+    )
+    topk_lens[1] = 0
+    topk_lens[2] = 70  # fewer tiles than splits: some splits are empty
+    weight = _value_weight(heads, 5)
+    gate = _gate(tokens, heads, 6)
+    out = torch.empty(tokens, heads * _VALUE, dtype=torch.bfloat16, device="cuda")
+    launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950(
+        q,
+        cache,
+        topk_slots,
+        topk_lens,
+        page_size=64,
+        page_stride=cache.stride(0),
+        row_stride=ROW,
+        softmax_scale=scale,
+        value_weight=weight,
+        gate=gate,
+        out=out,
+        num_kv_splits=num_kv_splits,
+        partial_dtype=partial_dtype,
+    )
+    assert not out[1].any()
+    _check_projected(out, q, cache, topk_slots, topk_lens, scale, weight, gate)
+
+
+@_gfx950
+def test_gluon_decode_projected_value_replays_in_a_cuda_graph():
+    from tokenspeed_kernel.ops.attention.dsa.mxfp4 import (
+        mxfp4_sparse_mla_decode_projected_value,
+    )
+
+    tokens, heads = 4, 12
+    cache, q, topk_slots, topk_lens, scale = _attention_inputs(
+        tokens, heads, 2048, True
+    )
+    weight = _value_weight(heads, 8)
+    gate = _gate(tokens, heads, 9)
+    out = torch.empty(tokens, heads * _VALUE, dtype=torch.bfloat16, device="cuda")
+
+    def run(o):
+        return mxfp4_sparse_mla_decode_projected_value(
+            q,
+            cache,
+            topk_slots,
+            topk_lens,
+            weight,
+            kv_lora_rank=RANK,
+            softmax_scale=scale,
+            gate=gate,
+            out=o,
+        )
+
+    run(out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(out)
+    _, q2, slots2, lens2, _ = _attention_inputs(tokens, heads, 2048, True, seed=9)
+    q.copy_(q2)
+    topk_slots.copy_(slots2)
+    topk_lens.copy_(lens2)
+    gate.copy_(_gate(tokens, heads, 10))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, run(torch.empty_like(out)))
+
+
+@_gfx950
+def test_gluon_decode_projected_value_refuses_other_sizes():
+    from tokenspeed_kernel.ops.attention.dsa.mxfp4 import (
+        mxfp4_sparse_mla_decode_projected_value_supported,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_decode import (
+        launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950,
+    )
+
+    def supported(tokens=4, heads=12, topk=2048, value=_VALUE):
+        return mxfp4_sparse_mla_decode_projected_value_supported(
+            tokens=tokens,
+            heads=heads,
+            topk=topk,
+            kv_lora_rank=RANK,
+            value_head_dim=value,
+        )
+
+    assert supported()
+    assert not supported(heads=16)  # not Kimi TP8's projection
+    assert not supported(value=64)
+    assert supported(tokens=128)  # four key splits
+    assert not supported(tokens=256)  # two key splits: the unfused path is faster
+    assert not supported(tokens=600)  # one key split: nothing to merge
+    assert not supported(topk=64)  # one 64-key tile: one split
+
+    tokens, heads = 4, 12
+    cache, q, topk_slots, topk_lens, scale = _attention_inputs(
+        tokens, heads, 2048, True
+    )
+    weight = _value_weight(heads, 1)
+    out = torch.empty(tokens, heads * _VALUE, dtype=torch.bfloat16, device="cuda")
+    launch = dict(
+        page_size=64,
+        page_stride=cache.stride(0),
+        row_stride=ROW,
+        softmax_scale=scale,
+    )
+    # Nothing to merge; FP32 partials of 64 splits past the LDS.
+    for splits, partial_dtype in ((1, torch.bfloat16), (64, torch.float32)):
+        with pytest.raises(ValueError, match="key splits"):
+            launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950(
+                q,
+                cache,
+                topk_slots,
+                topk_lens,
+                value_weight=weight,
+                out=out,
+                num_kv_splits=splits,
+                partial_dtype=partial_dtype,
+                **launch,
+            )
+    for bad in (
+        dict(value_weight=weight.contiguous(), out=out),  # not K-major
+        dict(value_weight=weight, out=out[:, :-1]),
+        dict(value_weight=weight, out=out.float()),
+        dict(value_weight=weight, out=out, gate=out.float()),
+    ):
+        with pytest.raises(ValueError, match="K-major"):
+            launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950(
+                q, cache, topk_slots, topk_lens, **bad, **launch
+            )
+
+
 def test_sparse_attention_writes_into_a_strided_out():
     num_slots, tokens, heads = 256, 4, 12
     g = torch.Generator(device="cuda").manual_seed(7)

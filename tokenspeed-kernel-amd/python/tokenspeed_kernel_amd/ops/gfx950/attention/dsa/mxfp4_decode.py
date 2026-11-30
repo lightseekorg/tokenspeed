@@ -46,7 +46,9 @@ import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
     _GFX950_COMPUTE_UNITS,
+    _GFX950_XCDS,
     _dsa_dense_mfma_reduce_kernel,
+    _dsa_dense_mfma_reduce_project_kernel,
     _dsa_online_softmax,
     _dsa_store_output,
     _load_selected,
@@ -57,7 +59,9 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_prefill import (
 )
 
 __all__ = [
+    "gluon_mxfp4_sparse_mla_decode_projected_value_supported_gfx950",
     "launch_gluon_mxfp4_sparse_mla_decode_gfx950",
+    "launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950",
     "mxfp4_sparse_mla_decode_num_kv_splits",
 ]
 
@@ -507,6 +511,148 @@ def mxfp4_sparse_mla_decode_num_kv_splits(tokens: int, heads: int, topk: int) ->
     return max(1, min(tiles, _MAX_SPLITS, triton.cdiv(target_ctas, base_ctas)))
 
 
+def _check_decode_inputs(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor,
+    *,
+    page_size: int,
+    page_stride: int,
+    row_stride: int,
+) -> tuple[int, int]:
+    """Validate a decode launch's query, cache view and top-k rows; returns
+    ``(tokens, heads)``."""
+    tokens, heads, head_dim = q.shape
+    if q.dtype != torch.bfloat16 or head_dim != _KV_LORA_RANK + _ROPE_DIM:
+        raise ValueError(
+            f"q must be BF16 [tokens, heads, {_KV_LORA_RANK + _ROPE_DIM}], got "
+            f"{tuple(q.shape)} {q.dtype}"
+        )
+    if q.stride(-1) != 1:
+        raise ValueError("q needs unit channel stride")
+    if (
+        row_stride != _ROW_BYTES
+        or page_stride < page_size * row_stride
+        or page_stride % 16
+        or kv_cache.data_ptr() % 16
+    ):
+        raise ValueError(
+            f"the gfx950 MXFP4 decode kernel reads 16-byte aligned pages of dense "
+            f"{_ROW_BYTES}-byte rows, got page_size={page_size} page_stride={page_stride} "
+            f"row_stride={row_stride}"
+        )
+    span = (kv_cache.shape[0] - 1) * page_stride + page_size * row_stride
+    if span >= 2**31:
+        raise ValueError(
+            f"the MXFP4 cache view ({span} bytes) exceeds the kernel's 32-bit "
+            "buffer offsets"
+        )
+    if topk_slots.dtype != torch.int32 or topk_slots.dim() != 2:
+        raise ValueError("topk_slots must be int32 [tokens, topk]")
+    if topk_slots.shape[0] != tokens or topk_slots.stride(1) != 1:
+        raise ValueError(
+            f"topk_slots {tuple(topk_slots.shape)} is not a dense [{tokens}, topk]"
+        )
+    if topk_lens.dtype != torch.int32 or topk_lens.shape != (tokens,):
+        raise ValueError(f"topk_lens must be int32 [{tokens}]")
+    if tokens * heads * (_KV_LORA_RANK + _ROPE_DIM) >= 2**31:
+        raise ValueError("the query exceeds the kernel's 32-bit buffer offsets")
+    return tokens, heads
+
+
+def _launch_decode_core(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor,
+    stage_out: torch.Tensor,
+    stage_strides: tuple[int, int, int],
+    partial_lse: torch.Tensor,
+    lse_strides: tuple[int, int, int],
+    *,
+    page_size: int,
+    page_stride: int,
+    softmax_scale: float,
+    num_kv_splits: int,
+    store_lse: bool,
+    waves_per_eu: int,
+) -> None:
+    tokens, heads = q.shape[:2]
+    topk = topk_slots.shape[1]
+    _mxfp4_sparse_decode_kernel[(tokens, triton.cdiv(heads, _BLOCK_H), num_kv_splits)](
+        q,
+        kv_cache,
+        kv_cache.view(torch.bfloat16),
+        topk_slots,
+        topk_lens,
+        stage_out,
+        partial_lse,
+        q.stride(0),
+        q.stride(1),
+        *stage_strides,
+        *lse_strides,
+        topk_slots.stride(0),
+        page_size,
+        page_stride,
+        float(softmax_scale),
+        heads,
+        num_kv_splits,
+        TOPK=topk,
+        ROW_BYTES=_ROW_BYTES,
+        BLOCK_H=_BLOCK_H,
+        TILE_K=_TILE_K,
+        SPLIT_KV=num_kv_splits > 1,
+        STORE_LSE=store_lse,
+        num_warps=4,
+        waves_per_eu=waves_per_eu,
+    )
+
+
+def _launch_decode_partials(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor,
+    *,
+    page_size: int,
+    page_stride: int,
+    softmax_scale: float,
+    num_kv_splits: int,
+    waves_per_eu: int,
+    partial_dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The decode core over ``num_kv_splits > 1`` key splits: the normalized
+    split partials ``[tokens, heads, splits, 512]`` and their FP32 LSEs
+    ``[tokens, heads, splits]``."""
+    tokens, heads = q.shape[:2]
+    stage_out = torch.empty(
+        (tokens, heads, num_kv_splits, _KV_LORA_RANK),
+        dtype=partial_dtype,
+        device=q.device,
+    )
+    partial_lse = torch.empty(
+        (tokens, heads, num_kv_splits), dtype=torch.float32, device=q.device
+    )
+    _launch_decode_core(
+        q,
+        kv_cache,
+        topk_slots,
+        topk_lens,
+        stage_out,
+        stage_out.stride()[:3],
+        partial_lse,
+        partial_lse.stride(),
+        page_size=page_size,
+        page_stride=page_stride,
+        softmax_scale=softmax_scale,
+        num_kv_splits=num_kv_splits,
+        store_lse=False,
+        waves_per_eu=waves_per_eu,
+    )
+    return stage_out, partial_lse
+
+
 def launch_gluon_mxfp4_sparse_mla_decode_gfx950(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -543,39 +689,15 @@ def launch_gluon_mxfp4_sparse_mla_decode_gfx950(
     Returns:
         ``out``.
     """
-    tokens, heads, head_dim = q.shape
-    if q.dtype != torch.bfloat16 or head_dim != _KV_LORA_RANK + _ROPE_DIM:
-        raise ValueError(
-            f"q must be BF16 [tokens, heads, {_KV_LORA_RANK + _ROPE_DIM}], got "
-            f"{tuple(q.shape)} {q.dtype}"
-        )
-    if q.stride(-1) != 1:
-        raise ValueError("q needs unit channel stride")
-    if (
-        row_stride != _ROW_BYTES
-        or page_stride < page_size * row_stride
-        or page_stride % 16
-        or kv_cache.data_ptr() % 16
-    ):
-        raise ValueError(
-            f"the gfx950 MXFP4 decode kernel reads 16-byte aligned pages of dense "
-            f"{_ROW_BYTES}-byte rows, got page_size={page_size} page_stride={page_stride} "
-            f"row_stride={row_stride}"
-        )
-    span = (kv_cache.shape[0] - 1) * page_stride + page_size * row_stride
-    if span >= 2**31:
-        raise ValueError(
-            f"the MXFP4 cache view ({span} bytes) exceeds the kernel's 32-bit "
-            "buffer offsets"
-        )
-    if topk_slots.dtype != torch.int32 or topk_slots.dim() != 2:
-        raise ValueError("topk_slots must be int32 [tokens, topk]")
-    if topk_slots.shape[0] != tokens or topk_slots.stride(1) != 1:
-        raise ValueError(
-            f"topk_slots {tuple(topk_slots.shape)} is not a dense [{tokens}, topk]"
-        )
-    if topk_lens.dtype != torch.int32 or topk_lens.shape != (tokens,):
-        raise ValueError(f"topk_lens must be int32 [{tokens}]")
+    tokens, heads = _check_decode_inputs(
+        q,
+        kv_cache,
+        topk_slots,
+        topk_lens,
+        page_size=page_size,
+        page_stride=page_stride,
+        row_stride=row_stride,
+    )
     if (
         out.shape != (tokens, heads, _KV_LORA_RANK)
         or out.dtype != q.dtype
@@ -589,8 +711,6 @@ def launch_gluon_mxfp4_sparse_mla_decode_gfx950(
         raise ValueError(f"lse must be FP32 [{tokens}, {heads}]")
     if tokens == 0:
         return out
-    if tokens * heads * (_KV_LORA_RANK + _ROPE_DIM) >= 2**31:
-        raise ValueError("the query exceeds the kernel's 32-bit buffer offsets")
 
     topk = topk_slots.shape[1]
     if num_kv_splits is None:
@@ -598,74 +718,255 @@ def launch_gluon_mxfp4_sparse_mla_decode_gfx950(
     if not 1 <= num_kv_splits <= _MAX_SPLITS:
         raise ValueError(f"num_kv_splits must be in [1, {_MAX_SPLITS}]")
     if num_kv_splits == 1:
-        stage_out = out
-        stride_o_t, stride_o_h, stride_o_s = out.stride(0), out.stride(1), 0
-        partial_lse = out if lse is None else lse
-        stride_lse_t, stride_lse_h = (0, 0) if lse is None else lse.stride()
-        stride_lse_s = 0
-    else:
-        stage_out = torch.empty(
-            (tokens, heads, num_kv_splits, _KV_LORA_RANK),
-            dtype=torch.float32,
-            device=q.device,
+        _launch_decode_core(
+            q,
+            kv_cache,
+            topk_slots,
+            topk_lens,
+            out,
+            (out.stride(0), out.stride(1), 0),
+            out if lse is None else lse,
+            (0, 0, 0) if lse is None else (*lse.stride(), 0),
+            page_size=page_size,
+            page_stride=page_stride,
+            softmax_scale=softmax_scale,
+            num_kv_splits=1,
+            store_lse=lse is not None,
+            waves_per_eu=waves_per_eu,
         )
-        partial_lse = torch.empty(
-            (tokens, heads, num_kv_splits), dtype=torch.float32, device=q.device
-        )
-        stride_o_t, stride_o_h, stride_o_s = stage_out.stride()[:3]
-        stride_lse_t, stride_lse_h, stride_lse_s = partial_lse.stride()
-
-    _mxfp4_sparse_decode_kernel[(tokens, triton.cdiv(heads, _BLOCK_H), num_kv_splits)](
+        return out
+    stage_out, partial_lse = _launch_decode_partials(
         q,
         kv_cache,
-        kv_cache.view(torch.bfloat16),
         topk_slots,
         topk_lens,
-        stage_out,
-        partial_lse,
-        q.stride(0),
-        q.stride(1),
-        stride_o_t,
-        stride_o_h,
-        stride_o_s,
-        stride_lse_t,
-        stride_lse_h,
-        stride_lse_s,
-        topk_slots.stride(0),
-        page_size,
-        page_stride,
-        float(softmax_scale),
-        heads,
-        num_kv_splits,
-        TOPK=topk,
-        ROW_BYTES=_ROW_BYTES,
-        BLOCK_H=_BLOCK_H,
-        TILE_K=_TILE_K,
-        SPLIT_KV=num_kv_splits > 1,
-        STORE_LSE=lse is not None and num_kv_splits == 1,
-        num_warps=4,
+        page_size=page_size,
+        page_stride=page_stride,
+        softmax_scale=softmax_scale,
+        num_kv_splits=num_kv_splits,
         waves_per_eu=waves_per_eu,
     )
-    if num_kv_splits > 1:
-        _dsa_dense_mfma_reduce_kernel[(tokens, heads)](
-            stage_out,
-            partial_lse,
-            out,
-            out if lse is None else lse,
-            stage_out.stride(0),
-            stage_out.stride(1),
-            stage_out.stride(2),
-            partial_lse.stride(0),
-            partial_lse.stride(1),
-            partial_lse.stride(2),
-            out.stride(0),
-            out.stride(1),
-            0 if lse is None else lse.stride(0),
-            0 if lse is None else lse.stride(1),
-            num_kv_splits,
-            D_V=_KV_LORA_RANK,
-            MAX_SPLITS=triton.next_power_of_2(num_kv_splits),
-            STORE_LSE=lse is not None,
-            num_warps=4,
+    _dsa_dense_mfma_reduce_kernel[(tokens, heads)](
+        stage_out,
+        partial_lse,
+        out,
+        out if lse is None else lse,
+        stage_out.stride(0),
+        stage_out.stride(1),
+        stage_out.stride(2),
+        partial_lse.stride(0),
+        partial_lse.stride(1),
+        partial_lse.stride(2),
+        out.stride(0),
+        out.stride(1),
+        0 if lse is None else lse.stride(0),
+        0 if lse is None else lse.stride(1),
+        num_kv_splits,
+        D_V=_KV_LORA_RANK,
+        MAX_SPLITS=triton.next_power_of_2(num_kv_splits),
+        STORE_LSE=lse is not None,
+        num_warps=4,
+    )
+    return out
+
+
+# The projected reduction's LDS: the split partials of its tokens, a value
+# column block and the 16-row BF16 latent tile, within gfx950's 160 KiB.
+_PROJECT_LDS_BYTES = 160 * 1024
+_PROJECT_HEADS = 12
+_PROJECT_VALUE_DIM = 128
+
+
+def _projected_value_block(
+    tokens: int, max_splits: int, partial_bytes: int
+) -> tuple[int, int] | None:
+    """``(BLOCK_T, BLOCK_N)`` of the projected reduction: the FP8 path's
+    choice (a token a program with the narrowest value block whose programs
+    fit one a CU, else two tokens a program) restricted to the blocks whose
+    staged partials fit the LDS with at least four partial rows a program
+    (one a warp). None when no block fits."""
+    candidates = []
+    for block_n in (32, 64):
+        if _PROJECT_HEADS * tokens * (_PROJECT_VALUE_DIM // block_n) <= (
+            _GFX950_COMPUTE_UNITS
+        ):
+            candidates.append((1, block_n))
+    candidates += [(2, 64), (1, 64), (1, 32)]
+    for block_t, block_n in candidates:
+        lds = (
+            max_splits * block_t * _KV_LORA_RANK * partial_bytes
+            + _KV_LORA_RANK * block_n * 2
+            + 16 * _KV_LORA_RANK * 2
+            + max_splits * block_t * 4
         )
+        if max_splits * block_t >= 4 and lds <= _PROJECT_LDS_BYTES:
+            return block_t, block_n
+    return None
+
+
+def gluon_mxfp4_sparse_mla_decode_projected_value_supported_gfx950(
+    *,
+    tokens: int,
+    heads: int,
+    topk: int,
+    kv_lora_rank: int,
+    value_head_dim: int,
+) -> bool:
+    """Whether :func:`launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950`
+    serves a decode of this size: Kimi TP8's value projection (12 heads of
+    128 values over the 512-channel latent) after at least four key splits
+    whose BF16 partials fit the projected reduction's LDS. With two or three
+    splits (more than 128 rows) the merge has too few partial rows a program
+    to hide the value GEMM, and the fused launch measured slower than the
+    unfused reduce + GEMM on MI355X (103 us vs 94 us at 256 rows). Host
+    values only."""
+    if (
+        tokens < 1
+        or (heads, value_head_dim, kv_lora_rank)
+        != (_PROJECT_HEADS, _PROJECT_VALUE_DIM, _KV_LORA_RANK)
+        or topk < 1
+    ):
+        return False
+    splits = mxfp4_sparse_mla_decode_num_kv_splits(tokens, heads, topk)
+    return (
+        splits >= 4
+        and _projected_value_block(tokens, triton.next_power_of_2(splits), 2)
+        is not None
+    )
+
+
+def launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor,
+    *,
+    page_size: int,
+    page_stride: int,
+    row_stride: int,
+    softmax_scale: float,
+    value_weight: torch.Tensor,
+    gate: torch.Tensor | None = None,
+    out: torch.Tensor,
+    num_kv_splits: int | None = None,
+    waves_per_eu: int = 2,
+    partial_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """:func:`launch_gluon_mxfp4_sparse_mla_decode_gfx950`, then the gated
+    value projection ``out[:, h] = (latent[:, h] @ W_UV[h]) * sigmoid(gate)``
+    with the split reduction and the projection in one launch: the FP8 path's
+    projected reduction (``_dsa_dense_mfma_reduce_project_kernel``) over the
+    MXFP4 core's split partials. The partials are staged in BF16 as the FP8
+    path stages them and the merge is all-FMA, so ``out`` matches the unfused
+    reduce (FP32 partials) + value GEMM to BF16 rounding, not bit for bit.
+
+    ``value_weight`` is the K-major ``[heads, 512, value_head_dim]`` view of a
+    contiguous ``[heads, value_head_dim, 512]`` BF16 weight; ``gate`` (raw, or
+    None) and ``out`` (contiguous) are BF16 ``[tokens, heads *
+    value_head_dim]`` with unit inner stride. ``partial_dtype`` is the split
+    partials' staging type (BF16, or FP32 where the LDS holds them). Returns
+    ``out``. Raises ``ValueError`` for a size
+    :func:`gluon_mxfp4_sparse_mla_decode_projected_value_supported_gfx950`
+    refuses."""
+    tokens, heads = _check_decode_inputs(
+        q,
+        kv_cache,
+        topk_slots,
+        topk_lens,
+        page_size=page_size,
+        page_stride=page_stride,
+        row_stride=row_stride,
+    )
+    weight = value_weight.transpose(1, 2)
+    value = weight.shape[1]
+    rows = (tokens, heads * value)
+    if (
+        tuple(value_weight.shape) != (heads, _KV_LORA_RANK, value)
+        or (heads, value) != (_PROJECT_HEADS, _PROJECT_VALUE_DIM)
+        or not weight.is_contiguous()
+        or value_weight.dtype != torch.bfloat16
+        or tuple(out.shape) != rows
+        or out.dtype != torch.bfloat16
+        or not out.is_contiguous()
+        or (
+            gate is not None
+            and (
+                tuple(gate.shape) != rows
+                or gate.dtype != out.dtype
+                or gate.stride(1) != 1
+            )
+        )
+    ):
+        raise ValueError(
+            "MXFP4 projected decode needs a K-major BF16 value weight "
+            f"[{_PROJECT_HEADS}, {_KV_LORA_RANK}, {_PROJECT_VALUE_DIM}] and BF16 "
+            f"{rows} gate and out rows with unit inner stride"
+        )
+    if partial_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError(f"partial_dtype must be FP32 or BF16, got {partial_dtype}")
+    if tokens == 0:
+        return out
+    topk = topk_slots.shape[1]
+    if num_kv_splits is None:
+        num_kv_splits = mxfp4_sparse_mla_decode_num_kv_splits(tokens, heads, topk)
+    max_splits = triton.next_power_of_2(num_kv_splits)
+    block = _projected_value_block(tokens, max_splits, partial_dtype.itemsize)
+    if not 1 < num_kv_splits <= _MAX_SPLITS or block is None:
+        raise ValueError(
+            f"MXFP4 projected decode needs 2..{_MAX_SPLITS} key splits whose "
+            f"partials fit the LDS, got {num_kv_splits} "
+            "(check gluon_mxfp4_sparse_mla_decode_projected_value_supported_gfx950 "
+            "first)"
+        )
+    stage_out, partial_lse = _launch_decode_partials(
+        q,
+        kv_cache,
+        topk_slots,
+        topk_lens,
+        page_size=page_size,
+        page_stride=page_stride,
+        softmax_scale=softmax_scale,
+        num_kv_splits=num_kv_splits,
+        waves_per_eu=waves_per_eu,
+        partial_dtype=partial_dtype,
+    )
+    block_t, block_n = block
+    _dsa_dense_mfma_reduce_project_kernel[
+        (heads * triton.cdiv(tokens, block_t) * (value // block_n),)
+    ](
+        stage_out,
+        partial_lse,
+        weight,
+        out if gate is None else gate,
+        out,
+        tokens,
+        stage_out.stride(0),
+        stage_out.stride(1),
+        stage_out.stride(2),
+        partial_lse.stride(0),
+        partial_lse.stride(1),
+        partial_lse.stride(2),
+        weight.stride(0),
+        weight.stride(1),
+        0 if gate is None else gate.stride(0),
+        out.stride(0),
+        num_kv_splits,
+        # No FP8 output groups: the trailing FP8 arguments are placeholders.
+        out,
+        out,
+        0,
+        0,
+        HEADS=heads,
+        D_V=_KV_LORA_RANK,
+        N=value,
+        BLOCK_T=block_t,
+        BLOCK_N=block_n,
+        MAX_SPLITS=max_splits,
+        ROUNDED_EVEN=0,
+        ROUNDED_ODD=0,
+        GATE=gate is not None,
+        FP8_OUT=False,
+        NUM_XCDS=_GFX950_XCDS,
+        num_warps=4,
+    )
     return out

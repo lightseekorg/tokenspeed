@@ -47,6 +47,8 @@ from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
 )
 from tokenspeed_kernel.ops.attention.dsa.mxfp4 import (
     mxfp4_sparse_mla_decode,
+    mxfp4_sparse_mla_decode_projected_value,
+    mxfp4_sparse_mla_decode_projected_value_supported,
     mxfp4_sparse_mla_prefill,
 )
 from tokenspeed_kernel.ops.attention.mla import mla_project_value
@@ -943,8 +945,9 @@ class DSABackend(PagedAttentionBackend):
                 logger.info(
                     "DSA sparse leaves (kv_cache=mxfp4): "
                     "dsa_prefill=mxfp4_sparse_mla_prefill (Gluon gfx950), "
-                    "dsa_decode=mxfp4_sparse_mla_decode (Gluon gfx950); both MXFP8 x MXFP4 "
-                    "block-scaled QK, BF16 PV"
+                    "dsa_decode=mxfp4_sparse_mla_decode (Gluon gfx950; split reduce + "
+                    "value projection fused: mxfp4_sparse_mla_decode_projected_value); "
+                    "both MXFP8 x MXFP4 block-scaled QK, BF16 PV"
                 )
             return
         try:
@@ -1085,10 +1088,23 @@ class DSABackend(PagedAttentionBackend):
         ``topk`` selection merges its key splits straight into a
         ``value_projection`` it is given (``dsa_decode_projected_value``),
         rounding as a projection of its latent output would. Host sizes
-        only. Never over an MXFP4 latent cache, whose core returns the latent."""
+        only. Over an MXFP4 latent cache the merge is
+        ``mxfp4_sparse_mla_decode_projected_value``'s (an all-FMA merge of
+        the core's BF16 split partials, BF16-rounding-close to the unfused
+        reduce and projection), served up to 128 rows (four or more key
+        splits); past that the unfused merge is faster."""
+        if self.kv_cache_mxfp4:
+            return len(
+                self.kvp_group
+            ) == 1 and mxfp4_sparse_mla_decode_projected_value_supported(
+                tokens=tokens,
+                heads=self.num_local_heads,
+                topk=topk,
+                kv_lora_rank=self.kv_lora_rank,
+                value_head_dim=value_head_dim,
+            )
         return (
-            not self.kv_cache_mxfp4
-            and len(self.kvp_group) == 1
+            len(self.kvp_group) == 1
             and self.decode_kernel_plan is None
             and self.kernel_page_size == DSA_SPARSE_PAGE_SIZE
             and dsa_decode_projected_value_supported(
@@ -2779,6 +2795,22 @@ class DSABackend(PagedAttentionBackend):
         keep_all_heads = use_dcp and self._query_holds_every_head(heads)
         topk_slots = topk_indices.view(num_tokens, -1)
         if self.kv_cache_mxfp4:
+            if value_projection is not None:
+                if layer.logit_cap and layer.logit_cap > 0:
+                    raise RuntimeError("the MXFP4 latent cache's core has no logit cap")
+                out = mxfp4_sparse_mla_decode_projected_value(
+                    q_view,
+                    kv_cache,
+                    topk_slots,
+                    topk_lens,
+                    value_projection.weight,
+                    kv_lora_rank=self.kv_lora_rank,
+                    softmax_scale=layer.scaling,
+                    gate=value_projection.gate,
+                    out=value_projection.out,
+                )
+                _quantize_projected_groups(value_projection)
+                return out
             out = self._mxfp4_attention(q_view, layer, kv_cache, topk_slots, topk_lens)
             return _projected(
                 out.reshape(-1, heads * layer.v_head_dim), heads, value_projection

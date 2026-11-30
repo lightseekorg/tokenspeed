@@ -67,6 +67,8 @@ __all__ = [
     "MXFP4_QK_FORMATS",
     "mxfp4_sparse_mla_attention",
     "mxfp4_sparse_mla_decode",
+    "mxfp4_sparse_mla_decode_projected_value",
+    "mxfp4_sparse_mla_decode_projected_value_supported",
     "mxfp4_sparse_mla_prefill",
 ]
 
@@ -479,5 +481,90 @@ def mxfp4_sparse_mla_decode(
         topk_lens,
         kv_lora_rank=kv_lora_rank,
         softmax_scale=softmax_scale,
+        out=out,
+    )
+
+
+def mxfp4_sparse_mla_decode_projected_value_supported(
+    *,
+    tokens: int,
+    heads: int,
+    topk: int,
+    kv_lora_rank: int,
+    value_head_dim: int,
+) -> bool:
+    """Whether ``mxfp4_sparse_mla_decode_projected_value`` serves a decode of
+    this size on this platform. Host values only."""
+    if not current_platform().is_cdna4:
+        return False
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_decode import (
+        gluon_mxfp4_sparse_mla_decode_projected_value_supported_gfx950,
+    )
+
+    return gluon_mxfp4_sparse_mla_decode_projected_value_supported_gfx950(
+        tokens=tokens,
+        heads=heads,
+        topk=topk,
+        kv_lora_rank=kv_lora_rank,
+        value_head_dim=value_head_dim,
+    )
+
+
+def mxfp4_sparse_mla_decode_projected_value(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor | None,
+    value_weight: torch.Tensor,
+    *,
+    kv_lora_rank: int,
+    softmax_scale: float,
+    gate: torch.Tensor | None,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """``mxfp4_sparse_mla_decode`` followed by the gated value projection
+    ``out[:, h] = (latent[:, h] @ value_weight[h]) * sigmoid(gate)``, the
+    split-KV merge and the projection in one launch
+    (``launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950``).
+
+    ``value_weight`` is the K-major ``[heads, kv_lora_rank, value_head_dim]``
+    view of a contiguous BF16 weight; ``gate`` (or None) and ``out`` are BF16
+    ``[tokens, heads * value_head_dim]``. Check
+    ``mxfp4_sparse_mla_decode_projected_value_supported`` first; anything it
+    refuses raises. Returns ``out``.
+    """
+    if not current_platform().is_cdna4:
+        raise RuntimeError("the MXFP4 sparse MLA decode kernel runs on gfx950")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_decode import (
+        launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950,
+    )
+
+    if q.dim() != 3:
+        raise ValueError(f"q must be [tokens, heads, rank + rope], got {q.shape}")
+    tokens, _, head_dim = q.shape
+    page_size, page_stride, row_stride = mla_latent_mxfp4_geometry(
+        kv_cache, mla_mxfp4_row_bytes(kv_lora_rank, head_dim - kv_lora_rank)
+    )
+    if topk_slots.dim() != 2 or topk_slots.shape[0] != tokens:
+        raise ValueError(
+            f"topk_slots {tuple(topk_slots.shape)} is not [{tokens}, topk]"
+        )
+    topk_slots = topk_slots.to(torch.int32).contiguous()
+    topk_lens = (
+        torch.full((tokens,), topk_slots.shape[1], dtype=torch.int32, device=q.device)
+        if topk_lens is None
+        else topk_lens.to(torch.int32).contiguous()
+    )
+    return launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950(
+        q,
+        kv_cache,
+        topk_slots,
+        topk_lens,
+        page_size=page_size,
+        page_stride=page_stride,
+        row_stride=row_stride,
+        softmax_scale=softmax_scale,
+        value_weight=value_weight,
+        gate=gate,
         out=out,
     )
