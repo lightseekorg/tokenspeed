@@ -160,12 +160,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
 
     Everything generic to linear attention -- state paging and cache groups --
     is inherited. Decode and speculative verify share deferred commitment.
-    Executing requests keep FP32 replay records in their execution slots
-    (``bind_execution_slots``: a PD decode node's decode permit, the request
-    row on every other role), outside the cache arena, and one accepted count
-    per slot that every layer shares; cache pages hold only dense
-    checkpoints. The workspace therefore scales with ``max_bs``, not with the
-    resident requests a decode node keeps waiting. A decode commit only
+    Executing requests keep FP32 replay records and one shared accepted count
+    per execution slot (``bind_execution_slots``), outside the cache arena, so
+    the workspace scales with ``max_bs`` rather than resident requests; cache
+    pages hold only dense checkpoints. A decode commit only
     advances the count, except in the forward that ends a request, where it
     folds the records into the live State block; a retraction folds them
     before imaging. Before each verify round, one launch over every layer
@@ -180,10 +178,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
     the conv, the gate GEMV and the recurrence into a single launch.
     """
 
-    # Execution-slot workspace, never in a retraction image: a retraction
-    # folds the victim's records into its dense page by the execution slot it
-    # held (fold_deferred_state), and a request's first forward on a slot
-    # clears that slot's count (reset_execution_workspace).
+    # Execution-slot workspace (never imaged): folded on retraction and cleared
+    # on a slot's first forward.
     workspace_slot_state = (
         "_retained_records",
         "_replay_length",
@@ -216,9 +212,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             raise ValueError(
                 f"unsupported KDA recurrent layout {self.kda_recurrent_layout!r}"
             )
-        # Record rows are execution slots 1..max_bs, the null row 0 and the
-        # padding row max_bs + 1 that rows past a batch read; a decode node's
-        # extra resident requests hold no execution slot and no records.
+        # Execution slots 1..max_bs plus null (0) and graph-padding (max_bs + 1).
         self._record_slot_count = RequestSlotLayout(self.max_bs).capacity
         self._retained_capacity = kda_history_capacity(
             config, self.speculative_num_draft_tokens
@@ -230,10 +224,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # by the executor (bind_request_stop_flags).
         self._request_stopped: torch.Tensor | None = None
         self._request_ends: torch.Tensor | None = None
-        # INT64 [max_bs]: each forward row's execution slot, from the
-        # executor's InputBuffers.execution_slots_buf, bound once
-        # (bind_execution_slots) and refreshed before every forward; a pool
-        # rebind keeps it.
+        # INT64 [max_bs]: bound InputBuffers.execution_slots_buf (survives pool rebind).
         self._execution_slots: torch.Tensor | None = None
         self._reset_replay_state()
         self.kda_backend = kda_backend.strip().lower()
@@ -278,9 +269,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # it before its first forward. A verify round applies it only within
         # [0, capacity - window]; past that its prepare folds the records.
         self._replay_length: torch.Tensor | None = None
-        # INT64 [max_bs]: this verify round's decode rows' execution slots
-        # (left-aligned from 0, padding tail included) and request rows (for
-        # stop-flag lookup in the commit), copied at the verify refresh.
+        # INT64 [max_bs]: left-aligned execution slots (records) and request rows (stop flags).
         self._record_slots: torch.Tensor | None = None
         self._commit_request_slots: torch.Tensor | None = None
         # The recurrent state dtype every layer shares (validate_cache_pool).
@@ -433,14 +422,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
     def reset_execution_workspace(
         self, execution_slots: torch.Tensor, *, stream: torch.Stream
     ) -> None:
-        """Clear the accepted counts a fresh execution slot's previous owner left.
-
-        A previous owner whose end the device did not see (an abort, a finish
-        decided on the host) leaves its records counted; one retracted in this
-        plan was folded from first (fold_deferred_state), on the same stream.
-        A zero count makes every record of the slot unread, so the records
-        themselves need no clearing.
-        """
+        """Zero accepted counts for fresh execution slots so prior records are unread."""
         super().reset_execution_workspace(execution_slots, stream=stream)
         if self._replay_length is not None:
             with stream_scope(stream):
@@ -470,12 +452,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
         """Fold each victim's accepted records into its listed State block.
 
         The scheduler lists a retraction victim's live block per group, the
-        block its decode commits wrote in place, with the execution slot the
-        victim held, whose records those are; a slot without records --
-        restored and not yet decoding -- leaves its block unchanged.
-        Every layer reads the slots' shared counts, which one launch clears
-        once every layer has folded, before this plan's forward can hand the
-        slot to another request. A group the plan does not list for a victim
+        block its decode commits wrote in place, using column 2 (execution
+        slot). Every layer reads the shared counts, then one launch clears
+        them ahead of any fresh-slot reset or forward in this plan. A group
+        the plan does not list for a victim
         (its publication swapped in an equal, complete entry) needs none of
         the victim's records, which the released slot no longer keeps.
         """
@@ -531,9 +511,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             dtype=dtype,
         )
         if self._retained_records is not None:
-            # The extend rows lead the forward, so their execution slots are
-            # the bound vector's first rows; padding rows read the padding
-            # slot and have no live page.
+            # Extend rows lead the forward; padding rows read the padding slot.
             slots = self._execution_slots[: live_indices.numel()]
             history = self._history_for_rows(layer_id, live_indices, slots)
             kda_materialize_retained_state(
@@ -768,10 +746,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         draft_token_num: int,
         req_pool_indices: torch.Tensor,
     ) -> None:
-        # Records follow the bound execution slots; the commit reads each
-        # row's stop flag by its request row, which this workspace copy keeps
-        # for it. A padded graph replay passes a step-runner temporary here,
-        # so nothing keeps a view of it.
+        # Copy request rows for commit stop-flag lookup (req_pool_indices may be temporary).
         self._commit_request_slots[:bs].copy_(req_pool_indices[:bs])
         if self._replay_record_metadata is not None and seq_lens.is_cuda:
             from tokenspeed_kernel.ops.attention.kda.vllm_recoverssm import (
@@ -819,9 +794,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # over live rows: an eager or graph decode, or a mixed forward's
         # decode rows. Each reaches its verify only after this point.
         if self._verify_commit_ctx is not None:
-            # Left-align the round's decode rows (and any graph-bucket
-            # padding tail) from the bound execution slots so prepare,
-            # verify and commit all index _record_slots from row 0.
+            # Left-align decode rows' execution slots so verify/commit index from 0.
             self._record_slots[:bs].copy_(
                 self._execution_slots[num_extends : num_extends + bs]
             )
@@ -1131,8 +1104,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 "(bind_request_stop_flags)"
             )
         correction, key, decay = self._retained_records.unbind(2)
-        # Records and counts by the execution slots left-copied at refresh;
-        # stop flags by the request rows copied there too.
         # The planner clamps each active interval to at least one accepted
         # token. Every layer of a request shares its count, which the second
         # launch writes once from the round's acceptance. A request that

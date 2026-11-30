@@ -1017,10 +1017,8 @@ class ModelExecutor:
         self.runtime_states.reset_states(
             slots, torch.zeros_like(slots, dtype=torch.int32)
         )
-        # The captures' dummy forwards read the bound execution slots, which
-        # still hold the last served batch's. Reset them here, outside any
-        # graph and behind the execution stream's last fill, on the stream the
-        # captures order behind; a replay reads what the scheduler stages.
+        # Reset execution slots after the last fill so capture dummy forwards
+        # never read served slots.
         self.device_module.current_stream(self.device).wait_stream(
             self.execution_stream
         )

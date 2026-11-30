@@ -745,15 +745,12 @@ axis in each layout, preserving its separate Q/K/V channel segments.
 KDA uses retained history for ordinary decode and speculative verification.
 Each KDA State page holds the convolution window and a dense recurrent base,
 and nothing else. Each executing request has a stable execution slot outside
-the LCM arena: the decode permit on a PD decode node, the request row on every
-other role (`ForwardBatch.execution_slots`, see
+the LCM arena (`ForwardBatch.execution_slots`; see
 [Scheduler: execution slots](scheduler.md#execution-slots)). For each KDA
 layer, the slot holds FP32 corrections (U), normalized keys (K) and per-token
-decays; one INT32 count, which every layer shares, counts the updates accepted
-since the dense base of the request's input page. Batch reordering changes
-the mapping from batch rows to execution slots. The decode commit still reads
-each row's end-of-request flag (`RuntimeStates.stopped`) by its request row,
-which on a decode node differs from its execution slot.
+decays; one INT32 count shared across layers tracks updates accepted since the
+dense base. Batch reordering changes the mapping from batch rows to execution
+slots, while decode commit still reads `RuntimeStates.stopped` by request row.
 
 Verify replays the accepted updates in order to reconstruct the current
 state. It appends candidates after that accepted prefix. Commit updates the
@@ -763,10 +760,8 @@ and writes it once, in a second launch after every layer has read it. For
 example, after four candidates and two acceptances, the next verify starts
 writing at index two. Generation stamps identify candidates from the current
 round. Eager execution and CUDA graphs use the same page and execution-slot
-routing: the backend reads the executor's bound execution-slot vector
-(`bind_execution_slots`), and rows past a batch, CUDA-graph padding included,
-read the padding slot `max_bs + 1`, whose count stays zero. Row 0 is never an
-execution slot and also counts zero.
+routing (`bind_execution_slots`): row 0 is the null slot and rows past the
+batch read the padding slot `max_bs + 1`, both with zero count.
 
 Each layer has room for `--kda-history-capacity` records per slot, 16 by
 default; it must be at least the effective verify width, so a window wider
@@ -801,37 +796,19 @@ retraction folds them before its image is stored (above). A published or imaged 
 self-contained dense checkpoint, and prefill to decode transfer carries it
 unchanged.
 
-The scheduler releases an execution slot only when no GPU work of its owner
-is in flight, and it may hand the slot to another request in the same plan.
-The slot's lifecycle is:
+Execution-slot lifecycle follows [Scheduler: execution slots](scheduler.md#execution-slots):
+the executor clears fresh slots' counts before forward
+(`reset_execution_workspace`), retraction folds and clears each victim's
+execution slot ahead of fresh resets (`fold_deferred_state`; every listed fold
+carries a valid slot), and an in-forward finish folds and clears in commit.
+Records never enter a retraction image and are untouched by PD landings,
+request-row rebinds, or restores.
 
-- **Acquire.** A request's first forward on a slot is fresh
-  (`ForwardBatch.execution_slot_fresh`). The slot may still count records of
-  an owner whose end the device did not see (an abort, a finish decided on
-  the host), so the executor clears the fresh slots' counts on the execution
-  stream before the forward (`reset_execution_workspace`).
-- **Retraction.** The plan's state folds name the execution slot the victim
-  held, captured before the retraction released it. `fold_deferred_state`
-  folds the slot's records into the victim's live block and clears its count,
-  on the execution stream ahead of the plan's fresh resets and forward, so a
-  new owner in the same plan starts from zero. A listed fold always carries
-  the valid execution slot the victim forwarded on.
-- **Finish.** The commit of the forward that ends a request folds and clears;
-  any other finish leaves records that the next owner's fresh reset clears.
-- **Request rows.** A PD landing, a request-row rebind and a restore touch no
-  KDA state: records are not keyed by request row and never enter a
-  retraction image (`workspace_slot_state`). A restored request starts fresh
-  on whichever slot it gets.
-
-The cache recipes reserve the record and count storage by execution capacity:
-`RequestSlotLayout(max_bs).capacity` rows, the null and graph-padding rows
-included, whatever the resident request capacity. A decode role's extra
-resident slots therefore add no retained bytes; with 64 extra slots at a
-4-token window this keeps about 1.2 GiB per GPU at Kimi-K3 TP8 and about
-9.7 GiB at TP1 for the KV cache. The recipes budget original QKV, routing and
-generation stamps separately by verify batch size. Adding LCM pages increases
-the space for dense checkpoints while the record budget stays fixed.
-Prefill-only engines allocate no decode records.
+Cache recipes size record and count storage to `RequestSlotLayout(max_bs).capacity`
+rows (including null and padding), independent of `max_resident_requests`, so
+extra decode slots add no retained bytes. Original QKV, routing and generation
+stamps are budgeted separately by verify batch size; prefill-only engines
+allocate no decode records.
 
 ### Python runtime: maps logical to physical, perceives as little as possible
 

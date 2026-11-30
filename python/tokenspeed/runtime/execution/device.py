@@ -613,11 +613,8 @@ class DeviceHandle:
             if len(page_ids)
         }
         # A retraction victim's live blocks in groups that defer their decode
-        # state, whether or not its image was taken: (n, 3) rows of (request
-        # slot, page id, execution slot), the last the slot the victim held,
-        # which this plan's forward may already hand to another
-        # request as a fresh slot. Passed through whole; the executor's fresh
-        # reset of that slot orders behind the fold on the execution stream.
+        # state, as (n, 3) rows of (request_slot, page, execution_slot),
+        # ordered ahead of any fresh-slot reset on the execution stream.
         folds = {
             group_id: torch.from_numpy(rows.copy())
             for group_id, rows in execution_plan.state_folds_arrays().items()

@@ -260,12 +260,8 @@ RequestProgress AdvanceRequestProgress(const Request& request, fsm::CacheProgres
 
 namespace {
 
-// Read after the event that installs the slot: a D-role permit moves in with
-// the first decode. The resources the request holds record that a forward ran
-// on the slot, so only the first forward of each ownership is fresh -- the
-// first chunk after an admission, the first forward after a peer landing or a
-// restore, a D-role request's first decode. A row without a slot (a D-role
-// remote prefill) leaves the record alone.
+// Stamp the row's execution slot and mark the first forward under this
+// ForwardResources fresh (rows without a slot leave execution_slot_forwarded unset).
 void assignExecutionSlot(ForwardOperationBase& operation, Request& request, Role role) {
     operation.execution_slot = request.ExecutionSlot(role);
     if (operation.execution_slot != -1) {
@@ -1307,11 +1303,8 @@ Scheduler::StateCommitPages Scheduler::liveDeferredStatePages(const Request& req
     if (request.NumComputedTokens() <= request.PrefillSize()) {
         return pages;  // no decode step has run, so no record has
     }
-    // Records accumulate only from forwards on the slot the request holds
-    // now. A restored request that has not forwarded since its restore has
-    // none: its restored live block already holds the folded state, while its
-    // slot's workspace may still hold another owner's records until its first
-    // forward starts it fresh.
+    // Skip folding if no forward ran on this execution slot yet (e.g. restored
+    // and retracted before resuming; its live block is already folded).
     if (!request.ExecutionSlotForwarded()) {
         return pages;
     }
