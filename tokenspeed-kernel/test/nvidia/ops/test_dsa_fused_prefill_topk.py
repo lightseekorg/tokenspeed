@@ -31,22 +31,28 @@ import torch
 from tokenspeed_kernel.platform import current_platform
 
 platform = current_platform()
-if not (torch.cuda.is_available() and platform.is_nvidia and platform.is_blackwell):
-    pytest.skip(
-        "the fused DSA top-k needs an SM100-family GPU", allow_module_level=True
-    )
+if not (torch.cuda.is_available() and platform.is_nvidia):
+    pytest.skip("the fused DSA top-k needs an NVIDIA GPU", allow_module_level=True)
 
 from tokenspeed_kernel._optional import has_optional_package  # noqa: E402
 
 if not has_optional_package("deep_gemm"):
     pytest.skip("the fused DSA top-k builds against deep_gemm", allow_module_level=True)
 
+from tokenspeed_kernel.thirdparty.cuda import fused_mqa_topk  # noqa: E402
+
+# Match the kernel's supported cubins rather than the broader platform family.
+if not fused_mqa_topk.available(torch.device("cuda")):
+    pytest.skip(
+        "the fused DSA top-k needs a supported SM100-family GPU",
+        allow_module_level=True,
+    )
+
 import deep_gemm  # noqa: E402
 from tokenspeed_kernel.ops.attention.dsa import dsa_prefill_topk  # noqa: E402
 from tokenspeed_kernel.ops.attention.dsa.flashinfer import (  # noqa: E402
     has_deterministic_decode_topk,
 )
-from tokenspeed_kernel.thirdparty.cuda import fused_mqa_topk  # noqa: E402
 
 _HEADS = 32
 _DIM = 128
