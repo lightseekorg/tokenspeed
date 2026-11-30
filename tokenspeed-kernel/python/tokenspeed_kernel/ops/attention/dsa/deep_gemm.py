@@ -14,6 +14,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
     INDEX_CANDIDATE_PAGES_FEATURE,
     INDEX_CANDIDATE_SCORES_OUT_FEATURE,
     INDEX_K_WORKSPACE_ROWS_FEATURE,
+    MXFP4_INDEX_QUERY_FORMAT,
     DSAIndexCandidatePages,
 )
 from tokenspeed_kernel.ops.attention.dsa._triton import index_candidates
@@ -35,6 +36,8 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
     quantize_index_query_weights,
     scrub_nonfinite_logits,
 )
+from tokenspeed_kernel.ops.attention.dsv4.deep_gemm import _mxfp4_cache_view
+from tokenspeed_kernel.ops.attention.dsv41.triton import _LAYOUTS
 from tokenspeed_kernel.ops.kvcache.index_k_scale import UNIT_UE8M0_X4
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -424,6 +427,26 @@ def _request_rows(rows: int, device: torch.device) -> torch.Tensor | None:
     )
 
 
+# mxfp4 planes (DSV4.1's index rows, ``kvcache/triton.py``
+# ``index_k_layernorm_fp8_scatter``): each 64-row page holds the rows' E2M1
+# codes, 64 bytes per 128-element key, then one int32 word of four UE8M0
+# scales per row. Only sm100's MQA logits score E2M1 x E2M1 with these scales.
+_MXFP4_CODE_BYTES = _LAYOUTS["index"][2]
+_MXFP4_ROW_BYTES = _LAYOUTS["index"][3]
+_MXFP4_SCALE_BYTES = _MXFP4_ROW_BYTES - _MXFP4_CODE_BYTES
+_MXFP4_SCORING_CAPABILITY = CapabilityRequirement(
+    min_arch_version=ArchVersion(10, 0),
+    max_arch_version=ArchVersion(10, 3),
+    vendors=frozenset({"nvidia"}),
+)
+
+
+def _mxfp4_index_pages(index_k_cache: torch.Tensor, page_size: int) -> torch.Tensor:
+    """A packed ``[slots, 68]`` mxfp4 plane as ``[pages, page_size * 68]``
+    page bytes."""
+    return index_k_cache.view(-1, page_size * _MXFP4_ROW_BYTES)
+
+
 if _HAS_DEEP_GEMM:
     prepare_cuda_toolkit_env()
     import deep_gemm
@@ -497,63 +520,33 @@ if _HAS_DEEP_GEMM:
             operation="DSA paged top-k",
         )
 
-    @register_kernel(
-        "attention",
-        "dsa_decode_topk",
-        name="deep_gemm_dsa_decode_topk",
-        solution="deep_gemm",
-        features=_TOPK_FEATURES,
-        capability=CapabilityRequirement(
-            min_arch_version=ArchVersion(9, 0),
-            vendors=frozenset({"nvidia"}),
-        ),
-        signatures=frozenset(
-            {
-                format_signature(
-                    q=dense_tensor_format(torch.bfloat16),
-                    weights=dense_tensor_format(torch.float32),
-                ),
-                # Raw indexer weights: the fused combine kernel upcasts.
-                format_signature(
-                    q=dense_tensor_format(torch.bfloat16),
-                    weights=dense_tensor_format(torch.bfloat16),
-                ),
-            }
-        ),
-        traits={
-            "q_len": frozenset({1, 2, 3, 4, 5, 6, 7, 8}),
-            "index_heads": frozenset({16, 32, 64}),
-            "head_dim": frozenset({128}),
-            "page_size": frozenset({64}),
-            "topk": frozenset({512, 1024, 2048}),
-            "index_k_format": frozenset({"fp8_scaled"}),
-            "index_k_layout": frozenset({"packed"}),
-        },
-        priority=Priority.PERFORMANT,
-    )
-    def deep_gemm_dsa_decode_topk(
-        q: torch.Tensor,
+    def _deep_gemm_dsa_decode_topk_impl(
+        queries: tuple[torch.Tensor, torch.Tensor | None],
         weights: torch.Tensor,
+        index_k_cache: torch.Tensor,
         seq_lens: torch.Tensor,
         block_table: torch.Tensor,
         *,
         page_size: int,
         topk: int,
-        softmax_scale: float,
-        q_len_per_req: int = 1,
-        index_k_cache: torch.Tensor | None = None,
-        seq_lens_2d: torch.Tensor | None = None,
-        plan: object | None = None,
-        out: torch.Tensor | None = None,
-        lens_out: torch.Tensor | None = None,
-        initial_tokens: int = 0,
-        local_tokens: int = 0,
-        batch_invariant: bool = False,
+        q_len_per_req: int,
+        seq_lens_2d: torch.Tensor | None,
+        plan: object | None,
+        out: torch.Tensor | None,
+        lens_out: torch.Tensor | None,
+        initial_tokens: int,
+        local_tokens: int,
+        batch_invariant: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Dispatch selects BF16/FP32 weights; their producer supplies unit
-        # inner stride, including packed projection views. Metadata buffers
-        # are allocated as contiguous int32 by the backend.
+        """Score encoded index queries over a paged plane, then select top-k.
 
+        The FP8 and mxfp4 decode leaves differ only in how they encode the
+        queries and view the plane. ``queries`` is DeepGEMM's ``(values
+        [tokens, 1, heads, ...], scale words or None)``, ``weights`` the FP32
+        ``[tokens, heads]`` head weights carrying every scale the encoding
+        leaves out, and ``index_k_cache`` the ``[pages, page_size, 1, row_bytes]``
+        page view of the plane.
+        """
         if seq_lens_2d is None or plan is None:
             raise RuntimeError(
                 "DeepGEMM DSA decode top-k requires precomputed plan and "
@@ -567,23 +560,16 @@ if _HAS_DEEP_GEMM:
                 f"got capacity={max_seq_len}, topk={topk}"
             )
 
+        tokens = queries[0].shape[0]
+        device = queries[0].device
         out, lens_out = _check_out(
             out,
             lens_out,
-            tokens=q.shape[0],
+            tokens=tokens,
             topk=topk,
-            device=q.device,
+            device=device,
         )
 
-        q, weights = _pad_index_heads(q, weights)
-        q_fp8, scaled_weights = quantize_index_query_weights(q, weights, softmax_scale)
-
-        kv_cache = index_k_cache.view(
-            -1,
-            int(page_size),
-            1,
-            index_k_cache.shape[-1],
-        )
         # This DeepGEMM build's paged MQA logits kernel only supports next_n == 1:
         # for a grouped q ([num_reqs, next_n>1, ...]) it derives num_kv_multicast
         # from next_n but the schedule_meta was built for multicast 1, tripping an
@@ -595,7 +581,6 @@ if _HAS_DEEP_GEMM:
         # per-request block table to per-token. Row order is unchanged (token t =
         # req t // q_len_per_req), so the downstream top-k and slot mapping, which
         # read the per-request block_table + seq_lens + q_len_per_req, are untouched.
-        tokens = q.shape[0]
         logits_block_table = (
             block_table.repeat_interleave(q_len_per_req, dim=0).contiguous()
             if q_len_per_req > 1
@@ -603,16 +588,15 @@ if _HAS_DEEP_GEMM:
         )
         if deep_gemm.get_pdl() != pdl_enabled():
             deep_gemm.set_pdl(pdl_enabled())
-        q_fp8 = q_fp8.view(tokens, 1, q.shape[1], q.shape[-1])
         logits = deep_gemm.fp8_fp4_paged_mqa_logits(
-            (q_fp8, _query_scales(q_fp8)),
-            kv_cache,
-            scaled_weights,
+            queries,
+            index_k_cache,
+            weights,
             seq_lens_2d,
             logits_block_table,
             plan,
             max_seq_len,
-            indices=_request_rows(tokens, q.device),
+            indices=_request_rows(tokens, device),
         )
         # Scrubbed compact view; the length-aware CuTe DSL top-k reads it in place.
         logits_full = _prepare_logits_for_topk(logits, seq_lens, next_n=q_len_per_req)
@@ -671,6 +655,160 @@ if _HAS_DEEP_GEMM:
 
     @register_kernel(
         "attention",
+        "dsa_decode_topk",
+        name="deep_gemm_dsa_decode_topk",
+        solution="deep_gemm",
+        features=_TOPK_FEATURES,
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 0),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=dense_tensor_format(torch.bfloat16),
+                    weights=dense_tensor_format(torch.float32),
+                ),
+                # Raw indexer weights: the fused combine kernel upcasts.
+                format_signature(
+                    q=dense_tensor_format(torch.bfloat16),
+                    weights=dense_tensor_format(torch.bfloat16),
+                ),
+            }
+        ),
+        traits={
+            "q_len": frozenset({1, 2, 3, 4, 5, 6, 7, 8}),
+            "index_heads": frozenset({16, 32, 64}),
+            "head_dim": frozenset({128}),
+            "page_size": frozenset({64}),
+            "topk": frozenset({512, 1024, 2048}),
+            "index_k_format": frozenset({"fp8_scaled"}),
+            "index_k_layout": frozenset({"packed"}),
+        },
+        priority=Priority.PERFORMANT,
+    )
+    def deep_gemm_dsa_decode_topk(
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        seq_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        *,
+        page_size: int,
+        topk: int,
+        softmax_scale: float,
+        q_len_per_req: int = 1,
+        index_k_cache: torch.Tensor | None = None,
+        seq_lens_2d: torch.Tensor | None = None,
+        plan: object | None = None,
+        out: torch.Tensor | None = None,
+        lens_out: torch.Tensor | None = None,
+        initial_tokens: int = 0,
+        local_tokens: int = 0,
+        batch_invariant: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Dispatch selects BF16/FP32 weights; their producer supplies unit
+        # inner stride, including packed projection views. Metadata buffers
+        # are allocated as contiguous int32 by the backend.
+        q, weights = _pad_index_heads(q, weights)
+        q_fp8, scaled_weights = quantize_index_query_weights(q, weights, softmax_scale)
+        q_fp8 = q_fp8.view(q.shape[0], 1, q.shape[1], q.shape[-1])
+        return _deep_gemm_dsa_decode_topk_impl(
+            (q_fp8, _query_scales(q_fp8)),
+            scaled_weights,
+            index_k_cache.view(-1, int(page_size), 1, index_k_cache.shape[-1]),
+            seq_lens,
+            block_table,
+            page_size=page_size,
+            topk=topk,
+            q_len_per_req=q_len_per_req,
+            seq_lens_2d=seq_lens_2d,
+            plan=plan,
+            out=out,
+            lens_out=lens_out,
+            initial_tokens=initial_tokens,
+            local_tokens=local_tokens,
+            batch_invariant=batch_invariant,
+        )
+
+    @register_kernel(
+        "attention",
+        "dsa_decode_topk",
+        name="deep_gemm_dsa_decode_topk_mxfp4",
+        solution="deep_gemm",
+        features=_TOPK_FEATURES,
+        capability=_MXFP4_SCORING_CAPABILITY,
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=MXFP4_INDEX_QUERY_FORMAT,
+                    weights=dense_tensor_format(weights_dtype),
+                )
+                for weights_dtype in (torch.bfloat16, torch.float32)
+            }
+        ),
+        traits={
+            "q_len": frozenset({1, 2, 3, 4, 5, 6, 7, 8}),
+            "index_heads": frozenset({32, 64}),
+            "head_dim": frozenset({128}),
+            "page_size": frozenset({64}),
+            "topk": frozenset({512, 1024, 2048}),
+            "index_k_format": frozenset({"mxfp4"}),
+            "index_k_layout": frozenset({"packed"}),
+        },
+        priority=Priority.PERFORMANT,
+    )
+    def deep_gemm_dsa_decode_topk_mxfp4(
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        seq_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        *,
+        page_size: int,
+        topk: int,
+        softmax_scale: float,
+        q_scales: torch.Tensor,
+        index_k_cache: torch.Tensor,
+        index_k_format: str,
+        q_len_per_req: int = 1,
+        seq_lens_2d: torch.Tensor | None = None,
+        plan: object | None = None,
+        out: torch.Tensor | None = None,
+        lens_out: torch.Tensor | None = None,
+        initial_tokens: int = 0,
+        local_tokens: int = 0,
+        batch_invariant: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Decode top-k of mxfp4 queries over an mxfp4 plane.
+
+        ``q`` holds E2M1 codes ``[tokens, heads, 64]`` and ``q_scales`` each
+        head's four UE8M0 scales as one int32 word. DeepGEMM applies the
+        query and key scales inside the MMA, so only ``softmax_scale`` is
+        folded into the weights. ``index_k_format`` is ``"mxfp4"`` by
+        selection.
+        """
+        return _deep_gemm_dsa_decode_topk_impl(
+            (
+                q.contiguous().view(torch.int8).unsqueeze(1),
+                q_scales.contiguous().unsqueeze(1),
+            ),
+            weights.float() * softmax_scale,
+            _mxfp4_cache_view(_mxfp4_index_pages(index_k_cache, page_size), page_size),
+            seq_lens,
+            block_table,
+            page_size=page_size,
+            topk=topk,
+            q_len_per_req=q_len_per_req,
+            seq_lens_2d=seq_lens_2d,
+            plan=plan,
+            out=out,
+            lens_out=lens_out,
+            initial_tokens=initial_tokens,
+            local_tokens=local_tokens,
+            batch_invariant=batch_invariant,
+        )
+
+    @register_kernel(
+        "attention",
         "dsa_prefill_topk",
         name="deep_gemm_dsa_prefill_topk",
         solution="deep_gemm",
@@ -725,18 +863,6 @@ if _HAS_DEEP_GEMM:
     ) -> tuple[torch.Tensor, torch.Tensor]:
 
         q = q.contiguous()
-        row_starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
-        row_ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
-        tokens = q.shape[0]
-        out, lens_out = _check_out(
-            out,
-            lens_out,
-            tokens=tokens,
-            topk=topk,
-            device=q.device,
-        )
-        out.fill_(-1)
-
         q, weights = _pad_index_heads(q, weights)
         q_fp8, scaled_weights = quantize_index_query_weights(q, weights, softmax_scale)
         if index_k_fp8 is None or index_k_scale is None:
@@ -772,7 +898,153 @@ if _HAS_DEEP_GEMM:
             if index_k_fp8.dtype == torch.uint8
             else index_k_fp8
         )
-        kv_fp8 = (k_fp8.contiguous(), index_k_scale.squeeze(-1).contiguous())
+        return _deep_gemm_dsa_prefill_topk_impl(
+            (q_fp8, None),
+            scaled_weights,
+            (k_fp8.contiguous(), index_k_scale.squeeze(-1).contiguous()),
+            row_starts,
+            row_ends,
+            topk=topk,
+            max_logits_bytes=max_logits_bytes,
+            candidate_lens_cpu=candidate_lens_cpu,
+            max_seqlen_k=max_seqlen_k,
+            out=out,
+            lens_out=lens_out,
+            initial_tokens=initial_tokens,
+            local_tokens=local_tokens,
+            batch_invariant=batch_invariant,
+        )
+
+    @register_kernel(
+        "attention",
+        "dsa_prefill_topk",
+        name="deep_gemm_dsa_prefill_topk_mxfp4",
+        solution="deep_gemm",
+        features=_TOPK_FEATURES | frozenset({CANDIDATE_LENS_CPU_FEATURE}),
+        capability=_MXFP4_SCORING_CAPABILITY,
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=MXFP4_INDEX_QUERY_FORMAT,
+                    weights=dense_tensor_format(weights_dtype),
+                )
+                for weights_dtype in (torch.bfloat16, torch.float32)
+            }
+        ),
+        traits={
+            "index_heads": frozenset({32, 64}),
+            "head_dim": frozenset({128}),
+            "page_size": frozenset({64}),
+            "topk": frozenset({512, 1024, 2048}),
+            "index_k_format": frozenset({"mxfp4"}),
+            "index_k_layout": frozenset({"packed"}),
+        },
+        priority=Priority.PERFORMANT,
+    )
+    def deep_gemm_dsa_prefill_topk_mxfp4(
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        kv_workspace_slots: torch.Tensor,
+        row_starts: torch.Tensor,
+        row_ends: torch.Tensor,
+        *,
+        topk: int,
+        softmax_scale: float,
+        q_scales: torch.Tensor,
+        index_k_cache: torch.Tensor,
+        page_size: int,
+        index_k_format: str,
+        max_logits_bytes: int | None = None,
+        candidate_lens_cpu: torch.Tensor | None = None,
+        max_seqlen_k: int | None = None,
+        out: torch.Tensor | None = None,
+        lens_out: torch.Tensor | None = None,
+        initial_tokens: int = 0,
+        local_tokens: int = 0,
+        batch_invariant: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Prefill top-k of mxfp4 queries over an mxfp4 plane.
+
+        The workspace rows' codes and scale words are gathered from their
+        pages (codes at ``row * 64``, scales after the page's codes) and
+        scored with the queries' own scales, as in
+        :func:`deep_gemm_dsa_decode_topk_mxfp4`. ``index_k_format`` is
+        ``"mxfp4"`` by selection.
+        """
+        pages = _mxfp4_index_pages(index_k_cache, page_size)
+        slots = kv_workspace_slots.to(device=q.device, dtype=torch.long)
+        page, row = slots // page_size, slots % page_size
+        codes = torch.as_strided(
+            pages,
+            (pages.shape[0], page_size, _MXFP4_CODE_BYTES),
+            (pages.stride(0), _MXFP4_CODE_BYTES, 1),
+        )[page, row]
+        scales = torch.as_strided(
+            pages,
+            (pages.shape[0], page_size, _MXFP4_SCALE_BYTES),
+            (pages.stride(0), _MXFP4_SCALE_BYTES, 1),
+            # as_strided offsets are storage-absolute; planes can start mid-arena.
+            pages.storage_offset() + page_size * _MXFP4_CODE_BYTES,
+        )[page, row]
+        return _deep_gemm_dsa_prefill_topk_impl(
+            (q.contiguous().view(torch.int8), q_scales.contiguous()),
+            weights.float() * softmax_scale,
+            (codes.view(torch.int8), scales.view(torch.int32).squeeze(-1)),
+            row_starts,
+            row_ends,
+            topk=topk,
+            max_logits_bytes=max_logits_bytes,
+            candidate_lens_cpu=candidate_lens_cpu,
+            max_seqlen_k=max_seqlen_k,
+            out=out,
+            lens_out=lens_out,
+            initial_tokens=initial_tokens,
+            local_tokens=local_tokens,
+            batch_invariant=batch_invariant,
+        )
+
+    def _deep_gemm_dsa_prefill_topk_impl(
+        queries: tuple[torch.Tensor, torch.Tensor | None],
+        weights: torch.Tensor,
+        keys: tuple[torch.Tensor, torch.Tensor],
+        row_starts: torch.Tensor,
+        row_ends: torch.Tensor,
+        *,
+        topk: int,
+        max_logits_bytes: int | None,
+        candidate_lens_cpu: torch.Tensor | None,
+        max_seqlen_k: int | None,
+        out: torch.Tensor | None,
+        lens_out: torch.Tensor | None,
+        initial_tokens: int,
+        local_tokens: int,
+        batch_invariant: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Score encoded index queries over workspace-row keys, then select top-k.
+
+        The FP8 and mxfp4 prefill leaves differ only in how they encode the
+        queries and gather the keys. ``queries`` is DeepGEMM's ``(values
+        [tokens, heads, ...], scale words [tokens, heads])``, or ``(values,
+        None)`` for FP8 values whose scales ride in the weights: each tile
+        then takes its unit scales from :func:`_query_scales`, so that
+        constant grows only to a tile.
+        ``weights`` the FP32 ``[tokens, heads]`` head weights carrying every
+        scale the encoding leaves out, and ``keys`` the ``(values, scale
+        words)`` of the workspace rows in workspace-row order.
+        """
+        q_values, q_scale_words = queries
+        device = q_values.device
+        row_starts = row_starts.to(device=device, dtype=torch.int32).contiguous()
+        row_ends = row_ends.to(device=device, dtype=torch.int32).contiguous()
+        tokens = q_values.shape[0]
+        out, lens_out = _check_out(
+            out,
+            lens_out,
+            tokens=tokens,
+            topk=topk,
+            device=device,
+        )
+        out.fill_(-1)
         candidate_lens = (row_ends - row_starts).clamp_min(0)
         lens_out.copy_(
             torch.minimum(candidate_lens, torch.full_like(candidate_lens, int(topk)))
@@ -780,7 +1052,7 @@ if _HAS_DEEP_GEMM:
         if tokens == 0:
             return out, lens_out
 
-        seq_len_sum = max(int(kv_workspace_slots.numel()), 1)
+        seq_len_sum = max(int(keys[0].shape[0]), 1)
         if max_logits_bytes is None:
             max_query_rows = tokens
         else:
@@ -797,11 +1069,18 @@ if _HAS_DEEP_GEMM:
             )
             if deep_gemm.get_pdl() != pdl_enabled():
                 deep_gemm.set_pdl(pdl_enabled())
-            tile_q = q_fp8[start:end].contiguous()
+            tile_q = q_values[start:end].contiguous()
             logits = deep_gemm.fp8_fp4_mqa_logits(
-                (tile_q, _query_scales(tile_q)),
-                kv_fp8,
-                scaled_weights[start:end].contiguous(),
+                (
+                    tile_q,
+                    (
+                        _query_scales(tile_q)
+                        if q_scale_words is None
+                        else q_scale_words[start:end].contiguous()
+                    ),
+                ),
+                keys,
+                weights[start:end].contiguous(),
                 row_starts[start:end],
                 row_ends[start:end],
                 max_seqlen_k=max(tile_max_seqlen_k, 1),
@@ -851,6 +1130,74 @@ if _HAS_DEEP_GEMM:
 
 if _HAS_DEEP_GEMM:
 
+    def _deep_gemm_dsa_index_candidates_impl(
+        queries: tuple[torch.Tensor, torch.Tensor],
+        weights: torch.Tensor,
+        index_k_cache: torch.Tensor,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        causal_lens: torch.Tensor,
+        *,
+        page_size: int,
+        topk: int,
+        initial_tokens: int,
+        local_tokens: int,
+        pages: DSAIndexCandidatePages | None,
+        scores_out: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Score encoded index queries over this rank's owned pages, then
+        select its local candidates.
+
+        The FP8 and mxfp4 candidate leaves differ only in how they encode the
+        queries and view the plane, as the decode leaves do
+        (:func:`_deep_gemm_dsa_decode_topk_impl`): ``queries`` is DeepGEMM's
+        ``(values [rows, 1, heads, ...], scale words)``, ``weights`` the FP32
+        ``[rows, heads]`` head weights carrying every scale the encoding
+        leaves out, and ``index_k_cache`` the ``[pages, page_size, 1, row_bytes]``
+        page view of the plane.
+        """
+        if pages is None:
+            pages, positions, lengths = index_candidates.compact_index_pages(
+                local_page_table,
+                query_requests,
+                causal_lens,
+                page_size,
+            )
+        else:
+            # Compacted once per forward, shared by every tile and layer.
+            pages, positions, lengths = pages.pages, pages.positions, pages.lengths
+        if deep_gemm.get_pdl() != pdl_enabled():
+            deep_gemm.set_pdl(pdl_enabled())
+        # DeepGEMM's scheduler requires nonempty work even when this rank
+        # owns no rows. Read the reserved null page for empty rows, then mask
+        # every dummy score using the original (zero) lengths below.
+        scoring_lengths = lengths.clamp_min(1)
+        rows = _request_rows(queries[0].shape[0], queries[0].device)
+        plan = deep_gemm.get_paged_mqa_logits_metadata(
+            scoring_lengths, page_size, deep_gemm.get_num_sms(), indices=rows
+        )
+        logits = deep_gemm.fp8_fp4_paged_mqa_logits(
+            queries,
+            index_k_cache,
+            weights,
+            scoring_lengths,
+            pages,
+            plan,
+            pages.shape[1] * page_size,
+            indices=rows,
+        )
+        return _select_dcp_index_candidates(
+            logits,
+            positions,
+            lengths,
+            causal_lens,
+            page_size=page_size,
+            topk=topk,
+            initial_tokens=initial_tokens,
+            local_tokens=local_tokens,
+            scores_out=scores_out,
+        )
+
     @register_kernel(
         "attention",
         "dsa_index_candidates",
@@ -895,50 +1242,95 @@ if _HAS_DEEP_GEMM:
         pages: DSAIndexCandidatePages | None = None,
         scores_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if pages is None:
-            pages, positions, lengths = index_candidates.compact_index_pages(
-                local_page_table,
-                query_requests,
-                causal_lens,
-                page_size,
-            )
-        else:
-            # Compacted once per forward, shared by every tile and layer.
-            pages, positions, lengths = pages.pages, pages.positions, pages.lengths
         # The quantizer reads strided rows, as a projection's column view.
         if q.stride(-1) != 1:
             q = q.contiguous()
         q, weights = _pad_index_heads(q, weights)
         q_fp8, weights = quantize_index_query_weights(q, weights, softmax_scale)
-        if deep_gemm.get_pdl() != pdl_enabled():
-            deep_gemm.set_pdl(pdl_enabled())
-        # DeepGEMM's scheduler requires nonempty work even when this rank
-        # owns no rows. Read the reserved null page for empty rows, then mask
-        # every dummy score using the original (zero) lengths below.
-        scoring_lengths = lengths.clamp_min(1)
-        rows = _request_rows(q.shape[0], q.device)
-        plan = deep_gemm.get_paged_mqa_logits_metadata(
-            scoring_lengths, page_size, deep_gemm.get_num_sms(), indices=rows
-        )
         q_fp8 = q_fp8.view(q.shape[0], 1, q.shape[1], q.shape[2])
-        logits = deep_gemm.fp8_fp4_paged_mqa_logits(
+        return _deep_gemm_dsa_index_candidates_impl(
             (q_fp8, _query_scales(q_fp8)),
-            index_k_cache.view(-1, page_size, 1, index_k_cache.shape[-1]),
             weights,
-            scoring_lengths,
-            pages,
-            plan,
-            pages.shape[1] * page_size,
-            indices=rows,
-        )
-        return _select_dcp_index_candidates(
-            logits,
-            positions,
-            lengths,
+            index_k_cache.view(-1, page_size, 1, index_k_cache.shape[-1]),
+            local_page_table,
+            query_requests,
             causal_lens,
             page_size=page_size,
             topk=topk,
             initial_tokens=initial_tokens,
             local_tokens=local_tokens,
+            pages=pages,
+            scores_out=scores_out,
+        )
+
+    @register_kernel(
+        "attention",
+        "dsa_index_candidates",
+        name="deep_gemm_dsa_index_candidates_mxfp4",
+        solution="deep_gemm",
+        features={INDEX_CANDIDATE_PAGES_FEATURE, INDEX_CANDIDATE_SCORES_OUT_FEATURE},
+        priority=Priority.PERFORMANT,
+        capability=_MXFP4_SCORING_CAPABILITY,
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=MXFP4_INDEX_QUERY_FORMAT,
+                    weights=dense_tensor_format(weights_dtype),
+                )
+                for weights_dtype in (torch.bfloat16, torch.float32)
+            }
+        ),
+        traits={
+            "index_heads": frozenset({32, 64}),
+            "head_dim": frozenset({128}),
+            "page_size": frozenset({64}),
+            "index_k_format": frozenset({"mxfp4"}),
+            "index_k_layout": frozenset({"packed"}),
+        },
+    )
+    def deep_gemm_dsa_index_candidates_mxfp4(
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        index_k_cache: torch.Tensor,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        causal_lens: torch.Tensor,
+        *,
+        page_size: int,
+        topk: int,
+        softmax_scale: float,
+        initial_tokens: int,
+        local_tokens: int,
+        q_scales: torch.Tensor,
+        query_group_size: int,
+        index_k_format: str,
+        pages: DSAIndexCandidatePages | None = None,
+        scores_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Local candidates of mxfp4 queries over this rank's mxfp4 pages.
+
+        ``q`` holds E2M1 codes ``[rows, heads, 64]`` and ``q_scales`` each
+        head's four UE8M0 scales as one int32 word; only ``softmax_scale`` is
+        folded into the weights, as in :func:`deep_gemm_dsa_decode_topk_mxfp4`.
+        DeepGEMM scores every row against its own pages and causal length, so
+        ``query_group_size`` (rows of one request's verify window, which a
+        scorer may let share key tiles) leaves the result unchanged.
+        ``index_k_format`` is ``"mxfp4"`` by selection.
+        """
+        return _deep_gemm_dsa_index_candidates_impl(
+            (
+                q.contiguous().view(torch.int8).unsqueeze(1),
+                q_scales.contiguous().unsqueeze(1),
+            ),
+            weights.float() * softmax_scale,
+            _mxfp4_cache_view(_mxfp4_index_pages(index_k_cache, page_size), page_size),
+            local_page_table,
+            query_requests,
+            causal_lens,
+            page_size=page_size,
+            topk=topk,
+            initial_tokens=initial_tokens,
+            local_tokens=local_tokens,
+            pages=pages,
             scores_out=scores_out,
         )
