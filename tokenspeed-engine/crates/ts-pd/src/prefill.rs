@@ -2375,7 +2375,7 @@ impl TransferPeer for PrefillPeer {
         rid: &str,
         cached_tokens: i64,
         bootstrap_logprob: Option<f64>,
-        bootstrap_topk_row: Option<Vec<u8>>,
+        bootstrap_topk_row: Option<&[u8]>,
     ) {
         let Some(sender) = self.senders.get(rid) else {
             return;
@@ -2389,7 +2389,7 @@ impl TransferPeer for PrefillPeer {
             state.bootstrap_logprobs.insert(sender.room, logprob);
         }
         if let Some(row) = bootstrap_topk_row {
-            state.bootstrap_topk_rows.insert(sender.room, row);
+            state.bootstrap_topk_rows.insert(sender.room, row.to_vec());
         }
     }
 }
