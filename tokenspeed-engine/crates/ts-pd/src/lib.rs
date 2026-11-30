@@ -182,11 +182,12 @@ fn span_descriptor_batch_for(lengths: &[u64], override_batch: Option<usize>) -> 
 }
 
 /// Detect whether the configured PD transport runs over RoCE (Ethernet RDMA)
-/// rather than lossless InfiniBand or a non-RDMA transport.
+/// or `ascend_direct`, rather than lossless InfiniBand or a non-RDMA transport.
 ///
-/// Fails closed (`false`) when sysfs is unavailable or when any configured
-/// device reports `InfiniBand`, ensuring lossless IB clusters incur zero
-/// default incast pacing.
+/// Supports optional RDMA `device:port` entries in `ib_device` (for example
+/// `mlx5_0:1`). Fails closed (`false`) when sysfs is unavailable or when any
+/// configured device/port reports `InfiniBand`, ensuring lossless IB clusters
+/// incur zero default incast pacing.
 fn detect_roce_transport_in(sysfs_root: &std::path::Path, protocol: &str, ib_device: &str) -> bool {
     if protocol == "ascend_direct" {
         return true;
@@ -217,12 +218,22 @@ fn detect_roce_transport_in(sysfs_root: &std::path::Path, protocol: &str, ib_dev
     let mut saw_ethernet = false;
     let mut saw_infiniband = false;
     for dev in devices {
-        let ports_dir = sysfs_root.join(&dev).join("ports");
-        let Ok(ports) = std::fs::read_dir(&ports_dir) else {
-            continue;
+        let (dev_name, port_filter) = match dev.split_once(':') {
+            Some((name, port)) if !name.is_empty() && !port.is_empty() => (name, Some(port)),
+            _ => (dev.as_str(), None),
         };
-        for port in ports.filter_map(|e| e.ok()) {
-            let Ok(layer) = std::fs::read_to_string(port.path().join("link_layer")) else {
+        let ports_dir = sysfs_root.join(dev_name).join("ports");
+        let port_paths: Vec<std::path::PathBuf> = match port_filter {
+            Some(port) => vec![ports_dir.join(port)],
+            None => {
+                let Ok(ports) = std::fs::read_dir(&ports_dir) else {
+                    continue;
+                };
+                ports.filter_map(|e| e.ok()).map(|e| e.path()).collect()
+            }
+        };
+        for port_path in port_paths {
+            let Ok(layer) = std::fs::read_to_string(port_path.join("link_layer")) else {
                 continue;
             };
             match layer.trim() {
@@ -715,15 +726,27 @@ mod tests {
         };
         write_layer("mlx5_0", "1", "Ethernet");
         write_layer("mlx5_1", "1", "InfiniBand");
+        write_layer("mlx5_2", "1", "Ethernet");
+        write_layer("mlx5_2", "2", "InfiniBand");
 
         assert!(detect_roce_transport_in(&root, "rdma", "mlx5_0"));
+        assert!(detect_roce_transport_in(&root, "rdma", "mlx5_0:1"));
         assert!(!detect_roce_transport_in(&root, "rdma", "mlx5_1"));
         assert!(!detect_roce_transport_in(&root, "rdma", "mlx5_0,mlx5_1"));
+        assert!(!detect_roce_transport_in(
+            &root,
+            "rdma",
+            "mlx5_0:1,mlx5_1:1"
+        ));
+        assert!(detect_roce_transport_in(&root, "rdma", "mlx5_2:1"));
+        assert!(!detect_roce_transport_in(&root, "rdma", "mlx5_2:2"));
+        assert!(!detect_roce_transport_in(&root, "rdma", "mlx5_2"));
         assert!(!detect_roce_transport_in(&root, "rdma", ""));
         assert!(!detect_roce_transport_in(&root, "tcp", "mlx5_0"));
         assert!(detect_roce_transport_in(&root, "ascend_direct", ""));
 
         let _ = std::fs::remove_dir_all(root.join("mlx5_1"));
+        let _ = std::fs::remove_dir_all(root.join("mlx5_2"));
         assert!(detect_roce_transport_in(&root, "rdma", ""));
 
         let _ = std::fs::remove_dir_all(&root);

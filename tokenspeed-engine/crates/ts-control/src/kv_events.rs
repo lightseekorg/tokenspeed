@@ -223,6 +223,7 @@ fn is_coalesceable_store(event: &KvEvent<'_>) -> bool {
 ///   identical positive `block_size`, exact `block_hashes.len() * block_size
 ///   == token_ids.len()`, and zero duplicate/self-referencing hashes merge.
 fn coalesce_wire_events<'a>(raw: &[KvEvent<'a>], max_blocks: usize) -> Vec<WireEvent<'a>> {
+    let max_blocks = max_blocks.max(1);
     let mut out = Vec::new();
     let mut idx = 0;
     while idx < raw.len() {
@@ -798,7 +799,12 @@ mod tests {
             .collect();
         assert_eq!(parents, [None, Some(128), Some(256)]);
 
-        // max_blocks = 1 matches encode_batch byte-for-byte.
+        // max_blocks = 0 or 1 disables coalescing safely and matches encode_batch byte-for-byte.
+        assert_eq!(coalesce_wire_events(&raw, 0).len(), 300);
+        assert_eq!(
+            encode_coalesced_batch(1.5, &batch, 0, 0),
+            encode_batch(1.5, &batch, 0)
+        );
         assert_eq!(
             encode_coalesced_batch(1.5, &batch, 0, 1),
             encode_batch(1.5, &batch, 0)
