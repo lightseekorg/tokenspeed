@@ -56,7 +56,6 @@ exec ts serve \
     --checkpoint-retention-requests 0 \
     --hf-overrides '{"ple_offload_embedding":true}' \
     --prefill-graph-max-tokens 8192 \
-    --enable-drafter-prefill-graph \
     --enable-qsa-prefill-bf16-scratch \
     --disable-cudagraph-memory-reserve \
     --max-cudagraph-capture-size 32 \
