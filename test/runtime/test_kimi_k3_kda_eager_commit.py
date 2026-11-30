@@ -2786,3 +2786,108 @@ def test_a_masked_overlap_row_keeps_its_count():
         torch.testing.assert_close(
             harness.pool.get_component(layer, "conv_state"), before, atol=0, rtol=0
         )
+
+
+def test_retracted_request_folds_old_permit_and_resumes_on_new_permit():
+    """Retracting request A folds its retained records from permit 2 into its
+    live page; permit 2 can then be reset and reused by request B while A
+    restores onto a different permit (5) and continues identically to an
+    uninterrupted reference."""
+    permuted = _Harness(draft_tokens=T, seed=1951, max_resident_requests=13)
+    reference = _Harness(draft_tokens=T, seed=1951)
+    permuted.params = reference.params
+    permuted.pool.arena.buffer.copy_(reference.pool.arena.buffer)
+
+    page_a = {g: [2 + i] for i, g in enumerate(_STATE_GROUPS)}
+    page_b = {g: [2 + len(_STATE_GROUPS) + i] for i, g in enumerate(_STATE_GROUPS)}
+    seq_len = 8 + T
+    stream = torch.cuda.current_stream()
+
+    # Phase 1: A decodes 2 rounds on request row 9, execution permit 2.
+    for step in range(2):
+        inputs = reference.inputs(1, 1960 + step)
+        inputs["g_raw"] = inputs["mixed_qkv"][:, : reference.key_dim]
+        accepted = torch.tensor([1 + (step % T)], dtype=torch.int32, device=DEV)
+        for harness, req_rows, exec_slots in (
+            (permuted, [9], [2]),
+            (reference, [1], None),
+        ):
+            harness.prepare_metadata(
+                req_rows, page_a, [seq_len], execution_slots=exec_slots
+            )
+            harness.forward(inputs, 1)
+            harness.backend.commit_verified_state(accepted, accepted_path=None)
+        seq_len += T
+
+    assert permuted.backend._replay_length[2].item() > 0
+
+    # Phase 2: retract A (fold permit 2 -> page_a), then regrant permit 2 to B.
+    permuted.backend.fold_deferred_state(
+        {
+            g: torch.tensor([[9, page_a[g][0], 2]], dtype=torch.int32)
+            for g in _STATE_GROUPS
+        },
+        stream=stream,
+    )
+    permuted.backend.reset_execution_workspace(
+        torch.tensor([2], dtype=torch.int64, device=DEV), stream=stream
+    )
+    assert permuted.backend._replay_length[2].item() == 0
+    inputs_b = reference.inputs(1, 1970)
+    inputs_b["g_raw"] = inputs_b["mixed_qkv"][:, : reference.key_dim]
+    permuted.prepare_metadata([10], page_b, [8 + T], execution_slots=[2])
+    permuted.forward(inputs_b, 1)
+    permuted.backend.commit_verified_state(
+        torch.tensor([T], dtype=torch.int32, device=DEV), accepted_path=None
+    )
+    assert permuted.backend._replay_length[2].item() == T
+
+    # Phase 3: restore A on a different request row (11) and permit (5), and
+    # keep decoding; state and outputs must match the uninterrupted reference.
+    permuted.backend.reset_execution_workspace(
+        torch.tensor([5], dtype=torch.int64, device=DEV), stream=stream
+    )
+    for step in range(2, 4):
+        inputs = reference.inputs(1, 1960 + step)
+        inputs["g_raw"] = inputs["mixed_qkv"][:, : reference.key_dim]
+        accepted = torch.tensor([1 + (step % T)], dtype=torch.int32, device=DEV)
+        outs = []
+        for harness, req_rows, exec_slots in (
+            (permuted, [11], [5]),
+            (reference, [1], None),
+        ):
+            harness.prepare_metadata(
+                req_rows, page_a, [seq_len], execution_slots=exec_slots
+            )
+            outs.append(harness.forward(inputs, 1))
+            harness.backend.commit_verified_state(accepted, accepted_path=None)
+        for out_p, out_r in zip(outs[0], outs[1], strict=True):
+            torch.testing.assert_close(out_p, out_r, atol=2e-3, rtol=2e-3)
+        for layer in permuted.layer_ids:
+            torch.testing.assert_close(
+                _logical_state(
+                    permuted,
+                    layer,
+                    page_a[permuted.pool.state_group_by_layer[layer]],
+                    [5],
+                ),
+                _logical_state(
+                    reference,
+                    layer,
+                    page_a[reference.pool.state_group_by_layer[layer]],
+                    [1],
+                ),
+                atol=2e-5,
+                rtol=2e-5,
+            )
+            torch.testing.assert_close(
+                permuted.pool.get_component(layer, "conv_state")[
+                    page_a[permuted.pool.state_group_by_layer[layer]]
+                ],
+                reference.pool.get_component(layer, "conv_state")[
+                    page_a[reference.pool.state_group_by_layer[layer]]
+                ],
+                atol=0,
+                rtol=0,
+            )
+        seq_len += T

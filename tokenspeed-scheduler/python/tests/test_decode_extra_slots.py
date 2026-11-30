@@ -22,7 +22,15 @@
 
 import pytest
 import tokenspeed_scheduler as ts
-from conftest import _advance, _event, _find_forward_op, _finish, _spec
+from conftest import (
+    K3_STATE_GROUPS,
+    _advance,
+    _event,
+    _find_forward_op,
+    _finish,
+    _make_k3_config,
+    _spec,
+)
 
 
 def _config(batch_size: int, residents: int) -> ts.SchedulerConfig:
@@ -80,6 +88,8 @@ def _admit_all(scheduler, request_ids: tuple[str, ...]) -> list[int]:
         plan = scheduler.next_execution_plan()
         assert plan.remote_prefill is not None
         assert list(plan.remote_prefill.request_ids) == [rid]
+        assert list(plan.remote_prefill.execution_slots) == [-1]
+        assert list(plan.remote_prefill.execution_slot_fresh) == [False]
         slots.extend(plan.remote_prefill.request_pool_indices)
     return slots
 
@@ -101,23 +111,35 @@ def test_fused_decode_uses_request_capacity_without_decode_permits():
             for i, rid in enumerate(("a", "b", "c"))
         ]
     )
-    assert _forward_ids(scheduler.next_execution_plan()) == ["a", "b"]
+    first = _find_forward_op(scheduler.next_execution_plan())
+    assert list(first.request_ids) == ["a", "b"]
+    assert list(first.execution_slots) == list(first.request_pool_indices)
+    assert list(first.execution_slot_fresh) == [True, True]
     for rid in ("a", "b"):
         _advance(scheduler, rid, [42])
     assert scheduler.allocated_request_slots() == 2
     assert scheduler.ready_waiting_size() == 0
 
     for token in (43, 44):
-        assert _forward_ids(scheduler.next_execution_plan()) == ["a", "b"]
+        step = _find_forward_op(scheduler.next_execution_plan())
+        assert list(step.request_ids) == ["a", "b"]
+        assert list(step.execution_slots) == list(step.request_pool_indices)
+        assert list(step.execution_slot_fresh) == [False, False]
         assert scheduler.decoding_size() == 2
         assert scheduler.active_decode_slots() == 0
         for rid in ("a", "b"):
             _advance(scheduler, rid, [token])
 
     _finish(scheduler, "a")
-    assert _forward_ids(scheduler.next_execution_plan()) == ["c"]
+    c_prefill = _find_forward_op(scheduler.next_execution_plan())
+    assert list(c_prefill.request_ids) == ["c"]
+    assert list(c_prefill.execution_slots) == list(c_prefill.request_pool_indices)
+    assert list(c_prefill.execution_slot_fresh) == [True]
     _advance(scheduler, "c", [42])
-    assert _forward_ids(scheduler.next_execution_plan()) == ["b", "c"]
+    bc = _find_forward_op(scheduler.next_execution_plan())
+    assert list(bc.request_ids) == ["b", "c"]
+    assert list(bc.execution_slots) == list(bc.request_pool_indices)
+    assert list(bc.execution_slot_fresh) == [False, False]
     assert scheduler.allocated_request_slots() == 2
     assert scheduler.active_decode_slots() == 0
     assert scheduler.ready_waiting_size() == 0
@@ -158,7 +180,10 @@ def test_fused_decode_restores_without_reserving_a_decode_permit():
     assert scheduler.decoding_size() == 1
     assert scheduler.request_token_size("running") == 5
 
-    assert _forward_ids(scheduler.next_execution_plan()) == ["running"]
+    resumed = _find_forward_op(scheduler.next_execution_plan())
+    assert list(resumed.request_ids) == ["running"]
+    assert list(resumed.execution_slots) == list(resumed.request_pool_indices)
+    assert list(resumed.execution_slot_fresh) == [True]
     assert scheduler.active_decode_slots() == 0
     assert scheduler.ready_waiting_size() == 0
     _advance(scheduler, "running", [45])
@@ -259,8 +284,14 @@ def test_terminal_request_keeps_its_permit_until_overlap_results_land(terminal):
     _submit(scheduler, "running", "waiting")
     _admit_all(scheduler, ("running", "waiting"))
     _ready(scheduler, "running", "waiting")
-    assert _forward_ids(scheduler.next_execution_plan()) == ["running"]
-    assert _forward_ids(scheduler.next_execution_plan()) == ["running"]
+    first = _find_forward_op(scheduler.next_execution_plan())
+    assert list(first.request_ids) == ["running"]
+    assert list(first.execution_slots) == [1]
+    assert list(first.execution_slot_fresh) == [True]
+    second = _find_forward_op(scheduler.next_execution_plan())
+    assert list(second.request_ids) == ["running"]
+    assert list(second.execution_slots) == [1]
+    assert list(second.execution_slot_fresh) == [False]
     active_pages = scheduler.active_lcm_blocks()
     _send(scheduler, _event(terminal, "running"))
     assert scheduler.active_lcm_blocks() == active_pages
@@ -273,7 +304,11 @@ def test_terminal_request_keeps_its_permit_until_overlap_results_land(terminal):
     _advance(scheduler, "running", [44])
     assert scheduler.active_decode_slots() == 0
     assert scheduler.allocated_request_slots() == 1
-    assert _forward_ids(scheduler.next_execution_plan()) == ["waiting"]
+    reused = _find_forward_op(scheduler.next_execution_plan())
+    assert list(reused.request_ids) == ["waiting"]
+    assert list(reused.request_pool_indices) == [2]
+    assert list(reused.execution_slots) == [1]
+    assert list(reused.execution_slot_fresh) == [True]
 
 
 def test_aborted_forward_does_not_publish_a_prefix():
@@ -334,9 +369,15 @@ def test_restore_reserves_a_permit_until_its_ack(cancel_restore):
     assert scheduler.active_decode_slots() == (0 if cancel_restore else 1)
     assert scheduler.allocated_request_slots() == (2 if cancel_restore else 3)
     expected = ["waiting"] if cancel_restore else ["running"]
-    assert _forward_ids(scheduler.next_execution_plan()) == expected
+    resumed = _find_forward_op(scheduler.next_execution_plan())
+    assert list(resumed.request_ids) == expected
+    assert list(resumed.execution_slots) == [1]
+    assert list(resumed.execution_slot_fresh) == [True]
     _advance(scheduler, expected[0], [45])
-    assert _forward_ids(scheduler.next_execution_plan()) == expected
+    steady = _find_forward_op(scheduler.next_execution_plan())
+    assert list(steady.request_ids) == expected
+    assert list(steady.execution_slots) == [1]
+    assert list(steady.execution_slot_fresh) == [False]
 
 
 @pytest.mark.parametrize("batch_size", [1, 2])
@@ -661,3 +702,107 @@ def test_long_decode_retracts_a_ready_request_when_reserved_headroom_runs_out():
     assert scheduler.active_decode_slots() == 0
     assert scheduler.available_lcm_blocks() == 192
     assert scheduler.snapshot_pool_free_blocks() == 192
+
+
+def test_retraction_folds_execution_slot_only_after_first_forward():
+    """Retracting a decoding request folds from its decode permit (3-column
+    state_folds) before the same plan regrants that permit as fresh; a restored
+    decode retracted before its first resumed forward emits no fold."""
+    cfg = _make_k3_config()
+    cfg.role = ts.SchedulerConfig.Role.D
+    cfg.max_batch_size = 1
+    cfg.max_resident_requests = 2
+    cfg.num_snapshot_pages = 33
+    cfg.max_retracted_requests = 2
+    cfg.debug_force_retraction_interval = 5
+    cfg.debug_force_retraction_max_per_request = 3
+    cfg.host_group_packing = [1] * len(cfg.cache_groups)
+    groups = cfg.cache_groups
+    for group in groups:
+        stateful = group.group_id in K3_STATE_GROUPS
+        group.deferred_decode_state = stateful
+        group.transfer_policy = (
+            ts.CacheTransferPolicy.LatestSnapshot
+            if stateful
+            else ts.CacheTransferPolicy.FullSuffix
+        )
+    cfg.cache_groups = groups
+
+    # Part 1: victim's request row (2) differs from its permit (1); retraction
+    # folds permit 1 and the same plan regrants permit 1 to "next" as fresh.
+    scheduler = ts.Scheduler(cfg)
+    _submit(scheduler, "next", "victim")
+    _admit_all(scheduler, ("next", "victim"))  # plans 1, 2
+    _ready(scheduler, "victim")
+    first = _find_forward_op(scheduler.next_execution_plan())  # 3
+    assert (
+        list(first.request_ids),
+        list(first.execution_slots),
+        list(first.execution_slot_fresh),
+    ) == (["victim"], [1], [True])
+    _advance(scheduler, "victim", [43])
+    decode = _find_forward_op(scheduler.next_execution_plan())  # 4
+    [row] = list(decode.request_pool_indices)
+    assert row == 2
+    tables = dict(decode.block_tables)
+    live = {group: int(tables[group][0][1]) for group in K3_STATE_GROUPS}
+    _advance(scheduler, "victim", [44])
+    _ready(scheduler, "next")
+
+    retract = scheduler.next_execution_plan()  # 5
+    assert {g: a.tolist() for g, a in retract.state_folds_arrays().items()} == {
+        group: [[row, page, 1]] for group, page in live.items()
+    }
+    regranted = _find_forward_op(retract)
+    assert (
+        list(regranted.request_ids),
+        list(regranted.execution_slots),
+        list(regranted.execution_slot_fresh),
+    ) == (["next"], [1], [True])
+
+    # Part 2: a restored decode retracted before its first resumed forward
+    # emits no fold, and resumes folding once it has forwarded again.
+    scheduler = ts.Scheduler(cfg)
+    _submit(scheduler, "victim")
+    _admit_all(scheduler, ("victim",))  # plan 1
+    _ready(scheduler, "victim")
+    for tok in (43, 44, 45):  # plans 2-4
+        decode = _find_forward_op(scheduler.next_execution_plan())
+        _advance(scheduler, "victim", [tok])
+    retract1 = scheduler.next_execution_plan()  # 5
+    assert retract1.state_folds_arrays()
+    [snap] = [op for op in retract1.cache if isinstance(op, ts.Cache.SnapshotOp)]
+    for _ in range(2):  # 6-7
+        assert _forward_ids(scheduler.next_execution_plan()) == []
+    _ack(scheduler, snap, ts.Cache.SnapshotDoneEvent)
+    restore = scheduler.next_execution_plan()  # 8
+    [restore_op] = [op for op in restore.cache if isinstance(op, ts.Cache.RestoreOp)]
+    _ack(scheduler, restore_op, ts.Cache.RestoreDoneEvent)
+    assert scheduler.clear_cache()  # advances plan count to 9
+
+    retract2 = scheduler.next_execution_plan()  # 10: before first resumed forward
+    assert scheduler.retracted_size() == 1
+    assert retract2.state_folds_arrays() == {}
+    [snap2] = [op for op in retract2.cache if isinstance(op, ts.Cache.SnapshotOp)]
+    _ack(scheduler, snap2, ts.Cache.SnapshotDoneEvent)
+    restore2 = scheduler.next_execution_plan()  # 11
+    [restore_op2] = [op for op in restore2.cache if isinstance(op, ts.Cache.RestoreOp)]
+    _ack(scheduler, restore_op2, ts.Cache.RestoreDoneEvent)
+
+    resumed = _find_forward_op(scheduler.next_execution_plan())  # 12
+    assert (
+        list(resumed.request_ids),
+        list(resumed.execution_slots),
+        list(resumed.execution_slot_fresh),
+    ) == (["victim"], [1], [True])
+    _advance(scheduler, "victim", [46])
+    for tok in (47, 48):  # 13-14
+        decode = _find_forward_op(scheduler.next_execution_plan())
+        tables = dict(decode.block_tables)
+        expected = {
+            g: [[int(decode.request_pool_indices[0]), int(tables[g][0][1]), 1]]
+            for g in K3_STATE_GROUPS
+        }
+        _advance(scheduler, "victim", [tok])
+    retract3 = scheduler.next_execution_plan()  # 15
+    assert {g: a.tolist() for g, a in retract3.state_folds_arrays().items()} == expected
