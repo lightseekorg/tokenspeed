@@ -307,7 +307,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         logits = self._apply_penalties_and_bias_for_indices(
             logits,
             pool_indices_local,
-            num_tokens_per_req=num_tokens_per_req,
+            candidates=candidates_local,
         )
         temperatures, top_ks, top_ps, min_ps = self._gather_sampling_scalars(
             pool_indices_local,
@@ -330,6 +330,14 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
         )
         accept_length_local += 1
+        if raw_logits is not None and num_tokens_per_req > 1:
+            emitted = self._accepted_prefix_mask(
+                accept_length_local, num_tokens_per_req
+            )
+            predictions = predict_local.view(local_bs, num_tokens_per_req)
+            predictions.copy_(
+                torch.where(emitted, predictions, target_probs.argmax(-1))
+            )
 
         logprobs_local = None
         if raw_logits is not None and dp_sampling:

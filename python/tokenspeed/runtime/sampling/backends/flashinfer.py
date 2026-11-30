@@ -70,10 +70,10 @@ from tokenspeed.runtime.sampling.dp_sampling_config import (
 from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.tree_verify import (
     accepted_path_rows,
-    packed_accepted_path_rows,
 )
 from tokenspeed.runtime.sampling.utils import (
     coin_eps,
+    gather_packed_token_logprobs,
     gather_token_logprobs,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -933,6 +933,9 @@ class FlashInferSamplingBackend(SamplingBackend):
                 )
             target_probs = target_probs.reshape(bs, n, -1)
 
+            if self.config.enable_output_logprobs and n > 1:
+                # The verifier writes the prefix and bonus; seed the unscored tail.
+                predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
             # Draft-prob rule when the drafter recorded its distributions (the
             # DP shard gathers its own rows); target-only otherwise.
             use_draft_prob = sampling_info.draft_probs is not None
@@ -1063,6 +1066,9 @@ class FlashInferSamplingBackend(SamplingBackend):
 
     def _dspark_probabilities(self, logits, pool_indices):
         """Normalize the target and proposal with the same request filters."""
+        if logits.shape[0] == 0:
+            # FlashInfer softmax cannot launch with an empty grid.
+            return logits.to(torch.float32).contiguous()
         temperatures, top_ks, top_ps, _, _, _ = gather_and_expand_scalars(
             pool_indices,
             temperature=self._temperature_pool,
@@ -1181,13 +1187,13 @@ class FlashInferSamplingBackend(SamplingBackend):
         )
         self.broadcast_verify_outputs()
         if self.config.enable_output_logprobs:
-            prediction_rows = packed_accepted_path_rows(indices, query_start_loc)
-            logits_output.next_token_logprobs = gather_token_logprobs(
+            logits_output.next_token_logprobs = gather_packed_token_logprobs(
                 logits,
                 predict,
+                indices,
+                query_start_loc,
                 logprob_order=self.config.logprob_order,
                 scores=logits_output.logprob_scores,
-                prediction_rows=prediction_rows,
             )
         return predict, lengths
 

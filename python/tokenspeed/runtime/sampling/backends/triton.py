@@ -1256,6 +1256,9 @@ class TritonSamplingBackend(SamplingBackend):
         block_verify_coins_from_pools(
             req_pool_indices, self._seed_pool, offsets_pool, coins, final_coins
         )
+        if self.config.enable_output_logprobs:
+            # The verifier writes the prefix and bonus; seed the unscored tail.
+            predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
         block_speculative_sampling(
             predicts=predict,
             accept_index=accept_index,
@@ -1398,6 +1401,8 @@ class TritonSamplingBackend(SamplingBackend):
                 candidates,
                 sampling_info.draft_q,
             )
+            if self.config.enable_output_logprobs:
+                predict.copy_(row_token)
             verify_chain_row_decisions(
                 predicts=predict,
                 accept_index=accept_index,
@@ -1432,7 +1437,7 @@ class TritonSamplingBackend(SamplingBackend):
                 accept_token_num=accept_length,
                 candidates=candidates,
                 target_sampled=target_sampled,
-                write_rejected_targets=False,
+                write_rejected_targets=self.config.enable_output_logprobs,
             )
             accept_length += 1
 
