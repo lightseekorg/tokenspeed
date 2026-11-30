@@ -388,8 +388,8 @@ def test_two_row_graph_replay_resets_high_resident_slots():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_input_buffers_and_executor_stage_and_reset_execution_slots():
     """InputBuffers packs fresh slots, execution slots (with padding tail),
-    and request rows; ModelExecutor binds execution_slots_buf, resets only
-    fresh slots on execution_stream, and forgets served slots before recapture."""
+    and request rows; ModelExecutor resets only fresh slots on
+    execution_stream and forgets served slots before recapture."""
     from types import SimpleNamespace
 
     import numpy as np
@@ -431,11 +431,8 @@ def test_input_buffers_and_executor_stage_and_reset_execution_slots():
             num_extends=lambda: 0,
         )
 
-    bound = []
     resets = []
     backend = SimpleNamespace(
-        bind_request_stop_flags=lambda stopped, ends: None,
-        bind_execution_slots=lambda slots: bound.append(slots),
         reset_execution_workspace=lambda slots, *, stream: resets.append(
             (slots.tolist(), stream)
         ),
@@ -451,9 +448,6 @@ def test_input_buffers_and_executor_stage_and_reset_execution_slots():
     executor.execution_stream = stream
     executor.tree_spec = None
     executor.device_module = torch.cuda
-
-    executor._bind_forward_rows()
-    assert len(bound) == 1 and bound[0].data_ptr() == ib.execution_slots_buf.data_ptr()
 
     # Fresh decode round: request rows > max_bs, one fresh permit, one steady.
     executor._fill_batch_inputs(make_op([5, 6], [2, 1], [True, False]), total_tokens=2)

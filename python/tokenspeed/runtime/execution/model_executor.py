@@ -837,7 +837,14 @@ class ModelExecutor:
             device=self.device,
         )
 
-        self._bind_forward_rows()
+        # A backend that defers dense state writes completes them in the
+        # decode commit of the forward that ends a request, and reports a row
+        # whose state it could not complete in request_ends.
+        self.attn_backend.bind_request_stop_flags(
+            self.runtime_states.stopped, self.request_ends
+        )
+        # Each forward row's execution slot; padding rows hold max_bs + 1.
+        self.attn_backend.bind_execution_slots(self.input_buffers.execution_slots_buf)
         self._configure_for_pools()
 
         # Backend-declared CUDA-graph support, AND-composed over the target
@@ -959,18 +966,6 @@ class ModelExecutor:
             logits_output.hidden_states,
             self.input_buffers.positions_buf[: bs * tree.num_nodes],
         )
-
-    def _bind_forward_rows(self) -> None:
-        """Share the per-row device inputs every forward refreshes in place
-        with the attention backends, once, at construction."""
-        # A backend that defers dense state writes completes them in the
-        # decode commit of the forward that ends a request, and reports a row
-        # whose state it could not complete in request_ends.
-        self.attn_backend.bind_request_stop_flags(
-            self.runtime_states.stopped, self.request_ends
-        )
-        # Each forward row's execution slot; padding rows hold max_bs + 1.
-        self.attn_backend.bind_execution_slots(self.input_buffers.execution_slots_buf)
 
     def _configure_for_pools(self) -> None:
         """Publish the bound pools to the backends and the model's layers."""
