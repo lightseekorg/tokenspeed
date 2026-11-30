@@ -42,7 +42,8 @@ batches and drafts always keep it.
 Where ``qsa_prefill_reads_fp8_cache`` holds (SM107, 24 query and 2 KV heads
 per rank), every pure extend of ``MIN_ROWS`` to ``max_rows`` rows instead
 reads the FP8 cache directly with the direct-slot CuTe kernel's FP8 prefill
-tactic, bitwise equal to the scratch, and its plan reserves only the output.
+tactic, producing output bitwise equal to the scratch path's output, and its
+plan reserves only the output.
 The context gates guard only the copy, so this route also takes the longer
 contexts the scratch leaves to the default FP8 prefill kernel.
 
