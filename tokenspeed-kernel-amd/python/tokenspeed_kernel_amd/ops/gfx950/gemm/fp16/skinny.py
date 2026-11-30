@@ -85,11 +85,14 @@ def _skinny_launch_metadata(grid, kernel, args):
     m, n, k = args["M"], args["N"], args["K"]
     split_k = args["SPLIT_K"]
     elem = args["a_ptr"].element_size()
+    # A launch past one row tile reads the weight once per row tile.
+    row_tiles = -(-m // args["BLOCK_M"])
     return {
         "name": f"{kernel.name} [M={m}, N={n}, K={k}, SPLIT_K={split_k}]",
         "flops16": 2 * m * n * k,
         # Every column tile reads its A slice.
-        "bytes": (n // args["BLOCK_N"] * m * k + n * k) * elem + m * n * split_k * 4,
+        "bytes": (n // args["BLOCK_N"] * m * k + row_tiles * n * k) * elem
+        + m * n * split_k * 4,
     }
 
 
@@ -236,6 +239,12 @@ def gluon_mm_a16w16_skinny_gfx950(
         not ROW_TILED or BLOCK_M == _LARGEST_ROW_TILE,
         "only the largest row tile repeats",
     )
+    # The XCD remap runs per row tile's block of programs, so each block must
+    # start on an XCD boundary for the remap to keep its locality.
+    gl.static_assert(
+        not ROW_TILED or (N // BLOCK_N * SPLIT_K) % NUM_XCDS == 0,
+        "row-tiled blocks must start on an XCD boundary",
+    )
     gl.static_assert(BLOCK_N == 64, "skinny GEMM column tiles are 64 wide")
     gl.static_assert(N % BLOCK_N == 0, "skinny GEMM needs N divisible by BLOCK_N")
     gl.static_assert(SPLIT_K > 1, "skinny GEMM splits K")
@@ -270,7 +279,9 @@ def gluon_mm_a16w16_skinny_gfx950(
         pid = pid % BLOCK_PROGRAMS
         a_rows = a_ptr + row0.to(gl.int64) * K
         partial_rows = partial_ptr + row0.to(gl.int64) * N
-        # Rows of this tile that hold data (at most BLOCK_M).
+        # Rows at and past this tile's first row that hold data. It exceeds
+        # BLOCK_M on every tile but the last; the `< rows` masks below only
+        # clip the last tile, since lane row offsets stay below BLOCK_M.
         rows = M - row0
     else:
         a_rows = a_ptr

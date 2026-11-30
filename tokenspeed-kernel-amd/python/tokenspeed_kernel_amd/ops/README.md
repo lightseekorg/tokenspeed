@@ -203,9 +203,11 @@ a few BF16 rows against a cold `[N, K]` weight whose read dominates.
 
 #### Algorithm
 
-- Each program owns one 64-column weight slab of one K slice
-  (`N / 64 * SPLIT_K` programs) and reads it from HBM once. All M rows form one
-  row tile, so the weight traffic does not grow with M.
+- Each program owns one 64-column weight slab of one K slice for one row tile
+  and reads it from HBM once. Up to 128 rows, all M rows form one row tile
+  (`N / 64 * SPLIT_K` programs), so the weight traffic does not grow with M.
+  Past 128 rows each 128-row tile has its own `N / 64 * SPLIT_K` programs,
+  which read the weight again: ceil(M / 128) weight passes in all.
 - A and B tiles go straight to LDS two K tiles ahead of the MFMA
   (`32x32x16`) that reads them, through a ring of three LDS buffers. The K
   loop is a real loop: unrolling it keeps every tile's offsets live, and the
