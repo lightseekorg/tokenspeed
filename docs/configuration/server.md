@@ -1653,6 +1653,15 @@ the GPU cache or `"CPU_PINNED"` for the Host cache.
 With attention data parallelism, each attention DP rank publishes on an offset
 port from the configured endpoint.
 
+By default, the publisher coalesces single-round `BlockStored` linear
+`parent -> child` chains and contiguous same-medium `BlockRemoved` runs into
+multi-block wire events without adding cross-round batching delay, preserving
+phase boundaries and cross-medium parent-first / leaf-first ordering.
+`TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS` sets the maximum blocks per merged
+wire event (default `128`, valid range `0..=1024`; `0` or `1` disables
+coalescing and emits raw single-event payloads). Malformed or out-of-range
+values fail startup.
+
 ### PD KV transfer metrics
 
 In a PD-disaggregated deployment (`--disaggregation-mode prefill` /

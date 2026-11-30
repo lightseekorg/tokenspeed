@@ -209,7 +209,9 @@ fn is_coalesceable_store(event: &KvEvent<'_>) -> bool {
 }
 
 /// Coalesces one round's KV cache mutations into bounded multi-block wire
-/// events (`<= max_blocks` blocks each) without introducing any batching delay.
+/// events (merged events carry at most `max_blocks` blocks; a standalone raw
+/// `BlockStored` event that already exceeds `max_blocks` passes through
+/// unsplit) without introducing any batching delay.
 ///
 /// Strict invariants preserved:
 /// - Never reorders across contiguous `Removed` / `Stored` phase boundaries.
@@ -376,9 +378,12 @@ pub fn encode_batch(timestamp: f64, events: &KvEventBatch, dp_rank: i64) -> Vec<
     encoder.into_single_frame()
 }
 
-/// Encodes one round's events after per-round coalescing into bounded
-/// multi-block `BlockStored` / `BlockRemoved` wire events (`<= max_blocks` each).
-/// Passing `max_blocks <= 1` produces the exact raw encoding of [`encode_batch`].
+/// Encodes one round's events after per-round coalescing into multi-block
+/// `BlockStored` / `BlockRemoved` wire events. Merged events carry at most
+/// `max_blocks` blocks (clamped to `MAX_KV_EVENT_COALESCE_MAX_BLOCKS`), while
+/// an individual raw `BlockStored` event already exceeding `max_blocks` passes
+/// through unsplit. Passing `max_blocks <= 1` produces the exact raw encoding
+/// of [`encode_batch`].
 pub fn encode_coalesced_batch(
     timestamp: f64,
     events: &KvEventBatch,
