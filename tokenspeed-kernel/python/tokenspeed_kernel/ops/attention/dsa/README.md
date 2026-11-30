@@ -274,6 +274,9 @@ The default is `float32`. Top-k reads BF16 directly, and tiling counts two
 bytes per logit; KVP communicates only the selected scores, still in FP32.
 Explicit BF16 uses separate scoring and top-k because the fused FP8 scorers
 have fixed FP32 numerics.
+Scorers declare supported precisions through the `logits_dtype` trait and
+receive that dtype explicitly. The DSA entry points enforce it even for
+forced kernel overrides.
 
 `dsa_prefill_topk` also takes the index keys as rows already in
 workspace-row order instead of a plane (the query-context-parallel history

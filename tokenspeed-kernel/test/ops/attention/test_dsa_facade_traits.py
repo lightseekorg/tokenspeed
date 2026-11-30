@@ -85,6 +85,7 @@ def _register_topk_leaf(
         solution=name,
         format_signatures=_topk_signature(),
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "head_dim": frozenset({HEAD_DIM}),
             "page_size": frozenset({64}),
             "index_k_format": frozenset({index_k_format}),
@@ -247,7 +248,10 @@ def test_candidate_lens_cpu_reaches_only_leaves_declaring_the_feature(
                     mode="dsa_prefill_topk",
                     solution=name,
                     format_signatures=_topk_signature(),
-                    traits={"index_k_format": frozenset({"fp8_scaled"})},
+                    traits={
+                        "logits_dtype": frozenset({torch.float32}),
+                        "index_k_format": frozenset({"fp8_scaled"}),
+                    },
                     features=frozenset(features),
                     priority=Priority.PORTABLE,
                 ),
@@ -774,6 +778,7 @@ def test_planned_index_candidate_pages_reach_only_declaring_leaves(
                     {dsa_pkg.INDEX_CANDIDATE_PAGES_FEATURE} if declares else ()
                 ),
                 priority=Priority.PORTABLE,
+                traits={"logits_dtype": frozenset({torch.float32})},
             ),
             leaf,
         )
@@ -895,7 +900,10 @@ def row_mirror_leaves(fresh_registry, h100_platform):
                 mode="dsa_prefill_topk",
                 solution=name,
                 format_signatures=_topk_signature(),
-                traits={"index_k_format": frozenset({"bf16"})},
+                traits={
+                    "logits_dtype": frozenset({torch.float32}),
+                    "index_k_format": frozenset({"bf16"}),
+                },
                 features=frozenset(features),
                 # Auto-selection must bypass the preferred unsupported leaf.
                 priority=Priority.REFERENCE if features else Priority.PORTABLE,

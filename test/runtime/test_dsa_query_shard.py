@@ -1212,6 +1212,7 @@ def _register_rows_leaf(name: str, *, index_k_format: str, takes_rows: bool):
             }
         ),
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "index_k_format": frozenset({index_k_format}),
             "index_k_layout": frozenset({"packed"}),
             "page_size": frozenset({PAGE}),

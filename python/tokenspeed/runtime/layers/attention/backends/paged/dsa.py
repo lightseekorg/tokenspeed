@@ -39,7 +39,6 @@ from tokenspeed_kernel.ops.attention.dsa import (
     dsa_prefill_dcp_records,
     dsa_prefill_dcp_records_supported,
     dsa_select_owned_candidates_supported,
-    indexer_logits_features,
     select_dsa_prefill_topk_for_rows,
 )
 from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
@@ -847,6 +846,7 @@ class DSABackend(PagedAttentionBackend):
                         weights=dense_tensor_format(self.q_data_type),
                     ),
                     {
+                        "logits_dtype": self.indexer_logits_dtype,
                         "index_heads": self.index_n_heads,
                         "head_dim": self.index_head_dim,
                         "page_size": self.kernel_page_size,
@@ -889,11 +889,6 @@ class DSABackend(PagedAttentionBackend):
             signature,
             traits=traits,
             solution=solution,
-            **(
-                {"features": indexer_logits_features(self.indexer_logits_dtype)}
-                if mode == "dsa_index_candidates"
-                else {}
-            ),
         )
         return kernel.name, False
 

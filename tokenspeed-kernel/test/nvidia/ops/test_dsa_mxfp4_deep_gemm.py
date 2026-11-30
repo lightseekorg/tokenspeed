@@ -416,3 +416,61 @@ def test_bf16_topk_reads_deep_gemm_logits(index_k_format, mode):
     got = reference.gather(1, selected.long()).sort(1).values
     want = reference.topk(topk, dim=1).values.sort(1).values
     torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode", "candidates"])
+def test_bf16_logits_cannot_override_an_fp32_only_scorer(mode):
+    q = torch.empty(1, 32, _DIM, device="cuda", dtype=torch.bfloat16)
+    weights = torch.empty(1, 32, device="cuda")
+    cache = torch.empty(_PAGE, 132, device="cuda", dtype=torch.uint8)
+    lengths = torch.ones(1, device="cuda", dtype=torch.int32)
+    table = torch.ones(1, 1, device="cuda", dtype=torch.int32)
+    common = dict(
+        logits_dtype=torch.bfloat16, topk=512, softmax_scale=1.0, page_size=_PAGE
+    )
+    with pytest.raises(NoKernelFoundError, match="logits_dtype"):
+        if mode == "prefill":
+            dsa_ops.dsa_prefill_topk(
+                q,
+                weights,
+                table.flatten().long(),
+                lengths - 1,
+                lengths,
+                index_k_cache=cache,
+                batch_invariant=False,
+                slot_order="selection",
+                override="triton_dsa_prefill_topk_fp8",
+                **common,
+            )
+        elif mode == "decode":
+            dsa_ops.dsa_decode_topk(
+                q,
+                weights,
+                lengths,
+                table,
+                index_k_cache=cache,
+                batch_invariant=False,
+                slot_order="selection",
+                override="triton_dsa_decode_topk_fp8",
+                **common,
+            )
+        else:
+            from tokenspeed_kernel.selection import kernel_override
+
+            with kernel_override(
+                "attention",
+                "dsa_index_candidates",
+                "triton_dsa_sharded_index_candidates",
+            ):
+                dsa_ops.dsa_index_candidates(
+                    q,
+                    weights,
+                    cache,
+                    table,
+                    lengths - 1,
+                    lengths,
+                    initial_tokens=0,
+                    local_tokens=0,
+                    solution=None,
+                    **common,
+                )

@@ -243,30 +243,14 @@ INDEX_CANDIDATE_PAGES_FEATURE = "index_candidate_pages"
 # instead.
 INDEX_CANDIDATE_SCORES_OUT_FEATURE = "index_candidate_scores_out"
 
-LOGITS_DTYPE_FEATURE = "indexer_logits_dtype"
-BF16_LOGITS_FEATURE = "bf16_logits"
 
-
-def indexer_logits_features(logits_dtype: torch.dtype) -> frozenset[str]:
-    """Precision required of an index scorer, including its head reduction."""
-    if logits_dtype == torch.bfloat16:
-        return frozenset({BF16_LOGITS_FEATURE})
-    if logits_dtype == torch.float32:
-        return frozenset()
-    raise ValueError(f"Unsupported indexer logits dtype: {logits_dtype}")
-
-
-def _logits_dtype_kwargs(
-    kernel, logits_dtype: torch.dtype, *, kernel_plan: KernelPlan | None
-) -> dict:
-    spec = (
-        kernel_plan.spec
-        if kernel_plan is not None
-        else KernelRegistry.get().get_by_name(kernel.name)
-    )
-    if LOGITS_DTYPE_FEATURE in spec.features:
-        return {"logits_dtype": logits_dtype}
-    return {}
+def _check_logits_dtype(kernel, logits_dtype: torch.dtype) -> None:
+    # Overrides bypass trait matching; precision remains part of the op contract.
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    if logits_dtype not in spec.traits.get("logits_dtype", ()):
+        raise NoKernelFoundError(
+            f"{kernel.name} does not support logits_dtype={logits_dtype}"
+        )
 
 
 # Storage of an index-key plane, read off its dtype (README, "Index-K plane
@@ -491,19 +475,17 @@ def select_dsa_prefill_topk_for_rows(
             format with these traits on this platform.
     """
     traits = {
+        "logits_dtype": logits_dtype,
         "index_heads": int(index_heads),
         "head_dim": int(head_dim),
         "page_size": None if page_size is None else int(page_size),
         "topk": int(topk),
         **_index_k_rows_traits(index_k_format),
     }
-    required_features = {
-        INDEX_K_WORKSPACE_ROWS_FEATURE,
-        *indexer_logits_features(logits_dtype),
-    }
+    required_features = {INDEX_K_WORKSPACE_ROWS_FEATURE}
     if batch_invariant:
         required_features.add("batch_invariant")
-    return select_kernel(
+    kernel = select_kernel(
         "attention",
         "dsa_prefill_topk",
         format_signature(
@@ -512,7 +494,9 @@ def select_dsa_prefill_topk_for_rows(
         traits=traits,
         features=frozenset(required_features),
         solution=solution,
-    ).name
+    )
+    _check_logits_dtype(kernel, logits_dtype)
+    return kernel.name
 
 
 def _slot_order_kwargs(
@@ -1453,11 +1437,12 @@ def _select_index_candidates_kernel(
     solution: str | None,
     index_k_format: str | None = None,
 ):
-    return select_kernel(
+    kernel = select_kernel(
         "attention",
         "dsa_index_candidates",
         _index_query_signature(q, weights),
         traits={
+            "logits_dtype": logits_dtype,
             "index_heads": q.shape[1],
             "head_dim": _index_query_head_dim(q),
             "page_size": page_size,
@@ -1465,9 +1450,11 @@ def _select_index_candidates_kernel(
                 index_k_cache, _index_query_head_dim(q), index_k_format
             ),
         },
-        features=indexer_logits_features(logits_dtype),
         solution=solution,
     )
+
+    _check_logits_dtype(kernel, logits_dtype)
+    return kernel
 
 
 def _index_k_format_kwargs(index_k_format: str | None) -> dict:
@@ -1742,7 +1729,7 @@ def dsa_index_candidates(
             initial_tokens=initial_tokens,
             local_tokens=local_tokens,
             **pages_kwargs,
-            **_logits_dtype_kwargs(kernel, logits_dtype, kernel_plan=None),
+            logits_dtype=logits_dtype,
             **query_kwargs,
             **({"scores_out": scores_out} if writes_scores else {}),
             **_index_k_format_kwargs(index_k_format),
@@ -2088,7 +2075,7 @@ def plan_dsa_topk(
         raise ValueError(f"Unsupported DSA top-k mode: {mode}")
     if (mode == "dsa_decode_topk") != bool(q_lens):
         raise ValueError("Only decode top-k requires a nonempty q_lens domain")
-    features = {"batch_invariant", *indexer_logits_features(logits_dtype)}
+    features = {"batch_invariant"}
     if forced_initial_local:
         features.add("forced_initial_local")
     if workspace_rows:
@@ -2096,6 +2083,7 @@ def plan_dsa_topk(
             raise ValueError("Workspace rows are a prefill top-k input")
         features.add(INDEX_K_WORKSPACE_ROWS_FEATURE)
     traits = dict(
+        logits_dtype=logits_dtype,
         index_heads=index_heads,
         head_dim=head_dim,
         topk=topk,
@@ -2117,9 +2105,8 @@ def plan_dsa_topk(
         variable_traits=frozenset(
             {"tokens", "batch_size", "max_pages", "workspace_rows"}
         ),
-        declared_traits=(
-            frozenset({"slot_order"}) if slot_order == "sorted" else frozenset()
-        ),
+        declared_traits=frozenset({"logits_dtype"})
+        | (frozenset({"slot_order"}) if slot_order == "sorted" else frozenset()),
         solution=None,
         ignore_layout=False,
     )
@@ -2277,6 +2264,7 @@ def dsa_prefill_topk(
             f"lens_out must have shape {(q.shape[0],)}, got {tuple(lens_out.shape)}"
         )
     traits = {
+        "logits_dtype": logits_dtype,
         "index_heads": q.shape[1],
         "head_dim": _index_query_head_dim(q),
         "page_size": None if page_size is None else int(page_size),
@@ -2323,7 +2311,7 @@ def dsa_prefill_topk(
         )
     initial_tokens = int(initial_tokens)
     local_tokens = int(local_tokens)
-    required_features = set(indexer_logits_features(logits_dtype))
+    required_features = set()
     if initial_tokens or local_tokens:
         required_features.add("forced_initial_local")
     if batch_invariant:
@@ -2343,6 +2331,7 @@ def dsa_prefill_topk(
             solution=solution,
             override=override,
         )
+        _check_logits_dtype(kernel, logits_dtype)
     else:
         traits["slot_order"] = slot_order
         kernel_plan.validate(
@@ -2400,7 +2389,7 @@ def dsa_prefill_topk(
             **candidate_lens_cpu_kwargs,
             **index_k_rows_kwargs,
             **slot_order_kwargs,
-            **_logits_dtype_kwargs(kernel, logits_dtype, kernel_plan=kernel_plan),
+            "logits_dtype": logits_dtype,
             **_index_k_format_kwargs(index_k_format),
         }
         if row_starts_cpu is not None:
@@ -2624,6 +2613,7 @@ def dsa_decode_topk(
             f"lens_out must have shape {(q.shape[0],)}, got {tuple(lens_out.shape)}"
         )
     traits = {
+        "logits_dtype": logits_dtype,
         "q_len": int(q_len_per_req),
         "index_heads": q.shape[1],
         "head_dim": _index_query_head_dim(q),
@@ -2638,7 +2628,7 @@ def dsa_decode_topk(
         )
     initial_tokens = int(initial_tokens)
     local_tokens = int(local_tokens)
-    required_features = set(indexer_logits_features(logits_dtype))
+    required_features = set()
     if topk_layout == "logical_offsets":
         required_features.add("logical_offsets")
     if initial_tokens or local_tokens:
@@ -2656,6 +2646,7 @@ def dsa_decode_topk(
             solution=solution,
             override=override,
         )
+        _check_logits_dtype(kernel, logits_dtype)
     else:
         traits["slot_order"] = slot_order
         kernel_plan.validate(
@@ -2705,7 +2696,7 @@ def dsa_decode_topk(
             "out": out,
             "lens_out": lens_out,
             **slot_order_kwargs,
-            **_logits_dtype_kwargs(kernel, logits_dtype, kernel_plan=kernel_plan),
+            "logits_dtype": logits_dtype,
             **_index_k_format_kwargs(index_k_format),
         }
         if topk_layout == "logical_offsets":

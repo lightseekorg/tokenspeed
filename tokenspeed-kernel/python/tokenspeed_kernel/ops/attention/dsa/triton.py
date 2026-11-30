@@ -1073,6 +1073,7 @@ _TOPK_SIGNATURES = frozenset(
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     signatures=_TOPK_SIGNATURES,
     traits={
+        "logits_dtype": frozenset({torch.float32}),
         "head_dim": frozenset({128}),
         "page_size": frozenset({64}),
         "topk": frozenset({512, 1024, 2048}),
@@ -1088,6 +1089,7 @@ def triton_dsa_decode_topk_fp8(
     seq_lens: torch.Tensor,
     block_table: torch.Tensor,
     *,
+    logits_dtype: torch.dtype,
     page_size: int,
     topk: int,
     softmax_scale: float,
@@ -1127,6 +1129,7 @@ def triton_dsa_decode_topk_fp8(
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     signatures=_TOPK_SIGNATURES,
     traits={
+        "logits_dtype": frozenset({torch.float32}),
         "head_dim": frozenset({128}),
         "topk": frozenset({512, 1024, 2048}),
         "index_k_format": frozenset({"fp8_scaled"}),
@@ -1141,6 +1144,7 @@ def triton_dsa_prefill_topk_fp8(
     row_starts: torch.Tensor,
     row_ends: torch.Tensor,
     *,
+    logits_dtype: torch.dtype,
     topk: int,
     softmax_scale: float,
     index_k_cache: torch.Tensor | None = None,
@@ -1278,7 +1282,10 @@ def triton_dsa_merge_candidates(
     ),
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     priority=Priority.PORTABLE,
-    traits={"index_k_format": frozenset({"fp8_scaled"})},
+    traits={
+        "logits_dtype": frozenset({torch.float32}),
+        "index_k_format": frozenset({"fp8_scaled"}),
+    },
 )
 def triton_dsa_sharded_index_candidates(
     q: torch.Tensor,
@@ -1288,6 +1295,7 @@ def triton_dsa_sharded_index_candidates(
     query_requests: torch.Tensor,
     causal_lens: torch.Tensor,
     *,
+    logits_dtype: torch.dtype,
     page_size: int,
     topk: int,
     softmax_scale: float,

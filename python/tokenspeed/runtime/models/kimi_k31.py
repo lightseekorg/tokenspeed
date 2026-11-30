@@ -55,7 +55,6 @@ from tokenspeed_kernel.ops.attention.dsa import (
 from tokenspeed_kernel.ops.attention.dsa import cute_dsl as dsa_cute_dsl
 from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode_dcp_records_workspace_bytes,
-    indexer_logits_features,
 )
 from tokenspeed_kernel.ops.attention.mla import mla_project_value
 from tokenspeed_kernel.ops.gemm import (
@@ -264,6 +263,7 @@ def _scorers_take_quantized_index_queries(
         q=q_format, weights=dense_tensor_format(torch.bfloat16)
     )
     traits = {
+        "logits_dtype": logits_dtype,
         "index_heads": indexer.index_n_heads,
         "head_dim": indexer.index_head_dim,
         "topk": indexer.index_topk,
@@ -276,7 +276,6 @@ def _scorers_take_quantized_index_queries(
                 mode,
                 signature,
                 traits=traits,
-                features=indexer_logits_features(logits_dtype),
             )
     except NoKernelFoundError:
         return False
@@ -305,6 +304,7 @@ def _fused_decode_topk_solution(
         ),
     )
     traits = {
+        "logits_dtype": logits_dtype,
         "q_len": frozenset(range(1, 9)),
         "index_heads": indexer.index_n_heads,
         "head_dim": indexer.index_head_dim,
@@ -321,7 +321,6 @@ def _fused_decode_topk_solution(
                 signature,
                 traits=traits,
                 solution="cute_dsl",
-                features=indexer_logits_features(logits_dtype),
             )
     except NoKernelFoundError:
         return None

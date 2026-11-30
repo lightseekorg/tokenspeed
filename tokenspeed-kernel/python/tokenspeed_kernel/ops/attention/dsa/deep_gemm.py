@@ -10,12 +10,10 @@ from tokenspeed_kernel._optional import has_optional_package
 # The package defines its feature names before importing its leaves, so the
 # partially initialized package already carries them here.
 from tokenspeed_kernel.ops.attention.dsa import (
-    BF16_LOGITS_FEATURE,
     CANDIDATE_LENS_CPU_FEATURE,
     INDEX_CANDIDATE_PAGES_FEATURE,
     INDEX_CANDIDATE_SCORES_OUT_FEATURE,
     INDEX_K_WORKSPACE_ROWS_FEATURE,
-    LOGITS_DTYPE_FEATURE,
     MXFP4_INDEX_QUERY_FORMAT,
     DSAIndexCandidatePages,
 )
@@ -73,19 +71,15 @@ def _use_cute_dsl_decode_topk() -> bool:
     return _CUTE_DSL_DECODE_TOPK_ENABLED and has_cute_dsl_decode_topk()
 
 
-_LOGITS_FEATURES = frozenset({LOGITS_DTYPE_FEATURE}) | (
-    frozenset({BF16_LOGITS_FEATURE}) if platform.is_blackwell else frozenset()
+_LOGITS_DTYPES = (
+    frozenset({torch.float32, torch.bfloat16})
+    if platform.is_blackwell
+    else frozenset({torch.float32})
 )
 # Leaves can serve a batch-invariant selection only where the lowest-index
 # tie-break top-k exists.
-_TOPK_FEATURES = (
-    _LOGITS_FEATURES
-    | frozenset({"forced_initial_local"})
-    | (
-        frozenset({"batch_invariant"})
-        if has_deterministic_decode_topk()
-        else frozenset()
-    )
+_TOPK_FEATURES = frozenset({"forced_initial_local"}) | (
+    frozenset({"batch_invariant"}) if has_deterministic_decode_topk() else frozenset()
 )
 # The prefill leaf sizes its chunk launches from the host mirror of each
 # token's candidate count (``candidate_lens_cpu``) and scores FP8 rows handed
@@ -730,6 +724,7 @@ if _HAS_DEEP_GEMM:
             }
         ),
         traits={
+            "logits_dtype": _LOGITS_DTYPES,
             "q_len": frozenset({1, 2, 3, 4, 5, 6, 7, 8}),
             "index_heads": frozenset({16, 32, 64}),
             "head_dim": frozenset({128}),
@@ -806,6 +801,7 @@ if _HAS_DEEP_GEMM:
             }
         ),
         traits={
+            "logits_dtype": _LOGITS_DTYPES,
             "q_len": frozenset({1, 2, 3, 4, 5, 6, 7, 8}),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
@@ -896,6 +892,7 @@ if _HAS_DEEP_GEMM:
             }
         ),
         traits={
+            "logits_dtype": _LOGITS_DTYPES,
             "index_heads": frozenset({16, 32, 64}),
             "head_dim": frozenset({128}),
             "topk": frozenset({512, 1024, 2048}),
@@ -1003,6 +1000,7 @@ if _HAS_DEEP_GEMM:
             }
         ),
         traits={
+            "logits_dtype": _LOGITS_DTYPES,
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -1283,8 +1281,7 @@ if _HAS_DEEP_GEMM:
         "dsa_index_candidates",
         name="deep_gemm_dsa_index_candidates",
         solution="deep_gemm",
-        features=_LOGITS_FEATURES
-        | {INDEX_CANDIDATE_PAGES_FEATURE, INDEX_CANDIDATE_SCORES_OUT_FEATURE},
+        features={INDEX_CANDIDATE_PAGES_FEATURE, INDEX_CANDIDATE_SCORES_OUT_FEATURE},
         priority=Priority.PERFORMANT,
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(9, 0),
@@ -1300,6 +1297,7 @@ if _HAS_DEEP_GEMM:
             }
         ),
         traits={
+            "logits_dtype": _LOGITS_DTYPES,
             "index_heads": frozenset({16, 32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -1355,8 +1353,7 @@ if _HAS_DEEP_GEMM:
         "dsa_index_candidates",
         name="deep_gemm_dsa_index_candidates_mxfp4",
         solution="deep_gemm",
-        features=_LOGITS_FEATURES
-        | {INDEX_CANDIDATE_PAGES_FEATURE, INDEX_CANDIDATE_SCORES_OUT_FEATURE},
+        features={INDEX_CANDIDATE_PAGES_FEATURE, INDEX_CANDIDATE_SCORES_OUT_FEATURE},
         priority=Priority.PERFORMANT,
         capability=_MXFP4_SCORING_CAPABILITY,
         signatures=frozenset(
@@ -1369,6 +1366,7 @@ if _HAS_DEEP_GEMM:
             }
         ),
         traits={
+            "logits_dtype": _LOGITS_DTYPES,
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),

@@ -2671,6 +2671,7 @@ def test_dsa_topk_selection_receives_index_heads(
             family="attention",
             mode=f"dsa_{mode}_topk",
             solution="test",
+            traits={"logits_dtype": frozenset({torch.float32})},
         ),
         _SelectedKernel(),
     )
@@ -2761,7 +2762,10 @@ def test_dsa_prefill_topk_forwards_cpu_candidate_lens_by_registered_feature(
                     )
                 }
             ),
-            traits={"index_k_format": frozenset({"fp8_scaled"})},
+            traits={
+                "logits_dtype": frozenset({torch.float32}),
+                "index_k_format": frozenset({"fp8_scaled"}),
+            },
         ),
         leaf,
     )
@@ -2947,6 +2951,7 @@ def test_dsa_topk_selection_receives_cache_layout(
             family="attention",
             mode=f"dsa_{mode}_topk",
             solution="test",
+            traits={"logits_dtype": frozenset({torch.float32})},
         ),
         _SelectedKernel(),
     )

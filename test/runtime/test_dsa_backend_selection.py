@@ -350,6 +350,7 @@ def test_dsa_sparse_leaf_log_follows_fp8_kv_and_dcp(
             weights=dense_tensor_format(torch.bfloat16),
         )
         assert traits == {
+            "logits_dtype": torch.float32,
             "index_heads": 32,
             "head_dim": 128,
             "page_size": 64,

@@ -327,7 +327,7 @@ def _register_decode_topk(name, *, priority, traits):
             ),
             priority=priority,
             features=frozenset({"batch_invariant"}),
-            traits=traits,
+            traits={"logits_dtype": frozenset({torch.float32}), **traits},
         ),
         decode_topk,
     )
