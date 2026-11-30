@@ -349,6 +349,8 @@ class GreedySamplingBackend(SamplingBackend):
                 target_predict.view(-1),
             )
         else:
+            if self.config.enable_output_logprobs and num_tokens_per_req > 1:
+                predict.copy_(target_predict.reshape(-1))
             _verify_chain_greedy(
                 predicts=predict,
                 accept_index=accept_index,

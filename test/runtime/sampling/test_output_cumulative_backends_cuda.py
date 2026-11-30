@@ -71,7 +71,7 @@ def backend_pair(request):
     }
     implementation = implementations[request.param]
 
-    def create(*, logprob_order):
+    def create(*, logprob_order, width=1):
         config = SamplingBackendConfig(
             synthetic_acceptance_length=None,
             enable_speculative_sampling=False,
@@ -79,7 +79,7 @@ def backend_pair(request):
             logprob_order=logprob_order,
             enable_output_logprobs=True,
             max_bs=4,
-            max_draft_tokens_per_req=1,
+            max_draft_tokens_per_req=width,
             max_req_pool_size=POOL,
             vocab_size=VOCAB,
             device="cuda",
@@ -257,33 +257,19 @@ def test_shared_metadata_preserves_tokens_and_logprobs(
             global_server_args_dict["numerics"] = previous
 
 
-def test_triton_full_chain_scores_rejected_tail_with_valid_targets():
+def test_chain_scores_rejected_tail_with_valid_targets(backend_pair, monkeypatch):
     from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
-    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.triton_full import (
-        TritonFullSamplingBackend,
-    )
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+    from tokenspeed.runtime.utils.env import global_server_args_dict
 
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
     width = 8
-    backend = TritonFullSamplingBackend(
-        SamplingBackendConfig(
-            synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
-            sampling_stream="per-request",
-            logprob_order="torch",
-            enable_output_logprobs=True,
-            max_bs=1,
-            max_draft_tokens_per_req=width,
-            max_req_pool_size=1,
-            vocab_size=VOCAB,
-            device="cuda",
-        )
-    )
+    _, create = backend_pair
+    backend, _ = create(logprob_order="torch", width=width)
     info = SamplingBatchInfo(
         req_pool_indices=torch.tensor([1], device="cuda"),
-        valid_cache_lengths=torch.zeros(2, dtype=torch.int32, device="cuda"),
+        valid_cache_lengths=torch.zeros(POOL + 1, dtype=torch.int32, device="cuda"),
     )
     # Fill the reusable prediction buffer with a different, fully accepted chain.
     for step, expected_length in enumerate((width, 1)):

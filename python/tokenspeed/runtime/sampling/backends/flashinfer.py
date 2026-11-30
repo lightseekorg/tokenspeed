@@ -927,6 +927,9 @@ class FlashInferSamplingBackend(SamplingBackend):
                 )
             target_probs = target_probs.reshape(bs, n, -1)
 
+            if self.config.enable_output_logprobs and n > 1:
+                # The verifier writes the prefix and bonus; seed the unscored tail.
+                predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
             # Draft-prob rule when the drafter recorded its distributions (the
             # DP shard gathers its own rows); target-only otherwise.
             use_draft_prob = sampling_info.draft_probs is not None
