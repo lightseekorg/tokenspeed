@@ -6212,8 +6212,8 @@ class ServerArgs:
             "refuse the flag. 'fp8_scaled' (the default): FP8 keys with one "
             "fp32 scale per 128 elements, 132 bytes per token per layer. "
             "'mxfp4': E2M1 keys with one UE8M0 scale per 32 elements, 68 "
-            "bytes, scored against MXFP4 queries on AMD CDNA4; refused under "
-            "bitwise numerics.",
+            "bytes, scored against MXFP4 queries on gfx950 and sm100-sm103; "
+            "refused under bitwise numerics.",
         )
         parser.add_argument(
             "--disable-sampling-tp-sync",
