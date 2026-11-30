@@ -1182,7 +1182,9 @@ such as MLA with `shard_count == 1`, equal-TP, and fan-out layouts), tiny
 transfers (`< 256 KiB` and `< 256` spans), and layerwise transfers incur zero
 stagger. For multi-destination rooms (such as non-divisible TP ratios like
 `TP8 -> TP3`), destinations are ordered by their per-destination stagger from
-the room transfer start so each destination uses its own collision-free slot.
+the room transfer start for best-effort slot separation. At startup, rank 0
+logs `CachePD full-transfer incast pacing configured` at `info` level showing
+whether pacing is enabled and its active parameters.
 
 | Variable | Scope | Default | Purpose |
 | --- | --- | --- | --- |
@@ -1193,6 +1195,11 @@ Known tradeoffs when enabled:
 - Pacing runs as cancellable 5 ms sleep slices on the `ts-pd-transfer` worker
   thread before `write_copies`, which can serialize later rooms mapped to the
   same worker queue shard under high concurrency.
+- Each sender computes its per-slot interval from its own transfer bytes, and
+  multi-destination rooms write destinations serially; under symmetric KVP or
+  divisible TP layouts (`TP8 -> TP1/2/4`) slots align cleanly, whereas under
+  non-divisible head-partitioned layouts (`TP8 -> TP3`) uneven shard sizes or
+  an earlier slow destination write make slot separation best-effort.
 - `kv_transfer_latency_seconds` records only the `write_cache` duration
   (excluding stagger wait); end-to-end handoff latency includes the wait, and
   each non-zero stagger is logged at `debug` level (`pacing CachePD full transfer`).

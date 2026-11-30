@@ -2121,6 +2121,14 @@ impl PrefillPeer {
     /// socket, start the threads and register with the bootstrap server.
     pub fn start(config: PrefillConfig) -> Result<(Self, PrefillOutbox), StartError> {
         let incast = IncastConfig::from_env()?;
+        if config.status_rank == 0 {
+            tracing::info!(
+                enabled = incast.pace_gbytes_per_sec > 0.0,
+                pace_gbytes_per_sec = incast.pace_gbytes_per_sec,
+                min_stagger_us = incast.min_stagger_us,
+                "CachePD full-transfer incast pacing configured"
+            );
+        }
         let (incoming, messages) = mpsc::channel();
         let transport = Transport::start(&config.peer, incoming)?;
         let port = transport.sockets.port();
