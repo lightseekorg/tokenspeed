@@ -29,6 +29,7 @@ import torch
 from attention_prologue_helpers import latent_target, mla_inputs, mla_query
 from tokenspeed_kernel.ops.attention.dsa.mxfp4 import (
     mxfp4_sparse_mla_attention,
+    mxfp4_sparse_mla_decode,
     mxfp4_sparse_mla_prefill,
 )
 from tokenspeed_kernel.ops.attention.prologue import (
@@ -337,7 +338,7 @@ def _attention_inputs(tokens, heads, topk, paged, seed=6):
 
 
 _gfx950 = pytest.mark.skipif(
-    not current_platform().is_cdna4, reason="the Gluon prefill kernel is gfx950's"
+    not current_platform().is_cdna4, reason="the Gluon kernels are gfx950's"
 )
 
 
@@ -412,6 +413,180 @@ def test_gluon_prefill_refuses_other_geometries():
     padded = padded[:, :ROW].view(_NUM_SLOTS, 1, ROW)
     with pytest.raises(ValueError, match="dense"):
         mxfp4_sparse_mla_prefill(q, padded, topk_slots, topk_lens, **kwargs)
+
+
+def _check_against_fp32_and_triton(out, q, cache, topk_slots, topk_lens, scale):
+    tokens = q.shape[0]
+    checked = torch.arange(tokens, device="cuda")[: min(tokens, 24)]
+    ref = _reference_attention(
+        q[checked],
+        _rows(cache, _all_slots()),
+        topk_slots[checked],
+        topk_lens[checked],
+        scale,
+    )
+    err = (out[checked].float() - ref).abs().max().item()
+    assert err <= 6e-2 * ref.abs().max().item(), err
+    # The Triton kernel's arithmetic: equal up to accumulation order.
+    triton_out = mxfp4_sparse_mla_attention(
+        q,
+        cache,
+        topk_slots,
+        topk_lens,
+        kv_lora_rank=RANK,
+        softmax_scale=scale,
+        qk_format="mxfp8",
+    )
+    diff = (out.float() - triton_out.float()).abs().max().item()
+    assert diff <= 1e-2 * triton_out.float().abs().max().item(), diff
+
+
+@_gfx950
+@pytest.mark.parametrize(
+    "tokens,heads,topk",
+    # Kimi TP8 decode batches (12 heads a rank, top-k 2048), a partial last
+    # tile, a width under one tile and a head group past the last head.
+    [
+        (1, 12, 2048),
+        (4, 12, 2048),
+        (16, 12, 2048),
+        (64, 12, 2048),
+        (3, 20, 96),
+        (5, 16, 40),
+    ],
+)
+@pytest.mark.parametrize("paged", [False, True])
+def test_gluon_decode_matches_fp32_and_the_triton_kernel(tokens, heads, topk, paged):
+    cache, q, topk_slots, topk_lens, scale = _attention_inputs(
+        tokens, heads, topk, paged
+    )
+    if tokens > 2:
+        topk_lens[1] = 0  # a row with no key attends to nothing
+    out = mxfp4_sparse_mla_decode(
+        q, cache, topk_slots, topk_lens, kv_lora_rank=RANK, softmax_scale=scale
+    )
+    assert out.shape == (tokens, heads, RANK) and out.dtype is torch.bfloat16
+    if tokens > 2:
+        assert not out[1].any()
+    _check_against_fp32_and_triton(out, q, cache, topk_slots, topk_lens, scale)
+
+
+@_gfx950
+@pytest.mark.parametrize("num_kv_splits", [1, 3, 32, 64])
+def test_gluon_decode_split_counts_agree(num_kv_splits):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_decode import (
+        launch_gluon_mxfp4_sparse_mla_decode_gfx950,
+    )
+
+    tokens, heads = 4, 12
+    cache, q, topk_slots, topk_lens, scale = _attention_inputs(
+        tokens, heads, 2048, True
+    )
+    topk_lens[1] = 0
+    topk_lens[2] = 70  # fewer tiles than splits: some splits are empty
+    out = torch.empty(tokens, heads, RANK, dtype=torch.bfloat16, device="cuda")
+    lse = torch.empty(tokens, heads, dtype=torch.float32, device="cuda")
+    launch_gluon_mxfp4_sparse_mla_decode_gfx950(
+        q,
+        cache,
+        topk_slots,
+        topk_lens,
+        page_size=64,
+        page_stride=cache.stride(0),
+        row_stride=ROW,
+        softmax_scale=scale,
+        out=out,
+        lse=lse,
+        num_kv_splits=num_kv_splits,
+    )
+    assert not out[1].any() and torch.isneginf(lse[1]).all()
+    _check_against_fp32_and_triton(out, q, cache, topk_slots, topk_lens, scale)
+    # The LSE of the scaled scores, over the decoded keys.
+    kv = _decode_rows(_rows(cache, _all_slots()))
+    for t in (0, 2, 3):
+        selected = topk_slots[t, : int(topk_lens[t])]
+        selected = selected[selected >= 0]
+        expected = torch.logsumexp(q[t].float() @ kv[selected].T * scale, dim=-1)
+        assert torch.allclose(lse[t], expected, atol=5e-2, rtol=0)
+
+
+@_gfx950
+def test_gluon_decode_writes_into_a_strided_out_from_a_strided_query():
+    tokens, heads = 9, 12
+    cache, q, topk_slots, topk_lens, scale = _attention_inputs(tokens, heads, 512, True)
+    kwargs = dict(kv_lora_rank=RANK, softmax_scale=scale)
+    expected = mxfp4_sparse_mla_decode(q, cache, topk_slots, topk_lens, **kwargs)
+    q_backing = torch.zeros(
+        tokens, heads, RANK + ROPE + 64, dtype=torch.bfloat16, device="cuda"
+    )
+    q_backing[..., : RANK + ROPE] = q
+    backing = torch.zeros(tokens, heads, RANK + 32, dtype=torch.bfloat16, device="cuda")
+    out = backing[..., :RANK]
+    returned = mxfp4_sparse_mla_decode(
+        q_backing[..., : RANK + ROPE], cache, topk_slots, topk_lens, out=out, **kwargs
+    )
+    assert returned is out
+    assert torch.equal(out, expected)
+    assert not backing[..., RANK:].any()
+
+
+@_gfx950
+def test_gluon_decode_replays_in_a_cuda_graph():
+    tokens, heads = 4, 12
+    cache, q, topk_slots, topk_lens, scale = _attention_inputs(
+        tokens, heads, 2048, True
+    )
+    kwargs = dict(kv_lora_rank=RANK, softmax_scale=scale)
+    out = torch.empty(tokens, heads, RANK, dtype=torch.bfloat16, device="cuda")
+    mxfp4_sparse_mla_decode(q, cache, topk_slots, topk_lens, out=out, **kwargs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        mxfp4_sparse_mla_decode(q, cache, topk_slots, topk_lens, out=out, **kwargs)
+    _, q2, slots2, lens2, _ = _attention_inputs(tokens, heads, 2048, True, seed=9)
+    q.copy_(q2)
+    topk_slots.copy_(slots2)
+    topk_lens.copy_(lens2)
+    graph.replay()
+    torch.cuda.synchronize()
+    expected = mxfp4_sparse_mla_decode(q, cache, topk_slots, topk_lens, **kwargs)
+    assert torch.equal(out, expected)
+
+
+@_gfx950
+def test_gluon_decode_refuses_other_geometries():
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_decode import (
+        launch_gluon_mxfp4_sparse_mla_decode_gfx950,
+    )
+
+    tokens, heads = 2, 12
+    cache, q, topk_slots, topk_lens, scale = _attention_inputs(tokens, heads, 64, False)
+    kwargs = dict(kv_lora_rank=RANK, softmax_scale=scale)
+    with pytest.raises(ValueError, match="BF16"):
+        mxfp4_sparse_mla_decode(q.half(), cache, topk_slots, topk_lens, **kwargs)
+    padded = torch.zeros(_NUM_SLOTS, ROW + 16, dtype=torch.uint8, device="cuda")
+    padded = padded[:, :ROW].view(_NUM_SLOTS, 1, ROW)
+    with pytest.raises(ValueError, match="dense"):
+        mxfp4_sparse_mla_decode(q, padded, topk_slots, topk_lens, **kwargs)
+    out = torch.empty(tokens, heads, RANK, dtype=torch.bfloat16, device="cuda")
+    launch = dict(
+        page_size=1,
+        page_stride=ROW,
+        row_stride=ROW,
+        softmax_scale=scale,
+        out=out,
+    )
+    with pytest.raises(ValueError, match="num_kv_splits"):
+        launch_gluon_mxfp4_sparse_mla_decode_gfx950(
+            q, cache, topk_slots, topk_lens, num_kv_splits=65, **launch
+        )
+    with pytest.raises(ValueError, match="topk_lens"):
+        launch_gluon_mxfp4_sparse_mla_decode_gfx950(
+            q, cache, topk_slots, topk_lens.long(), **launch
+        )
+    with pytest.raises(ValueError, match="topk_slots"):
+        launch_gluon_mxfp4_sparse_mla_decode_gfx950(
+            q, cache, topk_slots.t().contiguous().t(), topk_lens, **launch
+        )
 
 
 def test_sparse_attention_writes_into_a_strided_out():
