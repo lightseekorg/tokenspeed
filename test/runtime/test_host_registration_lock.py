@@ -69,6 +69,29 @@ class TestHostRegistrationLock(unittest.TestCase):
         with _host_register_lock():
             self.assertEqual(self.lock.stat().st_ino, inode)
 
+    def test_owner_mask_reports_directory_permissions(self):
+        previous = os.umask(0o277)
+        try:
+            with self.assertRaisesRegex(
+                PermissionError, "umask"
+            ), _host_register_lock():
+                self.fail("owner-masked directory accepted")
+        finally:
+            os.umask(previous)
+        self.assertEqual(stat.S_IMODE(self.runtime.stat().st_mode), 0o500)
+
+    def test_owner_mask_reports_file_permissions(self):
+        self.runtime.mkdir(mode=0o700)
+        previous = os.umask(0o277)
+        try:
+            with self.assertRaisesRegex(
+                PermissionError, "umask"
+            ), _host_register_lock():
+                self.fail("owner-masked file accepted")
+        finally:
+            os.umask(previous)
+        self.assertEqual(stat.S_IMODE(self.lock.stat().st_mode), 0o400)
+
     def test_rejects_symlink_directory(self):
         target = self.root / "other"
         target.mkdir(mode=0o700)

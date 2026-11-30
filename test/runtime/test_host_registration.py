@@ -41,14 +41,17 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
-pytestmark = pytest.mark.skipif(
+requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.cuda is None,
     reason="requires NVIDIA CUDA",
 )
 
 
-@pytest.mark.parametrize("chunk_bytes", [4096, 65536, 1048576])
+@pytest.mark.parametrize(
+    "chunk_bytes", [mmap.PAGESIZE, 16 * mmap.PAGESIZE, 256 * mmap.PAGESIZE]
+)
 @pytest.mark.parametrize("serialize", [False, True])
+@requires_cuda
 def test_chunked_copy_and_view_lifetime(chunk_bytes, serialize):
     size = 3 * chunk_bytes + 17
     buffer = allocate_host_buffer(
@@ -77,6 +80,7 @@ def test_chunked_copy_and_view_lifetime(chunk_bytes, serialize):
     assert torch.all(result == 42)
 
 
+@requires_cuda
 def test_last_tensor_view_releases_mapping():
     owner = _RegisteredHostBuffer(3 * mmap.PAGESIZE)
     owner.register(mmap.PAGESIZE, serialize=False)
@@ -122,6 +126,7 @@ def test_registered_budget_rounds_to_pages():
 
 
 @pytest.mark.parametrize("backend", ["dma", "triton"])
+@requires_cuda
 def test_storage_registration_boundaries_preserve_cache_transfers(backend):
     from tokenspeed_kernel.ops.kvcache.host_transfer import (
         HostTransferWorkspace,
@@ -201,6 +206,7 @@ def test_storage_registration_boundaries_preserve_cache_transfers(backend):
     assert torch.equal(source[payload:], target[payload:])
 
 
+@requires_cuda
 def test_partial_registration_failure_releases_prior_chunks():
     # A deliberate CUDA error leaves last-error state; isolate fault injection
     # from the tests that launch kernels afterward.
@@ -208,7 +214,31 @@ def test_partial_registration_failure_releases_prior_chunks():
     subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
 
 
+@pytest.fixture
+def argument_platform(monkeypatch):
+    from tokenspeed_kernel.platform import ArchVersion, Platform, PlatformInfo
+
+    from tokenspeed.runtime.utils import server_args
+
+    # ServerArgs resolves hardware defaults before validating cache arguments.
+    # Supply only that hardware metadata so validation also runs without a GPU.
+    platform = PlatformInfo(
+        vendor="nvidia",
+        arch_version=ArchVersion(9, 0),
+        device_name="test",
+        device_count=1,
+        total_memory=80 * 1024**3,
+        memory_bandwidth=0,
+        sm_count=1,
+        max_threads_per_sm=2048,
+        max_shared_memory_per_sm=0,
+    )
+    monkeypatch.setattr(Platform, "_instance", platform)
+    monkeypatch.setattr(server_args, "get_nvgpu_memory_capacity", lambda: 80 * 1024)
+
+
 @pytest.mark.parametrize("chunk_gib", [0.0, 1.0, 0.0625, 8.0])
+@pytest.mark.usefixtures("argument_platform")
 def test_cli_registration_options(chunk_gib):
     import argparse
 
@@ -233,6 +263,7 @@ def test_cli_registration_options(chunk_gib):
 
 
 @pytest.mark.parametrize("chunk_gib", [-1, float("inf"), float("nan"), 0.0000001])
+@pytest.mark.usefixtures("argument_platform")
 def test_invalid_registration_size_is_rejected(chunk_gib):
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -245,6 +276,7 @@ def test_invalid_registration_size_is_rejected(chunk_gib):
         )
 
 
+@pytest.mark.usefixtures("argument_platform")
 def test_serialization_without_registration_is_rejected():
     from tokenspeed.runtime.utils.server_args import ServerArgs
 

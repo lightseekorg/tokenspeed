@@ -114,6 +114,36 @@ def _ratio_alignment_rank(rank, rendezvous):
         torch.distributed.destroy_process_group()
 
 
+def _registration_limit_rank(rank, rendezvous):
+    import mmap
+
+    torch = import_module("torch")
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        tests = TestHostMemoryShareTest()
+        tests.setup_method()
+        # Two pages fit rank 0's LCM block, but not rank 1's three-page block.
+        # Both must reject the limit before allocating Host storage.
+        with pytest.raises(ValueError, match="on every rank"):
+            tests._build(
+                available_gb=64,
+                nprocs_per_node=2,
+                device_lcm_blocks=4,
+                host_lcm_block_bytes=(1 if rank == 0 else 3) * mmap.PAGESIZE,
+                is_nvidia=True,
+                host_register_chunk_bytes=2 * mmap.PAGESIZE,
+                world_cpu_group=torch.distributed.group.WORLD,
+            )
+    finally:
+        torch.distributed.destroy_process_group()
+
+
 def _load_executor_module_without_triton(*, force_isolated=False):
     """Load executor orchestration when optional Triton is not installed."""
 
@@ -1563,6 +1593,23 @@ class TestHostMemoryShareTest:
         torch.multiprocessing.spawn(
             _ratio_alignment_rank,
             args=(str(tmp_path / "rendezvous"),),
+            nprocs=2,
+            join=True,
+        )
+
+    def test_chunk_limit_rejected_on_all_pp_stages(self, tmp_path, monkeypatch):
+        torch = import_module("torch")
+        if (
+            not torch.distributed.is_available()
+            or not torch.distributed.is_gloo_available()
+        ):
+            pytest.skip("requires the Gloo process-group backend")
+        monkeypatch.setenv("OMP_NUM_THREADS", "1")
+        monkeypatch.setenv("OPENBLAS_NUM_THREADS", "1")
+        monkeypatch.setenv("MKL_NUM_THREADS", "1")
+        torch.multiprocessing.spawn(
+            _registration_limit_rank,
+            args=(str(tmp_path / "registration-rendezvous"),),
             nprocs=2,
             join=True,
         )
