@@ -41,13 +41,16 @@ def test_loader_resolves_every_published_model(monkeypatch):
     monkeypatch.setattr(plugin_registry, "_MODELS", {})
     # EntryClass is the published architecture contract used by model CI. Exercise
     # actual loader dispatch so a missing catalog entry or wrong reference fails.
+    published = set()
     for info in pkgutil.iter_modules(models.__path__, prefix=f"{models.__name__}."):
         module = importlib.import_module(info.name)
         entries = vars(module).get("EntryClass", ())
         if isinstance(entries, type):
             entries = (entries,)
         for entry in entries:
+            published.add(entry.__name__)
             assert ModelRegistry.resolve_model_cls(entry.__name__) == (
                 entry,
                 entry.__name__,
             )
+    assert ModelRegistry.get_supported_archs() == published

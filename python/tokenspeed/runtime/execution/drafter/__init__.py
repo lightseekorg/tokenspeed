@@ -30,7 +30,9 @@ Inkling/DFlash2/DSpark cases do.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 from tokenspeed_kernel.import_ref import ImportRef
@@ -86,8 +88,8 @@ def register_drafter(
         drafter_cls: The ``BaseDrafter`` subclass or its import reference.
         model_cls: When given, the entry applies only to draft models that
             are instances of this class. A reference names the defining module
-            and qualified class name found in the model's MRO. Scoped entries
-            win over the algorithm default, most recently registered first.
+            and qualified class name, or an already-loaded re-export. Scoped
+            entries win over the algorithm default, most recently registered first.
         defaults_to_base_checkpoint: Whether this algorithm's draft weights
             live in the base checkpoint. Plugin launches explicitly select
             this with ``--draft-model-path-use-base``;
@@ -215,8 +217,19 @@ def _matches_model_scope(
     if isinstance(scope, ImportRef):
         for base in type(model).__mro__:
             if (base.__module__, base.__qualname__) == (scope.module, scope.qualname):
-                return scope.resolve() is base
-        return False
+                if scope.resolve() is not base:
+                    raise ValueError(
+                        f"Drafter scope {scope} resolves to a different class than the loaded model's base {base!r}"
+                    )
+                return True
+        # A public re-export may already bind the model class. Inspect existing
+        # namespaces without invoking a lazy module __getattr__ for other models.
+        exported = sys.modules.get(scope.module)
+        for name in scope.qualname.split("."):
+            if not isinstance(exported, (ModuleType, type)):
+                return False
+            exported = vars(exported).get(name)
+        return isinstance(exported, type) and isinstance(model, exported)
     return isinstance(model, scope)
 
 

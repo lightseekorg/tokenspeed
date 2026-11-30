@@ -666,6 +666,18 @@ class KernelMethod:
     method: str
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Call the named preparation method on the registered implementation.
+
+        Args:
+            *args: Positional arguments forwarded to the method.
+            **kwargs: Keyword arguments forwarded to the method.
+
+        Returns:
+            The result of the preparation method.
+
+        Raises:
+            ValueError: No kernel is registered under `kernel_name`.
+        """
         implementation = KernelRegistry.get().get_impl(self.kernel_name)
         if implementation is None:
             raise ValueError(f"Unknown kernel {self.kernel_name!r}")

@@ -36,6 +36,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from tokenspeed_kernel.import_ref import ImportRef
 from transformers import PretrainedConfig
 
 from tokenspeed.runtime import plugins
@@ -44,6 +45,7 @@ from tokenspeed.runtime.configs.model_config import (
     configure_mla_attention,
 )
 from tokenspeed.runtime.configs.model_profile import ModelProfile
+from tokenspeed.runtime.execution import drafter
 from tokenspeed.runtime.layers.attention import registry as attention_registry
 from tokenspeed.runtime.layers.attention.kv_cache import factory as pool_factory
 from tokenspeed.runtime.layers.attention.kv_cache.recipes import setup as recipe_setup
@@ -192,8 +194,6 @@ def _register_fixture() -> None:
 def test_model_numerics_use_the_registered_profile(
     monkeypatch, tmp_path, isolated, lazy_model
 ):
-    from tokenspeed_kernel.import_ref import ImportRef
-
     from tokenspeed.runtime.configs import numerics
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -468,8 +468,6 @@ class _FixtureNextN(torch.nn.Module):
 
 
 def test_register_drafter_adds_an_algorithm() -> None:
-    from tokenspeed.runtime.execution import drafter
-
     registry.register_drafter("FIXTURE_SPEC", _FixtureDrafter)
     try:
         assert "FIXTURE_SPEC" in drafter.registered_drafter_algorithms()
@@ -483,7 +481,6 @@ def test_register_drafter_adds_an_algorithm() -> None:
 
 
 def test_register_drafter_scopes_an_in_tree_algorithm_by_model_class() -> None:
-    from tokenspeed.runtime.execution import drafter
     from tokenspeed.runtime.execution.drafter.eagle import Eagle
 
     registry.register_drafter("MTP", _FixtureDrafter, model_cls=_FixtureNextN)
@@ -498,9 +495,6 @@ def test_register_drafter_scopes_an_in_tree_algorithm_by_model_class() -> None:
 def test_lazy_drafter_scope_matches_subclasses_without_importing_other_models(
     monkeypatch,
 ):
-    from tokenspeed_kernel.import_ref import ImportRef
-
-    from tokenspeed.runtime.execution import drafter
     from tokenspeed.runtime.execution.drafter.eagle import Eagle
 
     class DerivedNextN(_FixtureNextN):
@@ -518,17 +512,57 @@ def test_lazy_drafter_scope_matches_subclasses_without_importing_other_models(
     assert drafter.get_drafter_impl("MTP", torch.nn.Module()) is Eagle
 
 
-def test_register_drafter_default_collides_with_in_tree() -> None:
-    from tokenspeed.runtime.execution import drafter
+def test_drafter_matches_loaded_public_alias_without_loading_other_exports(monkeypatch):
+    class Public:
+        NextN = _FixtureNextN
 
+    exports = ModuleType("drafter_test_public_exports")
+    exports.Public = Public
+
+    def load_optional(name):
+        raise AssertionError(f"dispatch loaded unrelated export {name}")
+
+    exports.__getattr__ = load_optional
+    monkeypatch.setitem(sys.modules, exports.__name__, exports)
+    monkeypatch.setattr(drafter, "_PLUGIN_DRAFTERS", {})
+    registry.register_drafter("PUBLIC_SCOPE_TEST", torch.nn.Identity)
+    registry.register_drafter(
+        "PUBLIC_SCOPE_TEST",
+        _FixtureDrafter,
+        model_cls=ImportRef(exports.__name__, "Public.NextN"),
+    )
+    registry.register_drafter(
+        "PUBLIC_SCOPE_TEST",
+        _FixtureDrafter,
+        model_cls=ImportRef(exports.__name__, "Optional"),
+    )
+    assert (
+        drafter.get_drafter_impl("PUBLIC_SCOPE_TEST", _FixtureNextN())
+        is _FixtureDrafter
+    )
+    assert (
+        drafter.get_drafter_impl("PUBLIC_SCOPE_TEST", torch.nn.Module())
+        is torch.nn.Identity
+    )
+
+
+def test_drafter_refuses_stale_model_class_identity(monkeypatch):
+    model = _FixtureNextN()
+    scope = ImportRef(__name__, "_FixtureNextN")
+    monkeypatch.setattr(sys.modules[__name__], "_FixtureNextN", torch.nn.Identity)
+    monkeypatch.setattr(drafter, "_PLUGIN_DRAFTERS", {})
+    registry.register_drafter("MTP", _FixtureDrafter, model_cls=scope)
+    with pytest.raises(ValueError, match="different class"):
+        drafter.get_drafter_impl("MTP", model)
+
+
+def test_register_drafter_default_collides_with_in_tree() -> None:
     with pytest.raises(ValueError, match="already registered"):
         registry.register_drafter("MTP", _FixtureDrafter)
     assert "MTP" not in drafter._PLUGIN_DRAFTERS
 
 
 def test_drafter_registration_unwinds_with_the_recording() -> None:
-    from tokenspeed.runtime.execution import drafter
-
     with pytest.raises(RuntimeError, match="boom"):
         with registry.recording():
             registry.register_drafter("FIXTURE_SPEC", _FixtureDrafter)
@@ -549,8 +583,6 @@ def test_profile_declares_attention_instances_per_layer() -> None:
 
 
 def test_drafter_override_rollback_restores_the_prior_entry() -> None:
-    from tokenspeed.runtime.execution import drafter
-
     class _SecondDrafter(_FixtureDrafter):
         pass
 
@@ -787,8 +819,6 @@ def test_superseded_draft_profile_default_is_reported(caplog, monkeypatch) -> No
 
 
 def test_plugin_algorithm_without_a_draft_checkpoint_is_refused() -> None:
-    from tokenspeed.runtime.execution import drafter
-
     registry.register_drafter(
         "FIXTURE_SPEC", _FixtureDrafter, defaults_to_base_checkpoint=True
     )
@@ -1031,8 +1061,6 @@ for arch in (AttentionArch.MHA, AttentionArch.MLA, AttentionArch.DSA):
 
 
 def test_lazy_cache_recipe_still_validates_its_family(isolated):
-    from tokenspeed_kernel.import_ref import ImportRef
-
     registry.register_cache_recipe(
         "other_family", ImportRef(__name__, "_FixtureRecipe")
     )

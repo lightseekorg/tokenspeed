@@ -585,3 +585,76 @@ def register():
     finally:
         sys.modules.pop(dependency, None)
         sys.modules.pop("activation_fixture", None)
+
+
+@pytest.mark.parametrize("layout", ["wheel", "top_level", "shared_namespace"])
+def test_failed_distribution_does_not_publish_its_sibling_package(
+    fresh_plugins, tmp_path, monkeypatch, layout
+):
+    for entry in importlib.metadata.entry_points(group=plugins_mod.ENTRY_POINT_GROUP):
+        disable_plugin(entry.name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    shared = layout == "shared_namespace"
+    entry_module = "rollback_ns.entry" if shared else "rollback_entry"
+    owned = "rollback_ns.kernels" if shared else "rollback_kernels"
+    external = "rollback_ns.peer" if shared else "rollback_peer"
+
+    def module_file(module, source):
+        p = tmp_path.joinpath(*module.split(".")).with_suffix(".py")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(source)
+        return p.relative_to(tmp_path).as_posix()
+
+    def declaration(name, value):
+        return f"""
+from tokenspeed_kernel.registry import register_kernel
+@register_kernel("fixture", "run", name={name!r}, solution="fixture", signatures=())
+def run():
+    return {value!r}
+"""
+
+    registry = KernelRegistry.get()
+    registry.register(
+        KernelSpec(name="stable", family="fixture", mode="run"), lambda: "base"
+    )
+    flag = tmp_path / "retry"
+    entry_file = module_file(
+        entry_module,
+        f"""
+from pathlib import Path
+def register():
+    import {external}
+    import {owned}
+    if not Path({str(flag)!r}).exists():
+        raise ValueError("activation rejected")
+""",
+    )
+    owned_file = module_file(owned, declaration("stable", "override"))
+    module_file(external, declaration("independent", "peer"))
+    dist = tmp_path / "rollback_dist-1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: rollback-dist\nVersion: 1.0\n"
+    )
+    (dist / "entry_points.txt").write_text(
+        f"[tokenspeed_kernel.plugins]\nrollback_dist = {entry_module}:register\n"
+    )
+    if layout != "top_level":
+        (dist / "RECORD").write_text(f"{entry_file},,\n{owned_file},,\n")
+    if layout != "wheel":
+        (dist / "top_level.txt").write_text(
+            "rollback_ns\n" if shared else f"{entry_module}\n{owned}\n"
+        )
+    try:
+        for _ in range(2):
+            with pytest.warns(UserWarning, match="activation rejected"):
+                assert discover_plugins() == []
+            assert registry.get_impl("stable")() == "base"
+            assert registry.get_impl("independent")() == "peer"
+        flag.touch()
+        assert [info.name for info in discover_plugins()] == ["rollback_dist"]
+        assert registry.get_impl("stable")() == "override"
+        assert registry.get_impl("independent")() == "peer"
+    finally:
+        for module in (entry_module, owned, external, "rollback_ns"):
+            sys.modules.pop(module, None)

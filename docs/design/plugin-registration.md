@@ -55,8 +55,9 @@ each backend choice they exercise, including backends expected to reject the
 configuration; importing an implementation does not register it.
 
 Scoped drafter references name the model class by its defining module and qualified
-name. Dispatch matches the loaded model and its base classes before importing
-the selected drafter.
+name. Dispatch also recognizes a re-export already bound in a loaded module.
+Use the defining name for scopes whose public module might not be imported.
+The selected drafter is imported after the model matches.
 
 ## References and ownership
 
@@ -132,13 +133,17 @@ orchestration, not plugin registration or the engine execution path.
 Runtime entry-point registration uses its existing recording transaction. Kernel
 entry points snapshot the registry before activation and record import-time declarations.
 On failure the snapshot is restored, then declarations from newly imported
-dependencies outside the entry point's package are retained. Those modules stay
-cached in Python, so later imports would not register their kernels again. This
-also restores a newly imported built-in that the failed plugin had shadowed.
+dependencies outside the plugin distribution are retained, including a built-in
+that the failed plugin shadowed. Installed module
+records distinguish sibling packages in the distribution from independent
+modules in a shared namespace. For roots without records, ownership follows
+the declared top-level packages and the entry point's root. Modules remain
+cached in Python. On a retry, the loader replays the failed plugin's cached
+import-time declarations inside the new activation transaction.
 Explicit registration calls made after a dependency has loaded are part of the
 plugin activation and are rolled back with it.
-Distribution metadata is read before activation, so a metadata error never starts
-registration. Ignored late built-in declarations are visible at debug log level.
+The loader reads the distribution name and version before activation. Ignored
+late built-in declarations are visible at debug log level.
 Only successful entry points publish `PluginInfo`. Successful registration means
 that declarations are available; it does not certify that every optional device
 provider is installed.

@@ -75,7 +75,16 @@ class ImportRef(Generic[_T]):
     def construct(
         self: ImportRef[Callable[..., _InstanceT]], *args: Any, **kwargs: Any
     ) -> FactoryRef[_InstanceT]:
-        """Describe construction of a stateful implementation at resolution time."""
+        """Describe construction of a stateful implementation.
+
+        Args:
+            *args: Positional inputs to the referenced factory.
+            **kwargs: Named inputs to the referenced factory.
+
+        Returns:
+            A FactoryRef holding these inputs. Resolving it binds referenced
+            inputs and calls the factory to construct the implementation.
+        """
         return FactoryRef(self, args, tuple(kwargs.items()))
 
 
