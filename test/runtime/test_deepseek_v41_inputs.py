@@ -1243,11 +1243,21 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
             trust_remote_code=False,
             revision="revision",
             architectures=["DeepseekV41ForCausalLM"],
+            download_dir=None,
         )
         events.append("tokenizer")
         return tokenizer
 
-    monkeypatch.setattr(weight_loader, "get_model", load)
+    class FixtureLoader:
+        def __init__(self):
+            self.checkpoint_shapes = {}
+
+        def load_model(self, **kwargs):
+            return load(**kwargs)
+
+    monkeypatch.setattr(
+        weight_loader, "get_model_loader", lambda config: FixtureLoader()
+    )
     monkeypatch.setattr(weight_loader, "get_tokenizer", get_tokenizer)
     monkeypatch.setattr(weight_loader, "get_available_gpu_memory", lambda *args: 1.0)
     monkeypatch.setattr(weight_loader, "set_cuda_arch", lambda: None)
@@ -1256,6 +1266,7 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
     args = SimpleNamespace(
         load_format="dummy",
         download_dir=None,
+        model_loader_extra_config={},
         ext_yaml=None,
         weight_loader_prefetch_checkpoints=False,
         weight_loader_prefetch_num_threads=1,

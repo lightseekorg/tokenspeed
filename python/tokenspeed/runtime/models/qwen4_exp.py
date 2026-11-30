@@ -54,6 +54,9 @@ from tokenspeed.runtime.layers.moe import (
 )
 from tokenspeed.runtime.layers.ple_lookup import PLELookup
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
+from tokenspeed.runtime.layers.quantization.mxfp4 import (
+    preprocess_mxfp4_checkpoint_weights,
+)
 from tokenspeed.runtime.layers.qwen4_exp_ple import (
     Qwen4ExpNGramEmbedding,
     Qwen4ExpPLELayer,
@@ -720,11 +723,21 @@ def load_qwen4_exp_weights(
     mapping: Mapping,
     weights: Iterable[tuple[str, torch.Tensor]],
     *,
+    quant_config: QuantizationConfig | None,
     include_visual: bool,
     remap_name: Callable[[str], str | None] | None = None,
 ) -> set[str]:
-    """Load dense/MoE, PLE, QSA, and optional vision checkpoint tensors."""
+    """Load dense/MoE, PLE, QSA, and optional vision checkpoint tensors.
 
+    ``quant_config`` is the module's quantization config; an AMD Quark MXFP4
+    checkpoint with per-layer FP8 overrides streams through
+    :func:`preprocess_mxfp4_checkpoint_weights` first (per-channel FP8 scales
+    take the parameter layout).
+    """
+
+    weights = preprocess_mxfp4_checkpoint_weights(
+        weights, quant_config, dequantize_mxfp4_module=lambda module: False
+    )
     params = dict(module.named_parameters(remove_duplicate=False))
     buffers = dict(module.named_buffers())
     ple_modules = {
@@ -907,6 +920,7 @@ class Qwen4ExpForCausalLM(BaseCausalLM):
             self.config,
             self.mapping,
             weights,
+            quant_config=self.quant_config,
             include_visual=False,
         )
 
@@ -959,6 +973,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3_5ForConditionalGeneration):
             self.config,
             self.mapping,
             weights,
+            quant_config=self.quant_config,
             include_visual=self.is_multimodal_active,
         )
 
