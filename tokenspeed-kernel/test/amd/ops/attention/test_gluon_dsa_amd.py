@@ -1328,6 +1328,7 @@ def test_dsa_decode_topk_selects_largest_values_on_ragged_rows(
             dsa_topk_backend._dsa_oneblock_manual_radix_topk_kernel,
             dsa_topk_backend._dsa_multi_cta_histogram_kernel,
             dsa_topk_backend._dsa_multi_cta_select_kernel,
+            dsa_topk_backend._dsa_sampled_multi_cta_topk_kernel,
         )
         if is_cdna4()
         else ()
@@ -1434,7 +1435,11 @@ def test_dsa_decode_topk_multi_cta_selects_the_one_block_set(
     plan = dsa_topk_backend._dsa_topk_plan(
         rows, cols, topk, torch.device("cuda"), is_decode=True
     )
-    assert plan.kind == "multi-cta"
+    assert plan.kind == (
+        "multi-cta-sampled"
+        if rows >= dsa_topk_backend._SAMPLED_MULTI_CTA_MIN_ROWS
+        else "multi-cta"
+    )
     # Full rows, rows past 65536 columns, crowded tails, and rows at or under topk.
     lengths = (cols, 50004, cols - 3, 32765, 8191, 4099, 2050, 2049)[:reqs]
     if reqs > len(lengths):
@@ -1615,6 +1620,7 @@ def test_dsa_decode_topk_multi_cta_reuses_its_kernels_across_batches() -> None:
     with assert_no_triton_compile(
         dsa_topk_backend._dsa_multi_cta_histogram_kernel,
         dsa_topk_backend._dsa_multi_cta_select_kernel,
+        dsa_topk_backend._dsa_sampled_multi_cta_topk_kernel,
     ):
         run(8, 32771)
         run(4, 9000)
@@ -1678,6 +1684,7 @@ def _assert_sorted_decode_slots(
         (24, 4, 40960, 33333, 2048, "oneblock"),
         # Past 2^18 positions the ranking takes three bitmap segments.
         (2, 4, 1 << 20, 600000, 2048, "multi-cta"),
+        (3, 4, 1 << 20, 600000, 2048, "multi-cta-sampled"),
         (40, 1, 100032, 90000, 512, "persistent-homogeneous"),
     ),
 )
@@ -1800,7 +1807,16 @@ def test_dsa_topk_plan_spreads_only_small_decode_batches() -> None:
     device = torch.device("cuda")
     plan = dsa_topk_backend._dsa_topk_plan
     assert plan(4, 65536, 2048, device, is_decode=True).kind == "multi-cta"
-    assert plan(32, 65536, 2048, device, is_decode=True).kind == "multi-cta"
+    # From 12 rows (measured faster there) the split takes one sampled kernel.
+    threshold = dsa_topk_backend._SAMPLED_MULTI_CTA_MIN_ROWS
+    assert threshold == 12
+    assert plan(threshold - 1, 1 << 20, 2048, device, is_decode=True).kind == (
+        "multi-cta"
+    )
+    assert plan(threshold, 1 << 20, 2048, device, is_decode=True).kind == (
+        "multi-cta-sampled"
+    )
+    assert plan(32, 65536, 2048, device, is_decode=True).kind == "multi-cta-sampled"
     assert (
         plan(4, 65536, 2048, device, is_decode=True).block_n
         < plan(16, 65536, 2048, device, is_decode=True).block_n
@@ -1812,10 +1828,13 @@ def test_dsa_topk_plan_spreads_only_small_decode_batches() -> None:
     )
     # Top-2048 MTP verify batches up to 72 rows spread too; other widths stop
     # at 32 rows.
-    assert plan(72, 65536, 2048, device, is_decode=True).kind == "multi-cta"
+    assert plan(72, 65536, 2048, device, is_decode=True).kind == "multi-cta-sampled"
     assert plan(73, 65536, 2048, device, is_decode=True).kind == "oneblock"
-    assert plan(33, 65536, 512, device, is_decode=True).kind != "multi-cta"
-    assert plan(4, 65536, 2048, device, is_decode=False).kind != "multi-cta"
+    assert plan(33, 65536, 512, device, is_decode=True).kind == "oneblock"
+    assert plan(4, 65536, 2048, device, is_decode=False).kind not in (
+        "multi-cta",
+        "multi-cta-sampled",
+    )
     assert plan(4, 2048, 2048, device, is_decode=True).kind == "trivial"
     # Short decode logits: the one-block kernel is faster on every row length.
     assert plan(4, 16384, 2048, device, is_decode=True).kind == "oneblock"
