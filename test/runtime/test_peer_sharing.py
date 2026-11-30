@@ -151,6 +151,8 @@ def _setup():
     )
     storage = HostCacheStorage(
         layout,
+        register_chunk_bytes=0,
+        register_serialize=False,
         group_specs=(_spec("full", "full_history"), _spec("swa", "full_history")),
         num_host_lcm_blocks=NUM_LCM_BLOCKS,
         block_alignment=1,
