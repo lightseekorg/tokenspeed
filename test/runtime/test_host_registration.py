@@ -216,6 +216,10 @@ def test_partial_registration_failure_releases_prior_chunks():
 
 @pytest.fixture
 def argument_platform(monkeypatch):
+    # Preserve the real GPU vendor so ROCm never imports NVIDIA-only kernels.
+    if torch.cuda.is_available():
+        return
+
     from tokenspeed_kernel.platform import ArchVersion, Platform, PlatformInfo
 
     from tokenspeed.runtime.utils import server_args
