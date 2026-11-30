@@ -1164,32 +1164,41 @@ gets a new identity even if its transport IP and port are reused. The sender
 refreshes cached remote memory keys on address reuse without changing the
 public address used by EPD.
 
-### RoCE incast pacing and span batching
+### Multi-sender RoCE incast pacing (opt-in)
 
-For full-KV Prefill-to-Decode transfers over Ethernet RoCE or `ascend_direct`,
-when a Decode rank receives concurrently from multiple Prefill senders across
-attention TP or pipeline stages (`sender_count > 1` in the planned route, such
-as KVP8 or head-partitioned Prefill TP8 to Decode TP1), Prefill ranks
-automatically stagger their start times once per room using room-rotated slots
-so concurrent senders do not saturate a single Decode port simultaneously.
-Single-sender routes (including replicated-KV models such as MLA with
-`shard_count == 1`, equal-TP, and fan-out layouts) have `sender_count <= 1`
-and incur zero stagger. RoCE detection checks
-`/sys/class/infiniband/<dev>/ports/<port>/link_layer` (supporting `device` and
-`device:port` entries in `--disaggregation-ib-device`) and fails closed
-(`false`) on lossless InfiniBand, mixed InfiniBand/Ethernet hosts, non-RDMA
-protocols, or missing sysfs, so lossless InfiniBand clusters incur zero default
-pacing overhead. Layerwise transfers skip this stagger because producer-step
-intervals already spread writes.
+On shallow-buffer Ethernet RoCE clusters (for example 100 Gb/s RoCE with
+`P(TP8) -> D(TP1)` fan-in) where switch PFC/ECN or RDMA QP retry timers cannot
+be reconfigured, all concurrent Prefill senders writing to the same Decode rank
+at once can trigger multi-second QP retry timeouts. Prefill ranks expose an
+opt-in, bandwidth-aware full-KV stagger to spread concurrent senders in time.
 
-The following environment variables tune these transport behaviors (malformed
-or out-of-range values fail startup):
+Pacing is **disabled by default** (`TOKENSPEED_PD_INCAST_PACE_GBYTES_PER_SEC=0`
+or unset), so lossless InfiniBand, tuned lossless RoCE, and supernode
+interconnects incur zero default overhead. When enabled (`> 0`), pacing applies
+only to full-KV transfers (`transfer_full`) whose planned route has multiple
+concurrent Prefill senders writing to a Decode rank (`sender_count > 1` across
+attention TP and pipeline stages). Single-sender routes (replicated-KV models
+such as MLA with `shard_count == 1`, equal-TP, and fan-out layouts), tiny
+transfers (`< 256 KiB` and `< 256` spans), and layerwise transfers incur zero
+stagger. For multi-destination rooms (such as non-divisible TP ratios like
+`TP8 -> TP3`), destinations are ordered by their per-destination stagger from
+the room transfer start so each destination uses its own collision-free slot.
 
 | Variable | Scope | Default | Purpose |
 | --- | --- | --- | --- |
-| `TOKENSPEED_PD_SPAN_BATCH` | All PD ranks (Prefill and Decode, parsed in `Transport::start`) | unset (heuristic) | Unset: splits `Copy::Spans` WRITE batches to `512` descriptors only when more than `512` spans are `<= 4096 B` (leaving `Copy::Pages` and pure large-span transfers at `4096`). Explicit `1..=4096` caps every `Copy::Spans` batch unconditionally; `0` disables splitting (`4096`). |
-| `TOKENSPEED_PD_INCAST_PACE_GBYTES_PER_SEC` | Prefill ranks | `6.0` on RoCE / `ascend_direct`, `0` otherwise | Bandwidth pacing target in gigabytes per second (`GB/s = 1e9 bytes/s`) for multi-sender full transfers. `0` disables pacing; any positive finite value enables pacing even when RoCE auto-detection is off. |
-| `TOKENSPEED_PD_INCAST_MIN_STAGGER_US` | Prefill ranks | `2000` | Minimum per-slot stagger interval in microseconds (`0..=50000`). The per-slot interval is capped at `50000` us, so a rank's total delay is `slot * per_slot_us` (up to `(sender_count - 1) * 50 ms`, e.g. `350 ms` for 8 concurrent senders). |
+| `TOKENSPEED_PD_INCAST_PACE_GBYTES_PER_SEC` | Prefill ranks | `0` (disabled) | Opt-in bandwidth pacing target in gigabytes per second (`GB/s = 1e9 bytes/s`; e.g. `6.0` on 100 Gb/s RoCE). `0` or unset disables pacing; malformed or negative/non-finite values fail startup. |
+| `TOKENSPEED_PD_INCAST_MIN_STAGGER_US` | Prefill ranks | `2000` | Minimum per-slot stagger interval in microseconds (`0..=50000`) when pacing is enabled. The per-slot interval is capped at `50000` us, so a rank's total delay for a destination is `slot * per_slot_us` (up to `(sender_count - 1) * 50 ms`, e.g. `350 ms` for 8 concurrent senders). |
+
+Known tradeoffs when enabled:
+- Pacing runs as cancellable 5 ms sleep slices on the `ts-pd-transfer` worker
+  thread before `write_copies`, which can serialize later rooms mapped to the
+  same worker queue shard under high concurrency.
+- `kv_transfer_latency_seconds` records only the `write_cache` duration
+  (excluding stagger wait); end-to-end handoff latency includes the wait, and
+  each non-zero stagger is logged at `debug` level (`pacing CachePD full transfer`).
+- Pacing coordinates concurrent senders per Decode rank rather than per
+  physical NIC when multiple Decode ranks share a NIC, and caps each slot
+  interval at `50 ms` to bound worst-case added latency on very large transfers.
 
 ### Decode receive capacity
 

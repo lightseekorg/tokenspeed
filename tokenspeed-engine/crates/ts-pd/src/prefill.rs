@@ -498,9 +498,6 @@ struct Shared {
     incast: IncastConfig,
 }
 
-/// Default RoCE many-to-one pacing target in gigabytes per second (GB/s = 1e9
-/// bytes/s; 6.0 GB/s ≈ 48 Gb/s on a 100 Gb/s RoCE NIC).
-const DEFAULT_INCAST_PACE_GBYTES_PER_SEC: f64 = 6.0;
 const DEFAULT_INCAST_MIN_STAGGER_US: u64 = 2_000;
 const MAX_INCAST_PER_RANK_US: u64 = 50_000;
 const INCAST_SLEEP_SLICE: Duration = Duration::from_millis(5);
@@ -513,16 +510,16 @@ const INCAST_MIN_SPANS: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
 struct IncastConfig {
-    /// Optional pacing rate override in GB/s (gigabytes per second, 1e9 bytes/s).
-    /// `Some(0.0)` disables pacing; `None` uses `DEFAULT_INCAST_PACE_GBYTES_PER_SEC` on RoCE.
-    pace_gbytes_per_sec_override: Option<f64>,
+    /// Opt-in bandwidth pacing target in GB/s (gigabytes per second, 1e9
+    /// bytes/s). `0.0` (the default) disables pacing.
+    pace_gbytes_per_sec: f64,
     min_stagger_us: u64,
 }
 
 impl Default for IncastConfig {
     fn default() -> Self {
         Self {
-            pace_gbytes_per_sec_override: None,
+            pace_gbytes_per_sec: 0.0,
             min_stagger_us: DEFAULT_INCAST_MIN_STAGGER_US,
         }
     }
@@ -533,8 +530,8 @@ impl IncastConfig {
         pace_gbytes_per_sec_raw: Option<&str>,
         min_stagger_us_raw: Option<&str>,
     ) -> Result<Self, String> {
-        let pace_gbytes_per_sec_override = match pace_gbytes_per_sec_raw {
-            None => None,
+        let pace_gbytes_per_sec = match pace_gbytes_per_sec_raw {
+            None => 0.0,
             Some(raw) => {
                 let parsed = raw.trim().parse::<f64>().map_err(|_| {
                     format!(
@@ -546,7 +543,7 @@ impl IncastConfig {
                         "TOKENSPEED_PD_INCAST_PACE_GBYTES_PER_SEC must be a non-negative finite number in GB/s (gigabytes per second, 1e9 bytes/s; 0 disables), got {raw:?}"
                     ));
                 }
-                Some(parsed)
+                parsed
             }
         };
         let min_stagger_us = match min_stagger_us_raw {
@@ -566,7 +563,7 @@ impl IncastConfig {
             }
         };
         Ok(Self {
-            pace_gbytes_per_sec_override,
+            pace_gbytes_per_sec,
             min_stagger_us,
         })
     }
@@ -594,39 +591,28 @@ impl IncastConfig {
     }
 }
 
-/// Bandwidth-aware per-rank stagger for multi-sender (`sender_count > 1`, e.g.
-/// sharded/head-partitioned `P(TP8) -> D(TP1)` or multi-stage PP) RoCE full-KV
-/// RDMA WRITEs to eliminate switch incast drops and multi-second QP retry
-/// timeouts.
+/// Opt-in bandwidth-aware per-destination stagger for multi-sender
+/// (`sender_count > 1`, e.g. sharded/head-partitioned `P(TP8) -> D(TP1)` or
+/// multi-stage PP) full-KV RDMA WRITEs to mitigate RoCE switch incast drops and
+/// multi-second QP retry timeouts.
 ///
+/// Disabled by default (`pace_gbytes_per_sec == 0.0`), so lossless InfiniBand,
+/// tuned lossless RoCE, and supernode clusters incur zero default overhead.
 /// `sender_index` and `sender_count` come from the planner's actual concurrent
 /// sender set across TP and PP stages for the destination Decode rank, so
 /// single-sender routes (including replicated-KV models with `shard_count == 1`)
 /// have `sender_count <= 1` and incur zero stagger.
 ///
-/// Applied once per room in `transfer_full` (skipped on `transfer_layerwise`,
-/// where producer-step pacing already spreads writes across intervals).
-/// Strictly disabled by default on lossless InfiniBand and non-RoCE transports
-/// unless explicitly enabled via `TOKENSPEED_PD_INCAST_PACE_GBYTES_PER_SEC`
-/// (in GB/s = 1e9 bytes/s).
+/// Applied in `transfer_full` only (skipped on `transfer_layerwise`, where
+/// producer-step pacing already spreads writes across intervals).
 fn compute_pd_incast_stagger<'a>(
     room: u64,
     sender_index: usize,
     sender_count: usize,
     copies: impl IntoIterator<Item = &'a Copy>,
-    is_roce: bool,
     cfg: IncastConfig,
 ) -> Duration {
-    let pace_gbytes_per_sec = match cfg.pace_gbytes_per_sec_override {
-        Some(v) => v,
-        None => {
-            if is_roce {
-                DEFAULT_INCAST_PACE_GBYTES_PER_SEC
-            } else {
-                0.0
-            }
-        }
-    };
+    let pace_gbytes_per_sec = cfg.pace_gbytes_per_sec;
     if !pace_gbytes_per_sec.is_finite() || pace_gbytes_per_sec <= 0.0 || sender_count <= 1 {
         return Duration::ZERO;
     }
@@ -1332,34 +1318,36 @@ impl Shared {
             .collect()
     }
 
-    /// Apply RoCE many-to-one incast pacing once per room before a full-KV
-    /// transfer begins. Skipped on `transfer_layerwise` (where producer-step
-    /// pacing already spreads writes) and kept outside `write_copies` so
-    /// multi-destination rooms do not multiply the stagger and transfer-latency
-    /// metrics record only the actual `write_cache` duration.
-    fn pace_full_transfer(
+    /// Wait until a destination's stagger deadline relative to `transfer_start`
+    /// before starting its full-KV `write_copies`. Kept outside `write_copies`
+    /// so `kv_transfer_latency_seconds` records only the actual `write_cache`
+    /// duration; multi-destination rooms sort destinations by stagger so each
+    /// destination writes at its own collision-free slot without multiplying
+    /// wait time.
+    fn wait_for_incast_slot(
         &self,
         room: u64,
-        prepared: &[(Registration, Vec<Copy>)],
+        transfer_start: Instant,
+        registration: &Registration,
+        stagger: Duration,
     ) -> Result<(), String> {
-        let Some((target, _)) = prepared
-            .iter()
-            .max_by_key(|(reg, _)| (reg.planned.sender_count, reg.decode_tp_rank))
-        else {
-            return Ok(());
-        };
-        let stagger = compute_pd_incast_stagger(
-            room,
-            target.planned.sender_index,
-            target.planned.sender_count,
-            prepared.iter().flat_map(|(_, copies)| copies.iter()),
-            self.transport.is_roce(),
-            self.incast,
-        );
         if stagger.is_zero() {
             return Ok(());
         }
-        let deadline = Instant::now() + stagger;
+        let deadline = transfer_start + stagger;
+        let initial_wait = deadline.saturating_duration_since(Instant::now());
+        if initial_wait.is_zero() {
+            return Ok(());
+        }
+        tracing::debug!(
+            room,
+            decode_tp_rank = registration.decode_tp_rank,
+            sender_index = registration.planned.sender_index,
+            sender_count = registration.planned.sender_count,
+            stagger_us = stagger.as_micros() as u64,
+            wait_us = initial_wait.as_micros() as u64,
+            "pacing CachePD full transfer"
+        );
         loop {
             if self.state().ended(room) {
                 return Err("CachePD transfer room was cancelled or ended".to_owned());
@@ -1603,15 +1591,27 @@ impl Shared {
                 )?
                 .pop()
                 .unwrap_or_default();
-            prepared.push((registration, copies));
+            let stagger = compute_pd_incast_stagger(
+                room,
+                registration.planned.sender_index,
+                registration.planned.sender_count,
+                copies.iter(),
+                self.incast,
+            );
+            prepared.push((stagger, registration, copies));
         }
-        self.pace_full_transfer(room, &prepared)?;
-        for (registration, copies) in &prepared {
+        if prepared.len() > 1 && prepared.iter().any(|(stagger, _, _)| !stagger.is_zero()) {
+            prepared
+                .sort_by_key(|(stagger, registration, _)| (*stagger, registration.decode_tp_rank));
+        }
+        let transfer_start = Instant::now();
+        for (stagger, registration, copies) in &prepared {
+            self.wait_for_incast_slot(room, transfer_start, registration, *stagger)?;
             self.write_copies(room, registration, copies)?;
         }
         let registrations: Vec<Registration> = prepared
             .into_iter()
-            .map(|(registration, _)| registration)
+            .map(|(_, registration, _)| registration)
             .collect();
         self.report_success(room, &registrations, bootstrap_token, spec_candidate_ids);
         Ok(())
@@ -2866,9 +2866,10 @@ mod tests {
     }
 
     #[test]
-    fn pd_incast_stagger_only_applies_to_roce_multi_sender_transfers() {
-        let default_cfg = IncastConfig {
-            pace_gbytes_per_sec_override: None,
+    fn pd_incast_stagger_is_opt_in_and_multi_sender_only() {
+        let disabled_default = IncastConfig::default();
+        let enabled = IncastConfig {
+            pace_gbytes_per_sec: 6.0,
             min_stagger_us: DEFAULT_INCAST_MIN_STAGGER_US,
         };
         let big_span = Copy::Spans {
@@ -2882,58 +2883,43 @@ mod tests {
             lengths: vec![256; 16],
         };
 
-        // Disabled by default on non-RoCE (e.g. lossless InfiniBand).
+        // Disabled by default (opt-in only: zero overhead when unset).
         assert_eq!(
-            compute_pd_incast_stagger(0, 3, 8, std::slice::from_ref(&big_span), false, default_cfg),
+            compute_pd_incast_stagger(0, 3, 8, std::slice::from_ref(&big_span), disabled_default),
             Duration::ZERO
         );
-        // Disabled for single-sender routes (e.g. replicated KV / MLA, equal TP, fan-out) even on RoCE.
+        // Disabled for single-sender routes (e.g. replicated KV / MLA, equal TP, fan-out) even when enabled.
         for room in 0..8u64 {
             assert_eq!(
-                compute_pd_incast_stagger(
-                    room,
-                    0,
-                    1,
-                    std::slice::from_ref(&big_span),
-                    true,
-                    default_cfg
-                ),
+                compute_pd_incast_stagger(room, 0, 1, std::slice::from_ref(&big_span), enabled),
                 Duration::ZERO
             );
         }
         // Disabled for tiny transfers below threshold.
         assert_eq!(
-            compute_pd_incast_stagger(0, 3, 8, std::slice::from_ref(&tiny_span), true, default_cfg),
+            compute_pd_incast_stagger(0, 3, 8, std::slice::from_ref(&tiny_span), enabled),
             Duration::ZERO
         );
-        // Enabled on RoCE 8-sender fan-in; slot rotates by room and slot 0 has zero wait.
+        // Enabled on 8-sender fan-in; slot rotates by room and slot 0 has zero wait.
         assert_eq!(
-            compute_pd_incast_stagger(0, 0, 8, std::slice::from_ref(&big_span), true, default_cfg),
+            compute_pd_incast_stagger(0, 0, 8, std::slice::from_ref(&big_span), enabled),
             Duration::ZERO
         );
         assert_eq!(
-            compute_pd_incast_stagger(0, 3, 8, std::slice::from_ref(&big_span), true, default_cfg),
+            compute_pd_incast_stagger(0, 3, 8, std::slice::from_ref(&big_span), enabled),
             Duration::from_micros(3 * DEFAULT_INCAST_MIN_STAGGER_US)
         );
         assert_eq!(
-            compute_pd_incast_stagger(5, 3, 8, std::slice::from_ref(&big_span), true, default_cfg),
+            compute_pd_incast_stagger(5, 3, 8, std::slice::from_ref(&big_span), enabled),
             Duration::ZERO
         );
-        // Explicit override 0 disables even on RoCE; explicit >0 enables even on non-RoCE.
-        let disabled = IncastConfig {
-            pace_gbytes_per_sec_override: Some(0.0),
-            min_stagger_us: DEFAULT_INCAST_MIN_STAGGER_US,
-        };
-        assert_eq!(
-            compute_pd_incast_stagger(0, 3, 8, std::slice::from_ref(&big_span), true, disabled),
-            Duration::ZERO
-        );
-        let forced = IncastConfig {
-            pace_gbytes_per_sec_override: Some(20.0),
+        // Custom pace / min_stagger_us respected.
+        let custom = IncastConfig {
+            pace_gbytes_per_sec: 20.0,
             min_stagger_us: 1_000,
         };
         assert_eq!(
-            compute_pd_incast_stagger(0, 2, 8, std::slice::from_ref(&big_span), false, forced),
+            compute_pd_incast_stagger(0, 2, 8, std::slice::from_ref(&big_span), custom),
             Duration::from_micros(2_000)
         );
     }
@@ -3080,6 +3066,18 @@ mod tests {
         let p_head = make_head_contract(3);
         let d_head = make_head_contract(8);
         let one_stage = vec![vec!["layer.0.kv".to_owned()]];
+        let enabled = IncastConfig {
+            pace_gbytes_per_sec: 6.0,
+            min_stagger_us: DEFAULT_INCAST_MIN_STAGGER_US,
+        };
+        let big_span = Copy::Spans {
+            sources: vec![0; 512],
+            destinations: vec![0; 512],
+            lengths: vec![256; 512],
+        };
+        // Verify both sender indices AND actual per-destination staggers at room=0 are collision-free
+        // (including rank 2 which serves both Decode rank 0 and Decode rank 1).
+        let mut d0_staggers = Vec::new();
         for (idx, rank) in [0i64, 1, 2].into_iter().enumerate() {
             let p = plan_registration(
                 &make_prefill(&p_head, 8, rank, 0, one_stage.clone()),
@@ -3087,7 +3085,23 @@ mod tests {
             )
             .unwrap();
             assert_eq!((p.sender_index, p.sender_count), (idx, 3));
+            d0_staggers.push(compute_pd_incast_stagger(
+                0,
+                p.sender_index,
+                p.sender_count,
+                std::slice::from_ref(&big_span),
+                enabled,
+            ));
         }
+        assert_eq!(
+            d0_staggers,
+            vec![
+                Duration::ZERO,
+                Duration::from_micros(DEFAULT_INCAST_MIN_STAGGER_US),
+                Duration::from_micros(2 * DEFAULT_INCAST_MIN_STAGGER_US),
+            ]
+        );
+        let mut d1_staggers = Vec::new();
         for (idx, rank) in [2i64, 3, 4, 5].into_iter().enumerate() {
             let p = plan_registration(
                 &make_prefill(&p_head, 8, rank, 0, one_stage.clone()),
@@ -3095,21 +3109,37 @@ mod tests {
             )
             .unwrap();
             assert_eq!((p.sender_index, p.sender_count), (idx, 4));
+            d1_staggers.push(compute_pd_incast_stagger(
+                0,
+                p.sender_index,
+                p.sender_count,
+                std::slice::from_ref(&big_span),
+                enabled,
+            ));
         }
+        assert_eq!(
+            d1_staggers,
+            vec![
+                Duration::ZERO,
+                Duration::from_micros(DEFAULT_INCAST_MIN_STAGGER_US),
+                Duration::from_micros(2 * DEFAULT_INCAST_MIN_STAGGER_US),
+                Duration::from_micros(3 * DEFAULT_INCAST_MIN_STAGGER_US),
+            ]
+        );
     }
 
     #[test]
     fn incast_config_rejects_malformed_and_out_of_range_values() {
         let default = IncastConfig::parse_values(None, None).unwrap();
-        assert_eq!(default.pace_gbytes_per_sec_override, None);
+        assert_eq!(default.pace_gbytes_per_sec, 0.0);
         assert_eq!(default.min_stagger_us, DEFAULT_INCAST_MIN_STAGGER_US);
 
         let disabled = IncastConfig::parse_values(Some("0"), Some("0")).unwrap();
-        assert_eq!(disabled.pace_gbytes_per_sec_override, Some(0.0));
+        assert_eq!(disabled.pace_gbytes_per_sec, 0.0);
         assert_eq!(disabled.min_stagger_us, 0);
 
         let custom = IncastConfig::parse_values(Some("8.5"), Some("3000")).unwrap();
-        assert_eq!(custom.pace_gbytes_per_sec_override, Some(8.5));
+        assert_eq!(custom.pace_gbytes_per_sec, 8.5);
         assert_eq!(custom.min_stagger_us, 3_000);
 
         assert!(IncastConfig::parse_values(Some("6,0"), None).is_err());
