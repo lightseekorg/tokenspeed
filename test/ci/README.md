@@ -76,12 +76,6 @@ the rest of `test/amd/gfx950/`. `ut-tokenspeed-kernel-part-amd-ops` runs
 `test/ops/`, and `ut-tokenspeed-kernel` runs the rest, preserving its separate
 numerics, TRT-LLM communication, and CUDA processes.
 
-The native NVIDIA library workflow runs the MLA decode tests in
-`ut-tokenspeed-kernel-nvidia-arm-mla` and the remaining tests in
-`ut-tokenspeed-kernel-nvidia-arm`. Its matrix remains serial to use one node at
-a time; splitting gives smaller retry units without increasing simultaneous
-GPU reservations. Both tasks retain their no-skip checks for the native libraries.
-
 All runners split the `runtime-1gpu` suite across `ut-runtime-1gpu-part-i` and
 `ut-runtime-1gpu-part-ii`, which balance test files by their registered
 `est_time` (`run_ci_suite.py --auto-partition-*`). The suite starts one `pytest`
@@ -539,6 +533,17 @@ Harness, suite, correctness, timing, and local reproduction details are in the
 [kernel benchmark documentation](../../tokenspeed-kernel/benchmarks/README.md).
 
 ## Slurm with Pyxis/Enroot
+
+`NVIDIA Kernel Library Tests` runs parts i and ii in parallel by default,
+each with its own four-GPU allocation. Part i runs the DeepGEMM and MLA checks;
+part ii runs the remaining kernel and distributed runtime tests. Both parts
+use the same resolved commit and share the existing installation recipe, but
+each allocation performs its own setup. Workflow runs remain serialized.
+Turn off `split_tests` in the Actions UI to run the original combined suite in
+one allocation, or pass `-f split_tests=false` to `gh workflow run`. Scheduled
+runs use the split mode. Each part uploads its own report artifact.
+Direct dispatch of `ut-tokenspeed-kernel-nvidia-arm.yaml` keeps the combined
+suite unless `TOKENSPEED_KERNEL_TEST_PART` is explicitly set to `i` or `ii`.
 
 `slurm_submit.py` submits an existing task YAML without copying its server,
 evaluation, performance, or threshold configuration into a second format. It
