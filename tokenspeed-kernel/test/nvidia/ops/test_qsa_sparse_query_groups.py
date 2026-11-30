@@ -114,7 +114,7 @@ def test_qsa_dynamic_rows_reuse_compilation(
 
         def configuration(rows):
             return qsa_sparse._configuration(
-                rows, q_heads, kv_heads, tokens, False, sm_count, 0, False
+                rows, q_heads, kv_heads, tokens, False, sm_count, 0, prefill=False
             )
 
         shared = [r for r in range(41, 72) if configuration(r) == configuration(41)]
@@ -238,7 +238,7 @@ def test_qsa_startup_warms_launch_configurations(
                 cache_dtype is torch.bfloat16,
                 qsa_sparse._sm_count(keys.device.index),
                 keys.device.index,
-                False,
+                prefill=False,
             )
             configurations.setdefault(config, (rows, width))
     for rows, width in configurations.values():

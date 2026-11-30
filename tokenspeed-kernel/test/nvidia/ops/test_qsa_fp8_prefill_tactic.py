@@ -20,6 +20,8 @@
 
 """The direct-slot kernel's FP8 prefill tactic against its BF16 path."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 from tokenspeed_kernel.platform import current_platform
@@ -94,6 +96,10 @@ def _call(requests, *, pool_pages, seed):
     return query, keys, cache_values, slots
 
 
+def _bits(tensor):
+    return tensor.view(torch.int16)
+
+
 def _attend(query, keys, values, slots, *, prefill, enable_pdl, out=None):
     from tokenspeed_kernel.thirdparty.cute_dsl import qsa_sparse
 
@@ -127,22 +133,21 @@ def test_prefill_tactic_matches_the_bf16_path_bitwise_and_replays(enable_pdl):
     expected = _attend(
         query, bf16_keys, bf16_values, slots, prefill=False, enable_pdl=enable_pdl
     )
-    assert torch.equal(output, expected)
-    # Rows at request starts, where the open tail carries most of the weight,
-    # against an FP32 reference; the first rows have only their tail.
+    assert torch.equal(_bits(output), _bits(expected))
+    # Request-start rows, where the open tail carries most of the weight.
     rows = torch.tensor([0, 1, 2, 3, 6, 11, 1500 + 1300, 2801, 2808, 2833, 4000])
     reference = torch_qsa_selected_attention(
         query[rows], keys, values, slots[rows], 0.0625, 1.0, 1.0
     )
     torch.testing.assert_close(output[rows], reference, atol=2e-2, rtol=2e-2)
-    # The prefill tactic only reorders the tail's FP32 merge: without the tail
-    # columns both FP8 tactics agree too.
+    # Without tail columns the prefill and decode FP8 tactics agree too.
     no_tail = slots.clone()
     no_tail[:, 2048:] = -1
-    assert torch.equal(
-        _attend(query, keys, values, no_tail, prefill=True, enable_pdl=enable_pdl),
-        _attend(query, keys, values, no_tail, prefill=False, enable_pdl=enable_pdl),
-    )
+    prefill_tactic, decode_tactic = [
+        _attend(query, keys, values, no_tail, prefill=prefill, enable_pdl=enable_pdl)
+        for prefill in (True, False)
+    ]
+    assert torch.equal(_bits(prefill_tactic), _bits(decode_tactic))
 
     # Replay refreshes queries, slots and cache values without compiling.
     other_query, _, other_values, other_slots = _call(requests, pool_pages=400, seed=6)
@@ -172,49 +177,34 @@ def test_prefill_tactic_matches_the_bf16_path_bitwise_and_replays(enable_pdl):
         prefill=False,
         enable_pdl=enable_pdl,
     )
-    assert torch.equal(captured, expected)
+    assert torch.equal(_bits(captured), _bits(expected))
 
 
-def test_prefill_tactic_is_its_own_configuration(monkeypatch):
+def test_prefill_tactic_serves_every_large_call_and_only_those():
     from tokenspeed_kernel.thirdparty.cute_dsl import qsa_sparse
 
     sm_count = torch.cuda.get_device_properties(0).multi_processor_count
 
     def configuration(rows, prefill, *, bf16_kv=False, kv_heads=2):
         return qsa_sparse._configuration(
-            rows, 12 * kv_heads, kv_heads, 1, bf16_kv, sm_count, 0, prefill
+            rows, 12 * kv_heads, kv_heads, 1, bf16_kv, sm_count, 0, prefill=prefill
         )
 
-    # Only FP8 prefill rows on the two-KV-head geometry take the tactic; it is
-    # part of the configuration, which keys compilation.
-    assert configuration(4096, True)[-1]
-    assert configuration(4096, True)[:-1] == configuration(4096, False)[:-1]
-    assert not configuration(4096, False)[-1]
-    assert not configuration(4096, True, bf16_kv=True)[-1]
-    assert not configuration(4096, True, kv_heads=1)[-1]
+    # The runtime sends 2048 or more rows; the tactic changes no other choice.
+    for rows in range(2048, 65537):
+        assert configuration(rows, True)[:-1] == configuration(rows, False)[:-1]
+    for rows, kwargs in ((8, {}), (4096, {"bf16_kv": True}), (4096, {"kv_heads": 1})):
+        with pytest.raises(ValueError, match="prefill tactic"):
+            configuration(rows, True, **kwargs)
 
-    built = []
 
-    class Recorder:
-        def __init__(self, *args, **kwargs):
-            built.append(kwargs)
+def test_prefill_tactic_compiles_its_own_kernel(monkeypatch):
+    import cutlass.cute as cute
+    from tokenspeed_kernel.thirdparty.cute_dsl import qsa_sparse
 
-    monkeypatch.setattr(qsa_sparse, "MixedInputFusedMultiHeadAttentionDecode", Recorder)
-    monkeypatch.setattr(qsa_sparse.cute, "compile", lambda *args, **kwargs: print)
+    query, keys, values, slots = _call([(100, 2048)], pool_pages=400, seed=7)
     monkeypatch.setattr(qsa_sparse, "_COMPILED_KERNELS", {})
-    query = torch.zeros((4096, 24, 256), dtype=torch.bfloat16, device="cuda")
-    keys = torch.zeros((64, 2, 256), device="cuda").to(FP8)
-    slots = torch.full((4096, 2051), -1, dtype=torch.int32, device="cuda")
-    for prefill in (True, False):
-        _attend(query, keys, keys, slots, prefill=prefill, enable_pdl=False)
-    tactics = [
-        (
-            kwargs["fp8_gather_depth"],
-            kwargs["fp8_tail_worker"],
-            kwargs["prefetch_fp8_tail"],
-        )
-        for kwargs in built
-    ]
-    # Prefill keeps three copies in flight and moves the tail to the MMA warp;
-    # decode keeps four copies and the prefetched tail.
-    assert tactics == [(3, True, False), (4, False, True)]
+    with patch.object(cute, "compile", wraps=cute.compile) as compile_call:
+        for prefill in (True, False, True, False):
+            _attend(query, keys, values, slots, prefill=prefill, enable_pdl=False)
+    assert compile_call.call_count == 2

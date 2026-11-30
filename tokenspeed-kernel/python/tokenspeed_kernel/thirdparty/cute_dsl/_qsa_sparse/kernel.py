@@ -240,9 +240,6 @@ class MixedInputFusedMultiHeadAttentionDecode:
             # only the private tail borrows the otherwise idle MMA warp.
             self.prefetch_private_kv = True
         if fp8_tail_worker:
-            assert original_heads_per_kv == 12 and problem_shape[2] == 2
-            assert query_group == 1 and kv_splits == 1 and query_rows_per_cta == 1
-            assert not prefetch_fp8_tail
             # The idle MMA warp computes the FP32 tail partial the epilogue merges as BF16 does.
             self.overlap_private_tail = True
             self.private_tail_start_warp = self.prefetch_private_kv_warp
@@ -1659,7 +1656,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
             smem_alloc_bits += 128 + (self.threads_per_cta // warp_threads) * 32
             if cutlass.const_expr(self.prefetch_fp8_tail):
                 smem_alloc_bits += 3 * _HEAD_DIM * 2 * k_iter.dtype.width
-            if cutlass.const_expr(self.fp8_tail_worker):
+            if cutlass.const_expr(self.overlap_private_tail):
                 smem_alloc_bits += self.head_tile * 264 * acc_dtype.width
         smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
         kv_smem_dtype = k_iter.dtype

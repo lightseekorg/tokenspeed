@@ -202,7 +202,9 @@ def test_large_fp8_grids_refresh_across_split_boundary(enable_pdl):
     sm_count = torch.cuda.get_device_properties(0).multi_processor_count
 
     def kv_splits(rows):
-        return qsa_sparse._configuration(rows, 24, 2, 1, False, sm_count, 0, False)[2]
+        return qsa_sparse._configuration(
+            rows, 24, 2, 1, False, sm_count, 0, prefill=False
+        )[2]
 
     # Past 128 rows the wave model drops from two KV splits to one where a
     # second split would add a CTA wave; replay graphs on both sides of it.
@@ -366,7 +368,7 @@ def test_fp8_pipeline_retirement_and_reuse_across_graph_replays(
         query_group=1,
         prefix_shared=prefix_shared,
         distinct_bf16_smem_slots=1,
-        fp8_prefill=False,
+        prefill=False,
     )
 
     def run():

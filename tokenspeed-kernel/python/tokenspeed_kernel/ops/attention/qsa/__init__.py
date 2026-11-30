@@ -317,10 +317,10 @@ def qsa_sparse_attention(
 def qsa_prefill_reads_fp8_cache(q_heads: int, kv_heads: int) -> bool:
     """Whether large QSA prefill calls attend an FP8 E4M3 cache directly.
 
-    On SM107 the direct-slot CuTe kernel's FP8 prefill tactic (twelve query
-    heads per KV head, two KV heads) is faster than copying the call's pages
-    into a BF16 scratch and attending there, with bitwise equal output. Other
-    GPUs and head geometries keep the scratch.
+    On SM107 the direct-slot CuTe kernel's FP8 prefill tactic, which serves
+    twelve query heads per KV head over two KV heads, beats copying the call's
+    pages into the BF16 scratch. Other GPUs and head geometries keep the
+    scratch.
 
     Args:
         q_heads: Query heads per rank.
