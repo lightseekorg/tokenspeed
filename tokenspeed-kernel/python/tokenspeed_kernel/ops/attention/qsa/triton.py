@@ -42,9 +42,9 @@ from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
 _is_nvidia = current_platform().is_nvidia
 _SCORE_MAX_WAVES = 3
-# Locations of prepare_metadata: compressed slots pass int32 on large FlatKV pools.
+# Token write locations can exceed int32 while their physical page IDs still fit.
 QWEN4_EXP_QSA_COMPRESSED_LOCATION_DTYPE = torch.int64
-QWEN4_EXP_QSA_RECENT_LOCATION_DTYPE = torch.int32
+QWEN4_EXP_QSA_RECENT_LOCATION_DTYPE = torch.int64
 LOG2E = math.log2(math.e)
 
 
@@ -139,7 +139,7 @@ def _qwen4_exp_qsa_prepare_metadata_kernel(
         recent_valid = valid & (recent_pages > 0)
         tl.store(
             recent_locs + rows,
-            tl.where(recent_valid, recent_values, 0).to(tl.int32),
+            tl.where(recent_valid, recent_values, 0),
             mask=mask,
         )
 
@@ -183,8 +183,8 @@ def qwen4_exp_qsa_prepare_metadata(
         draft_logical_positions: Optional request-local draft tags to reset.
 
     Returns:
-        Logical positions, int32 request ids, compressed-cache locations,
-        recent-cache locations and complete-block counts, all with one entry
+        Int64 logical positions, int32 request ids, int64 compressed-cache
+        and recent-cache write locations, and int32 complete-block counts, all with one entry
         per flattened query row. Complete-block counts are nonnegative,
         including padded MTP rows whose logical positions precede zero.
     """
@@ -707,7 +707,7 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
                     mask=axis_mask,
                 )
                 tl.store(staged_logical + staged_row, position)
-                tl.store(staged_recent + staged_row, recent_loc.to(tl.int32))
+                tl.store(staged_recent + staged_row, recent_loc)
         if STAGE_DRAFT and recent_loc > 0:
             staged_slot = (position % COMPRESS_RATIO + COMPRESS_RATIO) % COMPRESS_RATIO
             tl.store(

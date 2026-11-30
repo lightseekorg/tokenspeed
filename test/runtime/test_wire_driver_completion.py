@@ -22,6 +22,7 @@
 
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -30,13 +31,19 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
-from tokenspeed.runtime.entrypoints.wire_driver import Completion
+from tokenspeed.runtime.entrypoints import wire_driver
+from tokenspeed.runtime.entrypoints.wire_driver import (
+    Completion,
+    WireDriver,
+    generate_request,
+)
 
 
 def _chunk(ids, logprobs, cumulative_probs, reason, reasoning_tokens=0):
     return {
         "output_ids": ids,
         "output_token_logprobs": logprobs,
+        "output_full_vocab_topk": b"",
         "output_token_cumulative_probs": cumulative_probs,
         "finish_reason": reason,
         "finish_details": None if reason is None else {"type": reason},
@@ -77,6 +84,20 @@ def test_completion_without_diagnostics_keeps_the_column_empty():
     assert completion.output_token_cumulative_probs == []
 
 
+def test_completion_preserves_packed_score_bits_across_chunks():
+    import struct
+
+    completion = Completion()
+    rows = [struct.pack("<iIif", token, 0x80000000, token, -0.0) for token in (4, 9)]
+    for token, row in zip((4, 9), rows):
+        chunk = _chunk([token], [-0.0], [], None)
+        chunk["output_full_vocab_topk"] = row
+        completion.add(chunk)
+    completion.add(_chunk([], [], [], "length"))
+    assert completion.output_ids == [4, 9]
+    assert completion.output_full_vocab_topk == b"".join(rows)
+
+
 @pytest.mark.parametrize("logprobs,probs", [([-0.2], [0.8, 0.9]), ([], [0.8])])
 def test_completion_rejects_misaligned_diagnostics_before_adding_tokens(
     logprobs, probs
@@ -110,3 +131,90 @@ def test_completion_preserves_terminal_request_timing():
     assert completion.request_timing == batch.request_timing[0]
     assert completion.output_ids == [7]
     assert completion.finish_reason == "stop"
+
+
+@pytest.fixture
+def driver(monkeypatch):
+    # Replace only the engine process and network connection; use the real driver.
+    frontend = MagicMock()
+    frontend.generate = AsyncMock()
+    frontend.next_outputs = AsyncMock()
+    listener = MagicMock()
+    listener.handshake_address = "tcp://127.0.0.1:12345"
+    listener.accept.return_value.wait.return_value = frontend
+    monkeypatch.setattr(
+        wire_driver, "FrontendListener", MagicMock(bind=lambda **kwargs: listener)
+    )
+    process = MagicMock()
+    process.poll.return_value = None
+    monkeypatch.setattr(
+        wire_driver.subprocess, "Popen", lambda *args, **kwargs: process
+    )
+    return WireDriver([], num_engines=1, routing="round_robin", startup_timeout_s=5)
+
+
+@pytest.mark.parametrize("reason", ["stop", "length", "abort"])
+@pytest.mark.parametrize("k", [1, 128])
+@pytest.mark.parametrize("byte_delta", [None, -1, 0, 1])
+def test_driver_validates_binary_bytes_for_delivered_tokens(
+    driver, reason, k, byte_delta
+):
+    request = generate_request(
+        [1, 2, 3],
+        {"max_new_tokens": 100},
+        return_full_vocab_topk=True,
+        return_logprob=True,
+        top_logprobs_num=k,
+    )
+    row_bytes = 4 * (2 + 2 * k)
+    first = _chunk([4], [-0.2], [], None)
+    first["output_full_vocab_topk"] = (
+        b"" if byte_delta is None else bytes(row_bytes + byte_delta)
+    )
+    # On abort the server's counter may exceed the tokens delivered to this client.
+    terminal = _chunk([], [], [], reason)
+    driver.frontend.next_outputs.side_effect = [
+        [(request.rid, first)],
+        [(request.rid, terminal)],
+    ]
+    if byte_delta == 0:
+        completion = driver.generate([request])[0]
+        assert completion.output_ids == [4]
+        assert completion.output_full_vocab_topk == bytes(row_bytes)
+    else:
+        with pytest.raises(ValueError, match="full-vocabulary output has"):
+            driver.generate([request])
+
+
+@pytest.mark.parametrize("opted_in", [False, True])
+def test_driver_accepts_empty_abort_without_binary_rows(driver, opted_in):
+    request = generate_request(
+        [1],
+        {"max_new_tokens": 100},
+        return_full_vocab_topk=opted_in,
+        return_logprob=opted_in,
+        top_logprobs_num=128,
+    )
+    driver.frontend.next_outputs.return_value = [
+        (request.rid, _chunk([], [], [], "abort"))
+    ]
+    assert driver.generate([request])[0].output_full_vocab_topk == b""
+
+
+def test_driver_keeps_ordinary_output_without_binary_rows(driver):
+    request = generate_request([1], {"max_new_tokens": 100})
+    driver.frontend.next_outputs.return_value = [
+        (request.rid, _chunk([4], [], [], "stop"))
+    ]
+    assert driver.generate([request])[0].output_ids == [4]
+
+
+def test_completion_preserves_many_binary_chunks():
+    completion = Completion()
+    row = bytes(range(256)) * 4 + bytes(8)
+    for token in range(4096):
+        chunk = _chunk([token], [], [], None)
+        chunk["output_full_vocab_topk"] = row
+        completion.add(chunk)
+    completion.add(_chunk([], [], [], "length"))
+    assert completion.output_full_vocab_topk == row * 4096

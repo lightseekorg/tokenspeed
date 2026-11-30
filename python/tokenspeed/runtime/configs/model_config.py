@@ -26,13 +26,13 @@ import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from enum import IntEnum, auto
 
 import torch
 import yaml
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from transformers import PretrainedConfig
 
+from tokenspeed.runtime.configs.attention import AttentionArch
 from tokenspeed.runtime.configs.inkling2 import Inkling2ModelConfig
 from tokenspeed.runtime.configs.model_profile import ModelProfile
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -118,13 +118,6 @@ _CACHE_LAYER_VIEW_ARCHITECTURES = frozenset(
         "NemotronH_Omni_Reasoning_V3",
     }
 )
-
-
-class AttentionArch(IntEnum):
-    MLA = auto()
-    MHA = auto()
-    DSA = auto()
-    MSA = auto()
 
 
 @dataclass(frozen=True)

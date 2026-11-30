@@ -28,6 +28,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+from importlib.metadata import entry_points
 from pathlib import Path
 
 import pytest
@@ -136,7 +137,7 @@ def relay_environment(tmp_path):
         # The parent is an inference launcher. Only GPU kernel discovery and
         # platform support are unavailable in this CPU lifecycle test.
         kernel = types.ModuleType("tokenspeed_kernel")
-        kernel.__path__ = []
+        kernel.__path__ = [os.environ["FIXTURE_KERNEL_SOURCE"]]
         platform = types.ModuleType("tokenspeed_kernel.platform")
         platform.current_platform = object()
         kernel_plugins = types.ModuleType("tokenspeed_kernel.plugins")
@@ -205,9 +206,20 @@ def relay_environment(tmp_path):
             env.get("PYTHONPATH", str(Path(__file__).resolve().parents[2] / "python")),
         ]
     )
+    env["FIXTURE_KERNEL_SOURCE"] = str(
+        Path(__file__).resolve().parents[2]
+        / "tokenspeed-kernel/python/tokenspeed_kernel"
+    )
     env["RELAY_RECORD"] = str(tmp_path / "record.jsonl")
     env["RELAY_RECEIVED"] = str(tmp_path / "received")
-    env["TOKENSPEED_DISABLE_PLUGINS"] = "z_override"
+    env["TOKENSPEED_DISABLE_PLUGINS"] = ",".join(
+        sorted(
+            {
+                "z_override",
+                *(entry.name for entry in entry_points(group="tokenspeed.plugins")),
+            }
+        )
+    )
     return launcher, env
 
 
@@ -360,7 +372,7 @@ def _write_runtime_path_launcher(launcher: Path, runtime_paths: list[str]) -> No
         sys.path[:0] = {runtime_paths!r}
 
         kernel = types.ModuleType("tokenspeed_kernel")
-        kernel.__path__ = []
+        kernel.__path__ = [os.environ["FIXTURE_KERNEL_SOURCE"]]
         platform = types.ModuleType("tokenspeed_kernel.platform")
         platform.current_platform = object()
         kernel_plugins = types.ModuleType("tokenspeed_kernel.plugins")
@@ -426,6 +438,10 @@ def test_metrics_relay_inherits_runtime_sys_path(tmp_path, with_pythonpath):
     else:
         env.pop("PYTHONPATH", None)
     env.pop("TOKENSPEED_DISABLE_PLUGINS", None)
+    env["FIXTURE_KERNEL_SOURCE"] = str(
+        Path(__file__).resolve().parents[2]
+        / "tokenspeed-kernel/python/tokenspeed_kernel"
+    )
     env["RELAY_RECORD"] = str(tmp_path / "record.jsonl")
     env["RELAY_RECEIVED"] = str(tmp_path / "received")
 

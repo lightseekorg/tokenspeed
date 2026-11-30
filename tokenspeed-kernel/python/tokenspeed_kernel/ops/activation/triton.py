@@ -45,6 +45,7 @@ __all__ = [
     "fused_gate_sigmoid_mul_add",
     "fused_swiglu_fp8_ue8m0",
     "fused_swiglu_fp8_ue8m0_masked_packed",
+    "moe_finalize_add_shared",
     "moe_finalize_gate_add",
     "relu2",
     "sigmoid_mul",
@@ -182,6 +183,8 @@ def _moe_finalize_gate_add_kernel(
     BLOCK: tl.constexpr,
     CHUNK: tl.constexpr,
     TOKEN_ORDER: tl.constexpr,
+    GATED: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     token_id = tl.program_id(0).to(tl.int64)
@@ -194,13 +197,15 @@ def _moe_finalize_gate_add_kernel(
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
 
-    # Same code as _fused_gate_sigmoid_mul_add_kernel, so the same reduction
-    # and rounding. Every program of a token recomputes this 1-row dot.
-    acc = tl.zeros([BLOCK], dtype=tl.float32)
-    h = tl.load(hidden_states_ptr + row_offset + cols, mask=mask, other=0.0)
-    w = tl.load(gate_weight_ptr + cols, mask=mask, other=0.0)
-    acc += h.to(tl.float32) * w.to(tl.float32)
-    gate_val = tl.sigmoid(tl.sum(acc, axis=0))
+    if GATED:
+        # Same code as _fused_gate_sigmoid_mul_add_kernel, so the same
+        # reduction and rounding. Every program of a token recomputes this
+        # 1-row dot.
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+        h = tl.load(hidden_states_ptr + row_offset + cols, mask=mask, other=0.0)
+        w = tl.load(gate_weight_ptr + cols, mask=mask, other=0.0)
+        acc += h.to(tl.float32) * w.to(tl.float32)
+        gate_val = tl.sigmoid(tl.sum(acc, axis=0))
 
     # The TRT-LLM finalize's arithmetic: fp32 sum over k in order, one bf16
     # rounding; every gather of a CHUNK of columns is issued at once.
@@ -225,9 +230,15 @@ def _moe_finalize_gate_add_kernel(
         # (gfx950 A4W4) issue the same FMA to match this one bit for bit.
         routed = tl.where(valid, tl.fma(scale, x, routed), routed)
     routed = routed.to(tl.bfloat16)
-    s = tl.load(shared_output_ptr + row_offset + ccols, mask=cmask)
-    result = routed.to(tl.float32) + gate_val * s.to(tl.float32)
-    tl.store(out_ptr + row_offset + ccols, result.to(tl.bfloat16), mask=cmask)
+    if HAS_SHARED:
+        s = tl.load(shared_output_ptr + row_offset + ccols, mask=cmask)
+        if GATED:
+            result = routed.to(tl.float32) + gate_val * s.to(tl.float32)
+        else:
+            result = routed.to(tl.float32) + s.to(tl.float32)
+        tl.store(out_ptr + row_offset + ccols, result.to(tl.bfloat16), mask=cmask)
+    else:
+        tl.store(out_ptr + row_offset + ccols, routed, mask=cmask)
 
 
 @functools.cache
@@ -271,20 +282,91 @@ def moe_finalize_gate_add(
         raise ValueError("moe_finalize_gate_add expects bf16 activations")
     if gate_weight.shape != (hidden_dim,) or not gate_weight.is_contiguous():
         raise ValueError("gate_weight must be a contiguous [hidden] vector")
-    if shared_output.shape != (num_tokens, hidden_dim):
-        raise ValueError(
-            f"shared_output shape mismatch: expected {(num_tokens, hidden_dim)}, "
-            f"got {tuple(shared_output.shape)}"
-        )
-    if not shared_output.is_contiguous():
-        raise ValueError("shared_output must be contiguous")
+    return _moe_finalize(
+        gemm2_out,
+        expanded_idx_to_permuted_idx,
+        expert_weights,
+        num_tokens,
+        hidden_dim,
+        shared_output,
+        hidden_states=hidden_states,
+        gate_weight=gate_weight,
+    )
+
+
+def moe_finalize_add_shared(
+    gemm2_out: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor | None,
+    expert_weights: torch.Tensor,
+    shared_output: torch.Tensor | None,
+    hidden_dim: int,
+) -> torch.Tensor:
+    """MoE finalize plus an ungated shared-expert output.
+
+    ``out[t] = bf16(bf16(sum_k w[t, k] * gemm2_out[perm[t, k]]) +
+    shared_output[t])``, the arithmetic of ``moe_finalize_gate_add`` with a
+    unit gate: the FP32 top-k slot-order sum of a kernel declaring
+    ``deferred_finalize_is_slot_sum``, one FMA per route, rounded to BF16,
+    then the separate ``routed + shared`` addition. Without
+    ``shared_output`` the rounded routed sum alone.
+
+    Args:
+        gemm2_out: ``[permuted_rows, >= hidden]`` bf16 expert outputs from a
+            ``do_finalize=False`` MoE call.
+        expanded_idx_to_permuted_idx: ``[tokens * top_k]`` int32 row map (-1: not
+            local), or None for ``MoELayer``'s token-order deferred output
+            with every row defined.
+        expert_weights: ``[tokens, top_k]`` routing weights.
+        shared_output: ``[tokens, hidden]`` bf16 shared-expert output, or None.
+        hidden_dim: Output width.
+
+    Returns:
+        A new ``[tokens, hidden]`` bf16 tensor.
+    """
+    return _moe_finalize(
+        gemm2_out,
+        expanded_idx_to_permuted_idx,
+        expert_weights,
+        int(expert_weights.shape[0]),
+        hidden_dim,
+        shared_output,
+        hidden_states=None,
+        gate_weight=None,
+    )
+
+
+def _moe_finalize(
+    gemm2_out: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor | None,
+    expert_weights: torch.Tensor,
+    num_tokens: int,
+    hidden_dim: int,
+    shared_output: torch.Tensor | None,
+    *,
+    hidden_states: torch.Tensor | None,
+    gate_weight: torch.Tensor | None,
+) -> torch.Tensor:
+    """Launch ``_moe_finalize_gate_add_kernel``; the shared output is gated
+    by ``sigmoid(hidden_states . gate_weight)`` when both are given."""
+    if gemm2_out.dtype != torch.bfloat16:
+        raise ValueError("the MoE finalize expects bf16 activations")
+    if shared_output is not None:
+        if shared_output.shape != (num_tokens, hidden_dim):
+            raise ValueError(
+                f"shared_output shape mismatch: expected {(num_tokens, hidden_dim)}, "
+                f"got {tuple(shared_output.shape)}"
+            )
+        if not shared_output.is_contiguous():
+            raise ValueError("shared_output must be contiguous")
     if (
         gemm2_out.ndim != 2
         or gemm2_out.stride(1) != 1
         or gemm2_out.shape[1] < hidden_dim
     ):
         raise ValueError("gemm2_out must be [rows, >= hidden] with unit column stride")
-    out = torch.empty_like(hidden_states)
+    out = torch.empty(
+        (num_tokens, hidden_dim), dtype=torch.bfloat16, device=gemm2_out.device
+    )
     if num_tokens == 0:
         return out
     top_k = expert_weights.shape[-1]
@@ -305,22 +387,25 @@ def moe_finalize_gate_add(
     num_warps = 4 if BLOCK <= 2048 else (8 if BLOCK <= 4096 else 16)
     columns = triton.cdiv(hidden_dim, 1024)
     floor = _FINALIZE_ROW_PROGRAM_MIN_PROGRAMS_PER_SM * _sm_count(
-        hidden_states.device.index
+        gemm2_out.device.index
     )
     if columns >= _FINALIZE_ROW_PROGRAM_MIN_COLUMNS and num_tokens * columns >= floor:
         chunk = BLOCK
     else:
         chunk = min(BLOCK, 1024)
+    gated = gate_weight is not None
     enable_pdl = pdl_enabled()
+    # Without a gate or a shared output the kernel reads neither: any bf16
+    # tensor fills those arguments.
     kernel_launcher(
         _moe_finalize_gate_add_kernel, (num_tokens, triton.cdiv(hidden_dim, chunk))
     )(
         gemm2_out,
         expanded_idx_to_permuted_idx,
         expert_weights,
-        hidden_states,
-        gate_weight,
-        shared_output,
+        hidden_states if gated else out,
+        gate_weight if gated else out,
+        shared_output if shared_output is not None else out,
         out,
         hidden_dim=hidden_dim,
         gemm2_row_stride=gemm2_out.stride(0),
@@ -328,6 +413,8 @@ def moe_finalize_gate_add(
         BLOCK=BLOCK,
         CHUNK=chunk,
         TOKEN_ORDER=token_order,
+        GATED=gated,
+        HAS_SHARED=shared_output is not None,
         ENABLE_PDL=enable_pdl,
         num_warps=num_warps,
         **({"launch_pdl": True} if enable_pdl else {}),
