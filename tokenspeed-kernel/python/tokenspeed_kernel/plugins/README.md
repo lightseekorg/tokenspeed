@@ -170,17 +170,21 @@ for info in list_plugins():
   Plugin authors who want to override a built-in should choose
   a value strictly higher than the built-in they replace.
 - `discover_plugins()` walks entry points in alphabetical order by
-  entry-point name. Equal-priority registrations for the same `(family, mode)`
-  warn once per pair when their applicability domains may overlap. Disjoint
-  vendors, architecture intervals, operand formats and required shape domains
-  suppress the warning. Predicates are never executed by this diagnostic;
-  unproven intersections still warn. Optional traits and ignorable layouts
-  cannot establish disjointness. Selection and its tie-breaking rules are
-  unchanged.
+  entry-point name. Discovery does not diagnose priority ties: registration
+  alone does not establish that kernels compete for a request.
+- On a heuristic selection cache miss, `select_kernel()` logs a warning when
+  the highest-ranked applicable candidates have the same `(oracle, priority)`
+  score and include a discovered plugin kernel. The warning identifies the
+  candidates, their registration sources, the request and the existing
+  registration-order winner. It reads the computed ranking without invoking
+  predicates or oracles again. Cache hits do not repeat it; invalidation allows
+  a new diagnostic. Host-only ties, explicit overrides, autotune and the
+  name-ordered `KernelPlan` retain their existing paths without this warning.
+  `explain_selection()` also displays each candidate's declaring module.
 - Registration metadata records the declaring module, independently of the
   implementation's module. Host registrations imported lazily while loading a
   plugin stay in the registry but are excluded from its `PluginInfo` counts.
-  They still participate as peers in checks of actual plugin registrations.
+  They still participate as candidates in selection alongside plugin kernels.
   Registrations made outside `tokenspeed_kernel` belong
   to the loading plugin, including those reusing host implementations. Specs
   registered directly without module metadata are conservatively counted.
