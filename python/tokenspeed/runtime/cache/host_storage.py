@@ -248,6 +248,8 @@ class HostCacheStorage:
         num_host_lcm_blocks: int,
         block_alignment: int,
         align_host_buffer: bool,
+        register_chunk_bytes: int,
+        register_serialize: bool,
     ):
         """
         Args:
@@ -259,6 +261,8 @@ class HostCacheStorage:
                 (``compute_host_lcm_block_bytes``).
             align_host_buffer: Whether to align the pinned buffer to 4 KiB;
                 block_alignment must divide that alignment.
+            register_chunk_bytes: Maximum CUDA registration size; zero uses PyTorch.
+            register_serialize: Whether to serialize registration across workers.
         """
         if num_host_lcm_blocks <= 0:
             raise ValueError("num_host_lcm_blocks must be > 0")
@@ -284,8 +288,26 @@ class HostCacheStorage:
                 f"{HOST_BUFFER_ALIGNMENT_BYTES}-byte Host buffer alignment"
             )
 
+        self.register_chunk_bytes = register_chunk_bytes
+        if register_chunk_bytes:
+            import math
+            import mmap
+
+            # CUDA DMA cannot span separate registrations. All cache fields
+            # fit in one LCM block, so never split a block across registrations.
+            unit = math.lcm(self.host_lcm_block_bytes, mmap.PAGESIZE)
+            self.register_chunk_bytes = register_chunk_bytes // unit * unit
+            if not self.register_chunk_bytes:
+                raise ValueError(
+                    f"Host registration chunk must fit at least {unit} bytes "
+                    f"(one page-aligned group of LCM blocks)"
+                )
+
         self.host_buffer = allocate_host_buffer(
-            self.host_buffer_bytes, align=align_host_buffer
+            self.host_buffer_bytes,
+            align=align_host_buffer,
+            register_chunk_bytes=self.register_chunk_bytes,
+            serialize=register_serialize,
         )
         if self.host_buffer.data_ptr() == 0 or not self.host_buffer.is_pinned():
             raise RuntimeError(

@@ -127,7 +127,7 @@ Mirrored ranks must agree on Host packing as well as parent counts. Startup
 compares both before allocating pinned memory and refuses incompatible local
 payload geometry rather than giving the same block ID different meanings.
 
-Host allocations follow PyTorch's existing allocator configuration, including
+By default, Host allocations follow PyTorch's existing allocator configuration, including
 `PYTORCH_ALLOC_CONF` and its legacy `PYTORCH_CUDA_ALLOC_CONF` name. TokenSpeed
 never overrides the registration method or thread count. Without an explicit
 configuration, the original serial allocation policy remains in effect.
@@ -143,8 +143,27 @@ at least one block remains. Ratio sizing is also capped to every rank's Host
 memory share; an explicit size that exceeds the Host memory budget is refused.
 When the buffer is aligned, block alignment must divide its 4 KiB alignment;
 unsupported alignments are rejected before allocation.
-Ranks agree on the resulting block count before allocation. Tensor ownership
-and asynchronous-copy lifetime tracking remain with PyTorch.
+Ranks agree on the resulting block count before allocation. In the default
+path, tensor ownership and asynchronous-copy lifetime tracking remain with PyTorch.
+
+NVIDIA L2 may instead use an explicitly configured registration chunk size.
+Its dedicated anonymous mapping remains continuous and OS-page aligned; chunks
+change registration calls only, never cache geometry or pointers. The pinned
+budget uses the page-rounded payload rather than PyTorch allocator buckets.
+Registration proceeds sequentially within each worker and concurrently across
+workers unless node-local serialization is requested. Tensor storage retains
+the mapping through all views; its owner waits for the allocating worker's
+CUDA device before unregistering and unmapping. A failed registration rolls
+back completed chunks. If CUDA refuses cleanup, the mapping is retained
+rather than unmapped while potentially in use. Snapshot and slot-state pools
+continue to use PyTorch. These buffers are owned and used by one worker's
+CUDA device; they must not be submitted to another device.
+
+Registration chunks are rounded down to multiples of both the Host LCM block
+and the OS page size; the requested limit must fit at least one such unit.
+CUDA DMA may not span separate registrations. Keeping each LCM block within
+one registration preserves the existing per-field DMA and mapped-host kernel
+transfer paths without splitting their cache geometry.
 
 The pool knows which child slots are occupied, never who holds them. Whether a
 child is pinned by a request table, published by a prefix-cache entry, or held
