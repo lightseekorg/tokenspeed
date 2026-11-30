@@ -180,7 +180,7 @@ position, vocabulary ID and attempt separately. They must not reuse a later
 position's first draw. Attempt zero retains its existing stream; fixed-seed
 trajectories that reach a retry can change across this correction, while
 batch/position invariance within the corrected version is preserved. The
-[sampling kernel contract](../../tokenspeed-kernel/python/tokenspeed_kernel/ops/sampling/README.md#triton-top-p-rejection-streams)
+[sampling kernel contract](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/sampling/README.md#triton-top-p-rejection-streams)
 defines the counter layout and the unchanged finite-attempt fallback.
 
 Precedence: the envelope only ever tightens. It sets every switch it governs
