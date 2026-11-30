@@ -133,6 +133,36 @@ class TritonRSAGBackend:
             )
         return reduce_scatter(state, tensor, token_list_in_group=scattered_num_tokens)
 
+    def try_all_reduce(
+        self,
+        tensor: torch.Tensor,
+        group: Group,
+        scattered_num_tokens: list[int],
+    ) -> torch.Tensor | None:
+        """Sums a 2-D tensor via multicast RS/AG if a buffer is already armed.
+
+        Only runs when ``(group, hidden_size)`` already has a created RSAG
+        state whose capacity covers ``sum(scattered_num_tokens)``. Never
+        lazily allocates a symmetric buffer or falls back to two NCCL token
+        collectives, leaving a single NCCL all-reduce to the caller.
+
+        Args:
+            tensor: Contiguous 2-D tensor of shape ``[rows, hidden_size]``.
+            group: Communication group tuple of global ranks.
+            scattered_num_tokens: Per-rank row counts summing to ``rows``.
+
+        Returns:
+            The reduced 2-D tensor when an armed RSAG state covers the
+            payload, or ``None`` otherwise.
+        """
+        state = self._instances.get((group, tensor.size(-1)))
+        if state is None or sum(scattered_num_tokens) > state.max_token_num:
+            return None
+        local = reduce_scatter(state, tensor, token_list_in_group=scattered_num_tokens)
+        return all_gather(
+            state, local.contiguous(), token_list_in_group=scattered_num_tokens
+        )
+
     def _get_max_num_gathered_tokens(self):
         """Cover prefill and rank-local decode/verify batches for TritonRSAG.
 
