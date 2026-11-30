@@ -73,9 +73,6 @@ from tokenspeed.runtime.utils.cuda_stream import StreamFork
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-    from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
-        InForwardStateCheckpoints,
-    )
     from tokenspeed.runtime.layers.attention.configs.base import (
         AttnConfig,
         SoftmaxAttnConfig,
@@ -238,9 +235,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # (bind_execution_slots) and refreshed before every forward; a pool
         # rebind keeps it.
         self._execution_slots: torch.Tensor | None = None
-        # The first decode row of a mixed forward while its decode rows'
-        # verify refresh runs (_prepare_mixed_verify_metadata); 0 otherwise.
-        self._decode_row_offset = 0
         self._reset_replay_state()
         self.kda_backend = kda_backend.strip().lower()
         if self.kda_backend not in KDA_PREFILL_BACKENDS:
@@ -849,41 +843,13 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 # Left-align the round's decode rows (and any graph-bucket
                 # padding tail) from the bound execution slots so prepare,
                 # verify and commit all index _record_slots from row 0.
-                self._record_slots[:bs].copy_(
-                    self._execution_rows(self._decode_row_offset, bs)
-                )
+                self._record_slots[:bs].copy_(self._execution_rows(num_extends, bs))
                 self._prepare_retained_history(bs, actual_bs)
         except BaseException:
             # A refresh that fails after arming leaves no commit armed over a
             # partly prepared round.
             self._verify_commit_ctx = None
             raise
-
-    @override
-    def _prepare_mixed_verify_metadata(
-        self,
-        bs: int,
-        num_extends: int,
-        req_pool_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
-        block_tables: Mapping[str, torch.Tensor],
-        *,
-        state_checkpoints: InForwardStateCheckpoints | None,
-    ) -> None:
-        # The decode rows' refresh copies their execution slots starting
-        # after the extend rows into _record_slots[:decode_bs].
-        self._decode_row_offset = num_extends
-        try:
-            super()._prepare_mixed_verify_metadata(
-                bs,
-                num_extends,
-                req_pool_indices,
-                seq_lens,
-                block_tables,
-                state_checkpoints=state_checkpoints,
-            )
-        finally:
-            self._decode_row_offset = 0
 
     def _prepare_retained_history(self, bs: int, actual_bs: int) -> None:
         """Ready every layer's retained history for this round's verify.

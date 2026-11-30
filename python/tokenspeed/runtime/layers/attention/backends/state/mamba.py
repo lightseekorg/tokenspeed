@@ -1264,6 +1264,7 @@ class MambaAttnBackend(AttentionBackend):
             req_pool_indices[num_extends:bs],
             seq_lens[num_extends:bs],
             forward_mode=ForwardMode.DECODE,
+            num_extends=num_extends,
             for_graph_replay=False,
             block_tables={
                 group: table[num_extends:bs] for group, table in block_tables.items()
