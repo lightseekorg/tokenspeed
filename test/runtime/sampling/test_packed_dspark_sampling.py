@@ -35,6 +35,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=90, suite="runtime-1gpu", disabled_on_runners=["amd-*"])
 
+from tokenspeed_kernel.ops.sampling.full_vocab import FullVocabTopK  # noqa: E402
 from tokenspeed_kernel.ops.sampling.packed_verify import (  # noqa: E402
     DRAFT_POS_HASH_MUL,
     RNG_TAG_DRAFT,
@@ -92,6 +93,7 @@ def _backend(
     *,
     reject_threshold: float = 2.0,
     output_logprobs: bool = False,
+    logprob_order: str = "torch",
 ) -> FlashInferSamplingBackend:
     monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
     monkeypatch.setitem(
@@ -102,7 +104,7 @@ def _backend(
             synthetic_acceptance_length=None,
             enable_speculative_sampling=True,
             sampling_stream="per-request",
-            logprob_order="torch",
+            logprob_order=logprob_order,
             enable_output_logprobs=output_logprobs,
             max_bs=max_bs,
             max_draft_tokens_per_req=WIDTH,
@@ -253,6 +255,7 @@ def _verify(
     query_start_loc: torch.Tensor,
     frontiers: torch.Tensor,
     vocab_mask: torch.Tensor | None = None,
+    scores=None,
 ):
     info = SamplingBatchInfo(
         req_pool_indices=slots,
@@ -263,7 +266,7 @@ def _verify(
         apply_vocab_mask=_vocab_mask_applier() if vocab_mask is not None else None,
         device="cuda",
     )
-    output = LogitsProcessorOutput(next_token_logits=logits)
+    output = LogitsProcessorOutput(next_token_logits=logits, logprob_scores=scores)
     predict, lengths = backend.verify(
         output,
         info,
@@ -543,6 +546,50 @@ def test_dspark_logprobs_match_fullwidth_and_follow_grammar_csr(monkeypatch):
         shortened[2],
         short_starts,
     )
+
+
+@pytest.mark.parametrize("vocabulary", [32768], indirect=True)
+def test_dspark_packed_reuses_original_scores_with_empty_requests(monkeypatch):
+    backend = _backend(monkeypatch, output_logprobs=True, logprob_order="blockwise")
+    slots, _, logits, candidates, draft, starts, frontiers = _make_verify_case(
+        backend, starts=[0, 4, 5, 5]
+    )
+    scorer = FullVocabTopK(
+        k=1, vocab_block=32768, form="negative-cross-entropy", solution=None
+    )
+    scores = scorer.begin(logits, defer_head=True)
+    # Change the live logits so recomputing the normalizer would be observable.
+    predict, lengths, _, actual = _verify(
+        backend,
+        slots=slots,
+        logits=torch.zeros_like(logits),
+        candidates=candidates,
+        draft_probs=draft,
+        query_start_loc=starts,
+        frontiers=frontiers,
+        scores=scores,
+    )
+    assert lengths[-2:].tolist() == [1, 0]
+    first_length = lengths[0].item()
+    rows = list(range(first_length)) + [0] * (WIDTH - first_length) + [4] * (2 * WIDTH)
+    expected = scores.sampled_logprobs(
+        predict, prediction_rows=torch.tensor(rows, device=logits.device)
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    _, lengths, _, actual = _verify(
+        backend,
+        slots=slots,
+        logits=logits[:0],
+        candidates=candidates,
+        draft_probs=draft,
+        query_start_loc=torch.zeros_like(starts),
+        frontiers=frontiers,
+        scores=scores.rows(slice(0, 0)),
+    )
+    assert lengths.tolist() == [0] * slots.numel()
+    assert actual.shape == predict.shape and actual.dtype == torch.float32
+    assert actual.count_nonzero().item() == 0
 
 
 def test_dspark_prefill_sample_applies_grammar_and_reports_logprobs(monkeypatch):

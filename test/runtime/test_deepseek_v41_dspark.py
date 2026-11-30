@@ -1802,6 +1802,33 @@ def test_adaptive_dp_local_still_rejects_cumulative_probs(sampling_backend):
         )
 
 
+@pytest.mark.parametrize("sampling_backend", ["greedy", "flashinfer"])
+@pytest.mark.parametrize("adaptive", [False, True])
+@pytest.mark.parametrize("full_vocab_top_k", [0, 128])
+def test_full_vocab_output_rejects_only_adaptive_dspark(
+    sampling_backend, adaptive, full_vocab_top_k
+):
+    argv = _adaptive_dp_local_cli(sampling_backend)
+    if not adaptive:
+        argv.remove("--enable-dsv41-adaptive-dspark")
+        argv.remove("--enable-dp-local-cuda-graph")
+    argv += [
+        "--full-vocab-top-k",
+        str(full_vocab_top_k),
+        "--full-vocab-top-k-solution",
+        "torch",
+        "--logprob-order",
+        "blockwise",
+    ]
+    if adaptive and full_vocab_top_k:
+        with pytest.raises(ValueError, match="--enable-dsv41-adaptive-dspark"):
+            prepare_server_args(argv)
+    else:
+        args = prepare_server_args(argv)
+        assert args.full_vocab_top_k == full_vocab_top_k
+        assert args.enable_dsv41_adaptive_dspark is adaptive
+
+
 @pytest.mark.parametrize(
     "bs,capacity", [(32, 128), (32, 144), (32, 192), (16, 64), (4, 16)]
 )
