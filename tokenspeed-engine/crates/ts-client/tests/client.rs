@@ -932,3 +932,77 @@ fn consuming_output_rows_preserves_request_timing_and_legacy_missing_values() {
     assert_eq!(consumed[1].1.request_timing, Some(timing));
     assert_eq!(consumed[0].1.request_timing, None);
 }
+
+#[tokio::test]
+async fn wait_closed_reports_an_engine_shutdown() {
+    let (client, engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    assert_eq!(client.closed(), None);
+    // Subscribe both waiters before the close so the notification path, not
+    // just the stored-value path, is exercised. The timeout turns a lost
+    // wakeup into a failure instead of a hung test.
+    let client = std::sync::Arc::new(client);
+    let first = {
+        let client = client.clone();
+        tokio::spawn(async move { client.wait_closed().await })
+    };
+    let second = {
+        let client = client.clone();
+        tokio::spawn(async move { client.wait_closed().await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    engines[0].shut_down();
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        (first.await.unwrap(), second.await.unwrap())
+    })
+    .await
+    .expect("the close reaches every waiter");
+    assert_eq!(first, StreamError::EngineDead);
+    assert_eq!(second, StreamError::EngineDead);
+    assert_eq!(client.closed(), Some(StreamError::EngineDead));
+}
+
+#[tokio::test]
+async fn wait_closed_remembers_a_close_that_preceded_the_waiter() {
+    let (client, engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    engines[0].shut_down();
+    // Probe until the closure is visible, so it is guaranteed to predate the
+    // first `wait_closed` subscription. Subscribing afterwards must still see
+    // the remembered reason instead of waiting forever.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut probe = 0;
+        loop {
+            let rid = format!("probe-{probe}");
+            probe += 1;
+            if matches!(
+                client.generate(request(&rid, Some(1))).await,
+                Err(Error::Unavailable(StreamError::EngineDead))
+            ) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the engine shutdown closes the client");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), client.wait_closed())
+            .await
+            .expect("a close before the waiter is remembered"),
+        StreamError::EngineDead
+    );
+}
+
+#[tokio::test]
+async fn a_waiter_outlives_the_client_and_sees_its_drop() {
+    let (client, _engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    // The future owns its subscription instead of borrowing the client, so a
+    // supervisor can drop its last handle while waiting and still learn why.
+    let closed = client.wait_closed();
+    drop(client);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .expect("the drop resolves the waiter"),
+        StreamError::ClientClosed
+    );
+}

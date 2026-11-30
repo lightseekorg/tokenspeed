@@ -22,6 +22,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard,
@@ -32,11 +33,11 @@ use std::{
 use bytes::Bytes;
 use tokio::{
     runtime::Handle,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::timeout,
 };
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 use ts_wire::{
     frames::{REQUEST_ADD, REQUEST_CONTROL, REQUEST_ENCODE},
     output::{FinishDetails, PromptTopLogprobs, TopLogprobs},
@@ -270,8 +271,10 @@ struct Shared {
     controls: Mutex<HashMap<&'static str, ControlWaiter>>,
     /// Serializes the control operations of each kind.
     control_turns: Mutex<HashMap<&'static str, Arc<tokio::sync::Mutex<()>>>>,
-    /// Set once the engines are gone; no request is accepted after.
-    closed: Mutex<Option<StreamError>>,
+    /// The first reason the client closed, also the flag that refuses new
+    /// requests once set. A watch channel publishes it to supervisors that
+    /// would otherwise learn of the close only from a failed request.
+    closed_tx: watch::Sender<Option<StreamError>>,
     round_robin: AtomicUsize,
     runtime: Handle,
 }
@@ -283,9 +286,27 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Record `reason` as the client's close reason unless one is already set,
+/// and return the reason the client closed with.
+fn publish_close(closed: &watch::Sender<Option<StreamError>>, reason: StreamError) -> StreamError {
+    // The first close wins; later closes arrived after every stream had
+    // already ended. `send_if_modified` stores it atomically and even when
+    // nobody is subscribed yet: `send` would drop the reason a supervisor
+    // subscribing later must still see.
+    closed.send_if_modified(|current| {
+        if current.is_some() {
+            return false;
+        }
+        *current = Some(reason.clone());
+        true
+    });
+    // This call stored a reason, or an earlier close had already stored one.
+    closed.borrow().clone().expect("a close was just published")
+}
+
 impl Shared {
     fn closed(&self) -> Option<StreamError> {
-        lock(&self.closed).clone()
+        self.closed_tx.borrow().clone()
     }
 
     /// Every engine takes requests of type `kind`.
@@ -476,7 +497,9 @@ impl Shared {
 
     /// End every stream and refuse new requests.
     fn close(&self, reason: StreamError) {
-        lock(&self.closed).get_or_insert_with(|| reason.clone());
+        // Every stream ends with the first close reason, even when a second
+        // close reaches this point before the drain.
+        let reason = publish_close(&self.closed_tx, reason);
         // Dropping a waiter ends its operation with the reason.
         lock(&self.controls).clear();
         let drained: Vec<Pending> = lock(&self.requests).drain().map(|(_, p)| p).collect();
@@ -491,8 +514,8 @@ impl Shared {
 
 /// A connection to one engine group: every attention-DP rank's engine.
 ///
-/// Dropping the client ends every open stream with
-/// [`StreamError::ClientClosed`].
+/// Dropping the client closes it with [`StreamError::ClientClosed`], unless
+/// it closed earlier.
 pub struct EngineClient {
     shared: Arc<Shared>,
     tasks: Vec<JoinHandle<()>>,
@@ -539,6 +562,7 @@ impl ClientListener {
                 load: Mutex::new(EngineLoad::default()),
             })
             .collect();
+        let (closed_tx, _) = watch::channel(None);
         let shared = Arc::new(Shared {
             engines,
             first_engine_index: config.first_engine_index,
@@ -548,7 +572,7 @@ impl ClientListener {
             requests: Mutex::new(HashMap::new()),
             controls: Mutex::new(HashMap::new()),
             control_turns: Mutex::new(HashMap::new()),
-            closed: Mutex::new(None),
+            closed_tx,
             round_robin: AtomicUsize::new(0),
             runtime: Handle::current(),
         });
@@ -602,6 +626,52 @@ impl EngineClient {
             .iter()
             .map(|e| e.in_flight.load(Ordering::Relaxed))
             .collect()
+    }
+
+    /// A future that resolves when this client closes, with the reason.
+    ///
+    /// A client closes permanently the first time the engine group cannot
+    /// serve: an engine announced its shutdown, the output socket failed, or
+    /// the client was dropped. Every request submitted after that fails with
+    /// [`Error::Unavailable`]. A supervisor uses this to withdraw the worker
+    /// as soon as the engines are gone, instead of waiting for the engine
+    /// process to exit or for a request to discover the closure.
+    ///
+    /// The reason is the one from the first close; later closes do not change
+    /// it. A close before this call is remembered, and every waiter sees the
+    /// same reason.
+    ///
+    /// The future owns its subscription, so it does not borrow the client: a
+    /// supervisor may drop its last handle and still observe the
+    /// [`StreamError::ClientClosed`] that the drop publishes.
+    pub fn wait_closed(&self) -> impl Future<Output = StreamError> + Send + 'static {
+        let mut closed = self.shared.closed_tx.subscribe();
+        async move {
+            loop {
+                // Clone out of the watch guard before awaiting: the guard is
+                // not `Send`, and `changed` may yield.
+                let current = closed.borrow().clone();
+                if let Some(reason) = current {
+                    return reason;
+                }
+                if closed.changed().await.is_err() {
+                    // The drop publishes this reason before it releases the
+                    // last sender, so losing the sender without one is a bug
+                    // worth reporting rather than hiding.
+                    error!("the client's close sender vanished without a reason");
+                    return StreamError::ClientClosed;
+                }
+            }
+        }
+    }
+
+    /// Why this client is closed, if it is.
+    ///
+    /// This is the non-blocking form of [`Self::wait_closed`]: a supervisor
+    /// checks it when it already has to make a shutdown decision, such as
+    /// choosing how long to let the engine process exit before killing it.
+    pub fn closed(&self) -> Option<StreamError> {
+        self.shared.closed()
     }
 
     /// Submit a request and return its output stream.
@@ -829,8 +899,9 @@ async fn receive_outputs(shared: Arc<Shared>, mut output: PullSocket) {
         let message = match output.recv().await {
             Ok(message) => message,
             Err(error) => {
-                // A peer error here is an engine's output connection
-                // breaking, as when the process is killed.
+                // This client's own output socket failed. A peer that goes
+                // away is not reported: a PULL socket drops it from its queue
+                // silently, so a rank that disappeared shows only as silence.
                 warn!(%error, "output socket failed");
                 shared.close(StreamError::Transport(error.to_string()));
                 return;
@@ -870,5 +941,25 @@ async fn drain_input(mut input: RouterRecvHalf) {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reason a client publishes is its first, whatever closes later.
+    #[test]
+    fn the_first_close_reason_is_the_one_kept() {
+        let (closed, _) = watch::channel(None);
+        assert_eq!(
+            publish_close(&closed, StreamError::EngineDead),
+            StreamError::EngineDead
+        );
+        assert_eq!(
+            publish_close(&closed, StreamError::ClientClosed),
+            StreamError::EngineDead
+        );
+        assert_eq!(*closed.borrow(), Some(StreamError::EngineDead));
     }
 }
