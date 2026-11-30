@@ -801,8 +801,8 @@ class EngramGroup:
 
     def allocate(
         self, layer: int, rows: int, width: int
-    ) -> tuple[torch.Tensor, int, int]:
-        """Return the dense [rows, width] view and this rank's half-open checkpoint row range."""
+    ) -> tuple[torch.Tensor, int, int, int]:
+        """Return the dense view, local checkpoint row bounds, and local allocation bytes."""
         try:
             bounds = aligned_row_boundaries(
                 rows, width, size=self.size, granularity=self.granularity
@@ -820,7 +820,7 @@ class EngramGroup:
             logger.info(
                 f"Engram layer {layer}: {local_bytes / 2**30:.2f} GiB of {placement} on group rank {self.rank}/{self.size}"
             )
-            return table, bounds[self.rank], bounds[self.rank + 1]
+            return table, bounds[self.rank], bounds[self.rank + 1], local_bytes
         except Exception as exc:
             self._fail(exc)
             raise
@@ -891,8 +891,10 @@ class RowShardedEngramEmbedding(nn.Module):
         self._host_gpu_registered = False
         self.packed: torch.Tensor | None = None
         if self.group is not None:
-            self.packed, self.row_start, self.row_end = self.group.allocate(
-                layer_id, num_embeddings, embedding_dim + embedding_dim // 32
+            self.packed, self.row_start, self.row_end, local_bytes = (
+                self.group.allocate(
+                    layer_id, num_embeddings, embedding_dim + embedding_dim // 32
+                )
             )
             self.part_num_embeddings = self.row_end - self.row_start
         elif not shared_host:
@@ -983,6 +985,10 @@ class RowShardedEngramEmbedding(nn.Module):
         self.host_backed = (
             self.group.host if self.group is not None else host_alloc is not None
         )
+        if self.group is not None and not self.host_backed:
+            # Both views share one VMM allocation, including its alignment padding.
+            self.weight.engram_vmm_bytes = local_bytes
+            self.scale.engram_vmm_bytes = 0
         for param in (self.weight, self.scale):
             param.weight_loader = self.weight_loader
             param.engram_row_sharded = not shared_host
