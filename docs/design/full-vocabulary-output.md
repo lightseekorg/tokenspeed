@@ -5,7 +5,10 @@ original full-vocabulary logits. The launch configuration fixes the head width
 with `--full-vocab-top-k K` and explicitly selects the block-sum-exp provider with
 `--full-vocab-top-k-solution SOLUTION`. Output logprobs and a blockwise logprob
 order are required. Pipeline parallelism, sharded sampling, synthetic acceptance
-and synthetic harness output tokens are rejected.
+and synthetic harness output tokens are rejected. Adaptive DSPARK is also rejected
+at startup: its packed target-query rows do not preserve the fixed-width mapping
+used to align binary scores with accepted tokens. Non-adaptive DSPARK and adaptive
+DSPARK with full-vocabulary output disabled retain their existing behavior.
 
 The request sets `return_full_vocab_topk=true`, `return_logprob=true`,
 `top_logprobs_num=K`. Binary rows follow the selected token streaming cadence,
