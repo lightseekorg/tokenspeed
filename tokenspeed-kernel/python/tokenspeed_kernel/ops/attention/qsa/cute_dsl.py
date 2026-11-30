@@ -723,8 +723,16 @@ def cute_dsl_blackwell_qsa_sparse_attention_prefill(
         q: BF16 queries [rows, 24, 256].
         k_cache: FP8 E4M3 key cache [slots, 2, 256].
         v_cache: Value cache with the same shape and dtype as k_cache.
-        selected_slots, scale, max_seqlen_q, metadata_capacity_rows, k_scale,
-            v_scale, out: As for ``cute_dsl_blackwell_qsa_sparse_attention``.
+        selected_slots: Int32 physical slots shaped [rows, 2051];
+            non-positive entries are masked.
+        scale: Softmax scale applied to query-key scores.
+        max_seqlen_q: Uniform query-token count per request.
+        metadata_capacity_rows: Capacity for stateful fallback plans, unused
+            by this implementation.
+        k_scale: Scalar key-cache descale, folded into scale.
+        v_scale: Scalar value-cache descale, applied to the output.
+        out: Optional contiguous output shaped and typed like q; None
+            allocates one.
 
     Returns:
         BF16 attention output with q's shape (``out`` when given).
