@@ -51,6 +51,19 @@ def _bf16_key(x):
 
 
 @gluon.jit
+def _kth_bin(hist, target, NUM_WARPS: gl.constexpr):
+    """The bin of the ``target``-th largest key of a 256-bin histogram, and the
+    count of keys in higher bins."""
+    layout: gl.constexpr = _vector_layout(256, NUM_WARPS)
+    hist = gl.convert_layout(hist, layout)  # scans take blocked layouts only
+    bins = gl.arange(0, 256, layout=layout)
+    at_least = gl.sum(hist, 0) - gl.cumsum(hist, 0) + hist  # keys in bins >= b
+    digit = gl.max(gl.where(at_least >= target, bins, 0), 0)
+    above = gl.sum(gl.where(bins == digit, at_least - hist, 0), 0)
+    return digit, above
+
+
+@gluon.jit
 def _shard_keys(scores, stride_s, row, cols, n_cols):
     valid = cols < n_cols
     x = gl.load(scores + row.to(gl.int64) * stride_s + cols, mask=valid, other=0.0)
@@ -329,8 +342,30 @@ def gluon_eagle4_candidate_tail_gfx950(
     )
     logit = x.to(gl.float32)
     if R > 1:
-        # The NC largest in torch.topk's placement over candidate order.
-        selected, slot = _select_top(gl.where(valid, _bf16_key(x), -1), NC)
+        # The NC-th largest key, a byte at a time, then torch.topk's placement:
+        # keys above it in candidate order, then its first ties.
+        key = gl.where(valid, _bf16_key(x), -1)
+        high, above_hi = _kth_bin(
+            gl.histogram(
+                key >> 8, 256, mask=valid, layout=_vector_layout(256, NUM_WARPS)
+            ),
+            NC,
+            NUM_WARPS,
+        )
+        hist_lo = gl.histogram(
+            key & 255,
+            256,
+            mask=valid & ((key >> 8) == high),
+            layout=_vector_layout(256, NUM_WARPS),
+        )
+        low, above_lo = _kth_bin(hist_lo, NC - above_hi, NUM_WARPS)
+        kth = (high << 8) | low
+        n_gt = above_hi + above_lo
+        gt = (key > kth).to(gl.int32)
+        eq = (key == kth).to(gl.int32)
+        rank_eq = gl.cumsum(eq, 0) - eq
+        selected = (gt != 0) | ((eq != 0) & (rank_eq < NC - n_gt))
+        slot = gl.where(gt != 0, gl.cumsum(gt, 0) - gt, n_gt + rank_eq)
         gl.store(tokens_out + m * NC + slot, tok, mask=selected)
     else:
         selected = valid
