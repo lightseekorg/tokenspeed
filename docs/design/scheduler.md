@@ -160,9 +160,9 @@ pool* entry of `event-loop.md`.
   flight, and only those pin their Device sources, until the runtime reports
   each one done; the rest wait as keys. A plan starts them after its
   admissions; a request's finish starts them too, before its pages are
-  released, so that the next plan's admissions cannot evict pages no write
-  has pinned yet, and the next forwarding plan carries those writes. A write
-  carries each State
+  released, so that the next plan's admissions cannot evict the pages those
+  writes read, and the next plan carries those writes, even one that runs no
+  forward. A write carries each State
   checkpoint among its blocks (its tokens, page hashes and tail), which the
   owner's checkpoint retention ranks by. The runtime relays the plan's shared L2 ops (write, release,
   touch) to its pool client and none blocks it.

@@ -1310,11 +1310,12 @@ The special cases, one sentence each, with where the code is:
   (`RankThreads::close` in `shared_l2/client.rs`;
   `SharedL2LoadExecutor.shutdown`).
 * *A frozen round.* Its plan forwards nothing and starts no write, but it
-  still releases the tickets nothing holds any more, such as one whose last
-  holder was a load-back acknowledged at the round's head, so a frozen
-  round hands its plan's shared L2 ops to the client too and the owner does
-  not keep those pages pinned (`Pool::dispatch` in the frozen branch of
-  `round_with`).
+  still carries the writes requests' finishes started, which pin their
+  Device blocks already, and releases the tickets nothing holds any more,
+  such as one whose last holder was a load-back acknowledged at the round's
+  head, so a frozen round hands its plan's shared L2 ops to the client too:
+  those writes complete, and the owner does not keep those tickets' pages
+  pinned (`Pool::dispatch` in the frozen branch of `round_with`).
 * *A cache flush or a stall count while a write is in flight.* A pool write
   the client has not reported is a cache transfer in flight: a flush, which
   clears the rank's Device cache and its proxy Host tier and leaves the pool
