@@ -671,7 +671,7 @@ def get_config(
 
     entry = registered_model(resolve_architecture(config))
     if entry is not None:
-        if entry.cls.model_profile(config).is_multimodal:
+        if entry.model_profile(config).is_multimodal:
             return config
         # A composite checkpoint can register a text-only draft. Keep its
         # selected entry architecture when returning the language config.

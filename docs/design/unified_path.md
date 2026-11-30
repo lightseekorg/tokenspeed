@@ -608,10 +608,10 @@ never captured (above-ladder decode, enforce-eager) builds its views lazily
 on first refresh — no new storage, one-time cost. Views must be
 pointer-stable: a captured graph holds their addresses forever.
 
-Kernel page tables and router write-slot buffers retain int32. Cache binding
-bounds local and virtual token slots to the int32 range, including sharded
-groups. Ascend adapters accept int32 router slots and prepare
-int64 buffers only for native consumers that require them.
+Kernel page tables store int32 page IDs. Token write slots are computed in
+int64 before multiplying a page by its size. Eager, captured and draft
+windows all publish int64 slots, including after ownership translation.
+Cache binding checks the translated page and slot ranges before allocation.
 
 Helpers that memoize tensors created inside capture must not return those
 tensors to eager callers. Keeping a Python reference preserves the allocation,
@@ -687,6 +687,17 @@ dependency. A stream join adds the branch's last node to the next kernel's
 dependencies, and with two it waits for both to finish. `StreamFork` therefore
 waits once per branch: a join with no unjoined branch work, including a scope's
 closing join after an explicit one, adds nothing.
+
+AMD GPUs have no hardware graph scheduler. The HIP runtime submits a linear
+graph as one batch of the dispatch packets it captured at instantiation, but
+replays a graph with concurrent branches segment by segment across several
+in-order hardware queues, with a completion signal and a barrier packet for
+every edge between queues. It folds such a graph back onto one queue only when
+its dependency depth is small, and a fork in every MoE layer is far deeper. The
+cross-queue synchronization then costs more host and device time per launch
+than the branch overlap saves, so under a HIP graph capture `StreamFork` keeps
+its branches on the capturing stream; eager forwards and CUDA graphs keep the
+overlap.
 
 `fused_gate_sigmoid_mul_add`, `sigmoid_mul`, `silu_and_mul`, `swiglu_oai`,
 `situ_and_mul`, `add3`, and split AttnRes launchers read `pdl_enabled()`
@@ -1480,6 +1491,15 @@ DP-local buffers): one emitted token per row and its identity output index. The 
 accepted-draft count before the common communication/logprob epilogue. Both paths
 therefore hand that epilogue emitted-token lengths. Full sampling reuses `sample()`
 for penalties and count updates exactly once, then packs its result.
+In full-backend chain verification, penalty counts for row `j` include the committed
+output history and draft columns 1 through `j`. Column zero anchors the window.
+In mixed batches the prefill token count determines the candidate window's starting
+address. The Triton penalty and shared chain verification kernels reuse their compiled specializations across those offsets.
+Only emitted tokens, including the bonus token, update the committed counts.
+Only the emitted prefix has a token and logprob contract. Its length includes the
+bonus token, and each score uses the agreed ID and its corresponding target row.
+Packed chain verification fills unused token slots with zero so fixed-width
+consumers can index them safely. Scores for those placeholders are unspecified.
 
 This fixes the previous coupling to the number of `prepare_step` calls, including
 open prefill chunks that emitted nothing. Batch order, pool-slot reuse, prefix
@@ -1501,6 +1521,11 @@ phases, batch/slot permutations, and graph replay; it fails if CUDA is absent.
 These are sampler tests with constructed logits, not full-model acceptance tests.
 
 ### Outputs are persistent-buffer slices on both paths
+
+The forward's fifth output slot may carry fixed-width binary full-vocabulary
+rows and their sampled logprobs. Eager and graph decode use the same live-row
+slice; prompt and JSON Top-K lists remain eager-only. See
+[full-vocabulary-output.md](full-vocabulary-output.md) for the row contract and cost.
 
 Optional sampled-token cumulative probabilities (`--enable-output-cumulative-probs`)
 follow the sampled logprobs' rows and lifetime: the forward returns them beside
@@ -2952,7 +2977,10 @@ cumulative output probabilities remain rejected at startup. Chain
 logprob scoring subtracts the request base before adding the packed CSR start.
 A `-1` tail entry uses the request anchor and remains excluded by the accepted
 length. This mapping is required for requests after the first whenever the
-packed and fixed-width bases differ.
+packed and fixed-width bases differ. Trailing empty requests use the last
+available row for unused slots. An entirely empty batch yields zero scores.
+FlashInfer uses the same bounded row indices when reusing a compatible
+full-vocabulary normalizer.
 After target forward, borrowed input storage and collective counts are restored.
 The context's input_num_tokens keeps the packed target extent until sampling and
 NaN checks consume the target outputs.
