@@ -18,16 +18,11 @@ wrapper.
 An optional validator checks native argument interactions without initializing
 execution components. Registration participates in the loader's rollback.
 
-The lightweight plugin hook is also called `register_extra_server_args()`.
-Headless startup uses it before parsing only when every enabled runtime plugin
-provides the hook. Each hook registers the plugin's complete argument policy
-without depending on runtime or kernel execution registrations. Full kernel
-and runtime registration then runs before reporting readiness, replacing the
-recorded lightweight registrations. If any enabled plugin lacks the hook, or
-lightweight registration fails, all plugins load eagerly in the ordinary order.
-No package names or plugin-specific dependency lists belong in the host loader.
-Typed schemas and numerical envelopes follow the same lifecycle, so argument
-parsing does not require GPU execution imports.
+Plugins register their schema and numerical policy from their ordinary
+`register()` entry point, before parsing. This is the same lifecycle as model
+profile and reporter registration; execution implementations are resolved when
+needed. See [plugin registration](plugin-registration.md) for ownership, lazy
+references and activation rollback.
 
 Numerical-policy resolution works on provisional launch inputs. Once
 `ServerArgs` initialization finishes, `get_extra_server_args` publishes one

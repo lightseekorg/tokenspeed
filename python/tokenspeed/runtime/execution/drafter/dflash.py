@@ -441,7 +441,7 @@ class DFlash(BaseDrafter):
         )
         # Context writes' verify-row slots.
         self.context_locs_buf = torch.zeros(
-            (max_bs * self.spec_num_tokens,), dtype=torch.int32, device=self.device
+            (max_bs * self.spec_num_tokens,), dtype=torch.int64, device=self.device
         )
 
     def wire_target(self, target_model) -> None:
@@ -897,7 +897,7 @@ class DFlash(BaseDrafter):
             ctx: The target forward's context.
 
         Returns:
-            ``[ctx.input_num_tokens]`` int32 cache slots.
+            ``[ctx.input_num_tokens]`` int64 cache slots.
         """
         backend = self.attn_backend
         if ctx.num_extends == ctx.bs:
@@ -1023,7 +1023,7 @@ class DFlash(BaseDrafter):
             device=self.device,
         )
         positions = torch.zeros(num_tokens, dtype=torch.int64, device=self.device)
-        slots = torch.zeros(num_tokens, dtype=torch.int32, device=self.device)
+        slots = torch.zeros(num_tokens, dtype=torch.int64, device=self.device)
         self._write_native_cache(taps, positions, slots)
         if num_tokens > _SHORT_CONTEXT_PROJECTION_ROWS:
             rows = _SHORT_CONTEXT_PROJECTION_ROWS

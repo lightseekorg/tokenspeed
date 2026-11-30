@@ -948,7 +948,7 @@ def launch_gluon_qwen4_exp_qsa_layer_gfx950(
         staging: None in decode (the index keys go to the recent ring). In a
             verify, the TokenSpeed ``QSAVerifyState`` rows ``(raw keys [>= rows,
             IDX_DIM] of this layer, positions [>= rows, 3] int64, logical
-            positions [>= rows] int64, recent locations [>= rows] int32)``,
+            positions [>= rows] int64, recent locations [>= rows] int64)``,
             which the launch writes instead of the ring (TokenSpeed commits the
             accepted ones).
         draft: None, or in an MTP draft step (``chain`` 1, one row per
@@ -1001,7 +1001,7 @@ def launch_gluon_qwen4_exp_qsa_layer_gfx950(
             or token_k.stride(0) != int(qsa.IDX_DIM)
             or staged_positions.stride(0) != 3
             or logical.dtype != torch.int64
-            or recent.dtype != torch.int32
+            or recent.dtype != torch.int64
         ):
             raise ValueError("staging needs dense rows of QSAVerifyState")
     if draft is not None:

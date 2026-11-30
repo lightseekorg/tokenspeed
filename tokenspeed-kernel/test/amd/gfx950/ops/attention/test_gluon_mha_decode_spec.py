@@ -32,6 +32,7 @@ from dataclasses import dataclass
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.attention.mha import torch_paged_attention
 from tokenspeed_kernel.ops.attention.mha import mha_decode_with_kvcache
 from utils import is_cdna4
 
@@ -112,29 +113,21 @@ def reference_precision():
 
 @reference_precision()
 def reference(inputs):
-    """Independent FP32 dense oracle; only one request is materialized at once."""
-    q = inputs["q"].float()
-    result = torch.empty_like(q)
-    width = inputs["max_seqlen_q"]
+    """FP32 paged attention; only one request is materialized at once."""
     lengths = inputs["cache_seqlens"].cpu().tolist()
-    for batch, length in enumerate(lengths):
-        blocks = inputs["page_table"][batch, : (length + 63) // 64].long()
-        k = inputs["k_cache"][blocks].reshape(-1, 128)[:length].float()
-        v = inputs["v_cache"][blocks].reshape(-1, 128)[:length].float()
-        query = q[batch * width : (batch + 1) * width]
-        logits = torch.einsum("qhd,kd->qhk", query, k) * (128**-0.5)
-        ends = length - width + 1 + torch.arange(width, device=q.device)
-        positions = torch.arange(length, device=q.device)
-        mask = positions[None, :] < ends[:, None]
-        if inputs["window_left"] >= 0:
-            mask &= positions[None, :] >= (ends - inputs["window_left"] - 1)[:, None]
-        probabilities = torch.softmax(
-            logits.masked_fill(~mask[:, None, :], -torch.inf), dim=-1
-        )
-        result[batch * width : (batch + 1) * width] = torch.einsum(
-            "qhk,kd->qhd", probabilities, v
-        )
-    return result
+    window = inputs["window_left"]
+    out, _ = torch_paged_attention(
+        inputs["q"],
+        inputs["k_cache"],
+        inputs["v_cache"],
+        inputs["page_table"],
+        lengths,
+        [inputs["max_seqlen_q"]] * len(lengths),
+        scale=128**-0.5,
+        window_left=window if window >= 0 else None,
+        sinks=None,
+    )
+    return out
 
 
 def changed_inputs(inputs):

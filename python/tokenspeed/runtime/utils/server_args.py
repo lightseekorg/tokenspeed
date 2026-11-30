@@ -547,6 +547,8 @@ class ServerArgs:
     # to decode; below it --max-consecutive-prefill-rounds still ends a run of
     # prefill rounds that hold a decode back. 0 always owes the interval.
     prefill_interval_min_decoding: int = 0
+    # None preserves the legacy short-prefill flag and its default FIFO order.
+    prefill_scheduling_policy: str | None = None
     enable_short_prefill_first: bool = False
     # The fused engine's prefill-delay gate (docs/design/prefill-delay.md):
     # prefill work is held for a window of decode rounds and then batched, so
@@ -891,6 +893,9 @@ class ServerArgs:
     # captured CUDA-graph footprint; requests asking for logprobs on a
     # server started without the matching flag will receive empty logprobs.
     enable_output_logprobs: bool = False
+    # Fixed graph width for opt-in full-vocabulary binary output; 0 disables it.
+    full_vocab_top_k: int = 0
+    full_vocab_top_k_solution: str | None = None
     # Optional diagnostics over the same distribution as output logprobs.
     enable_output_cumulative_probs: bool = False
     # Sizing knob for prompt (input) logprobs: prompt rows pushed through the
@@ -1145,6 +1150,7 @@ class ServerArgs:
         self.resolve_communication()
         self.resolve_numerics()
         self.resolve_disaggregation()
+        self.validate_full_vocab_topk()
         self.validate_output_cumulative_probs()
         self.validate_dp_local_cuda_graph()
         self.validate_dsv41_adaptive_dspark()
@@ -1258,6 +1264,44 @@ class ServerArgs:
             raise ValueError(
                 "V4.1 adaptive verification requires chain sampling "
                 "and TP synchronization"
+            )
+
+    def validate_full_vocab_topk(self):
+        from tokenspeed.runtime.configs.numerics import BLOCKWISE_LOGPROB_ORDERS
+        from tokenspeed.runtime.utils.env import envs
+
+        if self.full_vocab_top_k == 0:
+            return
+        if not 1 <= self.full_vocab_top_k <= 128:
+            raise ValueError("--full-vocab-top-k must be 0 (off) or between 1 and 128")
+        if not self.full_vocab_top_k_solution:
+            raise ValueError(
+                "--full-vocab-top-k requires an explicit --full-vocab-top-k-solution"
+            )
+        if (
+            not self.enable_output_logprobs
+            or self.logprob_order not in BLOCKWISE_LOGPROB_ORDERS
+        ):
+            raise ValueError(
+                "--full-vocab-top-k requires output logprobs and blockwise logprob order"
+            )
+        if self.mapping.has_pp or self.dp_sampling:
+            raise ValueError(
+                "--full-vocab-top-k requires full logits on each sampler and no pipeline"
+            )
+        if self.enable_dsv41_adaptive_dspark:
+            # Packed adaptive queries do not preserve fixed-width score row order.
+            raise ValueError(
+                "--full-vocab-top-k does not support --enable-dsv41-adaptive-dspark"
+            )
+        if (
+            self.synthetic_acceptance_length is not None
+            or envs.TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN.get()
+        ):
+            raise ValueError("--full-vocab-top-k does not support synthetic acceptance")
+        if self.eagle_harness and self.speculative_exec_mode == 2:
+            raise ValueError(
+                "--full-vocab-top-k does not support synthetic harness output tokens"
             )
 
     def validate_output_cumulative_probs(self):
@@ -2614,6 +2658,9 @@ class ServerArgs:
         from tokenspeed.runtime.plugins.server_args import validate_extra_server_args
 
         validate_extra_server_args(self)
+        from tokenspeed.runtime.sampling.registry import validate_sampling_backend_name
+
+        validate_sampling_backend_name(self.sampling_backend)
         _require_choice("--numerics", self.numerics, NUMERICS_ENVELOPES)
         _require_choice(
             "--owned-attention-output",
@@ -3636,6 +3683,17 @@ class ServerArgs:
             raise ValueError("--input-logprob-chunk-tokens must be positive")
         if self.chunk_prefill_kv_size is not None and self.chunk_prefill_kv_size <= 0:
             raise ValueError("--chunk-prefill-kv-size must be positive")
+        if self.prefill_scheduling_policy is not None:
+            _require_choice(
+                "--prefill-scheduling-policy",
+                self.prefill_scheduling_policy,
+                ("fifo", "short-prefill-first"),
+            )
+            if self.enable_short_prefill_first:
+                raise ValueError(
+                    "--prefill-scheduling-policy cannot be combined with "
+                    "--enable-short-prefill-first; choose one prefill policy"
+                )
         if self.prefill_decode_interval < 0:
             raise ValueError("--prefill-decode-interval must be non-negative")
         if self.prefill_decode_interval and self.disaggregation_mode != "null":
@@ -4099,12 +4157,27 @@ class ServerArgs:
             "docs/design/scheduler.md section 1.1.",
         )
         parser.add_argument(
+            "--prefill-scheduling-policy",
+            choices=("fifo", "short-prefill-first"),
+            default=ServerArgs.prefill_scheduling_policy,
+            help="Local prefill scheduling policy: fifo preserves submission "
+            "order; short-prefill-first ranks remaining work after Device/Host "
+            "prefix reuse, including replay, with stable ties. The oldest "
+            "waiting request gains priority after eight successful bypasses; "
+            "resident chunks retain priority. Applies to fused and prefill "
+            "roles. Omitted by default to preserve the legacy selector. "
+            "Cannot be combined with --enable-short-prefill-first.",
+        )
+        parser.add_argument(
             "--enable-short-prefill-first",
             action="store_true",
             default=ServerArgs.enable_short_prefill_first,
-            help="Prefer new local prefill requests with less uncached work, with "
+            help="Legacy flag temporarily retained for backward compatibility. "
+            "Use --prefill-scheduling-policy short-prefill-first instead. "
+            "Prefer new local prefill requests with less uncached work, with "
             "oldest-request starvation protection. Off by default; resident "
-            "chunks retain priority. Applies to fused and prefill roles.",
+            "chunks retain priority. Applies to fused and prefill roles. "
+            "Cannot be combined with --prefill-scheduling-policy.",
         )
         parser.add_argument(
             "--enable-mixed-batch",
@@ -4868,9 +4941,9 @@ class ServerArgs:
             type=str,
             default=ServerArgs.moe_backend,
             help="MoE runner backend: auto, triton, gluon, flashinfer_trtllm, "
-            "flashinfer_cutlass, flashinfer_cutedsl, deep_gemm, mega_moe, "
-            "gluon_petit, or a registered plugin solution. Under --numerics "
-            "rl-bitwise the selected kernel must declare batch invariance.",
+            "flashinfer_cutlass, flashinfer_cutedsl, flashinfer_cake, deep_gemm, "
+            "mega_moe, gluon_petit, or a registered plugin solution. Under "
+            "--numerics rl-bitwise the selected kernel must declare batch invariance.",
         )
         parser.add_argument(
             "--moe-cutlass-fused-finalize",
@@ -5569,6 +5642,18 @@ class ServerArgs:
             help="Deprecated: ReplaySSM is on by default.",
         )
         parser.add_argument(
+            "--full-vocab-top-k",
+            type=int,
+            default=ServerArgs.full_vocab_top_k,
+            help="Fixed K (1..128) for opt-in binary full-vocabulary head/tail output; 0 disables it.",
+        )
+        parser.add_argument(
+            "--full-vocab-top-k-solution",
+            type=str,
+            default=ServerArgs.full_vocab_top_k_solution,
+            help="Explicit block-sum-exp solution for full-vocabulary binary scores.",
+        )
+        parser.add_argument(
             "--enable-output-logprobs",
             action="store_true",
             default=ServerArgs.enable_output_logprobs,
@@ -6212,8 +6297,8 @@ class ServerArgs:
             "refuse the flag. 'fp8_scaled' (the default): FP8 keys with one "
             "fp32 scale per 128 elements, 132 bytes per token per layer. "
             "'mxfp4': E2M1 keys with one UE8M0 scale per 32 elements, 68 "
-            "bytes, scored against MXFP4 queries on AMD CDNA4; refused under "
-            "bitwise numerics.",
+            "bytes, scored against MXFP4 queries on gfx950 and sm100-sm103; "
+            "refused under bitwise numerics.",
         )
         parser.add_argument(
             "--disable-sampling-tp-sync",
