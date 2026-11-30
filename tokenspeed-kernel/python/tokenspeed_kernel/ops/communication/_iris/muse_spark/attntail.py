@@ -760,12 +760,50 @@ def iris_fused_lamport_twoshot_muse_attntail(
     workgroups dispatch in order, so every sender is dispatched before any
     finisher spins.
 
-    region_sym_ptr / regions: this rank's [3][2][WORLD_SIZE][MAX_SHARD_ELEMENTS]
-    mailbox region and every rank's address of it, used by no other kernel.
-    sender_epochs[s] and finisher_epochs[owner][slot_row] advance once in
-    each launch that uses them. A launch uses a row slot's senders and its
-    WORLD_SIZE finishers together, so their stages stay equal without either
-    reading the other's.
+    Args:
+        input_ptr: [ROWS, WIDTH] BF16, this rank's partial attention output
+            (the all-reduce producer view). Read only.
+        region_sym_ptr: this rank's BF16 mailbox region in the symmetric
+            heap, [3, 2, WORLD_SIZE, MAX_SHARD_ELEMENTS] (stage, phase
+            reduce-scatter / all-gather, source rank, element), used by no
+            other kernel. The kernel restores the empty markers it consumes.
+        stream_ptr: [ROWS, WIDTH] FP32 hidden-state residual. Read only.
+        alpha_ptr: [WIDTH] FP32 residual coefficient.
+        beta_ptr: [WIDTH] FP32 attention coefficient; the new residual is
+            alpha * residual + beta * post_norm(attention).
+        pre_weight_ptr: [WIDTH] BF16 pre-norm weight.
+        out_stream_ptr: [ROWS, WIDTH] FP32, written in place with the new
+            residual.
+        pre_fp32_ptr: [ROWS, WIDTH] FP32, written in place with the
+            pre-normalized residual (router input).
+        pre_bf16_ptr: [ROWS, WIDTH] BF16, written in place with the same
+            values rounded to BF16 (expert input).
+        sender_epochs: [WORLD_SIZE * MAX_LOCAL_ROWS] int32 launch counters,
+            one per sender.
+        finisher_epochs: [WORLD_SIZE, MAX_LOCAL_ROWS] int32 launch counters,
+            one per (owner, slot_row). Each counter advances once in every
+            launch that uses it; a launch uses a row slot's senders and its
+            WORLD_SIZE finishers together, so their stages stay equal without
+            either reading the other's.
+        regions: tuple of WORLD_SIZE addresses of region_sym_ptr, one per
+            rank, for the peer stores.
+        ROWS: rows in this launch, a runtime value with ROWS % WORLD_SIZE
+            == 0 and ROWS <= WORLD_SIZE * MAX_LOCAL_ROWS.
+        RANK: this rank in [0, WORLD_SIZE).
+        WORLD_SIZE: ranks in the group; must be 4.
+        WIDTH: row width in elements; must equal
+            ELEMENTS_PER_THREAD * 64 * NUM_WARPS and
+            WORLD_SIZE * 128 * NUM_WARPS.
+        MAX_SHARD_ELEMENTS: elements a source slot holds, equal to
+            MAX_LOCAL_ROWS * WIDTH.
+        MAX_LOCAL_ROWS: rows a shard holds at most.
+        POST_EPS: epsilon of the post-norm of the reduced attention output.
+        PRE_EPS: epsilon of the pre-norm of the new residual.
+        PRE_WEIGHT_OFFSET: added to pre_weight before it scales the pre-norm.
+        ELEMENTS_PER_THREAD: elements of a row each thread normalizes.
+        NUM_WARPS: waves per program; also the launch's num_warps.
+        PEER_SIGNAL_STORE_CACHE: cache modifier of the stores into peers'
+            mailboxes.
     """
     gl.static_assert(WORLD_SIZE == 4)
     gl.static_assert(WIDTH == ELEMENTS_PER_THREAD * 64 * NUM_WARPS)
