@@ -804,35 +804,28 @@ class KdaAttnBackend(CapacityPrefillBackend):
         for_graph_replay: bool = False,
         **kwargs,
     ) -> None:
-        try:
-            super().refresh_decode_metadata(
-                bs,
-                actual_bs,
-                req_pool_indices,
-                seq_lens,
-                forward_mode=forward_mode,
-                block_tables=block_tables,
-                num_extends=num_extends,
-                for_graph_replay=for_graph_replay,
-                **kwargs,
+        super().refresh_decode_metadata(
+            bs,
+            actual_bs,
+            req_pool_indices,
+            seq_lens,
+            forward_mode=forward_mode,
+            block_tables=block_tables,
+            num_extends=num_extends,
+            for_graph_replay=for_graph_replay,
+            **kwargs,
+        )
+        # The refresh arms the commit exactly when it prepared a verify round
+        # over live rows: an eager or graph decode, or a mixed forward's
+        # decode rows. Each reaches its verify only after this point.
+        if self._verify_commit_ctx is not None:
+            # Left-align the round's decode rows (and any graph-bucket
+            # padding tail) from the bound execution slots so prepare,
+            # verify and commit all index _record_slots from row 0.
+            self._record_slots[:bs].copy_(
+                self._execution_slots[num_extends : num_extends + bs]
             )
-            # The refresh arms the commit exactly when it prepared a verify
-            # round over live rows: an eager or graph decode, or a mixed
-            # forward's decode rows. Each reaches its verify only after this
-            # point.
-            if self._verify_commit_ctx is not None:
-                # Left-align the round's decode rows (and any graph-bucket
-                # padding tail) from the bound execution slots so prepare,
-                # verify and commit all index _record_slots from row 0.
-                self._record_slots[:bs].copy_(
-                    self._execution_slots[num_extends : num_extends + bs]
-                )
-                self._prepare_retained_history(bs, actual_bs)
-        except BaseException:
-            # A refresh that fails after arming leaves no commit armed over a
-            # partly prepared round.
-            self._verify_commit_ctx = None
-            raise
+            self._prepare_retained_history(bs, actual_bs)
 
     def _prepare_retained_history(self, bs: int, actual_bs: int) -> None:
         """Ready every layer's retained history for this round's verify.
