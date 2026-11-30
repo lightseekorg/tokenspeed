@@ -378,17 +378,6 @@ class FlashMLABackend(PagedMLABackend):
             backend="auto",
         )
 
-    def validate_cache_group_read_range(
-        self, cache_pool: CachePool, group_id: str
-    ) -> None:
-        # The paged prefill planner flattens the router's virtual atom table,
-        # including metadata prepared before KVP's chunked history gather.
-        cache_pool.validate_int32_read_slots(
-            group_id,
-            self.kernel_page_size,
-            consumer="FlashMLA prefill",
-        )
-
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         rebinding = self.cache_pool is not None
         super()._publish_cache_pool(cache_pool)

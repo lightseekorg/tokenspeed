@@ -2509,7 +2509,7 @@ write slot fits signed int64. The bounds include the null page, physical
 field stride, kernel subpages and virtual owners. The router publishes int64
 token write slots for every group; cache recipes and PD peers share the same
 page geometry regardless of local write buffers. DSA selection and the
-FlashMLA paged prefill planner also flatten the virtual table into int32
+paged MLA prefill planners also flatten the virtual table into int32
 read indices; binding checks that limit for the group served by each leaf.
 V4.1 separately checks the 64-row SWA and global pages its readers use.
 

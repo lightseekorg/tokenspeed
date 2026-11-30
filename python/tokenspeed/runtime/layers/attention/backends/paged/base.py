@@ -610,6 +610,14 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
 class PagedMLABackend(PagedAttentionBackend):
     """An MLA leaf: extend requests lead, decode requests follow them."""
 
+    def validate_cache_group_read_range(
+        self, cache_pool: CachePool, group_id: str
+    ) -> None:
+        # Prefix chunks expand virtual pages into int32 indices before the KVP gather.
+        cache_pool.validate_int32_read_slots(
+            group_id, self.kernel_page_size, consumer="MLA prefill"
+        )
+
     def init_forward_metadata(
         self,
         bs: int,

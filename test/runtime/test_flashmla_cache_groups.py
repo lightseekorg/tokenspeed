@@ -106,9 +106,9 @@ def flashmla(monkeypatch):
     return module
 
 
-def _flashmla_spec():
+def _mla_spec(backend_name="flashmla"):
     return MLAConfig(
-        backend_name="flashmla",
+        backend_name=backend_name,
         num_attention_heads=16,
         num_kv_heads=1,
         head_dim=_LATENT_DIM,
@@ -125,7 +125,7 @@ def _flashmla_spec():
 def _make_flashmla_backend(
     flashmla, pool, speculative_num_draft_tokens: int, is_draft: bool
 ):
-    spec = _flashmla_spec()
+    spec = _mla_spec()
     config = AttnConfig(
         device=pool.arena.device,
         dtype=torch.bfloat16,
@@ -279,17 +279,8 @@ def test_flashmla_draft_consumes_staged_page_table(flashmla, device) -> None:
     assert got_row0 == staged_rows[0], (got_row0, staged_rows[0])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA metadata required")
-@pytest.mark.parametrize("degree", [1, 4])
-def test_flashmla_prefill_read_range_checks_planned_virtual_slots(flashmla, degree):
-    from test.runtime.cache_pool_test_utils import make_mla_pool_at_read_limit
-
-    from tokenspeed.runtime.layers.attention.backends.paged.router import (
-        CacheGroupRouter,
-    )
-
-    spec = _flashmla_spec()
-    config = AttnConfig(
+def _read_limit_config(spec, degree):
+    return AttnConfig(
         device="cuda",
         dtype=torch.bfloat16,
         kv_cache_dtype=torch.bfloat16,
@@ -302,6 +293,19 @@ def test_flashmla_prefill_read_range_checks_planned_virtual_slots(flashmla, degr
         kvp_group=tuple(range(degree)),
         components=(spec,),
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA metadata required")
+@pytest.mark.parametrize("degree", [1, 4])
+def test_flashmla_prefill_read_range_checks_planned_virtual_slots(flashmla, degree):
+    from test.runtime.cache_pool_test_utils import make_mla_pool_at_read_limit
+
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
+    )
+
+    spec = _mla_spec()
+    config = _read_limit_config(spec, degree)
     router = CacheGroupRouter(
         lambda gid, grain: flashmla.FlashMLABackend(
             config, spec, kernel_page_size=_KERNEL_PAGE
@@ -312,7 +316,7 @@ def test_flashmla_prefill_read_range_checks_planned_virtual_slots(flashmla, degr
         consumed_group_ids=("history",),
     )
     invalid = make_mla_pool_at_read_limit(degree, overflow=True)
-    with pytest.raises(ValueError, match="FlashMLA prefill read slots"):
+    with pytest.raises(ValueError, match="MLA prefill read slots"):
         router.set_cache_pool(invalid)
     assert router.cache_pool is None
     assert router.leaves == {}
@@ -328,7 +332,7 @@ def test_flashmla_prefill_read_range_checks_planned_virtual_slots(flashmla, degr
     pages.fill_(7)
     lengths.fill_(11)
 
-    with pytest.raises(ValueError, match="FlashMLA prefill read slots"):
+    with pytest.raises(ValueError, match="MLA prefill read slots"):
         router.set_cache_pool(invalid)
     assert router.cache_pool is valid and leaf.cache_pool is valid
     assert router.geometry is geometry and router.leaves is leaves
@@ -341,3 +345,28 @@ def test_flashmla_prefill_read_range_checks_planned_virtual_slots(flashmla, degr
     table = torch.tensor([[(1 << 31) // 64 - 1]], dtype=torch.int32)
     slots = flashmla._per_token_kv_indices(table, torch.tensor([64]), page_size=64)
     assert slots[-1].item() == torch.iinfo(torch.int32).max
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="NVIDIA MLA backends required",
+)
+@pytest.mark.parametrize("backend_name", ["mla", "trtllm_mla", "tokenspeed_mla"])
+def test_chunked_mla_read_range_checks_planned_virtual_slots(backend_name, monkeypatch):
+    from test.runtime.cache_pool_test_utils import make_mla_pool_at_read_limit
+
+    from tokenspeed.runtime.configs.model_config import AttentionArch
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    if backend_name == "tokenspeed_mla" and torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("CuTe MLA requires Blackwell")
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    degree = 1 if backend_name == "trtllm_mla" else 4
+    router = registry.create_paged_router(
+        _read_limit_config(_mla_spec(backend_name), degree), AttentionArch.MLA
+    )
+    valid = make_mla_pool_at_read_limit(degree, overflow=False)
+    router.set_cache_pool(valid)
+    with pytest.raises(ValueError, match="MLA prefill read slots"):
+        router.set_cache_pool(make_mla_pool_at_read_limit(degree, overflow=True))
+    assert router.cache_pool is valid
