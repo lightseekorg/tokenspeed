@@ -34,6 +34,7 @@ Routing precedence is top-down. The first matching rule wins:
 2. ``--model`` / ``--reasoning-parser`` — fanned out to both.
    ``--reasoning-parser`` goes to the gateway (post-gen parsing) and
    the engine (defers JSON grammars past the reasoning channel).
+   Forward ``--trust-remote-code`` to both when the last trust flag enables it.
 3. ``--host`` / ``--port`` — gateway only (user-facing)
 4. ``--chat-template`` / ``--tool-call-parser`` — gateway only
 5. ``--tp`` / ``--tensor-parallel-size`` — engine only (alias normalized)
@@ -222,7 +223,7 @@ def split_argv(argv: list[str]) -> SplitResult:
     both work.
 
     Raises:
-        ValueError: if a flag that requires a value is provided without one
+        ValueError: if a flag has an invalid value or a required value is omitted
             (e.g. ``--model`` with no path), if a timeout flag is
             non-positive, if the model is given both positionally and via
             ``--model``/``--model-path``, or if a positional arg appears
@@ -243,6 +244,7 @@ def split_argv(argv: list[str]) -> SplitResult:
     engine_flags, engine_multi_value_flags = _engine_recognized_flags()
     items = _normalize(argv, engine_flags, engine_multi_value_flags)
     result = SplitResult()
+    trust_remote_code = False
 
     for name, value in items:
         if name in _ORCH_FLAGS:
@@ -263,6 +265,13 @@ def split_argv(argv: list[str]) -> SplitResult:
                 raise ValueError(f"{name} requires a value")
             _append_arg(result.engine, name, value)
             _append_arg(result.gateway, name, value)
+            continue
+
+        if name in {"--trust-remote-code", "--no-trust-remote-code"}:
+            if value is not None:
+                raise ValueError(f"{name} does not take a value")
+            result.engine.append(name)
+            trust_remote_code = name == "--trust-remote-code"
             continue
 
         if name in _GATEWAY_USER_FACING:
@@ -289,4 +298,6 @@ def split_argv(argv: list[str]) -> SplitResult:
 
         _append_arg(result.gateway, name, value)
 
+    if trust_remote_code:
+        result.gateway.append("--trust-remote-code")
     return result
