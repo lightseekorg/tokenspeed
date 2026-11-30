@@ -1870,24 +1870,18 @@ def test_a_fold_completes_the_listed_pages_and_leaves_the_rest():
     victim's execution slot (its rows' third column; the request row in the
     first is not a record row) into the page a retraction's plan lists for
     it in that layer's group, and clears the count. A listed slot without
-    records, restored and not yet decoding, keeps its page, and so does a
-    victim that held no execution slot (-1), whose request row has records
-    of its own; no page any group lists changes otherwise. (The State groups
-    share page memory, each page id held by one group at a time, so a
-    layer's view shows another group's listed page change.)"""
+    records, restored and not yet decoding, keeps its page; no page any
+    group lists changes otherwise. (The State groups share page memory,
+    each page id held by one group at a time, so a layer's view shows
+    another group's listed page change.)"""
     harness = _Harness(draft_tokens=T, seed=1501)
     pool = harness.pool
     _seed_retained_history(harness, slot=3, length=5)
-    # Records in row 6, the request row of the victim without a slot.
-    _seed_retained_history(harness, slot=6, length=2)
     # (request row, page, execution slot): request rows past max_bs, as on a
     # decode node with extra resident slots.
     folds = {
         group_id: [(9, 2 + 2 * group, 3), (11, 3 + 2 * group, 1)]
         for group, group_id in enumerate(_STATE_GROUPS)
-    }
-    unslotted = {
-        group_id: (6, 10 + group, -1) for group, group_id in enumerate(_STATE_GROUPS)
     }
     expected, before = {}, {}
     for layer in harness.layer_ids:
@@ -1902,7 +1896,7 @@ def test_a_fold_completes_the_listed_pages_and_leaves_the_rest():
 
     harness.backend.fold_deferred_state(
         {
-            group_id: torch.tensor(rows + [unslotted[group_id]], dtype=torch.int32)
+            group_id: torch.tensor(rows, dtype=torch.int32)
             for group_id, rows in folds.items()
         },
         stream=torch.cuda.current_stream(),
@@ -1917,19 +1911,9 @@ def test_a_fold_completes_the_listed_pages_and_leaves_the_rest():
         )
         others = [page for page in range(dense.shape[0]) if page not in listed]
         torch.testing.assert_close(dense[others], before[layer][others], atol=0, rtol=0)
-    # Every layer folded from the count before one launch cleared it; the
-    # unslotted victim's row keeps its count.
+    # Every layer folded from the count before one launch cleared it.
     counts = harness.backend._replay_length
-    assert counts[[3, 1, 6]].flatten().tolist() == [0, 0, 2]
-    # A plan whose every victim held no execution slot launches nothing.
-    harness.backend.fold_deferred_state(
-        {
-            group_id: torch.tensor([row], dtype=torch.int32)
-            for group_id, row in unslotted.items()
-        },
-        stream=torch.cuda.current_stream(),
-    )
-    assert counts[6].item() == 2
+    assert counts[[3, 1]].flatten().tolist() == [0, 0]
 
 
 def test_a_fresh_execution_slot_folds_nothing_its_previous_owner_left():

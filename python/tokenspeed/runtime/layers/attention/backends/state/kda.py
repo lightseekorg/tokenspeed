@@ -472,8 +472,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         The scheduler lists a retraction victim's live block per group, the
         block its decode commits wrote in place, with the execution slot the
         victim held, whose records those are; a slot without records --
-        restored and not yet decoding -- leaves its block unchanged, and a
-        victim without an execution slot (-1) has no records and is skipped.
+        restored and not yet decoding -- leaves its block unchanged.
         Every layer reads the slots' shared counts, which one launch clears
         once every layer has folded, before this plan's forward can hand the
         slot to another request. A group the plan does not list for a victim
@@ -482,22 +481,15 @@ class KdaAttnBackend(CapacityPrefillBackend):
         """
         if self._retained_records is None or not state_folds:
             return
-        # (request slot, page, execution slot) rows; only rows that held an
-        # execution slot reach the kernels.
-        held = {
-            group_id: rows[rows[:, 2] >= 0] for group_id, rows in state_folds.items()
-        }
-        held = {group_id: rows for group_id, rows in held.items() if len(rows)}
-        if not held:
-            return
         with stream_scope(stream):
-            # Every group's rows in one upload; per group, unit-stride views
-            # of the page and slot vectors the kernels take.
-            rows = torch.cat(tuple(held.values()))
+            # Every group's (request slot, page, execution slot) rows in one
+            # upload; per group, unit-stride views of the page and slot vectors
+            # the kernels take.
+            rows = torch.cat(tuple(state_folds.values()))
             rows = rows.pin_memory().to(self.device, non_blocking=True)
             pages, slots = rows[:, 1].contiguous(), rows[:, 2].to(torch.int64)
             folds, begin = {}, 0
-            for group_id, group_rows in held.items():
+            for group_id, group_rows in state_folds.items():
                 end = begin + group_rows.shape[0]
                 folds[group_id] = (pages[begin:end], slots[begin:end])
                 begin = end
