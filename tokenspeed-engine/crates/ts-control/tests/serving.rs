@@ -631,7 +631,7 @@ impl TransferPeer for FakePeer {
         _rid: &str,
         _cached_tokens: i64,
         _bootstrap_logprob: Option<f64>,
-        _bootstrap_topk_row: Option<Vec<u8>>,
+        _bootstrap_topk_row: Option<&[u8]>,
     ) {
     }
 

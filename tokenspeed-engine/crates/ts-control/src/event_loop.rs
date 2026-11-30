@@ -3349,7 +3349,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             state.cached_tokens,
                             state.output_logprobs.first().copied(),
                             (!state.output_full_vocab_topk.is_empty())
-                                .then(|| state.output_full_vocab_topk.clone()),
+                                .then_some(state.output_full_vocab_topk.as_slice()),
                         );
                     }
                 }

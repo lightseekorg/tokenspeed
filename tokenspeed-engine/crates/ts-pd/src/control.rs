@@ -170,7 +170,7 @@ pub trait TransferPeer {
         rid: &str,
         cached_tokens: i64,
         bootstrap_logprob: Option<f64>,
-        bootstrap_topk_row: Option<Vec<u8>>,
+        bootstrap_topk_row: Option<&[u8]>,
     );
 
     /// The scheduling loop ended `rid` while its transfer may still run:

@@ -138,13 +138,17 @@ The engine's map-encoded startup registration reports `output_vocab_size` from
 the resolved target `ModelConfig`, after revision and configuration overrides.
 Adapters use that effective size for output ID and sampling validation instead
 of reloading default checkpoint metadata. Encoders and older registrations may
-omit it; consumers requiring the value must reject missing metadata explicitly.
+omit it; Python's `Frontend.engines()` exposes the optional field as an integer
+or `None`. Consumers requiring the value must reject missing metadata explicitly.
 
 Each retained row is little-endian int32 with `2 + 2*K` slots: sampled token ID,
 tail float32 bits, K head IDs, and K head float32 logprob bits. The output wire
 tail `output_full_vocab_topk` contains contiguous bytes per request. It is
 independent of JSON top-logprob lists. The client receives owned bytes alongside
-the same emitted tokens and sampled logprobs.
+the same emitted tokens and sampled logprobs. Python's `WireDriver` accumulates
+chunks and joins them once at completion. Before returning an opted-in request,
+it checks for exactly `4 * (2 + 2*K)` bytes per delivered token, including partial
+aborts; an older engine silently omitting the column is rejected.
 
 One device packing kernel gathers the tree prediction row, reads its sampled
 score, converts IDs, and writes the binary columns. It performs the configured
@@ -164,7 +168,9 @@ already delivered binary history. ID uniqueness
 uses a fixed stack array and sorting rather than pairwise comparisons.
 
 P/D status metadata carries an owned first-token row together with its sampled
-logprob. Decode includes it before its own rows. The engine does not publish to
+logprob. The commit loop borrows the unsent bytes; only the prefill peer copies
+them when storing bootstrap metadata. Decode includes the bootstrap row before
+its own rows. The engine does not publish to
 external stores: adapters own that lifecycle, including partial aborts, and must
 check that the final byte count matches the emitted token count before returning
 their response. Wire producers and consumers using this feature must be updated
