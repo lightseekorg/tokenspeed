@@ -3196,6 +3196,36 @@ chunk (the decode design with LDS-shared activations: 160 weight VGPRs leave
 no room to overlap the next chunk's weight stream), deeper weight prefetch,
 forced higher occupancy (spills), and streaming store cache policies.
 
+### gfx950 slot-sum MoE finalize
+
+`gluon_moe_finalize_add_shared_gfx950` serves `moe_finalize_add_shared` for
+token-order deferred routes (row `token * top_k + slot`, every row defined)
+on gfx950: GLM-5.3's prefill MoE output when the fused all-reduce after the
+block does not finalize it.
+
+#### Contract
+
+- BF16 route rows `[tokens * top_k, >= hidden]` with unit column stride, FP32
+  route weights `[tokens, top_k]`, an optional BF16 shared-expert output
+  `[tokens, hidden]`; `hidden % 8 == 0` up to 8192 and `top_k <= 8`.
+- `out[t] = bf16(bf16(sum_k w[t, k] * route[t * top_k + k]) + shared[t])`:
+  one FMA per route in FP32 slot order and one BF16 rounding, then the
+  shared row added in FP32 and rounded again; the portable Triton finalize's
+  bits.
+
+#### Algorithm
+
+One program a token row, four waves over 2048-column chunks of 16 bytes a
+lane. A row's route weights load first, then every route and shared chunk of
+the row, all before the first store (the stores may alias the loads as far
+as the compiler knows, so loads after a store would wait for it), with 64-bit
+per-program bases and 32-bit tile offsets. The route rows, read once, load
+with `.cg`: at prefill sizes they come from HBM (GLM-5.3, 8192 tokens: 805 MB
+of routes, 100 MB of shared rows, 100 MB out), and skipping L2 allocation
+brings the stream close to the HBM read rate where the default policy falls
+short of it. The shared rows and the stores gained nothing from `.cg` or
+streaming policies.
+
 ### gfx1250 MXFP4 experts
 
 On gfx1250, the MoE API selects Gluon kernels with FP8 or MXFP4 activations
