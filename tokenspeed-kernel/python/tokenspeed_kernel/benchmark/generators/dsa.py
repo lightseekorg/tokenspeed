@@ -1378,6 +1378,7 @@ def _owned_candidates(
         page_size=config.kv_page_size,
         solution=request.solution,
         index_k_format=config.index_k_format,
+        logits_dtype=torch.float32,
     )
     return {
         "q": q,
@@ -1419,6 +1420,7 @@ def _score_owned_candidates(
         q_scales=inputs["q_scales"],
         query_group_size=q_len_per_req,
         index_k_format=config.index_k_format,
+        logits_dtype=torch.float32,
     )
 
 
@@ -1539,6 +1541,7 @@ def prepare_dsa_decode_topk(
             slot_order=_SLOT_ORDER,
             solution=request.solution,
             index_k_format=config.index_k_format,
+            logits_dtype=torch.float32,
         )
 
     return PreparedBenchmark(

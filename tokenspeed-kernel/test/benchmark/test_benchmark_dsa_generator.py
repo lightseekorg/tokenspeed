@@ -491,6 +491,7 @@ def _decode_topk_call(dsa_ops):
         q_scales=q_scales,
         slot_order="selection",
         index_k_format="mxfp4",
+        logits_dtype=torch.float32,
     )
 
 
@@ -512,6 +513,7 @@ def _index_candidates_call(dsa_ops):
         q_scales=q_scales,
         query_group_size=6,
         index_k_format="mxfp4",
+        logits_dtype=torch.float32,
     )
 
 

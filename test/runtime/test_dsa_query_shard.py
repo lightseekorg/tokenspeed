@@ -1062,6 +1062,7 @@ def test_the_registry_allocates_the_workspace_once_and_the_draft_shares_it():
         index_head_dim=INDEX_HEAD_DIM,
         index_n_heads=2,
         index_k_format="fp8_scaled",
+        indexer_logits_dtype=torch.float32,
     )
     config = AttnConfig(
         device="cuda",

@@ -243,6 +243,32 @@ INDEX_CANDIDATE_PAGES_FEATURE = "index_candidate_pages"
 # instead.
 INDEX_CANDIDATE_SCORES_OUT_FEATURE = "index_candidate_scores_out"
 
+LOGITS_DTYPE_FEATURE = "indexer_logits_dtype"
+BF16_LOGITS_FEATURE = "bf16_logits"
+
+
+def indexer_logits_features(logits_dtype: torch.dtype) -> frozenset[str]:
+    """Precision required of an index scorer, including its head reduction."""
+    if logits_dtype == torch.bfloat16:
+        return frozenset({BF16_LOGITS_FEATURE})
+    if logits_dtype == torch.float32:
+        return frozenset()
+    raise ValueError(f"Unsupported indexer logits dtype: {logits_dtype}")
+
+
+def _logits_dtype_kwargs(
+    kernel, logits_dtype: torch.dtype, *, kernel_plan: KernelPlan | None
+) -> dict:
+    spec = (
+        kernel_plan.spec
+        if kernel_plan is not None
+        else KernelRegistry.get().get_by_name(kernel.name)
+    )
+    if LOGITS_DTYPE_FEATURE in spec.features:
+        return {"logits_dtype": logits_dtype}
+    return {}
+
+
 # Storage of an index-key plane, read off its dtype (README, "Index-K plane
 # formats"): one layout per dtype, never guessed from a row width alone.
 _INDEX_K_FP8_GROUP_SIZE = 128
@@ -419,6 +445,7 @@ def _index_k_rows_kwargs(
 
 def select_dsa_prefill_topk_for_rows(
     *,
+    logits_dtype: torch.dtype,
     index_k_format: str,
     q_dtype: torch.dtype,
     weights_dtype: torch.dtype,
@@ -441,6 +468,7 @@ def select_dsa_prefill_topk_for_rows(
     rather than in the first sharded prefill.
 
     Args:
+        logits_dtype: FP32 or BF16 head-weight reduction and score storage.
         index_k_format: The plane format the rows are packed in, one of
             ``"fp8_scaled"`` or ``"bf16"``.
         q_dtype: dtype of the indexer query the leaf will score.
@@ -469,7 +497,10 @@ def select_dsa_prefill_topk_for_rows(
         "topk": int(topk),
         **_index_k_rows_traits(index_k_format),
     }
-    required_features = {INDEX_K_WORKSPACE_ROWS_FEATURE}
+    required_features = {
+        INDEX_K_WORKSPACE_ROWS_FEATURE,
+        *indexer_logits_features(logits_dtype),
+    }
     if batch_invariant:
         required_features.add("batch_invariant")
     return select_kernel(
@@ -1417,6 +1448,7 @@ def _select_index_candidates_kernel(
     weights: torch.Tensor,
     index_k_cache: torch.Tensor,
     *,
+    logits_dtype: torch.dtype,
     page_size: int,
     solution: str | None,
     index_k_format: str | None = None,
@@ -1433,6 +1465,7 @@ def _select_index_candidates_kernel(
                 index_k_cache, _index_query_head_dim(q), index_k_format
             ),
         },
+        features=indexer_logits_features(logits_dtype),
         solution=solution,
     )
 
@@ -1453,6 +1486,7 @@ def dsa_index_candidates_accepts_pages(
     weights: torch.Tensor,
     index_k_cache: torch.Tensor,
     *,
+    logits_dtype: torch.dtype,
     page_size: int,
     solution: str | None = None,
     index_k_format: str | None = None,
@@ -1470,6 +1504,7 @@ def dsa_index_candidates_accepts_pages(
         weights,
         index_k_cache,
         page_size=page_size,
+        logits_dtype=logits_dtype,
         solution=solution,
         index_k_format=index_k_format,
     )
@@ -1484,6 +1519,7 @@ def plan_dsa_index_candidates(
     query_requests: torch.Tensor,
     causal_lens: torch.Tensor,
     *,
+    logits_dtype: torch.dtype,
     page_size: int,
     solution: str | None = None,
     columns: int | None = None,
@@ -1521,6 +1557,7 @@ def plan_dsa_index_candidates(
         weights,
         index_k_cache,
         page_size=page_size,
+        logits_dtype=logits_dtype,
         solution=solution,
         index_k_format=index_k_format,
     )
@@ -1593,6 +1630,7 @@ def dsa_index_candidates(
     query_requests: torch.Tensor,
     causal_lens: torch.Tensor,
     *,
+    logits_dtype: torch.dtype,
     page_size: int,
     topk: int,
     softmax_scale: float,
@@ -1607,6 +1645,7 @@ def dsa_index_candidates(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score a query tile against owned Index-K pages and select local candidates.
 
+    ``logits_dtype`` selects FP32 or BF16 head reduction and score storage.
     Query rows carry request IDs and global causal lengths. Page-table columns
     retain global request order; absent pages are -1. Windows are measured in
     global token positions. Returns global logical offsets and FP32 scores;
@@ -1671,6 +1710,7 @@ def dsa_index_candidates(
         weights,
         index_k_cache,
         page_size=page_size,
+        logits_dtype=logits_dtype,
         solution=solution,
         index_k_format=index_k_format,
     )
@@ -1702,6 +1742,7 @@ def dsa_index_candidates(
             initial_tokens=initial_tokens,
             local_tokens=local_tokens,
             **pages_kwargs,
+            **_logits_dtype_kwargs(kernel, logits_dtype, kernel_plan=None),
             **query_kwargs,
             **({"scores_out": scores_out} if writes_scores else {}),
             **_index_k_format_kwargs(index_k_format),
@@ -2023,6 +2064,7 @@ def dsa_decode_index_candidates(
 
 def plan_dsa_topk(
     *,
+    logits_dtype: torch.dtype,
     mode: str,
     index_heads: int,
     head_dim: int,
@@ -2046,7 +2088,7 @@ def plan_dsa_topk(
         raise ValueError(f"Unsupported DSA top-k mode: {mode}")
     if (mode == "dsa_decode_topk") != bool(q_lens):
         raise ValueError("Only decode top-k requires a nonempty q_lens domain")
-    features = {"batch_invariant"}
+    features = {"batch_invariant", *indexer_logits_features(logits_dtype)}
     if forced_initial_local:
         features.add("forced_initial_local")
     if workspace_rows:
@@ -2090,6 +2132,7 @@ def dsa_prefill_topk(
     row_starts: torch.Tensor,
     row_ends: torch.Tensor,
     *,
+    logits_dtype: torch.dtype,
     topk: int,
     softmax_scale: float,
     batch_invariant: bool,
@@ -2115,6 +2158,7 @@ def dsa_prefill_topk(
     """Compute DSA prefill top-k over packed workspace rows.
 
     Args:
+        logits_dtype: FP32 or BF16 head-weight reduction and score storage.
         q: BF16 or FP8 E4M3 indexer query with shape
             [tokens, index_heads, head_dim], or mxfp4 uint8 E2M1 codes
             [tokens, index_heads, head_dim / 2] (``MXFP4_INDEX_QUERY_FORMAT``)
@@ -2279,7 +2323,7 @@ def dsa_prefill_topk(
         )
     initial_tokens = int(initial_tokens)
     local_tokens = int(local_tokens)
-    required_features = set()
+    required_features = set(indexer_logits_features(logits_dtype))
     if initial_tokens or local_tokens:
         required_features.add("forced_initial_local")
     if batch_invariant:
@@ -2356,6 +2400,7 @@ def dsa_prefill_topk(
             **candidate_lens_cpu_kwargs,
             **index_k_rows_kwargs,
             **slot_order_kwargs,
+            **_logits_dtype_kwargs(kernel, logits_dtype, kernel_plan=kernel_plan),
             **_index_k_format_kwargs(index_k_format),
         }
         if row_starts_cpu is not None:
@@ -2437,6 +2482,7 @@ def dsa_decode_topk(
     seq_lens: torch.Tensor,
     block_table: torch.Tensor,
     *,
+    logits_dtype: torch.dtype,
     page_size: int,
     topk: int,
     softmax_scale: float,
@@ -2461,6 +2507,7 @@ def dsa_decode_topk(
     """Compute DSA decode top-k over a paged KV cache.
 
     Args:
+        logits_dtype: FP32 or BF16 head-weight reduction and score storage.
         q: BF16 or FP8 E4M3 indexer query with shape
             [tokens, index_heads, head_dim], or mxfp4 uint8 E2M1 codes
             [tokens, index_heads, head_dim / 2] (``MXFP4_INDEX_QUERY_FORMAT``)
@@ -2591,7 +2638,7 @@ def dsa_decode_topk(
         )
     initial_tokens = int(initial_tokens)
     local_tokens = int(local_tokens)
-    required_features = set()
+    required_features = set(indexer_logits_features(logits_dtype))
     if topk_layout == "logical_offsets":
         required_features.add("logical_offsets")
     if initial_tokens or local_tokens:
@@ -2658,6 +2705,7 @@ def dsa_decode_topk(
             "out": out,
             "lens_out": lens_out,
             **slot_order_kwargs,
+            **_logits_dtype_kwargs(kernel, logits_dtype, kernel_plan=kernel_plan),
             **_index_k_format_kwargs(index_k_format),
         }
         if topk_layout == "logical_offsets":
