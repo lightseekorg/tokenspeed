@@ -792,6 +792,209 @@ TEST_F(LoneRequestCompactionSuite, MovesPublishedPagesByCopyAndKeepsTheirKeys) {
               (std::vector<std::int32_t>{14, 20, 26, 32, 38, 13, 49, 50, 51, 52, 53, 54, 55, 56, 7}));
 }
 
+// With a shared L2 pool a publication beyond the write limits waits in the
+// store queue and pins nothing, and the pool's client reads a write's Device
+// blocks over RDMA, outside the device's streams: a compaction moving such a
+// page would have the plan's write name a block the plan's copy has yet to
+// fill. The layout above with one pool write of four blocks at a time: the
+// compaction waits until the queued pages are written, and no plan's write
+// names a block the plan copies into.
+TEST_F(LoneRequestCompactionSuite, WaitsForTheQueuedPoolWritesOfThePagesItMoves) {
+    config_ = MakeConfig();
+    config_.disable_l2_cache = false;
+    config_.host_allocator.total_pages = 65;
+    config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+    config_.shared_l2_config = SharedL2Config{.max_writes_in_flight = 1, .max_keys_per_write = 4};
+    config_ = WithHostPackingFromDevice(config_);
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
+    const BlockPool& pool = SchedulerTestAccess::Pool(*scheduler_);
+    // The pool holds nothing: every lookup is a miss.
+    const auto miss = [&] {
+        std::vector<SharedL2Answer> answers;
+        for (const SharedL2Lookup& lookup : scheduler_->StartSharedL2Lookups()) {
+            answers.push_back(SharedL2Answer{.request_id = lookup.request_id});
+        }
+        scheduler_->ApplySharedL2Answers(answers);
+    };
+    // The runtime's round: the last plan's writes are done, then the plan.
+    std::vector<std::uint32_t> writing;
+    const auto next_plan = [&] {
+        for (const std::uint32_t op_id : writing) {
+            ExecutionEvent done;
+            done.With(cache::SharedL2WriteDone{.op_id = op_id});
+            scheduler_->Advance(std::move(done));
+        }
+        writing.clear();
+        ExecutionPlan plan = PlanOnce();
+        for (const CacheOperation& op : ExtractCacheOpsOfKind<SharedL2Operation>(plan)) {
+            const auto* write = std::get_if<SharedL2WriteOperation>(&std::get<SharedL2Operation>(op));
+            if (write == nullptr) {
+                continue;
+            }
+            writing.push_back(write->op_id);
+            for (std::size_t i = 0; i < write->keys.size(); ++i) {
+                const auto& copies = plan.pages_to_copy.at(config_.cache_groups[write->keys[i].group_id].group_id);
+                EXPECT_TRUE(std::ranges::none_of(
+                    copies, [&](const auto& copy) { return copy.second == write->device_blocks[i]; }))
+                    << "a pool write reads block " << write->device_blocks[i] << ", which the plan's copy fills";
+            }
+        }
+        return plan;
+    };
+    // FragmentThePool's prompts, and their pages written to the pool.
+    std::vector<RequestSpec> prompts;
+    for (std::int32_t k = 0; k < 8; ++k) {
+        prompts.push_back(RequestSpec{
+            .request_id = "a" + std::to_string(k), .tokens = MakeTokens(kP, 100 + 50 * k), .max_new_tokens = 1});
+    }
+    Submit(prompts);
+    miss();
+    for (int plan = 0; plan < 4 && scheduler_->RequestTokenSize("a7") != -1; ++plan) {
+        Land(next_plan());
+    }
+    ASSERT_EQ(scheduler_->RequestTokenSize("a7"), -1);
+    for (int plan = 0; plan < 16 && (coordinator.Host().HasPendingStores() || !writing.empty()); ++plan) {
+        next_plan();
+    }
+    ASSERT_FALSE(coordinator.Host().HasPendingStores());
+    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 12);
+    std::vector<CacheBlockRef> held;
+    for (std::int32_t k = 0; k < 8; ++k) {
+        for (const CacheKey& key :
+             scheduler_->ExpandPrefixKeys(scheduler_->PrefixHashesForTokens(MakeTokens(kP + 1, 100 + 50 * k)))) {
+            if (key.group_id == 0 || k > 0) {
+                held.push_back(coordinator.GroupPrefixIndex(static_cast<std::int32_t>(key.group_id)).Find(pool, key));
+            }
+        }
+    }
+    ASSERT_EQ(held.size(), 15u);
+    Submit(RequestSpec{.request_id = "R", .tokens = MakeTokens(126, 3000), .max_new_tokens = 1});
+    miss();
+    Land(next_plan());
+    // The first chunk's sixteen published blocks: four in the one write, the
+    // rest queued.
+    const ExecutionPlan publishes = next_plan();
+    EXPECT_TRUE(FindForwardBatch(publishes)->request_ids.empty());
+    ASSERT_EQ(writing.size(), 1u);
+    ASSERT_TRUE(coordinator.Host().HasPendingStores());
+    held.erase(held.begin() + 1, held.end());
+    // The second chunk needs the compaction, which moves a published page by
+    // a copy: it runs once nothing is queued.
+    std::optional<ExecutionPlan> second;
+    for (int plan = 0; plan < 8 && !second; ++plan) {
+        ExecutionPlan next = next_plan();
+        if (FindForwardBatch(next)->request_ids.empty()) {
+            EXPECT_TRUE(next.pages_to_copy.at("full_attention").empty());
+            EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
+        } else {
+            second = std::move(next);
+        }
+    }
+    ASSERT_TRUE(second);
+    EXPECT_EQ(FindForwardBatch(*second)->request_ids, std::vector<std::string>{"R"});
+    EXPECT_EQ(FindForwardBatch(*second)->extend_prefix_lens, std::vector<std::int32_t>{64});
+    EXPECT_EQ(second->pages_to_copy.at("full_attention"),
+              (std::vector<std::pair<std::int32_t, std::int32_t>>{{44, 13}}));
+    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 1u);
+}
+
+// The same at a first admission, whose compaction moves the pages it hits:
+// a request that finishes queues its pages for the pool and pins nothing, so
+// a prompt alone in the next plan hits them on the Device before any plan
+// wrote them. The layout of FirstAdmissionCompactionMovesTheProbesTailBlock
+// without a Host tier, with one pool write that takes all the blocks a
+// request queues: X finishes on its first token, and R, X's prompt and one
+// token more, cannot be admitted until X's tail block moves (24 -> 1). The
+// compaction waits for the plan that writes X's pages where they are, and no
+// plan's write names a block the plan copies into.
+TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionWaitsForTheQueuedPoolWritesOfTheHitPages) {
+    config_ = MakeConfig();
+    config_.device_allocator.total_pages = 11;
+    config_.cache_groups[0].total_pages = 11 * 4;
+    config_.cache_groups[0].cache_blocks_per_lcm_block = 4;
+    config_.cache_groups[1].total_pages = 11;
+    config_.disable_l2_cache = false;
+    config_.host_allocator.total_pages = 65;
+    config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+    config_.shared_l2_config = SharedL2Config{.max_writes_in_flight = 1, .max_keys_per_write = 16};
+    config_ = WithHostPackingFromDevice(config_);
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
+    // The pool holds nothing: every lookup is a miss.
+    const auto miss = [&] {
+        std::vector<SharedL2Answer> answers;
+        for (const SharedL2Lookup& lookup : scheduler_->StartSharedL2Lookups()) {
+            answers.push_back(SharedL2Answer{.request_id = lookup.request_id});
+        }
+        scheduler_->ApplySharedL2Answers(answers);
+    };
+    // The runtime's round: the last plan's writes are done, then the plan.
+    std::vector<std::uint32_t> writing;
+    const auto next_plan = [&] {
+        for (const std::uint32_t op_id : writing) {
+            ExecutionEvent done;
+            done.With(cache::SharedL2WriteDone{.op_id = op_id});
+            scheduler_->Advance(std::move(done));
+        }
+        writing.clear();
+        ExecutionPlan plan = PlanOnce();
+        for (const CacheOperation& op : ExtractCacheOpsOfKind<SharedL2Operation>(plan)) {
+            const auto* write = std::get_if<SharedL2WriteOperation>(&std::get<SharedL2Operation>(op));
+            if (write == nullptr) {
+                continue;
+            }
+            writing.push_back(write->op_id);
+            for (std::size_t i = 0; i < write->keys.size(); ++i) {
+                const auto& copies = plan.pages_to_copy.at(config_.cache_groups[write->keys[i].group_id].group_id);
+                EXPECT_TRUE(std::ranges::none_of(
+                    copies, [&](const auto& copy) { return copy.second == write->device_blocks[i]; }))
+                    << "a pool write reads block " << write->device_blocks[i] << ", which the plan's copy fills";
+            }
+        }
+        return plan;
+    };
+    // LeaveATailBesideCache's prompts, and their pages written to the pool.
+    Submit(std::vector<RequestSpec>{
+        RequestSpec{.request_id = "a0", .tokens = MakeTokens(kP, 100), .max_new_tokens = 1},
+        RequestSpec{.request_id = "a1", .tokens = MakeTokens(kP, 150), .max_new_tokens = 1},
+        RequestSpec{.request_id = "b", .tokens = MakeTokens(3 * kP, 200), .max_new_tokens = 1}});
+    miss();
+    for (int plan = 0; plan < 4 && scheduler_->RequestTokenSize("b") != -1; ++plan) {
+        Land(next_plan());
+    }
+    ASSERT_EQ(scheduler_->RequestTokenSize("b"), -1);
+    for (int plan = 0; plan < 16 && (coordinator.Host().HasPendingStores() || !writing.empty()); ++plan) {
+        next_plan();
+    }
+    ASSERT_FALSE(coordinator.Host().HasPendingStores());
+    // X's five pages and its tail are queued at its finish, and no write is
+    // in flight.
+    Submit(RequestSpec{.request_id = "X", .tokens = MakeTokens(43, 20000), .max_new_tokens = 1});
+    miss();
+    Land(next_plan());
+    ASSERT_TRUE(coordinator.Host().HasPendingStores());
+    ASSERT_TRUE(writing.empty());
+    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 1);
+    Submit(RequestSpec{.request_id = "R", .tokens = MakeTokens(44, 20000), .max_new_tokens = 1});
+    miss();
+    // R's first chunk needs the compaction, which moves the tail block by a
+    // copy: the plan writes the queued pages instead, and it runs in the
+    // next.
+    const ExecutionPlan writes = next_plan();
+    EXPECT_TRUE(FindForwardBatch(writes)->request_ids.empty());
+    EXPECT_TRUE(writes.pages_to_copy.at("full_attention").empty());
+    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
+    ASSERT_EQ(writing.size(), 1u);
+    ASSERT_FALSE(coordinator.Host().HasPendingStores());
+    const ExecutionPlan moves = next_plan();
+    EXPECT_EQ(FindForwardBatch(moves)->request_ids, std::vector<std::string>{"R"});
+    EXPECT_EQ(FindForwardBatch(moves)->extend_prefix_lens, std::vector<std::int32_t>{43});
+    EXPECT_EQ(moves.pages_to_copy.at("full_attention"),
+              (std::vector<std::pair<std::int32_t, std::int32_t>>{{24, 1}, {24, 2}}));
+    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 1u);
+}
+
 // A parent is vacated only when the retry can take what stays in it. The
 // layout above with a2's and a3's history pages held as well, so the kept
 // parents offer two slots: a1's page beside the request's copy-in block
@@ -1137,12 +1340,12 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionNeverClearsTheProbesT
         ASSERT_TRUE(probe.device.tail);
         ASSERT_EQ(probe.device.tail->tail_tokens, 6);
         const std::vector<CacheBlockLocation> tail_at = index.MatchedLocations(
-            pool, probe.device.tail->group_keys[0], /*begin_blocks=*/0, probe.device.tail->per_group[0]);
+            pool, probe.device.tail->group_keys[0], /*begin_block=*/0, probe.device.tail->per_group[0]);
         ASSERT_EQ(tail_at.size(), 1u);
         EXPECT_EQ(pool.ResolveCacheBlockId(0, tail_at.front()), 50);
         const CacheKey tail_key = *index.KeyOf(pool, tail_at.front());
         const std::vector<CacheBlockLocation> hits =
-            index.MatchedLocations(pool, (*probe.group_keys)[0], /*begin_blocks=*/0, probe.device.per_group[0]);
+            index.MatchedLocations(pool, (*probe.group_keys)[0], /*begin_block=*/0, probe.device.per_group[0]);
         std::vector<std::int32_t> hit_pages;
         for (const CacheBlockLocation hit : hits) {
             hit_pages.push_back(pool.ResolveCacheBlockId(0, hit));
@@ -1244,7 +1447,7 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionMovesTheProbesTailBlo
         ASSERT_EQ(probe.device.num_common_tokens, 43);
         ASSERT_TRUE(probe.device.tail);
         const std::vector<CacheBlockLocation> tail_at = index.MatchedLocations(
-            pool, probe.device.tail->group_keys[0], /*begin_blocks=*/0, probe.device.tail->per_group[0]);
+            pool, probe.device.tail->group_keys[0], /*begin_block=*/0, probe.device.tail->per_group[0]);
         ASSERT_EQ(tail_at.size(), 1u);
         ASSERT_EQ(pool.ResolveCacheBlockId(0, tail_at.front()), 24);
         const CacheKey tail_key = *index.KeyOf(pool, tail_at.front());
@@ -1355,9 +1558,9 @@ TEST_F(LoneRequestCompactionSuite, MovesOneProbeTailBlockPerCompaction) {
     for (std::uint32_t group = 0; group < 2; ++group) {
         const PrefixCacheIndex& index = coordinator.GroupPrefixIndex(static_cast<std::int32_t>(group));
         std::vector<CacheBlockLocation> reached =
-            index.MatchedLocations(pool, (*probe.group_keys)[group], /*begin_blocks=*/0, probe.device.per_group[group]);
+            index.MatchedLocations(pool, (*probe.group_keys)[group], /*begin_block=*/0, probe.device.per_group[group]);
         const std::vector<CacheBlockLocation> tail_at = index.MatchedLocations(
-            pool, probe.device.tail->group_keys[group], /*begin_blocks=*/0, probe.device.tail->per_group[group]);
+            pool, probe.device.tail->group_keys[group], /*begin_block=*/0, probe.device.tail->per_group[group]);
         reached.insert(reached.end(), tail_at.begin(), tail_at.end());
         if (group == 0) {
             ASSERT_EQ(tail_at.size(), 2u);
@@ -1633,7 +1836,7 @@ TEST(LoneRequestCopyInCompactionTest, RePlacesAHeldCopyInBlockWithoutZeroingIt) 
         std::vector<CacheGroupSpec>{
             CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kP},
             CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0}},
-        kP, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+        kP, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     LoneRequestAdmission lone{coordinator};
     const auto page_hashes = [](const std::vector<std::int32_t>& tokens, std::int32_t pages) {
@@ -1653,7 +1856,7 @@ TEST(LoneRequestCopyInCompactionTest, RePlacesAHeldCopyInBlockWithoutZeroingIt) 
             << k;
         const std::vector<std::string> hashes = page_hashes(MakeTokens(32, 1000 + 100 * k), 4);
         coordinator.CacheFullBlocks(freed.back(), std::span<const std::string>(hashes).first(k < 2 ? 3 : 1),
-                                    CacheCoordinatorTestAccess::NextAccessEpoch(coordinator), /*first_slot=*/0,
+                                    CacheCoordinatorTestAccess::NextAccessEpoch(coordinator), /*first_prefix_page=*/0,
                                     CacheBoundaryKind::kChunk);
     }
     for (std::vector<BlockTable>& tables : freed) {
@@ -1677,7 +1880,7 @@ TEST(LoneRequestCopyInCompactionTest, RePlacesAHeldCopyInBlockWithoutZeroingIt) 
     ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
     const std::vector<std::string> hashes = page_hashes(prompt, 15);
     coordinator.CacheFullBlocks(r, std::span<const std::string>(hashes).first(8), admitted->access_epoch,
-                                /*first_slot=*/0, CacheBoundaryKind::kChunk);
+                                /*first_prefix_page=*/0, CacheBoundaryKind::kChunk);
     const CacheBlockRef held_state_input = r[1].Blocks()[0];
 
     const TailPublication tail{
@@ -1751,7 +1954,7 @@ TEST(LoneRequestWindowCompactionTest, VacatesAParentBesideAnExpiredBlockTheRetry
                            .cache_blocks_per_lcm_block = 2,
                            .block_granularity = kP},
             CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0}},
-        kP, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+        kP, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     LoneRequestAdmission lone{coordinator};
     std::vector<BlockTable> g(2);
@@ -1827,7 +2030,7 @@ TEST(LoneRequestBucketCompactionTest, ZeroesOnlyThePageADisplacedBlockEndsOn) {
                            .block_granularity = kP,
                            .shard_count = 4},
             CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kP}},
-        kP, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+        kP, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     LoneRequestAdmission lone{coordinator};
     std::vector<BlockTable> r(2);
@@ -1896,7 +2099,7 @@ TEST(LoneRequestBucketCompactionTest, VacatesAParentOfFreeBlocksFirstAmongEquall
                            .block_granularity = kP,
                            .shard_count = 2},
             CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kP}},
-        kP, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+        kP, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     LoneRequestAdmission lone{coordinator};
     const auto admit = [&](std::vector<BlockTable>& tables, std::int32_t first, std::int32_t second,
@@ -1971,7 +2174,7 @@ TEST(LoneRequestBucketCompactionTest, ReplacesADisplacedBlockInItsOwnParentFirst
                            .block_granularity = kP,
                            .shard_count = 2},
             CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kP}},
-        kP, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+        kP, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     LoneRequestAdmission lone{coordinator};
     std::vector<BlockTable> r(2);

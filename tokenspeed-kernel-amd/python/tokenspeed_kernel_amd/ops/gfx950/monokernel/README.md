@@ -123,6 +123,10 @@ A `Plan` lists the stages in execution order and the mailbox regions.
 - **The key.** `Plan.key` is the plan's canonical JSON. It is a `str`, so
   Triton can hash and serialize it as a compile-time argument. It also
   carries the `Plan` object for the compile-time helpers.
+- **Model dimensions.** `Plan.dims` (optional) holds a model's dimensions
+  as a frozen dataclass, part of the key. Stages read them at compile time
+  (`schedule.dims(plan)`), so one stage source serves every geometry of a
+  model and each geometry compiles its own launches.
 - **Placement.** A stage module's `stages(bases, ...)` takes the base of each
   stage from a table that the layer gives. `placement(bases, names)` checks
   that the table names exactly those stages, in that order.
@@ -257,8 +261,8 @@ flight.
   starts share an LDS bank conflict (2.7 times slower at 4 rows).
 - **Quantization.** `quantize_mxfp4` follows TokenSpeed's activation
   quantizer (Quark's "even" scale rule) on values rounded to BF16.
-- **Puts.** `put_mxfp4_rows`, `put_mxfp4`, `put_bf16_rows`, and `put_bf16`
-  publish values. The row versions do not publish the padding rows past the
+- **Puts.** `put_mxfp4_rows`, `put_bf16_rows`, and `put_bf16` publish
+  values. The row versions do not publish the padding rows past the
   launch's rows. `pack_bf16_pairs` and `bf16_half` pack and unpack BF16
   pairs.
 

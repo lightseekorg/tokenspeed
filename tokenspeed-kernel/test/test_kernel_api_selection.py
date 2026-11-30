@@ -85,6 +85,7 @@ import tokenspeed_kernel.ops.gemm.flashinfer as _gemm_flashinfer
 import tokenspeed_kernel.ops.gemm.gluon as _gemm_gluon
 import tokenspeed_kernel.ops.gemm.triton as _gemm_triton
 import tokenspeed_kernel.ops.gemm.trtllm as _gemm_trtllm
+import tokenspeed_kernel.ops.model.kimi_k3.gluon as _model_kimi_k3_gluon
 import tokenspeed_kernel.ops.moe as _moe_pkg
 import tokenspeed_kernel.ops.moe.cuda as _moe_cuda
 import tokenspeed_kernel.ops.moe.deep_ep as _moe_deep_ep
@@ -120,6 +121,10 @@ from tokenspeed_kernel.ops.attention.rmha import triton as _attention_triton_rel
 from tokenspeed_kernel.ops.gemm import bmm as kernel_bmm
 from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32 as kernel_dsv4_linear_fp32
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
+from tokenspeed_kernel.ops.model.kimi_k3 import (
+    KimiK3MoeTailShape,
+    kimi_k3_moe_tail_expert_layout,
+)
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
@@ -210,6 +215,7 @@ _RELOAD_MODULES = [
     _moe_deep_ep,
     _moe_flashinfer,
     _moe_gluon,
+    _model_kimi_k3_gluon,
     _moe_marlin,
     _moe_native,
     _moe_triton,
@@ -316,7 +322,9 @@ def test_residual_family_exports_and_modes():
         "pad_gated_residual_projection_weight",
         "post_norm_residual_pre_norm",
         "post_norm_residual_pre_norm_bf16",
+        "post_norm_residual_pre_norm_bf16_fp8",
         "residual_gate_coefficients",
+        "set_gated_residual_workspace_region",
         "try_mhc_shifted_post_pre_norm",
         "try_mhc_shifted_post_pre_norm_quantize_fp8",
     }
@@ -585,6 +593,7 @@ def _mm_mxfp8(m: int) -> torch.Tensor:
             None,
             "trtllm_cutedsl_mm_fp8_blockscale_large_m",
         ),
+        (512, "k_major_scales", torch.bfloat16, None, "flashinfer_mm_fp8_blockscale"),
         (33, "contiguous", torch.float16, None, "flashinfer_mm_fp8_blockscale"),
         (17, "contiguous", torch.float16, None, "triton_mm_fp8_blockscale"),
         (16, "a_rows", torch.bfloat16, None, "torch_mm_fp8_blockscale"),
@@ -640,6 +649,10 @@ def test_blackwell_block_fp8_auto_boundary(
         b = b[::2]
     if layout == "out_rows":
         out = out[::2]
+    # Callers quantize into the layout the kernel reads: MN-major for CuTe-DSL.
+    a_scales = torch.empty((m, 2), dtype=torch.float32)
+    if expected.startswith("trtllm_cutedsl"):
+        a_scales = torch.empty((2, m), dtype=torch.float32).t()
     active_case, calls = selected_kernel_spy
     active_case["case"] = _case(
         _is_blackwell_plus,
@@ -655,7 +668,7 @@ def test_blackwell_block_fp8_auto_boundary(
         kernel_mm(
             a,
             b,
-            A_scales=torch.empty((m, 2), dtype=torch.float32),
+            A_scales=a_scales,
             B_scales=torch.empty((1, 2), dtype=torch.float32),
             out_dtype=out_dtype,
             out=out,
@@ -1614,14 +1627,17 @@ def _attention_prefill(solution: str | None = None) -> object:
 
 
 def _attention_extend(
-    solution: str | None = None, dtype: torch.dtype = torch.bfloat16
+    solution: str | None = None,
+    dtype: torch.dtype = torch.bfloat16,
+    head_dim: int = 64,
+    page: int = 64,
 ) -> object:
-    q = torch.empty((4, 16, 64), dtype=dtype)
+    q = torch.empty((4, 16, head_dim), dtype=dtype)
     cu_seqlens_q = torch.tensor([0, 2, 4], dtype=torch.int32)
     cu_seqlens_kv = torch.tensor([0, 64, 192], dtype=torch.int32)
-    k_cache = torch.empty((8, 64, 8, 64), dtype=dtype)
-    v_cache = torch.empty((8, 64, 8, 64), dtype=dtype)
-    page_table = torch.empty((2, 4), dtype=torch.int32)
+    k_cache = torch.empty((8 * 64 // page, page, 8, head_dim), dtype=dtype)
+    v_cache = torch.empty((8 * 64 // page, page, 8, head_dim), dtype=dtype)
+    page_table = torch.empty((2, 4 * 64 // page), dtype=torch.int32)
     cache_seqlens = torch.tensor([64, 128], dtype=torch.int32)
     return _attention_mha_pkg.mha_extend_with_kvcache(
         q,
@@ -4179,6 +4195,7 @@ def test_qsa_indexer_selects_gluon_on_gfx950(
         for name in (
             "gluon_qsa_block_scores_gfx950",
             "gluon_qsa_block_topk_select_gfx950",
+            "gluon_qsa_block_topk_stream_gfx950",
         )
     ]
     if None in gluon_specs:
@@ -4216,11 +4233,10 @@ def test_qsa_indexer_selects_gluon_on_gfx950(
         return scores, topk, stream
 
     assert all(spec.priority == Priority.SPECIALIZED for spec in gluon_specs)
-    # Streaming top-k has only the portable implementation.
     assert select(mi350_platform) == (
         "gluon_qsa_block_scores_gfx950",
         "gluon_qsa_block_topk_select_gfx950",
-        "triton_qsa_block_topk_stream",
+        "gluon_qsa_block_topk_stream_gfx950",
     )
     assert select(mi450_platform) == (
         "triton_qsa_block_scores",
@@ -4310,18 +4326,28 @@ def test_triton_mxfp4_supports_input_activation_dtype(
 
 
 @pytest.mark.parametrize(
-    "ep_size,ispp,solution,kernel_name,preprocessor",
+    "ep_size,ispp,solution,expert_layout,kernel_name,preprocessor",
     [
         (
             1,
             384,
             None,
+            None,
             "gluon_mxfp4_a8w4_situ_precomputed_moe_apply",
             "gluon_mxfp4_gfx950_moe_weights",
         ),
         (
+            1,
+            384,
+            None,
+            "n16",
+            "gluon_mxfp4_a8w4_situ_precomputed_n16_moe_apply",
+            "gluon_mxfp4_gfx950_n16_moe_weights",
+        ),
+        (
             8,
             3072,
+            None,
             None,
             "gluon_mxfp4_a8w4_situ_ep_precomputed_moe_apply",
             "gluon_mxfp4_gfx950_a8w4_situ_ep_weights",
@@ -4330,6 +4356,7 @@ def test_triton_mxfp4_supports_input_activation_dtype(
             8,
             3072,
             "gluon",
+            None,
             "gluon_mxfp4_a8w4_situ_ep_precomputed_moe_apply",
             "gluon_mxfp4_gfx950_a8w4_situ_ep_weights",
         ),
@@ -4340,6 +4367,7 @@ def test_kimi3_mxfp4_situ_selection_on_cdna4(
     ep_size: int,
     ispp: int,
     solution: str | None,
+    expert_layout: str | None,
     kernel_name: str,
     preprocessor: str,
 ) -> None:
@@ -4358,6 +4386,7 @@ def test_kimi3_mxfp4_situ_selection_on_cdna4(
             ep_size=ep_size,
             ispp=ispp,
             internal_activation_dtype="input",
+            expert_layout=expert_layout,
             solution=solution,
             hidden=None,
             swiglu_form=None,
@@ -4374,7 +4403,7 @@ def test_kimi3_mxfp4_situ_selection_on_cdna4(
     _assert_moe_plan(plan, apply=kernel_name, preprocessor=preprocessor)
     assert plan["activation"] == "situ"
     assert plan["support_routing"] is False
-    # Only the TP apply reads the fused router's expert sort, at the decode
+    # Only the TP applies read the fused router's expert sort, at the decode
     # widths it sorts itself.
     if ep_size == 1:
         assert plan["sorted_route_rows"] == frozenset(range(8, 193))
@@ -4382,6 +4411,102 @@ def test_kimi3_mxfp4_situ_selection_on_cdna4(
     else:
         assert plan["sorted_route_rows"] == frozenset()
         assert plan["sorted_route_block_size"] is None
+
+
+def test_kimi3_mxfp4_situ_n16_needs_a_kernel_that_reads_it(
+    mi350_platform: PlatformInfo,
+) -> None:
+    # The EP8 apply declares no bank layout: an N16 request there fails when
+    # the plan is built, never during a request.
+    if (
+        KernelRegistry.get().get_by_name(
+            "gluon_mxfp4_a8w4_situ_ep_precomputed_moe_apply"
+        )
+        is None
+    ):
+        pytest.skip("the gfx950 EP8 apply is unavailable")
+    real_platform = Platform.get()
+    try:
+        Platform.override(mi350_platform)
+        KernelRegistry.get().clear_cache()
+        with pytest.raises(ValueError, match="'n16' expert layout"):
+            kernel_moe_plan(
+                "mxfp4",
+                input_dtype=torch.bfloat16,
+                activation="situ",
+                routing_mode="precomputed_topk",
+                ep_size=8,
+                ispp=3072,
+                internal_activation_dtype="fp8",
+                expert_layout="n16",
+                solution=None,
+                hidden=None,
+                swiglu_form=None,
+                activation_clamped=False,
+                expert_id_repeats=False,
+                fast_math=True,
+                combine_order="rank",
+                features=frozenset(),
+            )
+    finally:
+        Platform.override(real_platform)
+        KernelRegistry.get().clear_cache()
+
+
+# Kimi-K3.1 at TP8, one request's 8-row speculative verify.
+_KIMI_K3_MOE_TAIL = KimiK3MoeTailShape(
+    rows=8,
+    hidden_size=7168,
+    tp_size=8,
+    num_heads=96,
+    head_dim=128,
+    num_experts=896,
+    top_k=16,
+    latent_size=3584,
+    intermediate_size=3072,
+    shared_intermediate_size=6144,
+    weight_dtype="mxfp4",
+    num_expert_groups=1,
+    topk_groups=1,
+    scoring_func="sigmoid",
+    routed_scaling_factor=1.0,
+    renormalize=True,
+    situ_beta=4.0,
+    situ_linear_beta=25.0,
+)
+
+
+@pytest.mark.parametrize(
+    "platform_fixture,change,layout",
+    [
+        ("mi350_platform", {}, "n16"),
+        ("mi350_platform", {"rows": 9}, None),
+        ("mi350_platform", {"tp_size": 4}, None),
+        ("mi350_platform", {"weight_dtype": "unquant"}, None),
+        ("h100_platform", {}, None),
+    ],
+)
+def test_kimi_k3_moe_tail_serves_only_its_sizes_on_gfx950(
+    platform_fixture: str,
+    change: dict,
+    layout: str | None,
+    request: pytest.FixtureRequest,
+) -> None:
+    registry = KernelRegistry.get()
+    if (
+        layout is not None
+        and registry.get_by_name("gluon_kimi_k3_moe_tail_gfx950") is None
+    ):
+        pytest.skip("the gfx950 MoE tail is unavailable")
+    real_platform = Platform.get()
+    try:
+        Platform.override(request.getfixturevalue(platform_fixture))
+        registry.clear_cache()
+        shape = replace(_KIMI_K3_MOE_TAIL, **change)
+        assert kimi_k3_moe_tail_expert_layout(shape) == layout
+    finally:
+        Platform.override(real_platform)
+        registry.clear_cache()
 
 
 @pytest.mark.parametrize(
@@ -6075,6 +6200,29 @@ _CASES = [
         "gluon_mha_extend_gfx950",
         _attention_extend,
     ),
+    # Head dim 256 (Qwen3.8 full attention) takes the Gluon extend on BF16
+    # and FP8 caches; a 16-token page has no Gluon extend and stays on Triton.
+    *(
+        _case(
+            _is_cdna4,
+            "cdna4",
+            "attention",
+            "mha_extend_with_kvcache",
+            "gluon_mha_extend_gfx950",
+            partial(_attention_extend, dtype=dtype, head_dim=256),
+            id_suffix=f"hd256-{name}",
+        )
+        for name, dtype in (("bf16", torch.bfloat16), ("fp8", torch.float8_e4m3fn))
+    ),
+    _case(
+        _is_cdna4,
+        "cdna4",
+        "attention",
+        "mha_extend_with_kvcache",
+        "triton_mha_extend_with_kvcache",
+        partial(_attention_extend, head_dim=256, page=16),
+        id_suffix="hd256-page16",
+    ),
     _case(
         _is_cdna4,
         "cdna4",
@@ -7506,6 +7654,68 @@ def test_b200_fp8_swiglu_selects_trtllm_routed_moe(
         KernelRegistry._instance = real_registry
 
 
+@pytest.mark.parametrize(
+    ("activation", "routing_mode", "trtllm_kernel"),
+    [
+        ("silu", None, "flashinfer_trtllm_fp8_moe_apply"),
+        ("swiglu", "precomputed_topk", "flashinfer_trtllm_fp8_routed_moe_apply"),
+    ],
+)
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("platform_fixture", ["h100_platform", "b200_platform"])
+def test_fp8_block_moe_selects_a_kernel_that_runs_the_input(
+    request: pytest.FixtureRequest,
+    platform_fixture: str,
+    input_dtype: torch.dtype,
+    activation: str,
+    routing_mode: str | None,
+    trtllm_kernel: str,
+) -> None:
+    if not Platform.get().is_nvidia:
+        pytest.skip("FlashInfer MoE kernels are registered only on NVIDIA")
+
+    # CUTLASS block-scaled FP8 runs on SM90 only; the TRT-LLM quantizer reads BF16 only.
+    if platform_fixture == "h100_platform":
+        expected = "flashinfer_cutlass_fp8_moe_apply"
+    else:
+        expected = trtllm_kernel if input_dtype == torch.bfloat16 else None
+
+    real_platform = Platform.get()
+    real_registry = KernelRegistry.get()
+    try:
+        Platform.override(request.getfixturevalue(platform_fixture))
+        KernelRegistry.reset()
+        importlib.reload(_moe_flashinfer)
+
+        routing = {} if routing_mode is None else {"routing_mode": routing_mode}
+        select = partial(
+            kernel_moe_plan,
+            "fp8",
+            input_dtype=input_dtype,
+            activation=activation,
+            ep_size=4,
+            ispp=2048,
+            fp8_scale_block_shape=(128, 128),
+            internal_activation_dtype="input",
+            hidden=None,
+            swiglu_form="standard" if activation == "swiglu" else None,
+            activation_clamped=False,
+            expert_id_repeats=False,
+            fast_math=True,
+            combine_order="rank",
+            features=frozenset(),
+            **routing,
+        )
+        if expected is None:
+            with pytest.raises(kernel_NoKernelFoundError):
+                select()
+        else:
+            assert select()["apply_kernel_name"] == expected
+    finally:
+        Platform.override(real_platform)
+        KernelRegistry._instance = real_registry
+
+
 def test_cutlass_fp8_weights_attach_swiglu_tensors() -> None:
     if not Platform.get().is_nvidia:
         pytest.skip("FlashInfer cutlass MoE is registered only on NVIDIA")
@@ -8103,6 +8313,32 @@ def test_mha_plan_keeps_b300_prefill_prewrite(b300_platform):
         for solution in (None, "fa4"):
             plan = _attention_mha_pkg.mha_plan(torch.bfloat16, 64, solution=solution)
             assert plan["extend_mode"] == "prewrite"
+    finally:
+        Platform.override(host_platform)
+        registry.clear_cache()
+
+
+@pytest.mark.parametrize(
+    "arch_version,mixed_decode",
+    [
+        (ArchVersion(9, 5), False),
+        (ArchVersion(12, 0), True),
+        (ArchVersion(12, 5), False),
+    ],
+)
+def test_mha_plan_runs_mixed_batch_decode_rows_where_a_kernel_asks(
+    mi350_platform, arch_version, mixed_decode
+):
+    host_platform = Platform.get()
+    registry = KernelRegistry.get()
+    try:
+        Platform.override(replace(mi350_platform, arch_version=arch_version))
+        registry.clear_cache()
+        for solution in (None, "triton"):
+            plan = _attention_mha_pkg.mha_plan(torch.bfloat16, 64, solution=solution)
+            assert plan["mixed_decode"] == mixed_decode
+        plan = _attention_mha_pkg.mha_plan(torch.bfloat16, 64, solution="gluon")
+        assert not plan["mixed_decode"]
     finally:
         Platform.override(host_platform)
         registry.clear_cache()

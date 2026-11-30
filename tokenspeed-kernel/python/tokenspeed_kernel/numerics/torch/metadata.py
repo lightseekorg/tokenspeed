@@ -89,6 +89,7 @@ def torch_prepare_decode_tables(
     actual_bs: int,
     tokens_per_req: int,
     ratios: tuple[int, ...],
+    atom_pages_per_block: tuple[int, ...],
     pages: tuple[int, ...],
     page_sizes: tuple[int, ...],
     targets: tuple[tuple[torch.Tensor, torch.Tensor, int] | None, ...],
@@ -99,22 +100,21 @@ def torch_prepare_decode_tables(
         return
     steps = torch.arange(tokens_per_req, device=tables.device)
     positions = (lengths.to(torch.int64)[:, None] - tokens_per_req + steps).clamp_min(0)
-    requests = torch.arange(bs, device=tables.device)[:, None]
     for g, source in enumerate(sources):
         dst = tables[g, :bs]
         if actual_bs:
             num_blocks = min(source.shape[1], -(-pages[g] // ratios[g]))
-            live = source[:actual_bs, :num_blocks].clamp_min(0)
-            if ratios[g] != 1:
-                offsets = torch.arange(ratios[g], dtype=live.dtype, device=live.device)
-                live = (live.unsqueeze(-1) * ratios[g] + offsets).reshape(actual_bs, -1)
-                live = torch.where(live >= ratios[g], live, torch.zeros_like(live))
+            blocks = source[:actual_bs, :num_blocks].to(torch.int64).unsqueeze(-1)
+            offsets = torch.arange(ratios[g], device=blocks.device)
+            live = torch.where(
+                blocks > 0, blocks * atom_pages_per_block[g] + offsets, 0
+            ).reshape(actual_bs, -1)
             num_pages = min(live.shape[1], pages[g])
             dst[:actual_bs, :num_pages].copy_(live[:, :num_pages])
             dst[:actual_bs, num_pages:].zero_()
         dst[actual_bs:].zero_()
         page_index = positions // page_sizes[g]
-        page = dst[requests, page_index.clamp_max(dst.shape[1] - 1)].to(torch.int64)
+        page = dst.gather(1, page_index.clamp_max(dst.shape[1] - 1)).to(torch.int64)
         slots = page * page_sizes[g] + positions % page_sizes[g]
         slots = torch.where((page_index >= dst.shape[1]) | (page <= 0), 0, slots)
         locations[g, : bs * tokens_per_req].copy_(slots.flatten())

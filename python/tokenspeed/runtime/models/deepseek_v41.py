@@ -178,7 +178,10 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
-from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
+from tokenspeed.runtime.model_loader.weight_utils import (
+    bind_checkpoint_dir,
+    default_weight_loader,
+)
 from tokenspeed.runtime.models.base import BaseCausalLM
 from tokenspeed.runtime.models.deepseek_v41_engram import (
     DeepseekV41Engram,
@@ -3267,8 +3270,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             resolve_engram_host_alloc(host_layout),
         )
 
-    def bind_checkpoint_dir(self, checkpoint_dir: str) -> None:
-        self._checkpoint_dir = checkpoint_dir
+    bind_checkpoint_dir = bind_checkpoint_dir
 
     def checkpoint_weight_name_filter(self, name: str) -> bool:
         if self.encoder_only:
@@ -3683,8 +3685,9 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         checkpoint_dir = self._checkpoint_dir
         if checkpoint_dir is None:
             return
-        from safetensors import safe_open
         from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
+
+        from tokenspeed.runtime.model_loader.weight_utils import open_safetensors_slice
 
         index_path = os.path.join(checkpoint_dir, SAFE_WEIGHTS_INDEX_NAME)
         if not os.path.isfile(index_path):
@@ -3695,6 +3698,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         with open(index_path) as handle:
             weight_map = json.load(handle)["weight_map"]
         targets = self._checkpoint_targets()
+        remote_file_cache: dict[str, object] = {}
         for raw in pending:
             mapped = None
             for key in (raw, "model." + raw, raw.removeprefix("model.")):
@@ -3708,10 +3712,14 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                 )
             param_name, _ = targets[raw]
             embed = self.get_submodule(param_name.rsplit(".", 1)[0])
-            shard = os.path.join(checkpoint_dir, weight_map[mapped])
             field = param_name.rsplit(".", 1)[1]
-            with safe_open(shard, framework="pt", device="cpu") as handle:
-                embed.load_sharded(field, handle.get_slice(mapped), 65536)
+            with open_safetensors_slice(
+                checkpoint_dir,
+                weight_map[mapped],
+                mapped,
+                remote_file_cache=remote_file_cache,
+            ) as tensor_slice:
+                embed.load_sharded(field, tensor_slice, 65536)
             loaded.add(raw)
         if torch.distributed.is_initialized():
             torch.distributed.barrier()

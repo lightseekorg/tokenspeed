@@ -272,6 +272,9 @@ class TestFinishTailHitCopyCudaTest:
         page_count = arena.plan.group("kv").page_count
         scheduler = ts.Scheduler(
             make_config(
+                prefix_cache_evict_policy="lru",
+                prefix_cache_gds_prefill_cost=None,
+                prefix_cache_gds_disk_block_costs=(),
                 num_device_pages=page_count,
                 max_scheduled_tokens=256,
                 max_batch_size=4,
@@ -287,6 +290,8 @@ class TestFinishTailHitCopyCudaTest:
                 host_write_policy="write_through",
                 prefill_decode_interval=0,
                 prefill_decode_min_interval=0,
+                max_consecutive_prefill_rounds=0,
+                prefill_interval_min_decoding=0,
                 storage_config=None,
                 cache_groups=[
                     ts.CacheGroupConfig(
@@ -296,6 +301,8 @@ class TestFinishTailHitCopyCudaTest:
                         attn_kind=ts.AttnKind.Full,
                     )
                 ],
+                num_disk_pages=0,
+                disk_config=None,
             )
         )
 
@@ -471,6 +478,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             kvp_rank=0,
             nprocs_per_node=1,
             world_cpu_group=None,
+            block_alignment=1,
         )
         # A model executor without a model (none is loaded here): the fields
         # its page copy and page zeroing read, and no drafter for the handle
@@ -490,6 +498,9 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         handle.bind_forward_thread()
         try:
             scheduler_config = make_config(
+                prefix_cache_evict_policy="lru",
+                prefix_cache_gds_prefill_cost=None,
+                prefix_cache_gds_disk_block_costs=(),
                 num_device_pages=scheduler_cache_geometry_from_pool(
                     pool
                 ).num_device_pages,
@@ -508,7 +519,11 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
                 host_write_policy="write_back",
                 prefill_decode_interval=0,
                 prefill_decode_min_interval=0,
+                max_consecutive_prefill_rounds=0,
+                prefill_interval_min_decoding=0,
                 cache_groups=pool_to_cache_groups(pool),
+                num_disk_pages=0,
+                disk_config=None,
             )
             scheduler = ts.Scheduler(scheduler_config)
 
@@ -792,6 +807,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             kvp_rank=0,
             nprocs_per_node=1,
             world_cpu_group=None,
+            block_alignment=1,
         )
         # A model executor without a model, as above; the plans here copy and
         # zero no page.
@@ -1008,6 +1024,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             kvp_rank=0,
             nprocs_per_node=1,
             world_cpu_group=None,
+            block_alignment=1,
         )
         # A model executor without a model, as above.
         model_executor = ModelExecutor.__new__(ModelExecutor)

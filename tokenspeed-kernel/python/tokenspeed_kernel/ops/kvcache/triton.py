@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from collections.abc import Sequence
@@ -47,7 +48,12 @@ from tokenspeed_kernel.platform import current_platform, pdl_enabled
 _PER_LAYER_GRID_CAP = int(os.environ.get("TOKENSPEED_KV_GRID_CAP", "64"))
 _ALL_LAYER_GRID_CAP = int(os.environ.get("TOKENSPEED_KV_ALL_LAYER_GRID_CAP", "32"))
 _HOST_CACHE_GRID_CAP = int(os.environ.get("TOKENSPEED_HOST_CACHE_GRID_CAP", "64"))
+_NPU_HOST_CACHE_GRID_CAP = int(
+    os.environ.get("TOKENSPEED_NPU_HOST_CACHE_GRID_CAP", "32")
+)
 HOST_CACHE_TRANSFER_CHUNK_BYTES = 4096
+STAGED_TRANSFER_WORD_CHUNK_BYTES = 16384
+STAGED_TRANSFER_BYTE_CHUNK_BYTES = 4096
 
 
 logger = logging.getLogger(__name__)
@@ -65,6 +71,7 @@ __all__ = [
     "compact_window_rows",
     "copy_page_fields",
     "copy_state_rows",
+    "copy_state_rows_compact",
     "dequant_gather_kv_mxfp8",
     "fused_fp8_set_kv_buffer",
     "get_mla_kv_buffer_triton",
@@ -77,6 +84,7 @@ __all__ = [
     "store_kv_cache",
     "store_sf_interleaved",
     "store_state_rows",
+    "stage_cache_blocks",
     "transfer_cache_blocks",
     "wait_layer_ready",
     "transfer_kv_all_layer",
@@ -243,7 +251,10 @@ def _signal_layer_ready(count_ptr, flag_ptr, nprogs):
     _arrive_and_signal_layer(count_ptr, flag_ptr, nprogs - 1)
 
 
-@triton.jit
+# A transfer's geometry rows and their offset follow the cache group it copies,
+# so they change between transfers: specializing on them (value 1, a multiple
+# of 16) would compile again mid-serve.
+@triton.jit(do_not_specialize=["num_geometry_rows", "geometry_offset"])
 def _transfer_cache_blocks_kernel(
     buffer_addresses_ptr,
     geometry_ptr,
@@ -418,6 +429,239 @@ def transfer_cache_blocks(
         BLOCK_SIZE=HOST_CACHE_TRANSFER_CHUNK_BYTES,
         SIGNAL_LAYERS=signal_layers,
         num_warps=8,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "geometry_offset",
+        "num_geometry_rows",
+        "target_group",
+        "chunk_start",
+        "chunk_blocks",
+        "span_base",
+        "staged_block_bytes",
+    ]
+)
+def _staged_copy_geometry_slice_kernel(
+    device_addresses_ptr,
+    geometry_ptr,
+    block_pairs_ptr,
+    staging_ptr,
+    geometry_offset,
+    num_geometry_rows,
+    target_group,
+    chunk_start,
+    chunk_blocks,
+    span_base,
+    staged_block_bytes,
+    DIRECTION: tl.constexpr,
+    USE_WORDS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Gather or scatter one group's chunk between Device pools and HBM staging."""
+    pid = tl.program_id(0).to(tl.int64)
+    nprogs = tl.num_programs(0).to(tl.int64)
+    target_group_i64 = target_group.to(tl.int64)
+    chunk_start_i64 = chunk_start.to(tl.int64)
+    chunk_blocks_i64 = chunk_blocks.to(tl.int64)
+    span_base_i64 = span_base.to(tl.int64)
+    staged_block_bytes_i64 = staged_block_bytes.to(tl.int64)
+    block_size_i64 = tl.full((), BLOCK_SIZE, tl.int64)
+    word_block_i64 = tl.full((), BLOCK_SIZE // 4, tl.int64)
+
+    for row_delta in tl.range(0, num_geometry_rows):
+        row_offset = (geometry_offset.to(tl.int64) + row_delta.to(tl.int64)) * 8
+        group_index = tl.load(geometry_ptr + row_offset)
+        if group_index == target_group_i64:
+            device_buffer_index = tl.load(geometry_ptr + row_offset + 1)
+            device_zero = tl.load(geometry_ptr + row_offset + 2)
+            device_stride = tl.load(geometry_ptr + row_offset + 3)
+            host_field_offset = tl.load(geometry_ptr + row_offset + 5)
+            payload_bytes = tl.load(geometry_ptr + row_offset + 7)
+
+            num_chunks = (payload_bytes + block_size_i64 - 1) // block_size_i64
+            group_work_items = chunk_blocks_i64 * num_chunks
+            device_address = tl.load(device_addresses_ptr + device_buffer_index)
+            field_staging_offset = host_field_offset - span_base_i64
+
+            if USE_WORDS:
+                word_lane = tl.arange(0, BLOCK_SIZE // 4)
+                word_count = payload_bytes // 4
+                device_words = tl.cast(device_address, tl.pointer_type(tl.int32))
+                for work_id in tl.range(pid, group_work_items, nprogs):
+                    local_block = work_id // num_chunks
+                    chunk_index = work_id % num_chunks
+                    pair_index = chunk_start_i64 + local_block
+                    device_block_id = tl.load(block_pairs_ptr + pair_index * 2)
+                    chunk_word_offset = chunk_index * word_block_i64
+                    device_word_base = (
+                        device_zero + device_block_id * device_stride
+                    ) // 4 + chunk_word_offset
+                    staging_word_base = (
+                        local_block * staged_block_bytes_i64 + field_staging_offset
+                    ) // 4 + chunk_word_offset
+                    tile_words = tl.minimum(
+                        word_count - chunk_word_offset, word_block_i64
+                    ).to(tl.int32)
+                    word_mask = word_lane < tile_words
+                    if DIRECTION == 0:
+                        values = tl.load(
+                            device_words + device_word_base + word_lane,
+                            mask=word_mask,
+                        )
+                        tl.store(
+                            staging_ptr + staging_word_base + word_lane,
+                            values,
+                            mask=word_mask,
+                        )
+                    else:
+                        values = tl.load(
+                            staging_ptr + staging_word_base + word_lane,
+                            mask=word_mask,
+                        )
+                        tl.store(
+                            device_words + device_word_base + word_lane,
+                            values,
+                            mask=word_mask,
+                        )
+            else:
+                byte_lane = tl.arange(0, BLOCK_SIZE)
+                device_bytes = tl.cast(device_address, tl.pointer_type(tl.uint8))
+                for work_id in tl.range(pid, group_work_items, nprogs):
+                    local_block = work_id // num_chunks
+                    chunk_index = work_id % num_chunks
+                    pair_index = chunk_start_i64 + local_block
+                    device_block_id = tl.load(block_pairs_ptr + pair_index * 2)
+                    chunk_byte_offset = chunk_index * block_size_i64
+                    device_byte_base = (
+                        device_zero
+                        + device_block_id * device_stride
+                        + chunk_byte_offset
+                    )
+                    staging_byte_base = (
+                        local_block * staged_block_bytes_i64
+                        + field_staging_offset
+                        + chunk_byte_offset
+                    )
+                    tile_bytes = tl.minimum(
+                        payload_bytes - chunk_byte_offset, block_size_i64
+                    ).to(tl.int32)
+                    byte_mask = byte_lane < tile_bytes
+                    if DIRECTION == 0:
+                        values = tl.load(
+                            device_bytes + device_byte_base + byte_lane,
+                            mask=byte_mask,
+                        )
+                        tl.store(
+                            staging_ptr + staging_byte_base + byte_lane,
+                            values,
+                            mask=byte_mask,
+                        )
+                    else:
+                        values = tl.load(
+                            staging_ptr + staging_byte_base + byte_lane,
+                            mask=byte_mask,
+                        )
+                        tl.store(
+                            device_bytes + device_byte_base + byte_lane,
+                            values,
+                            mask=byte_mask,
+                        )
+
+
+def stage_cache_blocks(
+    device_address_table: torch.Tensor,
+    geometry_table: torch.Tensor,
+    block_pairs: torch.Tensor,
+    staging_buffer: torch.Tensor,
+    direction: int,
+    *,
+    geometry_offset: int,
+    num_geometry_rows: int,
+    target_group: int,
+    chunk_start: int,
+    chunk_blocks: int,
+    span_base: int,
+    staged_block_bytes: int,
+    work_items: int,
+    use_words: bool,
+    grid_cap: int | None,
+) -> None:
+    """Gather or scatter one group's chunk into a contiguous HBM staging buffer.
+
+    Args:
+        device_address_table: Device uint64 base pointers of the cache buffers.
+        geometry_table: Static int64 field rows bound on the execution device.
+        block_pairs: Dynamic int64 ``(device_block_id, host_block_id)`` rows.
+        staging_buffer: Contiguous uint8 Device staging buffer (4-byte aligned
+            base when ``use_words=True``) holding
+            ``chunk_blocks * staged_block_bytes`` bytes.
+        direction: ``0`` to gather Device -> Staging (D2H) or ``1`` to scatter
+            Staging -> Device (H2D).
+        geometry_offset: First static field row in the requested geometry slice.
+        num_geometry_rows: Number of static field rows in the slice.
+        target_group: Cache group index copied by this launch.
+        chunk_start: Starting row index in ``block_pairs`` for this chunk.
+        chunk_blocks: Number of blocks in this chunk.
+        span_base: Minimum ``host_field_offset`` among ``target_group``'s rows
+            in the slice.
+        staged_block_bytes: Packed byte stride between consecutive blocks inside
+            ``staging_buffer``.
+        work_items: Maximum ``chunk_blocks * num_chunks`` across fields of
+            ``target_group`` in the slice.
+        use_words: Whether all field addresses, offsets, strides, and payload
+            lengths in this launch are 4-byte aligned. Selects the 16 KiB
+            ``int32`` fast path instead of the 4 KiB ``uint8`` fallback.
+        grid_cap: Max Triton programs, or None to use
+            ``TOKENSPEED_NPU_HOST_CACHE_GRID_CAP``.
+    """
+    if direction not in (0, 1):
+        raise ValueError("direction must be 0 (D2H gather) or 1 (H2D scatter)")
+    if chunk_blocks <= 0 or num_geometry_rows <= 0 or work_items <= 0:
+        return
+    if staging_buffer.dtype != torch.uint8 or not staging_buffer.is_contiguous():
+        raise ValueError("staging_buffer must be a contiguous uint8 tensor")
+    required_bytes = int(chunk_blocks) * int(staged_block_bytes)
+    if staging_buffer.numel() < required_bytes:
+        raise ValueError(
+            f"staging_buffer holds {staging_buffer.numel()} bytes, "
+            f"need at least {required_bytes}"
+        )
+    cap = _NPU_HOST_CACHE_GRID_CAP if grid_cap is None else int(grid_cap)
+    if cap <= 0:
+        raise ValueError("grid_cap must be positive")
+    if use_words:
+        if staging_buffer.data_ptr() % 4 != 0:
+            raise ValueError(
+                "staging_buffer base address must be 4-byte aligned when use_words=True"
+            )
+        aligned_len = (staging_buffer.numel() // 4) * 4
+        if aligned_len < required_bytes:
+            raise ValueError(
+                "staging_buffer must hold aligned 4-byte words for required_bytes"
+            )
+        staging_view = staging_buffer[:aligned_len].view(torch.int32)
+        block_size = STAGED_TRANSFER_WORD_CHUNK_BYTES
+    else:
+        staging_view = staging_buffer
+        block_size = STAGED_TRANSFER_BYTE_CHUNK_BYTES
+    grid = (max(1, min(cap, int(work_items))),)
+    _staged_copy_geometry_slice_kernel[grid](
+        device_address_table,
+        geometry_table,
+        block_pairs,
+        staging_view,
+        int(geometry_offset),
+        int(num_geometry_rows),
+        int(target_group),
+        int(chunk_start),
+        int(chunk_blocks),
+        int(span_base),
+        int(staged_block_bytes),
+        DIRECTION=direction,
+        USE_WORDS=bool(use_words),
+        BLOCK_SIZE=block_size,
     )
 
 
@@ -681,7 +925,7 @@ def copy_page_fields(
 # -----------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["rows_per_layer", "work_start"])
+@triton.jit(do_not_specialize=["rows_per_layer", "work_start", "verify_width"])
 def _copy_state_rows_kernel(
     src_addresses_ptr,
     dst_addresses_ptr,
@@ -691,16 +935,18 @@ def _copy_state_rows_kernel(
     dst_rows_ptr,
     rows_per_layer,
     work_start,
-    ROW_I32: tl.constexpr,
-    BLOCK_I32: tl.constexpr,
+    compact_scratch,
+    verify_width,
+    ROW_ELEMENTS: tl.constexpr,
+    BLOCK_ELEMENTS: tl.constexpr,
+    COMPACT_STATE: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
-    """Copy one state row between two slabs of one layer.
+    """Copy or reconstruct one state row between two slabs of one layer.
 
-    Row strides are per-layer (int32 units) so page-interleaved ``as_strided``
-    slab views and dense scratch tensors mix freely. A negative source row id
-    stores zeros instead (seed-invalid fill). A negative destination row id
-    skips the store entirely, which is how callers mask a null cache page.
+    Full rows use int32 strides. Compact scratch is dense and uses the state
+    dtype with per-layer destination strides in elements. A negative source
+    row id stores zeros. A negative destination row id skips the store.
     """
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -710,19 +956,36 @@ def _copy_state_rows_kernel(
 
     src_address = tl.load(src_addresses_ptr + layer_index)
     dst_address = tl.load(dst_addresses_ptr + layer_index)
-    src_ptr = tl.cast(src_address, tl.pointer_type(tl.int32))
-    dst_ptr = tl.cast(dst_address, tl.pointer_type(tl.int32))
-    src_stride = tl.load(src_strides_ptr + layer_index)
     dst_stride = tl.load(dst_strides_ptr + layer_index)
 
     src_row = tl.load(src_rows_ptr + work_index).to(tl.int64)
     dst_row = tl.load(dst_rows_ptr + work_index).to(tl.int64)
 
-    offsets = chunk_index * BLOCK_I32 + tl.arange(0, BLOCK_I32)
-    mask = offsets < ROW_I32
+    offsets = chunk_index * BLOCK_ELEMENTS + tl.arange(0, BLOCK_ELEMENTS)
+    mask = offsets < ROW_ELEMENTS
+    src_mask = mask & (src_row >= 0)
+    if COMPACT_STATE:
+        src_ptr = tl.cast(src_address, compact_scratch.dtype)
+        dst_ptr = tl.cast(dst_address, compact_scratch.dtype)
+        request = src_row // (verify_width + 1)
+        accepted = src_row % (verify_width + 1)
+        channel = offsets // COMPACT_STATE
+        position = accepted + offsets % COMPACT_STATE
+        carried_or_input = tl.where(
+            position < COMPACT_STATE,
+            channel * COMPACT_STATE + position,
+            (1 + position - COMPACT_STATE) * ROW_ELEMENTS + channel,
+        )
+        source_offset = request * (verify_width + 1) * ROW_ELEMENTS + carried_or_input
+        src_mask &= dst_row >= 0
+    else:
+        src_ptr = tl.cast(src_address, tl.pointer_type(tl.int32))
+        dst_ptr = tl.cast(dst_address, tl.pointer_type(tl.int32))
+        src_stride = tl.load(src_strides_ptr + layer_index)
+        source_offset = src_row * src_stride + offsets.to(tl.int64)
     values = tl.load(
-        src_ptr + src_row * src_stride + offsets.to(tl.int64),
-        mask=mask & (src_row >= 0),
+        src_ptr + source_offset,
+        mask=src_mask,
         other=0,
     )
     tl.store(
@@ -732,6 +995,31 @@ def _copy_state_rows_kernel(
     )
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
+
+
+def _state_row_copy_geometry(
+    src_addresses: torch.Tensor,
+    dst_addresses: torch.Tensor,
+    src_rows: torch.Tensor,
+    dst_rows: torch.Tensor,
+    dst_row_strides: torch.Tensor,
+) -> tuple[int, int]:
+    total = src_rows.numel()
+    num_layers = src_addresses.numel()
+    if total == 0:
+        return total, num_layers
+    if num_layers == 0 or total % num_layers:
+        raise ValueError("src_rows must hold rows_per_layer ids per layer")
+    if src_addresses.dtype != torch.uint64 or dst_addresses.dtype != torch.uint64:
+        raise ValueError("slab address tables must have dtype torch.uint64")
+    row_id_dtypes = (torch.int32, torch.int64)
+    if src_rows.dtype not in row_id_dtypes or dst_rows.dtype not in row_id_dtypes:
+        raise ValueError("row id tensors must have dtype torch.int32 or torch.int64")
+    if dst_row_strides.dtype != torch.int64 or dst_row_strides.numel() != num_layers:
+        raise ValueError("row stride tables must be int64 with one entry per layer")
+    if dst_rows.numel() != total or dst_addresses.numel() != num_layers:
+        raise ValueError("source/destination table sizes must match")
+    return total, num_layers
 
 
 def copy_state_rows(
@@ -761,7 +1049,7 @@ def copy_state_rows(
         dst_rows: CUDA int32 or int64 tensor, same layout, destination row ids.
             A negative id suppresses that row's store, so a caller holding a
             null cache page id can mask it instead of clamping it onto page 0.
-        row_bytes: Byte width of the copied row payload (divisible by 4).
+        row_bytes: Byte width of a full state row. Divisible by 4 for full copies.
         src_row_strides: CUDA int64 ``[num_layers]`` row-to-row strides of the
             source slabs in int32 units (``stride_bytes // 4``).
         dst_row_strides: CUDA int64 ``[num_layers]`` destination row strides in
@@ -771,33 +1059,23 @@ def copy_state_rows(
         None. Rows are copied in place. Ascend uses a conservative cap of
         65535 programs per launch; other devices use one launch.
     """
-    enable_pdl = pdl_enabled()
-    total = src_rows.numel()
+    total, num_layers = _state_row_copy_geometry(
+        src_addresses, dst_addresses, src_rows, dst_rows, dst_row_strides
+    )
     if total == 0:
         return
-    num_layers = src_addresses.numel()
-    if num_layers == 0 or total % num_layers:
-        raise ValueError("src_rows must hold rows_per_layer ids per layer")
-    if src_addresses.dtype != torch.uint64 or dst_addresses.dtype != torch.uint64:
-        raise ValueError("slab address tables must have dtype torch.uint64")
-    row_id_dtypes = (torch.int32, torch.int64)
-    if src_rows.dtype not in row_id_dtypes or dst_rows.dtype not in row_id_dtypes:
-        raise ValueError("row id tensors must have dtype torch.int32 or torch.int64")
     if (
-        src_row_strides.dtype != torch.int64
-        or dst_row_strides.dtype != torch.int64
+        src_row_strides is None
+        or src_row_strides.dtype != torch.int64
         or src_row_strides.numel() != num_layers
-        or dst_row_strides.numel() != num_layers
     ):
         raise ValueError("row stride tables must be int64 with one entry per layer")
-    if dst_rows.numel() != total or dst_addresses.numel() != num_layers:
-        raise ValueError("source/destination table sizes must match")
     if row_bytes <= 0 or row_bytes % 4:
         raise ValueError("row_bytes must be positive and divisible by 4")
 
-    row_i32 = row_bytes // 4
-    block_i32 = 1024
-    chunks = triton.cdiv(row_i32, block_i32)
+    enable_pdl = pdl_enabled()
+    row_elements, block_elements = row_bytes // 4, 1024
+    chunks = triton.cdiv(row_elements, block_elements)
     # Ascend flattens the logical Triton grid into coreDim. Keep a conservative
     # 65535-program cap and split only grids that exceed it.
     rows_per_launch = (
@@ -815,45 +1093,118 @@ def copy_state_rows(
             dst_rows,
             total // num_layers,
             start,
-            ROW_I32=row_i32,
-            BLOCK_I32=block_i32,
+            None,
+            0,
+            ROW_ELEMENTS=row_elements,
+            BLOCK_ELEMENTS=block_elements,
+            COMPACT_STATE=0,
             ENABLE_PDL=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
 
 
+def copy_state_rows_compact(
+    src_addresses: torch.Tensor,
+    dst_addresses: torch.Tensor,
+    src_rows: torch.Tensor,
+    dst_rows: torch.Tensor,
+    *,
+    row_bytes: int,
+    dst_row_strides: torch.Tensor,
+    scratch: torch.Tensor,
+    verify_width: int,
+) -> None:
+    """Reconstruct accepted state windows from compact verify scratch.
+
+    Args:
+        src_addresses: CUDA uint64 base address of each layer's scratch slab.
+        dst_addresses: CUDA uint64 base address of each layer's state slab.
+        src_rows: Layer-major int32 or int64 row IDs encoded as
+            ``request * (verify_width + 1) + accepted_count``. Negative IDs
+            zero-fill the destination.
+        dst_rows: Layer-major int32 or int64 destination row IDs. Negative IDs
+            skip the write.
+        row_bytes: Byte width of one destination state window.
+        dst_row_strides: Int64 destination stride per layer in state elements.
+        scratch: A dense CUDA scratch slab defining the common
+            ``[rows, channels, state]`` geometry and dtype. Each request stores
+            its carried window followed by one channel vector per candidate.
+        verify_width: Number of candidates per request in the scratch layout.
+
+    Returns:
+        None. The reconstructed windows are written in place.
+    """
+    total, num_layers = _state_row_copy_geometry(
+        src_addresses, dst_addresses, src_rows, dst_rows, dst_row_strides
+    )
+    if total == 0:
+        return
+    channels, state = scratch.shape[1:]
+    row_elements = channels * state
+    if row_elements == 0:
+        return
+    if (
+        not scratch.is_cuda
+        or not scratch.is_contiguous()
+        or verify_width < 0
+        or row_bytes != row_elements * scratch.element_size()
+    ):
+        raise ValueError(
+            "compact copies require dense CUDA state scratch and matching row_bytes"
+        )
+    enable_pdl = pdl_enabled()
+    block_elements = 256
+    _copy_state_rows_kernel[(total, triton.cdiv(row_elements, block_elements))](
+        src_addresses,
+        dst_addresses,
+        None,
+        dst_row_strides,
+        src_rows,
+        dst_rows,
+        total // num_layers,
+        0,
+        scratch,
+        verify_width,
+        ROW_ELEMENTS=row_elements,
+        BLOCK_ELEMENTS=block_elements,
+        COMPACT_STATE=state,
+        ENABLE_PDL=enable_pdl,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
+
+
+# The slab block count changes with the pool size and the destination vector is
+# often an offset slice of a larger buffer, so neither may key a new
+# specialization.
 @triton.jit(
-    do_not_specialize=["num_rows", "state_width"],
-    **(
-        {"do_not_specialize_on_alignment": ["blocks"]}
-        if current_platform().is_npu
-        else {}
-    ),
+    do_not_specialize=["num_blocks"],
+    do_not_specialize_on_alignment=["blocks"],
 )
 def _store_state_rows_kernel(
     states,
     slab,
     blocks,
-    num_rows,
-    state_width,
-    state_dim_2,
-    state_dim_3,
+    num_blocks,
+    state_width: tl.constexpr,
+    state_dim_2: tl.constexpr,
+    state_dim_3: tl.constexpr,
     state_stride_0,
-    state_stride_1,
-    state_stride_2,
-    state_stride_3,
+    state_stride_1: tl.constexpr,
+    state_stride_2: tl.constexpr,
+    state_stride_3: tl.constexpr,
     slab_stride_0,
-    slab_stride_1,
-    slab_stride_2,
-    slab_stride_3,
+    slab_stride_1: tl.constexpr,
+    slab_stride_2: tl.constexpr,
+    slab_stride_3: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offsets = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
-    row = offsets // state_width
-    feature = offsets % state_width
-    live = row < num_rows
-    destination = tl.load(blocks + row, mask=live, other=-1).to(tl.int64)
-    live = live & (destination >= 0)
+    row = tl.program_id(0).to(tl.int64)
+    feature = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    destination = tl.load(blocks + row).to(tl.int64)
+    # Block 0 is the null block, and padding (-1) or ids at or past the slab's
+    # block count name no block, so masked lanes of such a row touch no state
+    # or slab memory.
+    live = (feature < state_width) & (destination > 0) & (destination < num_blocks)
     # int64 element offsets: a slab block id times its stride, or a late row of
     # a wide state, exceeds int32 on large pools.
     dim_1_index = feature // (state_dim_2 * state_dim_3)
@@ -889,10 +1240,12 @@ def store_state_rows(
             slab's dtype on store.
         slab: ``[blocks, *state_shape]`` recurrent-state slab, updated in
             place; strides are honoured (page-interleaved arena views).
-        blocks: ``[rows]`` int32/int64 destination block per request. A
-            negative block skips the row: capacity-shaped prefill metadata
-            pads the request dimension with ``-1`` rows whose dummy scan
-            result must reach no block.
+        blocks: ``[rows]`` int32/int64 destination block per request. Only
+            blocks in ``(0, slab.shape[0])`` are written; any other id skips
+            the row and leaves the slab untouched. Block ``0`` is the null
+            block, capacity-shaped prefill metadata pads the request
+            dimension with ``-1`` rows whose dummy scan result must reach no
+            block, and ids at or past the slab's block count name no block.
     """
     if blocks.numel() == 0:
         return
@@ -907,16 +1260,19 @@ def store_state_rows(
     ):
         raise ValueError("blocks must be a unit-stride int32/int64 vector")
     if states.device.type not in ("cuda", "npu"):
-        live = blocks >= 0
-        slab.index_copy_(0, blocks[live].to(torch.int64), states[live].to(slab.dtype))
+        # Widen first: comparing int32 ids against a block count past INT32_MAX
+        # would narrow the count and reject valid destinations.
+        blocks_i64 = blocks.to(torch.int64)
+        live = (blocks_i64 > 0) & (blocks_i64 < slab.shape[0])
+        slab.index_copy_(0, blocks_i64[live], states[live].to(slab.dtype))
         return
     state_width = states[0].numel()
-    block = 256
-    _store_state_rows_kernel[(triton.cdiv(blocks.numel() * state_width, block),)](
+    block = 512
+    _store_state_rows_kernel[(blocks.numel(), triton.cdiv(state_width, block))](
         states,
         slab,
         blocks,
-        blocks.numel(),
+        slab.shape[0],
         state_width,
         states.shape[2],
         states.shape[3],
@@ -2074,7 +2430,26 @@ def get_mla_kv_buffer_triton(
 # -----------------------------------------------------------------------------
 
 
-@triton.jit
+# A destination row's alignment in bytes, which vectorizes the KV store's writes.
+_CACHE_ROW_ALIGN_BYTES = tl.constexpr(16)
+
+
+@functools.cache
+def _log_unaligned_store() -> None:
+    """Say once that store_kv_cache writes a cache whose rows are off
+    _CACHE_ROW_ALIGN_BYTES, which takes slower, unvectorized stores."""
+    logger.warning(
+        f"store_kv_cache: a K / V cache's rows are not "
+        f"{_CACHE_ROW_ALIGN_BYTES.value}-byte aligned, so its writes are not "
+        f"vectorized"
+    )
+
+
+# The destination cache pointers are not specialized: Triton keys a binary on
+# whether a tensor's storage fits in 2 GB, and the KV arena is sized after
+# startup's warm-up. Rows are addressed from int64 offsets, and their
+# alignment, which vectorizes the stores, is a launch constant (ROWS_ALIGNED).
+@triton.jit(do_not_specialize=["k_dst_ptr", "v_dst_ptr"])
 def _store_kv_cache_kernel(
     k_src_ptr,
     v_src_ptr,
@@ -2091,6 +2466,7 @@ def _store_kv_cache_kernel(
     n_kv_per_token: tl.constexpr,
     BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    ROWS_ALIGNED: tl.constexpr,
 ):
     """Scatter rows of k_src/v_src into k_dst/v_dst at indices loc_ptr.
 
@@ -2109,16 +2485,26 @@ def _store_kv_cache_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
     dst_row = tl.load(loc_ptr + row).to(tl.int64)
+    k_row = (
+        k_dst_ptr
+        + (dst_row // dst_page_size) * k_dst_page_stride
+        + (dst_row % dst_page_size) * k_dst_row_stride
+    )
+    v_row = (
+        v_dst_ptr
+        + (dst_row // dst_page_size) * v_dst_page_stride
+        + (dst_row % dst_page_size) * v_dst_row_stride
+    )
+    if ROWS_ALIGNED:
+        k_row = tl.multiple_of(k_row, _CACHE_ROW_ALIGN_BYTES)
+        v_row = tl.multiple_of(v_row, _CACHE_ROW_ALIGN_BYTES)
 
     if is_v == 1:
         src = tl.load(
             v_src_ptr + row * v_src_token_stride + offsets, mask=mask, other=0
         )
         tl.store(
-            v_dst_ptr
-            + (dst_row // dst_page_size) * v_dst_page_stride
-            + (dst_row % dst_page_size) * v_dst_row_stride
-            + offsets,
+            v_row + offsets,
             src,
             mask=mask,
         )
@@ -2127,10 +2513,7 @@ def _store_kv_cache_kernel(
             k_src_ptr + row * k_src_token_stride + offsets, mask=mask, other=0
         )
         tl.store(
-            k_dst_ptr
-            + (dst_row // dst_page_size) * k_dst_page_stride
-            + (dst_row % dst_page_size) * k_dst_row_stride
-            + offsets,
+            k_row + offsets,
             src,
             mask=mask,
         )
@@ -2185,6 +2568,17 @@ def store_kv_cache(
     block = triton.next_power_of_2(n_kv_k)
     use_pdl = _use_pdl(enable_pdl)
     kwargs = {}
+    # Fixed for a cache: every row starts on _CACHE_ROW_ALIGN_BYTES.
+    rows_aligned = all(
+        value % _CACHE_ROW_ALIGN_BYTES.value == 0
+        for dst in (k_dst, v_dst)
+        for value in (
+            dst.data_ptr(),
+            *(stride * dst.element_size() for stride in dst.stride()[:-1]),
+        )
+    )
+    if not rows_aligned:
+        _log_unaligned_store()
     if use_pdl:
         kwargs["launch_pdl"] = True
     _store_kv_cache_kernel[(n_tokens, 2)](
@@ -2203,6 +2597,7 @@ def store_kv_cache(
         n_kv_k,
         BLOCK=block,
         ENABLE_PDL=use_pdl,
+        ROWS_ALIGNED=rows_aligned,
         **kwargs,
     )
 

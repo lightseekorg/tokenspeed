@@ -25,6 +25,7 @@ from __future__ import annotations
 import ctypes
 
 import pytest
+import tokenspeed_kernel.ops.attention.qsa.triton as qsa_ops
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsa.cuda import (
@@ -314,6 +315,58 @@ def test_qsa_selection_waits_for_query_cache_and_metadata(
         return selected, slots
 
     _check_replays(forward, sources, targets, enabled, unordered_outputs=True)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("rows_layout", [False, True])
+def test_qsa_selected_slots_wait_for_published_inputs(
+    enabled, rows_layout, restore_pdl
+):
+    """Both slot layouts must wait for an early-releasing producer of their inputs."""
+    torch.manual_seed(17)
+    block_topk, ratio, page_size = 512, 4, 64
+    # 512 rows take column programs; the first power of two past the switch takes rows.
+    rows = 512
+    if rows_layout:
+        rows = 1
+        while not qsa_ops._selected_slot_rows_win(
+            rows, block_topk * ratio, ratio, torch.device("cuda")
+        ):
+            rows *= 2
+    assert (
+        qsa_ops._selected_slot_rows_win(
+            rows, block_topk * ratio, ratio, torch.device("cuda")
+        )
+        == rows_layout
+    )
+    logical = torch.randint(0, 4096, (rows,), device="cuda")
+    complete = ((logical + 1) // ratio).to(torch.int32)
+    blocks = torch.randint(
+        0, 1024, (rows, block_topk), device="cuda", dtype=torch.int32
+    )
+    requests = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    pages = 4096 // page_size + 1
+    table = torch.arange(1, pages + 1, device="cuda", dtype=torch.int32)[None]
+    sources = (blocks, complete, logical, table)
+    targets = tuple(torch.empty_like(t) for t in sources)
+
+    def forward(enable_pdl):
+        _publish(sources, targets)
+        return (
+            qwen4_exp_qsa_selected_slots(
+                targets[0],
+                targets[1],
+                targets[2],
+                requests,
+                targets[3],
+                page_size,
+                ratio,
+                block_topk * ratio,
+                enable_pdl=enable_pdl,
+            ),
+        )
+
+    _check_replays(forward, sources, targets, enabled, unordered_outputs=False)
 
 
 @pytest.mark.skipif(
@@ -885,3 +938,38 @@ def test_persistent_topk_pdl_register_budget(enabled, large_grid, columns, resto
     # Blackwell configuration used to select this policy.
     if torch.cuda.get_device_capability() == (10, 3):
         assert occupancy == expected_budget
+
+
+@pytest.mark.skipif(
+    not current_platform().is_blackwell, reason="CuTe QSA requires Blackwell"
+)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_qsa_fp8_private_tail_waits_for_delayed_inputs(enabled, restore_pdl):
+    torch.manual_seed(1847)
+    query = torch.randn(96, 24, 256, device="cuda", dtype=torch.bfloat16)
+    keys, values = (
+        torch.randn(4096, 2, 256, device="cuda").to(torch.float8_e4m3fn)
+        for _ in range(2)
+    )
+    slots = torch.randint(1, 4096, (96, 2051), device="cuda", dtype=torch.int32)
+    slots[0] = -1
+    sources = (query, keys, values, slots)
+    targets = tuple(torch.empty_like(t) for t in sources)
+
+    def forward(enable_pdl):
+        pdl_enabled(enable_pdl)
+        _publish(sources, targets)
+        output = qsa_sparse_attention(
+            *targets,
+            scale=1 / 16,
+            max_seqlen_q=4,
+            metadata_capacity_rows=None,
+            k_scale=1.0,
+            v_scale=1.0,
+            override=None,
+            solution="cute_dsl",
+            sparse_metadata=None,
+        )
+        return (output,)
+
+    _check_replays(forward, sources, targets, enabled, unordered_outputs=False)

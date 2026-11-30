@@ -33,6 +33,7 @@ import yaml
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from transformers import PretrainedConfig
 
+from tokenspeed.runtime.configs.inkling2 import Inkling2ModelConfig
 from tokenspeed.runtime.configs.model_profile import ModelProfile
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.layers.quantization import QUANTIZATION_METHODS
@@ -104,9 +105,14 @@ _DOUBLE_ATTENTION_LAYER_ARCHITECTURES = frozenset(
         "LongcatFlashForCausalLM",
     }
 )
-# Architectures whose config numbers only the cache-owning blocks as layers.
+# Architectures whose attention caches follow the config's cache_layer_types
+# rather than its decoder layers: configs that number only the cache-owning
+# blocks as layers, and looped Inkling2, whose repeated layers own a cache
+# per visit.
 _CACHE_LAYER_VIEW_ARCHITECTURES = frozenset(
     {
+        "Inkling2ForConditionalGeneration",
+        "Inkling2LoopForConditionalGeneration",
         "NemotronHForCausalLM",
         "NemotronH_Nano_Omni_Reasoning_V3",
         "NemotronH_Omni_Reasoning_V3",
@@ -695,6 +701,36 @@ def _derive_num_attention_layers(
     return num_attention_layers
 
 
+def _configure_inkling2_loop(
+    server_args: ServerArgs | None, text_config: PretrainedConfig
+) -> None:
+    """Apply --inkling2-loop-num-passes and --inkling2-loop-share-cache to a
+    serving target's text config."""
+    if server_args is None:
+        return
+    num_passes = server_args.inkling2_loop_num_passes
+    share_cache = server_args.inkling2_loop_share_cache
+    if num_passes is None and not share_cache:
+        return
+    if not isinstance(text_config, Inkling2ModelConfig):
+        raise ValueError(
+            "--inkling2-loop-num-passes and --inkling2-loop-share-cache need an "
+            "inkling2_loop checkpoint"
+        )
+    default = text_config.num_loop_passes
+    # A model-free DUMMY draft reads no hidden states.
+    if (
+        server_args.speculative_algorithm not in (None, "DUMMY")
+        and num_passes is not None
+        and num_passes != default
+    ):
+        raise ValueError(
+            "Inkling2 DSpark drafts read hidden states at fixed layer visits; "
+            f"serve them at the checkpoint's {default} loop passes"
+        )
+    text_config.configure_loop(num_passes=num_passes, share_cache=share_cache)
+
+
 def _apply_constrained_decoding_policy(
     hf_config: PretrainedConfig,
     server_args: ServerArgs | None,
@@ -714,6 +750,8 @@ def _apply_constrained_decoding_policy(
 
 
 class ModelConfig:
+    download_dir: str | None
+
     def __init__(
         self,
         model_path: str,
@@ -752,6 +790,8 @@ class ModelConfig:
         if override_config_file and override_config_file.strip():
             kwargs["_configuration_file"] = override_config_file.strip()
 
+        download_dir = server_args.download_dir if server_args is not None else None
+        self.download_dir = download_dir
         self.hf_config = get_config(
             model_path,
             trust_remote_code=trust_remote_code,
@@ -763,6 +803,7 @@ class ModelConfig:
                 if is_draft_worker
                 else None
             ),
+            download_dir=download_dir,
             **kwargs,
         )
         _apply_constrained_decoding_policy(
@@ -774,10 +815,13 @@ class ModelConfig:
             self.model_path,
             trust_remote_code=trust_remote_code,
             revision=revision,
+            download_dir=download_dir,
             **kwargs,
         )
 
         self.hf_text_config = get_hf_text_config(self.hf_config)
+        if not is_draft_worker:
+            _configure_inkling2_loop(server_args, self.hf_text_config)
         # A registered model states its own family facts; in-tree models
         # without a profile still resolve through the architecture tables.
         # Candidates are exactly the list the model loader walks, so the
@@ -792,6 +836,7 @@ class ModelConfig:
         self.model_profile: ModelProfile | None = (
             resolved_profile[1] if resolved_profile is not None else None
         )
+        self.runtime_config: object | None = None
         self.spec_block_size: int | None = None
         self.draft_sample_from_anchor: bool = False
         if is_draft_worker:
@@ -820,6 +865,7 @@ class ModelConfig:
             dspark_num_stages = count_dspark_stages(
                 model_path,
                 revision=revision,
+                download_dir=download_dir,
             )
             if dspark_num_stages is None:
                 raise ValueError(
@@ -916,6 +962,15 @@ class ModelConfig:
                 "Running in encoder-only mode: the language model will not "
                 "be constructed or loaded (encode role)."
             )
+        if not is_draft_worker and server_args.ple_table_layout != "global_sharded":
+            if (
+                not is_qwen4_exp(self.hf_config)
+                or not self.hf_text_config.ple_layer_ids
+            ):
+                raise ValueError(
+                    "--ple-table-layout requires a Qwen4-Exp target with PLE layers"
+                )
+            self.hf_text_config.ple_table_layout = server_args.ple_table_layout
         if server_args.decode_monokernel and not is_draft_worker:
             # The model reads the switch from its text config. ServerArgs
             # accepts it only for DECODE_MONOKERNEL_ARCHITECTURES, whose
@@ -923,6 +978,16 @@ class ModelConfig:
             # draft's config has no such class: load_model_config declares
             # the field on it from its target.
             self.hf_text_config.decode_monokernel = True
+        is_qwen4_exp_model = is_qwen4_exp(self.hf_config)
+        enable_ple_hot_cache = server_args.enable_ple_hot_cache and not is_draft_worker
+        if enable_ple_hot_cache and (
+            not is_qwen4_exp_model or not self.hf_text_config.ple_layer_ids
+        ):
+            raise ValueError(
+                "--enable-ple-hot-cache requires a Qwen4-Exp target model with PLE layers"
+            )
+        if is_qwen4_exp_model:
+            self.hf_text_config.enable_ple_hot_cache = enable_ple_hot_cache
         self.mm_attention_backend = getattr(server_args, "mm_attention_backend", None)
         self.dtype = _get_and_verify_dtype(self.hf_text_config, dtype)
 
@@ -982,6 +1047,10 @@ class ModelConfig:
                 attention_family, resolve_architecture(self.hf_config), server_args
             )
         if self.model_profile is not None:
+            if self.model_profile.create_runtime_config is not None:
+                self.runtime_config = self.model_profile.create_runtime_config(
+                    self, server_args
+                )
             _apply_attention_defaults(
                 server_args,
                 name=resolve_architecture(self.hf_config),
@@ -1104,12 +1173,32 @@ class ModelConfig:
         if quant_cfg is None:
             # compressed-tensors uses a "compression_config" key
             quant_cfg = getattr(self.hf_config, "compression_config", None)
-        if quant_cfg is None or is_inkling2_manifest_stub(quant_cfg):
+        # A released Inkling2 config.json also carries a generic modelopt
+        # summary; the checkpoint's Inkling2 manifest still governs.
+        inkling2_summary = (
+            isinstance(quant_cfg, dict)
+            and quant_cfg.get("quant_method") == "modelopt"
+            and resolve_architecture(self.hf_config)
+            in (
+                "Inkling2ForConditionalGeneration",
+                "Inkling2LoopForConditionalGeneration",
+            )
+        )
+        fallback = quant_cfg is None or is_inkling2_manifest_stub(quant_cfg)
+        if fallback or inkling2_summary:
             # modelopt NVFP4 checkpoints store quant config in hf_quant_config.json
-            # Resolve the local snapshot directory (model_path may be a HF hub ID)
-            if os.path.isdir(self.model_path):
-                model_dir = self.model_path
-            else:
+            # Resolve the local snapshot directory (model_path may be a local dir,
+            # object-store URI, or HF hub ID)
+            from tokenspeed.runtime.model_loader.object_store import (
+                resolve_checkpoint_metadata_dir,
+            )
+
+            model_dir = resolve_checkpoint_metadata_dir(
+                self.model_path,
+                download_dir=self.download_dir,
+                sync=True,
+            )
+            if model_dir is None:
                 try:
                     from huggingface_hub import snapshot_download
 
@@ -1117,7 +1206,9 @@ class ModelConfig:
                         self.model_path,
                         revision=self.revision,
                         allow_patterns=["*.json"],
-                        local_files_only=True,
+                        # Only the manifest overrides the summary; a cold
+                        # cache holds just config.json.
+                        local_files_only=not inkling2_summary,
                     )
                 except Exception as exc:
                     logger.debug(
@@ -1133,7 +1224,7 @@ class ModelConfig:
                     if hf_quant.get("quant_method") == "inkling2":
                         return hf_quant
                     quant_algo = hf_quant.get("quantization", {}).get("quant_algo", "")
-                    if quant_algo:
+                    if quant_algo and fallback:
                         quant_cfg = {
                             "quant_method": "modelopt",
                             "quant_algo": quant_algo,
@@ -1330,6 +1421,7 @@ def is_multimodal_model(model_architectures: list[str] | None):
         "Glm53FlashForConditionalGeneration",
         "InklingForConditionalGeneration",
         "Inkling2ForConditionalGeneration",
+        "Inkling2LoopForConditionalGeneration",
         "MiniMaxM3SparseForConditionalGeneration",
         "NemotronH_Nano_Omni_Reasoning_V3",
         "MuseSparkForConditionalGeneration",

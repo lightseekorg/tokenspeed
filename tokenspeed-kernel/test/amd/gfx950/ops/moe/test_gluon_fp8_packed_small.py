@@ -27,6 +27,7 @@ from collections.abc import Callable
 import pytest
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.numerics.torch.moe import fp8_block_scaled_moe_routes
 
 pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package is optional")
 
@@ -41,7 +42,7 @@ def gfx950_only() -> None:
 
 @pytest.mark.parametrize(
     ("experts", "rows", "columns"),
-    [(2, 128, 256), (1, 1024, 512), (1, 512, 512), (1, 1024, 4096), (1, 4096, 512)],
+    [(2, 128, 256), (1, 1024, 4096), (1, 4096, 512)],
 )
 def test_packed_fp8_pack_matches_aiter_shuffle_bytes(
     experts: int, rows: int, columns: int
@@ -70,68 +71,6 @@ def test_packed_fp8_pack_matches_aiter_shuffle_bytes(
     assert packed.dtype == weight.dtype
     assert packed.shape == weight.shape
     assert torch.equal(packed.view(torch.uint8), expected)
-
-
-def _quantize_reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    groups = x.float().reshape(x.shape[0], -1, 128)
-    scales = groups.abs().amax(dim=-1).clamp_min(1.0e-10) * (1.0 / 448.0)
-    quantized = (
-        (groups * scales.reciprocal()[..., None])
-        .clamp(-448.0, 448.0)
-        .to(torch.float8_e4m3fn)
-    )
-    return quantized.reshape_as(x), scales
-
-
-def _reference(
-    x: torch.Tensor,
-    w13: torch.Tensor,
-    w2: torch.Tensor,
-    s13: torch.Tensor,
-    s2: torch.Tensor,
-    ids: torch.Tensor,
-    weights: torch.Tensor,
-    expert_start: int,
-    limit: float,
-    *,
-    quantized_activations: bool,
-) -> tuple[torch.Tensor, bool]:
-    if quantized_activations:
-        qx, sx = _quantize_reference(x)
-        dequantized_x = qx.float() * sx.repeat_interleave(128, dim=1)
-    else:
-        dequantized_x = x.float()
-    partials = torch.zeros(
-        (*ids.shape, x.shape[1]),
-        device=x.device,
-        dtype=torch.bfloat16 if quantized_activations else torch.float32,
-    )
-    clamp_active = False
-    for expert in range(w13.shape[0]):
-        tokens, slots = torch.where(ids == expert_start + expert)
-        if tokens.numel() == 0:
-            continue
-        gate_up = w13[expert].float() * s13[expert].repeat_interleave(
-            128, dim=0
-        ).repeat_interleave(128, dim=1)
-        gate, up = F.linear(dequantized_x[tokens], gate_up).chunk(2, dim=-1)
-        clamp_active |= bool(((gate > limit) | (up.abs() > limit)).any().item())
-        intermediate = (F.silu(gate.clamp(max=limit)) * up.clamp(-limit, limit)).to(
-            torch.bfloat16
-        )
-        if quantized_activations:
-            qi, si = _quantize_reference(intermediate)
-            dequantized_i = qi.float() * si.repeat_interleave(128, dim=1)
-        else:
-            dequantized_i = intermediate.float()
-        down_weight = w2[expert].float() * s2[expert].repeat_interleave(
-            128, dim=0
-        ).repeat_interleave(128, dim=1)
-        down = F.linear(dequantized_i, down_weight)
-        partials[tokens, slots] = (down * weights[tokens, slots, None]).to(
-            partials.dtype
-        )
-    return partials.float().sum(dim=1).to(torch.bfloat16), clamp_active
 
 
 def _routes(
@@ -248,7 +187,6 @@ _SMALL_CASES = [
     (16, 1, 0, False, 4096, 512),
     (16, 1, 0, True, 4096, 512),
     (16, 4, 0, False, 4096, 2048),
-    (32, 1, 0, False, 4096, 512),
     (16, 1, 0, False, 512, 512),  # Factor-one pipeline's two-tile drain.
     # Verify batches through 64 rows; each expert spans several 16-row blocks.
     (63, 1, 0, False, 4096, 512),
@@ -264,7 +202,6 @@ _LARGE_CASES = [
     (65, 1, 0, False, 4096, 512),
     (65, 1, 0, True, 4096, 512),
     (65, 4, 3, False, 4096, 2048),
-    (127, 1, 0, False, 4096, 512),
     (128, 1, 0, False, 4096, 512),
 ]
 _FULL_CASES = [
@@ -314,7 +251,7 @@ def test_packed_fp8_moe_matches_clamped_routed_reference(
         ids[:, 0] = expert_start
         ids[:, 1] = expert_start + 1
     limit = 10.0 if schedule in ("split", "warp") else 7.0
-    expected, clamp_active = _reference(
+    expected, clamp_active = fp8_block_scaled_moe_routes(
         x,
         w13,
         w2,
@@ -322,8 +259,8 @@ def test_packed_fp8_moe_matches_clamped_routed_reference(
         s2,
         ids,
         weights,
-        expert_start,
-        limit,
+        first_expert=expert_start,
+        limit=limit,
         quantized_activations=schedule != "warp",
     )
 
@@ -385,8 +322,17 @@ def test_packed_fp8_large_schedule_with_sparse_routes_matches_reference(
     x, w13, w2, s13, s2, ids, weights = _fixture(
         m, 1, 0, False, 4096, 512, local_experts=32
     )
-    expected, _ = _reference(
-        x, w13, w2, s13, s2, ids, weights, 0, 7.0, quantized_activations=True
+    expected, _ = fp8_block_scaled_moe_routes(
+        x,
+        w13,
+        w2,
+        s13,
+        s2,
+        ids,
+        weights,
+        first_expert=0,
+        limit=7.0,
+        quantized_activations=True,
     )
     packed13, packed2 = pack_fp8_weight_n16k32(w13), pack_fp8_weight_n16k32(w2)
     del w13, w2

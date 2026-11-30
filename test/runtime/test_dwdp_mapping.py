@@ -49,6 +49,7 @@ def test_storage_group_does_not_change_compute_or_routing(rank):
     assert mapping.attn.dp_rank == rank
     assert mapping.attn.tp_group == mapping.moe.tp_ep_group == (rank,)
     assert not mapping.requires_forward_coordination
+    assert mapping.all_reduce_groups == ()
     manager = CommManager(mapping, 0, True, False, False, query_sharded=False)
     ctx = ForwardContext(
         attn_backend=None,
@@ -120,9 +121,6 @@ BASE = [
     "16",
     "--disaggregation-mode",
     "prefill",
-    "--prefill-graph-max-tokens",
-    "0",
-    "--enforce-eager",
 ]
 
 
@@ -138,12 +136,16 @@ def test_cli_selects_storage_separately_from_execution():
     "replacement",
     [
         ["--disaggregation-mode", "decode"],
-        ["--prefill-graph-max-tokens", "8192"],
+        ["--disaggregation-mode", "decode", "--enforce-eager"],
+        ["--disaggregation-mode", "null"],
+        ["--disaggregation-mode", "null", "--enforce-eager"],
+        ["--disaggregation-mode", "encode"],
+        ["--pipeline-parallel-size", "2", "--data-parallel-size", "8"],
         ["--moe-weight-sharing-size", "3"],
         ["--moe-tp-size", "16"],
         ["--kvstore-storage-backend", "mooncake"],
         ["--enable-eplb"],
-        ["--enable-memory-saver"],
+        ["--enable-memory-saver", "--weight-memory-policy", "cpu_backup"],
         ["--load-format", "dummy"],
         ["--load-format", "extensible"],
     ],
@@ -242,3 +244,90 @@ def test_peer_weights_accept_supported_checkpoint_loaders(load_format):
         prepare_server_args(BASE + ["--load-format", load_format]).load_format
         == load_format
     )
+
+
+def test_peer_weights_accept_npu_dummy_checkpoint_loader():
+    args = prepare_server_args(
+        BASE
+        + [
+            "--device",
+            "npu",
+            "--disable-prefill-graph",
+            "--disable-pdl",
+            "--load-format",
+            "dummy",
+        ]
+    )
+    assert args.load_format == "dummy"
+
+
+@pytest.mark.parametrize("role", ["decode", "null"])
+def test_peer_weights_accept_npu_eager_decode_and_aggregated_roles(role):
+    args = prepare_server_args(
+        BASE
+        + [
+            "--device",
+            "npu",
+            "--disable-prefill-graph",
+            "--disable-pdl",
+            "--disaggregation-mode",
+            role,
+            "--enforce-eager",
+        ]
+    )
+    assert args.disaggregation_mode == role
+    assert args.enforce_eager
+    assert not args.mapping.requires_forward_coordination
+
+
+@pytest.mark.parametrize("role", ["decode", "null"])
+def test_peer_weights_reject_npu_non_eager_decode_and_aggregated_roles(role):
+    with pytest.raises(ValueError, match="--enforce-eager"):
+        prepare_server_args(
+            BASE
+            + [
+                "--device",
+                "npu",
+                "--disable-prefill-graph",
+                "--disable-pdl",
+                "--disaggregation-mode",
+                role,
+            ]
+        )
+
+
+@pytest.mark.parametrize("policy", ["cpu_backup", "discard"])
+def test_peer_weights_accept_npu_memory_saver(policy):
+    args = prepare_server_args(
+        BASE
+        + [
+            "--device",
+            "npu",
+            "--disable-prefill-graph",
+            "--disable-pdl",
+            "--enable-memory-saver",
+            "--weight-memory-policy",
+            policy,
+        ]
+    )
+    assert args.enable_memory_saver
+    assert args.weight_memory_policy == policy
+
+
+@pytest.mark.parametrize(
+    "graph_args",
+    [
+        [],
+        ["--prefill-graph-max-tokens", "8192"],
+        ["--prefill-graph-max-tokens", "0"],
+        ["--enforce-eager"],
+    ],
+)
+def test_peer_weights_accept_prefill_graph_or_eager_execution(graph_args):
+    args = prepare_server_args(BASE + graph_args)
+    assert args.disaggregation_mode == "prefill"
+    assert not args.mapping.requires_forward_coordination
+    if graph_args == ["--prefill-graph-max-tokens", "8192"]:
+        assert not args.enforce_eager
+        assert not args.disable_prefill_graph
+        assert args.prefill_graph_max_tokens == 8192

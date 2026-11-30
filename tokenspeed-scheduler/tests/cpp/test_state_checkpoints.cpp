@@ -291,6 +291,20 @@ TEST_F(AlignedStateCheckpointSuite, A4097TokenRequestSavesItsInteriorCheckpointI
     EXPECT_EQ(hit.state_row.at(0), checkpoint);
 }
 
+TEST_F(AlignedStateCheckpointSuite, RejectsGdsWithoutPrefixCacheBeforeBuildingPools) {
+    auto cfg = MakeConfig();
+    cfg.state_checkpoint_in_forward = false;
+    cfg.disable_prefix_cache = true;
+    cfg.prefix_cache_evict_policy = "gds";
+    cfg.prefix_cache_gds_prefill_cost = std::array<double, 2>{1, 0};
+    try {
+        Scheduler scheduler{cfg};
+        FAIL() << "GDS cannot retain unpublished prefixes";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_NE(std::string{error.what()}.find("gds requires prefix caching"), std::string::npos);
+    }
+}
+
 TEST_F(AlignedStateCheckpointSuite, RejectsBudgetSmallerThanOneSegment) {
     auto cfg = MakeConfig();
     cfg.max_scheduled_tokens = 4095;
@@ -3116,17 +3130,19 @@ protected:
         return cfg;
     }
 
-    // Applies the feed to the boundaries it reports stored: a removal names
-    // one stored before, and none is stored twice.
+    // Applies the Device stream to the boundaries it reports stored: a
+    // removal names one stored before, and none is stored twice.
     void Drain() {
         for (const KvCacheEvent& event : scheduler_->DrainKvEvents()) {
             if (const auto* removed = std::get_if<KvBlockRemovedEvent>(&event)) {
+                if (removed->medium != KvEventMedium::kDevice) continue;
                 for (const std::uint64_t hash : removed->block_hashes) {
                     EXPECT_EQ(stored_.erase(hash), 1u) << "a removal names a boundary never stored";
                 }
                 continue;
             }
             const auto& stored = std::get<KvBlockStoredEvent>(event);
+            if (stored.medium != KvEventMedium::kDevice) continue;
             EXPECT_TRUE(stored_.emplace(stored.block_hashes.front(), stored.token_ids).second)
                 << "a boundary is stored twice";
         }
@@ -4834,9 +4850,10 @@ TEST_P(StateCheckpointPrefillHostShardSuite, ASessionResumedFromHostIsNotCopiedA
     AckWriteBacks(plan);
 }
 
-// KV events keep the Device's view: a written-back boundary is removed when it
-// leaves the Device, and its Host publication reports nothing.
-TEST_P(StateCheckpointPrefillHostShardSuite, KvEventsKeepDeviceSemantics) {
+// KV events follow each medium: a written-back boundary leaves the Device's
+// stream when it leaves the Device, and joins the Host's once its write-back
+// lands there.
+TEST_P(StateCheckpointPrefillHostShardSuite, KvEventsFollowEachMedium) {
     kv_events_ = true;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     CompleteSession("s1", MakeTokens(22));
@@ -4845,22 +4862,31 @@ TEST_P(StateCheckpointPrefillHostShardSuite, KvEventsKeepDeviceSemantics) {
     ASSERT_EQ(stored.size(), 6u);
     std::set<std::uint64_t> stored_hashes;
     for (const auto& event : stored) {
-        const auto& hashes = std::get<KvBlockStoredEvent>(event).block_hashes;
-        stored_hashes.insert(hashes.begin(), hashes.end());
+        const auto& block = std::get<KvBlockStoredEvent>(event);
+        EXPECT_EQ(block.medium, KvEventMedium::kDevice);
+        stored_hashes.insert(block.block_hashes.begin(), block.block_hashes.end());
     }
     Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
     SendBootstrapped("f1");
     const ExecutionPlan plan = PlanOnce();
     ASSERT_EQ(ExtractCacheOpsOfKind<WriteBackBatch>(plan).size(), 1u);
     const std::vector<KvCacheEvent> removed = scheduler_->DrainKvEvents();
-    ASSERT_EQ(removed.size(), stored.size());
+    ASSERT_EQ(removed.size(), stored.size()) << "the Host copies are not there yet";
     std::set<std::uint64_t> removed_hashes;
     for (const auto& event : removed) {
         const auto& block = std::get<KvBlockRemovedEvent>(event);
+        EXPECT_EQ(block.medium, KvEventMedium::kDevice);
         removed_hashes.insert(block.block_hashes.begin(), block.block_hashes.end());
     }
     EXPECT_EQ(removed_hashes, stored_hashes);
     AckWriteBacks(plan);
+    std::set<std::uint64_t> host_hashes;
+    for (const auto& event : scheduler_->DrainKvEvents()) {
+        const auto& block = std::get<KvBlockStoredEvent>(event);
+        EXPECT_EQ(block.medium, KvEventMedium::kHost);
+        host_hashes.insert(block.block_hashes.begin(), block.block_hashes.end());
+    }
+    EXPECT_EQ(host_hashes, stored_hashes);
     EXPECT_TRUE(scheduler_->DrainKvEvents().empty());
 }
 
@@ -5786,8 +5812,8 @@ TEST(InputCheckpointRetention, HoldsCompleteDependenciesAcrossTiersAndReleasesIn
             {.attn_kind = AttnKind::kSlidingWindow, .sliding_window = 6, .block_granularity = 2},
             {.attn_kind = AttnKind::kSlidingWindow, .sliding_window = 6, .replayable = true, .block_granularity = 2},
         };
-        auto coordinator =
-            MakeCoordinator(specs, 4, device, false, &host, nullptr, false, true, /*checkpoint_retention_requests=*/0);
+        auto coordinator = MakeCoordinator(specs, 4, device, false, &host, /*disk_pool=*/nullptr, nullptr, false, true,
+                                           /*checkpoint_retention_requests=*/0);
         const std::vector<std::string> hashes{"first", "second"};
         const std::vector<CacheKey> keys{
             {.group_id = 1, .content_hash = ContentHash{hashes[1]}},
@@ -5849,8 +5875,8 @@ TEST(InputCheckpointRetention, RefreshPreservesSessionOwnershipAcrossTiers) {
         {.attn_kind = AttnKind::kState},
         {.attn_kind = AttnKind::kState},
     };
-    auto coordinator =
-        MakeCoordinator(specs, 4, device, false, &host, nullptr, false, true, /*checkpoint_retention_requests=*/0);
+    auto coordinator = MakeCoordinator(specs, 4, device, false, &host, /*disk_pool=*/nullptr, nullptr, false, true,
+                                       /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(2);
     const std::vector<GroupDemand> demands{
         {.table = &tables[0], .extent = StateStep{StateStep::Kind::kRotate}},
@@ -5883,6 +5909,120 @@ TEST(InputCheckpointRetention, RefreshPreservesSessionOwnershipAcrossTiers) {
     EXPECT_EQ(coordinator.GroupPrefixIndex(0).Inspect(device, device_key)->metadata.eviction.last_access_epoch, 0u);
     EXPECT_EQ(coordinator.GroupPrefixIndex(1).Inspect(host, host_key)->metadata.eviction.last_access_epoch, 0u);
     EXPECT_EQ(coordinator.DemoteSession("session", false), 0u);
+}
+
+// A State group that defers its decode state (CacheGroupConfig::
+// deferred_decode_state) keeps a decoding request's accepted records in its
+// request slot, outside the live block its decode steps write in place, until
+// the runtime folds them in where a plan says (ExecutionPlan::state_folds).
+class StateFoldSuite : public StateCheckpointSuite {
+protected:
+    using Folds = std::map<std::string, std::vector<std::pair<std::int32_t, std::int32_t>>>;
+
+    // `snapshot_pages` 0 keeps the suite's pool, which holds any image.
+    void Start(bool deferred, std::int32_t snapshot_pages, std::int32_t force_retraction_interval) {
+        config_ = WithHostPackingFromDevice(MakeConfig());
+        for (CacheGroupConfig& group : config_.cache_groups) {
+            group.deferred_decode_state = deferred && group.attn_kind == AttnKind::kState;
+        }
+        if (snapshot_pages > 0) {
+            config_.snapshot_allocator.total_pages = snapshot_pages;
+        }
+        config_.debug_force_retraction_interval = force_retraction_interval;
+        scheduler_ = std::make_unique<Scheduler>(config_);
+    }
+
+    // Per deferred group, `id`'s request pool index and live block (slot 1)
+    // in `plan`'s batch: what its retraction lists for the fold.
+    Folds LiveBlocks(const ExecutionPlan& plan, const std::string& id) const {
+        const ForwardBatch* batch = FindForwardBatch(plan);
+        ASSERT_TRUE_OR_RETURN(batch != nullptr, {});
+        const auto it = std::ranges::find(batch->request_ids, id);
+        ASSERT_TRUE_OR_RETURN(it != batch->request_ids.end(), {});
+        const auto row = static_cast<std::size_t>(it - batch->request_ids.begin());
+        const auto tables = batch->BlockTables();
+        Folds folds;
+        for (const CacheGroupConfig& group : config_.cache_groups) {
+            if (group.deferred_decode_state) {
+                folds[group.group_id].emplace_back(batch->request_pool_indices.at(row),
+                                                   tables.at(group.group_id).at(row).at(1));
+            }
+        }
+        return folds;
+    }
+};
+
+TEST_F(StateFoldSuite, ARetractionListsTheDecodingVictimsLiveBlocksToFold) {
+    for (const bool deferred : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "deferred=" << deferred);
+        Start(deferred, /*snapshot_pages=*/0, /*force_retraction_interval=*/1);
+        Submit(RequestWithTokens("r", MakeTokens(6)));
+        PlanOnce();
+        SendForwardDone("r", {101});
+        const Folds live = LiveBlocks(PlanOnce(), "r");
+        EXPECT_EQ(live.size(), deferred ? 3u : 0u);
+        SendForwardDone("r", {102});
+        std::optional<ExecutionPlan> retraction;
+        for (int round = 0; round < 3 && scheduler_->RetractedSize() == 0; ++round) {
+            retraction = PlanOnce();
+        }
+        ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+        // The image reads these blocks; no peer is configured, and the fold
+        // does not depend on one.
+        EXPECT_EQ(retraction->state_folds, live);
+        EXPECT_FALSE(retraction->state_commit_fence.has_value());
+    }
+}
+
+// A snapshot pool of one usable page and no Host tier: the image the split
+// plans after the publication cannot be held, so the victim is aborted, but
+// its publication stands and a later prompt resumes from its endpoint. The
+// plan still lists the block for the fold, which completes that endpoint.
+TEST_F(StateFoldSuite, ARefusedImageStillFoldsTheEndpointItsRetractionPublished) {
+    Start(/*deferred=*/true, /*snapshot_pages=*/2, /*force_retraction_interval=*/0);
+    Submit(RequestWithTokens("r", MakeTokens(6)));
+    PlanOnce();
+    SendForwardDone("r", {101});
+    const Folds live = LiveBlocks(PlanOnce(), "r");
+    ASSERT_EQ(live.size(), 3u);
+    SendForwardDone("r", {102});
+
+    ExecutionPlan plan;
+    ASSERT_TRUE(SchedulerTestAccess::RetractVictim(*scheduler_, "r", plan).has_value());
+    ASSERT_EQ(plan.aborts.size(), 1u);
+    EXPECT_EQ(plan.aborts.front().request_id, "r");
+    EXPECT_EQ(plan.state_folds, live);
+
+    const Resume hit = Probe("hit", {1, 2, 3, 4, 5, 6, 101, 77});
+    EXPECT_EQ(hit.prefix_tokens, 7);
+    EXPECT_EQ(hit.state_row.at(0), live.at("state0").front().second) << "the hit reads the folded block";
+}
+
+// "a" finishes at 9 computed tokens and publishes that endpoint; "b" extends
+// the same tokens to the same point and is retracted there. b's publication
+// swaps its live blocks for a's equal entries, which hold the complete state,
+// so nothing is folded into them.
+TEST_F(StateFoldSuite, ABlockThePublicationSwappedForAnEqualEntryIsNotFolded) {
+    Start(/*deferred=*/true, /*snapshot_pages=*/2, /*force_retraction_interval=*/0);
+    Submit(RequestWithTokens("a", MakeTokens(6)));
+    PlanOnce();
+    for (const std::int32_t token : {101, 102, 103}) {
+        SendForwardDone("a", {token});
+        PlanOnce();
+    }
+    SendForwardDone("a", {104});
+    SendFinish("a");
+    PlanOnce();
+
+    Submit(RequestWithTokens("b", {1, 2, 3, 4, 5, 6, 101, 102}));
+    PlanOnce();
+    SendForwardDone("b", {103});
+    ASSERT_EQ(LiveBlocks(PlanOnce(), "b").size(), 3u);
+    SendForwardDone("b", {104});
+
+    ExecutionPlan plan;
+    ASSERT_TRUE(SchedulerTestAccess::RetractVictim(*scheduler_, "b", plan).has_value());
+    EXPECT_TRUE(plan.state_folds.empty());
 }
 
 }  // namespace tokenspeed::test

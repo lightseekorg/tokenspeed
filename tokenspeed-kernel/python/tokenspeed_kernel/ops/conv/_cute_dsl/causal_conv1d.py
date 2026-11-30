@@ -141,6 +141,23 @@ def _silu(value: Float32, *, loc=None, ip=None):
     return Float32(result)
 
 
+@dsl_user_op
+def _f32(asm: str, *values, loc=None, ip=None):
+    """One FP32 PTX instruction, so the compiler cannot fuse or re-associate it."""
+    result = llvm.inline_asm(
+        T.f32(),
+        [Float32(value).ir_value(loc=loc, ip=ip) for value in values],
+        asm,
+        "=f," + ",".join("f" * len(values)),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Float32(result)
+
+
 class CausalConv1dPrefill:
     """Compile one fixed model layout and tile; all request data stays dynamic."""
 
@@ -161,6 +178,8 @@ class CausalConv1dPrefill:
         has_bias: bool,
         silu: bool,
         use_pdl: bool,
+        key_dim: int | None,
+        l2norm_head_dim: int | None,
     ):
         if threads <= 0 or threads > 1024 or block_m <= 0 or block_n <= 0:
             raise ValueError("convolution tiles and thread count must be positive")
@@ -189,7 +208,22 @@ class CausalConv1dPrefill:
         self.input_align = math.gcd(
             pointer_alignment, 2 * self.vector, 2 * input_stride
         )
-        self.output_align = math.gcd(pointer_alignment, 2 * self.vector, 2 * channels)
+        # None: packed rows; else q, k and v rows of key_dim, key_dim and value_dim.
+        self.key_dim = key_dim
+        self.l2norm_qk = l2norm_head_dim is not None
+        # _l2_normalize sums four channels per thread across one warp.
+        if self.l2norm_qk and (
+            key_dim is None
+            or self.vector != 4
+            or l2norm_head_dim != 32 * self.vector
+            or key_dim % l2norm_head_dim
+        ):
+            raise ValueError("the q/k L2 norm needs one warp per q/k head")
+        self.value_dim = channels - 2 * key_dim if key_dim is not None else None
+        row_widths = (channels,) if key_dim is None else (key_dim, self.value_dim)
+        self.output_align = math.gcd(
+            pointer_alignment, 2 * self.vector, *(2 * width for width in row_widths)
+        )
         self.weight_align = math.gcd(weight_alignment, 8 * self.vector)
 
     @cute.jit
@@ -205,6 +239,8 @@ class CausalConv1dPrefill:
         batches: cute.Pointer,
         offsets: cute.Pointer,
         out: cute.Pointer,
+        out_k: cute.Pointer,
+        out_v: cute.Pointer,
         programs: Int32,
         stream: cuda.CUstream,
     ):
@@ -223,6 +259,8 @@ class CausalConv1dPrefill:
             cute.make_tensor(batches, flat),
             cute.make_tensor(offsets, flat),
             cute.make_tensor(out, flat),
+            cute.make_tensor(out_k, flat),
+            cute.make_tensor(out_v, flat),
         ).launch(
             grid=grid,
             block=(self.threads, 1, 1),
@@ -288,14 +326,84 @@ class CausalConv1dPrefill:
         return values.load()
 
     @cute.jit
-    def _store_row(self, out, row, channel, acc):
+    def _store_vector(self, out, offset, result):
+        address = out.iterator + cute.assume(offset, divby=self.output_align // 2)
+        dest = cute.make_tensor(address, cute.make_layout(self.vector))
+        cute.autovec_copy(result, dest)
+
+    @cute.jit
+    def _l2_normalize(self, result):
+        # l2norm_fwd's sum order: lane pair = its thread, then 16-lane butterfly.
+        x = cute.make_rmem_tensor((self.vector,), Float32)
+        for v in cutlass.range_constexpr(self.vector):
+            x[v] = result[v].to(Float32)
+        low = _f32(
+            "fma.rn.f32 $0, $1, $2, $3;",
+            x[0],
+            x[0],
+            _f32("mul.rn.f32 $0, $1, $2;", x[2], x[2]),
+        )
+        high = _f32(
+            "fma.rn.f32 $0, $1, $2, $3;",
+            x[1],
+            x[1],
+            _f32("mul.rn.f32 $0, $1, $2;", x[3], x[3]),
+        )
+        low = _f32(
+            "add.rn.f32 $0, $1, $2;", low, cute.arch.shuffle_sync_bfly(low, offset=1)
+        )
+        high = _f32(
+            "add.rn.f32 $0, $1, $2;", high, cute.arch.shuffle_sync_bfly(high, offset=1)
+        )
+        total = _f32("add.rn.f32 $0, $1, $2;", low, high)
+        for offset in cutlass.range_constexpr(4):
+            partner = cute.arch.shuffle_sync_bfly(total, offset=16 >> offset)
+            total = _f32("add.rn.f32 $0, $1, $2;", total, partner)
+        norm = _f32("add.rn.f32 $0, $1, $2;", total, Float32(1e-6))
+        norm = _f32("sqrt.approx.ftz.f32 $0, $1;", norm)
+        # div.full.f32 is x * rcp.approx(s) for s below 2^126; eps keeps s above 1e-3.
+        inverse = _f32("rcp.approx.ftz.f32 $0, $1;", norm)
+        normalized = cute.make_rmem_tensor((self.vector,), BFloat16)
+        for v in cutlass.range_constexpr(self.vector):
+            normalized[v] = _f32("mul.rn.f32 $0, $1, $2;", x[v], inverse).to(BFloat16)
+        return normalized
+
+    @cute.jit
+    def _qk_values(self, result):
+        if cutlass.const_expr(self.l2norm_qk):
+            result = self._l2_normalize(result)
+        return result
+
+    @cute.jit
+    def _store_row(self, out, out_k, out_v, row, channel, acc):
         result = cute.make_rmem_tensor((self.vector,), BFloat16)
         for v in cutlass.range_constexpr(self.vector):
             value = acc[v]
             if cutlass.const_expr(self.silu):
                 value = _silu(value)
             result[v] = value.to(BFloat16)
-        if cutlass.const_expr(self.channels % self.block_n == 0):
+        if cutlass.const_expr(self.key_dim is not None):
+            if (
+                cutlass.const_expr(self.channels % self.block_n == 0)
+                or channel < self.channels
+            ):
+                if channel < self.key_dim:
+                    self._store_vector(
+                        out, row * self.key_dim + channel, self._qk_values(result)
+                    )
+                elif channel < 2 * self.key_dim:
+                    self._store_vector(
+                        out_k,
+                        row * self.key_dim + channel - self.key_dim,
+                        self._qk_values(result),
+                    )
+                else:
+                    self._store_vector(
+                        out_v,
+                        row * self.value_dim + channel - 2 * self.key_dim,
+                        result,
+                    )
+        elif cutlass.const_expr(self.channels % self.block_n == 0):
             offset = cute.assume(
                 row * self.channels + channel, divby=self.output_align // 2
             )
@@ -323,6 +431,8 @@ class CausalConv1dPrefill:
         bias,
         state,
         out,
+        out_k,
+        out_v,
         start,
         token,
         length,
@@ -389,7 +499,7 @@ class CausalConv1dPrefill:
                     w = weights[tap, None].load()
                     product = _multiply_bf16(value, w)
                     acc = self._add(acc, product)
-                self._store_row(out, start + token + row, channel, acc)
+                self._store_row(out, out_k, out_v, start + token + row, channel, acc)
 
         if cutlass.const_expr(first):
             # The request's last three inputs (or old history when it is
@@ -423,7 +533,19 @@ class CausalConv1dPrefill:
 
     @cute.kernel
     def causal_conv1d_prefill(
-        self, x, weight, bias, state, slots, history, boundaries, batches, offsets, out
+        self,
+        x,
+        weight,
+        bias,
+        state,
+        slots,
+        history,
+        boundaries,
+        batches,
+        offsets,
+        out,
+        out_k,
+        out_v,
     ):
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
@@ -446,6 +568,8 @@ class CausalConv1dPrefill:
                         bias,
                         state,
                         out,
+                        out_k,
+                        out_v,
                         start,
                         token,
                         length,
@@ -462,6 +586,8 @@ class CausalConv1dPrefill:
                         bias,
                         state,
                         out,
+                        out_k,
+                        out_v,
                         start,
                         token,
                         length,
@@ -478,6 +604,8 @@ class CausalConv1dPrefill:
                         bias,
                         state,
                         out,
+                        out_k,
+                        out_v,
                         start,
                         token,
                         length,

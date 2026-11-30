@@ -24,6 +24,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <memory_resource>
 #include <optional>
@@ -32,105 +33,23 @@
 #include <utility>
 #include <vector>
 
+#include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/eviction_plan.h"
 #include "cache/coordinator/flat_hash_map.h"
+#include "cache/coordinator/tier_eviction_planner.h"
+#include "cache/core/block_placement_demand.h"
 #include "utils.h"
+#include "cache/coordinator/gds_tiered.h"
+#include <numeric>
 
 namespace tokenspeed {
 
-namespace {
-
-class HostEvictionPlanner {
-public:
-    struct Member {
-        std::uint32_t group_id;
-        CacheBlockLocation location;
-    };
-    struct VictimSet {
-        std::vector<Member> members;
-    };
-
-    HostEvictionPlanner(const CacheStore& store, const AdmissionHistory& history, const std::vector<CacheGroup>& groups,
-                        const BlockPool& pool)
-        : store_{store},
-          groups_{groups},
-          pool_{pool},
-          plan_{pool, groups},
-          no_dense_need_(groups.size()),
-          no_pair_need_(groups.size()) {
-        plan_.StartCandidates(&taken_, nullptr, history.CheckpointAgingFor(CacheTier::kHost));
-    }
-
-    bool Fits(std::span<const std::vector<std::int64_t>> needed) const {
-        return plan_.Fits(needed, no_dense_need_, no_pair_need_);
-    }
-
-    void Seed(std::uint32_t group_id, CacheBlockLocation location) {
-        taken_.insert(location);
-        plan_.Remove(group_id, location);
-    }
-
-    bool Fit(std::span<const std::vector<std::int64_t>> needed) {
-        return plan_.SelectUntilFits(needed, no_dense_need_, no_pair_need_, [&] {
-            while (const auto candidate = plan_.Next({})) {
-                if (taken_.contains(candidate->location)) continue;
-                VictimSet set;
-                const auto take = [&](std::uint32_t group_id, CacheBlockLocation location) {
-                    Seed(group_id, location);
-                    set.members.push_back({group_id, location});
-                };
-                take(candidate->group_id, candidate->location);
-                // Host State eviction takes the other unpinned State groups at this boundary.
-                if (store_.GroupIsState(candidate->group_id)) {
-                    const auto key = groups_[candidate->group_id].Index().KeyOf(pool_, candidate->location);
-                    store_.ForEachBoundaryKey(*key, /*tail_tokens=*/0, [&](std::size_t i, const CacheKey& sibling_key) {
-                        if (!store_.GroupIsState(i)) return;
-                        const auto sibling = groups_[i].Index().Inspect(pool_, sibling_key);
-                        if (sibling && !sibling->pinned && !taken_.contains(sibling->location)) {
-                            take(groups_[i].Id(), sibling->location);
-                        }
-                    });
-                }
-                victims_.push_back(std::move(set));
-                return true;
-            }
-            return false;
-        });
-    }
-
-    void Minimize(std::span<const std::vector<std::int64_t>> needed) {
-        plan_.Minimize(victims_, needed, no_dense_need_, no_pair_need_);
-    }
-    const std::vector<VictimSet>& Victims() const { return victims_; }
-    std::vector<VictimSet> TakeVictims() { return std::move(victims_); }
-    HostCache::HostAllocationStats Stats() const {
-        return {.group_scans = plan_.Candidates().GroupScans(),
-                .block_candidates = plan_.Candidates().ScannedCandidates(),
-                .parent_candidates = plan_.TouchedParents()};
-    }
-
-private:
-    const CacheStore& store_;
-    const std::vector<CacheGroup>& groups_;
-    const BlockPool& pool_;
-    CacheEvictionPlan plan_;
-    // Host rows land in their source's bucket: no dense blocks, no free-bucket pairs.
-    std::vector<std::int64_t> no_dense_need_;
-    std::vector<std::int64_t> no_pair_need_;
-    // Holds taken_'s slots until the planner dies, first in the planner's own
-    // raw buffer (left uninitialized: only the arena writes it), so a small
-    // placement calls no allocator for it.
-    static constexpr std::size_t kInlineScratchBytes = 4 * 1024;
-    alignas(std::max_align_t) std::array<std::byte, kInlineScratchBytes> scratch_buffer_;
-    std::pmr::monotonic_buffer_resource scratch_{scratch_buffer_.data(), scratch_buffer_.size()};
-    CacheEvictionCandidates::LocationSet taken_{&scratch_};
-    std::vector<VictimSet> victims_;
-};
-
-}  // namespace
-
-std::vector<HostCache::StoreCandidate> HostCache::TakePendingStores() {
-    auto pending = std::exchange(pending_stores_, {});
+std::vector<HostCache::StoreCandidate> HostCache::TakePendingStores(std::size_t max_candidates) {
+    const auto past_end =
+        pending_stores_.begin() + static_cast<std::ptrdiff_t>(std::min(max_candidates, pending_stores_.size()));
+    std::vector<StoreCandidate> pending(std::make_move_iterator(pending_stores_.begin()),
+                                        std::make_move_iterator(past_end));
+    pending_stores_.erase(pending_stores_.begin(), past_end);
     std::erase_if(pending, [this](const StoreCandidate& candidate) {
         const auto& index = store_.Groups()[candidate.key.group_id].Index();
         auto location = store_.LocationOf(store_.DevicePool(), candidate.key.group_id, candidate.key);
@@ -164,6 +83,7 @@ void HostCache::QueueCachedBlocksForStore(std::span<const std::string> content_h
 
 HostCache::HostAllocationBatch HostCache::AcquireHostBlocks(std::span<const std::uint32_t> group_ids,
                                                             std::span<const std::int32_t> buckets) {
+    if (store_.UsesGds()) return acquireGdsBlocks(group_ids, buckets, true, false);
     _assert(store_.HostPool() != nullptr, "AcquireHostBlocks requires a host pool");
     _assert(group_ids.size() == buckets.size(), "Host allocation needs one bucket per requested block");
     HostAllocationBatch batch;
@@ -185,25 +105,25 @@ HostCache::HostAllocationBatch HostCache::AcquireHostBlocks(std::span<const std:
         if (!batch.blocks[row]) unresolved.push_back(row);
     }
     if (!unresolved.empty()) {
-        std::vector<HostEvictionPlanner::VictimSet> victims;
+        std::vector<TierEvictionPlanner::VictimSet> victims;
         std::vector<std::size_t> accepted;
         {
-            HostEvictionPlanner planner{store_, history_, store_.Groups(), *store_.HostPool()};
-            std::vector<std::vector<std::int64_t>> needed(store_.Groups().size());
-            for (std::size_t i = 0; i < store_.Groups().size(); ++i)
-                needed[i].resize(store_.Groups()[i].Allocator().ShardCount());
+            TierEvictionPlanner planner{store_, history_, *store_.HostPool(), CacheTier::kHost};
+            std::vector<BlockPlacementDemand> block_demands = EmptyBlockDemands(store_);
             for (const std::size_t row : unresolved) {
-                auto& need = needed[group_ids[row]][buckets[row]];
-                ++need;
-                if (planner.Fit(needed))
+                auto& bucket_blocks = block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
+                ++bucket_blocks;
+                if (planner.Fit(block_demands))
                     accepted.push_back(row);
                 else
-                    --need;
+                    --bucket_blocks;
             }
-            planner.Minimize(needed);
+            planner.Minimize(block_demands);
             victims = planner.TakeVictims();
-            batch.stats = planner.Stats();
-            batch.stats.requested = group_ids.size();
+            const TierEvictionPlanner::Stats stats = planner.GetStats();
+            batch.stats.group_scans = stats.group_scans;
+            batch.stats.block_candidates = stats.block_candidates;
+            batch.stats.parent_candidates = stats.parent_candidates;
         }
         for (const auto& set : victims) {
             for (const auto& [group_id, location] : set.members) {
@@ -220,6 +140,87 @@ HostCache::HostAllocationBatch HostCache::AcquireHostBlocks(std::span<const std:
     }
     batch.stats.allocated = static_cast<std::size_t>(
         std::ranges::count_if(batch.blocks, [](const CacheBlockRef& block) { return static_cast<bool>(block); }));
+    batch.stats.unallocated = batch.stats.requested - batch.stats.allocated;
+    return batch;
+}
+
+HostCache::HostAllocationBatch HostCache::AcquireHostCopies(std::span<const std::uint32_t> groups,
+                                                            std::span<const std::int32_t> buckets) {
+    return store_.UsesGds() ? acquireGdsBlocks(groups, buckets, false, false) : AcquireHostBlocks(groups, buckets);
+}
+
+HostCache::HostAllocationBatch HostCache::AcquireHostLanding(std::span<const std::uint32_t> groups,
+                                                             std::span<const std::int32_t> buckets) {
+    if (store_.UsesGds()) return acquireGdsBlocks(groups, buckets, true, true);
+    _assert(groups.size() == buckets.size(), "one Host bucket per landing block");
+    HostAllocationBatch batch;
+    batch.blocks.resize(groups.size());
+    batch.stats.requested = groups.size();
+    batch.stats.unallocated = groups.size();
+    std::vector<TierEvictionPlanner::VictimSet> victims;
+    {
+        TierEvictionPlanner planner{store_, history_, *store_.HostPool(), CacheTier::kHost};
+        auto demand = EmptyBlockDemands(store_);
+        for (std::size_t i = 0; i < groups.size(); ++i) ++demand[groups[i]].blocks_by_bucket[buckets[i]];
+        if (!planner.Fit(demand)) return batch;
+        planner.Minimize(demand);
+        victims = planner.TakeVictims();
+    }
+    for (const auto& set : victims)
+        for (const auto& [group, location] : set.members)
+            if (store_.Groups()[group].Index().Contains(*store_.HostPool(), location))
+                FatalCheck(evictor_.EvictHostCachedBlock(group, location, &CacheEvictor::HostEvictionStats::lru),
+                           "a planned Host landing victim became pinned");
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        auto blocks = store_.HostPool()->AcquireBlocksInBuckets(groups[i], buckets.subspan(i, 1));
+        FatalCheck(blocks.size() == 1, "a whole Host landing must fit its preview");
+        batch.blocks[i] = std::move(blocks.front());
+    }
+    batch.stats.allocated = groups.size();
+    batch.stats.unallocated = 0;
+    return batch;
+}
+
+HostCache::HostAllocationBatch HostCache::acquireGdsBlocks(std::span<const std::uint32_t> groups,
+                                                           std::span<const std::int32_t> buckets,
+                                                           bool allow_logical_loss, bool whole) {
+    _assert(groups.size() == buckets.size(), "one Host bucket per requested block");
+    std::vector<std::size_t> ends(groups.size());
+    std::iota(ends.begin(), ends.end(), 1);
+    if (whole && !ends.empty()) ends = {groups.size()};
+    auto selected = PlanTieredHostAllocation(store_, groups, buckets, ends, allow_logical_loss, false);
+    if (whole && !std::ranges::all_of(selected.accepted, [](bool accepted) { return accepted; })) {
+        HostAllocationBatch rejected;
+        rejected.blocks.resize(groups.size());
+        rejected.stats.requested = groups.size();
+        rejected.stats.unallocated = groups.size();
+        return rejected;
+    }
+    const auto victims = TieredVictims(selected.plan, std::pmr::get_default_resource());
+    FatalCheck(evictor_
+                   .EvictPlanned(victims, false,
+                                 CacheEvictor::VictimReasons{
+                                     .victim = &CacheEvictor::DeviceEvictionStats::admission,
+                                     .stranded_suffix = &CacheEvictor::DeviceEvictionStats::stranded_suffix,
+                                     .request_reclaim = &CacheEvictor::DeviceEvictionStats::request_reclaim})
+                   .empty(),
+               "a joint Host plan cannot reclaim live Device owners");
+    HostAllocationBatch batch;
+    batch.blocks.resize(groups.size());
+    batch.stats.requested = groups.size();
+    for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
+        std::vector<std::size_t> rows;
+        std::vector<std::int32_t> owners;
+        for (std::size_t row = 0; row < groups.size(); ++row)
+            if (selected.accepted[row] && groups[row] == g) {
+                rows.push_back(row);
+                owners.push_back(buckets[row]);
+            }
+        auto blocks = store_.HostPool()->AcquireBlocksInBuckets(static_cast<std::uint32_t>(g), owners);
+        FatalCheck(blocks.size() == rows.size(), "joint Host placement did not fit its preview");
+        for (std::size_t i = 0; i < rows.size(); ++i) batch.blocks[rows[i]] = std::move(blocks[i]);
+        batch.stats.allocated += rows.size();
+    }
     batch.stats.unallocated = batch.stats.requested - batch.stats.allocated;
     return batch;
 }
@@ -257,18 +258,19 @@ HostCache::HostPlacementPlan HostCache::planHostBoundaries(std::span<const std::
         next_row = boundary.past_end_row;
     }
     _assert(next_row == group_ids.size(), "Host boundaries cover every row");
-    std::vector<std::vector<std::int64_t>> needed(store_.Groups().size());
+    std::vector<BlockPlacementDemand> block_demands(store_.Groups().size());
     for (std::size_t i = 0; i < store_.Groups().size(); ++i)
-        needed[i].resize(store_.Groups()[i].Allocator().ShardCount());
+        block_demands[i].blocks_by_bucket.resize(store_.Groups()[i].Allocator().ShardCount());
     for (std::size_t row = 0; row < group_ids.size(); ++row) {
         _assert(group_ids[row] < store_.Groups().size(), "Host block group id out of range");
         _assert(buckets[row] >= 0 && buckets[row] < store_.Groups()[group_ids[row]].Allocator().ShardCount(),
                 "Host block bucket is outside the group's shard count");
-        ++needed[group_ids[row]][buckets[row]];
+        ++block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
     }
-    HostEvictionPlanner planner{store_, history_, store_.Groups(), *store_.HostPool()};
+    if (store_.UsesGds()) return planHostSegments(group_ids, buckets, boundaries);
+    TierEvictionPlanner planner{store_, history_, *store_.HostPool(), CacheTier::kHost};
     HostPlacementPlan plan;
-    if (planner.Fits(needed)) {
+    if (planner.Fits(block_demands)) {
         plan.num_placed = boundaries.size();
         return plan;
     }
@@ -276,22 +278,22 @@ HostCache::HostPlacementPlan HostCache::planHostBoundaries(std::span<const std::
         plan = planHostSegments(group_ids, buckets, boundaries);
         if (plan.num_placed == boundaries.size()) return plan;
     }
-    for (auto& group_need : needed) std::ranges::fill(group_need, 0);
+    for (BlockPlacementDemand& block_demand : block_demands) std::ranges::fill(block_demand.blocks_by_bucket, 0);
     const std::size_t segment_rows = plan.num_placed == 0 ? 0 : boundaries[plan.num_placed - 1].past_end_row;
-    for (std::size_t row = 0; row < segment_rows; ++row) ++needed[group_ids[row]][buckets[row]];
+    for (std::size_t row = 0; row < segment_rows; ++row) ++block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
     for (const auto& victim : plan.victims) planner.Seed(victim.group_id, victim.location);
 
     for (const HostSegmentRows& boundary : boundaries.subspan(plan.num_placed)) {
         for (std::size_t row = boundary.first_row; row < boundary.past_end_row; ++row)
-            ++needed[group_ids[row]][buckets[row]];
-        if (!planner.Fit(needed)) {
+            ++block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
+        if (!planner.Fit(block_demands)) {
             for (std::size_t row = boundary.first_row; row < boundary.past_end_row; ++row)
-                --needed[group_ids[row]][buckets[row]];
+                --block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
             break;
         }
         ++plan.num_placed;
     }
-    planner.Minimize(needed);
+    planner.Minimize(block_demands);
     for (const auto& set : planner.Victims()) {
         for (const auto& [group_id, location] : set.members) {
             plan.victims.push_back(
@@ -379,6 +381,33 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
         node->latest_state_access_epoch =
             std::max({node->latest_state_access_epoch, metadata.eviction.last_access_epoch, metadata.max_access_epoch});
     }
+}
+
+void HostCache::TouchHostKeys(std::span<const CacheKey> keys) {
+    _assert(store_.HostPool() != nullptr, "TouchHostKeys requires a host pool");
+    const std::uint64_t access_epoch = history_.IssueAccessEpoch();
+    for (const CacheKey& key : keys) {
+        _assert(key.group_id < store_.Groups().size(), "Host touch key group id out of range");
+        PrefixCacheIndex& index = store_.Groups()[key.group_id].Index();
+        // TouchExisting refreshes the entries of the keys whose source block
+        // is present: the entry's own block stands for it.
+        const CacheBlockRef block = index.Find(*store_.HostPool(), key);
+        if (!block) {
+            continue;
+        }
+        index.TouchExisting(*store_.HostPool(), std::span{&key, 1}, std::span{&block, 1}, access_epoch,
+                            /*session=*/nullptr);
+        // A hit keeps its tail young under the per-prior cap.
+        store_.Boundaries().TouchTail(key.content_hash);
+    }
+}
+
+bool HostCache::TryEvictHostEntry(const CacheKey& key) {
+    _assert(store_.HostPool() != nullptr, "TryEvictHostEntry requires a host pool");
+    _assert(key.group_id < store_.Groups().size(), "Host entry key group id out of range");
+    const std::optional<CacheBlockLocation> location = store_.LocationOf(*store_.HostPool(), key.group_id, key);
+    return !location ||
+           evictor_.EvictHostCachedBlock(key.group_id, *location, &CacheEvictor::HostEvictionStats::released);
 }
 
 void HostCache::CacheHostTail(const ContentHash& prior, const TailPublication& tail) {

@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -33,6 +34,9 @@
 #include <vector>
 
 #include "cache/core/cache_types.h"
+#include "cache/coordinator/recovery_index.h"
+#include "cache/core/checkpoint_lifecycle.h"
+#include "cache/prefix/prefix_hasher.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -40,7 +44,7 @@ namespace tokenspeed {
 // State checkpoints ordered by token prefix, including checkpoints inside a
 // page, with each checkpoint's distance to the nearest leaf below it: the
 // newest checkpoint on that branch. Distance counts the later requests that
-// published checkpoints present on either tier: the checkpoints one request
+// published checkpoints present on any tier: the checkpoints one request
 // publishes (in-forward, prompt end, end state) are no step apart. A
 // checkpoint more than leaf_distance from a leaf is aged (CheckpointAging);
 // one within it ranks as a leaf does. The tree holds metadata only, never a
@@ -53,7 +57,7 @@ public:
 
     struct Residency {
         // Every State group holds the checkpoint, per CacheTier.
-        std::array<bool, 2> complete{};
+        std::array<bool, kNumCacheTiers> complete{};
         bool pending_host_store{false};
         // Some State entry or pending store still holds it.
         bool held{false};
@@ -95,6 +99,9 @@ public:
         }
         node.num_tokens = static_cast<std::int32_t>(tokens.size());
         node.access_epoch = access_epoch;
+        node.stamp = watermark_;
+        node.host_stamp = host_watermark_;
+        node.sequence = ++publication_sequence_;
         node.tail.assign(tokens.begin() + static_cast<std::ptrdiff_t>(full_tokens), tokens.end());
         // A shorter checkpoint published after longer ones on its path takes
         // them as children. Only an already interned prefix can have them.
@@ -115,6 +122,7 @@ public:
             tails_by_prior_[prior(node)].insert(&node);
         }
         refresh(&node);
+        if (recovery_index_) node.recovery = recovery_index_->Register(hash, node.num_tokens);
         return true;
     }
 
@@ -127,7 +135,7 @@ public:
         Node& node = it->second;
         const bool was_present = present(node);
         node.residency = residency;
-        if (residency.held) {
+        if (residency.held || node.metadata_holds > 0) {
             if (present(node) != was_present) {
                 for (Node* child : node.children) {
                     reanchor(*child);
@@ -139,7 +147,7 @@ public:
         }
     }
 
-    // The distance of a checkpoint present on either tier.
+    // The distance of a checkpoint present on any tier.
     std::optional<std::int32_t> Distance(const ContentHash& hash) const {
         const auto it = nodes_.find(hash);
         if (it == nodes_.end() || !present(it->second)) {
@@ -173,7 +181,167 @@ public:
         return it != nodes_.end() && !leafWithin(it->second, leaf_distance_, static_cast<std::size_t>(tier), removed);
     }
 
+    // What another coordinator needs to observe a checkpoint this tree knows
+    // (a shared L2 pool's owner, which is sent it with the checkpoint's State
+    // block): its tokens, the chain hashes of its full pages, its tail and
+    // its publishing request's access epoch.
+    struct Checkpoint {
+        std::vector<std::int32_t> tokens;
+        std::vector<std::string> prefix_hashes;
+        std::optional<TailPublication> tail;
+        std::uint64_t access_epoch{0};
+
+        bool operator==(const Checkpoint&) const = default;
+    };
+    std::optional<Checkpoint> CheckpointOf(const ContentHash& hash) const {
+        const auto it = nodes_.find(hash);
+        if (it == nodes_.end()) {
+            return std::nullopt;
+        }
+        const Node& node = it->second;
+        const auto page = static_cast<std::size_t>(prefix_granularity_);
+        const std::size_t pages = node.full_prefix == nullptr ? 0 : static_cast<std::size_t>(node.full_prefix->depth);
+        Checkpoint checkpoint{.access_epoch = node.access_epoch};
+        checkpoint.tokens.resize(static_cast<std::size_t>(node.num_tokens));
+        checkpoint.prefix_hashes.resize(pages);
+        for (const PrefixSegment* segment = node.full_prefix; segment != nullptr; segment = segment->parent) {
+            const auto index = static_cast<std::size_t>(segment->depth - 1);
+            checkpoint.prefix_hashes[index] = segment->hash.ToString();
+            std::ranges::copy(segment->tokens, checkpoint.tokens.begin() + static_cast<std::ptrdiff_t>(index * page));
+        }
+        std::ranges::copy(node.tail, checkpoint.tokens.begin() + static_cast<std::ptrdiff_t>(pages * page));
+        if (!node.tail.empty()) {
+            checkpoint.tail = TailPublication{.tail_tokens = static_cast<std::int32_t>(node.tail.size()), .hash = hash};
+        }
+        return checkpoint;
+    }
+    // A pending import keeps identity and token ancestry, never Device/Host
+    // capacity. After ACK the index entries own residency; cancellation drops
+    // the last metadata hold and removes an otherwise absent point.
+    class MetadataHold {
+    public:
+        MetadataHold() = default;
+        MetadataHold(CheckpointTree& tree, const ContentHash& hash)
+            : tree_{&tree}, hash_{hash}, generation_{tree.generation_} {
+            ++tree.nodes_.at(hash).metadata_holds;
+        }
+        MetadataHold(const MetadataHold&) = delete;
+        MetadataHold& operator=(const MetadataHold&) = delete;
+        MetadataHold(MetadataHold&& other) noexcept
+            : tree_{std::exchange(other.tree_, nullptr)}, hash_{other.hash_}, generation_{other.generation_} {}
+        MetadataHold& operator=(MetadataHold&& other) noexcept {
+            if (this != &other) {
+                Reset();
+                tree_ = std::exchange(other.tree_, nullptr);
+                hash_ = other.hash_;
+                generation_ = other.generation_;
+            }
+            return *this;
+        }
+        ~MetadataHold() { Reset(); }
+        void Reset() noexcept {
+            if (!tree_) return;
+            const auto it = tree_->nodes_.find(hash_);
+            if (it != tree_->nodes_.end() && generation_ == tree_->generation_) {
+                FatalCheck(it->second.metadata_holds > 0, "checkpoint metadata hold underflow");
+                if (--it->second.metadata_holds == 0 && !it->second.residency.held) tree_->remove(it);
+            }
+            tree_ = nullptr;
+        }
+
+    private:
+        CheckpointTree* tree_{nullptr};
+        ContentHash hash_{};
+        std::uint64_t generation_{0};
+    };
+
+    // Compact policy metadata; range dependencies retain the shared history.
+    struct RecoveryPoint {
+        ContentHash hash;
+        std::optional<ContentHash> parent;
+        std::int32_t tokens;
+        double stamp;
+        double host_stamp;
+        bool fresh;
+        std::uint64_t sequence;
+    };
+
+    std::vector<RecoveryPoint> RecoveryPoints() const {
+        std::vector<RecoveryPoint> result;
+        result.reserve(nodes_.size());
+        for (const auto& [hash, node] : nodes_) {
+            RecoveryPoint point{hash,
+                                node.parent ? std::optional{*node.parent->hash} : std::nullopt,
+                                node.num_tokens,
+                                node.stamp,
+                                node.host_stamp,
+                                node.fresh,
+                                node.sequence};
+            result.push_back(std::move(point));
+        }
+        std::ranges::sort(result, {}, &RecoveryPoint::sequence);
+        return result;
+    }
+
+    // One non-owning production receipt per published identity. Natural
+    // checkpoints have no extra-output receipt and incur no forward charge.
+    void AttachProduction(const ContentHash& hash, std::shared_ptr<CheckpointLifecycle> receipt) {
+        auto& node = nodes_.at(hash);
+        if (!node.production) node.production = std::move(receipt);
+    }
+    void RejectFreshProduction(const ContentHash& hash) {
+        const auto it = nodes_.find(hash);
+        if (it != nodes_.end() && it->second.fresh && it->second.production) it->second.production->RejectFresh();
+    }
+
+    void SetGdsEnabled(bool enabled) { gds_enabled_ = enabled; }
+    void SetRecoveryIndex(RecoveryIndex* index) { recovery_index_ = index; }
+    RecoveryIndex* RecoveryDependencies() const { return recovery_index_; }
+    ContentHash PrefixHashAt(const ContentHash& hash, std::int32_t page) const {
+        return segmentAt(nodes_.at(hash), page + 1)->hash;
+    }
+    bool GdsEnabled() const { return gds_enabled_; }
+    ContentHash PrefixIdentityAt(const ContentHash& hash, std::int32_t tokens) const {
+        const auto& node = nodes_.at(hash);
+        _assert(tokens > 0 && tokens <= node.num_tokens, "preview prefix lies inside its checkpoint");
+        const auto full = tokens / prefix_granularity_;
+        const auto tail = tokens % prefix_granularity_;
+        const auto* prior = segmentAt(node, full);
+        const ContentHash seed = prior ? prior->hash : ContentHash{};
+        if (tail == 0) return seed;
+        const auto data = full < node.num_tokens / prefix_granularity_
+                              ? std::span<const std::int32_t>{segmentAt(node, full + 1)->tokens}
+                              : std::span<const std::int32_t>{node.tail};
+        return HashPrefixPage(data.first(tail), seed);
+    }
+    double Watermark() const { return watermark_; }
+    double HostWatermark() const { return host_watermark_; }
+    void CommitHostWatermark(double value) { host_watermark_ = std::max(host_watermark_, value); }
+    void CommitWatermark(double watermark) { watermark_ = std::max(watermark_, watermark); }
+    void Apply(const CheckpointUseEvent& event) noexcept {
+        if (auto it = nodes_.find(event.hash); it != nodes_.end()) {
+            if (gds_enabled_ && spdlog::should_log(spdlog::level::debug)) {
+                const auto cause = event.cause == CheckpointUseEvent::Cause::kLastRelease ? "last_release"
+                                   : event.cause == CheckpointUseEvent::Cause::kPeerUse   ? "peer_use"
+                                                                                          : "acquire";
+                spdlog::debug(
+                    "[GDS] stamp hash={} cause={} device_before={} device_after={} host_before={} host_after={}",
+                    event.hash.ToString(), cause, it->second.stamp, watermark_, it->second.host_stamp, host_watermark_);
+            }
+            it->second.stamp = watermark_;
+            it->second.host_stamp = host_watermark_;
+            if (event.cause != CheckpointUseEvent::Cause::kLastRelease) it->second.fresh = false;
+        }
+    }
+    void RecordUse(const ContentHash& hash) { Apply({hash, CheckpointUseEvent::Cause::kAcquire}); }
+    // A newly produced checkpoint remains fresh when its producer releases it.
+    void RecordRelease(const ContentHash& hash) noexcept { Apply({hash, CheckpointUseEvent::Cause::kLastRelease}); }
+
     void Clear() {
+        ++generation_;
+        watermark_ = 0;
+        host_watermark_ = 0;
+        publication_sequence_ = 0;
         nodes_.clear();
         roots_.clear();
         tails_by_prior_.clear();
@@ -214,6 +382,13 @@ private:
         // Position in the parent's children (or the roots).
         std::size_t slot{0};
         Residency residency{};
+        std::size_t metadata_holds{0};
+        double stamp{0};
+        double host_stamp{0};
+        bool fresh{true};
+        std::uint64_t sequence{0};
+        RecoveryIndex::Registration recovery;
+        std::shared_ptr<CheckpointLifecycle> production;
         // How many children report each value (index 0 unused).
         std::array<std::uint32_t, kMaxDistance + 2> child_values{};
         // What the parent sees, 0 for no checkpoint: a present checkpoint
@@ -221,11 +396,21 @@ private:
         // (one step more unless that ancestor's request published it); an
         // absent one passes on its children's smallest value.
         std::uint8_t value{0};
-        std::array<std::int32_t, 2> aged_distance{};
+        std::array<std::int32_t, kNumCacheTiers> aged_distance{};
     };
 
     static bool present(const Node& node) {
-        return node.residency.complete[0] || node.residency.complete[1] || node.residency.pending_host_store;
+        return std::ranges::any_of(node.residency.complete, std::identity{}) || node.residency.pending_host_store;
+    }
+
+    // Whether the checkpoint is complete on a tier other than `tier`.
+    static bool completeElsewhere(const Residency& residency, std::size_t tier) {
+        for (std::size_t other = 0; other < residency.complete.size(); ++other) {
+            if (other != tier && residency.complete[other]) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static std::uint8_t smallestChildValue(const Node& node) {
@@ -302,7 +487,7 @@ private:
             const Node* below = pending.back();
             pending.pop_back();
             const Residency& residency = below->residency;
-            if (residency.pending_host_store || residency.complete[1 - tier] ||
+            if (residency.pending_host_store || completeElsewhere(residency, tier) ||
                 (residency.complete[tier] && !removed(*below->hash))) {
                 nearest.push_back(below);
             } else {
@@ -519,6 +704,12 @@ private:
         return std::ranges::equal(page.first(prefix.tail.size()), prefix.tail);
     }
 
+    std::uint64_t generation_{0};
+    bool gds_enabled_{false};
+    RecoveryIndex* recovery_index_{nullptr};
+    double watermark_{0};
+    double host_watermark_{0};
+    std::uint64_t publication_sequence_{0};
     std::int32_t prefix_granularity_;
     std::int32_t leaf_distance_;
     std::unordered_map<ContentHash, Node> nodes_;
@@ -526,7 +717,7 @@ private:
     std::unordered_map<ContentHash, std::unordered_set<Node*>> tails_by_prior_;
     std::unordered_map<ContentHash, std::unique_ptr<PrefixSegment>> prefixes_;
     // Per tier and distance, the aged checkpoints complete there.
-    std::array<std::array<std::unordered_set<const Node*>, kMaxDistance + 1>, 2> aged_{};
+    std::array<std::array<std::unordered_set<const Node*>, kMaxDistance + 1>, kNumCacheTiers> aged_{};
 };
 
 // How an eviction plan on `tier` ranks aged State checkpoints: one used at or

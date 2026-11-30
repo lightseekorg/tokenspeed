@@ -24,7 +24,7 @@
 // allocator, prefix index and matcher), their token geometry and match order,
 // the boundary tree and checkpoint tree every group's index entries hold
 // nodes of, the active-parent gauge, and the facts the group specs fix. It
-// references the Device, Host and snapshot pools. The coordinator and its
+// references the Device, Host, Disk and snapshot pools. The coordinator and its
 // components work on it through this interface. Built once; never moves,
 // since index entries point at its trees.
 
@@ -37,10 +37,12 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <unordered_set>
 #include <vector>
 
 #include "cache/cache_group.h"
 #include "cache/coordinator/admission_types.h"
+#include "cache/coordinator/eviction_policy.h"
 #include "cache/coordinator/group_geometry.h"
 #include "cache/core/active_parents.h"
 #include "cache/core/block_pool.h"
@@ -51,8 +53,11 @@
 namespace tokenspeed {
 
 // What a cache mutation reports to its observer (KV cache events): a key
-// stored in or removed from the Device index.
-enum class CacheMutation { kStored, kRemoved };
+// stored in or removed from the Device index (kStored, kRemoved), or a change
+// of a boundary's Host or Disk entries (kLowerTierResidency, keyed by its
+// content hash alone). The boundary of such a change may be one no Device
+// publication ever described: a Host block an L3 read brought in.
+enum class CacheMutation { kStored, kRemoved, kLowerTierResidency };
 using CacheMutationSink = std::function<void(const CacheKey&, CacheMutation)>;
 
 // The first block (page offset) of a tail a group needs: 0 for a group that
@@ -87,26 +92,82 @@ public:
     // write_back_evictions configures the boundary tree to queue dead-node
     // candidates for the write-back policy.
     CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool, BlockPool* host_pool,
-               BlockPool* snapshot_pool, bool write_back_evictions, std::int32_t checkpoint_retention_leaf_distance);
+               BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
+               std::int32_t checkpoint_retention_leaf_distance);
     CacheStore(const CacheStore&) = delete;
+    ~CacheStore() { ClearGroups(); }
     CacheStore& operator=(const CacheStore&) = delete;
     CacheStore(CacheStore&&) = delete;
     CacheStore& operator=(CacheStore&&) = delete;
 
+    void ConfigureEviction(PrefixCacheEvictionConfig config) {
+        _assert(checkpoints_.Size() == 0, "configure eviction before publishing checkpoints");
+        config.Validate();
+        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
+            (disk_pool_ ? config.disk_block_costs.size() != groups_.size() : !config.disk_block_costs.empty()))
+            throw std::invalid_argument("GDS with Disk requires one explicit read cost per cache group");
+        _assert(config.policy != PrefixCacheEvictionConfig::Policy::kGds || NumStateGroups() > 0,
+                "GDS requires at least one State cache group");
+        eviction_config_ = std::move(config);
+        checkpoints_.SetGdsEnabled(UsesGds());
+        checkpoints_.SetRecoveryIndex(UsesGds() ? &recovery_index_ : nullptr);
+    }
+    GdsEvictionStats GdsStats() const {
+        auto stats = gds_stats_;
+        stats.watermark = checkpoints_.Watermark();
+        stats.host_watermark = checkpoints_.HostWatermark();
+        const auto dependencies = recovery_index_.GetStats();
+        stats.ready_units = dependencies.ready;
+        stats.device_ready_units = dependencies.device_ready;
+        stats.pending_units = dependencies.pending;
+        stats.disk_recoverable_units = dependencies.disk_recoverable;
+        stats.disk_route_losses = dependencies.disk_route_losses;
+        stats.broken_units = dependencies.broken;
+        stats.dependency_points = dependencies.points;
+        stats.dependency_ranges = dependencies.ranges;
+        stats.dependency_leaves = dependencies.leaves;
+        return stats;
+    }
+    void CommitGdsStats(const GdsEvictionStats& stats) { gds_stats_.Add(stats); }
+    std::vector<CacheReleaseStats> ReleaseStats() const {
+        std::vector<CacheReleaseStats> result;
+        for (std::size_t group = 0; group < Groups().size(); ++group) {
+            const auto id = static_cast<std::uint32_t>(group);
+            for (const auto tier : {CacheTier::kDevice, CacheTier::kHost}) {
+                const auto* pool = tier == CacheTier::kDevice ? &DevicePool() : HostPool();
+                if (!pool) continue;
+                const auto counts = pool->Released(id);
+                result.push_back({id, tier, counts.child_slots, counts.parents});
+            }
+        }
+        return result;
+    }
+    const PrefixCacheEvictionConfig& EvictionConfig() const { return eviction_config_; }
+    bool WritesBackEvictions() const { return write_back_evictions_; }
+    bool UsesGds() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kGds; }
+    const RecoveryIndex& RecoveryDependencies() const { return recovery_index_; }
+
     std::vector<CacheGroup>& Groups() { return groups_; }
     const std::vector<CacheGroup>& Groups() const { return groups_; }
     // Per-group token -> page arithmetic, aligned with Groups().
-    const std::vector<GroupGeometry>& Geometry() const { return geometry_; }
+    const std::vector<GroupGeometry>& Geometry() const { return metadata_.geometry; }
     // Closed groups first, so non-closed groups match against a settled
     // bound. Replayable groups are absent: they neither constrain nor claim
     // a hit.
-    const std::vector<std::size_t>& MatchOrder() const { return match_order_; }
-    BlockPool& DevicePool() const { return pool_; }
+    const std::vector<std::size_t>& MatchOrder() const { return metadata_.match_order; }
+    BlockPool& DevicePool() { return pool_; }
+    const BlockPool& DevicePool() const { return pool_; }
     // Null without a Host tier.
-    BlockPool* HostPool() const { return host_pool_; }
+    BlockPool* HostPool() { return host_pool_; }
+    const BlockPool* HostPool() const { return host_pool_; }
+    // The local SSD tier below Host (docs/rfcs/0006-disk-tier.md), packed
+    // like the Host. Null without one.
+    BlockPool* DiskPool() { return disk_pool_; }
+    const BlockPool* DiskPool() const { return disk_pool_; }
     // Request-private retraction images: never prefix-indexed, never
     // evicted. Null without one.
-    BlockPool* SnapshotPool() const { return snapshot_pool_; }
+    BlockPool* SnapshotPool() { return snapshot_pool_; }
+    const BlockPool* SnapshotPool() const { return snapshot_pool_; }
     // The Device parents request tables hold. Admit and Restore bind every
     // table they fill to it; the store never moves, so the pointer holds as
     // long as every bound table is destroyed before the store.
@@ -124,23 +185,23 @@ public:
     const BoundaryTree& Boundaries() const { return boundary_tree_; }
 
     std::int32_t PrefixGranularity() const noexcept { return prefix_granularity_; }
-    std::int32_t CheckpointGranularity() const noexcept { return checkpoint_granularity_; }
+    std::int32_t CheckpointGranularity() const noexcept { return metadata_.checkpoint_granularity; }
     // The largest sliding window over the replayable groups; 0 when none is.
-    std::int32_t ReplayWindowTokens() const noexcept { return replay_window_tokens_; }
+    std::int32_t ReplayWindowTokens() const noexcept { return metadata_.replay_window_tokens; }
     // Tokens re-fed ahead of a prefix hit so every replayable group resumes
     // there: the window before the hit, or the whole hit when shorter.
     std::int32_t ReplayTokens(std::int32_t hit_tokens) const {
         _assert(hit_tokens >= 0, "hit tokens must be non-negative");
-        return std::min(replay_window_tokens_, hit_tokens);
+        return std::min(metadata_.replay_window_tokens, hit_tokens);
     }
     // How many groups are State groups. With any, a boundary serves a resume
     // only with a checkpoint boundary at or under it.
-    std::int32_t NumStateGroups() const noexcept { return num_state_groups_; }
+    std::int32_t NumStateGroups() const noexcept { return metadata_.num_state_groups; }
     // The prefix-closed groups, in group order.
-    const std::vector<std::size_t>& RoutingHistoryGroups() const { return routing_history_groups_; }
+    const std::vector<std::size_t>& RoutingHistoryGroups() const { return metadata_.routing_history_groups; }
     // Some group is prefix-closed, and needs every page below a boundary: a
     // State or sliding group resumes past a page that holds nothing.
-    bool HasPrefixClosedGroups() const noexcept { return !routing_history_groups_.empty(); }
+    bool HasPrefixClosedGroups() const noexcept { return !metadata_.routing_history_groups.empty(); }
     bool GroupIsState(std::size_t i) const { return groups_[i].Spec().attn_kind == AttnKind::kState; }
     // A replayable group (CacheGroupSpec::replayable) is regenerated by the
     // model from re-fed prompt tokens instead of being prefix-cached: it takes
@@ -160,7 +221,7 @@ public:
         if (GroupIsState(index)) {
             return 0;
         }
-        return tokenspeed::FirstTailBlockNeeded(groups_[index].Spec(), geometry_[index].BlockGranularity(),
+        return tokenspeed::FirstTailBlockNeeded(groups_[index].Spec(), metadata_.geometry[index].BlockGranularity(),
                                                 tail_tokens);
     }
     // A run of table slots, [first, past_end).
@@ -224,12 +285,16 @@ public:
     BoundaryResidency DeviceBoundaryResidency(const CacheKey& boundary, std::int32_t tail_tokens) const;
     // The pool of a tier.
     template <CacheTier Tier>
-    BlockPool& TierPool() const {
+    const BlockPool& TierPool() const {
         if constexpr (Tier == CacheTier::kDevice) {
             return pool_;
+        } else if constexpr (Tier == CacheTier::kHost) {
+            FatalCheck(host_pool_ != nullptr, "Host cache tier is not configured");
+            return *host_pool_;
+        } else {
+            FatalCheck(disk_pool_ != nullptr, "Disk cache tier is not configured");
+            return *disk_pool_;
         }
-        FatalCheck(host_pool_ != nullptr, "Host cache tier is not configured");
-        return *host_pool_;
     }
     // The keys of a tail ending tail_tokens into the page `hash` names, in
     // group i (TailBlocksFor of them).
@@ -261,15 +326,38 @@ public:
     // window; empty when the probe hit nothing or no group replays.
     std::vector<GroupDemand> ReplayedDemands(const PrefixProbe& prefix, std::span<const GroupDemand> demands) const;
 
-    // The observer of Device index stores and removals; empty for none.
+    // The observer of Device index stores and removals, and of the boundary
+    // tree's Host entry changes; empty for none.
     const CacheMutationSink& MutationSink() const { return mutation_sink_; }
-    void SetMutationSink(CacheMutationSink sink) { mutation_sink_ = std::move(sink); }
+    void SetMutationSink(CacheMutationSink sink);
+
+    // Recorded write-back identities, maintained by PendingHostStore. They
+    // protect a pending recovery route but are never readable Host hits.
+    const std::unordered_set<CacheKey, CacheKeyHash>& PendingHostKeys() const { return pending_host_keys_; }
+
+    bool HasReservedHostKey(const CacheKey& key) const { return reserved_host_keys_.contains(key); }
 
     // Drops every group, and with them the index entries holding the trees'
     // nodes, while whoever their entries point at still exists.
-    void ClearGroups() { groups_.clear(); }
+    void ClearGroups() {
+        // Stop dependency observers before destroying matchers/geometry that
+        // their callbacks read. Entry RAII still releases residency afterward.
+        checkpoints_.Clear();
+        groups_.clear();
+    }
 
 private:
+    // Derived once from the group specs; publication never changes this geometry.
+    struct GroupMetadata {
+        std::vector<GroupGeometry> geometry;
+        std::vector<std::size_t> match_order;
+        std::vector<std::size_t> routing_history_groups;
+        std::int32_t checkpoint_granularity{1};
+        std::int32_t replay_window_tokens{0};
+        std::int32_t num_state_groups{0};
+    };
+    static GroupMetadata buildGroupMetadata(std::span<const CacheGroup> groups, std::int32_t prefix_granularity);
+
     // Reuse the caller's key storage and expand only the selected groups.
     template <typename GroupRange, typename Visit>
     void ForEachBoundaryKeyIn(CacheKey& key, std::int32_t tail_tokens, const GroupRange& group_indices,
@@ -295,22 +383,25 @@ private:
     // its page's chain hash below the full pages, the tail hash from there on.
     CacheKey historyBlockKey(std::size_t group_index, const CompletedPages& completed, std::int32_t block) const;
 
+    friend class CacheEvictor;
+    std::unordered_set<CacheKey, CacheKeyHash> pending_host_keys_;
+    std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;
+    GdsEvictionStats gds_stats_;
+    bool write_back_evictions_;
+    PrefixCacheEvictionConfig eviction_config_{PrefixCacheEvictionConfig::Lru()};
     BlockPool& pool_;
-    BlockPool* host_pool_{nullptr};
-    BlockPool* snapshot_pool_{nullptr};
-    std::int32_t prefix_granularity_{0};
+    BlockPool* const host_pool_;
+    BlockPool* const disk_pool_;
+    BlockPool* const snapshot_pool_;
+    const std::int32_t prefix_granularity_;
     // Built before the groups and dropped after them: their index entries
     // hold the trees' nodes.
+    RecoveryIndex recovery_index_;
     CheckpointTree checkpoints_;
     BoundaryTree boundary_tree_;
     std::vector<CacheGroup> groups_;
-    std::vector<GroupGeometry> geometry_;
-    std::vector<std::size_t> match_order_;
+    const GroupMetadata metadata_;
     ActiveParents active_parents_;
-    std::int32_t checkpoint_granularity_{1};
-    std::int32_t replay_window_tokens_{0};
-    std::int32_t num_state_groups_{0};
-    std::vector<std::size_t> routing_history_groups_;
     CacheMutationSink mutation_sink_;
 };
 

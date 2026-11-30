@@ -21,6 +21,7 @@
 #include "cache/coordinator/storage_queries.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -29,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "cache/tier/peer.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -89,9 +91,20 @@ StorageQuery StorageQueries::SharedPrefixKeys(const PromptPrefix& prompt, std::s
         const auto grain = store_.Geometry()[i].BlockGranularity();
         const auto per_prefix = store_.PrefixGranularity() / grain;
         const auto full_blocks = full_tokens / grain;
-        const auto first = group.Matcher().IsPrefixClosed()
-                               ? 0
-                               : store_.SlidingWindowBlocks(static_cast<std::int32_t>(i), prompt.max_tokens).first;
+        std::int32_t first = 0;
+        if (!group.Matcher().IsPrefixClosed()) {
+            const auto window = store_.SlidingWindowBlocks(static_cast<std::int32_t>(i), prompt.max_tokens);
+            first = window.first;
+            const auto sink = store_.SinkBlocksBelow(static_cast<std::int32_t>(i), window);
+            for (auto block = sink.first; block < std::min(sink.past_end, full_blocks); ++block) {
+                if (!add(CacheKey{.group_id = group.Id(),
+                                  .content_hash = ContentHash{prompt.prefix_hashes[block / per_prefix]},
+                                  .page_offset = block % per_prefix})) {
+                    result.max_tokens = -1;
+                    return result;
+                }
+            }
+        }
         for (auto block = first; block < full_blocks; ++block) {
             if (!add(CacheKey{.group_id = group.Id(),
                               .content_hash = ContentHash{prompt.prefix_hashes[block / per_prefix]},
@@ -167,17 +180,17 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
             boundary.tail_tokens > 0
                 ? std::optional{TailPublication{.tail_tokens = boundary.tail_tokens, .hash = boundary.hash}}
                 : std::nullopt;
-        PrefixProbe::Tier device = local.device;
-        PrefixProbe::Tier probe;
-        prober_.ProbeHostSuffix(candidate, *local.group_keys, store_.MatchOrder(), local_tokens, &possible, device,
-                                probe);
+        const auto suffix = prober_.ProbeHostSuffix(candidate, *local.group_keys, store_.MatchOrder(), local_tokens,
+                                                    &possible, local.device);
+        const PrefixProbe::Tier& probe = suffix.host;
         _assert(probe.num_common_tokens == candidate.max_tokens, "an optimistic candidate must match completely");
         std::vector<CacheKey> additional;
         std::vector<std::int32_t> additional_tokens;
         std::unordered_set<CacheKey, CacheKeyHash> distinct;
         bool fits = true;
         forEachStorageDependency(
-            probe, *local.group_keys, device.full_page_tokens, [&](const CacheKey& key, std::int32_t logical_block) {
+            probe, *local.group_keys, suffix.device.full_page_tokens,
+            [&](const CacheKey& key, std::int32_t logical_block) {
                 if (!fits || host_.ContainsHostCachedBlock(key) || selected.contains(key) ||
                     !distinct.insert(key).second)
                     return;
@@ -203,6 +216,24 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
 
 StorageReservation StorageQueries::ReserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                         std::size_t max_blocks) {
+    return reserveStoragePrefix(prompt, hits, max_blocks, max_blocks, nullptr, nullptr);
+}
+
+StorageReservation StorageQueries::ReserveExactStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
+                                                             std::size_t available, std::size_t limit, bool& retry) {
+    retry = false;
+    return reserveStoragePrefix(prompt, hits, available, limit, &retry, nullptr);
+}
+
+StorageReservation StorageQueries::ReserveDiskPrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
+                                                     std::size_t max_blocks) {
+    FatalCheck(store_.DiskPool() != nullptr, "Disk prefix reservation requires a Disk pool");
+    return reserveStoragePrefix(prompt, hits, max_blocks, max_blocks, nullptr, store_.DiskPool());
+}
+
+StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
+                                                        std::size_t max_blocks, std::size_t limit, bool* exact_retry,
+                                                        const BlockPool* source_pool) {
     const std::unordered_set<CacheKey, CacheKeyHash> remote(hits.begin(), hits.end());
     // The Device-only probe: the reservation matches the Host suffix (Host and
     // remote) above its boundary again, under the same Host-suffix rule as
@@ -222,27 +253,44 @@ StorageReservation StorageQueries::ReserveStoragePrefix(const PromptPrefix& prom
         groups.clear();
         buckets.clear();
         result.keys.clear();
+        result.logical_blocks.clear();
         result.blocks.clear();
+        result.sources.clear();
         result.tail.reset();
         result.tail_prior = ContentHash{};
-        PrefixProbe::Tier device = device_only;
-        PrefixProbe::Tier probe;
-        prober_.ProbeHostSuffix(candidate, group_keys, store_.MatchOrder(), device_only.num_common_tokens, &remote,
-                                device, probe);
-        if (probe.num_common_tokens <= device_only.num_common_tokens) return {};
+        const auto suffix = prober_.ProbeHostSuffix(candidate, group_keys, store_.MatchOrder(),
+                                                    device_only.num_common_tokens, &remote, device_only);
+        const PrefixProbe::Tier& probe = suffix.host;
+        if (probe.num_common_tokens <= device_only.num_common_tokens ||
+            (exact_retry && probe.num_common_tokens != prompt.max_tokens))
+            return {};
+        bool missing_source = false;
         const auto pin = [&](const CacheKey& key, std::int32_t logical_block) {
+            if (missing_source) return;
             auto ref = store_.AcquireHostCachedBlock(key);
             if (ref) {
                 warm_blocks.push_back(std::move(ref));
             } else {
+                std::int32_t bucket = logical_block % store_.Groups()[key.group_id].Spec().shard_count;
+                if (source_pool != nullptr) {
+                    auto source = store_.Groups()[key.group_id].Index().Find(*source_pool, key);
+                    if (!source) {
+                        missing_source = true;
+                        return;
+                    }
+                    bucket = store_.Groups()[key.group_id].Allocator().BucketOf(source->Location());
+                    result.sources.push_back(std::move(source));
+                }
                 result.keys.push_back(key);
+                result.logical_blocks.push_back(logical_block);
                 groups.push_back(key.group_id);
-                buckets.push_back(logical_block % store_.Groups()[key.group_id].Spec().shard_count);
+                buckets.push_back(bucket);
             }
         };
         // Protect warm dependencies only while allocating destinations. They
         // stay evictable during I/O; ordinary admission matches the cache again.
-        forEachStorageDependency(probe, group_keys, device.full_page_tokens, pin);
+        forEachStorageDependency(probe, group_keys, suffix.device.full_page_tokens, pin);
+        if (missing_source) return {};
         if (probe.tail) {
             result.tail_prior =
                 probe.full_page_tokens == 0
@@ -251,18 +299,95 @@ StorageReservation StorageQueries::ReserveStoragePrefix(const PromptPrefix& prom
             result.tail = TailPublication{.tail_tokens = probe.tail->tail_tokens, .hash = probe.tail->hash};
         }
         if (result.keys.empty()) return {};
-        if (result.keys.size() + warm_blocks.size() <= max_blocks) {
-            auto allocation = host_.AcquireHostBlocks(groups, buckets);
+        const auto needed = result.keys.size() + warm_blocks.size();
+        if (exact_retry && needed > limit) return {};
+        if (needed <= max_blocks) {
+            auto allocation = host_.AcquireHostLanding(groups, buckets);
             if (allocation.stats.allocated == groups.size()) {
+                result.num_tokens = probe.num_common_tokens;
                 result.blocks = std::move(allocation.blocks);
                 return result;
             }
+        }
+        if (exact_retry) {
+            *exact_retry = true;
+            return {};
         }
         // Re-run the matcher; a window/state mask cannot be truncated safely.
         candidate.max_tokens = probe.num_common_tokens - 1;
         candidate.tail.reset();
     }
     return {};
+}
+
+std::int32_t StorageQueries::ResumableStorageTokens(const PromptPrefix& prompt, std::span<const CacheKey> hits) const {
+    if (hits.empty() || prompt.max_tokens <= 0) return 0;
+    const std::unordered_set<CacheKey, CacheKeyHash> remote(hits.begin(), hits.end());
+    const PreparedPrefixKeys keys = prober_.ResolvePreparedPrefixKeys(prompt);
+    const auto& group_keys = *keys;
+    const PrefixProbe::Tier device_only =
+        prober_.ProbeTier(prompt, group_keys, store_.MatchOrder(), /*claim_partial=*/true);
+    const auto suffix = prober_.ProbeHostSuffix(prompt, group_keys, store_.MatchOrder(), device_only.num_common_tokens,
+                                                &remote, device_only);
+    return std::max(device_only.num_common_tokens, suffix.host.num_common_tokens);
+}
+
+PrefixProber::PrefixListing StorageQueries::ListWithDisk(const PromptPrefix& prompt,
+                                                         std::span<const CacheKey> disk_hits) const {
+    const BlockPool* disk_pool = store_.DiskPool();
+    if (disk_pool == nullptr || disk_hits.empty()) return {};
+    const std::unordered_set<CacheKey, CacheKeyHash> disk(disk_hits.begin(), disk_hits.end());
+    const PreparedPrefixKeys keys = prober_.ResolvePreparedPrefixKeys(prompt);
+    const auto& group_keys = *keys;
+    const PrefixProbe::Tier device_only =
+        prober_.ProbeTier(prompt, group_keys, store_.MatchOrder(), /*claim_partial=*/true);
+    // The Disk's keys stand in as Host hits, as for a Disk prefetch.
+    const auto suffix = prober_.ProbeHostSuffix(prompt, group_keys, store_.MatchOrder(), device_only.num_common_tokens,
+                                                &disk, device_only);
+    if (suffix.host.num_common_tokens <= device_only.num_common_tokens) return {};
+    PrefixProber::PrefixListing out{.num_tokens = suffix.host.num_common_tokens};
+    bool missing = false;
+    const auto list = [&](const CacheKey& key, std::int32_t logical_block, bool device_part) {
+        const auto& group = store_.Groups()[key.group_id];
+        const bool state = store_.GroupIsState(key.group_id);
+        // A State group's one checkpoint, the Device's first.
+        if (state && std::ranges::any_of(out.pages, [&](const PrefixProber::ListedPage& page) {
+                return page.key.group_id == key.group_id;
+            })) {
+            return;
+        }
+        std::array<std::pair<const BlockPool*, CacheTier>, 3> tiers{
+            std::pair{&store_.DevicePool(), CacheTier::kDevice},
+            std::pair{store_.HostPool(), CacheTier::kHost},
+            std::pair{disk_pool, CacheTier::kDisk},
+        };
+        for (const auto& [pool, tier] : tiers) {
+            if (pool == nullptr || (device_part && tier != CacheTier::kDevice)) continue;
+            if (const auto location = group.Index().LocationOf(*pool, key)) {
+                out.pages.push_back(PrefixProber::ListedPage{
+                    .key = key,
+                    .slot = state ? kPeerStateSlot : logical_block,
+                    .tier = tier,
+                    .block_id = pool->ResolveCacheBlockId(group.Id(), *location),
+                });
+                return;
+            }
+        }
+        missing = true;
+    };
+    // ProbeHostSuffix overwrites suffix.device whenever a longer Host/Disk
+    // suffix exists; even when split_tokens == 0 (all KV pages live on Disk),
+    // suffix.device.per_group can still hold a Device-resident State checkpoint
+    // or Device tail (while pure-KV groups have empty hits when split == 0).
+    if (!suffix.device.per_group.empty()) {
+        forEachStorageDependency(suffix.device, group_keys, /*floor_tokens=*/0,
+                                 [&](const CacheKey& key, std::int32_t block) { list(key, block, true); });
+    }
+    forEachStorageDependency(suffix.host, group_keys, suffix.device.full_page_tokens,
+                             [&](const CacheKey& key, std::int32_t block) { list(key, block, false); });
+    // A match is read off the indexes it found the keys in.
+    _assert(!missing, "a listed key is on no tier");
+    return out;
 }
 
 }  // namespace tokenspeed

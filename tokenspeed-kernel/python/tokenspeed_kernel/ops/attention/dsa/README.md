@@ -34,7 +34,7 @@ optional LSE is FP32 in natural-log units. Empty selections produce zero
 output and negative-infinite LSE. Negative slots inside a visible prefix are
 masked. Omitting lengths inspects the full selected-slot width.
 
-The pinned FlashInfer 0.7.4 provides the Prims-TS sparse MLA wrapper. Select
+The pinned FlashInfer 0.7.6 provides the Prims-TS sparse MLA wrapper. Select
 `solution="flashinfer_prims"` in the kernel API, or set
 `TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_PREFILL=flashinfer_prims_dsa_prefill`
 and `TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_DECODE=flashinfer_prims_dsa_decode`
@@ -76,9 +76,13 @@ and CUDA Graph replay.
 
 ## DCP local candidate selection
 
-`deep_gemm_dsa_index_candidates` scores compact owned Index-K pages. Its
-local top-k uses a length-aware selector with the original compact lengths,
-so selection excludes the unused logits tail. Empty shards keep length zero
+`deep_gemm_dsa_index_candidates` scores compact owned Index-K pages. It reads
+index queries with any row stride (a projection's column view) and declares
+`INDEX_CANDIDATE_SCORES_OUT_FEATURE`: its gather writes the scores straight
+into a caller's `scores_out` rows, -inf for invalid candidates, and the
+positions into their own contiguous matrix. Its local top-k uses a
+length-aware selector with the original compact lengths, so selection
+excludes the unused logits tail. Empty shards keep length zero
 for selection even though DeepGEMM's scoring scheduler needs a nonzero dummy
 length. Selectors are tried in this order:
 
@@ -137,12 +141,17 @@ cache ownership are unchanged.
 
 Runtime DCP merges every rank's gathered candidates with
 `dsa_merge_candidates`, and every rank must select the same ones from the same
-records. `triton_dsa_merge_candidates` takes a global `torch.topk`; its gather
-kernel processes selected entries in bounded blocks, so the block size does not
-restrict `topk`. On NVIDIA, `cuda_dsa_merge_candidates` (topk 512, 1024 or 2048)
-finds the k-th largest score with the CUDA persistent-radix `persistent_topk`,
-whose atomics pick among tied scores in arrival order, and then keeps every
-candidate above that score and the first tied ones, in candidate order.
+records. Neither top-k a solution runs picks among tied scores reproducibly:
+`triton_dsa_merge_candidates` takes a global `torch.topk`, which on ROCm keeps
+different tied candidates on identical inputs, and on NVIDIA
+`cuda_dsa_merge_candidates` (topk 512, 1024 or 2048) takes the CUDA
+persistent-radix `persistent_topk`, whose atomics pick them in arrival order.
+Both use only the k-th largest score and then keep every candidate above it
+and the first tied ones, in candidate order, with one selection kernel that
+processes entries in bounded blocks, so the block size does not restrict
+`topk`. On gfx950, `gluon_dsa_merge_candidates_gfx950` makes the same
+selection in one launch, radix-selecting the k-th score of a row held in
+registers (see the AMD ops README), for rows of at most 32768 candidates.
 
 When a rank needs only its own share of that selection as local cache slots,
 `dsa_select_owned_candidates` takes the ranks' gathered FP32 score planes
@@ -153,15 +162,19 @@ quota from the same planes, keeps its own candidates above the score and its
 share of the first tied ones (ranks in order, then candidate order), and
 writes `local_page_table[request, position // page_size] * page_size +
 position % page_size` in candidate order, padded with -1, with the count per
-row. That is bit for bit `cuda_dsa_merge_candidates`' selection compacted to
-the rank's slots, without exchanging positions; `triton_dsa_merge_candidates`
-selects the same candidates in score order. A score plane reads an invalid
+row. That is bit for bit the `dsa_merge_candidates` selection compacted to
+the rank's slots, without exchanging positions. A score plane reads an invalid
 candidate off its score, so `scores_out` holds -inf for every -1 offset.
-Only gfx950 registers it, as one launch over the gathered planes:
-`dsa_select_owned_candidates_supported` accepts a power-of-two rank count, a
-power-of-two topk of at least 512, at most 16384 gathered scores per row and
-rank chunks within 32-bit offsets, and refuses other platforms. A KVP decode
-whose sizes it refuses merges the candidates instead.
+gfx950 and SM100/SM103 register it for a topk of 512, 1024, or 2048, each as
+one launch over the gathered planes. gfx950's leaf accepts a power-of-two rank
+count, at most 16384 gathered scores per row, and rank chunks within 32-bit
+offsets. `cute_dsl_dsa_select_owned_candidates` runs one 1024-thread CTA per
+row: the row's scores stay in registers, three radix digits of 11, 11, and 10
+bits over a shared-memory histogram find the k-th largest score, and two block
+scans keep the rank's candidates in candidate order. It accepts two or more
+power-of-two ranks and at most 32768 gathered scores per row.
+`dsa_select_owned_candidates_supported` refuses other sizes and platforms; a
+KVP decode whose sizes it refuses merges the candidates instead.
 
 ## Materialized Triton row top-k
 
@@ -218,6 +231,7 @@ never convert a plane:
 | `uint8` | `fp8_scaled` | `packed` | `[slots, head_dim + 4 * head_dim / 128]`: FP8 E4M3 keys followed by one four-byte scale word per 128 elements |
 | `uint8` | `fp8_scaled` | `page_planar` | any other uint8 shape: per-page planes of keys and scales, the outer page stride possibly padded |
 | `bfloat16` | `bf16` | `packed` | `[slots, head_dim]`: the keys as the indexer produced them, no scale plane |
+| `uint8`, named by the caller | `mxfp4` | `packed` or `page_planar` | `[slots, head_dim / 2 + head_dim / 32]` (DSV4.1's 68-byte index rows): each page stores the E2M1 code bytes of all its slots first, then one word of four UE8M0 scales per slot |
 
 An index-K plane can be a view into a shared cache arena. Both its key view
 and its scale view must preserve the plane's storage offset. The packed FP8
@@ -244,6 +258,18 @@ selection does not promise lowest-index ties), no `forced_initial_local`, and
 no `index_k_workspace_rows`. They serve the plane path with
 `batch_invariant=False`; `plan_dsa_topk` and workspace-row prefill do not
 select them.
+
+On sm100, `deep_gemm_dsa_decode_topk_mxfp4`,
+`deep_gemm_dsa_prefill_topk_mxfp4` and `deep_gemm_dsa_index_candidates_mxfp4`
+score a packed `mxfp4` plane with mxfp4 queries (`MXFP4_INDEX_QUERY_FORMAT`, as
+`dsa_quantize_index_query_mxfp4` packs them): DeepGEMM's sm100 MQA logits
+apply the query and key scales inside the MMA, so only `softmax_scale` is
+folded into the weights. They take 32 or 64 heads, `head_dim` 128 and page
+size 64 (the top-k leaves top-k 512/1024/2048), and share the FP8 leaves'
+scoring launch and selection, features included; the candidates leaf serves
+KVP decode and prefill. The prefill leaf gathers its workspace rows from the
+plane and takes no rows (`index_k_workspace_rows`), so query-context-parallel
+prefill refuses an mxfp4 plane at construction.
 
 `dsa_prefill_topk` also takes the index keys as rows already in
 workspace-row order instead of a plane (the query-context-parallel history
@@ -313,6 +339,27 @@ served only by cores declaring `slot_order={"sorted", ...}`, which receive
 the choice as the `slot_order` keyword. Asking a silent core for `sorted`
 is a `ValueError`, not a silent fallback.
 
+## Hopper BF16 paged scoring
+
+`dsa_paged_score` takes consecutive `q_len_per_req` query rows per request and
+one page-table row per request. `context_lens` gives each query's visible token
+count. The output columns follow logical token order. The TMA inputs
+require 16-byte aligned Q and K addresses, non-overlapping outer strides
+that are multiples of 16 bytes, and unit stride in the head dimension.
+The context lengths use unit stride.
+
+For H200 batches with 16 or 32 index heads, 64- or 128-token pages and
+32K–256K history, the paged scorer estimates the K tile count from the total
+query rows and the history width rounded down to a power of two. It targets
+eight tiles per CTA and caps the budget at three CTA waves when the estimate
+is at most 8,192 tiles. Larger estimates use the default partition policy.
+Fewer partitions reduce CTA setup and repeated Q loads.
+
+The 78-SM Hopper configuration uses the same wave estimate for power-of-two
+batches with one query per request and 64-token pages. Its 8,192-tile limit
+uses the actual history width, so batch 8 at 96K uses the default partition
+policy.
+
 ## Fused decode top-k (`cute_dsl_dsa_decode_topk`)
 
 On SM100-SM103 the `cute_dsl` leaf runs a decode step's indexer tail in two
@@ -353,8 +400,45 @@ its index keys: `index_k_layernorm_fp8_scatter_and_quantize_query`
 `index_k_layernorm_fp8_scatter` (one warp, so the key's LayerNorm sums in the
 same order) and of `quantize_index_query_weights`, so the plane's bytes and
 the query and weights are bit-identical to the two separate launches. Mixed
-rounds, prefill, and KV-parallel decode keep the separate write; decode rounds
-of the K3 decode chain run the fused decode front below instead.
+rounds and prefill keep the separate write; decode rounds of the K3 decode
+chain, KV-parallel or not, run the fused decode front below instead.
+
+## KVP decode candidates (`cute_dsl_dsa_decode_index_candidates`)
+
+`dsa_decode_index_candidates` scores and selects a KVP decode's local index
+candidates: each row's exact local top-k over this rank's compact owned pages
+(`DSAIndexCandidatePages`), as logical positions and FP32 logits, `-1` and
+`-inf` for invalid candidates, the scores written straight into a send
+buffer's rows (`scores_out`). It serves decode rows without mandatory windows,
+each request's `query_group_size` rows consecutive;
+`dsa_decode_index_candidates_supported` decides from host sizes, the request
+count among them, and the owned decode top-k (`select_owned_dsa_topk`) falls
+back to `dsa_index_candidates` where it refuses.
+
+On SM100-SM103 the `cute_dsl` leaf runs the fused decode top-k's kernels in a
+KVP mode after the shared query quantization (`compile_candidates`):
+
+- The scorer scores every request whose last row sees more than `topk` keys
+  over every rank (`row_lengths`), as a rank's share of the merged top-k is
+  unknown before the merge, over the request's compact pages: its last row's,
+  of which every earlier row sees a prefix. Each row stops at its own local
+  length, as rows of one verify window can end on different ranks' pages.
+  Logits are bit-identical to `deep_gemm_dsa_index_candidates`' (the same FP8
+  MMA and FP32 head sum).
+- The select keeps each row's exact top-k (ties at the threshold to the lowest
+  keys) and writes each key's logical position through the request's logical
+  page columns and its logit, recovered from its order key. A row of at most
+  `topk` keys takes all of them with their logits. A row whose `row_lengths`
+  fit `topk` takes all its keys in key order, scored 0, without logits: the
+  merged selection keeps every one of them anyway.
+- Rows, requests, columns and strides are runtime values: one compile per
+  `query_group_size`. At most 4096 requests per call; `topk` 1024-4096 in
+  steps of 1024.
+
+On GB300, a KVP8 rank's decode candidates of eight rows over 1.5K-token
+contexts take 8.2 us against 32.9 us for the DeepGEMM leaf (quantization,
+paged logits, scrub, selection and gather), 11.5 against 19.4 us for 128 rows
+over 16K tokens, and 27.8 against 31.8 us for 128 rows over 64K tokens.
 
 ## Fused decode front (`cute_dsl_dsa_decode_front`)
 
@@ -398,9 +482,11 @@ compile per 16-row tile and slot / LayerNorm dtype.
 
 Kimi-K3.1 selects the front at construction only with the fused decode top-k
 (`index_k_write_quantizes_query`) and takes it for decode rounds of the decode
-chain without KV placement or a breakable capture; the front runs inside the
-layer's eager break, and `forward_dsa_core` takes its outputs as
-`written_index_query`. Prefill, mixed and KV-parallel rounds, the non-chain
+chain without a breakable capture; the front runs inside the layer's eager
+break, and `forward_dsa_core` takes its outputs as `written_index_query`. Under
+a KVP placement the round's slots are virtual: `slot_owner` hands the front
+`virtual_slots_to_local`'s geometry, and the front writes only this rank's
+index keys, at their local slots. Prefill and mixed rounds, the non-chain
 forward and bitwise numerics keep the separate launches.
 
 ## Row top-k selection in CuTe DSL (`_cute_dsl/deep_select.py`)
@@ -527,7 +613,7 @@ Rows that several calls score against the same table, such as every DCP
 decode indexer layer of one forward, can share one compaction.
 `plan_dsa_index_candidates` selects the leaf `dsa_index_candidates` would
 select and compacts the table once when that leaf declares
-`INDEX_CANDIDATE_PAGES_FEATURE` (`deep_gemm_dsa_index_candidates` does).
+`INDEX_CANDIDATE_PAGES_FEATURE` (both DeepGEMM candidate leaves do).
 For any other leaf, or for zero rows, it returns `None`. The query, weights
 and cache only supply the selection signature and traits. The result is a
 `DSAIndexCandidatePages`; `rows(start, end)` views a query tile's rows.

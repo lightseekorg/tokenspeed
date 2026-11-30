@@ -21,8 +21,11 @@
 """MXFP4 MegaMoE numerics, uneven/empty EP owners and CUDA graph replay.
 
 Run with pytest for EP1, or torchrun --standalone --nproc-per-node=2 -m pytest.
+The heterogeneous replay case records the actual symmetric-memory tensor and
+process group around its blocking initialization, before graph capture.
 """
 
+import json
 import os
 from functools import partial
 
@@ -30,6 +33,11 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_fp8_groups,
+    dequantize_mxfp4,
+    fake_quantize_fp8_groups,
+)
 from tokenspeed_kernel.ops.moe import (
     deep_gemm,
     moe_apply,
@@ -45,13 +53,15 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(scope="module")
 def group(tmp_path_factory):
-    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", "0")))
+    torch.cuda.set_device(device)
+    # Bind NCCL before symmetric-memory rendezvous and graph capture.
     if "RANK" in os.environ:
-        dist.init_process_group("nccl")
+        dist.init_process_group("nccl", device_id=device)
     else:
         path = tmp_path_factory.mktemp("deepgemm") / "rendezvous"
         dist.init_process_group(
-            "nccl", init_method=f"file://{path}", rank=0, world_size=1
+            "nccl", init_method=f"file://{path}", rank=0, world_size=1, device_id=device
         )
     previous = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -60,32 +70,11 @@ def group(tmp_path_factory):
     dist.destroy_process_group()
 
 
-def _dequant(packed, scales):
-    levels = torch.tensor(
-        [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6],
-        device=packed.device,
-    )
-    codes = torch.stack((packed & 15, packed >> 4), -1).flatten(-2).long()
-    sf = torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
-    return levels[codes] * sf
-
-
 def _fp8(x):
-    if not x.numel():
-        return x
-    groups = x.reshape(x.shape[0], -1, 32)
-    scale = torch.exp2(
-        torch.ceil(torch.log2(groups.abs().amax(-1).clamp_min(1e-4) / 448))
+    """MXFP8 round trip of the staged activations (amax floor 1e-4)."""
+    return fake_quantize_fp8_groups(
+        x, 32, power_of_two_scale=True, min_scale=1e-4 / 448
     )
-    return (
-        (groups / scale.unsqueeze(-1)).to(torch.float8_e4m3fn).float()
-        * scale.unsqueeze(-1)
-    ).reshape_as(x)
-
-
-def _dequant_fp8(weights, scales):
-    scale = torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
-    return weights.float() * scale
 
 
 class Experts(nn.Module):
@@ -127,7 +116,7 @@ class Experts(nn.Module):
             if not rows.numel():
                 continue
             gate, up = (
-                (xq[rows] @ _dequant(w13[expert], sf13[expert]).T)
+                (xq[rows] @ dequantize_mxfp4(w13[expert], sf13[expert]).T)
                 .to(torch.bfloat16)
                 .float()
                 .chunk(2, -1)
@@ -135,7 +124,7 @@ class Experts(nn.Module):
             # DeepGEMM rounds FC1 to BF16 and applies routing weights before
             # quantizing the intermediate activation for FC2.
             inter = _fp8(F.silu(gate) * up * scores[rows, slots, None])
-            value = inter @ _dequant(w2[expert], sf2[expert]).T
+            value = inter @ dequantize_mxfp4(w2[expert], sf2[expert]).T
             result.index_add_(0, rows, value)
         return result
 
@@ -203,10 +192,53 @@ def test_uneven_empty_and_graph_replay(group):
         torch.testing.assert_close(captured, actual, atol=0, rtol=0)
 
 
-def test_heterogeneous_dp_graph_replay_with_shared_expert(group):
+def _trace_symmetric_rendezvous(monkeypatch):
+    import torch.distributed._symmetric_memory as symm_mem
+
+    rendezvous = symm_mem.rendezvous
+    sequence = 0
+
+    def traced(tensor, group):
+        nonlocal sequence
+        sequence += 1
+        # Read the allocation that DeepGEMM actually passes to Torch. Tensor
+        # and process-group metadata require no device wait or new collective.
+        record = {
+            "sequence": sequence,
+            "rank": group.rank(),
+            "world_size": group.size(),
+            "group_name": group.group_name,
+            "group_ranks": dist.get_process_group_ranks(group),
+            "group_backend": dist.get_backend(group),
+            "symmetric_backend": symm_mem.get_backend(tensor.device),
+            "shape": list(tensor.shape),
+            "stride": list(tensor.stride()),
+            "dtype": str(tensor.dtype),
+            "device": str(tensor.device),
+            "nbytes": tensor.numel() * tensor.element_size(),
+            "storage_nbytes": tensor.untyped_storage().nbytes(),
+            "storage_offset": tensor.storage_offset(),
+            "torch_version": torch.__version__,
+        }
+        print(
+            f"[mega-moe-rendezvous] {json.dumps(record | {'phase': 'enter'})}",
+            flush=True,
+        )
+        result = rendezvous(tensor, group=group)
+        print(
+            f"[mega-moe-rendezvous] {json.dumps(record | {'phase': 'returned'})}",
+            flush=True,
+        )
+        return result
+
+    monkeypatch.setattr(symm_mem, "rendezvous", traced)
+
+
+def test_heterogeneous_dp_graph_replay_with_shared_expert(group, monkeypatch):
     if group.size() != 2:
         pytest.skip("launch with torchrun --standalone --nproc-per-node=2")
 
+    _trace_symmetric_rendezvous(monkeypatch)
     experts = Experts(group)
     plan = moe_plan(
         "mxfp4",
@@ -297,7 +329,7 @@ def test_heterogeneous_dp_graph_replay_with_shared_expert(group):
         routed = experts.reference(x, ids, scores)
         xq = _fp8(x.float())
         gate, up = (
-            (xq @ _dequant_fp8(ref_gate_up, ref_gate_up_scale).T)
+            (xq @ dequantize_fp8_groups(ref_gate_up, ref_gate_up_scale, 32).T)
             .to(torch.bfloat16)
             .float()
             .chunk(2, -1)
@@ -305,7 +337,7 @@ def test_heterogeneous_dp_graph_replay_with_shared_expert(group):
         # DeepGEMM rounds the linear accumulators to BF16, then keeps the
         # SwiGLU result in FP32 until its per-row FP8 scale and cast.
         shared_inter = _fp8(F.silu(gate) * up)
-        shared = shared_inter @ _dequant_fp8(ref_down, ref_down_scale).T
+        shared = shared_inter @ dequantize_fp8_groups(ref_down, ref_down_scale, 32).T
         expected = routed + shared
 
         run = partial(

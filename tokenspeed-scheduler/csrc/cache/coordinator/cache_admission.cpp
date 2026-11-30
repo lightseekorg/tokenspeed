@@ -159,9 +159,9 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
     SessionAccess session_access;
     if (!request_access_epoch) {
         if (!cache_group_id.empty()) {
-            session_access = SessionAccess{sessions_, access_epoch, sessions_.CacheGroupOwner(cache_group_id)};
+            session_access = SessionAccess{sessions_, access_epoch, sessions_.AcquireCacheGroupOwner(cache_group_id)};
         } else if (!session_id.empty()) {
-            session_access = SessionAccess{sessions_, access_epoch, sessions_.SessionOwner(session_id)};
+            session_access = SessionAccess{sessions_, access_epoch, sessions_.AcquireSessionOwner(session_id)};
         }
     }
     // The boundaries inside a block, per tier: the hitter's table ends in a
@@ -261,9 +261,13 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
     // cache here. Evict what is already free, then slide the request tables and
     // retry the blocks whose request reference has just been released.
     const std::vector<CacheEvictor::UnevictedVictim> prospective_victims = [&] {
+        // GDS can commit logical decisions without removing Device blocks.
+        if (plan.eviction.victims.empty() && !plan.eviction.gds) {
+            return std::vector<CacheEvictor::UnevictedVictim>{};
+        }
         ProfileSpan evicting{"CacheCoordinator::commitAdmission (evict)"};
         return evictor_.EvictPlanned(
-            plan.victims, write_back_evictions_,
+            plan.eviction, write_back_evictions_,
             CacheEvictor::VictimReasons{.victim = &CacheEvictor::DeviceEvictionStats::admission,
                                         .stranded_suffix = &CacheEvictor::DeviceEvictionStats::stranded_suffix,
                                         .request_reclaim = &CacheEvictor::DeviceEvictionStats::request_reclaim});
@@ -305,7 +309,7 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         if (progress.num_computed_tokens) {
             store_.Groups()[i].Allocator().ReclaimExpired(
                 store_.DevicePool(), table,
-                store_.Geometry()[i].ExpiredBlocksAt(store_.Groups()[i].Spec(), *progress.num_computed_tokens));
+                store_.Geometry()[i].ExpiredBlockEndAt(store_.Groups()[i].Spec(), *progress.num_computed_tokens));
         }
     }
     if (progress.completed_pages) {
@@ -317,8 +321,11 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         recordCheckpoints(completed, access_epoch);
         recordPublishedTail(completed);
     }
-    for (const auto& [group_id, location, reason, segment] : prospective_victims) {
-        if (!evictor_.EvictCachedBlock(group_id, location, reason, segment)) {
+    for (const auto& [group_id, location, reason, segment, exact_removal] : prospective_victims) {
+        const bool evicted = exact_removal
+                                 ? evictor_.EvictCachedBlockAlone(group_id, location, reason, segment).has_value()
+                                 : evictor_.EvictCachedBlock(group_id, location, reason, segment);
+        if (!evicted) {
             FatalCheck(!store_.DevicePool().IsOccupied(location), "admission victim changed before acquisition");
         }
     }
@@ -537,7 +544,7 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
     for (const bool claim : {true, false}) {
         claim_cached_slots = claim;
         std::vector<PlannedShape> shapes(store_.Groups().size());
-        std::vector<std::pair<std::uint32_t, CacheBlockLocation>> protected_locations;
+        std::vector<std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations;
         for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
             _assert(demands[i].table != nullptr && demands[i].table->NumBlocks() == 0,
                     "a restore rebuilds into an empty table");
@@ -553,7 +560,7 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
                                                     ? store_.Groups()[i].Index().Find(store_.DevicePool(), slot.key)
                                                     : CacheBlockRef{};
                 if (canonical) {
-                    protected_locations.emplace_back(store_.Groups()[i].Id(), canonical->Location());
+                    planned_claim_locations.emplace_back(store_.Groups()[i].Id(), canonical->Location());
                     continue;
                 }
                 ++shapes[i].blocks_by_bucket[static_cast<std::size_t>(allocator.BucketOf(slot.block->Location()))];
@@ -563,8 +570,8 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
             planAdmission(store_, history_.CheckpointAgingFor(CacheTier::kDevice), prober_.ProbePrefix({}), demands,
                           /*num_computed_tokens=*/std::nullopt,
                           copy_in_point ? std::optional<std::int32_t>{copy_in_point->tokens} : std::nullopt, shapes,
-                          protected_locations, write_back_evictions_);
-        if (candidate || protected_locations.empty() || !plan_without_claims_if_unfit) {
+                          planned_claim_locations, write_back_evictions_);
+        if (candidate || planned_claim_locations.empty() || !plan_without_claims_if_unfit) {
             break;
         }
     }
@@ -587,7 +594,7 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
             // The planner protected this entry; claim it like a prefix hit.
             const std::array<CacheKey, 1> keys{slot.key};
             PrefixMatch hit = store_.Groups()[i].Index().AcquireMatched(
-                store_.DevicePool(), keys, /*begin_blocks=*/0, GroupPrefixProbe{.hits = {1}}, request_access_epoch,
+                store_.DevicePool(), keys, /*begin_block=*/0, GroupPrefixProbe{.hits = {1}}, request_access_epoch,
                 SessionForAccess(request_access_epoch));
             claimed[i][j] = std::move(hit.blocks.front());
         }
@@ -598,7 +605,7 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
     // checkpoint an earlier victim's cascade already took). Under the
     // write-back policy each set is recorded whole as one segment for this
     // plan's drain, as Admit does.
-    for (const VictimSet& set : candidate->victims) {
+    for (const VictimSet& set : candidate->eviction.victims) {
         _assert(std::ranges::none_of(set.members, &VictimSet::Member::is_request_reclaim),
                 "a restore rebuilds empty tables and reclaims nothing of its own");
     }
@@ -606,7 +613,7 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
                                                       .stranded_suffix = &CacheEvictor::DeviceEvictionStats::restore,
                                                       .request_reclaim = &CacheEvictor::DeviceEvictionStats::restore};
     for (const CacheEvictor::UnevictedVictim& victim :
-         evictor_.EvictPlanned(candidate->victims, write_back_evictions_, restore_reasons)) {
+         evictor_.EvictPlanned(candidate->eviction, write_back_evictions_, restore_reasons)) {
         FatalCheck(!store_.DevicePool().IsOccupied(victim.location), "restore victim changed before acquisition");
     }
     // A set whose every block was dropped records nothing: this restore's

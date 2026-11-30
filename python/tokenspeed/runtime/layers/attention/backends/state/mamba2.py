@@ -44,6 +44,8 @@ from tokenspeed.runtime.layers.attention.configs.linear_attn import Mamba2Config
 from tokenspeed.runtime.utils.tensor import upload_packed
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
+
     from tokenspeed.runtime.layers.attention.configs.base import (
         AttnConfig,
         SoftmaxAttnConfig,
@@ -109,6 +111,9 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
         )
         # Retained capacity bounds are rewritten in place, so their plans are too.
         self._capacity_plans: list[tuple[torch.Tensor, Mamba2ChunkMetadata]] = []
+
+    def _prefill_scan_normalizes_qk(self) -> bool:
+        return False
 
     def _admits_capacity_prefill(self) -> bool:
         return True
@@ -184,6 +189,7 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
         seq_len: int,
         num_real_tokens: int,
         lower_bound: float | None,
+        qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
         state_checkpoints: GdnStateCheckpoints | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -196,6 +202,8 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
             raise NotImplementedError(
                 f"{type(self).__name__} stores no in-forward State checkpoints"
             )
+        if not qk_l2norm:
+            raise ValueError("Mamba2 has no q/k L2 norm for a convolution to take over")
         del seq_len, num_real_tokens
         D = _require_mamba2_inputs(
             D, b, g_raw, f_a_out, f_b_weight, beta_raw, lower_bound
@@ -249,6 +257,7 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
         state_in_blocks: torch.Tensor,
         output_indices: torch.Tensor,
         *,
+        layer_id: int,
         A_log: torch.Tensor,
         dt_bias: torch.Tensor,
         D: torch.Tensor | None,
@@ -263,6 +272,7 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
         seq_len: int,
         lower_bound: float | None,
         replay_payload: torch.Tensor | None,
+        output_norm: KdaOutputNorm | None,
     ) -> torch.Tensor:
         """SSD steps through each request's verify window; see the base seam.
 
@@ -272,6 +282,8 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
         """
         if replay_payload is not None:
             raise ValueError("the Mamba2 verify scan fills no replay payload")
+        if output_norm is not None:
+            raise ValueError("Mamba2 layers have no gated output norm")
         D = _require_mamba2_inputs(
             D, b, g_raw, f_a_out, f_b_weight, beta_raw, lower_bound
         )
