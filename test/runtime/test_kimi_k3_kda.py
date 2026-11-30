@@ -406,8 +406,6 @@ def test_execution_slots_bind_once_and_survive_a_pool_rebind() -> None:
         kda_backend="auto" if current_platform().is_amd else "fla",
     )
     backend.set_kv_pool(_make_kimi_pool("cpu"))
-    with pytest.raises(RuntimeError, match="bind_execution_slots"):
-        backend._execution_rows(0, 1)
     with pytest.raises(ValueError, match="INT64"):
         backend.bind_execution_slots(torch.ones(config.max_bs, dtype=torch.int32))
     with pytest.raises(ValueError, match="INT64"):
@@ -415,9 +413,7 @@ def test_execution_slots_bind_once_and_survive_a_pool_rebind() -> None:
     slots = torch.full((config.max_bs,), config.max_bs + 1, dtype=torch.int64)
     backend.bind_execution_slots(slots)
     backend.set_kv_pool(_make_kimi_pool("cpu", usable_pages=26))
-    assert backend._execution_rows(2, 3).data_ptr() == slots[2:].data_ptr()
-    with pytest.raises(ValueError, match="exceed"):
-        backend._execution_rows(config.max_bs - 1, 2)
+    assert backend._execution_slots is slots
 
 
 def test_only_a_fresh_execution_slot_clears_its_count() -> None:

@@ -407,17 +407,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
             record_slots,
         )
 
-    def _execution_rows(self, first_row: int, count: int) -> torch.Tensor:
-        """The bound execution slots of forward rows [first_row, first_row + count)."""
-        if self._execution_slots is None:
-            raise RuntimeError(
-                "KDA retained records need the forward rows' execution slots "
-                "(bind_execution_slots)"
-            )
-        if first_row + count > self._execution_slots.numel():
-            raise ValueError("KDA rows exceed the bound execution slots")
-        return self._execution_slots[first_row : first_row + count]
-
     def _retained_history(self, layer_id, live_indices):
         key = (layer_id, live_indices.numel())
         history = self._retained_histories.get(key)
@@ -553,7 +542,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             # The extend rows lead the forward, so their execution slots are
             # the bound vector's first rows; padding rows read the padding
             # slot and have no live page.
-            slots = self._execution_rows(0, live_indices.numel())
+            slots = self._execution_slots[: live_indices.numel()]
             history = self._history_for_rows(layer_id, live_indices, slots)
             kda_materialize_retained_state(
                 recurrent,
@@ -843,7 +832,9 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 # Left-align the round's decode rows (and any graph-bucket
                 # padding tail) from the bound execution slots so prepare,
                 # verify and commit all index _record_slots from row 0.
-                self._record_slots[:bs].copy_(self._execution_rows(num_extends, bs))
+                self._record_slots[:bs].copy_(
+                    self._execution_slots[num_extends : num_extends + bs]
+                )
                 self._prepare_retained_history(bs, actual_bs)
         except BaseException:
             # A refresh that fails after arming leaves no commit armed over a
