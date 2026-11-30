@@ -1744,6 +1744,7 @@ def test_qsa_sparse_attention_blackwell_rejects_single_head_groups(device: str) 
             k_scale=None,
             v_scale=None,
             enable_pdl=False,
+            prefill=False,
         )
 
 
@@ -2247,7 +2248,7 @@ def test_qsa_sparse_attention_blackwell_fp8_tile_and_grid(
     import tokenspeed_kernel.thirdparty.cute_dsl.qsa_sparse as sparse_module
 
     head_tile, _, kv_splits, query_rows_per_cta = sparse_module._configuration(
-        rows, 24, 2, 1, False, sm_count, torch.cuda.current_device()
+        rows, 24, 2, 1, False, sm_count, torch.cuda.current_device(), False
     )[:4]
     assert (head_tile, kv_splits, query_rows_per_cta) == expected
 

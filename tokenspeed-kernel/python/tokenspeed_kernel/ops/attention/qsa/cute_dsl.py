@@ -643,6 +643,7 @@ def cute_dsl_blackwell_qsa_sparse_attention(
     k_scale: float | torch.Tensor | None,
     v_scale: float | torch.Tensor | None,
     out: torch.Tensor | None = None,
+    prefill: bool = False,
 ) -> torch.Tensor:
     """Run Blackwell QSA with exact query-prefix and KV operand reuse.
 
@@ -663,6 +664,11 @@ def cute_dsl_blackwell_qsa_sparse_attention(
         v_scale: Scalar value-cache descale, applied to the output.
         out: Optional contiguous output shaped and typed like q; None
             allocates one.
+        prefill: The rows are one large prefill call with ``max_seqlen_q=1``.
+            Twelve query heads per KV head over two FP8 KV heads then use the
+            prefill tactic, whose output matches the BF16 path on the
+            dequantized cache bitwise; other geometries ignore it. Registry
+            calls, which are decode, omit it.
 
     Returns:
         BF16 attention output with q's shape (``out`` when given).
@@ -696,6 +702,7 @@ def cute_dsl_blackwell_qsa_sparse_attention(
         v_scale=v_scale,
         enable_pdl=pdl_enabled(),
         out=out,
+        prefill=prefill,
     )
 
 

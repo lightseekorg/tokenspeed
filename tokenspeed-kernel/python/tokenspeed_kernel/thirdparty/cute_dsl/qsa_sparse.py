@@ -103,7 +103,9 @@ def _select_head_tile(heads_per_kv: int, bf16_kv: bool, query_group: int) -> int
     return _head_tile_for_geometry(heads_per_kv * query_group, bf16_kv, query_group)
 
 
-def _configuration(rows, q_heads, kv_heads, max_seqlen_q, bf16_kv, sm_count, device):
+def _configuration(
+    rows, q_heads, kv_heads, max_seqlen_q, bf16_kv, sm_count, device, prefill
+):
     heads_per_kv = q_heads // kv_heads
     query_group = _query_group_size(
         rows, kv_heads, heads_per_kv, max_seqlen_q, bf16_kv, sm_count
@@ -130,6 +132,13 @@ def _configuration(rows, q_heads, kv_heads, max_seqlen_q, bf16_kv, sm_count, dev
         smem_slots,
         async_ready,
         heads_per_kv == 12 and kv_heads == 2 and query_group == 2 and rows > 128,
+        # Prefill rows on the FP8 tail-prefetch geometry move the tail to the MMA warp.
+        prefill
+        and not bf16_kv
+        and heads_per_kv == 12
+        and kv_heads == 2
+        and kv_splits == 1
+        and query_rows_per_cta == 1,
     )
 
 
@@ -173,6 +182,7 @@ def warmup(query, key_cache, value_cache, *, max_rows, enable_pdl):
                     bf16_kv,
                     sm_count,
                     query.device.index,
+                    False,
                 )
                 configurations.setdefault(config, (rows, width))
     warmup_rows = max(rows for rows, _ in configurations.values())
@@ -194,6 +204,7 @@ def warmup(query, key_cache, value_cache, *, max_rows, enable_pdl):
             k_scale=None,
             v_scale=None,
             enable_pdl=enable_pdl,
+            prefill=False,
         )
     _WARMED.add(key)
 
@@ -214,6 +225,7 @@ def _compile_kernel(
     query_group: int,
     prefix_shared: torch.Tensor,
     distinct_bf16_smem_slots: int,
+    fp8_prefill: bool,
 ):
     bf16_kv = key_cache.dtype is torch.bfloat16
     kv_heads = key_cache.shape[1]
@@ -254,6 +266,7 @@ def _compile_kernel(
         and kv_heads == 2
         and kv_splits == 1
         and query_rows_per_cta == 1
+        and not fp8_prefill
     )
     fmha = MixedInputFusedMultiHeadAttentionDecode(
         kv_splits,
@@ -304,6 +317,7 @@ def _compile_kernel(
         # private K/V, and the remaining shared-memory budget for copy lookahead.
         fp8_gather_depth=4 if prefetch_fp8_tail else 3,
         prefetch_fp8_tail=prefetch_fp8_tail,
+        fp8_tail_worker=fp8_prefill,
     )
 
     def dynamic_rows(tensor):
@@ -349,6 +363,7 @@ def kernel(
     k_scale: float | torch.Tensor | None,
     v_scale: float | torch.Tensor | None,
     enable_pdl: bool,
+    prefill: bool,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run direct-slot QSA with exact prefix reuse within uniform requests.
@@ -359,6 +374,10 @@ def kernel(
     last 128-entry tile holding a positive id (at least one tile); the skipped
     tiles hold only masked entries, so the output matches the full loop. K/V
     offsets are 64-bit. The enable_pdl flag is retained by CUDA graph capture.
+    ``prefill`` marks the rows as one large prefill call: twelve query heads
+    per KV head over two FP8 KV heads then keep three copies in flight and
+    compute the private tail on the idle MMA warp, merged as the BF16 path
+    merges it, so the output matches the BF16 kernel on the dequantized cache.
     Returns BF16 output with the query's shape, written into ``out`` when
     given (contiguous, the query's shape and dtype).
     """
@@ -414,6 +433,7 @@ def kernel(
         bf16_kv,
         sm_count,
         query.device.index,
+        prefill,
     )
     (
         head_tile,
@@ -424,6 +444,7 @@ def kernel(
         distinct_bf16_smem_slots,
         bf16_async_ready,
         _,
+        fp8_prefill,
     ) = config
     query_head_tile = _query_head_tile(heads_per_kv, head_tile, bf16_kv)
     prepared_query = query
@@ -480,6 +501,7 @@ def kernel(
             query_group,
             prefix_shared,
             distinct_bf16_smem_slots,
+            fp8_prefill,
         )
         _COMPILED_KERNELS[cache_key] = compiled
     compiled(

@@ -402,9 +402,10 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         """The QSA BF16 prefill scratch this engine reserves, or None.
 
         ``--enable-qsa-prefill-bf16-scratch`` reserves it for the target's
-        QSA layers over an FP8 cache, sized by the prefill chunk. The decode
-        role, whose prompts arrive by transfer, runs no prefill and reserves
-        nothing.
+        QSA layers over an FP8 cache, sized by the prefill chunk; where large
+        prefill calls read the FP8 cache directly (SM107), only the output is
+        reserved. The decode role, whose prompts arrive by transfer, runs no
+        prefill and reserves nothing.
         """
         server_args = self.server_args
         if (
@@ -413,6 +414,8 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         ):
             return None
         # Imported here: the QSA package imports the attention backends.
+        from tokenspeed_kernel.ops.attention.qsa import qsa_prefill_reads_fp8_cache
+
         from tokenspeed.runtime.layers.attention.qsa.bf16_scratch import (
             MIN_ROWS,
             plan_qsa_bf16_scratch,
@@ -435,14 +438,17 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
                 f"--chunked-prefill-size to at least {MIN_ROWS}"
             )
         spec = config.component(SoftmaxAttnConfig)
+        kv_heads = max(spec.num_kv_heads // spec.attn_tp_size, 1)
+        q_heads = spec.num_attention_heads // spec.attn_tp_size
         return plan_qsa_bf16_scratch(
             context_len=config.context_len,
             max_rows=chunk,
             # The full-attention group's block span, which its leaf runs at.
             page_size=config.kernel_page_size or self.prefix_granularity,
-            kv_heads=max(spec.num_kv_heads // spec.attn_tp_size, 1),
+            kv_heads=kv_heads,
             head_dim=spec.head_dim,
-            q_heads=spec.num_attention_heads // spec.attn_tp_size,
+            q_heads=q_heads,
+            reads_fp8_cache=qsa_prefill_reads_fp8_cache(q_heads, kv_heads),
         )
 
     @override

@@ -498,6 +498,19 @@ the copied pages. Page, slot and row offsets are 64-bit. Request and slot
 counts and the table and slot-row strides opt out of scalar specialization;
 the page size, slot width and PDL are compile-time.
 
+On SM107 with twelve query heads per KV head over two KV heads,
+`qsa_prefill_reads_fp8_cache` holds and the runtime skips the scratch: the
+same calls run the direct-slot kernel on the FP8 cache with `prefill=True`.
+That prefill tactic keeps three FP8 copies in flight and computes the 0-3
+token private tail on the otherwise idle MMA warp as a separate FP32 partial,
+which the epilogue merges exactly as the BF16 path merges its overlapped tail.
+The prefix runs the same converted operands through the same MMA and softmax
+order, so the output is bitwise equal to the BF16 kernel on the dequantized
+cache. With real 16K-row selections it saves about 0.25-0.34 ms per layer
+call against copy, remap and BF16 attention at 16K-256K contexts. Decode and
+other geometries ignore `prefill`; other GPUs keep the scratch, which GB300
+measurements favored.
+
 The direct-slot CuTe kernel's BF16 gathers zero-fill padded entries, a
 `cp.async` with zero source bytes, instead of reading slot 1, a line every CTA
 would otherwise read. The softmax masks padded entries by their ids, so the
