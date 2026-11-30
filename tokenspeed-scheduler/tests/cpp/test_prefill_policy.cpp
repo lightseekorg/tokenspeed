@@ -135,15 +135,15 @@ class ExplicitPrefillPolicyTest : public PrefillPolicyTest {
 protected:
     SchedulerConfig MakeConfig() override {
         auto cfg = PrefillPolicyTest::MakeConfig();
-        cfg.prefill_policy =
-            cfg.enable_short_prefill_first ? PrefillPolicyKind::kShortPrefillFirst : PrefillPolicyKind::kFifo;
+        cfg.prefill_scheduling_policy = cfg.enable_short_prefill_first ? PrefillSchedulingPolicyKind::kShortPrefillFirst
+                                                                       : PrefillSchedulingPolicyKind::kFifo;
         cfg.enable_short_prefill_first = false;
         return cfg;
     }
 };
 
 TEST_P(ExplicitPrefillPolicyTest, ChoosesPromptOrderWithTheExplicitSelector) {
-    ExpectPromptOrder(config_.prefill_policy == PrefillPolicyKind::kShortPrefillFirst);
+    ExpectPromptOrder(config_.prefill_scheduling_policy == PrefillSchedulingPolicyKind::kShortPrefillFirst);
 }
 
 TEST_P(ExplicitPrefillPolicyTest, RejectsTheLegacySelectorAlongsideAnExplicitPolicy) {
@@ -156,14 +156,14 @@ TEST_P(ExplicitPrefillPolicyTest, RejectsTheLegacySelectorAlongsideAnExplicitPol
 TEST_P(ExplicitPrefillPolicyTest, RejectsAnUnknownExplicitPolicy) {
     auto cfg = config_;
     ASSERT_NO_THROW(cfg.Validate());
-    cfg.prefill_policy = static_cast<PrefillPolicyKind>(99);
+    cfg.prefill_scheduling_policy = static_cast<PrefillSchedulingPolicyKind>(99);
     EXPECT_THROW(cfg.Validate(), std::invalid_argument);
 }
 
 TEST_P(ExplicitPrefillPolicyTest, CapacityValidationKeepsPriorityOverAnInvalidPolicy) {
     auto cfg = config_;
     cfg.max_scheduled_tokens = 0;
-    cfg.prefill_policy = static_cast<PrefillPolicyKind>(99);
+    cfg.prefill_scheduling_policy = static_cast<PrefillSchedulingPolicyKind>(99);
     std::string validation_error;
     try {
         cfg.Validate();
@@ -417,7 +417,8 @@ TEST_P(PrefillPreviousRoundCandidateTest, RejectsALiveRequestMissingFromTheCurre
     EXPECT_EQ(second_batch->input_lengths, (std::vector<std::int32_t>{128}));
 }
 
-class PrefillDeepQueueCapacityTest : public SchedulerTestSuite {
+class PrefillDeepQueueCapacityTest : public SchedulerTestSuite,
+                                     public ::testing::WithParamInterface<PrefillSchedulingPolicyKind> {
 protected:
     static void ExpectNoPrefill(const ExecutionPlan& plan) {
         const ForwardBatch* batch = FindForwardBatch(plan);
@@ -433,7 +434,7 @@ protected:
         cfg.max_scheduled_tokens = 512;
         cfg.max_batch_size = 8;
         cfg.max_resident_requests = 8;
-        cfg.prefill_policy = PrefillPolicyKind::kFifo;
+        cfg.prefill_scheduling_policy = GetParam();
         cfg.cache_groups.push_back(CacheGroupConfig{
             .group_id = "full_attention",
             .block_granularity = cfg.prefix_granularity,
@@ -445,8 +446,8 @@ protected:
         return cfg;
     }
 
-    void Prompt(const std::string& id, std::int32_t first) {
-        Submit(RequestSpec{.request_id = id, .tokens = MakeTokens(128, first)});
+    void Prompt(const std::string& id, std::int32_t first, std::int32_t tokens) {
+        Submit(RequestSpec{.request_id = id, .tokens = MakeTokens(tokens, first)});
         ExecutionEvent event;
         event.With(pd::BootstrappedEvent{id});
         scheduler_->Advance(std::move(event));
@@ -459,9 +460,9 @@ protected:
     }
 };
 
-TEST_F(PrefillDeepQueueCapacityTest, TransferAcknowledgementsResumeADeepQueueInFifoOrder) {
-    Prompt("holder-A", 10000);
-    Prompt("holder-B", 20000);
+TEST_P(PrefillDeepQueueCapacityTest, TransferAcknowledgementsResumeADeepQueueInStableOrder) {
+    Prompt("holder-A", 10000, 128);
+    Prompt("holder-B", 20000, 128);
     const ExecutionPlan holders = PlanOnce();
     const ForwardBatch* holders_batch = FindForwardBatch(holders);
     ASSERT_NE(holders_batch, nullptr);
@@ -474,21 +475,34 @@ TEST_F(PrefillDeepQueueCapacityTest, TransferAcknowledgementsResumeADeepQueueInF
 
     constexpr std::int32_t kQueueSize = 257;
     for (std::int32_t i = 0; i < kQueueSize; ++i) {
-        Prompt("queued-" + std::to_string(i), 100000 + i * 256);
+        Prompt("queued-" + std::to_string(i), 100000 + i * 256, i == 0 ? 192 : 128);
     }
+    std::vector<std::int32_t> expected;
+    if (GetParam() == PrefillSchedulingPolicyKind::kShortPrefillFirst) {
+        // Eight shorter first admissions protect the oldest long prompt,
+        // even when capacity interruptions split them over several plans.
+        for (std::int32_t i = 1; i <= 8; ++i) expected.push_back(i);
+        expected.push_back(0);
+        for (std::int32_t i = 9; i < kQueueSize; ++i) expected.push_back(i);
+    } else {
+        for (std::int32_t i = 0; i < kQueueSize; ++i) expected.push_back(i);
+    }
+    const auto queued_id = [](std::int32_t index) { return "queued-" + std::to_string(index); };
+    const auto queued_tokens = [](std::int32_t index) { return index == 0 ? 192 : 128; };
     ExpectNoPrefill(PlanOnce());
     AckTransfer("holder-A");
     const ExecutionPlan first = PlanOnce();
     const ForwardBatch* first_batch = FindForwardBatch(first);
     ASSERT_NE(first_batch, nullptr);
-    ASSERT_EQ(first_batch->request_ids, (std::vector<std::string>{"queued-0"}));
-    SendForwardDone("queued-0", {900});
+    ASSERT_EQ(first_batch->request_ids, (std::vector<std::string>{queued_id(expected.front())}));
+    EXPECT_EQ(first_batch->input_lengths, (std::vector<std::int32_t>{queued_tokens(expected.front())}));
+    SendForwardDone(queued_id(expected.front()), {900});
     const ExecutionPlan first_transfer = PlanOnce();
     ASSERT_TRUE(first_transfer.remote_decode);
-    EXPECT_EQ(first_transfer.remote_decode->request_ids, (std::vector<std::string>{"queued-0"}));
+    EXPECT_EQ(first_transfer.remote_decode->request_ids, (std::vector<std::string>{queued_id(expected.front())}));
     ExpectNoPrefill(first_transfer);
     AckTransfer("holder-B");
-    AckTransfer("queued-0");
+    AckTransfer(queued_id(expected.front()));
 
     for (std::int32_t next = 1; next < kQueueSize;) {
         const ExecutionPlan plan = PlanOnce();
@@ -496,12 +510,16 @@ TEST_F(PrefillDeepQueueCapacityTest, TransferAcknowledgementsResumeADeepQueueInF
         ASSERT_NE(batch, nullptr) << "next queued request " << next;
         ASSERT_EQ(batch->NumExtends(), 2u);
         EXPECT_EQ(batch->request_ids,
-                  (std::vector<std::string>{"queued-" + std::to_string(next), "queued-" + std::to_string(next + 1)}));
-        EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{128, 128}));
+                  (std::vector<std::string>{queued_id(expected[next]), queued_id(expected[next + 1])}));
+        EXPECT_EQ(batch->input_lengths,
+                  (std::vector<std::int32_t>{queued_tokens(expected[next]), queued_tokens(expected[next + 1])}));
         for (const std::string& id : batch->request_ids) SendForwardDone(id, {900});
         const ExecutionPlan transfer = PlanOnce();
         ASSERT_TRUE(transfer.remote_decode);
-        EXPECT_EQ(transfer.remote_decode->request_ids, batch->request_ids);
+        // Transfers keep submission order independently of local prefill rank.
+        const auto older = std::min(expected[next], expected[next + 1]);
+        const auto newer = std::max(expected[next], expected[next + 1]);
+        EXPECT_EQ(transfer.remote_decode->request_ids, (std::vector<std::string>{queued_id(older), queued_id(newer)}));
         ExpectNoPrefill(transfer);
         for (const std::string& id : transfer.remote_decode->request_ids) AckTransfer(id);
         next += 2;
@@ -525,6 +543,10 @@ TEST_P(InjectedPrefillPolicyTest, AnIncompletePrefillStillPreventsASecondPartial
     EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 0, 4096}}));
     EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 4096, 8192}}));
 }
+
+INSTANTIATE_TEST_SUITE_P(SerialPolicies, PrefillDeepQueueCapacityTest,
+                         ::testing::Values(PrefillSchedulingPolicyKind::kFifo,
+                                           PrefillSchedulingPolicyKind::kShortPrefillFirst));
 
 INSTANTIATE_TEST_SUITE_P(LocalRoles, PrefillPolicyTest,
                          ::testing::Combine(::testing::Values(Role::kP, Role::kFused), ::testing::Bool()));

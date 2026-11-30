@@ -149,7 +149,7 @@ def make_config(
     cache_groups: Sequence[CacheGroupConfig] | None = None,
     enable_mixed_prefill_decode: bool = False,
     enable_short_prefill_first: bool = False,
-    prefill_policy: str | None = None,
+    prefill_scheduling_policy: str | None = None,
     prefix_replay_tokens: int = 0,
     state_checkpoint_in_forward: bool = False,
     demote_superseded_state_checkpoints: bool = False,
@@ -166,10 +166,10 @@ def make_config(
         num_device_pages: Device LCM blocks including the null page.
         max_scheduled_tokens: Per-step prefill token budget.
         enable_short_prefill_first: Legacy selector temporarily retained for
-            compatibility. Prefer prefill_policy="short-prefill-first" in new
-            callers and migrate existing uses to that option. False preserves
-            submission order when prefill_policy is omitted.
-        prefill_policy: Explicit "fifo" or "short-prefill-first"
+            compatibility. New callers should select "short-prefill-first"
+            with prefill_scheduling_policy; existing callers should migrate.
+            With no explicit selection, False preserves submission order.
+        prefill_scheduling_policy: Explicit "fifo" or "short-prefill-first"
             selection. None preserves enable_short_prefill_first and does not
             require a scheduler wheel that supports the explicit selector.
             Cannot be combined with enable_short_prefill_first=True.
@@ -297,9 +297,9 @@ def make_config(
             ``SharedL2Config``: the Host pages are then the pool's proxy and
             hold no bytes. None without a pool.
     """
-    if prefill_policy is not None and enable_short_prefill_first:
+    if prefill_scheduling_policy is not None and enable_short_prefill_first:
         raise ValueError(
-            "--prefill-policy cannot be combined with "
+            "--prefill-scheduling-policy cannot be combined with "
             "--enable-short-prefill-first; choose one prefill policy"
         )
     if not 0 <= prefix_replay_tokens <= (1 << 31) - 1:
@@ -400,14 +400,14 @@ def make_config(
     if prefill_interval_min_decoding:
         # Set only when on, for the same reason.
         cfg.prefill_interval_min_decoding = prefill_interval_min_decoding
-    if prefill_policy is not None:
+    if prefill_scheduling_policy is not None:
         # Resolve only an explicit selection: older wheels keep their default
         # and legacy flag behavior, but must reject an unsupported new choice.
         policies = {
-            "fifo": SchedulerConfig.PrefillPolicy.Fifo,
-            "short-prefill-first": SchedulerConfig.PrefillPolicy.ShortPrefillFirst,
+            "fifo": SchedulerConfig.PrefillSchedulingPolicy.Fifo,
+            "short-prefill-first": SchedulerConfig.PrefillSchedulingPolicy.ShortPrefillFirst,
         }
-        cfg.prefill_policy = policies[prefill_policy]
+        cfg.prefill_scheduling_policy = policies[prefill_scheduling_policy]
     if enable_short_prefill_first:
         # Older scheduler wheels retain FIFO and reject an explicit opt-in.
         cfg.enable_short_prefill_first = True

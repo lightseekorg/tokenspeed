@@ -140,9 +140,8 @@ public:
     explicit ShortPrefillSelection(PrefillSchedulingContext&) {}
     std::optional<PrefillCandidate> Next(PrefillSchedulingContext& context) {
         Load(context);
-        std::erase_if(pending_, [&context](const auto& prompt) {
-            return !prompt.request->template Is<fsm::Submitted>() || !context.Eligible(*prompt.request);
-        });
+        // Ordinary admission changes only the popped request's state. Fill
+        // removes prompts admitted by carry before reusing the ranking.
         if (pending_.empty()) return std::nullopt;
         // Stable ties and protected requests retain submission order. Age is
         // read after every successful first admission, including within a batch.
@@ -161,8 +160,13 @@ public:
     void Fill(PrefillSchedulingContext& context, std::optional<std::vector<WholePrompt>>&, std::size_t) {
         Load(context);  // A resident's admission has now published its progress.
         while (!context.Budget().stopped && context.Budget().request_slots > 0) {
-            std::erase_if(pending_,
-                          [&context](const auto& prompt) { return prompt.remaining_tokens > context.Budget().tokens; });
+            // The carry may have admitted a ranked prompt. Remove it before
+            // the rank comparison reads its waiting-state bypass count.
+            const auto budget = context.Budget();
+            std::erase_if(pending_, [&context, budget](const auto& prompt) {
+                return !prompt.request->template Is<fsm::Submitted>() || !context.Eligible(*prompt.request) ||
+                       prompt.remaining_tokens > budget.tokens;
+            });
             const auto candidate = Next(context);
             if (!candidate) return;
             ProfileSpan profile_span{"Scheduler::carryWholePrompts"};
@@ -213,11 +217,7 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
             continue;
         if (context.TryPeerLanding(*candidate)) continue;
         if (!context.PrefillAllowed(*request)) return false;
-        std::size_t from = 0;
-        if (config.role == Role::kP && !resident) {
-            const auto candidates = context.Candidates();
-            from = static_cast<std::size_t>(std::ranges::find(candidates, request) - candidates.begin()) + 1;
-        }
+        const std::size_t from = config.role == Role::kP && !resident ? candidate->index + 1 : 0;
         std::vector<WholePrompt> carried;
         std::int32_t yield_tokens = 0;
         if (config.prefill_chunk_yield_tokens > 0 &&
@@ -280,14 +280,14 @@ public:
 
 }  // namespace
 
-std::unique_ptr<PrefillPolicy> MakePrefillPolicy(PrefillPolicyKind kind) {
+std::unique_ptr<PrefillPolicy> MakePrefillPolicy(PrefillSchedulingPolicyKind kind) {
     switch (kind) {
-        case PrefillPolicyKind::kFifo:
+        case PrefillSchedulingPolicyKind::kFifo:
             return std::make_unique<FifoPrefillPolicy>();
-        case PrefillPolicyKind::kShortPrefillFirst:
+        case PrefillSchedulingPolicyKind::kShortPrefillFirst:
             return std::make_unique<ShortPrefillFirstPolicy>();
     }
-    throw std::invalid_argument("Scheduler: prefill_policy must be fifo or short-prefill-first");
+    throw std::invalid_argument("Scheduler: prefill_scheduling_policy must be fifo or short-prefill-first");
 }
 
 }  // namespace tokenspeed

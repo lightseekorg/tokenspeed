@@ -525,7 +525,7 @@ class ServerArgs:
     # prefill rounds that hold a decode back. 0 always owes the interval.
     prefill_interval_min_decoding: int = 0
     # None preserves the legacy short-prefill flag and its default FIFO order.
-    prefill_policy: str | None = None
+    prefill_scheduling_policy: str | None = None
     enable_short_prefill_first: bool = False
     # The fused engine's prefill-delay gate (docs/design/prefill-delay.md):
     # prefill work is held for a window of decode rounds and then batched, so
@@ -3512,15 +3512,15 @@ class ServerArgs:
             raise ValueError("--input-logprob-chunk-tokens must be positive")
         if self.chunk_prefill_kv_size is not None and self.chunk_prefill_kv_size <= 0:
             raise ValueError("--chunk-prefill-kv-size must be positive")
-        if self.prefill_policy is not None:
+        if self.prefill_scheduling_policy is not None:
             _require_choice(
-                "--prefill-policy",
-                self.prefill_policy,
+                "--prefill-scheduling-policy",
+                self.prefill_scheduling_policy,
                 ("fifo", "short-prefill-first"),
             )
             if self.enable_short_prefill_first:
                 raise ValueError(
-                    "--prefill-policy cannot be combined with "
+                    "--prefill-scheduling-policy cannot be combined with "
                     "--enable-short-prefill-first; choose one prefill policy"
                 )
         if self.prefill_decode_interval < 0:
@@ -3976,12 +3976,15 @@ class ServerArgs:
             "docs/design/scheduler.md section 1.1.",
         )
         parser.add_argument(
-            "--prefill-policy",
+            "--prefill-scheduling-policy",
             choices=("fifo", "short-prefill-first"),
-            default=ServerArgs.prefill_policy,
-            help="Local prefill policy: fifo preserves submission order; "
-            "short-prefill-first prefers less uncached work with oldest-request "
-            "protection. Omitted by default to preserve the legacy selector. "
+            default=ServerArgs.prefill_scheduling_policy,
+            help="Local prefill scheduling policy: fifo preserves submission "
+            "order; short-prefill-first ranks remaining work after Device/Host "
+            "prefix reuse, including replay, with stable ties. The oldest "
+            "waiting request gains priority after eight successful bypasses; "
+            "resident chunks retain priority. Applies to fused and prefill "
+            "roles. Omitted by default to preserve the legacy selector. "
             "Cannot be combined with --enable-short-prefill-first.",
         )
         parser.add_argument(
@@ -3989,11 +3992,11 @@ class ServerArgs:
             action="store_true",
             default=ServerArgs.enable_short_prefill_first,
             help="Legacy flag temporarily retained for backward compatibility. "
-            "Use --prefill-policy short-prefill-first instead. "
+            "Use --prefill-scheduling-policy short-prefill-first instead. "
             "Prefer new local prefill requests with less uncached work, with "
             "oldest-request starvation protection. Off by default; resident "
             "chunks retain priority. Applies to fused and prefill roles. "
-            "Cannot be combined with --prefill-policy.",
+            "Cannot be combined with --prefill-scheduling-policy.",
         )
         parser.add_argument(
             "--enable-mixed-batch",

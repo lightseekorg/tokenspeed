@@ -241,7 +241,7 @@ def test_short_prefill_flag_controls_real_scheduler_order(enabled, role, interva
         ("short-prefill-first", ["short"], [64]),
     ],
 )
-def test_explicit_prefill_policy_controls_real_scheduler_plan(
+def test_explicit_prefill_scheduling_policy_controls_real_scheduler_plan(
     role, policy, request_ids, input_lengths
 ):
     args = prepare_server_args(
@@ -254,7 +254,7 @@ def test_explicit_prefill_policy_controls_real_scheduler_plan(
             "64",
             "--disaggregation-mode",
             role,
-            "--prefill-policy",
+            "--prefill-scheduling-policy",
             policy,
         ]
     )
@@ -293,11 +293,11 @@ def test_explicit_prefill_policy_controls_real_scheduler_plan(
 
 @pytest.mark.parametrize("policy", ["fifo", "short-prefill-first"])
 def test_config_builder_refuses_conflicting_prefill_selectors(policy):
-    args = ServerArgs(model="x", max_num_seqs=8, prefill_policy=policy)
+    args = ServerArgs(model="x", max_num_seqs=8, prefill_scheduling_policy=policy)
     # A caller can change resolved args before building the rank config.
     args.enable_short_prefill_first = True
     with pytest.raises(
-        ValueError, match="--prefill-policy.*--enable-short-prefill-first"
+        ValueError, match="--prefill-scheduling-policy.*--enable-short-prefill-first"
     ):
         _config(args, _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0))
 

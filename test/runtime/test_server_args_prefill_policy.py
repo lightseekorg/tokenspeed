@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The explicit prefill policy selector and its compatibility entry point."""
+"""The explicit prefill scheduling policy selector and its compatibility entry point."""
 
 import pytest
 
@@ -26,57 +26,71 @@ from tokenspeed.runtime.utils.server_args import ServerArgs, prepare_server_args
 
 
 @pytest.mark.parametrize("policy", ["fifo", "short-prefill-first"])
-def test_prefill_policy_is_preserved_from_cli_and_programmatic_args(policy):
-    cli_args = prepare_server_args(["--model", "x", "--prefill-policy", policy])
-    direct_args = ServerArgs(model="x", prefill_policy=policy)
-    assert cli_args.prefill_policy == direct_args.prefill_policy == policy
+def test_prefill_scheduling_policy_is_preserved_from_cli_and_programmatic_args(policy):
+    cli_args = prepare_server_args(
+        ["--model", "x", "--prefill-scheduling-policy", policy]
+    )
+    direct_args = ServerArgs(model="x", prefill_scheduling_policy=policy)
+    assert (
+        cli_args.prefill_scheduling_policy
+        == direct_args.prefill_scheduling_policy
+        == policy
+    )
     assert not cli_args.enable_short_prefill_first
     assert not direct_args.enable_short_prefill_first
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_omitted_prefill_policy_keeps_the_legacy_selector(enabled):
+def test_omitted_prefill_scheduling_policy_keeps_the_legacy_selector(enabled):
     flags = ["--enable-short-prefill-first"] if enabled else []
     args = prepare_server_args(["--model", "x", *flags])
-    assert args.prefill_policy is None
+    assert args.prefill_scheduling_policy is None
     assert args.enable_short_prefill_first is enabled
 
 
 @pytest.mark.parametrize("policy", ["fifo", "short-prefill-first"])
-def test_prefill_policy_and_legacy_flag_are_rejected_together(policy):
+def test_prefill_scheduling_policy_and_legacy_flag_are_rejected_together(policy):
     with pytest.raises(
-        ValueError, match="--prefill-policy.*--enable-short-prefill-first"
+        ValueError, match="--prefill-scheduling-policy.*--enable-short-prefill-first"
     ):
         prepare_server_args(
-            ["--model", "x", "--prefill-policy", policy, "--enable-short-prefill-first"]
+            [
+                "--model",
+                "x",
+                "--prefill-scheduling-policy",
+                policy,
+                "--enable-short-prefill-first",
+            ]
         )
     with pytest.raises(
-        ValueError, match="--prefill-policy.*--enable-short-prefill-first"
+        ValueError, match="--prefill-scheduling-policy.*--enable-short-prefill-first"
     ):
-        ServerArgs(model="x", prefill_policy=policy, enable_short_prefill_first=True)
+        ServerArgs(
+            model="x", prefill_scheduling_policy=policy, enable_short_prefill_first=True
+        )
 
 
 @pytest.mark.parametrize(
-    "policy", ["unknown", "fair-share", "FIFO", "ShortPrefillFirst"]
+    "policy", ["unknown", "fair-share", "FIFO", "ShortPrefillFirst", "round_robin"]
 )
-def test_prefill_policy_rejects_an_unsupported_selection(policy):
-    with pytest.raises(ValueError, match="--prefill-policy"):
-        ServerArgs(model="x", prefill_policy=policy)
+def test_prefill_scheduling_policy_rejects_an_unsupported_selection(policy):
+    with pytest.raises(ValueError, match="--prefill-scheduling-policy"):
+        ServerArgs(model="x", prefill_scheduling_policy=policy)
     with pytest.raises(SystemExit):
-        prepare_server_args(["--model", "x", "--prefill-policy", policy])
+        prepare_server_args(["--model", "x", "--prefill-scheduling-policy", policy])
 
 
-def test_prefill_policy_revalidates_after_configuration_changes():
+def test_prefill_scheduling_policy_revalidates_after_configuration_changes():
     args = ServerArgs(model="x", enable_short_prefill_first=True)
-    args.prefill_policy = "fifo"
+    args.prefill_scheduling_policy = "fifo"
     with pytest.raises(
-        ValueError, match="--prefill-policy.*--enable-short-prefill-first"
+        ValueError, match="--prefill-scheduling-policy.*--enable-short-prefill-first"
     ):
         args.validate()
 
 
 @pytest.mark.parametrize("policy", ["fifo", "short-prefill-first"])
-def test_prefill_policy_preserves_the_legacy_chunk_yield(policy):
+def test_prefill_scheduling_policy_preserves_the_legacy_chunk_yield(policy):
     args = prepare_server_args(
         [
             "--model",
@@ -85,11 +99,19 @@ def test_prefill_policy_preserves_the_legacy_chunk_yield(policy):
             "prefill",
             "--chunked-prefill-size",
             "64",
-            "--prefill-policy",
+            "--prefill-scheduling-policy",
             policy,
             "--prefill-chunk-yield-tokens",
             "16",
         ]
     )
-    assert args.prefill_policy == policy
+    assert args.prefill_scheduling_policy == policy
     assert args.prefill_chunk_yield_tokens == 16
+
+
+@pytest.mark.parametrize("policy", ["fifo", "short-prefill-first", "round_robin"])
+def test_engine_rejects_the_gateway_prefill_policy_flag(policy, capsys):
+    with pytest.raises(SystemExit) as error:
+        prepare_server_args(["--model", "x", "--prefill-policy", policy])
+    assert error.value.code == 2
+    assert "unrecognized arguments: --prefill-policy" in capsys.readouterr().err

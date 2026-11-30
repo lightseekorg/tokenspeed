@@ -84,8 +84,9 @@ SchedulerConfig validated(SchedulerConfig config) {
 // constructor. The shared constructor also validates explicitly injected policies.
 std::unique_ptr<PrefillPolicy> makeConfiguredPrefillPolicy(const SchedulerConfig& config) {
     config.Validate();
-    return MakePrefillPolicy(config.prefill_policy.value_or(
-        config.enable_short_prefill_first ? PrefillPolicyKind::kShortPrefillFirst : PrefillPolicyKind::kFifo));
+    return MakePrefillPolicy(config.prefill_scheduling_policy.value_or(
+        config.enable_short_prefill_first ? PrefillSchedulingPolicyKind::kShortPrefillFirst
+                                          : PrefillSchedulingPolicyKind::kFifo));
 }
 
 CacheKey eventKey(const CacheKey& key) {
