@@ -661,9 +661,15 @@ impl Sender {
             let shared = shared.clone();
             let queues = queues.clone();
             let stop = stop.clone();
+            let guard = shared
+                .transport
+                .sockets
+                .failure()
+                .guard("ts-epd-requests", stop.clone());
             thread::Builder::new()
                 .name("ts-epd-requests".to_owned())
                 .spawn(move || {
+                    let _guard = guard;
                     let mut swept = Instant::now();
                     loop {
                         if stop.load(Ordering::Relaxed) {
@@ -722,6 +728,11 @@ impl Sender {
         })
     }
 
+    /// The rank-wide receive service's sticky failure and native notifier.
+    pub fn failure(&self) -> crate::Failure {
+        self.shared.transport.sockets.failure()
+    }
+
     /// The control socket's port.
     pub fn port(&self) -> u16 {
         self.shared.transport.sockets.port()
@@ -730,11 +741,16 @@ impl Sender {
 
 impl Drop for Sender {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.shared.transport.sockets.stop_receiving();
+        self.stop.store(true, Ordering::Release);
     }
 }
 
 impl EmbeddingSender for Sender {
+    fn check_health(&self) -> Result<(), crate::PdError> {
+        self.failure().check()
+    }
+
     fn begin(&mut self, room: u64) -> bool {
         let mut state = self.shared.state();
         if state.tombstones.contains(&room) {

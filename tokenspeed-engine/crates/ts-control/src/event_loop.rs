@@ -1000,6 +1000,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         true
     }
 
+    // Check before intake/collectives, not only when a room is already active.
+    // Native reporters notify the launcher even if another rank is in a collective.
+    fn check_transfer_health(&self) -> Result<(), LoopError> {
+        if let Some(transfer) = &self.transfer {
+            transfer.check_health()?;
+        }
+        if let Some(receiver) = &self.embeddings {
+            receiver.check_health()?;
+        }
+        Ok(())
+    }
+
     /// One round, with this rank's stop request. Returns whether the ranks
     /// agreed to stop after it.
     pub fn round(&mut self, stop_requested: bool) -> Result<bool, LoopError> {
@@ -1013,6 +1025,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         stop_requested: bool,
         submitted: Vec<EngineRequest>,
     ) -> Result<bool, LoopError> {
+        self.check_transfer_health()?;
         // Hand off to a waiting peer servicer even in rounds with no device,
         // transfer, collective, or frontend wait. With no waiter this costs
         // one atomic read.
@@ -1037,6 +1050,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             Vec::new()
         };
+        self.check_transfer_health()?;
         // Nothing reaches a rank whose frontend is gone: it stops as on a
         // stop request, so every rank stops after this round.
         let stop_requested = stop_requested || self.frontend.closed();

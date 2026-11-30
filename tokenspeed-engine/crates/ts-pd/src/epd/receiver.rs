@@ -492,22 +492,29 @@ impl Receiver {
         {
             let shared = shared.clone();
             let stop = stop.clone();
+            let guard = shared
+                .sockets
+                .failure()
+                .guard("ts-epd-status", stop.clone());
             thread::Builder::new()
                 .name("ts-epd-status".to_owned())
-                .spawn(move || loop {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    match statuses.recv_timeout(SOCKET_POLL) {
-                        Ok(frames) => shared.apply(&frames),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if stop.load(Ordering::Relaxed) {
-                                return;
-                            }
+                .spawn(move || {
+                    let _guard = guard;
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        match statuses.recv_timeout(SOCKET_POLL) {
+                            Ok(frames) => shared.apply(&frames),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
+                        shared.retry_cancellations();
                     }
-                    shared.retry_cancellations();
                 })?;
         }
         let (connect, messages) = mpsc::channel::<Connect>();
@@ -571,6 +578,11 @@ impl Receiver {
             timeout_logged: false,
             next_generation: 0,
         })
+    }
+
+    /// The rank-wide receive service's sticky failure and native notifier.
+    pub fn failure(&self) -> crate::Failure {
+        self.shared.sockets.failure()
     }
 
     /// The status socket's port.
@@ -732,11 +744,16 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.shared.sockets.stop_receiving();
+        self.stop.store(true, Ordering::Release);
     }
 }
 
 impl EmbeddingReceiver for Receiver {
+    fn check_health(&self) -> Result<(), crate::PdError> {
+        self.failure().check()
+    }
+
     fn stage(&mut self, rid: &str, items: &[EmbeddingItem]) {
         // Reject the whole conflicting request before publishing any address.
         // It must never overwrite or later remove the first request's room.
@@ -1020,6 +1037,64 @@ mod tests {
         // a no-op.
         state.record_key(99, 1, key("10.0.0.9:8998", 0, 0));
         assert!(!state.rooms.contains_key(&99));
+    }
+
+    #[test]
+    fn receiver_shutdown_does_not_disarm_its_shared_pd_transport() {
+        let library = crate::tests_support::NativeLibrary::new();
+        let (incoming, messages) = mpsc::channel();
+        let transport = Transport::start(
+            &PeerConfig {
+                library: library.path().to_owned(),
+                local_ip: "127.0.0.1".to_owned(),
+                protocol: "rdma".to_owned(),
+                ib_device: String::new(),
+                regions: Vec::new(),
+                engine_rank: 0,
+                metrics: None,
+            },
+            incoming,
+        )
+        .unwrap();
+        let receiver = Receiver::start(
+            ReceiverConfig {
+                tp_size: 1,
+                tp_rank: 0,
+                hidden: 1,
+                num_deepstack: 0,
+                dtype: "torch.uint8".to_owned(),
+                element_size: 1,
+                shard: false,
+                pool: None,
+                deepstack_pool: None,
+                timeout: Duration::from_secs(1),
+            },
+            transport.clone(),
+        )
+        .unwrap();
+        let epd_failure = receiver.failure();
+        drop(receiver);
+        epd_failure.check().unwrap();
+        transport.sockets.failure().check().unwrap();
+        // The independent PD receive service must still report its own loss.
+        drop(messages);
+        transport
+            .sockets
+            .send(
+                "127.0.0.1",
+                transport.sockets.port(),
+                vec![Bytes::from_static(b"test")],
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while transport.sockets.failure().check().is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "EPD shutdown disarmed PD supervision"
+            );
+            thread::yield_now();
+        }
+        epd_failure.check().unwrap();
     }
 
     #[test]

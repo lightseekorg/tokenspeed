@@ -54,6 +54,30 @@ fn setup(
     (peer, outbox, mesh, Group::new(0, vec![0], 0).unwrap())
 }
 
+#[test]
+fn core_task_loss_rejects_idle_poll_and_new_registration() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    let failure = peer.failure();
+    let guard = failure.guard("injected PD core task", Arc::new(AtomicBool::new(false)));
+    assert!(thread::spawn(move || {
+        let _guard = guard;
+        panic!("injected core task panic");
+    })
+    .join()
+    .is_err());
+    assert!(!peer.has_in_flight());
+    assert!(peer
+        .poll(&mut mesh, &group)
+        .unwrap_err()
+        .to_string()
+        .contains("injected PD core task"));
+    assert!(peer.register("after-failure", &bootstrap(1, 99)).is_err());
+    assert!(!peer.has_in_flight());
+    assert!(!peer.has_room(99));
+}
+
 fn bootstrap(port: u16, room: u64) -> BootstrapInfo {
     BootstrapInfo {
         host: "127.0.0.1".to_owned(),

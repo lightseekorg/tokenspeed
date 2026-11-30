@@ -355,7 +355,7 @@ pub(super) async fn serve(
     incoming: mpsc::Sender<Vec<Bytes>>,
     limits: ReceiveLimits,
     handshake_timeout: Duration,
-) {
+) -> Result<(), String> {
     // The listener owns its peer tasks; dropping this set closes every stream.
     let mut peers = JoinSet::new();
     loop {
@@ -375,18 +375,25 @@ pub(super) async fn serve(
                             Connection::handshake(stream, SocketType::Pull, limits)).await
                             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ZMTP handshake timed out"))??;
                         while let Some(frames) = connection.recv().await? {
-                            if incoming.send(frames).is_err() { break; }
+                            if incoming.send(frames).is_err() { return Ok(false); }
                         }
-                        Ok::<_, io::Error>(())
+                        Ok::<_, io::Error>(true)
                     }.await;
-                    if let Err(error) = result {
-                        tracing::warn!(%peer, %error, "PD control peer disconnected with error");
+                    match result {
+                        Ok(connected) => connected,
+                        Err(error) => {
+                            tracing::warn!(%peer, %error, "PD control peer disconnected with error");
+                            true
+                        }
                     }
                 });
             }
             finished = peers.join_next(), if !peers.is_empty() => {
-                if let Some(Err(error)) = finished {
-                    tracing::error!(%error, "PD control receive task failed");
+                match finished {
+                    Some(Ok(false)) => return Err("PD control business receiver disconnected".to_owned()),
+                    // A peer owns only its connection; its loss does not stop the listener.
+                    Some(Err(error)) => tracing::error!(%error, "PD control receive task failed"),
+                    _ => {}
                 }
             }
         }

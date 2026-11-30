@@ -139,6 +139,9 @@ pub struct EncodeConfig {
 /// A failure that ends an encode rank's loop.
 #[derive(Debug, thiserror::Error)]
 pub enum EncodeError {
+    /// The rank's embedding control service stopped.
+    #[error(transparent)]
+    Transfer(#[from] ts_pd::PdError),
     /// The data plane failed.
     #[error(transparent)]
     DataPlane(#[from] DataPlaneError),
@@ -246,10 +249,12 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
     /// Serve until `stop` is set on the group's first rank.
     pub fn run(&mut self, stop: &AtomicBool) -> Result<(), EncodeError> {
         loop {
+            self.sender.check_health()?;
             let received = match self.intake.as_mut() {
                 Some(intake) => intake.receive(self.wait),
                 None => Vec::new(),
             };
+            self.sender.check_health()?;
             let round = self.exchange(stop.load(Ordering::Relaxed), received)?;
             if round.stop {
                 return Ok(());
@@ -718,6 +723,7 @@ mod tests {
 
     #[derive(Default)]
     struct Sends {
+        control_failed: bool,
         begun: HashSet<u64>,
         sent: Vec<EmbeddingChunk>,
         failed: Vec<u64>,
@@ -732,6 +738,16 @@ mod tests {
     }
 
     impl EmbeddingSender for FakeSender {
+        fn check_health(&self) -> Result<(), ts_pd::PdError> {
+            if self.sends.lock().unwrap().control_failed {
+                Err(ts_pd::PdError::Peer(
+                    "embedding control task stopped".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
         fn begin(&mut self, room: u64) -> bool {
             self.sends.lock().unwrap().begun.insert(room)
         }
@@ -877,6 +893,47 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn control_failure_during_intake_rejects_the_queued_request_before_admission() {
+        struct FailingIntake {
+            requests: Option<Vec<Vec<Bytes>>>,
+            sends: Arc<Mutex<Sends>>,
+            stop: Arc<AtomicBool>,
+        }
+        impl Intake for FailingIntake {
+            fn receive(&mut self, _wait: Duration) -> Vec<Vec<Bytes>> {
+                self.sends.lock().unwrap().control_failed = true;
+                match self.requests.take() {
+                    Some(requests) => requests,
+                    None => {
+                        // Keep a broken implementation from spinning forever.
+                        self.stop.store(true, Ordering::Relaxed);
+                        Vec::new()
+                    }
+                }
+            }
+        }
+        for already_failed in [false, true] {
+            let mut ranks = ranks(1, &[0], Vec::new());
+            let rank = &mut ranks[0];
+            rank.sends.lock().unwrap().control_failed = already_failed;
+            let stop = Arc::new(AtomicBool::new(false));
+            rank.encode.intake = Some(Box::new(FailingIntake {
+                requests: Some(vec![request("after-failure", 42, vec![vec![(0, 4)]])]),
+                sends: rank.sends.clone(),
+                stop: stop.clone(),
+            }));
+            assert!(matches!(
+                rank.encode.run(&stop),
+                Err(EncodeError::Transfer(_))
+            ));
+            assert!(rank.log.lock().unwrap().admitted.is_empty());
+            assert!(rank.log.lock().unwrap().batches.is_empty());
+            assert!(rank.sends.lock().unwrap().begun.is_empty());
+            assert!(rank.encode.requests.is_empty());
+        }
     }
 
     #[test]

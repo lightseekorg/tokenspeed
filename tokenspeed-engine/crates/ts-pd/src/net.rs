@@ -26,7 +26,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{mpsc, Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, Weak,
+    },
     time::Duration,
 };
 
@@ -220,6 +223,8 @@ pub struct Sockets {
     io_timeout: Duration,
     idle_timeout: Duration,
     port: u16,
+    failure: crate::Failure,
+    stopping: Arc<AtomicBool>,
 }
 
 impl Sockets {
@@ -258,19 +263,40 @@ impl Sockets {
                 Ok::<_, std::io::Error>((listener, port))
             })
             .map_err(zeromq::ZmqError::from)?;
-        runtime.spawn(zmtp::serve(
-            listener,
-            incoming,
-            CONTROL_RECEIVE_LIMITS,
-            io_timeout,
-        ));
+        let failure = crate::Failure::default();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let guard = failure.guard("PD control listener", stopping.clone());
+        let task_failure = failure.clone();
+        let task_stopping = stopping.clone();
+        runtime.spawn(async move {
+            let _guard = guard;
+            if let Err(reason) =
+                zmtp::serve(listener, incoming, CONTROL_RECEIVE_LIMITS, io_timeout).await
+            {
+                if !task_stopping.load(Ordering::Acquire) {
+                    task_failure.fail(reason);
+                }
+            }
+        });
         Ok(Self {
             runtime,
             outgoing: Arc::new(Mutex::new(HashMap::new())),
             io_timeout,
             idle_timeout,
             port,
+            failure,
+            stopping,
         })
+    }
+
+    /// The owning service is shutting down; its business receiver may now exit.
+    pub(crate) fn stop_receiving(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
+    /// Sticky failure of this socket's rank-wide receive service.
+    pub fn failure(&self) -> crate::Failure {
+        self.failure.clone()
     }
 
     /// The PULL socket's port.
@@ -359,6 +385,7 @@ impl Sockets {
 
 impl Drop for Sockets {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         // Let queued messages (a failure notice) leave before the sockets
         // close.
         self.runtime
@@ -390,6 +417,44 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn lost_business_receiver_fails_the_service_not_just_the_connection() {
+        let (incoming, received) = mpsc::channel();
+        let receiver = Sockets::start("127.0.0.1", incoming).unwrap();
+        let failure = receiver.failure();
+        drop(received);
+        let mut stream = raw_push(receiver.port());
+        use std::io::Write;
+        stream.write_all(&[0x00, 1, b'x']).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while failure.check().is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "receiver loss was not fatal"
+            );
+            std::thread::yield_now();
+        }
+        assert!(failure
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("business receiver disconnected"));
+    }
+
+    #[test]
+    fn orderly_socket_shutdown_does_not_publish_failure() {
+        let (incoming, received) = mpsc::channel();
+        let sockets = Sockets::start("127.0.0.1", incoming).unwrap();
+        let failure = sockets.failure();
+        sockets.stop_receiving();
+        drop(received);
+        let mut stream = raw_push(sockets.port());
+        use std::io::Write;
+        stream.write_all(&[0x00, 1, b'x']).unwrap();
+        drop(sockets);
+        failure.check().unwrap();
+    }
 
     #[test]
     fn official_zeromq_push_and_pull_interoperate_with_pd() {
@@ -939,6 +1004,7 @@ mod tests {
                 .send("127.0.0.1", receiver.port(), ack.clone())
                 .unwrap();
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), ack);
+            receiver.failure().check().unwrap();
         }
     }
 

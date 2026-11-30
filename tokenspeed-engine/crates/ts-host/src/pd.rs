@@ -236,6 +236,14 @@ fn receiver_config(epd: &Bound<'_, PyAny>) -> PyResult<ReceiverConfig> {
     })
 }
 
+/// PD task supervision runs on native threads, without the GIL or a control
+/// round. The latch is published before this callback; notify before logging.
+pub(crate) fn report_failure(reason: &str) {
+    if let Some(launcher) = crate::LAUNCHER_FAILURE.get() {
+        launcher.report(reason);
+    }
+}
+
 /// The rank's role and peers, started from the settings of the peer object
 /// the bootstrap built (`HostBootstrap.transfer_peer`) and, on an EPD
 /// Prefill rank's first stage, of its embedding receive (`epd`); the PD
@@ -268,6 +276,7 @@ pub fn start(
             let receiver = py
                 .detach(|| ts_pd::epd::receiver::Receiver::start_standalone(config, peer))
                 .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            receiver.failure().set_reporter(report_failure);
             Some(Box::new(receiver) as Box<dyn EmbeddingReceiver + Send>)
         };
         return Ok(Peers {
@@ -328,6 +337,7 @@ pub fn start(
             };
             let (peer, prefill_outbox) =
                 py.detach(|| PrefillPeer::start(config)).map_err(failed)?;
+            peer.failure().set_reporter(report_failure);
             tracing::info!(
                 port = peer.port(),
                 session = peer.session_id(),
@@ -340,6 +350,7 @@ pub fn start(
                 let receiver = py
                     .detach(|| peer.embedding_receiver(config))
                     .map_err(failed)?;
+                receiver.failure().set_reporter(report_failure);
                 Some(Box::new(receiver) as Box<dyn EmbeddingReceiver + Send>)
             };
             let streams = Streams::Prefill(prefill_outbox);
@@ -374,6 +385,7 @@ pub fn start(
                 return Err(refuse_epd());
             }
             let (peer, decode_outbox) = py.detach(|| DecodePeer::start(config)).map_err(failed)?;
+            peer.failure().set_reporter(report_failure);
             tracing::info!(
                 port = peer.port(),
                 session = peer.session_id(),

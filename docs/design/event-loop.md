@@ -1465,6 +1465,27 @@ share a lock so a new message cannot be stranded on a closing FIFO; an old
 task's teardown cannot erase its replacement. Socket retirement does not
 retire cache identities, room tombstones or possible remote writes.
 
+Loss of the rank-wide PD/EPD receive service is different from losing one
+remote connection. The control listener and the business receive thread own
+exit guards: an unexpected return, panic unwind or task cancellation publishes
+a sticky failure. A disconnected business channel is fatal too. The host
+installs a native notifier (replaying a failure during construction), so these
+threads notify the launcher without waiting for Python, a transfer timeout or
+a scheduling round. The generation and encode loops check health before
+intake and before the next collective; PD registration and polling also refuse
+work after failure, even with no tracked rooms. The guard does not recover
+rooms or release possibly-written pages. Owners mark intentional receive
+shutdown before stopping their business thread, so orderly teardown and late
+peer messages do not report failure. A per-connection task, which owns no
+shared business state, can still fail independently while the listener serves
+other peers; protocol/I/O errors and outgoing endpoint retirement stay local.
+
+This closes an otherwise indefinite admission window after a core task dies,
+not an atomic distributed admission barrier: an in-progress round can race the
+failure, and frontend/router removal still depends on launcher shutdown and
+its consumers. Notification from a panic guard also requires panic unwinding
+to reach the guard (a blocked panic hook or aborting process is not an unwind).
+
 Before buffering PD/EPD control frames, the project-owned ZMTP reader validates flags and
 enforces a 64 MiB payload limit per frame and multipart message, plus at most
 1024 frames per message. These sockets carry metadata; KV and embedding data

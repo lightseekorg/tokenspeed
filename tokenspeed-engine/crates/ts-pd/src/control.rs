@@ -153,6 +153,11 @@ pub enum PdError {
 
 /// The transfer peer's control face.
 pub trait TransferPeer {
+    /// Loss of a core control task stops admission, even with no tracked rooms.
+    fn check_health(&self) -> Result<(), PdError> {
+        Ok(())
+    }
+
     /// Track an admitted request, before the scheduler can plan it.
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError>;
 
@@ -235,6 +240,11 @@ pub struct LandedRequest {
 /// drives it. Every member of the replica stages the same requests in the
 /// same order and settles the same codes.
 pub trait EmbeddingReceiver {
+    /// Loss of the control service is fatal, not a request-level transfer failure.
+    fn check_health(&self) -> Result<(), PdError> {
+        Ok(())
+    }
+
     /// Start receiving `rid`'s items' embeddings.
     fn stage(&mut self, rid: &str, items: &[EmbeddingItem]);
 
@@ -282,6 +292,11 @@ pub struct EmbeddingChunk {
 /// EPD, an encode rank: sending each item's embedding to the prefill ranks
 /// that wait for it, as the scheduling loop drives it.
 pub trait EmbeddingSender {
+    /// Loss of the control service is fatal, not a request-level transfer failure.
+    fn check_health(&self) -> Result<(), PdError> {
+        Ok(())
+    }
+
     /// `room`'s request arrived; false when another request holds the room.
     fn begin(&mut self, room: u64) -> bool;
 

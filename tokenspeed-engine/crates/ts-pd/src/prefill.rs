@@ -1942,9 +1942,15 @@ impl PrefillPeer {
             let shared = shared.clone();
             let stop = stop.clone();
             let unclaimed_ttl = config.bootstrap_timeout;
+            let guard = shared
+                .transport
+                .sockets
+                .failure()
+                .guard("ts-pd-bootstrap", stop.clone());
             thread::Builder::new()
                 .name("ts-pd-bootstrap".to_owned())
                 .spawn(move || {
+                    let _guard = guard;
                     let mut swept = Instant::now();
                     loop {
                         match messages.recv_timeout(SOCKET_POLL) {
@@ -2005,6 +2011,11 @@ impl PrefillPeer {
             },
             outbox,
         ))
+    }
+
+    /// The rank-wide receive service's sticky failure and native notifier.
+    pub fn failure(&self) -> crate::Failure {
+        self.shared.transport.sockets.failure()
     }
 
     /// The control socket's port.
@@ -2082,12 +2093,18 @@ impl PrefillPeer {
 
 impl Drop for PrefillPeer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.shared.transport.sockets.stop_receiving();
+        self.stop.store(true, Ordering::Release);
     }
 }
 
 impl TransferPeer for PrefillPeer {
+    fn check_health(&self) -> Result<(), PdError> {
+        self.failure().check()
+    }
+
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError> {
+        self.check_health()?;
         let room = bootstrap.room;
         if self.senders.contains_key(rid) {
             return Err(PdError::Peer(format!(
@@ -2129,6 +2146,7 @@ impl TransferPeer for PrefillPeer {
     }
 
     fn poll(&mut self, mesh: &mut Mesh, replica: &Group) -> Result<Vec<PdEvent>, PdError> {
+        self.check_health()?;
         if self.order.is_empty() {
             return Ok(Vec::new());
         }

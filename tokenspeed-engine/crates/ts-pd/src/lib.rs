@@ -39,6 +39,7 @@ pub mod bootstrap;
 mod control;
 mod decode;
 pub mod epd;
+mod failure;
 mod http;
 pub mod layout;
 mod net;
@@ -63,6 +64,7 @@ pub use control::{
     LandedRequest, PdError, PdEvent, RemotePrefill, TransferPeer,
 };
 pub use decode::{DecodeConfig, DecodeOutbox, DecodePeer};
+pub use failure::Failure;
 pub use layout::{
     registration::{PrefillLayout, PrefillRoute},
     LayoutError,

@@ -188,6 +188,7 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
         ))
     });
     let sender = Sender::start_with_metrics(settings.sender, transfer_metrics)?;
+    sender.failure().set_reporter(crate::pd::report_failure);
 
     let listener = Listener::bind(&settings.collective_bind_host)?;
     let port = listener.port()?;

@@ -1292,9 +1292,16 @@ impl DecodePeer {
         {
             let shared = shared.clone();
             let stop = stop.clone();
+            let guard = shared
+                .transport
+                .sockets
+                .failure()
+                .guard("ts-pd-status", stop.clone());
             thread::Builder::new()
                 .name("ts-pd-status".to_owned())
-                .spawn(move || loop {
+                .spawn(move || {
+                    let _guard = guard;
+                    loop {
                     match messages.recv_timeout(SOCKET_POLL) {
                         Ok(frames) if wire::is_registration_ack(&frames) => {
                             match wire::registration_ack(&frames) {
@@ -1330,6 +1337,7 @@ impl DecodePeer {
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
+                    }
                 })?;
         }
         let (heartbeat_stop, stopped) = mpsc::channel();
@@ -1360,6 +1368,11 @@ impl DecodePeer {
             },
             outbox,
         ))
+    }
+
+    /// The rank-wide receive service's sticky failure and native notifier.
+    pub fn failure(&self) -> crate::Failure {
+        self.shared.transport.sockets.failure()
     }
 
     /// The status socket's port.
@@ -1424,7 +1437,8 @@ impl DecodePeer {
 
 impl Drop for DecodePeer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.shared.transport.sockets.stop_receiving();
+        self.stop.store(true, Ordering::Release);
     }
 }
 
@@ -1438,7 +1452,12 @@ fn join_host_port(host: &str, port: u16) -> String {
 }
 
 impl TransferPeer for DecodePeer {
+    fn check_health(&self) -> Result<(), PdError> {
+        self.failure().check()
+    }
+
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError> {
+        self.check_health()?;
         let room = bootstrap.room;
         if self.receivers.contains_key(rid) {
             return Err(PdError::Peer(format!(
@@ -1494,6 +1513,7 @@ impl TransferPeer for DecodePeer {
     }
 
     fn poll(&mut self, mesh: &mut Mesh, replica: &Group) -> Result<Vec<PdEvent>, PdError> {
+        self.check_health()?;
         if self.order.is_empty() {
             self.reap_connect_workers();
             return Ok(Vec::new());
