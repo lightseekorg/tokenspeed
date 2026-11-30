@@ -49,6 +49,13 @@ from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (  #
 )
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig  # noqa: E402
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig  # noqa: E402
+from tokenspeed.runtime.layers.dense.unquant import (  # noqa: E402
+    UnquantizedLinearMethod,
+)
+from tokenspeed.runtime.layers.dense.w8a8_fp8 import W8A8Fp8LinearMethod  # noqa: E402
+from tokenspeed.runtime.layers.quantization.w8a8_fp8 import (  # noqa: E402
+    W8A8Fp8Config,
+)
 from tokenspeed.runtime.models.monokernel import (  # noqa: E402
     NoMonokernel,
     unserved_error,
@@ -66,6 +73,7 @@ from tokenspeed.runtime.models.qwen4_exp_monokernel import (  # noqa: E402
     DeltaMonokernelLayer,
     QSAMonokernelLayer,
     Qwen4ExpMonokernelState,
+    _dense_all,
     enable_decode_monokernels,
     forward_chain,
 )
@@ -105,20 +113,21 @@ def _decode_ctx(bs: int, rows: int, narrowing) -> ForwardContext:
 
 
 def test_draft_steps_take_the_kernels() -> None:
-    """Every draft step of up to 4 rows takes the kernels: the first step of
-    one request (its verified rows, a chain) and the one-row steps after it.
-    The draft backend has no recurrent state, and the rule never asks for it.
-    A first step of several requests keeps the regular path: a launch
-    narrows to the live row of one request only."""
+    """Every draft step of up to 8 rows takes the kernels: the first step
+    (the requests' verified rows, chains; a prefix launch, then the live
+    rows' decode launch) and the one-row steps after it. The draft backend
+    has no recurrent state, and the rule never asks for it."""
     backend = _DraftBackend()
     first = AcceptedPrefixPublisher(backend, torch.tensor([7]))
     assert forward_chain(4, _decode_ctx(1, 4, first)) == 4
     assert forward_chain(1, _decode_ctx(1, 1, None)) == 1
     assert forward_chain(4, _decode_ctx(4, 4, None)) == 1
     two = AcceptedPrefixPublisher(backend, torch.tensor([7, 9]))
-    assert forward_chain(4, _decode_ctx(2, 4, two)) is None
-    assert forward_chain(8, _decode_ctx(2, 8, two)) is None
-    assert forward_chain(5, _decode_ctx(5, 5, None)) is None
+    assert forward_chain(4, _decode_ctx(2, 4, two)) == 2
+    assert forward_chain(8, _decode_ctx(2, 8, two)) == 4
+    assert forward_chain(12, _decode_ctx(3, 12, two)) is None
+    assert forward_chain(8, _decode_ctx(8, 8, None)) == 1
+    assert forward_chain(9, _decode_ctx(9, 9, None)) is None
 
 
 def test_a_target_verify_without_gated_deltanet_keeps_the_regular_path() -> None:
@@ -183,7 +192,7 @@ def test_every_fused_draft_layer_reads_the_lengths_from_before_the_publish() -> 
             seq_lens.copy_(lengths)
 
     narrowing = AcceptedPrefixPublisher(_PublishingBackend(), torch.tensor([10, 11]))
-    state = Qwen4ExpMonokernelState(torch.device("cpu"), scratch_pairs=1)
+    state = Qwen4ExpMonokernelState(torch.device("cpu"), scratch_pairs=1, layers=1)
     state.start_step()
     first = state.draft_lengths(seq_lens, narrowing)
     assert seq_lens.tolist() == [10, 11]
@@ -260,6 +269,8 @@ def test_packing_shares_one_state_and_folds_the_final_mixer(last) -> None:
     enable_decode_monokernels(model)
     state = model.monokernel_state
     assert state is not None and state.scratch.numel() == 7
+    # A draft first step's prefix launch tags as layer len(layers) + i.
+    assert state.layers == 4
     assert all(layer.monokernel_state is state for layer in layers)
     assert [layer.warm.tolist() for layer in layers[:3]] == [[1], [2], [3]]
     assert layers[3].warm is None
@@ -285,15 +296,15 @@ def test_packing_fails_and_names_every_unserved_layer() -> None:
 
 
 def test_a_monokernel_layer_runs_other_forwards_with_its_regular_code() -> None:
-    """A forward that the kernels do not serve (here 5 rows, past the
+    """A forward that the kernels do not serve (here 9 rows, past the
     kernels' plans) runs the regular layer's code."""
     layer = _MonokernelLayer()
-    rows = torch.zeros(5, 2)
+    rows = torch.zeros(9, 2)
     out = layer(
         positions=None,
         hidden_states=rows,
         residual=None,
-        ctx=_decode_ctx(5, 5, None),
+        ctx=_decode_ctx(9, 9, None),
         input_ids=None,
     )
     assert out[0] is rows and layer.forwards == 1
@@ -304,7 +315,7 @@ def test_a_launch_refuses_a_pending_residual() -> None:
     gets a pending residual. If one does, it fails instead of combining it."""
     layer = _MonokernelLayer()
     layer.monokernel_state = Qwen4ExpMonokernelState(
-        torch.device("cpu"), scratch_pairs=1
+        torch.device("cpu"), scratch_pairs=1, layers=1
     )
     rows = torch.zeros(1, 2)
     with pytest.raises(RuntimeError, match="pending residual"):
@@ -365,3 +376,38 @@ def test_a_draft_that_shares_the_index_builds_the_regular_layer(
         else Qwen4ExpMonokernelDraftAttentionDecoderLayer
     )
     assert model.decoder_layer_cls("attention") is expected
+
+
+def _linear(method, rows: int, cols: int) -> torch.nn.Module:
+    """A projection module as a linear layer holds it, its weights created
+    and processed after loading by ``method``."""
+    layer = torch.nn.Module()
+    layer.quant_method = method
+    method.create_weights(
+        layer, cols, [rows], cols, rows, torch.bfloat16, weight_loader=None
+    )
+    return layer
+
+
+def test_packing_reads_bf16_and_per_channel_fp8_projections() -> None:
+    """The kernels read a BF16 projection's weight, and a per-channel FP8
+    one (the AttnFP8 checkpoint's) as its row-major E4M3 weight and FP32
+    row scales; any other projection serves no kernel."""
+    bf16 = _linear(UnquantizedLinearMethod(), 32, 64)
+    fp8 = _linear(W8A8Fp8LinearMethod(W8A8Fp8Config(True)), 32, 64)
+    codes = torch.randn(32, 64).to(torch.float8_e4m3fn)
+    fp8.weight.data.copy_(codes)
+    fp8.weight_scale.data.copy_(torch.rand(32, 1))
+    scales = fp8.weight_scale.data.reshape(-1).clone()
+    fp8.quant_method.process_weights_after_loading(fp8)
+    weights = _dense_all((bf16, fp8))
+    # Read in place.
+    assert weights[0].data_ptr() == bf16.weight.data_ptr()
+    weight, scale = weights[1]
+    assert weight.shape == (32, 64) and weight.is_contiguous()
+    assert torch.equal(weight.view(torch.uint8), codes.view(torch.uint8))
+    assert torch.equal(scale, scales)
+    # A projection in another format (here BF16 kept as FP32) has no kernel.
+    other = _linear(UnquantizedLinearMethod(), 32, 64)
+    other.weight.data = other.weight.data.float()
+    assert _dense_all((bf16, other)) is None

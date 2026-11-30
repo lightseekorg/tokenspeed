@@ -109,7 +109,17 @@ def test_bootstrap_preserves_gpu_spacing(monkeypatch):
     )
     host = HostBootstrap.__new__(HostBootstrap)
     with pytest.raises(FileNotFoundError, match="model weights unavailable"):
-        host.__init__(args, None, None, None, None, None, peer_outbox=None)
+        host.__init__(
+            args,
+            None,
+            None,
+            None,
+            None,
+            None,
+            peer_outbox=None,
+            shared_l2_handle=None,
+            replica_memory_transitions=False,
+        )
     assert host._gpu_id == 3
 
 
@@ -192,21 +202,33 @@ def _rank_args(rank: int) -> tuple[ServerArgs, PortArgs]:
     return server_args, PortArgs.init_new(server_args)
 
 
+@pytest.mark.parametrize("device", ["cuda", "npu"])
 @pytest.mark.parametrize("enable_async_logging", [False, True])
 def test_the_launcher_hands_a_host_its_rank_and_hears_it_ready(
-    tmp_path, enable_async_logging
+    tmp_path, enable_async_logging, device
 ):
     binary = _fake_host(
         tmp_path,
         """
+        import os
+        assert set(args) == {"--python", "--control-fd", "--enable-async-logging"}
         server_args, port_args, relay = connection.recv()
         connection.send({"status": "ready", "rank": server_args.mapping.rank,
                          "python": python, "relay": relay,
-                         "async_logging": args["--enable-async-logging"]})
+                         "async_logging": args["--enable-async-logging"],
+                         "device": os.environ["TS_HOST_DEVICE"]})
         time.sleep(600)
         """,
     )
-    server_args, port_args = _rank_args(3)
+    server_args = ServerArgs(
+        model="x",
+        device=device,
+        disable_prefill_graph=device == "npu",
+        disable_pdl=device == "npu",
+        enable_memory_saver=False,
+    )
+    server_args.mapping.rank = 3
+    port_args = PortArgs.init_new(server_args)
     server_args.enable_async_logging = enable_async_logging
     proc, reader = start_rust_host(
         binary, server_args, port_args, nullcontext(), "ipc:///tmp/relay", False
@@ -219,6 +241,7 @@ def test_the_launcher_hands_a_host_its_rank_and_hears_it_ready(
             "python": sys.executable,
             "relay": "ipc:///tmp/relay",
             "async_logging": str(enable_async_logging).lower(),
+            "device": device,
         }
         assert proc.is_alive() and proc.exitcode is None
     finally:
@@ -587,6 +610,7 @@ def _data_plane(handle: DeviceHandle, *, defer_recurrent_state=False) -> HostDat
         max_encoder_tokens=None,
         attn_tp_cpu_group=None,
         epd_publisher=None,
+        replica_memory_transitions=False,
         starting=False,
         defer_recurrent_state=defer_recurrent_state,
     )
@@ -675,7 +699,8 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
         row_starts=(0,), counts=(2,), position_starts=(0,), top_k=2
     )
     assert sampled_top_k == 1
-    input_logprobs, input_top, output_top = logprobs
+    input_logprobs, input_top, output_top, full_vocab_topk = logprobs
+    assert full_vocab_topk is None
     assert input_logprobs.tolist() == pytest.approx([0.0, -0.1])
     assert input_top[1].tolist() == [[0, 1], [1, 2]]
     assert tuple(column.tolist() for column in output_top) == ([[-10.0]], [[100]])

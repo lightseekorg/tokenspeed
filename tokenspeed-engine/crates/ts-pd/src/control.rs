@@ -22,7 +22,7 @@
 //! loop sees them: requests register at admission, and every round the
 //! replica agrees on which transfers changed state.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ts_collective::{Group, Mesh};
 
@@ -83,7 +83,7 @@ pub struct BootstrapInfo {
 }
 
 /// A D-role request whose KV landed.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct RemotePrefill {
     /// The request.
     pub rid: String,
@@ -94,10 +94,28 @@ pub struct RemotePrefill {
     pub cached_tokens: i64,
     /// The first token's logprob, if the prefill node sent one.
     pub bootstrap_logprob: Option<f64>,
+    /// Owned packed full-vocabulary Top-K row for the first output token.
+    pub bootstrap_topk_row: Option<Vec<u8>>,
     /// The prefill node's drafter candidates, if any.
     pub spec_candidate_ids: Option<Vec<i32>>,
     /// The request's slot here.
     pub request_pool_index: i32,
+    /// Local observation after KV and bootstrap arrived, before emitting the event.
+    pub kv_ready_at: (SystemTime, Instant),
+}
+
+// Preserve the existing transfer debug record: response-only timings are not logged.
+impl std::fmt::Debug for RemotePrefill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemotePrefill")
+            .field("rid", &self.rid)
+            .field("bootstrap_token", &self.bootstrap_token)
+            .field("cached_tokens", &self.cached_tokens)
+            .field("bootstrap_logprob", &self.bootstrap_logprob)
+            .field("spec_candidate_ids", &self.spec_candidate_ids)
+            .field("request_pool_index", &self.request_pool_index)
+            .finish()
+    }
 }
 
 /// A transfer whose state the replica agreed changed.
@@ -146,8 +164,14 @@ pub trait TransferPeer {
     fn poll(&mut self, mesh: &mut Mesh, replica: &Group) -> Result<Vec<PdEvent>, PdError>;
 
     /// P role: a committed prompt's usage, sent with its completion: the
-    /// prompt tokens served from the cache and the first token's logprob.
-    fn record_usage(&mut self, rid: &str, cached_tokens: i64, bootstrap_logprob: Option<f64>);
+    /// prompt tokens served from the cache and the first token's scores.
+    fn record_usage(
+        &mut self,
+        rid: &str,
+        cached_tokens: i64,
+        bootstrap_logprob: Option<f64>,
+        bootstrap_topk_row: Option<&[u8]>,
+    );
 
     /// The scheduling loop ended `rid` while its transfer may still run:
     /// stop it. Unless it succeeds first, [`PdEvent::Stopped`] reports it
@@ -234,7 +258,8 @@ pub trait EmbeddingReceiver {
     /// The data plane copied these slots' rows out: they take new receives.
     fn release(&mut self, slots: &[usize]);
 
-    /// Whether a landed slot still waits for its rows to be copied out.
+    /// Whether a slot awaits its local copy or remote write retirement.
+    /// Such slots also prevent a memory release, even after request failure.
     fn awaiting_release(&self) -> bool;
 }
 

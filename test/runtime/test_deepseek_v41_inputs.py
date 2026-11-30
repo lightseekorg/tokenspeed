@@ -43,7 +43,10 @@ from tokenspeed.runtime.execution import input_buffer, model_executor, weight_lo
 from tokenspeed.runtime.execution.device import DeviceHandle
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
-from tokenspeed.runtime.execution.model_executor import ModelExecutor
+from tokenspeed.runtime.execution.model_executor import (
+    ModelExecutor,
+    ModelExecutorConfig,
+)
 from tokenspeed.runtime.execution.model_runner import ModelRunner
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
@@ -809,7 +812,7 @@ def test_executor_input_capacity_covers_decode_capture(
     )
     monkeypatch.setattr(model_executor.NanGuard, "create", stop_before_model_setup)
     executor = ModelExecutor.__new__(ModelExecutor)
-    config = SimpleNamespace(
+    config = ModelExecutorConfig(
         device="cpu",
         max_num_seqs=4,
         data_parallel_size=1,
@@ -826,6 +829,28 @@ def test_executor_input_capacity_covers_decode_capture(
         enable_nan_detection=False,
         enable_speculative_sampling=False,
         state_checkpoint_in_forward=False,
+        enforce_eager=False,
+        acl_graph_memory_policy="discard",
+        enable_dp_local_cuda_graph=False,
+        prefix_granularity=1,
+        context_len=32,
+        physical_context_len=64,
+        gpu_id=0,
+        global_rank=0,
+        cudagraph_capture_sizes=[1, 4],
+        disable_cuda_graph_padding=False,
+        spec_topk=1,
+        max_cudagraph_capture_size=4,
+        model_is_mrope=False,
+        autotune_cache_key=None,
+        prefill_only=False,
+        decode_only_attention=False,
+        prefill_graph_capture_batch_sizes=None,
+        full_vocab_top_k=0,
+        full_vocab_top_k_solution=None,
+        input_logprob_chunk_tokens=16,
+        query_shard_size=1,
+        query_shard_rank=0,
     )
     runner = SimpleNamespace(
         mapping=Mapping(rank=0, world_size=pp_size, pp_size=pp_size),
@@ -994,12 +1019,12 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     executor.drafter = None
     executor._samples_from_vocab_shard = False
     pg = PrefillGraph.__new__(PrefillGraph)
-    pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False)
+    pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
     pg.config = executor.config
     pg.input_buffers = ib
     pg.attn_backend = SimpleNamespace(init_forward_metadata=init_metadata)
     pg.token_to_kv_pool = SimpleNamespace(arena=SimpleNamespace(cache_group_specs=()))
-    pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False)
+    pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
     pg.dp_size = 1
     pg.drafter = None
     executor.prefill_graph = pg
@@ -1243,11 +1268,21 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
             trust_remote_code=False,
             revision="revision",
             architectures=["DeepseekV41ForCausalLM"],
+            download_dir=None,
         )
         events.append("tokenizer")
         return tokenizer
 
-    monkeypatch.setattr(weight_loader, "get_model", load)
+    class FixtureLoader:
+        def __init__(self):
+            self.checkpoint_shapes = {}
+
+        def load_model(self, **kwargs):
+            return load(**kwargs)
+
+    monkeypatch.setattr(
+        weight_loader, "get_model_loader", lambda config: FixtureLoader()
+    )
     monkeypatch.setattr(weight_loader, "get_tokenizer", get_tokenizer)
     monkeypatch.setattr(weight_loader, "get_available_gpu_memory", lambda *args: 1.0)
     monkeypatch.setattr(weight_loader, "set_cuda_arch", lambda: None)
@@ -1256,6 +1291,7 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
     args = SimpleNamespace(
         load_format="dummy",
         download_dir=None,
+        model_loader_extra_config={},
         ext_yaml=None,
         weight_loader_prefetch_checkpoints=False,
         weight_loader_prefetch_num_threads=1,

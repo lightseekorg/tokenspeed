@@ -37,7 +37,7 @@ use std::{
         mpsc, Arc, Condvar, Mutex, MutexGuard,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use ts_collective::{Group, Mesh, Reduce};
@@ -127,6 +127,7 @@ struct Landed {
     bootstrap_token: Option<i32>,
     spec_candidate_ids: Option<Vec<i32>>,
     bootstrap_logprob: Option<f64>,
+    bootstrap_topk_row: Option<Vec<u8>>,
 }
 
 /// What a route's registered targets are kept by: the bootstrap address,
@@ -279,6 +280,9 @@ impl State {
                 }
                 if let Some(logprob) = message.bootstrap_logprob {
                     pending.bootstrap_logprob.get_or_insert(logprob);
+                }
+                if let Some(row) = message.bootstrap_topk_row {
+                    pending.bootstrap_topk_row.get_or_insert(row);
                 }
                 if arrived.len() < expected.len() {
                     return;
@@ -1657,7 +1661,15 @@ impl TransferPeer for DecodePeer {
                 let bootstrap_token = landed.bootstrap_token.ok_or_else(|| {
                     PdError::Peer(format!("{rid}'s KV landed without its first token"))
                 })?;
+                let wait_started = state.waiting_since.get(&receiver.room).copied();
                 drop(state);
+                let kv_ready_at = (SystemTime::now(), Instant::now());
+                if replica.index() == 0 {
+                    if let (Some(metrics), Some(started)) = (&self.shared.metrics, wait_started) {
+                        let waited = kv_ready_at.1.duration_since(started);
+                        metrics.observe_decode_kv_wait(waited.as_secs_f64());
+                    }
+                }
                 tracing::info!(
                     rid,
                     bootstrap_room = receiver.room,
@@ -1671,8 +1683,10 @@ impl TransferPeer for DecodePeer {
                     bootstrap_token,
                     cached_tokens,
                     bootstrap_logprob: landed.bootstrap_logprob,
+                    bootstrap_topk_row: landed.bootstrap_topk_row,
                     spec_candidate_ids: landed.spec_candidate_ids,
                     request_pool_index,
+                    kv_ready_at,
                 }));
                 ended.push(rid.clone());
             }
@@ -1692,15 +1706,21 @@ impl TransferPeer for DecodePeer {
             now,
         );
         if !stalled.is_empty() {
-            tracing::warn!(
-                ?stalled,
-                "PD destination pages are waiting for cancellation acknowledgments"
-            );
+            self.shared
+                .transport
+                .report_retirement_stall("pd_receive", &stalled);
         }
         Ok(events)
     }
 
-    fn record_usage(&mut self, _rid: &str, _cached_tokens: i64, _bootstrap_logprob: Option<f64>) {}
+    fn record_usage(
+        &mut self,
+        _rid: &str,
+        _cached_tokens: i64,
+        _bootstrap_logprob: Option<f64>,
+        _bootstrap_topk_row: Option<&[u8]>,
+    ) {
+    }
 
     fn has_in_flight(&self) -> bool {
         !self.order.is_empty()
@@ -1734,6 +1754,7 @@ mod tests {
             spec_candidate_ids: None,
             cached_tokens: 0,
             bootstrap_logprob: None,
+            bootstrap_topk_row: None,
         }
     }
 

@@ -444,6 +444,8 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
         model_is_mrope=False,
         autotune_cache_key=None,
         prefill_only=False,
+        full_vocab_top_k=0,
+        full_vocab_top_k_solution=None,
         input_logprob_chunk_tokens=1024,
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
@@ -456,6 +458,7 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
         attention_tp_size=attn_tp_size,
         moe_tp_ep_size=moe_ep_size,
         world_size=world_size,
+        acl_graph_memory_policy="discard",
     )
     runner = ForwardStepRunner(
         forward_func=lambda *args, **kwargs: None,

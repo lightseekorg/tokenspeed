@@ -1479,8 +1479,9 @@ class _FiMoeDouble:
 @requires_situ_apply
 @pytest.mark.parametrize("precomputed", [False, True])
 @pytest.mark.parametrize("finalize", [False, True])
+@pytest.mark.parametrize("max_num_tokens", [512, 9216])
 def test_situ_shared_launcher_preserves_ep_routing_and_return_contract(
-    monkeypatch, precomputed, finalize
+    monkeypatch, precomputed, finalize, max_num_tokens
 ):
     output = torch.empty(3, 8, dtype=torch.bfloat16) if finalize else None
     expert_weights = torch.full((3, 2), 0.5, dtype=torch.bfloat16)
@@ -1498,6 +1499,7 @@ def test_situ_shared_launcher_preserves_ep_routing_and_return_contract(
         mxfp4_module, "tokenspeed_trtllm_fp4_block_scale_routed_moe", fi
     )
     monkeypatch.setattr(tuning_module, "_autotune_max_num_tokens", 9216)
+    tuning_module.set_autotune_max_num_tokens(max_num_tokens)
     w = _RoutedWeightsDouble()
     logits = torch.randn(3, 8, dtype=torch.bfloat16)
     ids = torch.tensor([[0, 5], [2, 7], [3, 6]], dtype=torch.int64)
@@ -1517,7 +1519,7 @@ def test_situ_shared_launcher_preserves_ep_routing_and_return_contract(
     assert args["num_experts"] == 8
     assert args["local_num_experts"] == 4 and args["local_expert_offset"] == 4
     assert args["enable_pdl"] is True and args["do_finalize"] is finalize
-    assert args["tune_max_num_tokens"] == 9216
+    assert args["tune_max_num_tokens"] == max_num_tokens
     assert args["activation_type"] is mxfp4_module.ActivationType.Situ
     assert args["output"] is output
     if precomputed:

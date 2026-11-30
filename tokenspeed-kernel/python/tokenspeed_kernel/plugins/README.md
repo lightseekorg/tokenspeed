@@ -170,9 +170,13 @@ for info in list_plugins():
   Plugin authors who want to override a built-in should choose
   a value strictly higher than the built-in they replace.
 - `discover_plugins()` walks entry points in alphabetical order by
-  entry-point name. When two registrations land at the same priority for
-  the same `(family, mode)`, discovery emits a warning and selection becomes
-  load-order-dependent — set explicit, distinct priorities to avoid this.
+  entry-point name. Plugin ownership follows the registration's declaring
+  module; lazy host imports are excluded from `PluginInfo` counts.
+- On a heuristic cache miss, `select_kernel()` warns when the top applicable
+  candidates tie on `(oracle, priority)` and include a discovered plugin kernel.
+  The warning reports the request, candidate sources and registration-order
+  winner. Cache hits stay silent; selection behavior is unchanged.
+  `explain_selection()` also shows each candidate's declaring module.
 - A plugin whose `register()` raises does not crash discovery; discovery
   emits a `UserWarning` and other plugins continue loading.
 

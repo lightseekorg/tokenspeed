@@ -52,6 +52,7 @@ from tokenspeed.runtime.execution.memory_delta import (
     MemoryDeltaObserver,
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.execution.types import ForwardLogprobs
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     compute_max_logical_pages_for_capture,
 )
@@ -308,19 +309,35 @@ def live_graph_outputs(outputs: tuple, bs: int, max_tokens_per_req: int) -> tupl
     output_lengths, output_logprobs, output_cumulative_probs,
     forward_logprobs)`` for the padded batch. The sampled-token columns keep
     ``bs * max_tokens_per_req`` rows and the lengths ``bs``; a decode graph
-    never gathers prompt logprobs or top-k alternatives, so its last output is
-    None.
+    never gathers prompt logprobs or JSON top-k alternatives. Its optional binary
+    full-vocabulary rows use the same live-token slice as sampled logprobs.
     """
     tokens, lengths, logprobs, cumulative_probs, forward_logprobs = outputs
-    if forward_logprobs is not None:
-        raise RuntimeError("a captured decode graph returned prompt or top-k logprobs")
     rows = bs * max_tokens_per_req
+    if forward_logprobs is not None:
+        if any(
+            value is not None
+            for value in (
+                forward_logprobs.input_token_logprobs,
+                forward_logprobs.input_top_logprobs_val,
+                forward_logprobs.input_top_logprobs_idx,
+                forward_logprobs.output_top_logprobs_val,
+                forward_logprobs.output_top_logprobs_idx,
+            )
+        ):
+            raise RuntimeError(
+                "a decode graph returned eager-only prompt or top-k logprobs"
+            )
+        forward_logprobs = ForwardLogprobs(
+            full_vocab_topk=forward_logprobs.full_vocab_topk[:rows],
+            full_vocab_logprobs=forward_logprobs.full_vocab_logprobs[:rows],
+        )
     return (
         tokens[:rows],
         lengths[:bs],
         None if logprobs is None else logprobs[:rows],
         None if cumulative_probs is None else cumulative_probs[:rows],
-        None,
+        forward_logprobs,
     )
 
 
@@ -411,10 +428,9 @@ class ForwardStepRunner:
         self.disable_padding = config.disable_cuda_graph_padding
         self.device = config.device
         self.device_module = torch.get_device_module(self.device)
-        # Decode graphs capture into the memory saver's ``cuda_graph`` region
-        # so a sleep release can free their pool (a no-op adapter otherwise).
+        # The memory saver can release the decode graph's private pool.
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
-            enable=config.enable_memory_saver
+            enable=config.enable_memory_saver, device=self.device
         )
         self.gpu_id = config.gpu_id
         self.global_rank = config.global_rank
@@ -781,6 +797,18 @@ class ForwardStepRunner:
     def _has_cuda_graph_for_bs(self, bs: int) -> bool:
         return (CUDA_GRAPH_VARIANT_DEFAULT, bs) in self.graphs
 
+    def _snapshot_graph_metadata(self, graph_key: tuple[str, int]) -> None:
+        """Record target and draft tensor identities for a graph variant and batch.
+
+        ACL replay refreshes the views present at capture entry. Later draft
+        steps can publish narrower views over the same write-slot storage.
+        CUDA and ROCm take the snapshot after capture has finished.
+        """
+        snapshots = {"target": snapshot_graph_metadata(self.attn_backend)}
+        if self.draft_attn_backend is not None:
+            snapshots["draft"] = snapshot_graph_metadata(self.draft_attn_backend)
+        self._metadata_snapshots[graph_key] = snapshots
+
     def _verify_graph_metadata(self, graph_key: tuple[str, int]) -> None:
         """Assert the refresh rebound the tensors the captured graph reads."""
         snapshots = self._metadata_snapshots.get(graph_key)
@@ -996,12 +1024,25 @@ class ForwardStepRunner:
         # them again immediately before graph capture records the final views.
         self._init_capture_metadata(bs, query_tokens=query_tokens)
 
+        if self._graph_debug and self.device == "npu":
+            self._snapshot_graph_metadata((variant, bs))
+
         self.deepep_adapter.capture()
 
         global _is_capture_mode
         _is_capture_mode = True
         global global_graph_memory_pool
-        if self.device == "npu":
+        if self.device == "npu" and self.config.enable_memory_saver:
+            graph_capture = self.memory_saver_adapter.npu_graph(
+                graph,
+                pool=global_graph_memory_pool,
+                stream=self.stream,
+                tag="acl_graph",
+                policy=self.config.acl_graph_memory_policy,
+                pool_scope="decode",
+                auto_dispatch_capture=True,
+            )
+        elif self.device == "npu":
             graph_capture = self.device_module.graph(
                 graph,
                 pool=global_graph_memory_pool,
@@ -1044,14 +1085,8 @@ class ForwardStepRunner:
 
         global_graph_memory_pool = graph.pool()
 
-        if self._graph_debug:
-            # The slots bound by the last _init_capture_metadata are exactly
-            # what the graph recorded; snapshot their tensor identities so
-            # every replay can assert the refresh still writes them.
-            snapshots = {"target": snapshot_graph_metadata(self.attn_backend)}
-            if self.draft_attn_backend is not None:
-                snapshots["draft"] = snapshot_graph_metadata(self.draft_attn_backend)
-            self._metadata_snapshots[(variant, bs)] = snapshots
+        if self._graph_debug and self.device != "npu":
+            self._snapshot_graph_metadata((variant, bs))
 
         if self.drafter is not None:
             self.drafter.set_decode_graph_query_extent(None)

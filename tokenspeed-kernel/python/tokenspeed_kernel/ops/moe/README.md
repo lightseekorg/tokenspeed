@@ -177,7 +177,7 @@ expert_apply = prepare_sm90_fp8_moe(
 ```
 
 Private modes apply `sm90_moe.patch` to a cached source copy of FlashInfer
-0.7.5 and compile isolated modules, operators, and tuning caches. They require
+0.7.6 and compile isolated modules, operators, and tuning caches. They require
 matching upstream sources, JIT enabled, and both CUDA toolkit and runtime
 12.8 or newer. Initialization reports unsupported sources or build settings.
 Private cold JIT compilations bind their include path to that versioned source
@@ -252,7 +252,7 @@ replay. Performance depends on routing; benchmark the intended workload.
 
 ### NVFP4 routing-map padding
 
-The pinned FlashInfer version (0.7.5) initializes unused rows inside active
+The pinned FlashInfer version (0.7.6) initializes unused rows inside active
 expert tiles of `permuted_idx_to_token_idx` to `-1` in its routing producers.
 This prevents unnecessary activation loads in the first GEMM without a separate
 fill-kernel launch. Routing refreshes live mappings and tile padding on every
@@ -500,6 +500,30 @@ the fused, atomic finalize; it always finalizes. On GB300 at K3 prefill shapes
 (896 experts, top-16, uniform routing) the routed MoE layer is 5-6% faster than
 TRT-LLM-Gen at 16K rows and 11% faster at 24K rows beside a peer weight copy.
 
+
+## FlashInfer Cake MXFP4 SiTU (`flashinfer_cake.py`)
+
+`flashinfer_cake_mxfp4_situ_routed_moe_apply` runs Kimi-K3 MXFP4 SiTU experts on
+FlashInfer's Cake dense grouped-GEMM kernels (`--moe-backend flashinfer_cake`);
+`auto` keeps the TRT-LLM-Gen kernel. Both take MXFP8 activations on MXFP4
+weights. Cake is the faster of the two on prefill-sized batches (one K3.1 MoE
+layer of 24,576 rows on one GB300 GPU holding all 896 experts: 9.8 ms against
+11.4 ms) and the slower one at a couple of thousand rows, so it is meant for
+prefill ranks.
+
+- Routing is precomputed top-k; the kernel always finalizes.
+- One rank holds every expert it routes to (`supports_ep` is false); DWDP prefill
+  ranks qualify, and the preprocessor returns expert-major weights for the
+  peer-weight store.
+- The dense chain serves 1025..7168 rows and 8192 rows upward. Other counts are
+  padded up to the next served count with rows whose output is dropped.
+- Each call takes its scratch from the CUDA caching allocator (1.8 GiB at 24,576
+  rows) and keeps nothing afterwards.
+- The chain rounds every expert's output to BF16 and adds the top-k of them in
+  BF16 in no fixed order, where TRT-LLM-Gen sums in FP32 and rounds once. The
+  result differs from TRT-LLM-Gen by about one BF16 ulp per element and is not
+  bit-reproducible between runs.
+
 ## FP8 per-channel experts
 
 Per-channel FP8 experts store weights in FP8 E4M3 with FP32 scales per output
@@ -630,6 +654,15 @@ hidden width. Some kernels (Triton MXFP4) return no weights; `MoELayer` then
 returns the precomputed route weights it passed in. FP16 inputs, ROCm builds
 without the fused finalizer, and kernels without deferred finalize keep the
 kernel's own finalized output.
+
+Qwen3.5-style shared experts with a sigmoid gate fold the routed finalize into
+the gate add (`moe_finalize_gate_add`, portable Triton) when the selected
+kernel declares `deferred_finalize_is_slot_sum`: its own finalize is the FP32
+top-k slot-order sum, one FMA per route, rounded to BF16 once, so the fold is
+bit-identical to the kernel's finalize followed by the gate add. The TRT-LLM
+NVFP4 kernels and the gfx950 A4W4 kernel declare it; the A4W4 kernel defers
+with token-order rows (zero for experts outside `[0, E)`) and no row map,
+which `moe_finalize_gate_add` takes as `None`.
 
 ## Kimi-K3 router
 

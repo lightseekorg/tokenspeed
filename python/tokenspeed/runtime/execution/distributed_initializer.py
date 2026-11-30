@@ -18,6 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -165,7 +166,11 @@ class DistributedConfig:
 
 class DistributedInitializer:
     @staticmethod
-    def initialize(config: DistributedConfig) -> float:
+    def initialize(
+        config: DistributedConfig,
+        *,
+        before_memory_profile: Callable[[], None] | None = None,
+    ) -> float:
         torch.get_device_module(config.device).set_device(config.gpu_id)
         logger.info(
             "Init torch distributed begin. Avail mem="
@@ -257,8 +262,11 @@ class DistributedInitializer:
 
             discover_iris_world()
 
-        # Arm the trtllm AR workspaces; --force-deterministic-rsag overrides at dispatch.
-        if config.hidden_size > 0:
+        # Deterministic collectives do not consume the TRTLLM workspaces.
+        # Enabled fusion (explicit or auto-enabled) still needs those workspaces.
+        if config.hidden_size > 0 and (
+            not config.force_deterministic_rsag or config.comm_fusion_token_capacity > 0
+        ):
             from tokenspeed.runtime.distributed.comm_backend import (
                 get_global_backend,
             )
@@ -305,6 +313,10 @@ class DistributedInitializer:
             f"attn_tp_rank: {mapping.attn.tp_rank!s}  attn_dp_rank: "
             f"{mapping.attn.dp_rank!s}",
         )
+
+        # Include startup-owned communication resources in the memory floor.
+        if before_memory_profile is not None:
+            before_memory_profile()
 
         # Get minimum available GPU memory across all ranks
         min_per_gpu_memory = get_available_gpu_memory(

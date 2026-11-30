@@ -70,6 +70,7 @@ fn batch(rows: &[(&str, i32, i32, i32)], num_extends: usize) -> ForwardBatchView
 
 fn result(tokens: &[i32], lengths: &[i32]) -> ForwardResult {
     ForwardResult {
+        full_vocab_topk: None,
         output_tokens: tokens.to_vec(),
         output_lengths: lengths.to_vec(),
         output_logprobs: None,
@@ -312,6 +313,14 @@ impl DataPlane for InstantDevice {
         unreachable!("no control operation in the benchmark")
     }
 
+    fn check_memory_transition(
+        &mut self,
+        _: &[String],
+        _: bool,
+    ) -> Result<(bool, String), DataPlaneError> {
+        unreachable!("no control operation in the benchmark")
+    }
+
     fn release_memory(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
         unreachable!("no control operation in the benchmark")
     }
@@ -426,8 +435,10 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
             reasoning: None,
             reasoning_usage: None,
             logprobs: LogprobServability {
+                full_vocab_top_k: 0,
                 supports_prompt_logprobs: true,
                 logprob_order: "torch".to_owned(),
+                blockwise_logprob_order: false,
                 pipeline_parallel: false,
                 disaggregated: false,
                 lm_head_tp_under_dp: false,
@@ -440,7 +451,9 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
         request_token_history: false,
         request_token_history_lookback: None,
         controls: ControlConfig {
+            backup_device_kv: false,
             memory_saver: false,
+            replica_memory_transitions: false,
             memory_regions: Vec::new(),
             shared_weight_version: None,
             allow_reload_forward: false,

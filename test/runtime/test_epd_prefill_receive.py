@@ -31,6 +31,7 @@ from __future__ import annotations
 import os
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -326,13 +327,46 @@ def test_only_a_multimodal_prefill_first_stage_receives(
 
 @pytest.mark.parametrize("slots, slot_mb", [(2, 1), (0, 1), (2, 0)])
 @pytest.mark.parametrize("num_deepstack", [0, 3])
+@pytest.mark.parametrize("qcp, head_tp", [(1, 1), (4, 1), (4, 4)])
 def test_the_receive_builds_the_pool_the_budget_left_out(
-    monkeypatch, slots, slot_mb, num_deepstack
+    monkeypatch, slots, slot_mb, num_deepstack, qcp, head_tp
 ):
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.distributed.process_group_manager import ProcessGroupManager
+
+    mapping = Mapping(
+        rank=qcp - 1,
+        world_size=qcp,
+        attn_tp_size=qcp,
+        attn_qcp_size=qcp,
+        attn_head_tp_size=head_tp,
+    )
+    # There is no distributed device here. Keep real mapping, pool, builder
+    # and publisher; replace only their process groups and collectives.
+    pg_manager = Mock(spec=ProcessGroupManager)
+    group = object()
+    pg_manager.get_device_process_group.side_effect = lambda ranks: (
+        group if tuple(ranks) == tuple(range(qcp)) else None
+    )
+    monkeypatch.setenv("TOKENSPEED_EPD_EMBEDDING_SHARD", "1")
+    monkeypatch.setattr(
+        prefill_receive.dist, "all_reduce", lambda *args, **kwargs: None
+    )
+
+    def broadcast(tensor, src, group):
+        assert group is not None
+        if tensor.numel() > 1 and src != mapping.rank:
+            start, count = shard_rows(7, src, qcp)
+            expected = torch.arange(7 * tensor.shape[1]).reshape(7, tensor.shape[1])
+            tensor.copy_(expected[start : start + count])
+
+    monkeypatch.setattr(prefill_receive.dist, "broadcast", broadcast)
+    monkeypatch.setattr(torch.cpu, "current_stream", lambda: Mock(), raising=False)
     monkeypatch.setenv("TOKENSPEED_EPD_RECV_POOL_SLOTS", str(slots))
     monkeypatch.setenv("TOKENSPEED_EPD_RECV_POOL_SLOT_MB", str(slot_mb))
     monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT", "30")
     server_args = _server_args("prefill")
+    server_args.mapping = mapping
     facts = SimpleNamespace(
         device="cpu", hidden=16, num_deepstack=num_deepstack, dtype=torch.bfloat16
     )
@@ -342,10 +376,10 @@ def test_the_receive_builds_the_pool_the_budget_left_out(
         model_config=SimpleNamespace(is_multimodal_active=True),
         encoder_model_facts=lambda: facts,
         mapping=server_args.mapping,
-        attn_tp_rank=0,
-        attn_tp_size=1,
+        attn_tp_rank=mapping.attn.tp_rank,
+        attn_tp_size=mapping.attn.tp_size,
         attn_tp_cpu_group=None,
-        pg_manager=None,
+        pg_manager=pg_manager,
     )
 
     settings = receive.settings
@@ -359,7 +393,35 @@ def test_the_receive_builds_the_pool_the_budget_left_out(
     assert settings.hidden == 16
     assert settings.num_deepstack == num_deepstack
     assert (settings.dtype, settings.element_size) == ("torch.bfloat16", 2)
-    assert (settings.tp_size, settings.tp_rank, settings.shard) == (1, 0, False)
+    assert (settings.tp_size, settings.tp_rank, settings.shard) == (
+        qcp,
+        qcp - 1,
+        qcp > 1,
+    )
+    if pool and qcp > 1:
+        # QCP's head-TP width can be 1, but embedding reconstruction must
+        # still gather all attention-TP ranks before the query-row split.
+        item = _item(7)
+        start, count = shard_rows(7, mapping.attn.tp_rank, qcp)
+        pools = receive.publisher._pools
+        expected = torch.arange(7 * 16).reshape(7, 16).to(torch.bfloat16)
+        pools.rows(0, count, 16, torch.bfloat16, deepstack=False).copy_(
+            expected[start : start + count]
+        )
+        if num_deepstack:
+            expected_deep = (
+                torch.arange(7 * 16 * num_deepstack).reshape(7, -1).to(torch.bfloat16)
+            )
+            pools.rows(
+                0, count, 16 * num_deepstack, torch.bfloat16, deepstack=True
+            ).copy_(expected_deep[start : start + count])
+        receive.publisher.publish([([item], [(0, 0, start, count, 7, True)])])
+        assert receive.publisher.released() == [0]
+        assert receive.publisher.released() == []
+        pools.buffer.zero_()
+        assert torch.equal(item.encoded, expected)
+        if num_deepstack:
+            assert torch.equal(item.encoded_deepstack, expected_deep)
     assert settings.timeout_s == 30.0
 
 
