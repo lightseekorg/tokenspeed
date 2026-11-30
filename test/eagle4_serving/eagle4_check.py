@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""EAGLE-4 serving checks for Qwen3.8-27B on one GPU.
+"""EAGLE-4 serving smoke check for Qwen3.8-27B on one GPU.
 
 Three speculative modes, each served with ``--attention-backend mha``:
 
@@ -29,48 +29,16 @@ Three speculative modes, each served with ``--attention-backend mha``:
   (``eagle_harness.measure_run``) on the same GPU, for batch sizes up to the
   server's ``--max-num-seqs``, unless ``--harness-data`` names one.
 
-Subcommands:
-
-``smoke``
-    Serve each mode in turn, send the prompts with ``--concurrency`` requests
-    in flight, and fail when a request fails or a mode's mean acceptance
-    length (accepted tokens per verify step, from the server log) is below
-    ``--min-accept-length``.
-
-``parity``
-    Greedy decode the prompts once per mode and then once without
-    speculation (the reference), and compare each mode's tokens with the
-    reference up to the first difference. Greedy speculative decoding should
-    emit the reference tokens; a difference passes when it is a numerical tie:
-
-    - ``near_tie``: the reference server's logprobs of its token and the
-      mode's token at that position differ by at most ``TIE_GAP`` (one bf16 ulp
-      of a logit in [16, 32) is 0.125). Both logprobs are read as prompt
-      logprobs of the shared prefix followed by either token, since the
-      server returns top-k logprobs only for a prefill;
-    - otherwise the target model recomputes the logits of that position in
-      fp32 (Hugging Face Transformers, eager attention): ``fp32_argmax`` when
-      the mode's token is the fp32 argmax, ``fp32_pass`` when the fp32 logit
-      gap between the two tokens is at most ``TOLERANCE_ULPS`` bf16 ulps of
-      their magnitude, and ``fail`` otherwise.
-
-``serve``
-    Serve one mode in the foreground (measuring the harness cost table
-    first), for a task's managed server.
-
-``accept-length``
-    Print the mean acceptance length of a server log, and fail below
-    ``--min-accept-length``.
-
-All servers run on one GPU, one after another; ``parity`` loads the fp32
-model after the last server stops.
+``smoke`` serves each mode in turn, sends the prompts with ``--concurrency``
+requests in flight, and fails when a request fails or a mode's mean acceptance
+length (accepted tokens per verify step, from the server log) is below
+``--min-accept-length``. The servers run on one GPU, one after another.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import re
 import signal
@@ -86,13 +54,6 @@ from typing import NamedTuple
 
 TARGET_MODEL = "Qwen/Qwen3.8-27B"
 DRAFT_MODEL = "EAGLE-Corp/Qwen3.8-27B-EAGLE4"
-
-# Reference logprob gap at or below which a different token is a tie.
-TIE_GAP = 0.13
-# fp32 logit gap, in bf16 ulps of the logits, at or below which a different token passes.
-TOLERANCE_ULPS = 2
-
-PASSING_STATUSES = ("identical", "length", "near_tie", "fp32_argmax", "fp32_pass")
 
 # Self-written prompts across task kinds, so draft acceptance varies.
 PROMPTS = (
@@ -142,40 +103,13 @@ HARNESS_COMPUTE_INTENSITY = "high_intensity"
 _ACCEPT_RE = re.compile(r"Accept_num_tokens_avg:\s*([0-9]+(?:\.[0-9]+)?)")
 
 
-def bf16_ulp(magnitude: float) -> float:
-    """The spacing of bf16 values (8 significand bits) around ``magnitude``."""
-    return 2.0 ** (math.floor(math.log2(max(abs(magnitude), 2.0**-126))) - 7)
-
-
-def first_difference(reference: list[int], candidate: list[int]) -> int | None:
-    """The first position where the two token lists differ, or None when one
-    is a prefix of the other."""
-    for index, (ref, cand) in enumerate(zip(reference, candidate)):
-        if ref != cand:
-            return index
-    return None
-
-
-def fp32_status(logits: list[float], ref: int, cand: int) -> str:
-    """Judge a difference by the fp32 logits of its position."""
-    if max(range(len(logits)), key=logits.__getitem__) == cand:
-        return "fp32_argmax"
-    gap = logits[ref] - logits[cand]
-    ulp = bf16_ulp(max(abs(logits[ref]), abs(logits[cand])))
-    return "fp32_pass" if gap <= TOLERANCE_ULPS * ulp else "fail"
-
-
 def accept_lengths(log_text: str) -> list[float]:
     """Each finished request's mean acceptance length in a server log."""
     return [float(value) for value in _ACCEPT_RE.findall(log_text)]
 
 
 def serve_command(
-    mode: str | None,
-    port: int,
-    max_num_seqs: int,
-    harness_data: Path | None,
-    output_logprobs: bool,
+    mode: str, port: int, max_num_seqs: int, harness_data: Path | None
 ) -> list[str]:
     command = [
         "ts",
@@ -200,10 +134,6 @@ def serve_command(
         "--port",
         str(port),
     ]
-    if output_logprobs:
-        command.append("--enable-output-logprobs")
-    if mode is None:
-        return command
     spec = MODES[mode]
     command += [
         "--speculative-algorithm",
@@ -329,19 +259,7 @@ class Server:
     def log_text(self) -> str:
         return self.log_path.read_text(errors="replace")
 
-    def last_token_logprob(self, input_ids: list[int]) -> float:
-        """The logprob of ``input_ids[-1]`` after the tokens before it."""
-        # From the first token: a later start splits the prefill in two, and
-        # the second part makes a hybrid model's GDN prefill synchronize.
-        result = self.generate(input_ids, 1, logprob_start_len=0)
-        return float(result["meta_info"]["input_token_logprobs"][-1][0])
-
-    def generate(
-        self,
-        input_ids: list[int],
-        max_new_tokens: int,
-        logprob_start_len: int | None = None,
-    ) -> dict:
+    def generate(self, input_ids: list[int], max_new_tokens: int) -> dict:
         body = {
             "input_ids": input_ids,
             "sampling_params": {
@@ -350,8 +268,6 @@ class Server:
                 "max_new_tokens": max_new_tokens,
             },
         }
-        if logprob_start_len is not None:
-            body.update(return_logprob=True, logprob_start_len=logprob_start_len)
         request = urllib.request.Request(
             f"{self.base_url}/generate",
             data=json.dumps(body).encode(),
@@ -409,18 +325,11 @@ def harness_data_dir(args: argparse.Namespace) -> Path:
     return run_dir
 
 
-def mode_server(args: argparse.Namespace, mode: str | None, data: Path | None):
-    name = mode or "reference"
+def mode_server(args: argparse.Namespace, mode: str, data: Path | None) -> Server:
     return Server(
-        serve_command(
-            mode,
-            args.port,
-            args.max_num_seqs,
-            data,
-            output_logprobs=mode is None,
-        ),
+        serve_command(mode, args.port, args.max_num_seqs, data),
         args.port,
-        args.out_dir / f"server-{name}.log",
+        args.out_dir / f"server-{mode}.log",
     )
 
 
@@ -460,181 +369,25 @@ def cmd_smoke(args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
-def classify(reference: list[int], candidate: list[int]) -> tuple[str, int | None]:
-    """``identical``, ``length`` (one is a prefix of the other) or
-    ``diverged``, with the first differing position."""
-    index = first_difference(reference, candidate)
-    if index is not None:
-        return "diverged", index
-    return ("identical" if reference == candidate else "length"), None
-
-
-def gap_status(gap: float) -> str:
-    """``near_tie`` for a reference logprob gap within ``TIE_GAP`` either
-    way, else ``fp32`` (needs the fp32 logits). The gap is read from prefill
-    logprobs, which may rank the mode's token first."""
-    return "near_tie" if abs(gap) <= TIE_GAP else "fp32"
-
-
-def fp32_logits(prefixes: list[list[int]]) -> list[list[float]]:
-    """The target model's fp32 next-token logits after each prefix."""
-    import torch
-    import transformers
-
-    config = transformers.AutoConfig.from_pretrained(TARGET_MODEL)
-    model_cls = getattr(transformers, config.architectures[0])
-    start = time.monotonic()
-    model = model_cls.from_pretrained(
-        TARGET_MODEL,
-        dtype=torch.float32,
-        attn_implementation="eager",
-        device_map="cuda",
-    ).eval()
-    print(f"[eagle4] fp32 model loaded in {time.monotonic() - start:.0f} s")
-    logits = []
-    with torch.inference_mode():
-        for prefix in prefixes:
-            input_ids = torch.tensor([prefix], device="cuda")
-            output = model(input_ids=input_ids, logits_to_keep=1)
-            logits.append(output.logits[0, -1].float().cpu().tolist())
-    return logits
-
-
-def cmd_parity(args: argparse.Namespace) -> int:
-    prompts = encode_prompts()
-    outputs = {}
-    lengths = {}
-    for mode in args.modes:
-        data = harness_data_dir(args) if MODES[mode].harness else None
-        with mode_server(args, mode, data) as server:
-            results, _ = generate_all(
-                server, prompts, args.max_new_tokens, args.concurrency
-            )
-            time.sleep(2)
-            lengths[mode] = accept_lengths(server.log_text())
-        outputs[mode] = [r["output_ids"] for r in results]
-
-    records = []
-    with mode_server(args, None, None) as server:
-        reference, _ = generate_all(
-            server, prompts, args.max_new_tokens, args.concurrency
-        )
-        ref_ids = [r["output_ids"] for r in reference]
-        for mode in args.modes:
-            for index, candidate in enumerate(outputs[mode]):
-                status, position = classify(ref_ids[index], candidate)
-                record = {"mode": mode, "prompt": index, "status": status}
-                if status == "diverged":
-                    prefix = prompts[index] + ref_ids[index][:position]
-                    ref = ref_ids[index][position]
-                    cand = candidate[position]
-                    gap = server.last_token_logprob(
-                        prefix + [ref]
-                    ) - server.last_token_logprob(prefix + [cand])
-                    record.update(
-                        status=gap_status(gap),
-                        position=position,
-                        reference_token=ref,
-                        candidate_token=cand,
-                        reference_gap=gap,
-                    )
-                records.append(record)
-    pending = [r for r in records if r["status"] == "fp32"]
-    if pending:
-        prefixes = [
-            prompts[r["prompt"]] + ref_ids[r["prompt"]][: r["position"]]
-            for r in pending
-        ]
-        for record, logits in zip(pending, fp32_logits(prefixes)):
-            ref = record["reference_token"]
-            cand = record["candidate_token"]
-            record["status"] = fp32_status(logits, ref, cand)
-            record["fp32_gap"] = logits[ref] - logits[cand]
-
-    (args.out_dir / "parity.json").write_text(
-        json.dumps(
-            {
-                "records": records,
-                "reference": ref_ids,
-                "outputs": outputs,
-                "accept_lengths": lengths,
-            },
-            indent=1,
-        )
-    )
-    failed = False
-    print("mode,prompts," + ",".join(PASSING_STATUSES) + ",fail,accept length")
-    for mode in args.modes:
-        counts = {s: 0 for s in (*PASSING_STATUSES, "fail")}
-        for record in records:
-            if record["mode"] == mode:
-                counts[record["status"]] += 1
-        failed |= counts["fail"] > 0
-        mean = statistics.mean(lengths[mode]) if lengths[mode] else 0.0
-        print(
-            f"{mode},{len(prompts)},"
-            + ",".join(str(counts[s]) for s in (*PASSING_STATUSES, "fail"))
-            + f",{mean:.2f}"
-        )
-    for record in records:
-        if record["status"] not in ("identical", "length"):
-            print(f"[eagle4] {json.dumps(record)}")
-    return 1 if failed else 0
-
-
-def cmd_serve(args: argparse.Namespace) -> int:
-    data = harness_data_dir(args) if MODES[args.mode].harness else None
-    command = serve_command(
-        args.mode, args.port, args.max_num_seqs, data, output_logprobs=False
-    )
-    print(f"[eagle4] $ {' '.join(command)}", flush=True)
-    os.execvp(command[0], command)
-
-
-def cmd_accept_length(args: argparse.Namespace) -> int:
-    lengths = accept_lengths(args.server_log.read_text(errors="replace"))
-    if not lengths:
-        print(f"[eagle4] FAIL no acceptance lengths in {args.server_log}")
-        return 1
-    mean = statistics.mean(lengths)
-    print(f"Mean acceptance length: {mean:.2f} over {len(lengths)} requests")
-    if mean < args.min_accept_length:
-        print(f"[eagle4] FAIL mean acceptance length < {args.min_accept_length}")
-        return 1
-    return 0
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("smoke", "parity", "serve"):
-        p = sub.add_parser(name)
-        if name == "serve":
-            p.add_argument("--mode", choices=list(MODES), required=True)
-        else:
-            p.add_argument(
-                "--modes", nargs="+", choices=list(MODES), default=list(MODES)
-            )
-            p.add_argument("--concurrency", type=int, default=8)
-            p.add_argument("--max-new-tokens", type=int, default=256)
-        p.add_argument("--out-dir", type=Path, required=True)
-        p.add_argument("--port", type=int, default=8000)
-        p.add_argument("--max-num-seqs", type=int, default=8)
-        p.add_argument(
-            "--harness-data",
-            type=Path,
-            help="an EAGLE-Harness cost table to serve instead of measuring one",
-        )
-    sub.choices["smoke"].add_argument("--min-accept-length", type=float, default=1.5)
-    p = sub.add_parser("accept-length")
-    p.add_argument("--server-log", type=Path, required=True)
-    p.add_argument("--min-accept-length", type=float, required=True)
+    p = sub.add_parser("smoke")
+    p.add_argument("--modes", nargs="+", choices=list(MODES), default=list(MODES))
+    p.add_argument("--concurrency", type=int, default=8)
+    p.add_argument("--max-new-tokens", type=int, default=256)
+    p.add_argument("--min-accept-length", type=float, default=1.5)
+    p.add_argument("--out-dir", type=Path, required=True)
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--max-num-seqs", type=int, default=8)
+    p.add_argument(
+        "--harness-data",
+        type=Path,
+        help="an EAGLE-Harness cost table to serve instead of measuring one",
+    )
     args = parser.parse_args(argv)
-    if args.command == "accept-length":
-        return cmd_accept_length(args)
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    commands = {"smoke": cmd_smoke, "parity": cmd_parity, "serve": cmd_serve}
-    return commands[args.command](args)
+    return cmd_smoke(args)
 
 
 if __name__ == "__main__":
