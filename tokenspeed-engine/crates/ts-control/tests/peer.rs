@@ -174,6 +174,209 @@ result = ts.Scheduler(cfg)
     })
 }
 
+#[test]
+fn sparse_state_checkpoints_use_native_group_kinds() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use ts_control::peer::storage::{self, Backend, Error, Limits, LookupContext};
+    use ts_l3::layout::{GroupLayout, HostLayout};
+    use ts_mooncake::offload;
+
+    interpreter();
+    let scheduler = Python::attach(|py| {
+        let code = r#"
+import tokenspeed_scheduler as ts
+cfg = ts.SchedulerConfig()
+cfg.prefix_granularity = 128
+cfg.max_scheduled_tokens = 102400
+cfg.max_batch_size = 8
+cfg.max_resident_requests = 8
+cfg.num_device_pages = 1024
+cfg.num_snapshot_pages = 1
+cfg.disable_l2_cache = True
+cfg.state_checkpoint_in_forward = True
+cfg.cache_groups = [
+    ts.CacheGroupConfig("full", 128, 1024, ts.AttnKind.Full),
+    ts.CacheGroupConfig("state", 0, 1024, ts.AttnKind.State, checkpoint_granularity=128),
+    ts.CacheGroupConfig("swa", 128, 1024, ts.AttnKind.SlidingWindow, sliding_window_tokens=1024),
+]
+result = ts.Scheduler(cfg)
+"#;
+        let globals = PyDict::new(py);
+        py.run(&CString::new(code).unwrap(), Some(&globals), None)
+            .unwrap();
+        Scheduler::from_python(&globals.get_item("result").unwrap().unwrap()).unwrap()
+    });
+    assert_eq!(scheduler.state_cache_groups(), [1]);
+    assert_eq!(scheduler.full_history_cache_groups(), [0]);
+    let prompt = ts_control::peer::wire::Prompt {
+        tokens: (0..102_400).collect(),
+        prefix_hashes: (0..800).map(|i| format!("{i:016x}").repeat(4)).collect(),
+        max_tokens: 102_400,
+    };
+    let limits = Limits {
+        max_query_keys: 1024,
+        max_candidates: 1,
+        max_prepare_bytes: 1 << 20,
+        max_source_batch_bytes: 1 << 20,
+        max_source_batches: 1,
+    };
+    let context = LookupContext {
+        scheduler: Arc::new(Mutex::new(scheduler)),
+        layouts: (0..8)
+            .map(|rank| HostLayout {
+                groups: vec![
+                    GroupLayout {
+                        packing: 1,
+                        block_bytes: 16,
+                        shard_count: 8,
+                    },
+                    GroupLayout {
+                        packing: 1,
+                        block_bytes: 16,
+                        shard_count: 1,
+                    },
+                    GroupLayout {
+                        packing: 1,
+                        block_bytes: 16,
+                        shard_count: 1,
+                    },
+                ],
+                lcm_block_bytes: 48,
+                num_lcm_blocks: 1024,
+                owner_rank: rank,
+                tp_rank: rank,
+            })
+            .collect(),
+        registered: None,
+        catalog: None,
+        grain: 128,
+        max_restore: 102_400,
+        limits,
+    };
+    let plan = context.plan(&prompt, "v1", "test").unwrap();
+    assert!(plan
+        .objects
+        .iter()
+        .filter(|o| o.group_id == 1)
+        .all(|o| o.slot == 1));
+    struct QueryOnly {
+        keys: HashSet<String>,
+        calls: AtomicUsize,
+        queried_keys: AtomicUsize,
+    }
+    impl Backend for QueryOnly {
+        type Prepared = offload::PreparedLease;
+        fn query(&self, keys: &[String]) -> Result<Vec<Vec<offload::Replica>>, Error> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.queried_keys.fetch_add(keys.len(), Ordering::Relaxed);
+            Ok(keys
+                .iter()
+                .map(|key| {
+                    if self.keys.contains(key) {
+                        vec![offload::Replica {
+                            endpoint: "provider".into(),
+                            bytes: 16,
+                            generation: [1, 1],
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect())
+        }
+        fn prepare(
+            &self,
+            _: &str,
+            _: &[String],
+            _: &[u64],
+            _: &[[u64; 2]],
+        ) -> Result<Self::Prepared, Error> {
+            Err(Error("query-only test backend".into()))
+        }
+    }
+    // Full history exists through 100K, but only the 8K State checkpoint exists.
+    let backend = QueryOnly {
+        keys: plan
+            .objects
+            .iter()
+            .filter(|o| o.group_id != 1 || o.key.contains(&prompt.prefix_hashes[63]))
+            .map(|o| o.key.clone())
+            .collect(),
+        calls: AtomicUsize::new(0),
+        queried_keys: AtomicUsize::new(0),
+    };
+    let hit = storage::query_inventory(
+        &backend,
+        plan,
+        &[],
+        limits,
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(hit.num_tokens(), 8192);
+    assert_eq!(hit.bytes(), 136 * 16);
+    assert!(
+        backend.calls.load(Ordering::Relaxed) <= 4,
+        "sparse checkpoints must be batched"
+    );
+
+    // A cold full hit should not query speculative lower State checkpoints.
+    let complete_plan = context.plan(&prompt, "v1", "test").unwrap();
+    let mut complete = QueryOnly {
+        keys: backend.keys,
+        calls: AtomicUsize::new(0),
+        queried_keys: AtomicUsize::new(0),
+    };
+    complete.keys.extend(
+        complete_plan
+            .objects
+            .iter()
+            .filter(|o| o.group_id == 1 && o.key.contains(&prompt.prefix_hashes[799]))
+            .map(|o| o.key.clone()),
+    );
+    let hit = storage::query_inventory(
+        &complete,
+        complete_plan,
+        &[],
+        limits,
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(hit.num_tokens(), 102_400);
+    assert_eq!(hit.bytes(), 872 * 16);
+    assert_eq!(complete.queried_keys.load(Ordering::Relaxed), 872);
+
+    // A representative hit never substitutes for another owner's missing State.
+    let partial_plan = context.plan(&prompt, "v1", "test").unwrap();
+    let missing = partial_plan
+        .objects
+        .iter()
+        .find(|o| o.group_id == 1 && o.rank == 7 && o.key.contains(&prompt.prefix_hashes[799]))
+        .unwrap()
+        .key
+        .clone();
+    let mut partial = QueryOnly {
+        keys: complete.keys,
+        calls: AtomicUsize::new(0),
+        queried_keys: AtomicUsize::new(0),
+    };
+    assert!(partial.keys.remove(&missing));
+    let hit = storage::query_inventory(
+        &partial,
+        partial_plan,
+        &[],
+        limits,
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(hit.num_tokens(), 8192);
+    assert_eq!(hit.bytes(), 136 * 16);
+}
+
 fn geometry(base: u64) -> RankGeometry {
     RankGeometry {
         session: "local".into(),

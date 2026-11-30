@@ -538,6 +538,18 @@ bool shared_prefix_storage_enabled(const tokenspeed::Scheduler& scheduler) {
     return scheduler.SharedPrefixStorageEnabled();
 }
 
+rust::Vec<std::uint32_t> state_cache_groups(const tokenspeed::Scheduler& scheduler) {
+    rust::Vec<std::uint32_t> groups;
+    for (const auto group : scheduler.StateCacheGroups()) groups.push_back(group);
+    return groups;
+}
+
+rust::Vec<std::uint32_t> full_history_cache_groups(const tokenspeed::Scheduler& scheduler) {
+    rust::Vec<std::uint32_t> groups;
+    for (const auto group : scheduler.FullHistoryCacheGroups()) groups.push_back(group);
+    return groups;
+}
+
 std::int32_t local_prefix_tokens(const tokenspeed::Scheduler& scheduler, rust::Slice<const std::int32_t> input_ids,
                                  std::int32_t max_prefix_tokens) {
     return scheduler.GetLocalPrefixTokens({input_ids.data(), input_ids.size()}, max_prefix_tokens);

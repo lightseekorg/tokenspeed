@@ -22,6 +22,18 @@ Direct L3 queries follow the request and model context without an additional
 fixed token cap. RPC key counts and prepared bytes bound each batch independently.
 Persistent field slices are immutable per reader rank and cache group; candidate
 objects share these slices until the selected read is encoded for its readers.
+Each L3 query batch covers dependencies of the longest still-feasible prefix
+selected by the native matcher. A history gap or byte budget can shorten that
+prefix before the next RPC. State checkpoints above that bound are excluded.
+After probing, once its Full-history dependencies are confirmed, remaining
+batch capacity can cover lower checkpoints so sparse snapshots do not require
+one RPC per boundary. Lower checkpoints initially probe one object per State
+group; a selected checkpoint still requires every owner. Sliding windows are
+validated at each selected checkpoint.
+A cold full hit first queries only its own dependencies. Peer KV pages are
+indexed once per match rather than scanned for every persistent object.
+Group kinds come from the native scheduler configuration; their live page
+slots are not kind markers.
 
 All source members must pin the proposed checkpoint before the holder grants a
 read. All reader members must report retirement before sending RELEASE.

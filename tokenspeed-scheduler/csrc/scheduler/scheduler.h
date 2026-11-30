@@ -400,6 +400,22 @@ public:
     std::int32_t CacheGroupTotalPages(const std::string& group_id) const;
     std::int32_t CacheGroupAvailablePages(const std::string& group_id) const;
 
+    std::vector<std::uint32_t> StateCacheGroups() const {
+        std::vector<std::uint32_t> groups;
+        for (std::size_t i = 0; i < config_.cache_groups.size(); ++i) {
+            if (config_.cache_groups[i].attn_kind == AttnKind::kState) groups.push_back(static_cast<std::uint32_t>(i));
+        }
+        return groups;
+    }
+
+    std::vector<std::uint32_t> FullHistoryCacheGroups() const {
+        std::vector<std::uint32_t> groups;
+        for (std::size_t i = 0; i < config_.cache_groups.size(); ++i) {
+            if (config_.cache_groups[i].attn_kind == AttnKind::kFull) groups.push_back(static_cast<std::uint32_t>(i));
+        }
+        return groups;
+    }
+
     // Test/diagnostic view of pdTransferInFlight by request id.
     bool PdTransferPinned(const std::string& request_id) const;
     std::int32_t HostPoolCachedBlocks() const { return coordinator_.Host().NumHostCachedBlocks(); }

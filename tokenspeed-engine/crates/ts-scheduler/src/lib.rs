@@ -1148,6 +1148,8 @@ mod ffi {
         ) -> usize;
         fn admission_snapshot(scheduler: &Scheduler, token_step: i32) -> AdmissionSnapshot;
         fn shared_prefix_storage_enabled(scheduler: &Scheduler) -> bool;
+        fn state_cache_groups(scheduler: &Scheduler) -> Vec<u32>;
+        fn full_history_cache_groups(scheduler: &Scheduler) -> Vec<u32>;
         fn local_prefix_tokens(
             scheduler: &Scheduler,
             input_ids: &[i32],
@@ -1690,6 +1692,16 @@ impl Scheduler {
     /// Whether this rank has the complete prefix publication path configured.
     pub fn shared_prefix_storage_enabled(&self) -> bool {
         ffi::shared_prefix_storage_enabled(self.get())
+    }
+
+    /// Group kinds come from the native configuration, independent of page slots.
+    pub fn state_cache_groups(&self) -> Vec<u32> {
+        ffi::state_cache_groups(self.get())
+    }
+
+    /// Prefix-closed history groups, excluding sliding windows and State.
+    pub fn full_history_cache_groups(&self) -> Vec<u32> {
+        ffi::full_history_cache_groups(self.get())
     }
 
     /// Match local Device/Host data across every required cache group, without
