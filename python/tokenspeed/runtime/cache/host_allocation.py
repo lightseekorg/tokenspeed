@@ -24,7 +24,8 @@ import ctypes
 import logging
 import mmap
 import os
-from contextlib import nullcontext
+import stat
+from contextlib import contextmanager, nullcontext
 
 HOST_BUFFER_ALIGNMENT_BYTES = 4096
 logger = logging.getLogger(__name__)
@@ -82,6 +83,52 @@ def registered_host_bytes(nbytes: int) -> int:
     return ((nbytes + mmap.PAGESIZE - 1) // mmap.PAGESIZE) * mmap.PAGESIZE
 
 
+@contextmanager
+def _host_register_lock():
+    """Keep one lock inode in a private directory shared by local workers."""
+    import fcntl
+
+    uid = os.getuid()
+    directory = (
+        os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/tokenspeed-host-register-{uid}"
+    )
+    try:
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        pass
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory_fd)
+        if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+            raise PermissionError(
+                f"Host registration lock directory must be owned by UID {uid} with mode 0700: {directory}"
+            )
+        fd = os.open(
+            "tokenspeed-host-register.lock",
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=directory_fd,
+        )
+    finally:
+        os.close(directory_fd)
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != uid
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1
+        ):
+            raise PermissionError(
+                "Host registration lock must be a private, singly linked regular file owned by the current user"
+            )
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        # Closing releases flock; do not unlink and allow a second lock inode.
+        os.close(fd)
+
+
 class _RegisteredHostBuffer(mmap.mmap):
     """A mapping retained by Tensor storage, including every derived view.
 
@@ -104,19 +151,10 @@ class _RegisteredHostBuffer(mmap.mmap):
         self._device = torch.cuda.current_device()
 
     def register(self, chunk_bytes: int, *, serialize: bool) -> None:
-        import fcntl
-
         pointer = ctypes.addressof(ctypes.c_char.from_buffer(self))
         # This is host-memory lifetime management, not a kernel dispatch. The
         # CUDA-only option deliberately bypasses the caching host allocator.
-        lock = (
-            open(f"/tmp/tokenspeed-host-register-{os.getuid()}.lock", "a")
-            if serialize
-            else nullcontext(None)
-        )
-        with lock as stream:
-            if stream is not None:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        with _host_register_lock() if serialize else nullcontext():
             try:
                 for offset in range(0, len(self), chunk_bytes):
                     size = min(chunk_bytes, len(self) - offset)

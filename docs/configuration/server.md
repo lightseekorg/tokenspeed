@@ -595,7 +595,12 @@ The default `0` retains the PyTorch allocator. This controls registration
 chunk size, not KV cache pages or OS page size. Different ranks register
 concurrently; add `--kvstore-host-register-serialize` to serialize their
 registrations with a node-local, per-user lock. Serialization requires a
-positive chunk size.
+positive chunk size. Workers must share the same `XDG_RUNTIME_DIR`, or the
+same `/tmp` when it is unset. The lock directory must belong to the current
+user with mode `0700`; without `XDG_RUNTIME_DIR`, TokenSpeed creates
+`/tmp/tokenspeed-host-register-<uid>`. Lock files use mode `0600`. Symlinks,
+hard-linked files, and unsafe ownership or permissions are rejected. The
+lock file remains in place after release so workers keep using one inode.
 
 This path bypasses the PyTorch pinned allocator, including its registration
 thread setting and power-of-two reservation buckets. It pins the L2 payload
