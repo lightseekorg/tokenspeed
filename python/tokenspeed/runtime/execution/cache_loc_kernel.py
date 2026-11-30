@@ -74,10 +74,11 @@ def compute_out_cache_loc_kernel(
     width. It only feeds the overflow test, the clamp and the row stride,
     none of which need a compile-time constant.
     """
+    tl.static_assert(out_cache_loc_ptr.dtype.element_ty == tl.int64)
     # Program ID represents which request we're processing
-    req_idx = tl.program_id(0)
+    req_idx = tl.program_id(0).to(tl.int64)
 
-    valid_cache_len = tl.load(cache_start_ptr + req_idx)
+    valid_cache_len = tl.load(cache_start_ptr + req_idx).to(tl.int64)
 
     if input_lengths_ptr is not None:
         input_length = tl.load(input_lengths_ptr + req_idx)
@@ -111,7 +112,7 @@ def compute_out_cache_loc_kernel(
 
         # Load page IDs from the batch-ordered page table.
         page_ptrs = page_table_ptr + req_idx * max_pages + page_indices
-        page_ids = tl.load(page_ptrs, mask=mask, other=0)
+        page_ids = tl.load(page_ptrs, mask=mask, other=0).to(tl.int64)
 
         # Compute physical cache locations
         cache_locs = page_ids * page_size + offsets_in_page

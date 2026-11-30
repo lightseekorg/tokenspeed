@@ -53,7 +53,7 @@ from tokenspeed.runtime.metrics.config import metrics_enabled
 from tokenspeed.runtime.metrics.relay import MetricsRelay
 from tokenspeed.runtime.metrics.service import metrics_service
 from tokenspeed.runtime.pd.utils import DisaggregationMode, TransferBackend
-from tokenspeed.runtime.plugins import ensure_loaded, finish_headless_plugins
+from tokenspeed.runtime.plugins import ensure_loaded
 from tokenspeed.runtime.utils import (
     configure_logger,
     get_colorful_logger,
@@ -423,7 +423,6 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
             )
         scheduler_procs.extend(procs)
         scheduler_pipe_readers.extend(readers)
-        finish_headless_plugins()
         for data in receive_ready_messages(scheduler_pipe_readers, scheduler_procs):
             if data.get("status") != "ready":
                 raise RuntimeError(
@@ -468,17 +467,9 @@ def run_scheduler_headless_from_cli(argv: list[str] | None = None) -> None:
     """CLI shim: ``python -m tokenspeed.runtime.entrypoints.engine <ServerArgs>``."""
     from tokenspeed.runtime.utils.server_args import prepare_server_args
 
-    ensure_loaded(headless_config=True)
-    try:
-        server_args = prepare_server_args(sys.argv[1:] if argv is None else argv)
-        launch_scheduler_headless(server_args)
-    except BaseException:
-        # Restore full plugin registration if startup failed before rank launch.
-        try:
-            finish_headless_plugins()
-        except Exception:
-            logger.exception("Failed to finish plugin registration during shutdown")
-        raise
+    ensure_loaded()
+    server_args = prepare_server_args(sys.argv[1:] if argv is None else argv)
+    launch_scheduler_headless(server_args)
 
 
 if __name__ == "__main__":

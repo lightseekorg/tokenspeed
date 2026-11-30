@@ -121,7 +121,7 @@ def _reference_logits(q_fp8, folded, seq_lens, table, cache, q_len):
     codes, ReLU as ``x + |x|``, weighted and summed over the heads in FP32,
     halved, and only then scaled by the key's scale. An overflowing head
     weight thus turns +inf exactly where theirs does; NaN and +inf are
-    scrubbed to -inf in the causal window as the scoring leaves do.
+    scrubbed to -inf as the fused scorer does.
     """
     keys, words = _planes(cache)
     scales = decode_index_k_scale(words.contiguous()).reshape(-1)
@@ -135,7 +135,7 @@ def _reference_logits(q_fp8, folded, seq_lens, table, cache, q_len):
         doubled = 2 * torch.relu(q_fp8[row].double() @ codes[slots].T).float()
         weighted = (folded[row].float()[:, None] * doubled).sum(0)
         logits[row] = weighted * 0.5 * scales[slots]
-    dsa_triton_topk.scrub_nonfinite_logits(logits, seq_lens, next_n=q_len)
+    logits.nan_to_num_(nan=-torch.inf, posinf=-torch.inf, neginf=-torch.inf)
     return logits
 
 
@@ -421,9 +421,9 @@ def test_ties_at_the_threshold_go_to_the_lowest_positions(length) -> None:
 def test_nonfinite_logits_score_minus_infinity() -> None:
     """NaN and +inf logits score -inf.
 
-    NaN keys and an overflowing head weight score NaN or +inf in DeepGEMM; both
-    are -inf after the scrub, the fused scorer stores -inf, and rows with fewer
-    than K finite keys take the lowest -inf positions.
+    NaN keys and an overflowing head weight produce non-finite scores; the
+    fused scorer stores -inf, and rows with fewer than K finite keys take the
+    lowest -inf positions.
     """
     generator = torch.Generator(device="cuda").manual_seed(71)
     case = _case([3000, 2600, 40000], 2, seed=72)

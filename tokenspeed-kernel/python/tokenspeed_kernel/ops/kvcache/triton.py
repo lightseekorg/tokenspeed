@@ -4476,7 +4476,7 @@ def index_k_layernorm_fp8_scatter(
 @triton.jit
 def _compact_window_rows_kernel(
     addresses_ptr,  # [num_buffers] int64 base address of each token-row buffer
-    locations_ptr,  # [bs * N] int32 token slot of each window row
+    locations_ptr,  # [bs * N] int64 token slot of each window row
     path_ptr,  # [bs, N] int32 accepted window row per depth, -1 past the path
     N: tl.constexpr,
     ROW_I32: tl.constexpr,
@@ -4515,7 +4515,7 @@ def compact_window_rows(
         addresses: ``[num_buffers]`` int64 base addresses of contiguous
             token-row buffers (e.g. every layer's K and V planes) of one row
             width; aliased buffers must appear once.
-        locations: ``[bs * N]`` int32 token slot of each window row.
+        locations: ``[bs * N]`` int64 token slot of each window row.
         path: ``[bs, N]`` int32 accepted window row at each depth, root
             first, ``-1`` past the path; increasing along each row.
         row_bytes: bytes per token row, a multiple of 4.
