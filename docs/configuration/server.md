@@ -1164,6 +1164,29 @@ gets a new identity even if its transport IP and port are reused. The sender
 refreshes cached remote memory keys on address reuse without changing the
 public address used by EPD.
 
+### RoCE incast pacing and span batching
+
+For full-KV Prefill-to-Decode transfers over Ethernet RoCE or `ascend_direct`,
+many-to-one layouts (`src_tp > dst_tp`, such as Prefill TP8 to Decode TP1)
+automatically stagger rank start times once per room using room-rotated slots
+so all Prefill ranks do not saturate a single Decode port simultaneously.
+RoCE detection checks `/sys/class/infiniband/<dev>/ports/<port>/link_layer`
+(supporting `device` and `device:port` entries in
+`--disaggregation-ib-device`) and fails closed (`false`) on lossless
+InfiniBand, mixed InfiniBand/Ethernet hosts, non-RDMA protocols, or missing
+sysfs, so lossless InfiniBand clusters incur zero default pacing overhead.
+Layerwise transfers skip this stagger because producer-step intervals already
+spread writes.
+
+The following environment variables tune these transport behaviors on Prefill
+ranks (malformed or out-of-range values fail startup):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TOKENSPEED_PD_SPAN_BATCH` | unset (heuristic) | Unset: splits `Copy::Spans` WRITE batches to `512` descriptors only when more than `512` spans are `<= 4096 B` (leaving `Copy::Pages` and pure large-span transfers at `4096`). Explicit `1..=4096` caps every `Copy::Spans` batch unconditionally; `0` disables splitting (`4096`). |
+| `TOKENSPEED_PD_INCAST_PACE_GBYTES_PER_SEC` | `6.0` on RoCE / `ascend_direct`, `0` otherwise | Bandwidth pacing target in gigabytes per second (`GB/s = 1e9 bytes/s`) for many-to-one full transfers. `0` disables pacing; any positive finite value enables pacing even when RoCE auto-detection is off. |
+| `TOKENSPEED_PD_INCAST_MIN_STAGGER_US` | `2000` | Minimum per-rank stagger interval in microseconds (`0..=50000`; per-rank delay is also capped at `50000` us). |
+
 ### Decode receive capacity
 
 On a decode node, --disaggregation-decode-extra-slots adds shared resident

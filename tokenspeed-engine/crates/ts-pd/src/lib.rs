@@ -126,11 +126,16 @@ impl Copy {
 /// The most descriptors one WRITE batch carries.
 const DESCRIPTOR_BATCH: usize = 4096;
 
-/// Default maximum descriptors per sub-page `Copy::Spans` WRITE batch (override
-/// via `TOKENSPEED_PD_SPAN_BATCH`; `0` disables sub-page splitting and uses
-/// `DESCRIPTOR_BATCH`). Splitting large bursts of tiny RDMA WRITE WQEs (e.g.
-/// DFLASH SWA 256B head-sharded slices) avoids overflowing shallow RoCE switch
-/// egress buffers without changing `Copy::Pages` or large-span transfers.
+/// Default maximum descriptors per `Copy::Spans` WRITE batch when the
+/// sub-page burst heuristic triggers (more than `512` spans `<= 4096 B`).
+/// Splitting large bursts of tiny RDMA WRITE WQEs (e.g. DFLASH SWA 256B
+/// head-sharded slices) avoids overflowing shallow RoCE switch egress buffers
+/// while leaving `Copy::Pages` and pure large-span transfers at
+/// `DESCRIPTOR_BATCH` by default.
+///
+/// Setting `TOKENSPEED_PD_SPAN_BATCH` explicitly bypasses the heuristic and
+/// caps every `Copy::Spans` batch to `1..=4096` unconditionally (`0` disables
+/// splitting and forces `DESCRIPTOR_BATCH`).
 const DEFAULT_SPAN_DESCRIPTOR_BATCH: usize = 512;
 
 /// Span byte length at or below which a descriptor counts as a small sub-page
