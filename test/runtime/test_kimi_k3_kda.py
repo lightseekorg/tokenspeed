@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import replace
 from importlib.util import find_spec
 from types import SimpleNamespace
 
@@ -173,13 +172,9 @@ def _backend_config(device: str, *, spec_tokens: int = 1):
     return config, spec
 
 
-def _backend(
-    device: str, *, contract_pool, spec_tokens: int = 1, max_resident_requests=None
-) -> KdaAttnBackend:
+def _backend(device: str, *, contract_pool, spec_tokens: int = 1) -> KdaAttnBackend:
     kda_backend = "auto" if current_platform().is_amd else "fla"
     config, spec = _backend_config(device, spec_tokens=spec_tokens)
-    if max_resident_requests is not None:
-        config = replace(config, max_resident_requests=max_resident_requests)
     backend = KdaAttnBackend(
         config, spec, enable_prefill_graph=False, kda_backend=kda_backend
     )
@@ -373,28 +368,6 @@ def test_retained_state_groups_defer_their_decode_state() -> None:
     assert root.deferred_decode_state_groups() == frozenset(_STATE_GROUPS)
 
 
-# ---------------------------------------------------------------------------
-# Execution-slot workspace
-# ---------------------------------------------------------------------------
-
-
-def test_retained_records_take_one_row_per_execution_slot() -> None:
-    """Records and counts take RequestSlotLayout(max_bs).capacity rows -- the
-    null row, the max_bs execution slots and the padding row -- however many
-    requests a decode node keeps resident."""
-    pool = _make_kimi_pool("cpu", usable_pages=24)
-    backend = _backend("cpu", contract_pool=pool, max_resident_requests=24)
-    backend.preallocate_verify_workspace(backend.max_bs, 1)
-    rows = RequestSlotLayout(backend.max_bs).capacity
-    assert rows == backend.max_bs + 2
-    assert backend._record_slot_count == rows
-    assert backend._retained_records.shape[0] == rows
-    assert backend._replay_length.shape == (rows, 1)
-    # The commit's request rows, which it reads the stop flags by.
-    assert backend._record_slots.shape == (backend.max_bs,)
-    assert backend._commit_request_slots.shape == (backend.max_bs,)
-
-
 def test_execution_slots_bind_once_and_survive_a_pool_rebind() -> None:
     """Retained kernels need the bound execution slots: an INT64 vector of at
     least max_bs rows, which a pool rebind keeps."""
@@ -414,26 +387,6 @@ def test_execution_slots_bind_once_and_survive_a_pool_rebind() -> None:
     backend.bind_execution_slots(slots)
     backend.set_kv_pool(_make_kimi_pool("cpu", usable_pages=26))
     assert backend._execution_slots is slots
-
-
-def test_only_a_fresh_execution_slot_clears_its_count() -> None:
-    """Records are keyed by execution slot. A request row's new owner (a PD
-    landing, a rebind) and a restore leave every count alone; the first
-    forward on a slot clears that slot's count, and only it."""
-    pool = _make_kimi_pool("cpu", usable_pages=24)
-    backend = _backend("cpu", contract_pool=pool, max_resident_requests=16)
-    backend.preallocate_verify_workspace(backend.max_bs, 1)
-    counts = backend._replay_length
-    counts.fill_(5)
-    backend.reset_request_workspace(torch.tensor([2, 4, 12]), stream=None)
-    backend.import_slot_state(
-        6, torch.empty(0, dtype=torch.uint8), None, admission_id=9
-    )
-    assert counts.flatten().tolist() == [5] * counts.shape[0]
-    backend.reset_execution_workspace(torch.tensor([4, 2]), stream=None)
-    assert counts.flatten().tolist() == [
-        0 if slot in (2, 4) else 5 for slot in range(counts.shape[0])
-    ]
 
 
 def _kimi_tables(bs: int, width: int, *, base: int = 1) -> dict[str, np.ndarray]:

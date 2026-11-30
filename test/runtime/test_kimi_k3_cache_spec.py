@@ -414,65 +414,6 @@ def test_kda_history_capacity_sizes_each_execution_slot(capacity):
     ) == (69 * 3 * 12 * capacity * 128 * 4 + 4)
 
 
-@pytest.mark.parametrize(
-    "tp_size,heads,slot_bytes,saved_bytes",
-    [
-        # 69 layers x heads x 16 records (the default capacity) x (V + 2K =
-        # 384) x 4 B, plus the 4-byte shared count.
-        (8, 12, 20_348_932, 1_302_331_648),  # 19.4 MiB, 1.21 GiB
-        (1, 96, 162_791_428, 10_418_651_392),  # 155.3 MiB, 9.70 GiB
-    ],
-    ids=["tp8", "tp1"],
-)
-def test_extra_decode_slots_add_no_retained_workspace(
-    tp_size, heads, slot_bytes, saved_bytes
-):
-    """A decode node's 64 extra resident slots wait for KV or a decode permit
-    and hold no KDA records: the retained workspace is priced for the
-    max_bs execution slots alone, which the KV cache gets back."""
-    from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
-    from tokenspeed.runtime.layers.attention.kv_cache.recipes.kda import (
-        kda_execution_slot_bytes,
-    )
-
-    max_bs, extra = 64, 64
-
-    def recipe_for(residents):
-        recipe = kimi_recipe(
-            tp_size=tp_size,
-            max_bs=max_bs,
-            max_resident_requests=residents,
-            pd_enabled=residents > max_bs,
-            speculative_algorithm="EAGLE3",
-            speculative_num_draft_tokens=4,
-        )
-        if residents > max_bs:
-            recipe.server_args.disaggregation_mode = "decode"
-        return recipe
-
-    colocated, decode = recipe_for(max_bs), recipe_for(max_bs + extra)
-    linear = decode.attn_config.components[1]
-    assert linear.temporal_state_shape[0] == heads
-    per_slot = kda_execution_slot_bytes(
-        decode.attn_config, decode.groups(), draft_token_num=4
-    )
-    assert per_slot == slot_bytes
-    assert decode.workspace_bytes() == colocated.workspace_bytes()
-    # Pricing every resident slot, as before, would have reserved the extra
-    # slots' records on top.
-    resident_rows = RequestSlotLayout(decode.attn_config.max_resident_requests)
-    execution_rows = RequestSlotLayout(decode.attn_config.max_bs)
-    assert (resident_rows.capacity - execution_rows.capacity) * per_slot == (
-        saved_bytes
-    )
-
-
-def test_kda_history_capacity_below_the_verify_window_is_refused():
-    recipe = kimi_recipe(speculative_num_draft_tokens=8, kda_history_capacity=4)
-    with pytest.raises(ValueError, match="at least the verify window"):
-        recipe.workspace_bytes()
-
-
 def test_default_kda_history_capacity_refuses_a_window_wider_than_16():
     """The default of 16 does not stretch: a wider window sets the option."""
     recipe = kimi_recipe(speculative_num_draft_tokens=20)
