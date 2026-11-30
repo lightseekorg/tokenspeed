@@ -814,8 +814,8 @@ The slot's lifecycle is:
   held, captured before the retraction released it. `fold_deferred_state`
   folds the slot's records into the victim's live block and clears its count,
   on the execution stream ahead of the plan's fresh resets and forward, so a
-  new owner in the same plan starts from zero. A victim without a slot (-1)
-  has no records and reaches no kernel.
+  new owner in the same plan starts from zero. A listed fold always carries
+  the valid execution slot the victim forwarded on.
 - **Finish.** The commit of the forward that ends a request folds and clears;
   any other finish leaves records that the next owner's fresh reset clears.
 - **Request rows.** A PD landing, a request-row rebind and a restore touch no
