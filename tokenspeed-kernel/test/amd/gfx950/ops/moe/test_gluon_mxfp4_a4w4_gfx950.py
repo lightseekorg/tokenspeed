@@ -55,7 +55,9 @@ INTER = 320
 TOP_K = 8
 
 
-def _weights(seed: int = 0) -> torch.nn.Module:
+def _weights(
+    seed: int = 0, hidden: int = HIDDEN, inter: int = INTER
+) -> torch.nn.Module:
     g = torch.Generator(device="cuda").manual_seed(seed)
 
     def codes(*shape):
@@ -70,16 +72,16 @@ def _weights(seed: int = 0) -> torch.nn.Module:
 
     w = torch.nn.Module()
     w.w13_weight = torch.nn.Parameter(
-        codes(EXPERTS, 2 * INTER, HIDDEN // 2), requires_grad=False
+        codes(EXPERTS, 2 * inter, hidden // 2), requires_grad=False
     )
     w.w13_weight_scale = torch.nn.Parameter(
-        scales(EXPERTS, 2 * INTER, HIDDEN // 32), requires_grad=False
+        scales(EXPERTS, 2 * inter, hidden // 32), requires_grad=False
     )
     w.w2_weight = torch.nn.Parameter(
-        codes(EXPERTS, HIDDEN, INTER // 2), requires_grad=False
+        codes(EXPERTS, hidden, inter // 2), requires_grad=False
     )
     w.w2_weight_scale = torch.nn.Parameter(
-        scales(EXPERTS, HIDDEN, INTER // 32), requires_grad=False
+        scales(EXPERTS, hidden, inter // 32), requires_grad=False
     )
     w.top_k = TOP_K
     w.w13_input_layout = "concatenated"
@@ -105,9 +107,9 @@ def _plan(solution: str | None) -> dict:
     )
 
 
-def _routes(m: int, seed: int = 1):
+def _routes(m: int, seed: int = 1, hidden: int = HIDDEN):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    x = torch.randn(m, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g)
+    x = torch.randn(m, hidden, device="cuda", dtype=torch.bfloat16, generator=g)
     ids = torch.rand(m, EXPERTS, device="cuda", generator=g).topk(TOP_K, dim=-1)
     weights = torch.softmax(torch.randn(m, TOP_K, device="cuda", generator=g), dim=-1)
     return x, weights, ids.indices.to(torch.int32)
@@ -160,10 +162,10 @@ def test_matches_reference(m: int) -> None:
     assert (actual == portable).float().mean().item() > 0.99
 
 
-def _skewed_routes(m: int, hot: int, seed: int):
+def _skewed_routes(m: int, hot: int, seed: int, hidden: int = HIDDEN):
     """Routes whose first ``hot`` slots go to experts ``0 .. hot - 1`` for
     every token, so those experts get ``m`` routes each."""
-    x, topk_weights, topk_ids = _routes(m, seed=seed)
+    x, topk_weights, topk_ids = _routes(m, seed=seed, hidden=hidden)
     g = torch.Generator(device="cuda").manual_seed(seed)
     rest = torch.rand(m, EXPERTS - hot, device="cuda", generator=g).topk(
         TOP_K - hot, dim=-1
@@ -212,22 +214,70 @@ def test_decode_stages_match_the_block_stages(m: int, hot: int, monkeypatch) -> 
     torch.testing.assert_close(decode, run(), atol=0, rtol=0)
 
 
+# Qwen3.8's widths: H = 2560 stages five 512-K activation chunks per decode
+# tile in LDS (not a power of two) and I = 640 ends W2 rows in a half MFMA K
+# chunk. The decode stages match the block stages bit for bit and the FP32
+# reference within rounding.
+@pytest.mark.parametrize("m", [1, 4, 37])
+def test_decode_stages_at_qwen38_widths(m: int, monkeypatch) -> None:
+    hidden, inter = 2560, 640
+    w = _weights(hidden=hidden, inter=inter)
+    reference_w = _weights(hidden=hidden, inter=inter)
+    moe_process_weights(_plan(None), w)
+    x, topk_weights, topk_ids = _routes(m, seed=m, hidden=hidden)
+
+    def run():
+        return mxfp4_gemm.launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
+            x,
+            w.w13_weight,
+            w.w13_weight_scale,
+            w.w2_weight,
+            w.w2_weight_scale,
+            topk_weights,
+            topk_ids,
+            True,
+        )
+
+    decode = run()
+    expected = _torch_reference(x, reference_w, topk_weights, topk_ids)
+    torch.testing.assert_close(decode.float(), expected, atol=3e-2, rtol=2e-2)
+    monkeypatch.setattr(mxfp4_gemm, "_DECODE_MAX_ROUTES", 0)
+    torch.testing.assert_close(decode, run(), atol=0, rtol=0)
+
+
 # Both block heights agree bit for bit. With 64-row sort blocks the down GEMM
 # runs 32-row tiles: an expert with at most 32 routes leaves a tile of only
 # padding (skipped), and the hot experts fill many tiles.
-@pytest.mark.parametrize("m, hot", [(300, 0), (700, 4)])
-def test_block_heights_match(m: int, hot: int, monkeypatch) -> None:
-    w = _weights()
+# I = 640 (Qwen3.8) runs the four-wave 128-column gate/up programs, I = 320
+# the two-wave 64-column ones.
+@pytest.mark.parametrize(
+    "m, hot, hidden, inter",
+    [
+        (300, 0, HIDDEN, INTER),
+        (700, 4, HIDDEN, INTER),
+        (300, 0, 2560, 640),
+        (700, 4, 2560, 640),
+    ],
+)
+def test_block_heights_match(
+    m: int, hot: int, hidden: int, inter: int, monkeypatch
+) -> None:
+    w = _weights(hidden=hidden, inter=inter)
     moe_process_weights(_plan(None), w)
     if hot:
-        x, topk_weights, topk_ids = _skewed_routes(m, hot, seed=m)
+        x, topk_weights, topk_ids = _skewed_routes(m, hot, seed=m, hidden=hidden)
     else:
-        x, topk_weights, topk_ids = _routes(m, seed=m)
+        x, topk_weights, topk_ids = _routes(m, seed=m, hidden=hidden)
     topk_ids[1, 3] = -1
+    select = mxfp4_gemm._select_config
+    # Route counts below / above the 32-row threshold pick each height.
+    configs = {32: select(0, EXPERTS, inter), 64: select(1 << 30, EXPERTS, inter)}
+    assert (configs[32].block_m, configs[64].block_m) == (32, 64)
+    assert configs[64].s1_block_n == (128 if inter % 128 == 0 else 64)
 
     def run(block_m: int):
         monkeypatch.setattr(
-            mxfp4_gemm, "_select_config", lambda r, e: mxfp4_gemm._CONFIGS[block_m]
+            mxfp4_gemm, "_select_config", lambda r, e, i: configs[block_m]
         )
         return mxfp4_gemm.launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
             x,

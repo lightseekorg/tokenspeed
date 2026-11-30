@@ -15,7 +15,7 @@ name = "ts_pd"
 bytes.workspace = true
 serde_json = "1"
 thiserror.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 ts-collective = { package = "tokenspeed-collective", version = "0.1.0", path = "../ts-collective" }
 ts-metrics = { package = "tokenspeed-metrics", version = "0.1.0", path = "../ts-metrics" }

@@ -30,7 +30,7 @@
 //! image's rows ([`shard_rows`]) and the ranks rebuild the rest among
 //! themselves.
 //!
-//! The frames are those of the Python peers this module replaced.
+//! Lease identities and retirement messages require matching E/P versions.
 
 #[cfg(test)]
 mod live_tests;
@@ -94,6 +94,10 @@ pub fn is_registration(frames: &[Bytes]) -> bool {
 pub struct TransferInfo {
     /// The item's room.
     pub room: u64,
+    /// Incarnation of the receiver; independent of reused transport addresses.
+    pub receiver_id: String,
+    /// Monotonic receive lease number within that incarnation.
+    pub generation: u64,
     /// Where the prefill rank's status socket listens.
     pub endpoint: String,
     /// Its port.
@@ -137,14 +141,16 @@ impl TransferInfo {
             ascii(self.fanout),
             ascii(self.row_start),
             ascii(self.span),
+            ascii(&self.receiver_id),
+            ascii(self.generation),
         ]
     }
 
     /// Parse a request (`EmbeddingTransferInfo.from_zmq`).
     pub fn from_frames(frames: &[Bytes]) -> Result<Self, WireError> {
-        if frames.len() < 13 {
+        if frames.len() != 15 {
             return Err(WireError(format!(
-                "malformed EmbeddingTransferInfo frame: {} parts < 13",
+                "malformed EmbeddingTransferInfo frame: {} parts, expected 15",
                 frames.len()
             )));
         }
@@ -183,32 +189,100 @@ impl TransferInfo {
             fanout: int(10, "fanout")?,
             row_start: int(11, "row_start")?,
             span: int(12, "span")?,
+            receiver_id: text(13, "receiver identity")?,
+            generation: text(14, "generation")?
+                .parse()
+                .map_err(|_| WireError("invalid generation".to_owned()))?,
         })
     }
 }
 
-/// An encode rank's status of one room for one prefill rank: room, status,
-/// the encode rank.
-pub fn status_frames(room: u64, status: TransferPoll, rank: i64) -> Vec<Bytes> {
-    vec![ascii(room), ascii(status as i64), ascii(rank)]
+/// A reply scoped to one receive lease, from its expected encode rank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    /// The item's room.
+    pub room: u64,
+    /// The receiver incarnation.
+    pub receiver_id: String,
+    /// The receive lease number.
+    pub generation: u64,
+    /// The encode rank.
+    pub rank: i64,
+    /// None acknowledges cancellation after every possible write retired.
+    pub status: Option<TransferPoll>,
 }
 
-/// Parse a status: room, status, rank.
-pub fn parse_status(frames: &[Bytes]) -> Result<(u64, TransferPoll, i64), WireError> {
-    let [room, status, rank, ..] = frames else {
-        return Err(WireError("an EPD status has 3 frames".to_owned()));
-    };
-    let int = |frame: &Bytes, name: &str| -> Result<i64, WireError> {
-        std::str::from_utf8(frame)
-            .ok()
-            .and_then(|text| text.parse().ok())
-            .ok_or_else(|| WireError(format!("{name} is not an integer")))
-    };
-    let room =
-        u64::try_from(int(room, "room")?).map_err(|_| WireError("negative room".to_owned()))?;
-    let status = TransferPoll::from_wire(int(status, "status")?)
-        .ok_or_else(|| WireError("unknown status".to_owned()))?;
-    Ok((room, status, int(rank, "rank")?))
+impl Reply {
+    /// Reply to exactly the destination lease carried by `info`.
+    pub fn new(info: &TransferInfo, rank: i64, status: Option<TransferPoll>) -> Self {
+        Self {
+            room: info.room,
+            receiver_id: info.receiver_id.clone(),
+            generation: info.generation,
+            rank,
+            status,
+        }
+    }
+
+    /// Encode a status or a retirement acknowledgment.
+    pub fn to_frames(&self) -> Vec<Bytes> {
+        vec![
+            ascii(self.room),
+            self.status.map_or_else(
+                || Bytes::from_static(b"Retired"),
+                |status| ascii(status as i64),
+            ),
+            ascii(self.rank),
+            ascii(&self.receiver_id),
+            ascii(self.generation),
+        ]
+    }
+
+    /// Parse a reply. Legacy room-only replies cannot establish lease ownership.
+    pub fn from_frames(frames: &[Bytes]) -> Result<Self, WireError> {
+        let [room, status, rank, receiver, generation] = frames else {
+            return Err(WireError("an EPD reply has 5 frames".to_owned()));
+        };
+        fn number<T: std::str::FromStr>(frame: &Bytes) -> Result<T, WireError> {
+            std::str::from_utf8(frame)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| WireError("invalid EPD reply number".to_owned()))
+        }
+        let status = if status.as_ref() == b"Retired" {
+            None
+        } else {
+            Some(
+                TransferPoll::from_wire(number(status)?)
+                    .ok_or_else(|| WireError("unknown EPD status".to_owned()))?,
+            )
+        };
+        Ok(Self {
+            room: number(room)?,
+            status,
+            rank: number(rank)?,
+            receiver_id: std::str::from_utf8(receiver)
+                .map_err(|_| WireError("invalid receiver identity".to_owned()))?
+                .to_owned(),
+            generation: number(generation)?,
+        })
+    }
+}
+
+impl TransferInfo {
+    /// Revoke this lease. Retries carry the same identity and reply route.
+    pub fn cancel_frames(&self) -> Vec<Bytes> {
+        let mut frames = vec![Bytes::from_static(b"CancelEmbedding")];
+        frames.extend(self.to_frames());
+        frames
+    }
+
+    /// Whether a control message revokes a receive lease.
+    pub fn is_cancel(frames: &[Bytes]) -> bool {
+        frames
+            .first()
+            .is_some_and(|frame| frame.as_ref() == b"CancelEmbedding")
+    }
 }
 
 #[cfg(test)]
@@ -235,6 +309,8 @@ mod tests {
     fn a_transfer_request_round_trips() {
         let info = TransferInfo {
             room: 42,
+            receiver_id: "receiver".to_owned(),
+            generation: 1,
             endpoint: "10.0.0.2".to_owned(),
             port: 7001,
             session_id: "10.0.0.2:15000".to_owned(),
@@ -249,14 +325,26 @@ mod tests {
             span: 7,
         };
         let frames = info.to_frames();
-        assert_eq!(frames.len(), 13);
+        assert_eq!(frames.len(), 15);
         assert!(!is_registration(&frames));
-        assert_eq!(TransferInfo::from_frames(&frames), Ok(info));
+        assert_eq!(TransferInfo::from_frames(&frames), Ok(info.clone()));
         assert!(TransferInfo::from_frames(&frames[..12]).is_err());
         let registration = registration_frames("10.0.0.2", 7001, "s", 0, 0);
         assert!(is_registration(&registration));
         assert_eq!(registration.len(), 6);
-        let status = status_frames(42, TransferPoll::Success, 1);
-        assert_eq!(parse_status(&status), Ok((42, TransferPoll::Success, 1)));
+        for status in [
+            Some(TransferPoll::Success),
+            Some(TransferPoll::Failed),
+            None,
+        ] {
+            let reply = Reply::new(&info, 1, status);
+            assert_eq!(Reply::from_frames(&reply.to_frames()), Ok(reply));
+        }
+        assert!(Reply::from_frames(&[ascii(42), ascii(4), ascii(1)]).is_err());
+        assert!(TransferInfo::is_cancel(&info.cancel_frames()));
+        assert_eq!(
+            TransferInfo::from_frames(&info.cancel_frames()[1..]),
+            Ok(info)
+        );
     }
 }

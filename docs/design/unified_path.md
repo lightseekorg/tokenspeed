@@ -688,6 +688,17 @@ dependencies, and with two it waits for both to finish. `StreamFork` therefore
 waits once per branch: a join with no unjoined branch work, including a scope's
 closing join after an explicit one, adds nothing.
 
+AMD GPUs have no hardware graph scheduler. The HIP runtime submits a linear
+graph as one batch of the dispatch packets it captured at instantiation, but
+replays a graph with concurrent branches segment by segment across several
+in-order hardware queues, with a completion signal and a barrier packet for
+every edge between queues. It folds such a graph back onto one queue only when
+its dependency depth is small, and a fork in every MoE layer is far deeper. The
+cross-queue synchronization then costs more host and device time per launch
+than the branch overlap saves, so under a HIP graph capture `StreamFork` keeps
+its branches on the capturing stream; eager forwards and CUDA graphs keep the
+overlap.
+
 `fused_gate_sigmoid_mul_add`, `sigmoid_mul`, `silu_and_mul`, `swiglu_oai`,
 `situ_and_mul`, `add3`, and split AttnRes launchers read `pdl_enabled()`
 themselves. They use that same value for `ENABLE_PDL` and `launch_pdl`; model
@@ -1394,6 +1405,13 @@ to `clamp_min(q_len)` unconditionally (drafts and plain decode have floor 1,
 where the clamp is the identity). What legitimately remains conditional on
 the drafter is the *draft model's existence* — draft backend refresh and the
 drafter loop itself — not the sampling or metadata shape of the target.
+
+### DFlash RoPE table extent
+
+DFlash draft forwards can index a full block beyond the accepted prefix,
+including when Prefill produces the initial candidates. For DeepSeek YaRN,
+`spec_rope_positions` sets the cache extent when the checkpoint covers the
+served context. The checkpoint still supplies the YaRN frequency parameters.
 
 ### Sampling positions are independent of the KV frontier
 

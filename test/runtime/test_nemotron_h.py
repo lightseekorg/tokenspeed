@@ -291,6 +291,8 @@ def _backend(
 def test_mamba2_seams_match_the_sequential_recurrence():
     heads, head_dim, groups, d_state = 8, 64, 2, 128
     backend = _backend(heads, head_dim, groups, d_state)
+    # The SSD scan has no q/k L2 norm for the convolution to take over.
+    assert not backend._prefill_scan_normalizes_qk()
     g = torch.Generator(device="cuda").manual_seed(0)
     lengths = [130, 7]
     total = sum(lengths)
@@ -317,6 +319,7 @@ def test_mamba2_seams_match_the_sequential_recurrence():
         b=None,
         seq_len=total,
         num_real_tokens=total,
+        qk_l2norm=True,
         cu_seqlens_cpu=bounds,
         **_UNUSED,
     )
@@ -391,6 +394,7 @@ def test_seams_refuse_inputs_of_the_other_recurrence():
         a=torch.zeros(1, 1),
         seq_len=1,
         num_real_tokens=1,
+        qk_l2norm=True,
         cu_seqlens_cpu=torch.tensor([0, 1]),
         **_UNUSED,
     )

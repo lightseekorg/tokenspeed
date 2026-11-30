@@ -73,6 +73,13 @@ _SELECT_LARGE_WARPS = 4
 _SELECT_LARGE_ROWS = 1024
 # Minimum LDS list entries for the selection candidates.
 _SELECT_LIST = 4096
+# Group-maximum histogram chunks per lane and iteration for batches below
+# _SELECT_UNROLL_ROWS rows. One program per row then streams its scores
+# alone, and four 16-byte loads a lane per iteration (a quarter of the
+# iterations and LDS barriers) cut a 32K-column row by about a fifth. Larger
+# batches keep one: the extra registers cost them more programs in flight.
+_SELECT_GROUP_UNROLL = 4
+_SELECT_UNROLL_ROWS = 256
 # The lowest finite FP32 value: ``x >= _FP32_LOWEST`` excludes -inf and NaN.
 _FP32_LOWEST = gl.constexpr(-3.4028234663852886e38)
 
@@ -664,6 +671,7 @@ def gluon_qsa_block_topk_select_gfx950(
     TOPK: gl.constexpr,
     GROUP: gl.constexpr,
     LIST_VEC: gl.constexpr,
+    GROUP_UNROLL: gl.constexpr,
     num_warps: gl.constexpr,
 ):
     # Top-TOPK selection of a row's finite scores, one program per row:
@@ -690,7 +698,7 @@ def gluon_qsa_block_topk_select_gfx950(
     # column order. A group is GROUP columns of a lane; compaction takes
     # COMPACT_VEC columns a lane.
     group_layout: gl.constexpr = gl.BlockedLayout(
-        [1, GROUP], [64, 1], [num_warps, 1], [1, 0]
+        [GROUP_UNROLL, GROUP], [64, 1], [num_warps, 1], [1, 0]
     )
     COMPACT_VEC: gl.constexpr = 32
     compact_layout: gl.constexpr = gl.BlockedLayout(
@@ -732,9 +740,10 @@ def gluon_qsa_block_topk_select_gfx950(
     )
     group_hist = hist_smem.slice(0, BINS)
 
-    # 1. Histogram the live group maxima; the next chunk loads ahead.
-    GROUP_CHUNK: gl.constexpr = THREADS * GROUP
-    lane = gl.arange(0, THREADS, layout=gl.SliceLayout(1, group_layout))
+    # 1. Histogram the live group maxima; the next chunk loads ahead. A lane
+    # takes GROUP_UNROLL consecutive groups per chunk.
+    GROUP_CHUNK: gl.constexpr = THREADS * GROUP_UNROLL * GROUP
+    lane = gl.arange(0, THREADS * GROUP_UNROLL, layout=gl.SliceLayout(1, group_layout))
     cols = (
         lane[:, None] * GROUP
         + gl.arange(0, GROUP, layout=gl.SliceLayout(0, group_layout))[None, :]
@@ -1048,6 +1057,7 @@ def launch_gluon_qsa_block_topk_select_gfx950(
         GROUP=cap // (2 * topk),
         LIST_VEC=cap // (64 * warps),
         num_warps=warps,
+        GROUP_UNROLL=_SELECT_GROUP_UNROLL if rows < _SELECT_UNROLL_ROWS else 1,
         **extern_compile_options(),
     )
     return selected
