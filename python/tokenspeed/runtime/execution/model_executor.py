@@ -1029,7 +1029,7 @@ class ModelExecutor:
         self.device_module.current_stream(self.device).wait_stream(
             self.execution_stream
         )
-        self.input_buffers.forget_served_slots()
+        self.input_buffers.reset_row_slots()
 
     def release_graphs(self) -> None:
         """Drop the captured graphs and unfreeze the workspace they pinned.

@@ -125,7 +125,7 @@ class InputBuffers:
             self.req_pool_indices_buf = self._row_slots[2]
             # What a dummy forward reads from the last two rows: every
             # execution slot padding, every request-pool row 0. One device
-            # copy restores them (_reset_row_slots).
+            # copy restores them (reset_row_slots).
             self._dummy_row_slots = self._row_slots[1:].clone()
             self.state_write_req_pool_indices_buf = torch.full(
                 (max_bs,), state_write_padding_pool_index, dtype=torch.int64
@@ -431,23 +431,18 @@ class InputBuffers:
         self._fresh_execution_slots = self._row_slots[0, :num_fresh]
         return staged[2, :batch_size]
 
-    def _reset_row_slots(self) -> None:
-        """Give a dummy forward every execution slot as padding and every
-        request row as 0, and forget the fresh slots.
+    def reset_row_slots(self) -> None:
+        """Return row slots to their startup state: every execution slot
+        padding, every request row 0, and no fresh slot.
 
-        One device copy of the packed template does both, the whole execution
-        slot vector included: a dummy batch smaller than the last served one
-        (a DP-idle replay at a smaller graph bucket, a capture) must read no
-        served slot past its rows either.
+        Used by dummy forwards and before graph recapture after serving. One
+        device copy of the packed template restores both vectors, the whole
+        execution-slot vector included: a dummy batch smaller than the last
+        served one (a DP-idle replay at a smaller graph bucket, a capture) must
+        read no served slot past its rows either.
         """
         self._fresh_execution_slots = self._row_slots[0, :0]
         self._row_slots[1:].copy_(self._dummy_row_slots)
-
-    def forget_served_slots(self) -> None:
-        """Return the execution slots to their startup state: all padding, no
-        fresh slot. On the current stream, outside any graph; for the dummy
-        forwards of a recapture after serving."""
-        self._reset_row_slots()
 
     def fresh_execution_slots(self) -> torch.Tensor:
         """The device execution slots of the last filled forward's fresh rows.
@@ -875,7 +870,7 @@ class InputBuffers:
             self.mrope_positions_buf[:, :total_tokens].zero_()
         # Request rows 0 and every execution slot padding, in the launch that
         # zeroed the request rows alone before execution slots.
-        self._reset_row_slots()
+        self.reset_row_slots()
         if batch_size > 0:
             self.input_lengths_buf[:batch_size].zero_()
             self.state_write_req_pool_indices_buf[:batch_size].fill_(
