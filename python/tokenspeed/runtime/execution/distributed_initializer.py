@@ -287,10 +287,21 @@ class DistributedInitializer:
                     ),
                     config.comm_fusion_token_capacity,
                 )
-                for group in {
-                    config.mapping.attn.tp_group,
+                # A list, not a set: each arm rendezvouses symmetric memory, and
+                # torch's rendezvous numbers its store exchanges per process.
+                # Under attention DP the attention TP groups differ between DP
+                # ranks, so a set's hash order put one DP rank's attention group
+                # before the shared MoE group and another's after it; their
+                # exchange numbers then disagreed on the shared group and the
+                # rendezvous hung. Every rank arms the same sequence of shapes.
+                arm_groups = []
+                for group in (
                     config.mapping.moe.tp_ep_group,
-                }:
+                    config.mapping.attn.tp_group,
+                ):
+                    if group not in arm_groups:
+                        arm_groups.append(group)
+                for group in arm_groups:
                     if len(group) > 1:
                         ok = trtllm_ar.configure_group(
                             rank=group.index(config.mapping.rank),
