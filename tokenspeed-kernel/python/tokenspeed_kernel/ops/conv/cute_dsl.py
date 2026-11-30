@@ -29,7 +29,12 @@ from tokenspeed_kernel.ops.attention.gdn._triton.causal_conv1d_metadata import (
     CausalConv1dPrefillMetadata,
 )
 from tokenspeed_kernel.ops.conv.triton import PREFILL_QKV_CHANNEL_MULTIPLE
-from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement, pdl_enabled
+from tokenspeed_kernel.platform import (
+    ArchVersion,
+    CapabilityRequirement,
+    current_platform,
+    pdl_enabled,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -56,6 +61,14 @@ _COMPILE_LOCK = Lock()
 # 16 tokens or more and under capacity-metadata graph replay; requests of
 # eight tokens or fewer ran slower than that variant, which was dropped.
 _PARALLEL = PrefillConfig(8, 512, 128, 10)
+# One warp normalizes a q/k head: 32 lanes of the tile's channels per thread.
+_L2NORM_HEAD_DIM = 32 * _PARALLEL.block_n // _PARALLEL.threads
+# The fold matches the scan's norm bit for bit on Blackwell; Hopper never folds.
+_L2NORM_HEAD_DIMS = (
+    frozenset({None, _L2NORM_HEAD_DIM})
+    if current_platform().is_blackwell
+    else frozenset({None})
+)
 
 
 def _prepare_causal_conv1d_prefill(
@@ -73,6 +86,7 @@ def _prepare_causal_conv1d_prefill(
     silu: bool,
     enable_pdl: bool,
     split_out: tuple[torch.Tensor, torch.Tensor] | None,
+    l2norm_head_dim: int | None,
 ):
     """Compile or look up the executor without launching it."""
     import cuda.bindings.driver as cuda
@@ -181,6 +195,7 @@ def _prepare_causal_conv1d_prefill(
         silu,
         enable_pdl,
         key_dim,
+        l2norm_head_dim,
     )
     with torch.cuda.device(x.device):
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
@@ -210,6 +225,7 @@ def _prepare_causal_conv1d_prefill(
                         silu=silu,
                         use_pdl=enable_pdl,
                         key_dim=key_dim,
+                        l2norm_head_dim=l2norm_head_dim,
                     )
                     compiled = cute.compile(kernel, *args, stream)
                     _COMPILED[key] = compiled
@@ -231,6 +247,7 @@ def launch_causal_conv1d_prefill(
     silu: bool,
     enable_pdl: bool,
     split_out: tuple[torch.Tensor, torch.Tensor] | None,
+    l2norm_head_dim: int | None,
 ):
     """Run four-tap BF16 convolution and update each non-padding request's state.
 
@@ -242,6 +259,8 @@ def launch_causal_conv1d_prefill(
     for an empty map. Token and request counts do not specialize the executor.
     With split_out=(k, v), out is q and the packed [q | k | v] channels leave
     as contiguous [tokens, key_dim], [tokens, key_dim] and [tokens, rest] rows.
+    l2norm_head_dim (32 * block_n // threads) also L2-normalizes every q and
+    k head, bit for bit as l2norm_fwd (eps 1e-6) would.
     """
     with torch.cuda.device(x.device):
         compiled, args, stream = _prepare_causal_conv1d_prefill(
@@ -258,6 +277,7 @@ def launch_causal_conv1d_prefill(
             silu=silu,
             enable_pdl=enable_pdl,
             split_out=split_out,
+            l2norm_head_dim=l2norm_head_dim,
         )
         if compiled is not None:
             compiled(*args, stream)
@@ -356,6 +376,7 @@ if _AVAILABLE:
             silu=silu,
             enable_pdl=enable_pdl,
             split_out=None,
+            l2norm_head_dim=None,
         )
         return out
 
@@ -379,6 +400,7 @@ if _AVAILABLE:
             "indexed_state": frozenset({True}),
             "pad_slot_id": frozenset({-1}),
             "block_m": frozenset({8}),
+            "l2norm_head_dim": _L2NORM_HEAD_DIMS,
         },
         priority=Priority.SPECIALIZED,
     )
@@ -395,13 +417,16 @@ if _AVAILABLE:
         *,
         prefill_metadata: CausalConv1dPrefillMetadata,
         key_dim: int,
+        l2norm_head_dim: int | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``cute_dsl_causal_conv1d_prefill`` written to contiguous q, k, v rows.
 
         The packed ``[q | k | v]`` channels of ``x`` leave as ``[tokens, key_dim]``,
         ``[tokens, key_dim]`` and ``[tokens, channels - 2 * key_dim]`` tensors with
         the values the packed output followed by a q/k/v split would hold. Both
-        widths must be multiples of ``PREFILL_QKV_CHANNEL_MULTIPLE``.
+        widths must be multiples of ``PREFILL_QKV_CHANNEL_MULTIPLE``. With
+        ``l2norm_head_dim`` (128), every q and k head also leaves L2-normalized,
+        bit for bit as ``l2norm_fwd`` would leave it.
 
         Args:
             x: BF16 [channels, tokens] with contiguous channels and any token
@@ -416,6 +441,7 @@ if _AVAILABLE:
             pad_slot_id: Padding sentinel; this solution requires -1.
             prefill_metadata: Eight-token maps shared by all layers this forward.
             key_dim: Width of the q and k channel blocks.
+            l2norm_head_dim: Head width to L2-normalize q and k over, or None.
 
         Returns:
             Contiguous BF16 q, k and v rows. Padding rows are untouched.
@@ -453,5 +479,6 @@ if _AVAILABLE:
             silu=activation is True or activation in ("silu", "swish"),
             enable_pdl=pdl_enabled(),
             split_out=(k, v),
+            l2norm_head_dim=l2norm_head_dim,
         )
         return q, k, v

@@ -246,6 +246,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
     def _prefill_supports_strided_qkv(self) -> bool:
         return self.kda_backend in ("cutedsl_kda", "cudnn")
 
+    @override
+    def _prefill_scan_normalizes_qk(self) -> bool:
+        return False
+
     def _admits_capacity_prefill(self) -> bool:
         return self._prefill_graph_enabled and self.kda_backend in (
             "cutedsl_kda",
@@ -1151,6 +1155,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         seq_len: int,
         num_real_tokens: int,
         lower_bound: float | None,
+        qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
         state_checkpoints: GdnStateCheckpoints | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1175,6 +1180,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
         unwritten.
         """
         _reject_skip_term(D)
+        if not qk_l2norm:
+            raise ValueError("the KDA prefill scan always L2-normalizes q and k")
         head_k_dim = query.shape[3]
         num_value_heads = value.shape[2]
 

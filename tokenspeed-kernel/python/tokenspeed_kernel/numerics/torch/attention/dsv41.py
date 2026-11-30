@@ -446,3 +446,78 @@ def torch_dsv41_sparse_scores(
         normalized[row, : chosen.numel()] = chosen.int()
         ends[row] = valid.sum()
     return scores, ends, normalized, full
+
+
+def dsv41_mask_table_pages(
+    values: torch.Tensor,
+    lengths: torch.Tensor,
+    table: torch.Tensor,
+    pages: int,
+    page_size: int,
+) -> torch.Tensor:
+    """``mask_invalid_table_pages``: in place, ``-inf`` every logit in ``[0,
+    length)`` of a row whose page, by that row's ``table`` row, lies outside
+    ``[0, pages)``. Later columns are untouched. Returns ``values``."""
+    capacity = table.shape[1] * page_size
+    column = torch.arange(capacity, device=values.device)
+    page = table[:, column // page_size]
+    hole = (column[None] < lengths.clamp(0, capacity)[:, None]) & (
+        (page < 0) | (page >= pages)
+    )
+    values[:, :capacity].masked_fill_(hole, -torch.inf)
+    return values
+
+
+def dsv41_clean_logits(
+    values: torch.Tensor,
+    lengths: torch.Tensor,
+    table: torch.Tensor,
+    pages: int,
+    capacity: int,
+    width: int,
+    page_size: int,
+) -> torch.Tensor:
+    """``clean_logits``: ``[rows, width]`` copies of the logits in ``[0,
+    min(length, capacity))`` on valid pages (in ``[0, pages)`` by the row's
+    ``table`` row), ``-inf`` everywhere else."""
+    columns = torch.arange(width, device=values.device)
+    valid = (columns[None, :] < capacity) & (
+        columns[None, :] < lengths.clamp(0, capacity)[:, None]
+    )
+    page_index = columns // page_size
+    page = table[:, page_index.clamp(max=table.shape[1] - 1)]
+    valid &= (page_index < table.shape[1])[None, :] & (page >= 0) & (page < pages)
+    padded = torch.full(
+        (values.shape[0], width),
+        -float("inf"),
+        dtype=values.dtype,
+        device=values.device,
+    )
+    padded[:, :capacity] = values[:, :capacity]
+    return torch.where(valid, padded, -float("inf"))
+
+
+def dsv41_clean_logits_for_selection(
+    values: torch.Tensor,
+    lengths: torch.Tensor,
+    table: torch.Tensor,
+    pages: int,
+    capacity: int,
+    page_size: int,
+    alignment: int,
+) -> torch.Tensor:
+    """``clean_logits_for_selection``: rows padded to ``alignment`` columns
+    holding the logits in ``[0, capacity)``, ``-inf`` past a row's length or
+    on an invalid page; NaN marks the columns from ``capacity`` on, which the
+    kernel leaves unspecified."""
+    width = (capacity + alignment - 1) // alignment * alignment
+    out = torch.full(
+        (values.shape[0], width), torch.nan, dtype=values.dtype, device=values.device
+    )
+    column = torch.arange(capacity, device=values.device)
+    page = table[:, column // page_size]
+    valid = (column[None] < lengths.clamp(0, capacity)[:, None]) & (
+        (page >= 0) & (page < pages)
+    )
+    out[:, :capacity] = values[:, :capacity].masked_fill(~valid, -torch.inf)
+    return out

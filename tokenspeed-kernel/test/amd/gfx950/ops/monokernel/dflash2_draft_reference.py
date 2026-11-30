@@ -148,28 +148,3 @@ def mlp(
     act = (torch.nn.functional.silu(gate) * up).to(torch.bfloat16)
     partial = (act.float() @ down.float().T).to(torch.bfloat16)
     return grouped_conv(partial, delta[:, 1], base[1])
-
-
-def mlp_half(
-    parts: list[torch.Tensor],
-    residual: torch.Tensor,
-    post_norm: torch.Tensor,
-    coef_weight: torch.Tensor,
-    base: torch.Tensor,
-    gate_up: torch.Tensor,
-    down: torch.Tensor,
-    *,
-    round_tp_sum: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """The draft layer's MLP half on one rank, from the attention sublayer's
-    partials to this rank's MLP partial (:func:`tp_sum_norm`, then
-    :func:`mlp`).
-
-    Returns:
-        ``(partial, residual)``: this rank's BF16 MLP partial and the BF16
-        residual after the attention sublayer.
-    """
-    hidden, residual_out = tp_sum_norm(
-        parts, residual, post_norm, round_tp_sum=round_tp_sum
-    )
-    return mlp(hidden, coef_weight, base, gate_up, down), residual_out

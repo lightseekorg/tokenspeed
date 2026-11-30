@@ -20,6 +20,7 @@
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
 from tokenspeed_kernel.ops.embedding import host_gather, triton_host_gather
 from utils import assert_no_triton_compile
 
@@ -87,11 +88,8 @@ def _quantized_rows(table: torch.Tensor, indices: torch.Tensor):
     codes = rows[..., :dim].view(torch.float8_e4m3fn).float()
     scales = rows[..., dim:].view(torch.float8_e8m0fnu).float()
     values = (codes.unflatten(-1, (-1, 32)) * scales[..., None]).bfloat16().float()
-    amax = values.abs().amax(-1).clamp_min(1e-4)
-    bits = (amax * (1.0 / 448.0)).view(torch.int32)
-    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).int()
-    quantized = (values / (exponent << 23).view(torch.float32)[..., None]).to(
-        torch.float8_e4m3fn
+    quantized, exponent = quantize_fp8_ue8m0_groups(
+        values.flatten(-2), 32, min_amax=1e-4
     )
     tokens = ids.shape[0]
     return quantized.view(torch.uint8).reshape(tokens, -1), exponent.to(
