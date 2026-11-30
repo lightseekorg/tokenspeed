@@ -1278,14 +1278,12 @@ class _SituWeightsDouble:
         hidden_size_original,
         top_k=2,
         num_experts=4,
-        situ_output_buffer=None,
     ):
         self.hidden_size_padded = hidden_size_padded
         self.hidden_size_original = hidden_size_original
         self.w2_weight_scale = torch.empty(num_experts, hidden_size_padded)
         self.top_k = top_k
         self.num_experts = num_experts
-        self._situ_output_buffer = situ_output_buffer
 
 
 def _situ_plan(routing_mode):
@@ -1340,9 +1338,7 @@ def test_moe_profiles_on_scratch_and_runs_normal_apply_once(
     inputs = [t for t in (x, logits, ids, weights) if t is not None]
     before = [t.clone() for t in inputs]
     out = torch.full((3, 8), -1, dtype=torch.bfloat16)
-    w = _SituWeightsDouble(
-        hidden_size_padded=8, hidden_size_original=6, situ_output_buffer=out
-    )
+    w = _SituWeightsDouble(hidden_size_padded=8, hidden_size_original=6)
     result = moe_module.moe_apply(
         plan=plan,
         x=x,
@@ -1358,6 +1354,7 @@ def test_moe_profiles_on_scratch_and_runs_normal_apply_once(
         shared_input=None,
         shared_weight=None,
         shared_out=None,
+        out=out if do_finalize else None,
     )
     actual = ("kernel_routing" if ids is None else "precomputed_topk", do_finalize)
     modes = (
@@ -1418,9 +1415,7 @@ def test_moe_profiling_failure_leaves_model_output_untouched(monkeypatch):
     _pin_situ_selection(monkeypatch)
     plan = _situ_plan(None)
     out = torch.full((3, 8), -1, dtype=torch.bfloat16)
-    w = _SituWeightsDouble(
-        hidden_size_padded=8, hidden_size_original=8, situ_output_buffer=out
-    )
+    w = _SituWeightsDouble(hidden_size_padded=8, hidden_size_original=8)
     with pytest.raises(RuntimeError, match="profiling failed"):
         moe_module.moe_apply(
             plan=plan,
@@ -1437,6 +1432,7 @@ def test_moe_profiling_failure_leaves_model_output_untouched(monkeypatch):
             shared_input=None,
             shared_weight=None,
             shared_out=None,
+            out=out,
         )
     assert len(calls) == 1
     assert torch.all(out == -1)
