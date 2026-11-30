@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     apply_penalties_logit_bias_inplace,
     penalties,
     selected_token_logprobs,
+    verify,
     verify_chain_target_sampled,
 )
 
@@ -86,6 +87,35 @@ def test_verify_chain_target_sampled_prefix_compare(device: str) -> None:
         torch.testing.assert_close(
             predicts[start : start + expected.numel()].cpu(), expected
         )
+
+
+def test_chain_verifier_reuses_compile_after_one_token_offset(device: str) -> None:
+    width = 8
+    storage = torch.arange(width + 1, dtype=torch.int32, device=device)
+    targets = storage[2:].clone()
+    targets = torch.cat((targets, targets[-1:]))
+    predicts = torch.zeros_like(targets)
+    indices = torch.full_like(targets, -1).view(1, width)
+    length = torch.zeros(1, dtype=torch.int32, device=device)
+
+    def run(window):
+        verify_chain_target_sampled(
+            predicts,
+            indices,
+            length,
+            window.view(1, width),
+            targets,
+            write_rejected_targets=False,
+        )
+
+    kernel = verify._verify_chain_target_sampled_kernel
+    kernel.device_caches.clear()
+    run(storage[:-1])
+    assert length.item() == 0
+    with assert_no_triton_compile(kernel):
+        run(storage[1:])
+    assert length.item() == width - 1
+    torch.testing.assert_close(predicts, targets)
 
 
 @pytest.mark.parametrize("with_chain", [False, True])
