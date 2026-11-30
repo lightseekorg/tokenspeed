@@ -34,12 +34,14 @@ Routing precedence is top-down. The first matching rule wins:
 2. ``--model`` / ``--reasoning-parser`` — fanned out to both.
    ``--reasoning-parser`` goes to the gateway (post-gen parsing) and
    the engine (defers JSON grammars past the reasoning channel).
-   Forward ``--trust-remote-code`` to both when the last trust flag enables it.
-3. ``--host`` / ``--port`` — gateway only (user-facing)
-4. ``--chat-template`` / ``--tool-call-parser`` — gateway only
-5. ``--tp`` / ``--tensor-parallel-size`` — engine only (alias normalized)
-6. Anything else ``prepare_server_args`` accepts — engine only
-7. Anything else — gateway (fall-through to ``smg launch`` clap)
+3. ``--trust-remote-code`` / ``--no-trust-remote-code`` — the engine receives
+   every occurrence in order. The gateway receives one ``--trust-remote-code``
+   only when the last occurrence enables it.
+4. ``--host`` / ``--port`` — gateway only (user-facing)
+5. ``--chat-template`` / ``--tool-call-parser`` — gateway only
+6. ``--tp`` / ``--tensor-parallel-size`` — engine only (alias normalized)
+7. Anything else ``prepare_server_args`` accepts — engine only
+8. Anything else — gateway (fall-through to ``smg launch`` clap)
 """
 
 from __future__ import annotations
