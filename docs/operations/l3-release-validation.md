@@ -49,7 +49,7 @@ SIGKILL), remaining members such as a leaked master are killed before the
 leader is reaped, and SIGINT/SIGTERM are deferred until cleanup finishes. Only
 the group the runner started is ever signalled; no other process is touched.
 
-Evidence comprises:
+Evidence includes the following files:
 
 - The overall `report.json`.
 - An `iteration-NNN.log` raw-output file after the subprocess runner opens it.

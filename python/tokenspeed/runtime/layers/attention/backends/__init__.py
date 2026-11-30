@@ -18,38 +18,4 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-# ruff: noqa: E402,F401
-# Import all backend modules to trigger register_backend() calls.
-from tokenspeed_kernel.platform import current_platform
-
-platform = current_platform()
-
-from tokenspeed.runtime.layers.attention.backends.specific import (  # noqa: F401
-    deepseek_v41,
-)
-
-if platform.is_hopper_plus:
-    from tokenspeed.runtime.layers.attention.backends.paged import (  # noqa: F401
-        flashmla,
-    )
-
-if platform.is_nvidia:
-    from tokenspeed.runtime.layers.attention.backends.paged import trtllm  # noqa: F401
-    from tokenspeed.runtime.layers.attention.backends.paged import (  # noqa: F401
-        tokenspeed_mla,
-        trtllm_mla,
-    )
-
-if platform.is_npu:
-    from tokenspeed.runtime.layers.attention.backends.paged import (
-        ascend_dsa,
-    )  # noqa: F401
-    from tokenspeed.runtime.layers.attention.backends.paged import (
-        ascend_mla,
-    )  # noqa: F401
-
-from tokenspeed.runtime.layers.attention.backends.paged import dsa  # noqa: F401
-from tokenspeed.runtime.layers.attention.backends.paged import mha  # noqa: F401
-from tokenspeed.runtime.layers.attention.backends.paged import mla  # noqa: F401
-from tokenspeed.runtime.layers.attention.backends.paged import msa  # noqa: F401
-from tokenspeed.runtime.layers.attention.backends.paged import qsa  # noqa: F401
+"""Attention implementations, imported only by the selected backend declaration."""
