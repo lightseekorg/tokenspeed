@@ -168,9 +168,13 @@ def commit_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[tuple, dict]]:
 
 def test_qsa_preallocation_preserves_workspace_and_budget(state) -> None:
     workspace = state._verify_workspace
-    expected_bytes = 2 * 8 * 4 * 8 * 2 + 8 * 4 * 36 + 2 * 2 * 8
+    expected_bytes = 2 * 8 * 4 * 8 * 2 + 8 * 4 * 40 + 2 * 2 * 8
     assert state.preallocate_verify_workspace(8, 4) == expected_bytes
     assert state._verify_workspace is workspace
+    locations = state.verify_staging_buffers(1, 8)[3]
+    locations.fill_((1 << 31) + 67)
+    assert locations.dtype == torch.int64
+    assert locations.min().item() == (1 << 31) + 67
 
 
 def test_qsa_indexer_rebind_moves_its_verify_state_to_the_new_pool(state) -> None:
@@ -733,13 +737,13 @@ def test_qsa_split_key_writes_in_padded_tiles_match_one_write() -> None:
     pool = _qsa_pool(device=device, layer_offset=0)
     # Two requests on pages 1 and 2, at positions 0..6 and 0..5.
     logical = torch.cat((torch.arange(7), torch.arange(6))).to(device)
-    requests = torch.tensor([0] * 7 + [1] * 6, device=device)
+    requests = torch.tensor([0] * 7 + [1] * 6, device=device, dtype=torch.int32)
     pages = requests + 1
     locations = (
         logical,
         requests,
-        (256 * pages + logical).to(torch.int32),
-        (64 * pages + logical).to(torch.int32),
+        (256 * pages + logical).to(torch.int64),
+        (64 * pages + logical).to(torch.int64),
     )
     hidden = torch.randn(logical.shape[0], 16, device=device, dtype=torch.bfloat16)
 

@@ -227,7 +227,7 @@ Inkling 2 serves the original Thinking Machines checkpoint,
 (`mtp.safetensors`) ships in the same directory, so
 `--speculative-algorithm DSPARK` needs no draft path, and its widths (seven
 proposals per round) come from the checkpoint. `ts serve` selects the
-`inkling2` reasoning parser.
+`inkling2` reasoning and tool-call parsers.
 
 The commands set only what Inkling 2 needs:
 

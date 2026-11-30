@@ -29,9 +29,7 @@ from tokenspeed_kernel.ops.attention.mla.ascend import (
     ascend_mla_dcp_kernels,
     prepare_ascend_mla_qcp_prefill,
 )
-from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.layers.attention.ascend_qcp_prefill import (
     AscendQCPPrefill,
     AscendQCPPrefillBackend,
@@ -46,7 +44,6 @@ from tokenspeed.runtime.layers.attention.dcp.ascend import (
     AscendDCPMetadata,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
-from tokenspeed.runtime.layers.attention.registry import register_backend
 
 
 def ascend_mla_prefill_backend(backend):
@@ -363,7 +360,3 @@ class AscendMLABackend(AscendQCPPrefillBackend, MLAAttnBackend):
         empty = visible.flatten()[:, None] == 0
         lse = torch.where(empty, -torch.inf, lse)
         return self._dcp.combine(output, lse, merge=self._merge_partials).flatten(1)
-
-
-if current_platform().is_npu:
-    register_backend("tokenspeed_mla", {AttentionArch.MLA}, AscendMLABackend)
