@@ -665,7 +665,7 @@ if platform.is_nvidia:
 
 
 # ===-----------------------------------------------------------------------===#
-# FP8 block-scaled experts: CUTLASS (NVIDIA SM90+)
+# FP8 block-scaled experts: CUTLASS (NVIDIA SM90)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -726,6 +726,8 @@ if platform.is_nvidia:
         capability=CapabilityRequirement(
             vendors=frozenset({"nvidia"}),
             min_arch_version=ArchVersion(9, 0),
+            # FlashInfer runs block-scaled FP8 in the CUTLASS fused MoE on SM90 only.
+            max_arch_version=ArchVersion(9, 0),
         ),
         signatures=format_signatures(
             "x",
@@ -915,11 +917,8 @@ if platform.is_nvidia:
             vendors=frozenset({"nvidia"}),
             min_arch_version=ArchVersion(10, 0),
         ),
-        signatures=format_signatures(
-            "x",
-            "dense",
-            {torch.float16, torch.bfloat16},
-        ),
+        # The TRT-LLM 1x128 activation quantizer reads BF16 only.
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
         traits={
             "weight_dtype": frozenset({"fp8"}),
             "activation": frozenset({"silu"}),
@@ -1036,7 +1035,7 @@ if platform.is_nvidia:
             )
         else:
             result = trtllm_fp8_block_scale_moe(
-                routing_logits=router_logits.to(torch.float32),
+                routing_logits=router_logits,
                 routing_bias=routing_bias,
                 n_group=n_group,
                 topk_group=topk_group,
@@ -1077,11 +1076,8 @@ if platform.is_nvidia:
             vendors=frozenset({"nvidia"}),
             min_arch_version=ArchVersion(10, 0),
         ),
-        signatures=format_signatures(
-            "x",
-            "dense",
-            {torch.float16, torch.bfloat16},
-        ),
+        # The TRT-LLM 1x128 activation quantizer reads BF16 only.
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
         traits={
             "weight_dtype": frozenset({"fp8"}),
             "activation": frozenset({"swiglu"}),
@@ -4009,6 +4005,7 @@ if platform.is_nvidia:
             "activation": frozenset({"silu", "swiglu"}),
             "routing_mode": frozenset({"kernel_routing"}),
             "supports_deferred_finalize": frozenset({True}),
+            "deferred_finalize_is_slot_sum": frozenset({True}),
             "supports_ep": frozenset({True}),
             "supports_all_to_all_ep": frozenset({False}),
             "ispp_alignment": frozenset({TRTLLM_NVFP4_ISPP_ALIGNMENT}),
@@ -4065,6 +4062,7 @@ if platform.is_nvidia:
             "activation": frozenset({"silu", "swiglu"}),
             "routing_mode": frozenset({"precomputed_topk"}),
             "supports_deferred_finalize": frozenset({True}),
+            "deferred_finalize_is_slot_sum": frozenset({True}),
             "supports_ep": frozenset({True}),
             "supports_all_to_all_ep": frozenset({False}),
             "ispp_alignment": frozenset({TRTLLM_NVFP4_ISPP_ALIGNMENT}),
@@ -4126,7 +4124,9 @@ if platform.is_nvidia:
             "weight_dtype": frozenset({"nvfp4"}),
             "activation": frozenset({"situ"}),
             "routing_mode": frozenset({"precomputed_topk"}),
+            "topk_weights_dtype": frozenset({torch.bfloat16}),
             "supports_deferred_finalize": frozenset({True, False}),
+            "deferred_finalize_is_slot_sum": frozenset({True}),
             "supports_ep": frozenset({True}),
             "supports_all_to_all_ep": frozenset({False}),
             "ispp_alignment": frozenset({TRTLLM_NVFP4_ISPP_ALIGNMENT}),
@@ -4221,6 +4221,7 @@ if platform.is_nvidia:
             "activation": frozenset({"relu2"}),
             "routing_mode": frozenset({"kernel_routing"}),
             "supports_deferred_finalize": frozenset({True}),
+            "deferred_finalize_is_slot_sum": frozenset({True}),
             "supports_ep": frozenset({True}),
             "supports_all_to_all_ep": frozenset({False}),
             "ispp_alignment": frozenset({TRTLLM_NVFP4_RELU2_ISPP_ALIGNMENT}),
@@ -4274,6 +4275,7 @@ if platform.is_nvidia:
             "activation": frozenset({"relu2"}),
             "routing_mode": frozenset({"precomputed_topk"}),
             "supports_deferred_finalize": frozenset({True}),
+            "deferred_finalize_is_slot_sum": frozenset({True}),
             "supports_ep": frozenset({True}),
             "supports_all_to_all_ep": frozenset({False}),
             "ispp_alignment": frozenset({TRTLLM_NVFP4_RELU2_ISPP_ALIGNMENT}),

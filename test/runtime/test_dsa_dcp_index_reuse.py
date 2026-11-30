@@ -137,6 +137,7 @@ def _decode_layer(layer, ctx, page_table, seq_lens, q_len):
         query_rows=lambda start, end: query[start:end],
         weights=torch.zeros(rows, 4),
         quantized_query=None,
+        packed_query=None,
     )
     record = layer._compute_decode_topk_indices_portable(
         indexer_output=output,
@@ -179,6 +180,7 @@ def test_consecutive_indexer_layers_build_once(recorded):
     # Verify row j of a request sees its history up to its own position.
     requests = torch.arange(3 * q_len, dtype=torch.int32) // q_len
     causal = seq_lens[requests.long()] - (q_len - 1) + torch.arange(3 * q_len) % q_len
+    causal = causal.to(torch.int32)
     torch.testing.assert_close(builds[0].query_requests, requests)
     torch.testing.assert_close(builds[0].causal_lens, causal)
     assert builds[0].page_table is page_table
