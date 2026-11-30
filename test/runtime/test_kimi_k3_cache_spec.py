@@ -395,7 +395,7 @@ def test_kda_history_capacity_sizes_each_execution_slot(capacity):
     """--kda-history-capacity sets the records an execution slot keeps per
     layer; resident requests beyond max_bs keep none."""
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.kda import (
-        kda_request_slot_bytes,
+        kda_execution_slot_bytes,
     )
 
     recipe = kimi_recipe(
@@ -409,7 +409,7 @@ def test_kda_history_capacity_sizes_each_execution_slot(capacity):
         kda_history_capacity=capacity,
     )
     assert recipe.workspace_bytes() == smaller.workspace_bytes()
-    assert kda_request_slot_bytes(
+    assert kda_execution_slot_bytes(
         recipe.attn_config, recipe.groups(), draft_token_num=4
     ) == (69 * 3 * 12 * capacity * 128 * 4 + 4)
 
@@ -432,7 +432,7 @@ def test_extra_decode_slots_add_no_retained_workspace(
     max_bs execution slots alone, which the KV cache gets back."""
     from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.kda import (
-        kda_request_slot_bytes,
+        kda_execution_slot_bytes,
     )
 
     max_bs, extra = 64, 64
@@ -453,7 +453,7 @@ def test_extra_decode_slots_add_no_retained_workspace(
     colocated, decode = recipe_for(max_bs), recipe_for(max_bs + extra)
     linear = decode.attn_config.components[1]
     assert linear.temporal_state_shape[0] == heads
-    per_slot = kda_request_slot_bytes(
+    per_slot = kda_execution_slot_bytes(
         decode.attn_config, decode.groups(), draft_token_num=4
     )
     assert per_slot == slot_bytes
@@ -488,7 +488,7 @@ def test_kimi_checkpoint_is_independent_of_request_history(
     width, history_capacity, capacity
 ):
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.kda import (
-        kda_request_slot_bytes,
+        kda_execution_slot_bytes,
     )
 
     recipe = kimi_recipe(
@@ -517,7 +517,7 @@ def test_kimi_checkpoint_is_independent_of_request_history(
         kda_history_capacity=history_capacity,
     )
     assert recipe.workspace_bytes() == smaller.workspace_bytes()
-    assert kda_request_slot_bytes(
+    assert kda_execution_slot_bytes(
         recipe.attn_config, schema, draft_token_num=width
     ) == (69 * 3 * 12 * capacity * 128 * 4 + 4)
     recipe.server_args.disaggregation_mode = "prefill"

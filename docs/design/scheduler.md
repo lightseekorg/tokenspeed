@@ -80,7 +80,7 @@ The contract the runtime relies on:
   is being built, and a later row of the same plan may take it as a fresh slot.
   The victim's accepted decode records are still in that slot's workspace, so
   the plan lists the victim's execution slot in each of its `state_folds`
-  (column 2 of `state_folds_arrays()`; -1 for a victim that holds none). The
+  (column 2 of `state_folds_arrays()`). The
   slot is read before the retraction releases it. The runtime runs a plan's
   folds before its stores, copies, zeroing and forward, so the new owner's
   fresh clear comes after the fold on the same stream.

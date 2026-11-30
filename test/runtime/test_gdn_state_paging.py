@@ -1524,6 +1524,9 @@ class TestPrefillStateGuardPagesGPUTest:
                 ),
                 torch.zeros(8, dtype=torch.int32, device="cuda"),
             )
+            backend.bind_execution_slots(
+                torch.arange(1, 9, dtype=torch.int64, device="cuda")
+            )
             backend.init_cuda_graph_state(max_bs=8)
             # Serving allocates the request-slot records up front, so the
             # prefill also folds them into the staged inputs.

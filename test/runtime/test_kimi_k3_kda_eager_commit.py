@@ -1710,7 +1710,7 @@ def test_decode_capture_after_an_interrupted_mixed_forward_reads_rows_from_zero(
     # Every verify history, captured or eager, reads the bound execution
     # slots from row 0.
     assert backend._retained_histories
-    for (_, _, first_row), history in backend._retained_histories.items():
+    for first_row, history in backend._retained_histories.values():
         assert first_row == 0
         assert history.record_slots.data_ptr() == actual.execution_slots.data_ptr()
 
@@ -2197,7 +2197,7 @@ def test_retained_workspace_matches_recipe_and_rebind_invalidates_history():
     harness.layer_ids = harness.layer_ids[:1]
     harness.prepare_metadata([13], pages, [12], execution_slots=slot)
     harness.forward(harness.inputs(1, 1301), 1)
-    old_history = harness.backend._retained_histories[harness.layer_ids[0], 1, 0]
+    _, old_history = harness.backend._retained_histories[harness.layer_ids[0], 1]
     arena_storage = harness.pool.arena.buffer.untyped_storage().data_ptr()
     assert old_history.length.dtype == torch.int32
     assert old_history.length.numel() == harness.config.max_bs + 2
@@ -2209,7 +2209,7 @@ def test_retained_workspace_matches_recipe_and_rebind_invalidates_history():
         assert records.dtype == torch.float32
     harness.prepare_metadata([13], pages, [13], execution_slots=slot)
     harness.forward(harness.inputs(1, 1302), 1)
-    assert harness.backend._retained_histories[harness.layer_ids[0], 1, 0] is (
+    assert harness.backend._retained_histories[harness.layer_ids[0], 1][1] is (
         old_history
     )
     # Rebind while the cached history still refers to the old pool.

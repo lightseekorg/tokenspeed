@@ -70,8 +70,7 @@ struct StateFold {
     // The live block (slot 1 of the group's row).
     std::int32_t page{0};
     // Request::ExecutionSlot, taken before the retraction releases it: the
-    // row of the execution workspace holding the victim's decode records. -1
-    // when it holds none: a D-role victim that never got a decode permit.
+    // row of the execution workspace holding the victim's decode records.
     std::int32_t execution_slot{-1};
 
     bool operator==(const StateFold&) const = default;

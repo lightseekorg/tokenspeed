@@ -1014,7 +1014,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def("state_folds_arrays", [](nb::handle self) {
             // Zero-copy (n, 3) int32 views of state_folds, one per listed
             // group: column 0 the request pool index, column 1 the page id,
-            // column 2 the execution slot (-1 for a victim holding none).
+            // column 2 the execution slot.
             auto& plan = nb::cast<tokenspeed::ExecutionPlan&>(self);
             nb::dict out;
             for (auto& [gid, folds] : plan.state_folds) {

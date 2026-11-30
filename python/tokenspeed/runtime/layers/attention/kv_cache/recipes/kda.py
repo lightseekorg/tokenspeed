@@ -153,7 +153,7 @@ def _kda_layer_count(groups: tuple[CacheGroupDeclaration, ...]) -> int:
     )
 
 
-def kda_request_slot_bytes(
+def kda_execution_slot_bytes(
     config: AttnConfig,
     groups: tuple[CacheGroupDeclaration, ...],
     *,
@@ -220,7 +220,7 @@ def kda_verify_workspace_bytes(
     linear = config.component(LinearAttnConfig)
     num_layers = _kda_layer_count(groups)
     num_slots = RequestSlotLayout(config.max_bs).capacity
-    retained_bytes = num_slots * kda_request_slot_bytes(
+    retained_bytes = num_slots * kda_execution_slot_bytes(
         config, groups, draft_token_num=draft_token_num
     )
     qkv_row_bytes = linear.conv_state_shape[0] * config.dtype.itemsize

@@ -290,7 +290,9 @@ class KdaAttnBackend(CapacityPrefillBackend):
         self._commit_request_slots: torch.Tensor | None = None
         # The recurrent state dtype every layer shares (validate_cache_pool).
         self._retained_state_dtype: torch.dtype | None = None
-        self._retained_histories: dict[tuple[int, int, int], KdaRetainedHistory] = {}
+        self._retained_histories: dict[
+            tuple[int, int], tuple[int, KdaRetainedHistory]
+        ] = {}
         self._replay_descriptors: torch.Tensor | None = None
         self._replay_group_indices: torch.Tensor | None = None
         self._descriptor_row_by_layer: dict[int, int] = {}
@@ -398,7 +400,9 @@ class KdaAttnBackend(CapacityPrefillBackend):
 
     def _reset_graph_state(self) -> None:
         super()._reset_graph_state()
-        self._retained_histories: dict[tuple[int, int, int], KdaRetainedHistory] = {}
+        self._retained_histories: dict[
+            tuple[int, int], tuple[int, KdaRetainedHistory]
+        ] = {}
 
     def _history_for_rows(self, layer_id, live_indices, record_slots):
         row = self._descriptor_row_by_layer[layer_id]
@@ -435,16 +439,21 @@ class KdaAttnBackend(CapacityPrefillBackend):
 
     def _retained_history(self, layer_id, live_indices):
         first_row = self._decode_row_start()
-        key = (layer_id, live_indices.numel(), first_row)
-        history = self._retained_histories.get(key)
-        if history is None or history.live_state_indices is not live_indices:
+        key = (layer_id, live_indices.numel())
+        cached = self._retained_histories.get(key)
+        if (
+            cached is None
+            or cached[0] != first_row
+            or cached[1].live_state_indices is not live_indices
+        ):
             history = self._history_for_rows(
                 layer_id,
                 live_indices,
                 self._execution_rows(first_row, live_indices.numel()),
             )
-            self._retained_histories[key] = history
-        return history
+            self._retained_histories[key] = (first_row, history)
+            return history
+        return cached[1]
 
     @override
     def bind_execution_slots(self, execution_slots: torch.Tensor) -> None:

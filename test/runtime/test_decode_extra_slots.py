@@ -136,7 +136,7 @@ def test_extra_slots_reject_invalid_capacity(extra):
 def test_recipe_prices_residents_without_growing_execution_workspace():
     from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.kda import (
-        kda_request_slot_bytes,
+        kda_execution_slot_bytes,
     )
 
     small = kimi_recipe(max_bs=2)
@@ -152,7 +152,7 @@ def test_recipe_prices_residents_without_growing_execution_workspace():
     # node), which an extra resident waiting for KV or a permit does not
     # hold. Extra residents add no workspace byte.
     assert expanded.workspace_bytes() == small.workspace_bytes()
-    slot_bytes = kda_request_slot_bytes(
+    slot_bytes = kda_execution_slot_bytes(
         expanded.attn_config, expanded.groups(), draft_token_num=1
     )
     assert slot_bytes > 0

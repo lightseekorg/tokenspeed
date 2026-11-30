@@ -408,7 +408,7 @@ class CachePoolBinding:
         published read, and the execution slot the victim held (taken before
         the retraction released it, so the same plan may hand it to another
         request, whose fresh reset ``reset_execution_workspace`` orders after
-        this fold); -1 for a victim without one. The
+        this fold). The
         data plane calls this on ``stream`` ahead of the plan's stores, device
         copies, zeroing and forward. Broadcast to child backends; a node whose
         pages always hold complete state does nothing. KDA folds each slot's
