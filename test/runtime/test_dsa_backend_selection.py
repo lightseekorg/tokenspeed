@@ -27,6 +27,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tokenspeed_kernel import platform as platform_module
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.selection import NoKernelFoundError
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -224,7 +225,7 @@ _K31_SPARSE_LEAF = dict(
     kvp_prefill_query_layout=False,
     _dcp_records_core=False,
     _dcp_padded_query=False,
-    _kvp_decode_solution=None,
+    _decode_solution=None,
     _dcp_decode_records_core=False,
     _row_shard_prefill=False,
 )
@@ -787,11 +788,11 @@ def test_dcp_decode_records_core_follows_every_decode_selection(monkeypatch, cas
     "case",
     ["prims", "kvp1", "verify_unserved", "pinned", "planned", "bf16_cache", "pdl_off"],
 )
-def test_kvp_decode_pins_prims_where_it_serves_every_decode(monkeypatch, case):
-    """The head-sharded KVP decode pins Prims-TS only where it serves both decodes.
+def test_decode_pins_prims_where_it_serves_every_decode(monkeypatch, case):
+    """Decode pins Prims-TS with or without KVP where it serves both widths.
 
-    Those are one row per request and the verify rows, on an FP8 cache with
-    PDL on and without a pin or plan of the leaf's own; the probes then ask
+    Those are one row per request and the verify rows, on an FP8 cache
+    without a pin or plan of the leaf's own; the probes then ask
     for it, as the forward does.
     """
     backend, _ = _sparse_leaf_backend(
@@ -804,24 +805,29 @@ def test_kvp_decode_pins_prims_where_it_serves_every_decode(monkeypatch, case):
 
     def select(family, mode, signature, *, traits, solution):
         if solution == "flashinfer_prims":
-            assert mode == "dsa_decode" and traits["return_lse"]
+            assert mode == "dsa_decode"
+            assert traits["return_lse"] is (len(backend.kvp_group) > 1)
             if case == "verify_unserved" and traits["q_len"] > 1:
                 raise NoKernelFoundError("no verify-width Prims-TS core")
             return SimpleNamespace(name="flashinfer_prims_dsa_decode")
         return SimpleNamespace(name=f"fake_{mode}")
 
     monkeypatch.setattr(dsa, "select_kernel", select)
-    monkeypatch.setattr(dsa, "pdl_enabled", lambda: case != "pdl_off")
+    monkeypatch.setattr(platform_module, "_pdl_enabled", case != "pdl_off")
     backend.configure_runtime(
         block_granularity=128,
         virtual_block_count=17,
         shard_count=len(backend.kvp_group),
     )
-    expected = {"prims": "flashinfer_prims", "pinned": "triton"}.get(case)
-    assert backend._kvp_decode_solution == expected
+    expected = {
+        "prims": "flashinfer_prims",
+        "kvp1": "flashinfer_prims",
+        "pdl_off": "flashinfer_prims",
+        "pinned": "triton",
+    }.get(case)
+    assert backend._decode_solution == expected
     decodes = [p for p in backend._sparse_leaf_probes() if p[1] == "dsa_decode"]
-    pin = expected if case != "kvp1" else None
-    assert decodes and all(probe[4] == pin for probe in decodes)
+    assert decodes and all(probe[4] == expected for probe in decodes)
 
 
 @pytest.mark.parametrize("kvp", [1, 8])
@@ -876,34 +882,35 @@ def test_trtllm_sparse_buffers_are_reserved_before_any_forward(monkeypatch, kvp)
     reason="the K3.1 DSA leaves register on NVIDIA Hopper+ GPUs",
 )
 @pytest.mark.parametrize("solution", [None, "triton", "flashmla"])
-def test_dcp_records_core_on_the_real_k31_selection(monkeypatch, solution):
+@pytest.mark.parametrize("kvp", [1, 8])
+def test_dcp_records_core_on_the_real_k31_selection(monkeypatch, solution, kvp):
     # On Blackwell trtllm-gen outranks the Triton core; FlashMLA (BF16 only) gets none.
     backend = object.__new__(dsa.DSABackend)
     values = dict(
         _K31_SPARSE_LEAF,
         data_type=torch.float8_e4m3fn,
-        kvp_group=tuple(range(8)),
+        kvp_group=tuple(range(kvp)),
         kernel_solution=solution,
     )
     for name, value in values.items():
         setattr(backend, name, value)
     monkeypatch.setattr(dsa, "_LOGGED_SPARSE_LEAVES", set())
-    # PDL on, as GPUs default to; the Prims-TS core launches only with it.
-    monkeypatch.setattr(dsa, "pdl_enabled", lambda: True)
     backend.configure_runtime(
-        block_granularity=128, virtual_block_count=17, shard_count=8
+        block_granularity=128, virtual_block_count=17, shard_count=kvp
     )
     trtllm_outranks = current_platform().is_blackwell
     assert backend._dcp_records_core is (
-        solution == "triton" or (solution is None and not trtllm_outranks)
+        kvp > 1 and (solution == "triton" or (solution is None and not trtllm_outranks))
     )
     # Where trtllm-gen runs the 96 gathered heads, as 128, qlayout pads them.
-    assert backend._dcp_padded_query is (solution is None and trtllm_outranks)
-    # The KVP decode takes the Prims-TS core on SM100 to SM103 unless pinned.
+    assert backend._dcp_padded_query is (
+        kvp > 1 and solution is None and trtllm_outranks
+    )
+    # Decode takes the Prims-TS core on SM100 to SM103 unless pinned.
     prims = current_platform().is_nvidia and (10, 0) <= tuple(
         torch.cuda.get_device_capability()
     ) <= (10, 3)
-    assert backend._kvp_decode_solution == (
+    assert backend._decode_solution == (
         "flashinfer_prims" if solution is None and prims else solution
     )
 

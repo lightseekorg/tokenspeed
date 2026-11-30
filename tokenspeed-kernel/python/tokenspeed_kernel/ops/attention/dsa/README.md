@@ -38,11 +38,13 @@ The pinned FlashInfer 0.7.6 provides the Prims-TS sparse MLA wrapper. Select
 `solution="flashinfer_prims"` in the kernel API, or set
 `TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_PREFILL=flashinfer_prims_dsa_prefill`
 and `TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_DECODE=flashinfer_prims_dsa_decode`
-for serving. TRTLLM keeps its higher default priority, and also returns the
-LSE that decode context parallelism merges. The indexer is unchanged.
+for serving. The runtime prefers Prims-TS for FP8 decode when it supports
+every decode and verify width, with or without KVP. Explicit solution pins
+and kernel plans are preserved. Prefill keeps TRTLLM's higher
+default priority. The indexer is unchanged.
 
-The upstream plan owns PDL scheduling. This adapter requires PDL enabled and
-rejects an explicit disable request. The caller prepares Q and the selected
+FlashInfer owns internal PDL scheduling; `--disable-pdl` does not alter this
+backend's launches. The caller prepares Q and the selected
 indices. `k_scale` multiplies the logit scale, as in the existing D576 facade;
 native MLA value storage stays at unit scale.
 
