@@ -185,15 +185,22 @@ def test_prefill_tactic_serves_every_large_call_and_only_those():
 
     sm_count = torch.cuda.get_device_properties(0).multi_processor_count
 
-    def configuration(rows, prefill, *, bf16_kv=False, kv_heads=2):
+    def configuration(rows, prefill, *, bf16_kv, kv_heads=2):
         return qsa_sparse._configuration(
             rows, 12 * kv_heads, kv_heads, 1, bf16_kv, sm_count, 0, prefill=prefill
         )
 
     # The runtime sends 2048 or more rows; the tactic changes no other choice.
     for rows in range(2048, 65537):
-        assert configuration(rows, True)[:-1] == configuration(rows, False)[:-1]
-    for rows, kwargs in ((8, {}), (4096, {"bf16_kv": True}), (4096, {"kv_heads": 1})):
+        assert (
+            configuration(rows, True, bf16_kv=False)[:-1]
+            == configuration(rows, False, bf16_kv=False)[:-1]
+        )
+    for rows, kwargs in (
+        (8, {"bf16_kv": False}),
+        (4096, {"bf16_kv": True}),
+        (4096, {"bf16_kv": False, "kv_heads": 1}),
+    ):
         with pytest.raises(ValueError, match="prefill tactic"):
             configuration(rows, True, **kwargs)
 
