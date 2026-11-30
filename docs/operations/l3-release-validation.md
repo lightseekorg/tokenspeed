@@ -64,7 +64,7 @@ rename. On interruption, `report.json` lists the iteration's receipt only if
 its final path was published; cancellation before publication preserves the
 raw log without a receipt entry. Cancellation after publication leaves a
 complete receipt on disk; another interruption can prevent its registration
-in the report. A failed receipt write is not listed. An iteration cancelled
+in the report. A failed receipt write is not listed. An iteration canceled
 before its log is created records `log_file: null` in its receipt.
 
 `iterations_completed` counts passing iterations acknowledged by the validation
