@@ -283,6 +283,10 @@ class HybridLinearAttnBackend(AttentionBackend):
 
     # ---- Forward dispatch ----
 
+    @property
+    def prefill_graph_allows_empty_slots(self) -> bool:
+        return self.linear_attn_backend.prefill_graph_allows_empty_slots
+
     def admits_prefill_graph(
         self, token_capacity: int, bs: int, forward_mode: ForwardMode
     ) -> bool:

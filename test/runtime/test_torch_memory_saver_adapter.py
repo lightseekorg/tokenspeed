@@ -682,6 +682,97 @@ def test_managed_metadata_survives_sleep_and_growth_with_zero_ordinary_bytes():
 
 
 @torch.inference_mode()
+def _check_gdn_prefill_state_pages_on_cuda():
+    from tokenspeed_kernel.ops.attention.gdn import gdn_chunk_prefill
+    from tokenspeed_kernel.ops.attention.gdn.triton import prepare_prefill_state_inputs
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    heads, dim, tokens = 2, 128, 192
+    with saver.region(tag="kv_cache"):
+        conv = torch.zeros(4, 3 * heads * dim, 3, device="cuda", dtype=torch.bfloat16)
+        states = torch.zeros(4, heads, dim, dim, device="cuda", dtype=torch.bfloat16)
+    with saver.named_region("executor_inputs"):
+        q = torch.full(
+            (1, tokens, heads, dim), 0.125, device="cuda", dtype=torch.bfloat16
+        )
+        gate = torch.full((1, tokens, heads), -0.1, device="cuda")
+        beta = torch.full_like(gate, 0.5)
+
+    stream = torch.cuda.Stream()
+    for live_rows, rows in ((1, 1), (3, 3), (1, 3)):
+        with saver.named_region("attention_state"):
+            source = torch.full((rows,), -1, dtype=torch.int32, device="cuda")
+            source[:live_rows].zero_()
+            destination = torch.arange(1, rows + 1, dtype=torch.int32, device="cuda")
+            destination[live_rows:].fill_(-1)
+            offsets = torch.arange(rows + 1, dtype=torch.int32, device="cuda")
+            offsets.clamp_max_(live_rows).mul_(tokens // live_rows)
+
+        def scan():
+            pages, _ = prepare_prefill_state_inputs(
+                conv, states, source, destination, dtype=None
+            )
+            return gdn_chunk_prefill(
+                q,
+                q,
+                q,
+                gate,
+                beta,
+                scale=dim**-0.5,
+                initial_state=pages,
+                cu_seqlens=offsets,
+                qk_l2norm=True,
+                output_final_state=True,
+                output_h=False,
+                state_checkpoints=None,
+            ).out
+
+        expected_out, expected_states = scan().cpu(), states.cpu()
+        graph = torch.cuda.CUDAGraph()
+        with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
+            output = scan()
+        tensors = (source, destination, offsets)
+        references = [(tensor.data_ptr(), tensor.cpu()) for tensor in tensors]
+        for _ in range(2):
+            torch.cuda.synchronize()
+            saver.pause(tag="cuda_graph")
+            saver.pause(tag="weights")
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0
+            saver.resume(tag="weights")
+            saver.resume(tag="cuda_graph")
+            for tensor, (address, reference) in zip(tensors, references, strict=True):
+                assert tensor.data_ptr() == address
+                torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+            graph.replay()
+            torch.testing.assert_close(output.cpu(), expected_out, rtol=0, atol=0)
+            torch.testing.assert_close(states.cpu(), expected_states, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_gdn_prefill_state_pages_survive_sleep_with_zero_ordinary_bytes():
+    from tokenspeed_kernel.ops.attention.gdn import (
+        gdn_chunk_prefill_supports_state_pages,
+    )
+
+    if not gdn_chunk_prefill_supports_state_pages(
+        torch.bfloat16,
+        state_dtype=torch.bfloat16,
+        head_dim=128,
+        value_head_dim=128,
+        num_q_heads=2,
+        num_v_heads=2,
+        qk_l2norm=True,
+        state_checkpoints=False,
+    ):
+        pytest.skip("requires a GDN prefill scan with indexed state")
+    _run_with_cuda_memory_saver(_check_gdn_prefill_state_pages_on_cuda)
+
+
+@torch.inference_mode()
 def _check_gated_residual_workspace_on_cuda():
     from tokenspeed_kernel.numerics.torch.residual import torch_hyperconnection_mix
     from tokenspeed_kernel.ops.residual import select_gated_residual_mix_kernel

@@ -65,6 +65,7 @@ def metadata(device, page):
 def configure_prefill(backend):
     backend._retained_records = None
     backend._prefill_graph_enabled = True
+    backend._prefill_uses_state_pages = False
     backend.kda_backend = "cutedsl_kda"
     backend._prefill_metadata = {}
     backend._prefill_metadata_pool = None
@@ -108,11 +109,17 @@ def test_capacity_refresh_pads_unused_request_slots_with_one_scan_row(live):
     no work at all."""
     lengths = [129, 130, 131][:live]
     retained = prepare_capacity_prefill_metadata(
-        _live_metadata([100] * 4, "cuda"), 512, None, checkpoints=None
+        _live_metadata([100] * 4, "cuda"),
+        512,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
     )
     source = _live_metadata(lengths, "cuda")
     assert (
-        prepare_capacity_prefill_metadata(source, 512, retained, checkpoints=None)
+        prepare_capacity_prefill_metadata(
+            source, 512, retained, checkpoints=None, allow_empty_slots=False
+        )
         is retained
     )
     total = sum(lengths)
@@ -133,7 +140,11 @@ def test_capacity_refresh_pads_unused_request_slots_with_one_scan_row(live):
     assert retained.prefill_token_extent == 512
     with pytest.raises(ValueError, match="exceed the captured capacity"):
         prepare_capacity_prefill_metadata(
-            _live_metadata([510], "cuda"), 512, retained, checkpoints=None
+            _live_metadata([510], "cuda"),
+            512,
+            retained,
+            checkpoints=None,
+            allow_empty_slots=False,
         )
 
 
@@ -142,10 +153,18 @@ def test_capacity_scrub_zeroes_rows_past_the_live_total():
     """The padded rows are zeroed by a device-side bound, never a Python int
     the capture would freeze."""
     retained = prepare_capacity_prefill_metadata(
-        _live_metadata([2, 2, 2], "cuda"), 8, None, checkpoints=None
+        _live_metadata([2, 2, 2], "cuda"),
+        8,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
     )
     prepare_capacity_prefill_metadata(
-        _live_metadata([3, 2], "cuda"), 8, retained, checkpoints=None
+        _live_metadata([3, 2], "cuda"),
+        8,
+        retained,
+        checkpoints=None,
+        allow_empty_slots=False,
     )
     rows = torch.ones(8, 4, device="cuda")
     extra = torch.ones(8, device="cuda")
@@ -159,7 +178,11 @@ def test_capacity_scrub_writes_only_the_padding_rows_of_strided_inputs():
     """A projection column view loses only its padding rows' own columns; a
     view whose rows are not contiguous is scrubbed too."""
     retained = prepare_capacity_prefill_metadata(
-        _live_metadata([3, 2], "cuda"), 8, None, checkpoints=None
+        _live_metadata([3, 2], "cuda"),
+        8,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
     )
     projection = torch.ones(8, 3000, device="cuda", dtype=torch.bfloat16)
     transposed = torch.ones(24, 8, device="cuda", dtype=torch.bfloat16).T
@@ -190,7 +213,11 @@ def test_capacity_scrub_compiles_nothing_new_across_forwards():
 
     def scrub(lengths, bucket):
         metadata = prepare_capacity_prefill_metadata(
-            _live_metadata(lengths, "cuda"), bucket, None, checkpoints=None
+            _live_metadata(lengths, "cuda"),
+            bucket,
+            None,
+            checkpoints=None,
+            allow_empty_slots=False,
         )
         rows = torch.ones(bucket, 96, device="cuda", dtype=torch.bfloat16)
         metadata.scrub_padding(rows)
@@ -681,7 +708,7 @@ def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, 
         # Uncaptured shapes use the same builder with transient storage. Check
         # its eager output/state too, not just eager on a retained graph buffer.
         backend.forward_metadata = prepare_capacity_prefill_metadata(
-            source, bucket, None, checkpoints=None
+            source, bucket, None, checkpoints=None, allow_empty_slots=False
         )
         reset(source)
         fresh_eager = forward(compact=False)[: sum(lengths)].clone()
@@ -889,7 +916,9 @@ def test_outer_owner_selects_matching_graph_and_refreshes_before_replay(
         del owner._captures[8, capture_bs]
     owner.dp_size = 1
     owner.attn_backend = SimpleNamespace(
-        step_counter=object() if transfer else None, prepare_prefill_metadata=prepare
+        step_counter=object() if transfer else None,
+        prepare_prefill_metadata=prepare,
+        prefill_graph_allows_empty_slots=False,
     )
     # No Host L2 tier: nothing to wait for before the replay.
     owner.token_to_kv_pool = SimpleNamespace(layerwise_load_tracker=None)
@@ -983,7 +1012,9 @@ def test_replay_waits_for_the_whole_host_load_before_the_first_segment(consumers
     }
     owner.dp_size = 1
     owner.attn_backend = SimpleNamespace(
-        step_counter=None, prepare_prefill_metadata=prepare
+        step_counter=None,
+        prepare_prefill_metadata=prepare,
+        prefill_graph_allows_empty_slots=False,
     )
     owner.token_to_kv_pool = SimpleNamespace(
         layerwise_load_tracker=tracker, layer_accesses_wait_for_load=False
@@ -1053,7 +1084,9 @@ def test_request_bucket_selection_reserves_dummy_scan_tokens(bs, tokens, expecte
     owner._narrowing = None
     owner.disable = False
     owner.dp_size = 1
-    owner.attn_backend = SimpleNamespace(step_counter=None)
+    owner.attn_backend = SimpleNamespace(
+        step_counter=None, prefill_graph_allows_empty_slots=False
+    )
     owner._captures = {
         (bucket, count): None for bucket in (8, 16) for count in (None, 1, 2, 4)
     }
@@ -1094,11 +1127,18 @@ def test_inline_capture_request_counts(sizes, bucket, expected):
         data_parallel_size=2,
         prefill_graph_capture_batch_sizes=sizes,
     )
-    assert resolve_prefill_capture_batch_sizes(config, token_bucket=bucket) == expected
+    assert (
+        resolve_prefill_capture_batch_sizes(
+            config, token_bucket=bucket, allow_empty_slots=False
+        )
+        == expected
+    )
     for invalid in [[0], [-1], [5]]:
         config.prefill_graph_capture_batch_sizes = invalid
         with pytest.raises(ValueError, match="capture batch sizes"):
-            resolve_prefill_capture_batch_sizes(config, token_bucket=bucket)
+            resolve_prefill_capture_batch_sizes(
+                config, token_bucket=bucket, allow_empty_slots=False
+            )
 
 
 def test_outer_capture_records_one_variant_per_configured_request_count():
@@ -1135,6 +1175,7 @@ def test_outer_capture_records_one_variant_per_configured_request_count():
     owner.attn_backend = SimpleNamespace(
         prepare_prefill_metadata=prepare,
         admits_prefill_graph=lambda *_a, **_k: True,
+        prefill_graph_allows_empty_slots=False,
     )
     owner.make_dummy_batch = lambda bucket, bs: SimpleNamespace(
         bs=bs,

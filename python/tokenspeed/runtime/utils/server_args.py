@@ -5740,9 +5740,10 @@ class ServerArgs:
             "replay rounds up to the smallest fitting captured batch size. "
             "Unset: 4, capped by --max-num-seqs per data-parallel rank and the "
             "token bucket, and at least the request count that fits each token "
-            "bucket within the model context. KDA captures a fixed request count, "
-            "so each token bucket needs one inline variant per request count. "
-            "Adding request counts increases capture time and memory. "
+            "bucket within the model context. For indexed GDN, only the largest "
+            "configured capacity is used, capped by the bucket, and empty slots "
+            "consume zero tokens. Other recurrent scans capture one variant "
+            "per compatible count. "
             "This does not replace the scheduler's --max-num-seqs limit. "
             "Batches without a fitting capacity retain the ordinary attention breaks.",
         )

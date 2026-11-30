@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from tokenspeed_kernel.ops.attention.gdn import (
+    GdnPrefillStatePages,
     GdnStateCheckpoints,
     gdn_chunk_prefill,
     gdn_decode_mtp,
@@ -315,6 +316,7 @@ class MambaAttnBackend(AttentionBackend):
         self.state_paging_active = False
         self._state_group_ids: tuple[str, ...] = ()
         self._state_layer_geometry: _StateLayerGeometry = ()
+        self._prefill_uses_state_pages = False
         linear_attn = config.component(LinearAttnConfig)
         self.replay_ssm = linear_attn is not None and bool(linear_attn.replay_ssm)
         self._gdn_replay: _GDNReplayWorkspace | None = None
@@ -1160,7 +1162,7 @@ class MambaAttnBackend(AttentionBackend):
         checkpoints: InForwardStateCheckpoints,
         scan_seq_lens_cpu: torch.Tensor,
     ) -> tuple[GdnStateCheckpoints, torch.Tensor]:
-        """The scan checkpoint plan and float32 buffer for this forward's checkpoints.
+        """The scan plan and buffer for this forward's checkpoints.
 
         The plan is the chunked scan's ``scan_checkpoint_plan`` for this
         forward's in-forward checkpoints; the buffer is what the scan fills.
@@ -1185,7 +1187,7 @@ class MambaAttnBackend(AttentionBackend):
         ssm_states = self._state_components(self._state_layer_ids()[0])[1]
         states = torch.empty(
             (int(cu_starts[-1]), *ssm_states.shape[1:]),
-            dtype=torch.float32,
+            dtype=self._prefill_checkpoint_dtype(ssm_states.dtype),
             device=self.device,
         )
         return (
@@ -1628,7 +1630,7 @@ class MambaAttnBackend(AttentionBackend):
             recurrent_states,
             source_indices,
             live_indices,
-            dtype=dtype,
+            dtype=None if self._prefill_uses_state_pages else dtype,
         )
 
     def layer_state(
@@ -2338,10 +2340,10 @@ class MambaAttnBackend(AttentionBackend):
                 cu_seqlens_cpu=metadata.cu_extend_seq_lens_cpu,
                 state_checkpoints=metadata.scan_state_checkpoints,
             )
-            # The final state goes to the live slot. Capacity metadata pads the
-            # request dimension with -1 blocks whose dummy scan result the
-            # masked writer drops; it skips unused checkpoint slots alike.
-            store_state_rows(last_recurrent_state, ssm_states, state_out_blocks)
+            # Scans with dense state return rows for the masked writer. Scans
+            # with state pages already wrote the live slots in place.
+            if last_recurrent_state is not None:
+                store_state_rows(last_recurrent_state, ssm_states, state_out_blocks)
             if metadata.state_checkpoints is not None:
                 store_state_rows(
                     metadata.scan_state_checkpoints.states[
@@ -2586,6 +2588,9 @@ class MambaAttnBackend(AttentionBackend):
     def _prefill_state_dtype(self, cache_dtype: torch.dtype) -> torch.dtype:
         return cache_dtype
 
+    def _prefill_checkpoint_dtype(self, cache_dtype: torch.dtype) -> torch.dtype:
+        return cache_dtype if self._prefill_uses_state_pages else torch.float32
+
     def _prefill_supports_strided_qkv(self) -> bool:
         return False
 
@@ -2599,7 +2604,7 @@ class MambaAttnBackend(AttentionBackend):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        recurrent_state: torch.Tensor,
+        recurrent_state: torch.Tensor | GdnPrefillStatePages,
         query_start_loc: torch.Tensor,
         *,
         A_log: torch.Tensor,
@@ -2631,7 +2636,7 @@ class MambaAttnBackend(AttentionBackend):
             query: ``[1, seq_len, H, K]`` conv'd, split query.
             key: ``[1, seq_len, H, K]`` conv'd, split key.
             value: ``[1, seq_len, Hv, V]`` conv'd, split value.
-            recurrent_state: Per-request initial recurrent state.
+            recurrent_state: Initial state rows or indexed read and write pages.
             query_start_loc: Varlen cumulative token offsets.
             A_log: Per-channel decay parameter.
             dt_bias: Per-channel timestep bias.
@@ -2661,7 +2666,8 @@ class MambaAttnBackend(AttentionBackend):
                 takes them.
 
         Returns:
-            ``(core_attn_out, last_recurrent_state)``.
+            ``(core_attn_out, last_recurrent_state)``. The returned state is
+            ``None`` when the scan wrote it directly to the pool.
         """
         _reject_skip_term(D)
         head_k_dim = query.shape[3]
@@ -2684,7 +2690,12 @@ class MambaAttnBackend(AttentionBackend):
             output_h=False,
             state_checkpoints=state_checkpoints,
         )
-        return gdn_result.out, gdn_result.final_state
+        final_state = (
+            None
+            if isinstance(recurrent_state, GdnPrefillStatePages)
+            else gdn_result.final_state
+        )
+        return gdn_result.out, final_state
 
     def _prepare_prefill_scan_query_start_loc(
         self, query_start_loc: torch.Tensor

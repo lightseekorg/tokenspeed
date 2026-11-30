@@ -76,7 +76,9 @@ class TestPrefillCaptureArgsTest:
             combinations = [
                 (bucket, bs)
                 for bucket in buckets
-                for bs in resolve_prefill_capture_batch_sizes(config, bucket)
+                for bs in resolve_prefill_capture_batch_sizes(
+                    config, bucket, allow_empty_slots=False
+                )
             ]
             assert (combinations) == (
                 [
@@ -182,7 +184,11 @@ class TestPrefillCaptureArgsTest:
                     prefill_graph_capture_batch_sizes=sizes,
                 )
                 assert (config.prefill_graph_capture_batch_sizes) is (sizes)
-                assert (resolve_prefill_capture_batch_sizes(config, 1024)) == (expected)
+                assert (
+                    resolve_prefill_capture_batch_sizes(
+                        config, 1024, allow_empty_slots=False
+                    )
+                ) == (expected)
 
 
 class TestPrefillCaptureStreamTest:
@@ -1587,7 +1593,8 @@ class TestPrefillRoleGraphsTest:
             return self.prefill_graph.PrefillGraph(
                 model_runner=model_runner,
                 attn_backend=SimpleNamespace(
-                    admits_prefill_graph=lambda tokens, bs, mode: True
+                    prefill_graph_allows_empty_slots=False,
+                    admits_prefill_graph=lambda tokens, bs, mode: True,
                 ),
                 token_to_kv_pool=_fake_pool(runtime_contract=object()),
                 input_buffers=object(),

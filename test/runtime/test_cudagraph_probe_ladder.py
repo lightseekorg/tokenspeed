@@ -124,6 +124,7 @@ def _prefill_graph(buckets, *, decoder_buckets=None, context_len=4096, sizes=Non
     graph.reset_backend = []
     graph.dummies = []
     graph.attn_backend = SimpleNamespace(
+        prefill_graph_allows_empty_slots=False,
         admits_prefill_graph=lambda *_a: True,
         prepare_prefill_metadata=lambda *_a, **_k: True,
         init_prefill_graph_state=lambda **kwargs: graph.reset_backend.append(kwargs),

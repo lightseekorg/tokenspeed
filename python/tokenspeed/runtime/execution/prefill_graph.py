@@ -20,8 +20,8 @@
 
 """Breakable CUDA graphs for prefill (extend) forwards.
 
-:class:`PrefillGraph` owns captures keyed by ``(token_bucket, exact_bs)``.
-``exact_bs=None`` denotes ordinary segments with eager attention breaks.
+:class:`PrefillGraph` owns captures keyed by token bucket and request capacity.
+The ordinary graph has no request capacity and keeps attention at eager breaks.
 Dummy batches balance tokens across the selected nonempty request count.
 The embedding lookup stays OUTSIDE
 the captured region: graphs start from a static input-embeds buffer, filled at
@@ -39,10 +39,11 @@ it captures the whole step), prefill & captured replays here (:meth:`can_run`
 Ordinary captures keep attention at eager breaks (see
 :mod:`tokenspeed.runtime.execution.breakable_cuda_graph`) and reuse the
 token-shaped segments across batch sizes. Inline captures include compatible
-KDA at a fitting request capacity; full attention keeps its breaks. Mixed batches,
-request counts beyond captured capacity, layerwise transfer and DP retain
-the ordinary route, subject to its admission rules. Both routes finish with
-the model's eager logits tail.
+recurrent attention. An indexed GDN scan needs only one request capacity per
+token bucket because unused slots take no tokens. Full attention keeps its
+breaks. Mixed batches, request counts beyond capacity, layerwise transfer and
+DP use the ordinary route subject to its admission rules. Both routes finish
+with the model's eager logits tail.
 
 A :class:`NarrowingPrefillModel` drops its row count once, at a fixed layer,
 by a completion-dependent amount (DeepSeek-V4.1's CED decoder runs on each
@@ -226,15 +227,16 @@ def dummy_batch_size(num_tokens: int, context_len: int) -> int:
 
 
 def resolve_prefill_capture_batch_sizes(
-    config: ModelExecutorConfig, token_bucket: int
+    config: ModelExecutorConfig, token_bucket: int, *, allow_empty_slots: bool
 ) -> list[int]:
     """Resolve defaults, validate limits and select BS candidates for this bucket.
 
-    Each request must have at least one token and fit the model context.
-    Unset captures ``PREFILL_DEFAULT_CAPTURE_REQUESTS``, clamped into the valid range.
-    Counts outside a particular bucket's range are skipped, not padded with
-    empty sequences. Invalid configured counts fail before capture. The result
-    is sorted and deduplicated; backend support is checked separately.
+    Capture fabricates positive-length requests that fit the model context.
+    Unset captures ``PREFILL_DEFAULT_CAPTURE_REQUESTS`` within the valid range.
+    When the scan can skip empty slots, every fitting live count reuses the
+    largest configured capacity, capped by the number of tokens in the bucket.
+    Otherwise capture each fitting configured count. Invalid configured counts
+    fail before capture. The result is sorted and deduplicated.
     """
     minimum = dummy_batch_size(token_bucket, config.context_len)
     maximum = config.max_num_seqs // config.data_parallel_size
@@ -248,6 +250,9 @@ def resolve_prefill_capture_batch_sizes(
             "prefill graph capture batch sizes must be positive and no larger "
             "than max_num_seqs / data_parallel_size"
         )
+    if allow_empty_slots:
+        capacity = min(max(sizes, default=0), token_bucket)
+        return [capacity] if minimum <= capacity else []
     return sorted({size for size in sizes if minimum <= size <= token_bucket})
 
 
@@ -561,8 +566,8 @@ class PrefillGraph:
         # The pool's layerwise load tracker when the graphs were captured, on
         # which their segments wait for the Host loads (see replay).
         self._captured_load_tracker: LayerwiseLoadTracker | None = None
-        # One owner for ordinary and attention-containing captures. None is the
-        # batch-independent attention-break variant; integers require exact BS.
+        # None denotes the ordinary attention-break graph. An integer denotes
+        # the request capacity reserved by the inline graph.
         self._captures: dict[
             tuple[int, int | None], tuple[BreakableCapture, CapturedForward]
         ] = {}
@@ -832,8 +837,11 @@ class PrefillGraph:
             return {}
         buckets = sorted(self.capture_buckets, reverse=True)
         # Resolved for every bucket: the counts are validated even where unused.
+        allow_empty_slots = self.attn_backend.prefill_graph_allows_empty_slots
         counts = {
-            bucket: resolve_prefill_capture_batch_sizes(self.config, bucket)
+            bucket: resolve_prefill_capture_batch_sizes(
+                self.config, bucket, allow_empty_slots=allow_empty_slots
+            )
             for bucket in buckets
         }
         # A narrowing model's attention stays at its breaks: no inline
@@ -1585,10 +1593,10 @@ class PrefillGraph:
         return self.decoder_buckets[idx]
 
     def _merged_capture_bs(self, bucket: int, ctx: ForwardContext) -> int | None:
-        """Smallest captured request capacity, including native dummy-token room.
+        """Smallest captured request capacity that fits the live forward.
 
-        Padding belongs only to KDA execution metadata. The live context, MLA
-        breaks, logits and scheduler continue to see the real request count.
+        Request padding belongs to recurrent execution metadata. The live
+        context, attention breaks, logits and scheduler see the real count.
         """
         if (
             self.dp_size != 1
@@ -1596,6 +1604,9 @@ class PrefillGraph:
             or not ctx.forward_mode.is_extend()
         ):
             return None
+        tokens_per_unused_slot = int(
+            not self.attn_backend.prefill_graph_allows_empty_slots
+        )
         return min(
             (
                 bs
@@ -1603,7 +1614,8 @@ class PrefillGraph:
                 if tokens == bucket
                 and bs is not None
                 and bs >= ctx.bs
-                and ctx.input_num_tokens + bs - ctx.bs <= bucket
+                and ctx.input_num_tokens + (bs - ctx.bs) * tokens_per_unused_slot
+                <= bucket
             ),
             default=None,
         )
@@ -1613,7 +1625,7 @@ class PrefillGraph:
 
         Pure-extend AND mixed extend+decode batches are eligible for the ordinary
         capture: attention breaks read the LIVE context and dispatch the split.
-        Replay may select an inline KDA variant for a compatible pure extend
+        Replay may select an inline recurrent variant for a compatible pure extend
         after this bucket check; pure decode is the decode graph's job.
         Two ctx fields are
         baked into the captured segments rather than rebound at replay -- the
@@ -1639,6 +1651,8 @@ class PrefillGraph:
         bucket = self._select_bucket(ctx)
         if bucket is None or not self._has_bucket(bucket):
             return None
+        if self.attn_backend.prefill_graph_allows_empty_slots:
+            return bucket
         # A full token bucket may have no room for padded native scan slots.
         # Reuse the next existing token bucket; never capture while serving.
         for candidate in sorted(
