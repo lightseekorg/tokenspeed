@@ -893,6 +893,23 @@ cache at `/home/runner/.cache`, matching the NVIDIA release image, and points
 the Hugging Face and XDG caches there. The directory must likewise be visible
 on the compute node.
 
+### NVIDIA kernel library schedule
+
+`NVIDIA Kernel Library Tests` runs on `main` at 00:00, 06:00, 09:00,
+12:00, 15:00, and 18:00 in `America/Los_Angeles` by default.
+
+To change the daily times, set the repository Actions variable
+`NVIDIA_KERNEL_LIBRARY_SCHEDULE_HOURS` under Settings → Secrets and variables
+→ Actions → Variables. Use comma-separated hours from 0 to 23, for example
+`0,6,12,18` for every six hours. Custom schedules are checked at minute 7 of
+each hour in the same time zone. Invalid hours fail the check. Removing the
+variable restores the original schedule; manual dispatch always runs.
+
+The hourly checks appear as skipped runs when no override is configured and
+never allocate Slurm resources unless selected. GitHub schedules can be delayed;
+custom hours are evaluated when the schedule check starts. Test runs remain
+serialized, with the existing two-hour Slurm time limit.
+
 ### Retry unsuccessful Slurm cases
 
 Open **Actions → Retry Failed CI Cases → Run workflow** and enter the run URL

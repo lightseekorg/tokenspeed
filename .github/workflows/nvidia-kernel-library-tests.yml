@@ -5,6 +5,9 @@ on:
     # Check the latest main six times daily in US Pacific time.
     - cron: "0 0,6,9,12,15,18 * * *"
       timezone: "America/Los_Angeles"
+    # Used only when NVIDIA_KERNEL_LIBRARY_SCHEDULE_HOURS is configured.
+    - cron: "7 * * * *"
+      timezone: "America/Los_Angeles"
   workflow_dispatch:
     inputs:
       ref:
@@ -15,14 +18,37 @@ on:
 permissions:
   contents: read
 
-# Serialize single-node runs to preserve capacity for development.
-concurrency:
-  group: nvidia-gpu-library-tests
-  cancel-in-progress: false
-
 jobs:
+  schedule:
+    if: >-
+      github.repository == 'lightseekorg/tokenspeed' &&
+      (github.event_name != 'schedule' ||
+       (vars.NVIDIA_KERNEL_LIBRARY_SCHEDULE_HOURS == '' &&
+        github.event.schedule == '0 0,6,9,12,15,18 * * *') ||
+       (vars.NVIDIA_KERNEL_LIBRARY_SCHEDULE_HOURS != '' &&
+        github.event.schedule == '7 * * * *'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.schedule.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check scheduled hours
+        id: schedule
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+          NVIDIA_KERNEL_LIBRARY_SCHEDULE_HOURS: ${{ vars.NVIDIA_KERNEL_LIBRARY_SCHEDULE_HOURS }}
+        run: python3 test/ci_system/nvidia_kernel_schedule.py >> "$GITHUB_OUTPUT"
+
   native-libraries:
-    if: github.repository == 'lightseekorg/tokenspeed'
+    needs: schedule
+    if: needs.schedule.outputs.run == 'true'
+    # Skipped schedule checks must not displace a pending test run.
+    concurrency:
+      group: nvidia-gpu-library-tests
+      cancel-in-progress: false
     runs-on:
       group: Four-GPU Slurm Dispatchers
       labels: slurm-dispatch-4gpu
