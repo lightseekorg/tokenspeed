@@ -439,6 +439,26 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             if not specs[gid].replayable:
                 raise ValueError(f"V4.1 {gid} must be a replayable group")
 
+        # V4.1 readers consume raw group page IDs at stored-row granularity,
+        # not the router's logical-token atom pages. Limit only the fields this
+        # layer view actually reads; compressor tails are addressed in int64.
+        read_groups = {
+            cache_pool.arena.plan.field(field_id).group_id
+            for (_, plane), field_id in cache_pool.layer_fields.items()
+            if plane in {"swa", "global_kv"}
+        }
+        for gid in read_groups:
+            page_count = (
+                cache_pool.arena.runtime_contract.virtual_block_counts[gid]
+                if gid in (V41_GLOBAL_R1_GROUP_ID, V41_GLOBAL_R2_GROUP_ID)
+                else cache_pool.arena.cache_group_page_counts[gid]
+            )
+            max_read_slot = page_count * V41_GROUP_GEOMETRY[gid][0] - 1
+            if max_read_slot > torch.iinfo(torch.int32).max:
+                raise ValueError(
+                    f"V4.1 {gid} attention read slot {max_read_slot} exceeds int32"
+                )
+
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         super()._publish_cache_pool(cache_pool)
         self._kvp_tables_cpu = {}

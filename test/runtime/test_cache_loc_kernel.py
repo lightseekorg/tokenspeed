@@ -110,10 +110,11 @@ def test_capture_replay_address_stability() -> None:
             page_table=table,
             page_size=_P,
         )
-    table[0, 0] = 77  # in-place update, same address
+    page = (1 << 31) // _P + 1
+    table[0, 0] = page  # in-place update, same address
     graph.replay()
     torch.cuda.synchronize()
-    assert int(out[0]) == 77 * _P
+    assert int(out[0]) == page * _P
 
 
 @requires_cuda

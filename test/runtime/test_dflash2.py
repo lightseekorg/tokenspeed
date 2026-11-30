@@ -761,7 +761,7 @@ def test_a_mixed_batch_derives_draft_lengths_without_reading_the_device() -> Non
     )
     drafter.draft_seq_lens_buf = torch.zeros(3, dtype=torch.int32)
     drafter.context_starts_buf = torch.zeros(3, dtype=torch.int64)
-    drafter.context_locs_buf = torch.zeros(12, dtype=torch.int32)
+    drafter.context_locs_buf = torch.zeros(12, dtype=torch.int64)
     written = []
     drafter._write_native_cache = lambda *args, **kwargs: written.append(
         (args[2].tolist(), kwargs)
@@ -888,7 +888,7 @@ def _dspark_context_drafter(
     )
     drafter.draft_seq_lens_buf = torch.zeros(2, dtype=torch.int32)
     drafter.context_starts_buf = torch.zeros(2, dtype=torch.int64)
-    drafter.context_locs_buf = torch.zeros(8, dtype=torch.int32)
+    drafter.context_locs_buf = torch.zeros(8, dtype=torch.int64)
     drafter._tap_rows = torch.empty(positions.numel(), 1)
     # A target whose decode kernels leave the taps to the drafter's sink.
     drafter.target_model = SimpleNamespace(stores_capture_taps=lambda ctx: False)
