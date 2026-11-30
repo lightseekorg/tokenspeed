@@ -1793,7 +1793,8 @@ class PrefillGraph:
         veto, max_rows = vote.tolist()
         if veto:
             return None
-        buckets = self._stage_buckets(max(ctx.global_num_tokens), max_rows)
+        # As without DP, a decoder that is empty on every rank stays eager.
+        buckets = self._stage_buckets(max(ctx.global_num_tokens), max_rows or None)
         if buckets is not None and ctx.bs == 0:
             ctx.capture_hidden_mode = self._captured_hidden_mode
         return buckets

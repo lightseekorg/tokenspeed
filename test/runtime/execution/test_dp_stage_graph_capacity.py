@@ -100,6 +100,8 @@ def _rank(rank, rendezvous):
             ([128, 6, 0, 64], (256, 128)),
             ([0, 6, 0, 60], (256, 64)),
             ([0, 6, 0, 0], (256, 16)),
+            # A decoder that is empty on every rank stays eager.
+            ([0, 0, 0, 0], (256, None)),
         ):
             graph._narrowing = DecoderRows(tails[rank])
             assert graph.select_buckets(ctx) == buckets

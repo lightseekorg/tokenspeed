@@ -1019,7 +1019,8 @@ Under attention DP, all ranks use the scheduler's maximum input count for the
 encoder. Before the target forward, one `MAX` on a dedicated Gloo group
 combines the actual decoder row counts and veto flags. All ranks use the
 largest count for the decoder, unless any rank vetoes replay and the whole
-round runs eagerly. In mixed rounds, decode-only peers participate and idle
+round runs eagerly. If that count is zero, every rank runs its empty decoder
+eagerly. In mixed rounds, decode-only peers participate and idle
 peers contribute zero rows. Idle replays use fresh empty attention metadata
 and route no rows to experts.
 
