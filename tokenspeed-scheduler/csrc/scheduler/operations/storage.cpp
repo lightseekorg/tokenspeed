@@ -74,7 +74,7 @@ bool Scheduler::SharedPrefixStorageEnabled() const {
 
 std::int32_t Scheduler::GetLocalPrefixTokens(std::span<const std::int32_t> tokens,
                                              std::int32_t max_prefix_tokens) const {
-    if (max_prefix_tokens <= 0 || static_cast<std::size_t>(max_prefix_tokens) > tokens.size() || tokens.size() > 65536)
+    if (max_prefix_tokens <= 0 || static_cast<std::size_t>(max_prefix_tokens) > tokens.size())
         throw std::invalid_argument("invalid bounded local prefix query");
     if (config_.disable_prefix_cache) return 0;
     const auto input = tokens.first(static_cast<std::size_t>(max_prefix_tokens));
@@ -91,8 +91,7 @@ std::int32_t Scheduler::GetLocalPrefixTokensFromHashes(std::span<const std::int3
                                                        std::span<const std::string> hashes,
                                                        std::int32_t max_prefix_tokens) const {
     const auto grain = coordinator_.PrefixGranularity();
-    if (max_prefix_tokens <= 0 || max_prefix_tokens > 65536 ||
-        static_cast<std::size_t>(max_prefix_tokens) > tokens.size() ||
+    if (max_prefix_tokens <= 0 || static_cast<std::size_t>(max_prefix_tokens) > tokens.size() ||
         static_cast<std::size_t>(max_prefix_tokens / grain) > hashes.size())
         throw std::invalid_argument("invalid bounded prehashed local prefix query");
     if (config_.disable_prefix_cache) return 0;
@@ -144,8 +143,7 @@ StoragePrefixPlan Scheduler::GetStorageQueryObjectsFromHashes(std::span<const st
                                                               std::span<const std::string> hashes,
                                                               std::int32_t max_tokens) const {
     const auto grain = coordinator_.PrefixGranularity();
-    if (max_tokens <= 0 || max_tokens > 65536 || max_tokens % grain != 0 ||
-        static_cast<std::size_t>(max_tokens) > tokens.size() ||
+    if (max_tokens <= 0 || max_tokens % grain != 0 || static_cast<std::size_t>(max_tokens) > tokens.size() ||
         static_cast<std::size_t>(max_tokens / grain) > hashes.size())
         throw std::invalid_argument("invalid storage query inventory");
     return coordinator_.Storage().PrefixQueryObjects({.prefix_hashes = hashes.first(max_tokens / grain),
@@ -157,8 +155,7 @@ StoragePrefixPlan Scheduler::GetResumableStorageObjectsFromHashes(
     std::span<const std::int32_t> tokens, std::span<const std::string> hashes, std::int32_t max_tokens,
     std::span<const CacheKey> hits, std::span<const std::uint64_t> sizes, std::uint64_t max_bytes) const {
     const auto grain = coordinator_.PrefixGranularity();
-    if (max_tokens <= 0 || max_tokens > 65536 || max_tokens % grain != 0 ||
-        static_cast<std::size_t>(max_tokens) > tokens.size() ||
+    if (max_tokens <= 0 || max_tokens % grain != 0 || static_cast<std::size_t>(max_tokens) > tokens.size() ||
         static_cast<std::size_t>(max_tokens / grain) > hashes.size())
         throw std::invalid_argument("invalid storage match inventory");
     return coordinator_.Storage().ResumablePrefixObjects({.prefix_hashes = hashes.first(max_tokens / grain),

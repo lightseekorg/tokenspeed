@@ -1382,6 +1382,21 @@ fn local_prefix_query_matches_admission_without_reserving_cache() {
         scheduler.admission_snapshot(16).available_blocks
     );
     assert_eq!(scheduler.active_lcm_blocks(), 0);
+    let extended: Vec<i32> = (1..=64).collect();
+    let metadata = scheduler.storage_prefix_plan(&extended, 64, 8).unwrap();
+    let hashes: Vec<_> = metadata
+        .objects
+        .iter()
+        .map(|o| o.key.content_hash.clone())
+        .collect();
+    let inventory = scheduler
+        .storage_query_objects_from_hashes(&extended, &hashes, 64)
+        .unwrap();
+    assert!(!inventory.objects.is_empty());
+    assert!(
+        inventory.objects.iter().all(|o| o.slot >= reusable / 16),
+        "locally cached history must not generate remote lookup keys"
+    );
     scheduler
         .submit_requests(&[spec("replay", tokens)])
         .unwrap();
@@ -2518,4 +2533,49 @@ fn storage_inventory_requires_only_the_selected_boundary_state() {
         0,
         "a true early KV hole invalidates both later states"
     );
+}
+
+#[test]
+fn storage_inventory_accepts_long_context_without_allocating_cache_pages() {
+    interpreter();
+    let scheduler = Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    for length in [102400, 1048576] {
+        let tokens: Vec<_> = (1..=length).collect();
+        let hashes: Vec<_> = (0..length / 16)
+            .map(|i| format!("{i:016x}").repeat(4))
+            .collect();
+        let inventory = scheduler
+            .storage_query_objects_from_hashes(&tokens, &hashes, length)
+            .unwrap();
+        assert_eq!(inventory.max_tokens, length);
+        assert_eq!(inventory.objects.len(), (length / 16) as usize);
+        let count = inventory.objects.len() - 150;
+        let hits: Vec<_> = inventory
+            .objects
+            .iter()
+            .take(count)
+            .map(|o| o.key.clone())
+            .collect();
+        let matched = scheduler
+            .resumable_storage_objects_from_hashes(&tokens, &hashes, length, &hits)
+            .unwrap();
+        assert_eq!(matched.max_tokens, count as i32 * 16);
+        assert_eq!(
+            scheduler
+                .local_prefix_tokens_from_hashes(&tokens, &hashes, length)
+                .unwrap(),
+            0
+        );
+        assert_eq!(scheduler.active_lcm_blocks(), 0);
+    }
+}
+
+#[test]
+fn storage_peer_config_accepts_the_full_model_context() {
+    interpreter();
+    Python::attach(|py| {
+        let code = format!("{NEW_SCHEDULER}\ncfg.peer_config = ts.PeerConfig(name='long-context', incarnation=1, max_leases=8, soft_pin_us=1000000, hard_pin_us=1000000, lookup_timeout_us=1000000, min_fetch_tokens=16, landing_tier=ts.PeerLandingTier.Device, max_host_landing_blocks=0, host_ready_timeout_us=0, versioned_shards=False, storage_min_fetch_tokens=16, storage_max_tokens=1048576, storage_lookup_timeout_us=1000000)\nresult = ts.Scheduler(cfg)\n");
+        let scheduler = Scheduler::from_python(&run(py, &code)).unwrap();
+        assert_eq!(scheduler.active_lcm_blocks(), 0);
+    });
 }

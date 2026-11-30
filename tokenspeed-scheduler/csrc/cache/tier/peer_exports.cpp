@@ -64,8 +64,7 @@ void PeerConfig::Validate() const {
         throw std::invalid_argument("direct storage restoration requires Device peer landings");
     }
     if (storage_min_fetch_tokens < 0 ||
-        (storage_min_fetch_tokens > 0 &&
-         (storage_max_tokens <= 0 || storage_max_tokens > 65536 || storage_lookup_timeout_us <= 0)) ||
+        (storage_min_fetch_tokens > 0 && (storage_max_tokens <= 0 || storage_lookup_timeout_us <= 0)) ||
         (storage_min_fetch_tokens == 0 && (storage_max_tokens != 0 || storage_lookup_timeout_us != 0))) {
         throw std::invalid_argument("invalid local storage lookup bounds");
     }

@@ -18,6 +18,10 @@ its own identity.
 Direct L3 startup receives the rank's prefix granularity and the resolved model
 context explicitly from bootstrap. These bounds belong to the cache geometry
 and model configuration, not process-global state.
+Direct L3 queries follow the request and model context without an additional
+fixed token cap. RPC key counts and prepared bytes bound each batch independently.
+Persistent field slices are immutable per reader rank and cache group; candidate
+objects share these slices until the selected read is encoded for its readers.
 
 All source members must pin the proposed checkpoint before the holder grants a
 read. All reader members must report retirement before sending RELEASE.

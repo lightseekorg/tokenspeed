@@ -1748,7 +1748,7 @@ mod tests {
                         session: "ssd-provider".into(),
                         address: 1000 + if o.group_id == 0 { 0 } else { 4 },
                         bytes: o.bytes,
-                        fragments: o.fragments.clone(),
+                        fragments: o.fragments.to_vec(),
                     })
                     .collect::<Vec<_>>()
             })
@@ -1901,6 +1901,40 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+        let repeated = source
+            .plan(
+                &StoragePrefixPlanView {
+                    max_tokens: 8,
+                    objects: (0..2)
+                        .map(|slot| StoragePrefixObjectView {
+                            key: StorageKeyView {
+                                group_id: 2,
+                                content_hash: format!("hash{slot}"),
+                                page_offset: 0,
+                            },
+                            slot,
+                        })
+                        .collect(),
+                },
+                &target,
+                "v1",
+                16,
+            )
+            .unwrap()
+            .unwrap();
+        for rank in 0..8 {
+            let pages: Vec<_> = repeated.objects.iter().filter(|o| o.rank == rank).collect();
+            assert_eq!(pages.len(), 2);
+            assert_eq!(
+                pages[0].fragments.as_ref(),
+                plan.objects[rank].fragments.as_ref()
+            );
+            assert_eq!(
+                pages[1].fragments.as_ref(),
+                plan.objects[rank].fragments.as_ref()
+            );
+            assert_ne!(pages[0].key, pages[1].key);
+        }
         let arena = Arena::new(20000);
         arena.write(10000, &(0..64).collect::<Vec<u8>>());
         for rank in 0..8 {
@@ -1911,7 +1945,7 @@ mod tests {
                 session: "ssd".into(),
                 address: 10000,
                 bytes: 64,
-                fragments: planned.fragments.clone(),
+                fragments: planned.fragments.to_vec(),
             };
             let reads = read_spans_registered(&[object], &target, rank, &[page(2, 0, 1)]).unwrap();
             for (session, spans) in reads {

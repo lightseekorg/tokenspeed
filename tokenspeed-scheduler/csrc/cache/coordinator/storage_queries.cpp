@@ -150,12 +150,19 @@ StoragePrefixPlan StorageQueries::PrefixQueryObjects(const PromptPrefix& prompt)
     std::vector<std::pair<std::int32_t, StoragePrefixObject>> ordered;
     const auto pages = prompt.max_tokens / store_.PrefixGranularity();
     if (static_cast<std::size_t>(pages) > prompt.prefix_hashes.size()) return out;
+    const auto local = prober_.ProbePromptPrefix(prompt);
+    const auto floor = std::max(local.device.num_common_tokens, local.host.num_common_tokens);
+    const auto present = [&](const CacheKey& key) {
+        const auto& index = store_.Groups()[key.group_id].Index();
+        return index.Contains(store_.DevicePool(), key) ||
+               (store_.HostPool() && index.Contains(*store_.HostPool(), key));
+    };
     for (const auto i : store_.MatchOrder()) {
         const auto& group = store_.Groups()[i];
         if (store_.GroupIsState(i)) {
             for (std::int32_t page = 0; page < pages; ++page) {
                 const auto boundary = (page + 1) * store_.PrefixGranularity();
-                if (boundary % group.Spec().checkpoint_granularity != 0) continue;
+                if (boundary <= floor || boundary % group.Spec().checkpoint_granularity != 0) continue;
                 ordered.push_back({boundary,
                                    {CacheKey{.group_id = group.Id(),
                                              .content_hash = ContentHash{prompt.prefix_hashes[page]},
@@ -166,15 +173,22 @@ StoragePrefixPlan StorageQueries::PrefixQueryObjects(const PromptPrefix& prompt)
             const auto grain = store_.Geometry()[i].BlockGranularity();
             const auto per_page = store_.PrefixGranularity() / grain;
             for (std::int32_t block = 0; block < prompt.max_tokens / grain; ++block) {
-                ordered.push_back({(block + 1) * grain,
-                                   {CacheKey{.group_id = group.Id(),
-                                             .content_hash = ContentHash{prompt.prefix_hashes[block / per_page]},
-                                             .page_offset = block % per_page},
-                                    block}});
+                const CacheKey key{.group_id = group.Id(),
+                                   .content_hash = ContentHash{prompt.prefix_hashes[block / per_page]},
+                                   .page_offset = block % per_page};
+                if (present(key)) continue;
+                ordered.push_back({(block + 1) * grain, {key, block}});
             }
         }
     }
-    std::ranges::stable_sort(ordered, {}, [](const auto& item) { return item.first; });
+    // Resolve history holes before probing checkpoints. Within State, prefer
+    // the longest boundary; an earlier absent State does not bound later ones.
+    std::ranges::stable_sort(ordered, [&](const auto& a, const auto& b) {
+        const bool a_state = store_.GroupIsState(a.second.key.group_id);
+        const bool b_state = store_.GroupIsState(b.second.key.group_id);
+        if (a_state != b_state) return !a_state;
+        return a_state ? a.first > b.first : a.first < b.first;
+    });
     out.max_tokens = prompt.max_tokens;
     out.objects.reserve(ordered.size());
     for (auto& [boundary, object] : ordered) out.objects.push_back(std::move(object));

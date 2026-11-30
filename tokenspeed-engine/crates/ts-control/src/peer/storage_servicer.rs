@@ -797,7 +797,7 @@ mod tests {
                             group_id: 0,
                             slot: 0,
                             bytes: 16,
-                            fragments: Vec::new(),
+                            fragments: Arc::from([]),
                         }],
                     }]
                     .into())

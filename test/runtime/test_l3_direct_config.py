@@ -123,8 +123,8 @@ def test_peer_bootstrap_uses_rank_cache_geometry(
     if enabled:
         assert peer.storage.l3 is l3
         assert peer.storage.prefix_granularity == prefix_granularity
-        assert json.loads(peer.storage.config)["max_restore_tokens"] == min(
-            max_model_len - 1, 65536
+        assert (
+            json.loads(peer.storage.config)["max_restore_tokens"] == max_model_len - 1
         )
     else:
         assert peer.storage is None
@@ -235,7 +235,7 @@ def test_minimal_direct_config_inherits_store_without_an_endpoint():
     assert values["master"] == l3.mooncake.master_server_address
     assert values["tenant"] == l3.mooncake.tenant_id
     assert "port" not in values
-    assert values["max_restore_tokens"] == 65536
+    assert values["max_restore_tokens"] == 131071
     assert values["library"] == "libtokenspeed_mooncake_offload.so"
     assert result.scheduler_limits["storage_lookup_timeout_us"] == 500000
 
@@ -302,3 +302,22 @@ def test_direct_query_workers_default_to_two_and_can_be_overridden():
     for value in [0, -1, 129, True, "2"]:
         with pytest.raises(ValueError):
             resolve({"query_workers": value}, settings())
+
+
+@pytest.mark.parametrize("context", [102401, 1048576])
+def test_direct_restore_uses_model_context_without_a_separate_token_cap(context):
+    result = DirectSourceSettings.resolve(
+        None, settings(), prefix_granularity=128, max_model_len=context
+    )
+    assert json.loads(result.config)["max_restore_tokens"] == context - 1
+    assert result.scheduler_limits["storage_max_tokens"] == context - 1
+
+
+def test_direct_restore_rejects_an_override_beyond_model_context():
+    with pytest.raises(ValueError, match="supported range"):
+        DirectSourceSettings.resolve(
+            json.dumps({"max_restore_tokens": 131072}),
+            settings(),
+            prefix_granularity=128,
+            max_model_len=131072,
+        )

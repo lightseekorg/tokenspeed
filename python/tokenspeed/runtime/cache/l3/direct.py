@@ -80,7 +80,7 @@ class DirectSourceSettings:
             "source_budget_bytes": 512 * 1024**2,
             "max_records": 4,
             "min_fetch_tokens": 4096,
-            "max_restore_tokens": min(max_model_len - 1, 65536),
+            "max_restore_tokens": max_model_len - 1,
         }
         if set(values) - defaults.keys():
             raise ValueError("Unknown direct L3 override")
@@ -132,9 +132,10 @@ class DirectSourceSettings:
             raise ValueError(
                 "Direct L3 candidate/record counts exceed bounded metadata capacity"
             )
-        if values["record_lifetime_ms"] > 3_600_000 or values[
-            "max_restore_tokens"
-        ] > min(max_model_len - 1, 65536):
+        if (
+            values["record_lifetime_ms"] > 3_600_000
+            or values["max_restore_tokens"] > max_model_len - 1
+        ):
             raise ValueError(
                 "Direct L3 lifetime/token bound exceeds the supported range"
             )

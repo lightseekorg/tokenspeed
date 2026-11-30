@@ -25,7 +25,10 @@ use super::{
     storage::{Error, Object, PrefixPlan},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use ts_pd::layout::{contract::Contract, route::Planner};
 use ts_scheduler::StoragePrefixPlanView;
 
@@ -177,6 +180,7 @@ impl StoredLayout {
         );
         let mut objects = Vec::new();
         let mut keys = HashSet::new();
+        let mut physical_keys = Vec::new();
         for rank in 0..target.members.len() {
             let route = planner
                 .plan_for_decode_rank(rank as i64)
@@ -185,11 +189,16 @@ impl StoredLayout {
                 .fragments_by_prefill_rank
                 .get(&0)
                 .ok_or_else(|| Error("missing Decode source route".into()))?;
+            let mut routes = HashMap::new();
             for object in &metadata.objects {
+                let group_id = object.key.group_id;
+                if routes.contains_key(&group_id) {
+                    continue;
+                }
                 let group = target
                     .contract
                     .group_specs
-                    .get(object.key.group_id as usize)
+                    .get(group_id as usize)
                     .ok_or_else(|| Error("unknown target group".into()))?;
                 let source_index = source
                     .group_specs
@@ -225,24 +234,43 @@ impl StoredLayout {
                 if slices.is_empty() {
                     return Err(Error("empty persistent field route".into()));
                 }
-                let key = ts_l3::keys::object_key(
-                    &prefix,
-                    &object.key.content_hash,
-                    source_index as u32,
-                    object.key.page_offset,
-                    0,
+                routes.insert(
+                    group_id,
+                    (
+                        source_index,
+                        packed.bytes,
+                        Arc::<[StoredFragment]>::from(slices),
+                    ),
                 );
-                keys.insert(key.clone());
-                if keys.len() > max_keys {
-                    return Ok(None);
+            }
+            // Source objects are identical across reader ranks; only their
+            // target slices differ. Format and deduplicate their keys once.
+            if rank == 0 {
+                for object in &metadata.objects {
+                    let (source_index, _, _) = &routes[&object.key.group_id];
+                    let key = ts_l3::keys::object_key(
+                        &prefix,
+                        &object.key.content_hash,
+                        *source_index as u32,
+                        object.key.page_offset,
+                        0,
+                    );
+                    keys.insert(key.clone());
+                    if keys.len() > max_keys {
+                        return Ok(None);
+                    }
+                    physical_keys.push(key);
                 }
+            }
+            for (object, key) in metadata.objects.iter().zip(&physical_keys) {
+                let (_, bytes, slices) = &routes[&object.key.group_id];
                 objects.push(Object {
-                    key,
+                    key: key.clone(),
                     rank,
                     group_id: object.key.group_id,
                     slot: object.slot,
-                    bytes: packed.bytes,
-                    fragments: slices,
+                    bytes: *bytes,
+                    fragments: slices.clone(),
                 });
             }
         }

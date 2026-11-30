@@ -61,7 +61,7 @@ pub struct Object {
     /// Full packed object size, including fields and padding.
     pub bytes: u64,
     /// Field slices selected by the existing Peer layout planner.
-    pub fragments: Vec<super::prepared::StoredFragment>,
+    pub fragments: Arc<[super::prepared::StoredFragment]>,
 }
 
 /// Immutable complete dependencies. Construction never reserves L1 or L2.
@@ -158,7 +158,7 @@ impl PrefixPlan {
                     group_id: key.group_id,
                     slot: object.slot,
                     bytes,
-                    fragments: Vec::new(),
+                    fragments: Arc::from([]),
                 });
             }
         }
@@ -1015,7 +1015,7 @@ impl<R: ReadingSource> ReadingPrefix<R> {
                     session: (*session).into(),
                     address: *address,
                     bytes: o.bytes,
-                    fragments: o.fragments.clone(),
+                    fragments: o.fragments.to_vec(),
                 })
             })
             .collect()
@@ -1200,7 +1200,7 @@ mod tests {
                             group_id: 0,
                             slot: 0,
                             bytes: 16,
-                            fragments: Vec::new(),
+                            fragments: Arc::from([]),
                         },
                         Object {
                             key: "state".into(),
@@ -1208,7 +1208,7 @@ mod tests {
                             group_id: 1,
                             slot: 0,
                             bytes: 16,
-                            fragments: Vec::new(),
+                            fragments: Arc::from([]),
                         },
                     ]
                 })
@@ -1232,7 +1232,7 @@ mod tests {
                 group_id: 0,
                 slot,
                 bytes: 16,
-                fragments: vec![],
+                fragments: Arc::from([]),
             });
         }
         let limits = Limits {
@@ -1499,7 +1499,7 @@ mod tests {
         let backend = store();
         let mut candidate = plan(2);
         for object in &mut candidate.objects {
-            object.fragments = vec![super::super::prepared::StoredFragment {
+            object.fragments = Arc::from([super::super::prepared::StoredFragment {
                 field: "state".into(),
                 source_offset: 0,
                 target_offset: 0,
@@ -1507,7 +1507,7 @@ mod tests {
                 target_stride: 2,
                 bytes: 2,
                 rows: 2,
-            }];
+            }]);
         }
         let hit = query(&backend, &[candidate], LIMITS).unwrap().unwrap();
         assert_eq!(hit.bytes(), 32);
