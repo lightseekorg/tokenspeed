@@ -27,6 +27,13 @@ jobs:
       group: Four-GPU Slurm Dispatchers
       labels: slurm-dispatch-4gpu
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        config:
+          - ut-tokenspeed-kernel-nvidia-arm
+          - ut-tokenspeed-kernel-nvidia-arm-mla
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,7 +48,7 @@ jobs:
           export TS_CI_CACHE_DIR="$HOME/tokenspeed-native-library-cache"
           export TS_CI_CONTAINER_IMAGE=ghcr.io/lightseekorg/tokenspeed-runner:cu134-torch-2.14.0-flashinfer-0.7.6@sha256:aca9f87d17c0ba62daa2857df94accf77cc3ec633c7ae4778fe60157ee1f45aa
           bash test/ci/run_slurm.sh \
-            --config test/ci/ut/ut-tokenspeed-kernel-nvidia-arm.yaml \
+            --config test/ci/ut/${{ matrix.config }}.yaml \
             --runner slurm-nvidia-arm-4gpu --type ut --trigger slurm \
             --partition batch --time 02:00:00 \
             --wait --report-dir "$RUNNER_TEMP/native-library-report"
@@ -56,6 +63,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: nvidia-kernel-library-tests
+          name: nvidia-kernel-library-tests-${{ matrix.config }}
           path: ${{ runner.temp }}/native-library-report
           if-no-files-found: ignore
