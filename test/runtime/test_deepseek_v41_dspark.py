@@ -1811,6 +1811,7 @@ def test_full_vocab_output_rejects_only_adaptive_dspark(
     argv = _adaptive_dp_local_cli(sampling_backend)
     if not adaptive:
         argv.remove("--enable-dsv41-adaptive-dspark")
+        argv.remove("--enable-dp-local-cuda-graph")
     argv += [
         "--full-vocab-top-k",
         str(full_vocab_top_k),
