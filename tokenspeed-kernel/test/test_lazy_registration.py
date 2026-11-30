@@ -29,7 +29,7 @@ import pytest
 import torch
 from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.registry import KernelMethod, KernelRegistry, KernelSpec
-from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError
+from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 pytestmark = pytest.mark.usefixtures("fresh_registry")
@@ -201,6 +201,63 @@ def test_replacement_during_resolution_cannot_publish_the_old_instance():
             gate.release.set()
         assert future.result(timeout=5)(2) == 14
     assert registry.get_impl("changing")(3) == 21
+
+
+@pytest.mark.parametrize(
+    "entry", ["plan", "select", "name_override", "solution_override"]
+)
+def test_selection_readmits_features_after_replacement(h100_platform, entry):
+    registry = KernelRegistry.get()
+    gate = ConstructionGate()
+    required = frozenset({"batch_invariant"})
+    original = replace(_spec("changing", features=required), solution="vendor")
+    registry.register(original, ImportRef(__name__, "BlockedKernel").construct(gate))
+
+    def select():
+        if entry == "plan":
+            return KernelPlan.select(
+                original.family,
+                original.mode,
+                SIGNATURE,
+                platform=h100_platform,
+                features=required,
+                static_traits={},
+                variable_traits=frozenset(),
+                declared_traits=frozenset(),
+                solution=None,
+                ignore_layout=False,
+            ).kernel
+        override = {
+            "select": None,
+            "name_override": "changing",
+            "solution_override": "vendor",
+        }[entry]
+        return select_kernel(
+            original.family,
+            original.mode,
+            SIGNATURE,
+            platform=h100_platform,
+            features=required,
+            override=override,
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(select)
+        try:
+            assert gate.started.wait(5)
+            # Loading this replacement would already violate selection's feature gate.
+            registry.register(
+                replace(original, features=frozenset()),
+                ImportRef("unqualified_replacement_should_not_load", "run"),
+            )
+        finally:
+            gate.release.set()
+        with pytest.raises(NoKernelFoundError):
+            pending.result(timeout=5)
+    with pytest.raises(NoKernelFoundError):
+        select()
+    registry.register(original, ScaledKernel(7))
+    assert select()(2) == 14
 
 
 def test_snapshot_restore_preserves_a_materialized_owner():

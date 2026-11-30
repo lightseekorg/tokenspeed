@@ -85,9 +85,9 @@ def register_drafter(
             ``model_cls``-scoped entry (or replaced with ``override=True``).
         drafter_cls: The ``BaseDrafter`` subclass or its import reference.
         model_cls: When given, the entry applies only to draft models that
-            are instances of this class (which may be an import reference);
-            scoped entries win over the
-            algorithm default, most recently registered first.
+            are instances of this class. A reference names the defining module
+            and qualified class name found in the model's MRO. Scoped entries
+            win over the algorithm default, most recently registered first.
         defaults_to_base_checkpoint: Whether this algorithm's draft weights
             live in the base checkpoint. Plugin launches explicitly select
             this with ``--draft-model-path-use-base``;
@@ -97,8 +97,11 @@ def register_drafter(
             plugin). Overrides are logged by the plugin loader.
 
     Raises:
-        ValueError: An unscoped registration collides without ``override``.
+        ValueError: A reference omits its class name, or an unscoped entry
+            collides without ``override``.
     """
+    if isinstance(model_cls, ImportRef) and model_cls.qualname is None:
+        raise ValueError("A drafter model scope must name a class")
     existing = _PLUGIN_DRAFTERS.get(algorithm)
     if model_cls is None:
         taken = (existing is not None and existing.default is not None) or (
@@ -206,6 +209,17 @@ def require_plugin_draft_checkpoint(server_args: ServerArgs) -> None:
     )
 
 
+def _matches_model_scope(
+    model: torch.nn.Module | None, scope: type | ImportRef[type]
+) -> bool:
+    if isinstance(scope, ImportRef):
+        for base in type(model).__mro__:
+            if (base.__module__, base.__qualname__) == (scope.module, scope.qualname):
+                return scope.resolve() is base
+        return False
+    return isinstance(model, scope)
+
+
 def get_drafter_impl(
     spec_algo: str, model: torch.nn.Module | None
 ) -> type[BaseDrafter]:
@@ -237,10 +251,7 @@ def get_drafter_impl(
     plugin = _PLUGIN_DRAFTERS.get(spec_algo)
     if plugin is not None:
         for model_cls, drafter_cls in plugin.scoped:
-            scope = (
-                model_cls.resolve() if isinstance(model_cls, ImportRef) else model_cls
-            )
-            if isinstance(model, scope):
+            if _matches_model_scope(model, model_cls):
                 return (
                     drafter_cls.resolve()
                     if isinstance(drafter_cls, ImportRef)

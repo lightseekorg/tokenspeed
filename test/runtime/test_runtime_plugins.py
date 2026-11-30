@@ -495,6 +495,29 @@ def test_register_drafter_scopes_an_in_tree_algorithm_by_model_class() -> None:
         drafter._PLUGIN_DRAFTERS.pop("MTP", None)
 
 
+def test_lazy_drafter_scope_matches_subclasses_without_importing_other_models(
+    monkeypatch,
+):
+    from tokenspeed_kernel.import_ref import ImportRef
+
+    from tokenspeed.runtime.execution import drafter
+    from tokenspeed.runtime.execution.drafter.eagle import Eagle
+
+    class DerivedNextN(_FixtureNextN):
+        pass
+
+    monkeypatch.setattr(drafter, "_PLUGIN_DRAFTERS", {})
+    registry.register_drafter(
+        "MTP",
+        ImportRef(__name__, "_FixtureDrafter"),
+        model_cls=ImportRef(__name__, "_FixtureNextN"),
+    )
+    missing = ImportRef("unrelated_optional_vision_model", "VisionNextN")
+    registry.register_drafter("MTP", missing, model_cls=missing)
+    assert drafter.get_drafter_impl("MTP", DerivedNextN()) is _FixtureDrafter
+    assert drafter.get_drafter_impl("MTP", torch.nn.Module()) is Eagle
+
+
 def test_register_drafter_default_collides_with_in_tree() -> None:
     from tokenspeed.runtime.execution import drafter
 

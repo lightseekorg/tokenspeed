@@ -54,6 +54,10 @@ registry lookup as runtime consumers. Tests simulating another platform declare
 each backend choice they exercise, including backends expected to reject the
 configuration; importing an implementation does not register it.
 
+Scoped drafter references name the model class by its defining module and qualified
+name. Dispatch matches the loaded model and its base classes before importing
+the selected drafter.
+
 ## References and ownership
 
 `ImportRef(module, qualname)` identifies an importable object; omitting `qualname`
@@ -72,7 +76,11 @@ and constructors run outside the registry condition lock; waiters observe either
 the completed entry or an error. Circular resolution fails explicitly. A result
 from a replaced declaration cannot overwrite its replacement. Registry snapshots,
 restore, unregister and implementation replacement invalidate the corresponding
-resolved state and selection caches.
+resolved state and selection caches. Selection repeats admission if registrations
+change during ranking or construction, so a plan retains the capabilities and
+callable from the same registry revision. Reloading an implementation keeps
+registrations made by explicit plugin activation. Re-executing a module removes
+any declarations its module body no longer makes.
 
 ## Kernel capabilities
 

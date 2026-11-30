@@ -28,6 +28,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from threading import Condition, get_ident
+from types import FrameType
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping
 
 if TYPE_CHECKING:
@@ -210,6 +211,9 @@ class KernelSpec:
     prepare_implementation: Callable[[], None] | None = None
     registration_module: str = ""
     traits_factory: Callable[[], dict[str, frozenset[Any]]] | None = None
+    # Module whose top-level code replays this declaration on reload. Plugin
+    # activation calls register() explicitly and is not replayed by module exec.
+    reload_module: str | None = None
 
     def __post_init__(self) -> None:
         for name, callback in (
@@ -295,6 +299,7 @@ class RegistrySnapshot:
     by_operator: dict[tuple[str, str], list[KernelSpec]]
     by_name: dict[str, KernelSpec]
     impls: dict[str, Callable | ImportRef[Callable]]
+    resolved_impls: dict[str, Callable]
 
 
 class KernelRegistry:
@@ -307,7 +312,8 @@ class KernelRegistry:
         self._by_name: dict[str, KernelSpec] = {}
         self._impls: dict[str, Callable | ImportRef[Callable]] = {}
         self._selection_cache: dict[tuple, SelectedKernel] = {}
-        self._resolved_names: set[str] = set()
+        self._resolved_impls: dict[str, Callable] = {}
+        self._revision = 0
         self._resolution = Condition()
         self._resolving: dict[str, int] = {}
         self._waiting_for: dict[int, str] = {}
@@ -348,6 +354,10 @@ class KernelRegistry:
 
     def register(self, spec: KernelSpec, impl: Callable | ImportRef[Callable]) -> None:
         """Register a kernel specification and its implementation."""
+        if not spec.registration_module:
+            # Direct registrations can also be made by a module body.
+            if owner := _module_body_owner(sys._getframe(1)):
+                spec = replace(spec, registration_module=owner, reload_module=owner)
         with self._resolution:
             if records := self._import_records.get():
                 module = sys.modules.get(spec.registration_module)
@@ -376,7 +386,8 @@ class KernelRegistry:
 
             self._by_name[spec.name] = spec
             self._impls[spec.name] = impl
-            self._resolved_names.discard(spec.name)
+            self._revision += 1
+            self._resolved_impls.pop(spec.name, None)
             self._resolved_specs.pop(spec.name, None)
             key = (spec.family, spec.mode)
             self._by_operator[key].append(spec)
@@ -392,6 +403,7 @@ class KernelRegistry:
                 },
                 by_name=dict(self._by_name),
                 impls=dict(self._impls),
+                resolved_impls=dict(self._resolved_impls),
             )
 
     def restore(self, snapshot: RegistrySnapshot) -> None:
@@ -402,18 +414,20 @@ class KernelRegistry:
             )
             self._by_name = dict(snapshot.by_name)
             self._impls = dict(snapshot.impls)
-            self._resolved_names.clear()
+            self._resolved_impls = dict(snapshot.resolved_impls)
+            self._revision += 1
             self._resolved_specs.clear()
             self._selection_cache.clear()
 
     def replace_impls(self, replacements: Mapping[int, Callable]) -> None:
         """Swap each implementation whose ``id`` keys ``replacements`` for its value, dropping cached selections."""
         with self._resolution:
-            for name, impl in list(self._impls.items()):
-                replacement = replacements.get(id(impl))
-                if replacement is not None:
-                    self._impls[name] = replacement
-                    self._resolved_names.discard(name)
+            for implementations in (self._impls, self._resolved_impls):
+                for name, impl in implementations.items():
+                    replacement = replacements.get(id(impl))
+                    if replacement is not None:
+                        implementations[name] = replacement
+            self._revision += 1
             self._selection_cache.clear()
 
     def unregister(self, name: str) -> None:
@@ -426,7 +440,8 @@ class KernelRegistry:
             return
         spec = self._by_name.pop(name)
         self._impls.pop(name, None)
-        self._resolved_names.discard(name)
+        self._resolved_impls.pop(name, None)
+        self._revision += 1
         self._resolved_specs.pop(name, None)
         key = (spec.family, spec.mode)
         self._by_operator[key] = [s for s in self._by_operator[key] if s.name != name]
@@ -468,12 +483,19 @@ class KernelRegistry:
 
     def get_impl(self, name: str) -> Callable | None:
         """Resolve a selected implementation once, before constructing its plan."""
+        return self._get_impl(name, revision=None)
+
+    def _get_impl(self, name: str, *, revision: int | None) -> Callable | None:
         owner = get_ident()
         while True:
             with self._resolution:
+                if revision is not None and revision != self._revision:
+                    return None
+                if name in self._resolved_impls:
+                    return self._resolved_impls[name]
                 impl = self._impls.get(name)
-                if impl is None or name in self._resolved_names:
-                    return impl
+                if impl is None:
+                    return None
                 loading = self._resolving.get(name)
                 if loading is not None:
                     visited = set()
@@ -510,13 +532,47 @@ class KernelRegistry:
                         self._impls.get(name) is impl
                         and self._by_name.get(name) is spec
                     ):
-                        self._impls[name] = resolved
-                        self._resolved_names.add(name)
-                        return resolved
+                        return self._resolved_impls.setdefault(name, resolved)
+            except Exception:
+                with self._resolution:
+                    if (
+                        self._by_name.get(name) is spec
+                        and self._impls.get(name) is impl
+                    ):
+                        raise
+                # A failed constructor for a retired entry cannot reject its replacement.
             finally:
                 with self._resolution:
                     self._resolving.pop(name)
                     self._resolution.notify_all()
+
+    def bind_selection(
+        self, choose: Callable[[], KernelSpec], *, cache_key: tuple | None
+    ) -> tuple[KernelSpec, SelectedKernel]:
+        """Rank and bind at one revision, optionally caching the selected callable.
+
+        Provider imports and constructors can themselves publish registrations.
+        Run them outside the lock and repeat admission if the registry changed.
+        """
+        from tokenspeed_kernel.selection import NoKernelFoundError, SelectedKernel
+
+        while True:
+            revision = self._revision
+            try:
+                spec = choose()
+            except NoKernelFoundError:
+                if revision != self._revision:
+                    continue
+                raise
+            impl = self._get_impl(spec.name, revision=revision)
+            with self._resolution:
+                if revision != self._revision:
+                    continue
+                assert impl is not None
+                selected = SelectedKernel(spec.name, impl)
+                if cache_key is not None:
+                    self.cache_put(cache_key, selected)
+                return spec, selected
 
     def get_for_operator(
         self,
@@ -592,7 +648,9 @@ class KernelRegistry:
         }
 
     def clear_cache(self) -> None:
-        self._selection_cache.clear()
+        with self._resolution:
+            self._revision += 1
+            self._selection_cache.clear()
 
 
 @dataclass(frozen=True)
@@ -612,6 +670,16 @@ class KernelMethod:
         if implementation is None:
             raise ValueError(f"Unknown kernel {self.kernel_name!r}")
         return getattr(implementation, self.method)(*args, **kwargs)
+
+
+def _module_body_owner(frame: FrameType) -> str | None:
+    """Find the module body that executes a declaration or a local registration helper."""
+    namespace = frame.f_globals
+    while frame is not None and frame.f_globals is namespace:
+        if frame.f_code.co_name == "<module>":
+            return namespace["__name__"]
+        frame = frame.f_back
+    return None
 
 
 def register_kernel(
@@ -698,6 +766,7 @@ def register_kernel(
             availability=availability,
             prepare_implementation=prepare_implementation,
             registration_module=registration_module,
+            reload_module=_module_body_owner(sys._getframe(1)),
             traits_factory=traits_factory,
         )
 
