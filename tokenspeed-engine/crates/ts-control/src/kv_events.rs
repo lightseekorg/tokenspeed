@@ -173,6 +173,11 @@ enum WireEvent<'a> {
     },
 }
 
+/// Chain length at which duplicate-hash tracking promotes from linear scan over
+/// `hashes` to a lazily allocated `HashSet<u64>`, avoiding per-chain heap
+/// allocations for standalone and short chains.
+const STORED_CHAIN_SEEN_SET_THRESHOLD: usize = 16;
+
 struct StoredChain<'a> {
     medium: KvEventMedium,
     parent: Option<u64>,
@@ -180,7 +185,30 @@ struct StoredChain<'a> {
     hashes: Vec<u64>,
     token_slices: Vec<&'a [i32]>,
     total_tokens: usize,
-    seen: HashSet<u64>,
+    seen: Option<HashSet<u64>>,
+}
+
+impl<'a> StoredChain<'a> {
+    fn contains_hash(&self, hash: u64) -> bool {
+        if let Some(seen) = &self.seen {
+            return seen.contains(&hash);
+        }
+        self.parent == Some(hash) || self.hashes.contains(&hash)
+    }
+
+    fn record_merged_hashes(&mut self, incoming: &[u64]) {
+        if let Some(seen) = &mut self.seen {
+            seen.extend(incoming.iter().copied());
+        } else if self.hashes.len() >= STORED_CHAIN_SEEN_SET_THRESHOLD {
+            let mut seen =
+                HashSet::with_capacity(self.hashes.len() + usize::from(self.parent.is_some()));
+            if let Some(p) = self.parent {
+                seen.insert(p);
+            }
+            seen.extend(self.hashes.iter().copied());
+            self.seen = Some(seen);
+        }
+    }
 }
 
 fn has_unique_store_hashes(parent: Option<u64>, block_hashes: &[u64]) -> bool {
@@ -283,7 +311,7 @@ fn coalesce_wire_events<'a>(raw: &[KvEvent<'a>], max_blocks: usize) -> Vec<WireE
                         let chain = &chains[chain_idx];
                         chain.block_size == ev.block_size
                             && chain.hashes.len() + ev.block_hashes.len() <= max_blocks
-                            && ev.block_hashes.iter().all(|h| !chain.seen.contains(h))
+                            && ev.block_hashes.iter().all(|&h| !chain.contains_hash(h))
                     })
             } else {
                 None
@@ -294,7 +322,7 @@ fn coalesce_wire_events<'a>(raw: &[KvEvent<'a>], max_blocks: usize) -> Vec<WireE
                 open_tail.remove(&(slot, parent_hash));
                 let chain = &mut chains[chain_idx];
                 chain.hashes.extend_from_slice(ev.block_hashes);
-                chain.seen.extend(ev.block_hashes.iter().copied());
+                chain.record_merged_hashes(ev.block_hashes);
                 chain.token_slices.push(ev.token_ids);
                 chain.total_tokens += ev.token_ids.len();
                 if chain.hashes.len() < max_blocks {
@@ -302,14 +330,6 @@ fn coalesce_wire_events<'a>(raw: &[KvEvent<'a>], max_blocks: usize) -> Vec<WireE
                     open_tail.entry((slot, new_tail)).or_insert(chain_idx);
                 }
             } else {
-                let mut seen = HashSet::new();
-                if coalesceable {
-                    seen.reserve(ev.block_hashes.len() + usize::from(parent.is_some()));
-                    if let Some(p) = parent {
-                        seen.insert(p);
-                    }
-                    seen.extend(ev.block_hashes.iter().copied());
-                }
                 let chain_idx = chains.len();
                 chains.push(StoredChain {
                     medium: ev.medium,
@@ -318,7 +338,7 @@ fn coalesce_wire_events<'a>(raw: &[KvEvent<'a>], max_blocks: usize) -> Vec<WireE
                     hashes: ev.block_hashes.to_vec(),
                     token_slices: vec![ev.token_ids],
                     total_tokens: ev.token_ids.len(),
-                    seen,
+                    seen: None,
                 });
                 if coalesceable && ev.block_hashes.len() < max_blocks {
                     let tail = *ev.block_hashes.last().expect("non-empty store");
@@ -380,17 +400,15 @@ pub fn encode_batch(timestamp: f64, events: &KvEventBatch, dp_rank: i64) -> Vec<
 
 /// Encodes one round's events after per-round coalescing into multi-block
 /// `BlockStored` / `BlockRemoved` wire events. Merged events carry at most
-/// `max_blocks` blocks (clamped to `MAX_KV_EVENT_COALESCE_MAX_BLOCKS`), while
-/// an individual raw `BlockStored` event already exceeding `max_blocks` passes
-/// through unsplit. Passing `max_blocks <= 1` produces the exact raw encoding
-/// of [`encode_batch`].
+/// `max_blocks` blocks, while an individual raw `BlockStored` event already
+/// exceeding `max_blocks` passes through unsplit. Passing `max_blocks <= 1`
+/// produces the exact raw encoding of [`encode_batch`].
 pub fn encode_coalesced_batch(
     timestamp: f64,
     events: &KvEventBatch,
     dp_rank: i64,
     max_blocks: usize,
 ) -> Vec<u8> {
-    let max_blocks = max_blocks.min(MAX_KV_EVENT_COALESCE_MAX_BLOCKS);
     if max_blocks <= 1 || events.len() <= 1 {
         return encode_batch(timestamp, events, dp_rank);
     }

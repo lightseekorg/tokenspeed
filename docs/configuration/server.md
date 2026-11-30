@@ -1643,12 +1643,16 @@ The ZMQ publisher sends three frames: topic bytes, an 8-byte big-endian sequence
 number, and a msgpack payload. The payload is an array-like `KVEventBatch`:
 
 ```python
-[timestamp, [["BlockStored", [block_hash], parent_hash, token_ids, block_size, None, medium]], attn_dp_rank]
-[timestamp, [["BlockRemoved", [block_hash], medium]], attn_dp_rank]
+[timestamp, [["BlockStored", [block_hash, ...], parent_hash, token_ids, block_size, None, medium]], attn_dp_rank]
+[timestamp, [["BlockRemoved", [block_hash, ...], medium]], attn_dp_rank]
 ```
 
 This is vLLM's layout: the `None` is `lora_id`, and `medium` is `None` for
-the GPU cache or `"CPU_PINNED"` for the Host cache.
+the GPU cache, `"CPU_PINNED"` for the Host cache, or `"DISK"` for the Disk
+tier. Each `BlockStored` or `BlockRemoved` event may carry multiple block
+hashes (for `BlockStored`, `block_hashes` forms a linear `parent -> child`
+chain whose first block's parent is `parent_hash`, and `token_ids` is the
+concatenated token list across those blocks).
 
 With attention data parallelism, each attention DP rank publishes on an offset
 port from the configured endpoint.
@@ -1658,9 +1662,10 @@ By default, the publisher coalesces single-round `BlockStored` linear
 multi-block wire events without adding cross-round batching delay, preserving
 phase boundaries and cross-medium parent-first / leaf-first ordering.
 `TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS` sets the maximum blocks per merged
-wire event (default `128`, valid range `0..=1024`; `0` or `1` disables
-coalescing and emits raw single-event payloads). Malformed or out-of-range
-values fail startup.
+wire event (default `128`, valid range `0..=1024`). Subscribers that assume
+one block per event can roll back to byte-identical single-block payloads by
+setting `TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS=1` (or `0`). Malformed or
+out-of-range values fail startup.
 
 ### PD KV transfer metrics
 
