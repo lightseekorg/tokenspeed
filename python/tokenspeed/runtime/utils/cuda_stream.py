@@ -26,12 +26,14 @@ import torch
 def _hip_graph_capture() -> bool:
     """Whether the current stream is capturing a HIP graph.
 
-    HIP launches a graph that has concurrent branches node by node, while a
-    graph without them submits the dispatch packets it captured at
-    instantiation in one go. On MI355X a single side-stream branch in a
-    2000-kernel graph raised its launch from 0.05 ms to 5 ms of host time
-    and its device time by 0.9 us per kernel, far more than any overlap
-    recovers, so a stream fork keeps its branches on the capturing stream.
+    AMD GPUs have no hardware graph scheduler: the HIP runtime replays a graph
+    with concurrent branches by spreading its linear segments over several
+    in-order hardware queues, ordered by completion signals and barrier
+    packets. Every fork and join adds that cross-queue synchronization to each
+    launch, and the runtime folds a graph back onto one queue only when its
+    dependency depth is small, which a fork per layer exceeds. The
+    synchronization costs far more than the branch overlap recovers, so a
+    stream fork keeps its branches on the capturing stream.
     """
     return torch.version.hip is not None and torch.cuda.is_current_stream_capturing()
 

@@ -140,8 +140,9 @@ def test_captured_join_leaves_main_one_dependency(explicit_join):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_captured_branch_stream_follows_platform():
     """A captured branch runs on the auxiliary stream, except on HIP, whose
-    graphs with concurrent branches launch node by node; there it stays on
-    the capturing stream. Either way the captured work replays in order."""
+    graphs with concurrent branches pay cross-queue synchronization on every
+    launch; there it stays on the capturing stream. Either way the captured
+    work replays in order."""
     main, aux = torch.cuda.Stream(), torch.cuda.Stream()
     x = torch.zeros(16, device="cuda")
     y = torch.zeros(16, device="cuda")
