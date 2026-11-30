@@ -42,7 +42,6 @@ from tokenspeed.runtime.sampling.backends.base import (
 )
 from tokenspeed.runtime.sampling.backends.full_base import FullSamplingBackendBase
 from tokenspeed.runtime.sampling.dp_sampling_config import slice_dp_vocab_mask
-from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.sampling_params import _TOP_K_DISABLED
 from tokenspeed.runtime.sampling.utils import gather_token_logprobs
 from tokenspeed.runtime.utils.nvtx import nvtx_range
@@ -385,6 +384,3 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             num_tokens_per_req,
         )
         return predict, accept_length
-
-
-register_backend("ascend_full", AscendFullSamplingBackend)

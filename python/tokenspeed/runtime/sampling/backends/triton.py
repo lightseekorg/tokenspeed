@@ -69,7 +69,6 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackendConfig,
     SpeculativeSamplingPools,
 )
-from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.sampling.sampling_params import _SAMPLING_EPS, _TOP_K_DISABLED
 from tokenspeed.runtime.sampling.tree_verify import accepted_path_rows
@@ -1458,6 +1457,3 @@ class TritonSamplingBackend(SamplingBackend):
                 self._write_logprob_outputs(logits_output, logits, predict)
 
         return predict, accept_length
-
-
-register_backend("triton", TritonSamplingBackend)

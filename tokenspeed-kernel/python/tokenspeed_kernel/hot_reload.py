@@ -438,8 +438,8 @@ def reload_modules(sources: Sequence[ModuleSource]) -> ReloadReport:
         # A registration the edited source no longer makes is not left selectable.
         dropped = [
             name
-            for name, impl in registered.impls.items()
-            if _defining_module(impl) in reloading and registry.get_impl(name) is impl
+            for name, spec in registered.by_name.items()
+            if spec.reload_module in reloading and registry.get_by_name(name) is spec
         ]
         patcher = _Patcher(
             report,

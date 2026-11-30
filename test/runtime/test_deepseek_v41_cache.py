@@ -71,6 +71,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.deepseek_v41 import (
     DeepseekV41Recipe,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import pack
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import cache_recipe
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -134,7 +135,8 @@ def _config(device):
 
 
 def _recipe(device):
-    return DeepseekV41Recipe(
+    return cache_recipe(
+        "deepseek_v41",
         server_args=SimpleNamespace(
             kv_offload_config=None,
             pipeline_parallel_size=1,
@@ -1593,14 +1595,13 @@ def test_recipe_exact_geometry_capacity_and_dispatch():
         <= recipe.cache_budget_bytes
     )
     from tokenspeed.runtime.configs.model_config import AttentionArch
-    from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import _RECIPES
     from tokenspeed.runtime.layers.attention.registry import (
         _create_attn_backend,
         _resolve_attn_side,
         _resolve_cache_family,
     )
 
-    assert _RECIPES["deepseek_v41"] is DeepseekV41Recipe
+    assert isinstance(recipe, DeepseekV41Recipe)
     assert isinstance(
         _create_attn_backend(AttentionArch.MLA, recipe.attn_config),
         DeepseekV41AttentionBackend,

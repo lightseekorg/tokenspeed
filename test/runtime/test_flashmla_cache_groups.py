@@ -52,7 +52,6 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
-from tokenspeed.runtime.layers.attention import registry
 from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
     GroupTableSpec,
     GroupTableStacks,
@@ -85,6 +84,7 @@ def flashmla(monkeypatch):
         },
         "tokenspeed_kernel.ops.attention.mla.cuda": {
             "flash_mla_with_kvcache": kernel,
+            "flash_mla_sparse_fwd": kernel,
             "get_mla_metadata": Mock(side_effect=lambda: (object(), None)),
         },
     }
@@ -100,7 +100,6 @@ def flashmla(monkeypatch):
             vendor.__dict__.update(exports)
             isolated.setitem(sys.modules, name, vendor)
         isolated.setitem(sys.modules, spec.name, module)
-        isolated.setattr(registry, "register_backend", Mock())
         spec.loader.exec_module(module)
     monkeypatch.setattr(module, "get_flashinfer_workspace_size", Mock(return_value=1))
     return module

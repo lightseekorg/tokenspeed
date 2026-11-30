@@ -63,7 +63,6 @@ from tokenspeed.runtime.sampling.backends.triton import (
     _TOP_P_PARALLEL_VERIFY_ATTEMPTS,
     TritonSamplingBackend,
 )
-from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.utils import nan_guard_logits
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -596,6 +595,3 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             )
 
         return predict, accept_length
-
-
-register_backend("triton_full", TritonFullSamplingBackend)

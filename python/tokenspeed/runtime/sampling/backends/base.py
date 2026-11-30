@@ -52,8 +52,8 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ, TreeVerifyBatch
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
+from tokenspeed.runtime.sampling.registry import DEFAULT_RANDOM_SEED
 
-DEFAULT_RANDOM_SEED = 48
 CUDA_GRAPH_VARIANT_DEFAULT = "default"
 SPECULATIVE_ACCEPT_THRESHOLD_SINGLE = 1.0
 SPECULATIVE_ACCEPT_THRESHOLD_ACC = 1.0

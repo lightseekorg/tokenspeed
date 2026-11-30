@@ -1814,6 +1814,9 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
     from test.runtime.conftest import kimi_recipe
 
     from tokenspeed.runtime.layers.attention import registry
+    from tokenspeed.runtime.layers.attention.backends.paged.trtllm_mla import (
+        TRTLLMMLABackend,
+    )
     from tokenspeed.runtime.layers.attention.configs.base import SoftmaxAttnConfig
 
     base = kimi_recipe(tp_size=8).attn_config
@@ -1875,7 +1878,8 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
     )
 
     # This test resolves NVIDIA backend capabilities without constructing them.
-    # Their modules are not registered on AMD hosts.
+    # Declare every NVIDIA choice explicitly: imports do not register backends,
+    # and the platform catalog omits NVIDIA-only choices on AMD hosts.
     class DCPBackend(AttentionBackend):
         supports_mla_dcp = True
 
@@ -1885,6 +1889,11 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
             name,
             ({registry.AttentionArch.MLA}, DCPBackend),
         )
+    monkeypatch.setitem(
+        registry._BACKEND_REGISTRY,
+        "trtllm_mla",
+        ({registry.AttentionArch.MLA}, TRTLLMMLABackend),
+    )
     monkeypatch.setattr(registry, "_create_attn_config", create_config)
     monkeypatch.setattr(registry, "profile_available_cache_memory_bytes", profile)
     expected = (

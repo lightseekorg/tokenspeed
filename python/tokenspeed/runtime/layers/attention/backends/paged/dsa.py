@@ -52,7 +52,6 @@ from tokenspeed_kernel.registry import KernelRegistry, priority_band_name
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_exchange_input,
@@ -113,7 +112,6 @@ from tokenspeed.runtime.layers.attention.prefill_head_exchange import (
     exchange_query_rows_padded,
     return_head_rows,
 )
-from tokenspeed.runtime.layers.attention.registry import register_backend
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
@@ -2889,7 +2887,3 @@ class DSABackend(PagedAttentionBackend):
             output_dtype=torch.bfloat16,
             sink=None,
         )
-
-
-if not current_platform().is_npu:
-    register_backend("dsa", {AttentionArch.DSA}, DSABackend)

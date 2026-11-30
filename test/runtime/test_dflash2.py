@@ -43,9 +43,6 @@ from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
 from tokenspeed.runtime.execution.drafter.dspark import DSpark
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import prepare_draft_extend_metadata
-
-# Imported for its register_backend() side effects on _BACKEND_REGISTRY.
-from tokenspeed.runtime.layers.attention import backends  # noqa: F401
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
     PagedAttentionBackend,
 )
@@ -57,7 +54,10 @@ from tokenspeed.runtime.layers.attention.configs.base import (
     resolve_speculative_num_tokens,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
-from tokenspeed.runtime.layers.attention.registry import _BACKEND_REGISTRY
+from tokenspeed.runtime.layers.attention.registry import (
+    _BACKEND_REGISTRY,
+    _get_backend_cls,
+)
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
@@ -452,8 +452,9 @@ def _sink_validator(*sinks: int, supported: bool, backend: str) -> DFlash:
 def test_only_the_documented_backends_apply_per_layer_sliding_windows() -> None:
     claiming = {
         name
-        for name, (_, backend_cls) in _BACKEND_REGISTRY.items()
-        if backend_cls.supports_layer_sliding_window
+        for name, (archs, _) in _BACKEND_REGISTRY.items()
+        for arch in archs
+        if _get_backend_cls(name, arch).supports_layer_sliding_window
     }
 
     assert claiming == _WINDOW_AWARE_BACKENDS & set(_BACKEND_REGISTRY)
