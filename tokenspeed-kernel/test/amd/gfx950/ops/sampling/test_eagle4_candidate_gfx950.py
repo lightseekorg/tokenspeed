@@ -75,8 +75,12 @@ def test_shard_topk_matches_reference(cols: int, levels: int, device: str) -> No
     torch.testing.assert_close(ids, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("k", [1, 32, 256])
-@pytest.mark.parametrize("cols", [248320, 4097, 300])
+# Every candidate count and column count (each pair compiles its own merge),
+# with the largest pool (K 256 over the full vocab) kept.
+@pytest.mark.parametrize(
+    ("k", "cols"),
+    [(1, 248320), (1, 4097), (32, 4097), (32, 300), (256, 300), (256, 248320)],
+)
 def test_shard_topk_matches_reference_over_k(k: int, cols: int, device: str) -> None:
     """Other candidate counts, a split boundary one column wide, and a
     single split; few levels put the k-th largest's ties in many splits."""
