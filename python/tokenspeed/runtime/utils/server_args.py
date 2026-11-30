@@ -1169,6 +1169,11 @@ class ServerArgs:
             raise ValueError(
                 "--full-vocab-top-k requires full logits on each sampler and no pipeline"
             )
+        if self.enable_dsv41_adaptive_dspark:
+            # Packed adaptive queries do not preserve fixed-width score row order.
+            raise ValueError(
+                "--full-vocab-top-k does not support --enable-dsv41-adaptive-dspark"
+            )
         if (
             self.synthetic_acceptance_length is not None
             or envs.TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN.get()
