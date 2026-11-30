@@ -1105,13 +1105,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         ctx = self._verify_commit_ctx
         if ctx is None:
             return
-        try:
-            self._commit_verified_round(ctx, accepted_length)
-        finally:
-            # Disarm even when the page resolve, a check or a launch raises.
-            self._verify_commit_ctx = None
 
-    def _commit_verified_round(self, ctx: tuple, accepted_length: torch.Tensor) -> None:
         _, draft_token_num, _ = ctx
         bs = accepted_length.shape[0]
         group_ids = list(self._replay_group_ids or self._state_groups())
@@ -1174,6 +1168,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
             conv_state_dtype=conv.dtype,
             recurrent_state_dtype=state.dtype,
         )
+        self._verify_commit_ctx = None
+        return
 
     @override
     def _prefill_scan(
