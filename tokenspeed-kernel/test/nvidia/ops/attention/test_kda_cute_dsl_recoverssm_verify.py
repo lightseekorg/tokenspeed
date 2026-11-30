@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.attention.kda import kda_delta_rule_steps
 from utils import assert_no_cute_compile, is_nvidia
 
 if not is_nvidia():
@@ -293,25 +294,29 @@ def _reference(inputs):
         page = int(inputs["state_indices"][b])
         if page <= 0:
             continue
-        S = inputs["checkpoint_state"][page].double().clone()
-        for t in range(starts[b + 1] - starts[b]):
-            tok = starts[b] + t
-            q = inputs["q"][0, tok].double()
-            k = inputs["k"][0, tok].double()
-            x = inputs["raw_g"][0, tok].double() + inputs["dt_bias"].double()
-            if inputs["lower_bound"] is not None:
-                gate = inputs["lower_bound"] * torch.sigmoid(A[:, None] * x)
-            else:
-                gate = -A[:, None] * torch.nn.functional.softplus(x)
-            beta = torch.sigmoid(inputs["raw_beta"][0, tok].double())
-            k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
-            q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6) * key_dim**-0.5
-            S = S * gate.exp()[:, None, :]
-            value = inputs["v"][0, tok].double()
-            c = (value - (S * k[:, None, :]).sum(-1)) * beta[:, None]
-            S = S + c[:, :, None] * k[:, None, :]
-            out[0, tok] = (S * q[:, None, :]).sum(-1)
-            corrections[(b, t)] = c
+        begin, end = starts[b], starts[b + 1]
+        if begin == end:
+            continue
+        q = inputs["q"][0, begin:end].double()
+        k = inputs["k"][0, begin:end].double()
+        x = inputs["raw_g"][0, begin:end].double() + inputs["dt_bias"].double()
+        if inputs["lower_bound"] is not None:
+            gate = inputs["lower_bound"] * torch.sigmoid(A[:, None] * x)
+        else:
+            gate = -A[:, None] * torch.nn.functional.softplus(x)
+        beta = torch.sigmoid(inputs["raw_beta"][0, begin:end].double())
+        k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
+        q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6) * key_dim**-0.5
+        out[0, begin:end], _, c = kda_delta_rule_steps(
+            q,
+            k,
+            inputs["v"][0, begin:end].double(),
+            gate.exp(),
+            beta,
+            inputs["checkpoint_state"][page].double(),
+        )
+        for t in range(end - begin):
+            corrections[(b, t)] = c[t]
     return out, corrections
 
 

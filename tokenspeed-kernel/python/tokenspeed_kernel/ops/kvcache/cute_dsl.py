@@ -128,7 +128,7 @@ def cute_dsl_zero_host_byte_ranges(backing, ranges, *, device):
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(9, 0), vendors=frozenset({"nvidia"})
     ),
-    signatures=format_signatures("selected", "dense", {torch.int32}),
+    signatures=format_signatures("selected", "dense", {torch.int32, torch.int64}),
     priority=Priority.PERFORMANT,
 )
 def cute_dsl_offload_materialize(
@@ -155,7 +155,9 @@ def cute_dsl_offload_materialize(
 ):
     """Resolve request unions and copy unique misses; preserve selection order.
 
-    History/mapping metadata is int32; scheduler request IDs may be int64.
+    History IDs, write destinations and scratch destinations are int64. Final
+    attention read mappings may be int32 when the bound hot pool fits that ABI.
+    Hash owners, per-request LRU slot indices and counts remain int32.
     Scratch is allocated by the cache storage plan.
     ``entry_dest`` holds canonical destinations; hash arrays are empty for the
     shared-table geometry. Mutates tags/LRU/miss outputs and returns via output.
@@ -317,7 +319,12 @@ def seed_rows(host, device, keys, seeded, rids, history_rows, hot_rows):
     args = (ptrs, cutlass.Int32(rids.numel()), cutlass.Int32(history_rows.shape[1]))
     if rids.numel() and history_rows.shape[1]:
         _launch(
-            ("seed", row_bytes, word, rids.dtype),
+            (
+                "seed",
+                row_bytes,
+                word,
+                *(t.dtype for t in (keys, seeded, rids, history_rows, hot_rows)),
+            ),
             lambda: SeedRows(row_bytes // word),
             args,
             device.device,
@@ -330,7 +337,7 @@ def seed_locations(
 ):
     """Resolve page rows at the backend boundary, returning history/hot pairs."""
     history = torch.empty(
-        (requests.numel(), hot + cyclic), dtype=torch.int32, device=table.device
+        (requests.numel(), hot + cyclic), dtype=torch.int64, device=table.device
     )
     hot_rows = torch.empty_like(history)
     _metadata(

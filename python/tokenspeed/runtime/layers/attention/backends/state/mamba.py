@@ -63,6 +63,7 @@ from tokenspeed_kernel.ops.conv import (
     PREFILL_QKV_CHANNEL_MULTIPLE,
     causal_conv1d_fn,
     causal_conv1d_qkv_fn,
+    causal_conv1d_qkv_l2norm_supported,
     causal_conv1d_update,
 )
 from tokenspeed_kernel.ops.kvcache.triton import (
@@ -2056,6 +2057,7 @@ class MambaAttnBackend(AttentionBackend):
         conv_replay = None
         conv_rows = None
         conv_qkv = None
+        conv_l2norm_head_dim = None
         if is_target_verify:
             draft_token_num = self.speculative_num_draft_tokens
             batch_size = seq_len // draft_token_num
@@ -2167,6 +2169,17 @@ class MambaAttnBackend(AttentionBackend):
                 key_dim // attn_tp_size, value_dim // attn_tp_size
             ):
                 # The convolution writes q, k and v rows directly; no split pass.
+                if self._prefill_scan_normalizes_qk() and (
+                    causal_conv1d_qkv_l2norm_supported(
+                        mixed_qkv_t,
+                        conv_weights,
+                        bias,
+                        conv_states,
+                        l2norm_head_dim=head_k_dim,
+                        prefill_metadata=self.forward_metadata.conv_prefill_metadata,
+                    )
+                ):
+                    conv_l2norm_head_dim = head_k_dim
                 conv_qkv = tuple(
                     rows[:seq_len]
                     for rows in causal_conv1d_qkv_fn(
@@ -2180,6 +2193,7 @@ class MambaAttnBackend(AttentionBackend):
                         query_start_loc=query_start_loc,
                         prefill_metadata=self.forward_metadata.conv_prefill_metadata,
                         key_dim=key_dim // attn_tp_size,
+                        l2norm_head_dim=conv_l2norm_head_dim,
                     )
                 )
                 if extend_seq_lens_cpu is not None:
@@ -2320,6 +2334,7 @@ class MambaAttnBackend(AttentionBackend):
                 seq_len=seq_len,
                 num_real_tokens=num_real_tokens,
                 lower_bound=gate_lower_bound,
+                qk_l2norm=conv_l2norm_head_dim is None,
                 cu_seqlens_cpu=metadata.cu_extend_seq_lens_cpu,
                 state_checkpoints=metadata.scan_state_checkpoints,
             )
@@ -2574,6 +2589,11 @@ class MambaAttnBackend(AttentionBackend):
     def _prefill_supports_strided_qkv(self) -> bool:
         return False
 
+    def _prefill_scan_normalizes_qk(self) -> bool:
+        """Whether the prefill scan L2-normalizes q and k, so the q/k/v
+        convolution may do it in its place."""
+        return True
+
     def _prefill_scan(
         self,
         query: torch.Tensor,
@@ -2594,6 +2614,7 @@ class MambaAttnBackend(AttentionBackend):
         seq_len: int,
         num_real_tokens: int,
         lower_bound: float | None,
+        qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
         state_checkpoints: GdnStateCheckpoints | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2625,6 +2646,9 @@ class MambaAttnBackend(AttentionBackend):
             num_real_tokens: Input extent to retain: live tokens for ordinary
                 metadata, packed storage capacity for capacity metadata.
             lower_bound: KDA decay clamp.
+            qk_l2norm: Whether the scan L2-normalizes q and k; False when the
+                q/k/v convolution already did (``_prefill_scan_normalizes_qk``
+                families only).
             cu_seqlens_cpu: Metadata-built host int64 copy of
                 ``query_start_loc``'s contents (see
                 ``MambaForwardMetadata.cu_extend_seq_lens_cpu``). The KDA
@@ -2655,7 +2679,7 @@ class MambaAttnBackend(AttentionBackend):
             scale=head_k_dim**-0.5,
             initial_state=recurrent_state,
             cu_seqlens=query_start_loc,
-            qk_l2norm=True,
+            qk_l2norm=qk_l2norm,
             output_final_state=True,
             output_h=False,
             state_checkpoints=state_checkpoints,

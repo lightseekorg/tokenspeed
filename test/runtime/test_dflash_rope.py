@@ -29,28 +29,35 @@ import torch
 from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
-from tokenspeed.runtime.models.dflash import DFlashDraftModel, _draft_rope_cache_limit
+from tokenspeed.runtime.models.dflash import (
+    DFlashDraftModel,
+    _draft_rope_cache_positions,
+)
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
+
+_YARN = {"original_max_position_embeddings": 8192, "factor": 128.0}
 
 
 @pytest.mark.parametrize(
     ("scaling", "context", "width", "expected"),
     [
-        ({"rope_type": "deepseek_yarn"}, 512000, 8, 512032),
-        ({"type": "deepseek_yarn"}, 512000, 8, 512032),
+        ({"rope_type": "deepseek_yarn", **_YARN}, 512000, 8, 512032),
+        ({"type": "deepseek_yarn", **_YARN}, 1048576, 8, 1048608),
+        ({"rope_type": "deepseek_yarn", **_YARN, "factor": 120}, 1048576, 8, None),
+        ({"rope_type": "deepseek_yarn", **_YARN}, 1048544, 8, None),
         ({"rope_type": "default", "type": "deepseek_yarn"}, 512000, 8, None),
         (None, 512000, 8, None),
         ({"type": "deepseek_yarn"}, None, 8, None),
         ({"type": "deepseek_yarn"}, 512000, None, None),
     ],
 )
-def test_draft_rope_cache_limit(monkeypatch, scaling, context, width, expected):
+def test_draft_rope_cache_positions(monkeypatch, scaling, context, width, expected):
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     monkeypatch.setitem(global_server_args_dict, "max_model_len", context)
     monkeypatch.setitem(global_server_args_dict, "speculative_num_draft_tokens", width)
-    assert _draft_rope_cache_limit(scaling) == expected
+    assert _draft_rope_cache_positions(scaling) == expected
 
 
 def _draft(layers: int, rope_parameters: dict | None = None) -> DFlashDraftModel:
@@ -80,7 +87,9 @@ def test_layerless_draft_reports_no_rope_table():
     assert model.rope_positions is None
 
 
-@pytest.mark.parametrize(("context", "rows"), [(32, 64), (None, 128)])
+@pytest.mark.parametrize(
+    ("context", "rows"), [(32, 64), (128, 160), (129, 128), (None, 128)]
+)
 def test_draft_reports_its_yarn_table_to_the_executor(
     monkeypatch, caplog, context, rows
 ):

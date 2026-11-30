@@ -131,7 +131,7 @@ class TestAttentionBackendChoices:
         import tokenspeed.runtime.layers.attention.backends  # noqa: F401
 
         for flag in ("--attention-backend", "--drafter-attention-backend"):
-            registry.validate_attention_backend_name("trtllm_mla", flag=flag)
+            registry.validate_attention_backend_name("mla", flag=flag)
             registry.validate_attention_backend_name(
                 registry.HYBRID_LINEAR_ATTN_BACKEND, flag=flag
             )

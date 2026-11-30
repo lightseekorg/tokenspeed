@@ -203,3 +203,33 @@ assert chunks[1]["request_timing"] is None
         py.run(&code, Some(&locals), None).unwrap();
     });
 }
+
+#[test]
+fn engine_metadata_preserves_optional_output_vocabulary_size() {
+    Python::initialize();
+    Python::attach(|py| {
+        for output_vocab_size in [None, Some(131072), Some(131080)] {
+            let ready = ts_wire::EngineCoreReadyResponse {
+                output_vocab_size,
+                ..Default::default()
+            };
+            let info = super::engine_dict(py, 3, &ready).unwrap();
+            assert_eq!(
+                info.get_item("output_vocab_size")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<Option<i64>>()
+                    .unwrap(),
+                output_vocab_size
+            );
+            assert_eq!(
+                info.get_item("index")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<u16>()
+                    .unwrap(),
+                3
+            );
+        }
+    });
+}

@@ -28,6 +28,7 @@ from enum import Enum
 from typing import Any, Callable, Generator
 
 from tokenspeed_kernel.platform import PlatformInfo, current_platform
+from tokenspeed_kernel.plugins import list_plugins
 from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
 from tokenspeed_kernel.signature import FormatSignature
 
@@ -133,55 +134,62 @@ class KernelPlan:
             raise ValueError("A planning trait cannot be both static and variable")
         platform = platform or current_platform()
         registry = KernelRegistry.get()
-        candidates = registry.get_for_operator(
-            family,
-            mode,
-            features=features,
-            platform=platform,
-            format_signature=signature,
-            solution=solution,
-            ignore_layout=ignore_layout,
-        )
-        candidates = [
-            spec
-            for spec in candidates
-            if not any(
-                variable in spec.traits
-                or any(
-                    f"{variable}{suffix}" in spec.traits
-                    for suffix, _ in _BOUND_SUFFIXES
-                )
-                for variable in variable_traits
+
+        def choose() -> KernelSpec:
+            candidates = registry.get_for_operator(
+                family,
+                mode,
+                features=features,
+                platform=platform,
+                format_signature=signature,
+                solution=solution,
+                ignore_layout=ignore_layout,
             )
-        ]
-        candidates = [
-            spec
-            for spec in _filter_by_traits(candidates, static_traits)
-            if declared_traits <= spec.traits.keys()
-        ]
-        override = resolve_kernel_override(family, mode, None)
-        if override is not None:
             candidates = [
-                spec for spec in candidates if override in (spec.name, spec.solution)
+                spec
+                for spec in candidates
+                if not any(
+                    variable in spec.traits
+                    or any(
+                        f"{variable}{suffix}" in spec.traits
+                        for suffix, _ in _BOUND_SUFFIXES
+                    )
+                    for variable in variable_traits
+                )
             ]
-        if not candidates:
-            raise NoKernelFoundError(
-                f"No initialization-time kernel for {family}.{mode} with features "
-                f"{sorted(features)}, static traits {static_traits} and unrestricted "
-                f"variable traits {sorted(variable_traits)} on {platform.device_name}"
+            candidates = [
+                spec
+                for spec in _filter_by_traits(candidates, static_traits)
+                if declared_traits <= spec.traits.keys()
+            ]
+            override = resolve_kernel_override(family, mode, None)
+            if override is not None:
+                candidates = [
+                    spec
+                    for spec in candidates
+                    if override in (spec.name, spec.solution)
+                ]
+            if not candidates:
+                raise NoKernelFoundError(
+                    f"No initialization-time kernel for {family}.{mode} with features "
+                    f"{sorted(features)}, static traits {static_traits} and unrestricted "
+                    f"variable traits {sorted(variable_traits)} on {platform.device_name}"
+                )
+            scored = _rank(
+                sorted(candidates, key=lambda spec: spec.name), platform, static_traits
             )
-        scored = _rank(
-            sorted(candidates, key=lambda spec: spec.name), platform, static_traits
-        )
-        winner = scored[0][0]
-        _log_selection(family, mode, signature, winner, scored, platform)
+            winner = scored[0][0]
+            _log_selection(family, mode, signature, winner, scored, platform)
+            return winner
+
+        winner, kernel = registry.bind_selection(choose, cache_key=None)
         return cls(
             family,
             mode,
             signature,
             tuple(static_traits.items()),
             winner,
-            SelectedKernel(winner.name, registry.get_impl(winner.name)),
+            kernel,
         )
 
     def validate(
@@ -612,28 +620,33 @@ def _resolve_override(
     kernel without it would fail inside the leaf, not at selection. A kernel
     lacking one is refused here with the feature named.
     """
-    spec = registry.get_by_name(override)
-    if spec is None:
-        candidates = registry.get_for_operator(family, mode, solution=override)
-        if not candidates:
-            raise NoKernelFoundError(
-                f"Override '{override}' not found for {family}.{mode} "
-                f"({format_signature})"
+
+    def choose() -> KernelSpec:
+        spec = registry.get_by_name(override)
+        if spec is None:
+            candidates = registry.get_for_operator(family, mode, solution=override)
+            if not candidates:
+                raise NoKernelFoundError(
+                    f"Override '{override}' not found for {family}.{mode} "
+                    f"({format_signature})"
+                )
+            # The solution's highest-priority kernel declaring every required
+            # feature; without one, its first kernel names the refusal below.
+            spec = next(
+                (s for s in candidates if features is None or features <= s.features),
+                candidates[0],
             )
-        # The solution's highest-priority kernel declaring every required
-        # feature; without one, its first kernel names the refusal below.
-        spec = next(
-            (s for s in candidates if features is None or features <= s.features),
-            candidates[0],
-        )
-    if features is not None and not features <= spec.features:
-        missing = sorted(features - spec.features)
-        raise NoKernelFoundError(
-            f"Override '{override}' resolves to {spec.name!r} for {family}.{mode} "
-            f"({format_signature}), which does not declare the required "
-            f"feature(s) {missing}"
-        )
-    return SelectedKernel(name=spec.name, impl=registry.get_impl(spec.name))
+        if features is not None and not features <= spec.features:
+            missing = sorted(features - spec.features)
+            raise NoKernelFoundError(
+                f"Override '{override}' resolves to {spec.name!r} for {family}.{mode} "
+                f"({format_signature}), which does not declare the required "
+                f"feature(s) {missing}"
+            )
+        return spec
+
+    _, kernel = registry.bind_selection(choose, cache_key=None)
+    return kernel
 
 
 def _log_selection(
@@ -708,6 +721,36 @@ def _override_origin(family: str, mode: str) -> str:
     return "explicit override= argument"
 
 
+def _log_plugin_selection_tie(
+    scored: list[tuple[KernelSpec, ScoreBreakdown]],
+    signature: FormatSignature,
+    platform: PlatformInfo,
+    traits: dict[str, Any] | None,
+) -> None:
+    winner, score = scored[0]
+    tied = [spec for spec, other in scored if other.sort_key() == score.sort_key()]
+    if len(tied) < 2:
+        return
+    plugins = {
+        name: f"{plugin.name} ({plugin.package})"
+        for plugin in list_plugins()
+        for name in plugin.kernel_names
+    }
+    if not any(spec.name in plugins for spec in tied):
+        return
+    candidates = ", ".join(
+        f"'{spec.name}' (plugin={plugins.get(spec.name, 'none')}, "
+        f"module={spec.registration_module or 'unknown'})"
+        for spec in tied
+    )
+    logger.warning(
+        f"Kernel selection tie for {winner.family}.{winner.mode} ({signature}) "
+        f"on {platform.device_name} ({platform.vendor} {platform.arch}) "
+        f"with traits {traits}: {candidates} have equal "
+        f"score ({score}). Selected '{winner.name}' by registration order."
+    )
+
+
 def select_kernel(
     family: str,
     mode: str,
@@ -749,6 +792,10 @@ def select_kernel(
     Under ``TOKENSPEED_KERNEL_VERBOSE`` a ranked selection is logged on each
     cache miss and an override selection once per (family, mode, kernel) per
     process.
+
+    Heuristic selection warns on a cache miss when multiple top candidates
+    have equal scores and include a discovered plugin kernel. The existing
+    registration-order winner is preserved.
     """
     platform = platform or current_platform()
 
@@ -780,55 +827,62 @@ def select_kernel(
         )
         return selected
 
-    # Get candidates (same filtering for both strategies)
-    candidates = registry.get_for_operator(
-        family,
-        mode,
-        features=features,
-        platform=platform,
-        format_signature=format_signature,
-        solution=solution,
-        ignore_layout=ignore_layout,
-    )
+    strategy: SelectionStrategy
+    scored: list[tuple[KernelSpec, ScoreBreakdown]]
 
-    solution_clause = f" with solution {solution!r}" if solution else ""
-    if not candidates:
-        raise NoKernelFoundError(
-            f"No kernel found for {family}.{mode} ({format_signature})"
-            f"{solution_clause} on {platform.device_name}"
-        )
-
-    if traits:
-        candidates = _filter_by_traits(candidates, traits)
-
-    if not candidates:
-        raise NoKernelFoundError(
-            f"No kernel found for {family}.{mode} ({format_signature})"
-            f"{solution_clause} with traits {traits} on {platform.device_name}"
-        )
-
-    # Strategy dispatch
-    strategy = _policy.get_strategy(family, mode)
-
-    if strategy == SelectionStrategy.AUTOTUNE:
-        winner, scored = _autotune_select(
-            candidates,
+    def choose() -> KernelSpec:
+        nonlocal strategy, scored
+        # Get candidates (same filtering for both strategies)
+        candidates = registry.get_for_operator(
             family,
             mode,
-            format_signature,
-            platform,
-            traits,
-            _policy.autotune_params,
+            features=features,
+            platform=platform,
+            format_signature=format_signature,
+            solution=solution,
+            ignore_layout=ignore_layout,
         )
-    else:
-        scored = _rank(candidates, platform, traits)
-        winner = scored[0][0]
 
+        solution_clause = f" with solution {solution!r}" if solution else ""
+        if not candidates:
+            raise NoKernelFoundError(
+                f"No kernel found for {family}.{mode} ({format_signature})"
+                f"{solution_clause} on {platform.device_name}"
+            )
+
+        if traits:
+            candidates = _filter_by_traits(candidates, traits)
+
+        if not candidates:
+            raise NoKernelFoundError(
+                f"No kernel found for {family}.{mode} ({format_signature})"
+                f"{solution_clause} with traits {traits} on {platform.device_name}"
+            )
+
+        # Strategy dispatch
+        strategy = _policy.get_strategy(family, mode)
+
+        if strategy == SelectionStrategy.AUTOTUNE:
+            winner, scored = _autotune_select(
+                candidates,
+                family,
+                mode,
+                format_signature,
+                platform,
+                traits,
+                _policy.autotune_params,
+            )
+        else:
+            scored = _rank(candidates, platform, traits)
+            winner = scored[0][0]
+
+        return winner
+
+    # Binding can import new declarations and retry. Report the final ranking.
+    winner, result = registry.bind_selection(choose, cache_key=cache_key)
+    if strategy == SelectionStrategy.HEURISTIC:
+        _log_plugin_selection_tie(scored, format_signature, platform, traits)
     _log_selection(family, mode, format_signature, winner, scored, platform)
-
-    impl = registry.get_impl(winner.name)
-    result = SelectedKernel(name=winner.name, impl=impl)
-    registry.cache_put(cache_key, result)
     return result
 
 
@@ -971,6 +1025,7 @@ def explain_selection(
             marker = "  [SELECTED]" if i == 0 else ""
         lines.append(f"  {i + 1}. {spec.name}{marker}")
         lines.append(f"     {breakdown}")
+        lines.append(f"     registration: {spec.registration_module or 'unknown'}")
 
     if override_error:
         lines.append("")

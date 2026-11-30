@@ -34,10 +34,22 @@ import math
 import re
 import types
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Literal, Union, get_args, get_origin, get_type_hints
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+    TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.utils.server_args import ServerArgs
+
+
+_ConfigT = TypeVar("_ConfigT")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -196,7 +208,9 @@ def validate_extra_server_args(server_args: ServerArgs) -> None:
             schema.validate(server_args)
 
 
-def get_extra_server_args(server_args: ServerArgs, namespace: str, config_type: type):
+def get_extra_server_args(
+    server_args: ServerArgs, namespace: str, config_type: type[_ConfigT]
+) -> _ConfigT:
     """Return one immutable configuration per resolved launch and plugin.
 
     Numerical resolvers can inspect provisional values before ServerArgs finishes
@@ -227,7 +241,7 @@ def get_extra_server_args(server_args: ServerArgs, namespace: str, config_type: 
             raise ValueError(
                 f"Extra server arguments {namespace!r} changed after publication; create a new ServerArgs"
             )
-        return options
+        return cast(_ConfigT, options)
     options = config_type(**values)
     server_args._extra_server_args_cache[namespace] = (config_type, values, options)
     return options

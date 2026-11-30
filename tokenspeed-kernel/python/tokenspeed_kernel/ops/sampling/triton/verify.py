@@ -32,6 +32,7 @@ from tokenspeed_kernel.platform import pdl_enabled
 
 
 @triton.jit(
+    do_not_specialize_on_alignment=["candidates_ptr"],
     do_not_specialize=[
         "predicts_stride",
         "accept_index_row_stride",

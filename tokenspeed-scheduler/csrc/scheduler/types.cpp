@@ -95,6 +95,19 @@ void SchedulerConfig::Validate() const {
         throw std::invalid_argument("Scheduler: gds requires a cacheable State group");
     }
     ValidateCapacityInputs();
+    if (prefill_scheduling_policy) {
+        if (enable_short_prefill_first) {
+            throw std::invalid_argument(
+                "Scheduler: prefill_scheduling_policy conflicts with enable_short_prefill_first");
+        }
+        switch (*prefill_scheduling_policy) {
+            case PrefillSchedulingPolicyKind::kFifo:
+            case PrefillSchedulingPolicyKind::kShortPrefillFirst:
+                break;
+            default:
+                throw std::invalid_argument("Scheduler: prefill_scheduling_policy must be fifo or short-prefill-first");
+        }
+    }
     if (max_kv_page_num < 0) {
         throw std::invalid_argument("Scheduler: max_kv_page_num must be >= 0");
     }
