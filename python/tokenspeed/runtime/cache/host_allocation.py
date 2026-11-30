@@ -101,7 +101,8 @@ def _host_register_lock():
         info = os.fstat(directory_fd)
         if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
             raise PermissionError(
-                f"Host registration lock directory must be owned by UID {uid} with mode 0700: {directory}"
+                f"Host registration lock directory must be owned by UID {uid} with mode 0700: {directory}. "
+                "Check the process umask: it must preserve owner read, write, and search permissions."
             )
         fd = os.open(
             "tokenspeed-host-register.lock",
@@ -120,7 +121,8 @@ def _host_register_lock():
             or info.st_nlink != 1
         ):
             raise PermissionError(
-                "Host registration lock must be a private, singly linked regular file owned by the current user"
+                "Host registration lock must be a private, singly linked regular file owned by the current user. "
+                "Check the process umask: it must preserve owner read and write permissions."
             )
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield

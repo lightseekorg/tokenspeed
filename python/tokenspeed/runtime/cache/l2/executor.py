@@ -49,6 +49,7 @@ so under KVP each rank copies exactly the blocks it owns.
 
 from __future__ import annotations
 
+import math
 import mmap
 import os
 import threading
@@ -462,6 +463,19 @@ class HostCacheExecutor:
                     "--retraction-snapshot-ratio rather than "
                     "--retraction-snapshot-host-gb"
                 )
+        if chunked_registration:
+            unit = math.lcm(host_lcm_block_bytes, mmap.PAGESIZE)
+            effective_chunk_bytes = host_register_chunk_bytes // unit * unit
+            # PP stages can need different units. All ranks must reject a
+            # too-small limit before any peer allocates or joins later collectives.
+            if _min_over_ranks(effective_chunk_bytes, world_cpu_group) == 0:
+                raise ValueError(
+                    "Host registration chunk must fit a page-aligned group of "
+                    "LCM blocks on every rank: "
+                    f"limit={host_register_chunk_bytes} bytes, "
+                    f"this rank requires at least {unit} bytes"
+                )
+            host_register_chunk_bytes = effective_chunk_bytes
         validate_host_group_packing(
             self.host_group_packing,
             cpu_group=world_cpu_group,

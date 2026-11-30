@@ -296,7 +296,9 @@ continue to use PyTorch. These buffers are owned and used by one worker's
 CUDA device; they must not be submitted to another device.
 
 Registration chunks are rounded down to multiples of both the Host LCM block
-and the OS page size; the requested limit must fit at least one such unit.
+and the OS page size; the requested limit must fit at least one such unit on every rank. Ranks
+collectively reject an insufficient limit before allocating Host storage,
+including when pipeline stages have different Host LCM block sizes.
 CUDA DMA may not span separate registrations. Keeping each LCM block within
 one registration preserves the existing per-field DMA and mapped-host kernel
 transfer paths without splitting their cache geometry.

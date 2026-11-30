@@ -641,6 +641,8 @@ user with mode `0700`; without `XDG_RUNTIME_DIR`, TokenSpeed creates
 `/tmp/tokenspeed-host-register-<uid>`. Lock files use mode `0600`. Symlinks,
 hard-linked files, and unsafe ownership or permissions are rejected. The
 lock file remains in place after release so workers keep using one inode.
+Use an umask that preserves owner access, such as `0077`. Permission validation
+errors also identify the process umask as a possible cause.
 
 This path bypasses the PyTorch pinned allocator, including its registration
 thread setting and power-of-two reservation buckets. It pins the L2 payload
