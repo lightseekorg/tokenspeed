@@ -84,6 +84,9 @@ from tokenspeed.runtime.layers.linear import (
     ReplicatedLinear,
 )
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
+from tokenspeed.runtime.layers.quantization.mxfp4 import (
+    preprocess_mxfp4_checkpoint_weights,
+)
 from tokenspeed.runtime.layers.quantization.utils import block_dequant
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.layers.utils import get_layer_id
@@ -2359,6 +2362,11 @@ class GlmMoeDsaForCausalLM(DeepseekV3ForCausalLM):
         super().end_weight_update()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # Quark MXFP4 checkpoints name block-FP8 weight scales
+        # ``weight_scale``; the loaders below read ``weight_scale_inv``.
+        weights = preprocess_mxfp4_checkpoint_weights(
+            weights, self.quant_config, dequantize_mxfp4_module=lambda module: False
+        )
         params_dict = dict(self.named_parameters())
         modules_dict = dict(self.named_modules())
         pending_fp8_wk = self._pending_fp8_wk

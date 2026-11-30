@@ -951,6 +951,12 @@ ts serve zai-org/GLM-5.3 \
   --speculative-num-steps 3
 ```
 
+On AMD MI350X/MI355X (gfx950), the
+[AMD Quark MXFP4](https://huggingface.co/amd/GLM-5.3-Quark-MXFP4-AttnFP8)
+checkpoint stores the MLPs and experts in MXFP4 and the attention projections
+in block FP8. Serve it with `--quantization mxfp4` and `--ep-size 1`, without
+`--enable-expert-parallel` and `--moe-backend flashinfer_trtllm`.
+
 ## GLM 5.3 Flash
 
 GLM-5.3-Flash automatically configures its KDA/DSA backends and supports MTP from
@@ -1012,6 +1018,10 @@ ts serve \
 
 `--max-total-tokens 1048576` holds sixteen concurrent 50K-token requests in the
 KV cache on four GPUs; a 524288-token budget queues some of them.
+
+The [AMD Quark MXFP4](https://huggingface.co/amd/GLM-5.3-Flash-Quark-MXFP4)
+checkpoint mixes MXFP4 and block-FP8 layers. Add `--quantization mxfp4`; its
+MXFP4 routed experts run the clamped SwiGLU on the gfx950 Gluon kernel.
 
 ## Qwen3 dense / Qwen3 30B-A3B
 

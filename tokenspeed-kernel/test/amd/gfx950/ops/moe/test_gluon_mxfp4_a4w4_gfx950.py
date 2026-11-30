@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+import torch.nn.functional as F
 from tokenspeed_kernel.numerics.torch.activation import eager_silu_and_mul
 from tokenspeed_kernel.numerics.torch.moe import torch_moe_experts
 from tokenspeed_kernel.numerics.torch.quantization import (
@@ -115,16 +116,32 @@ def _routes(m: int, seed: int = 1, hidden: int = HIDDEN):
     return x, weights, ids.indices.to(torch.int32)
 
 
-def _torch_reference(x, w, topk_weights, topk_ids):
+def _clamped_silu_and_mul(gate_up: torch.Tensor, limit: float) -> torch.Tensor:
+    """Clamped SwiGLU on BF16 gate/up; silu(gate) and the product round to BF16."""
+    gate, up = gate_up.bfloat16().chunk(2, dim=-1)
+    return F.silu(gate.clamp(max=limit)) * up.clamp(-limit, limit)
+
+
+def _torch_reference(x, w, topk_weights, topk_ids, swiglu_limit: float = 0.0):
     """FP32-GEMM reference of the dynamic MXFP4 SiLU MoE semantics."""
+    if swiglu_limit > 0.0:
+
+        def activation(gate_up):
+            return _clamped_silu_and_mul(gate_up, swiglu_limit)
+
+    else:
+
+        def activation(gate_up):
+            # Gate, up and silu(gate) each round to BF16.
+            return eager_silu_and_mul(gate_up.bfloat16())
+
     return torch_moe_experts(
         x,
         dequantize_mxfp4(w.w13_weight, w.w13_weight_scale),
         dequantize_mxfp4(w.w2_weight, w.w2_weight_scale),
         topk_ids,
         topk_weights,
-        # Gate, up and silu(gate) each round to BF16.
-        activation=lambda gate_up: eager_silu_and_mul(gate_up.bfloat16()),
+        activation=activation,
         w13_bias=None,
         w2_bias=None,
         quantize_input=fake_quantize_mxfp4_even,
@@ -160,6 +177,82 @@ def test_matches_reference(m: int) -> None:
     ).float()
     torch.testing.assert_close(actual, portable, atol=3e-2, rtol=2e-2)
     assert (actual == portable).float().mean().item() > 0.99
+
+
+class _SwigluArg:
+    """The clamp attributes the registered kernel reads from the layer."""
+
+    def __init__(self, limit: float) -> None:
+        self.alpha = 1.0
+        self.limit = limit
+
+
+def _clamped_plan() -> dict:
+    return moe_plan(
+        "mxfp4",
+        input_dtype=torch.bfloat16,
+        activation="swiglu",
+        routing_mode="precomputed_topk",
+        ispp=INTER,
+        internal_activation_dtype="mxfp4",
+        solution=None,
+        hidden=HIDDEN,
+        swiglu_form="standard",
+        activation_clamped=True,
+        expert_id_repeats=False,
+        fast_math=False,
+        combine_order="rank",
+        features=frozenset(),
+    )
+
+
+# The random experts give gate/up values of a few units: 1.0 clamps most
+# routes, 4.0 only the tails. Up to 819 rows run the decode stages, 1100 the
+# block stages; each applies the clamp.
+@pytest.mark.parametrize("limit", [1.0, 4.0])
+@pytest.mark.parametrize("m", [1, 64, 300, 1100])
+def test_clamped_swiglu_matches_reference(m: int, limit: float) -> None:
+    w = _weights()
+    reference_w = _weights()
+    w.swiglu_arg = _SwigluArg(limit)
+    plan = _clamped_plan()
+    assert plan["apply_kernel_name"] == "gluon_mxfp4_a4w4_moe_apply_gfx950"
+    moe_process_weights(plan, w)
+    x, topk_weights, topk_ids = _routes(m)
+
+    actual = moe_apply(
+        plan, x, w, None, topk_weights=topk_weights, topk_ids=topk_ids
+    ).float()
+    expected = _torch_reference(x, reference_w, topk_weights, topk_ids, limit)
+    torch.testing.assert_close(actual, expected, atol=3e-2, rtol=2e-2)
+    # The clamp changes this output: the unclamped reference is far off.
+    unclamped = _torch_reference(x, reference_w, topk_weights, topk_ids)
+    assert (actual - unclamped).abs().max() > 10 * (actual - expected).abs().max()
+
+
+# 64 rows run the decode stages, 1100 the block stages.
+@pytest.mark.parametrize("m", [64, 1100])
+def test_swiglu_clamp_above_every_value_changes_nothing(m: int) -> None:
+    w = _weights()
+    moe_process_weights(_plan(None), w)
+    x, topk_weights, topk_ids = _routes(m)
+
+    def run(swiglu_limit: float) -> torch.Tensor:
+        return mxfp4_gemm.launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
+            x,
+            w.w13_weight,
+            w.w13_weight_scale,
+            w.w2_weight,
+            w.w2_weight_scale,
+            topk_weights,
+            topk_ids,
+            True,
+            swiglu_limit=swiglu_limit,
+        )
+
+    torch.testing.assert_close(run(1e30), run(0.0), atol=0, rtol=0)
+    with pytest.raises(ValueError, match="non-negative"):
+        run(-1.0)
 
 
 def _skewed_routes(m: int, hot: int, seed: int, hidden: int = HIDDEN):
@@ -206,6 +299,7 @@ def test_decode_stages_match_the_block_stages(m: int, hot: int, monkeypatch) -> 
             topk_weights,
             topk_ids,
             True,
+            swiglu_limit=0.0,
         )
 
     decode = run()
@@ -236,6 +330,7 @@ def test_decode_stages_at_qwen38_widths(m: int, monkeypatch) -> None:
             topk_weights,
             topk_ids,
             True,
+            swiglu_limit=0.0,
         )
 
     decode = run()
@@ -288,6 +383,7 @@ def test_block_heights_match(
             topk_weights,
             topk_ids,
             False,
+            swiglu_limit=0.0,
         )[0]
 
     decode = run(32)
@@ -318,10 +414,14 @@ def test_deferred_routes_finalize_like_the_kernel(m: int) -> None:
     gate_weight = torch.randn(HIDDEN, device="cuda", generator=g).bfloat16() / 32
     shared = torch.randn(m, HIDDEN, device="cuda", generator=g).bfloat16()
 
-    expected = mxfp4_gemm.launch_gluon_mxfp4_a4w4_moe_apply_gfx950(*args, True)
+    expected = mxfp4_gemm.launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
+        *args, True, swiglu_limit=0.0
+    )
     fused_gate_sigmoid_mul_add(x, gate_weight, shared, expected)
     route_out, route_weights, row_map = (
-        mxfp4_gemm.launch_gluon_mxfp4_a4w4_moe_apply_gfx950(*args, False)
+        mxfp4_gemm.launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
+            *args, False, swiglu_limit=0.0
+        )
     )
     assert row_map is None
     torch.testing.assert_close(
@@ -352,6 +452,7 @@ def test_tokens_without_local_experts_are_zero() -> None:
         topk_weights,
         topk_ids,
         True,
+        swiglu_limit=0.0,
     )
     assert actual[[1, 4]].abs().max().item() == 0
     assert actual[[0, 2, 3, 5]].abs().min(dim=1).values.max().item() > 0
@@ -388,6 +489,7 @@ def test_out_of_range_expert_contributes_zero() -> None:
         topk_weights,
         dropped,
         True,
+        swiglu_limit=0.0,
     )
     kept_weights = topk_weights.clone()
     kept_weights[:, -1] = 0
@@ -400,6 +502,7 @@ def test_out_of_range_expert_contributes_zero() -> None:
         kept_weights,
         topk_ids,
         True,
+        swiglu_limit=0.0,
     )
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
@@ -434,7 +537,9 @@ def test_n16_bank_loader_round_trips_half_chunk_rows() -> None:
         torch.testing.assert_close(seen["read"], linear[name][2], atol=0, rtol=0)
 
 
-def test_batch_sizes_do_not_recompile() -> None:
+# The clamp limit is a model constant: one specialization per limit.
+@pytest.mark.parametrize("swiglu_limit", [0.0, 10.0])
+def test_batch_sizes_do_not_recompile(swiglu_limit: float) -> None:
     w = _weights()
     moe_process_weights(_plan(None), w)
     kernels = (
@@ -457,6 +562,7 @@ def test_batch_sizes_do_not_recompile() -> None:
             topk_weights,
             topk_ids,
             True,
+            swiglu_limit=swiglu_limit,
         )
 
     # The decode stages take every route count as a runtime argument; only
@@ -486,6 +592,7 @@ def test_cuda_graph_replay_matches_eager() -> None:
             topk_weights,
             topk_ids,
             True,
+            swiglu_limit=0.0,
         )
 
     run()
