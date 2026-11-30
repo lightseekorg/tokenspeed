@@ -1053,6 +1053,8 @@ class TestWeakRefTensor:
 
         if without_extension:
             monkeypatch.setattr(weak_ref, "_load", lambda: None)
+        elif weak_ref._load() is None:
+            pytest.skip("weak_ref extension unavailable")
         x = torch.arange(12, device="cuda", dtype=torch.float32).view(3, 4)[:, 1:]
         w = weak_ref_tensor(x)
         owner = StorageWeakRef(x.untyped_storage())
