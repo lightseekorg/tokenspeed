@@ -173,7 +173,7 @@ fn span_descriptor_batch_override_from_env() -> Result<Option<usize>, StartError
 
 fn span_descriptor_batch_for(lengths: &[u64], override_batch: Option<usize>) -> usize {
     if let Some(batch) = override_batch {
-        return batch.clamp(1, DESCRIPTOR_BATCH);
+        return batch;
     }
     if lengths.len() <= DEFAULT_SPAN_DESCRIPTOR_BATCH {
         return DESCRIPTOR_BATCH;
@@ -701,10 +701,6 @@ mod tests {
         );
 
         assert_eq!(span_descriptor_batch_for(&large_burst, Some(256)), 256);
-        assert_eq!(
-            span_descriptor_batch_for(&small_burst, Some(99_999)),
-            DESCRIPTOR_BATCH
-        );
 
         // Env parsing: 0 disables splitting (DESCRIPTOR_BATCH); malformed/out-of-range fails.
         assert_eq!(

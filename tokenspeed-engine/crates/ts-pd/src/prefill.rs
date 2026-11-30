@@ -504,6 +504,12 @@ const DEFAULT_INCAST_PACE_GBYTES_PER_SEC: f64 = 6.0;
 const DEFAULT_INCAST_MIN_STAGGER_US: u64 = 2_000;
 const MAX_INCAST_PER_RANK_US: u64 = 50_000;
 const INCAST_SLEEP_SLICE: Duration = Duration::from_millis(5);
+/// Minimum transfer payload size (256 KiB) below which a transfer with few
+/// spans skips incast pacing so tiny prompts/metadata incur zero stagger.
+const INCAST_MIN_BYTES: u64 = 262_144;
+/// Minimum `Copy::Spans` descriptor count at or above which sub-page span
+/// bursts still engage pacing even when total payload bytes are small.
+const INCAST_MIN_SPANS: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
 struct IncastConfig {
@@ -588,9 +594,15 @@ impl IncastConfig {
     }
 }
 
-/// Bandwidth-aware per-rank stagger for many-to-one (`src_tp > dst_tp`, e.g.
-/// `P(TP8) -> D(TP1)`) RoCE full-KV RDMA WRITEs to eliminate switch incast drops
-/// and multi-second QP retry timeouts.
+/// Bandwidth-aware per-rank stagger for multi-sender (`sender_count > 1`, e.g.
+/// sharded/head-partitioned `P(TP8) -> D(TP1)` or multi-stage PP) RoCE full-KV
+/// RDMA WRITEs to eliminate switch incast drops and multi-second QP retry
+/// timeouts.
+///
+/// `sender_index` and `sender_count` come from the planner's actual concurrent
+/// sender set across TP and PP stages for the destination Decode rank, so
+/// single-sender routes (including replicated-KV models with `shard_count == 1`)
+/// have `sender_count <= 1` and incur zero stagger.
 ///
 /// Applied once per room in `transfer_full` (skipped on `transfer_layerwise`,
 /// where producer-step pacing already spreads writes across intervals).
@@ -599,9 +611,8 @@ impl IncastConfig {
 /// (in GB/s = 1e9 bytes/s).
 fn compute_pd_incast_stagger<'a>(
     room: u64,
-    tp_rank: i64,
-    src_tp: i64,
-    dst_tp: i64,
+    sender_index: usize,
+    sender_count: usize,
     copies: impl IntoIterator<Item = &'a Copy>,
     is_roce: bool,
     cfg: IncastConfig,
@@ -616,18 +627,11 @@ fn compute_pd_incast_stagger<'a>(
             }
         }
     };
-    if !pace_gbytes_per_sec.is_finite()
-        || pace_gbytes_per_sec <= 0.0
-        || dst_tp <= 0
-        || src_tp <= dst_tp
-    {
+    if !pace_gbytes_per_sec.is_finite() || pace_gbytes_per_sec <= 0.0 || sender_count <= 1 {
         return Duration::ZERO;
     }
-    let fanin = src_tp / dst_tp;
-    if fanin <= 1 {
-        return Duration::ZERO;
-    }
-    let slot = (tp_rank.rem_euclid(fanin) as u64).wrapping_add(room) % (fanin as u64);
+    let fanin = sender_count as u64;
+    let slot = (sender_index as u64).wrapping_add(room) % fanin;
     if slot == 0 {
         return Duration::ZERO;
     }
@@ -639,7 +643,7 @@ fn compute_pd_incast_stagger<'a>(
             total_spans = total_spans.saturating_add(lengths.len());
         }
     }
-    if total_bytes < 262_144 && total_spans < 256 {
+    if total_bytes < INCAST_MIN_BYTES && total_spans < INCAST_MIN_SPANS {
         return Duration::ZERO;
     }
     // bytes / (GB/s * 1e3) == microseconds at `pace_gbytes_per_sec` GB/s (1e9 bytes/s).
@@ -1338,14 +1342,16 @@ impl Shared {
         room: u64,
         prepared: &[(Registration, Vec<Copy>)],
     ) -> Result<(), String> {
-        let Some((first, _)) = prepared.first() else {
+        let Some((target, _)) = prepared
+            .iter()
+            .max_by_key(|(reg, _)| (reg.planned.sender_count, reg.decode_tp_rank))
+        else {
             return Ok(());
         };
         let stagger = compute_pd_incast_stagger(
             room,
-            self.layout.tp_rank,
-            self.layout.tp_size,
-            first.decode_tp_size,
+            target.planned.sender_index,
+            target.planned.sender_count,
             prepared.iter().flat_map(|(_, copies)| copies.iter()),
             self.transport.is_roce(),
             self.incast,
@@ -2622,6 +2628,8 @@ mod tests {
                     owner_filters: Default::default(),
                     is_dummy: false,
                     expected_decode_ranks: BTreeSet::from([0]),
+                    sender_index: 0,
+                    sender_count: 1,
                 }),
             },
         );
@@ -2858,7 +2866,7 @@ mod tests {
     }
 
     #[test]
-    fn pd_incast_stagger_only_applies_to_roce_many_to_one_transfers() {
+    fn pd_incast_stagger_only_applies_to_roce_multi_sender_transfers() {
         let default_cfg = IncastConfig {
             pace_gbytes_per_sec_override: None,
             min_stagger_us: DEFAULT_INCAST_MIN_STAGGER_US,
@@ -2876,78 +2884,39 @@ mod tests {
 
         // Disabled by default on non-RoCE (e.g. lossless InfiniBand).
         assert_eq!(
-            compute_pd_incast_stagger(
-                0,
-                3,
-                8,
-                1,
-                std::slice::from_ref(&big_span),
-                false,
-                default_cfg
-            ),
+            compute_pd_incast_stagger(0, 3, 8, std::slice::from_ref(&big_span), false, default_cfg),
             Duration::ZERO
         );
-        // Disabled for equal or one-to-many TP layouts even on RoCE.
-        assert_eq!(
-            compute_pd_incast_stagger(
-                0,
-                3,
-                8,
-                8,
-                std::slice::from_ref(&big_span),
-                true,
-                default_cfg
-            ),
-            Duration::ZERO
-        );
+        // Disabled for single-sender routes (e.g. replicated KV / MLA, equal TP, fan-out) even on RoCE.
+        for room in 0..8u64 {
+            assert_eq!(
+                compute_pd_incast_stagger(
+                    room,
+                    0,
+                    1,
+                    std::slice::from_ref(&big_span),
+                    true,
+                    default_cfg
+                ),
+                Duration::ZERO
+            );
+        }
         // Disabled for tiny transfers below threshold.
         assert_eq!(
-            compute_pd_incast_stagger(
-                0,
-                3,
-                8,
-                1,
-                std::slice::from_ref(&tiny_span),
-                true,
-                default_cfg
-            ),
+            compute_pd_incast_stagger(0, 3, 8, std::slice::from_ref(&tiny_span), true, default_cfg),
             Duration::ZERO
         );
-        // Enabled on RoCE 8->1 fan-in; slot rotates by room and slot 0 has zero wait.
+        // Enabled on RoCE 8-sender fan-in; slot rotates by room and slot 0 has zero wait.
         assert_eq!(
-            compute_pd_incast_stagger(
-                0,
-                0,
-                8,
-                1,
-                std::slice::from_ref(&big_span),
-                true,
-                default_cfg
-            ),
+            compute_pd_incast_stagger(0, 0, 8, std::slice::from_ref(&big_span), true, default_cfg),
             Duration::ZERO
         );
         assert_eq!(
-            compute_pd_incast_stagger(
-                0,
-                3,
-                8,
-                1,
-                std::slice::from_ref(&big_span),
-                true,
-                default_cfg
-            ),
+            compute_pd_incast_stagger(0, 3, 8, std::slice::from_ref(&big_span), true, default_cfg),
             Duration::from_micros(3 * DEFAULT_INCAST_MIN_STAGGER_US)
         );
         assert_eq!(
-            compute_pd_incast_stagger(
-                5,
-                3,
-                8,
-                1,
-                std::slice::from_ref(&big_span),
-                true,
-                default_cfg
-            ),
+            compute_pd_incast_stagger(5, 3, 8, std::slice::from_ref(&big_span), true, default_cfg),
             Duration::ZERO
         );
         // Explicit override 0 disables even on RoCE; explicit >0 enables even on non-RoCE.
@@ -2956,7 +2925,7 @@ mod tests {
             min_stagger_us: DEFAULT_INCAST_MIN_STAGGER_US,
         };
         assert_eq!(
-            compute_pd_incast_stagger(0, 3, 8, 1, std::slice::from_ref(&big_span), true, disabled),
+            compute_pd_incast_stagger(0, 3, 8, std::slice::from_ref(&big_span), true, disabled),
             Duration::ZERO
         );
         let forced = IncastConfig {
@@ -2964,9 +2933,169 @@ mod tests {
             min_stagger_us: 1_000,
         };
         assert_eq!(
-            compute_pd_incast_stagger(0, 2, 8, 1, std::slice::from_ref(&big_span), false, forced),
+            compute_pd_incast_stagger(0, 2, 8, std::slice::from_ref(&big_span), false, forced),
             Duration::from_micros(2_000)
         );
+    }
+
+    #[test]
+    fn planner_sender_set_skips_replicated_sole_sender_and_separates_pp_and_non_divisible_tp() {
+        let make_reg = |contract: Contract, tp_size: i64, tp_rank: i64| RegistrationInfo {
+            endpoint: "127.0.0.1".to_owned(),
+            port: 9000,
+            cache_id: "cache-0".to_owned(),
+            session_id: "127.0.0.1:10000".to_owned(),
+            tp_size,
+            tp_rank,
+            arena_base: 0x2000,
+            layout: contract,
+        };
+        let make_prefill = |contract: &Contract,
+                            tp_size: i64,
+                            tp_rank: i64,
+                            pp_rank: i64,
+                            stages: Vec<Vec<String>>| {
+            PrefillLayout {
+                local: contract.clone(),
+                wire: contract.clone(),
+                arena_base: 0x1000,
+                tp_size,
+                tp_rank,
+                pp_rank,
+                fields_by_stage: stages,
+            }
+        };
+
+        // 1) Replicated KV (shard_count == 1) on TP8 -> TP1, PP1:
+        //    Only rank 0 sends; it must have sender_count == 1 (zero stagger).
+        let replicated =
+            Contract::from_wire(crate::layout::contract::tests::wire().as_bytes()).unwrap();
+        let all_fields = vec![vec!["layer.0.kv".to_owned(), "layer.1.state".to_owned()]];
+        let sole = plan_registration(
+            &make_prefill(&replicated, 8, 0, 0, all_fields.clone()),
+            &make_reg(replicated.clone(), 1, 0),
+        )
+        .unwrap();
+        assert!(!sole.is_dummy);
+        assert_eq!((sole.sender_index, sole.sender_count), (0, 1));
+        let dummy = plan_registration(
+            &make_prefill(&replicated, 8, 1, 0, all_fields.clone()),
+            &make_reg(replicated.clone(), 1, 0),
+        )
+        .unwrap();
+        assert!(dummy.is_dummy);
+        assert_eq!((dummy.sender_index, dummy.sender_count), (0, 0));
+
+        // 2) Sharded KVP8 (shard_count == 8) on TP8 -> TP1, PP1:
+        //    All 8 ranks send concurrently with distinct indices 0..8.
+        let mut sharded_json: serde_json::Value =
+            serde_json::from_str(&crate::layout::contract::tests::wire()).unwrap();
+        sharded_json["group_specs"][0]["shard_count"] = serde_json::json!(8);
+        let sharded_prefill = Contract::from_wire(sharded_json.to_string().as_bytes()).unwrap();
+        for rank in 0..8i64 {
+            let planned = plan_registration(
+                &make_prefill(&sharded_prefill, 8, rank, 0, all_fields.clone()),
+                &make_reg(replicated.clone(), 1, 0),
+            )
+            .unwrap();
+            assert_eq!(
+                (planned.sender_index, planned.sender_count),
+                (rank as usize, 8)
+            );
+        }
+
+        // 3) Pipeline-parallel PP2 x TP4 (KVP4) -> TP1:
+        //    Stage 0 ranks 0..4 and Stage 1 ranks 0..4 get 8 distinct indices 0..8.
+        let mut pp_json: serde_json::Value =
+            serde_json::from_str(&crate::layout::contract::tests::wire()).unwrap();
+        pp_json["group_specs"][0]["shard_count"] = serde_json::json!(4);
+        let pp_prefill = Contract::from_wire(pp_json.to_string().as_bytes()).unwrap();
+        let pp_stages = vec![
+            vec!["layer.0.kv".to_owned()],
+            vec!["layer.1.state".to_owned()],
+        ];
+        // Stage 0 has sharded layer.0.kv (4 senders: tp 0..4); Stage 1 has replicated layer.1.state (1 sender: tp 0).
+        // Total concurrent senders for decode rank 0 = 5 with distinct indices 0..5.
+        let mut seen_indices = Vec::new();
+        for tp in 0..4i64 {
+            let p = plan_registration(
+                &make_prefill(&pp_prefill, 4, tp, 0, pp_stages.clone()),
+                &make_reg(replicated.clone(), 1, 0),
+            )
+            .unwrap();
+            assert_eq!(p.sender_count, 5);
+            seen_indices.push(p.sender_index);
+        }
+        let s1 = plan_registration(
+            &make_prefill(&pp_prefill, 4, 0, 1, pp_stages.clone()),
+            &make_reg(replicated.clone(), 1, 0),
+        )
+        .unwrap();
+        assert_eq!(s1.sender_count, 5);
+        seen_indices.push(s1.sender_index);
+        assert_eq!(seen_indices, vec![0, 1, 2, 3, 4]);
+
+        // 4) Non-divisible TP (head-partitioned TP8 -> TP3, global_extent = 24):
+        //    Prefill rank local shape = [3], Decode rank local shape = [8].
+        //    Decode rank 0 ([0..8)) intersects Prefill ranks {0, 1, 2} (3 senders, distinct indices 0..3).
+        //    Decode rank 1 ([8..16)) intersects Prefill ranks {2, 3, 4, 5} (4 senders, distinct indices 0..4).
+        let make_head_contract = |local_heads: i64| {
+            let bytes = local_heads * 2;
+            Contract::from_wire(
+                serde_json::json!({
+                    "plan": {
+                        "prefix_granularity": 2,
+                        "lcm_block_bytes": bytes,
+                        "num_lcm_blocks": 15,
+                        "groups": [
+                            {"group_id": "history", "cache_blocks_per_lcm_block": 1, "page_count": 16}
+                        ],
+                        "planes": [
+                            {"plane_id": "p0", "bytes_per_lcm_block": bytes, "arena_offset_bytes": 0}
+                        ],
+                        "fields": [
+                            {"group_id": "history", "field_id": "layer.0.kv", "plane_id": "p0",
+                             "shape": [local_heads], "dtype": "bfloat16", "field_offset_bytes": 0,
+                             "page_stride_bytes": bytes}
+                        ],
+                        "resident_block_bytes": null
+                    },
+                    "group_specs": [
+                        {"group_id": "history", "attn_kind": "full_history", "rows_per_page": 2,
+                         "entry_stride_tokens": 1, "sliding_window_tokens": null, "replayable": false,
+                         "transfer_policy": "full_suffix", "shard_count": 1}
+                    ],
+                    "transfer_schema": {
+                        "fields": [
+                            {"field_id": "layer.0.kv", "partition": {"axis": 0, "global_extent": 24, "global_parts": []}}
+                        ]
+                    },
+                    "field_addresses": null
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        let p_head = make_head_contract(3);
+        let d_head = make_head_contract(8);
+        let one_stage = vec![vec!["layer.0.kv".to_owned()]];
+        for (idx, rank) in [0i64, 1, 2].into_iter().enumerate() {
+            let p = plan_registration(
+                &make_prefill(&p_head, 8, rank, 0, one_stage.clone()),
+                &make_reg(d_head.clone(), 3, 0),
+            )
+            .unwrap();
+            assert_eq!((p.sender_index, p.sender_count), (idx, 3));
+        }
+        for (idx, rank) in [2i64, 3, 4, 5].into_iter().enumerate() {
+            let p = plan_registration(
+                &make_prefill(&p_head, 8, rank, 0, one_stage.clone()),
+                &make_reg(d_head.clone(), 3, 1),
+            )
+            .unwrap();
+            assert_eq!((p.sender_index, p.sender_count), (idx, 4));
+        }
     }
 
     #[test]

@@ -158,6 +158,13 @@ pub struct PlannedRegistration {
     pub is_dummy: bool,
     /// The Decode ranks a room's pre-allocations come from.
     pub expected_decode_ranks: BTreeSet<i64>,
+    /// This rank's zero-based position among the concurrent Prefill
+    /// `(pp_rank, tp_rank)` senders writing to this Decode rank.
+    pub sender_index: usize,
+    /// Total number of concurrent Prefill `(pp_rank, tp_rank)` senders writing
+    /// to this Decode rank (`1` for single-sender / replicated-KV routes, `0`
+    /// for dummy ranks).
+    pub sender_count: usize,
 }
 
 /// Plan the route a Decode rank's registration asks of this Prefill rank
@@ -189,6 +196,32 @@ pub fn plan_registration(
         .cloned()
         .ok_or_else(|| LayoutError::new("this rank is outside the Prefill TP size"))?;
     let planned = if let Some(fragments) = route.fragments_by_prefill_rank.get(&layout.tp_rank) {
+        let (sender_index, sender_count) = if layout.fields_by_stage.len() == 1 {
+            let count = route.fragments_by_prefill_rank.len();
+            let index = route
+                .fragments_by_prefill_rank
+                .keys()
+                .position(|&rank| rank == layout.tp_rank)
+                .expect("this rank is present in the route's sender set");
+            (index, count)
+        } else {
+            let (full_plan, _) = pipeline_plan(
+                layout.tp_size,
+                registration.tp_size,
+                registration.tp_rank,
+                &layout.wire,
+                &registration.layout,
+                &layout.fields_by_stage,
+            )?;
+            let my_rank = layout.pp_rank * layout.tp_size + layout.tp_rank;
+            let count = full_plan.fragments_by_prefill_rank.len();
+            let index = full_plan
+                .fragments_by_prefill_rank
+                .keys()
+                .position(|&rank| rank == my_rank)
+                .expect("this rank is present in the pipeline route's sender set");
+            (index, count)
+        };
         // A KVP-sharded source is never idle: every rank of the chosen
         // subgroup serves the Decode rank with the blocks it owns.
         PlannedRegistration {
@@ -196,6 +229,8 @@ pub fn plan_registration(
             owner_filters: route.owner_filters_by_prefill_rank[&layout.tp_rank].clone(),
             is_dummy: false,
             expected_decode_ranks: served,
+            sender_index,
+            sender_count,
         }
     } else if registration.tp_rank == 0 && served.is_empty() {
         // A rendezvous-only rank sends nothing of any group.
@@ -208,6 +243,8 @@ pub fn plan_registration(
                 .collect(),
             is_dummy: true,
             expected_decode_ranks: BTreeSet::from([0]),
+            sender_index: 0,
+            sender_count: 0,
         }
     } else {
         return Err(LayoutError::new(
