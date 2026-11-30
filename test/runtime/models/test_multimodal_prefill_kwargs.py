@@ -114,7 +114,7 @@ MODELS = [_qwen3_5, _qwen3_omni, _minimax_m3]
 def test_multimodal_prefill_passes_merged_embeddings(build_model):
     input_ids = torch.tensor([1, 2, 3])
     media = torch.randn(3, 4)
-    extra = {"deepstack_input_embeds": torch.randn(2, 3, 4)}
+    extra = {"input_deepstack_embeds": torch.randn(2, 3, 4)}
     model = build_model(_Embedder(media, extra))
 
     kwargs = model.prepare_model_kwargs(
@@ -123,10 +123,10 @@ def test_multimodal_prefill_passes_merged_embeddings(build_model):
         {"multimodal_context": _MultimodalContext(), "spec_step_idx": 0},
     )
 
-    assert kwargs.keys() == {"input_embeds", "deepstack_input_embeds"}
+    assert kwargs.keys() == {"input_embeds", "input_deepstack_embeds"}
     expected = model.model.embed_tokens(input_ids) + media
     assert torch.equal(kwargs["input_embeds"], expected)
-    assert kwargs["deepstack_input_embeds"] is extra["deepstack_input_embeds"]
+    assert kwargs["input_deepstack_embeds"] is extra["input_deepstack_embeds"]
 
 
 @pytest.mark.parametrize("build_model", MODELS)
