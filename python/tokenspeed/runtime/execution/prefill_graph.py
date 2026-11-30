@@ -135,8 +135,15 @@ PREFILL_BUCKET_MAX_STEP: int = 512
 # Replays between two logs of the per-route replay counts.
 PREFILL_ROUTE_LOG_INTERVAL: int = 256
 
-# Requests each bucket captures inline when unset; fewer requests replay it padded.
+# Default request capacity for scans that require positive sequence lengths.
 PREFILL_DEFAULT_CAPTURE_REQUESTS: int = 4
+
+
+def prefill_token_bucket_ceiling(max_tokens: int, chunked_prefill_size: int) -> int:
+    """Cap the largest graph bucket by the scheduler's per-forward token limit."""
+    if chunked_prefill_size > 0:
+        return min(max_tokens, chunked_prefill_size)
+    return max_tokens
 
 
 def get_prefill_token_buckets(config: ModelExecutorConfig) -> list[int]:
@@ -186,9 +193,9 @@ def get_prefill_token_buckets(config: ModelExecutorConfig) -> list[int]:
     max_tokens = int(config.prefill_graph_max_tokens or 0)
     if config.disable_prefill_graph or max_tokens <= 0:
         return []
-    chunk = int(config.chunked_prefill_size or 0)
-    if chunk > 0:
-        max_tokens = min(max_tokens, chunk)
+    max_tokens = prefill_token_bucket_ceiling(
+        max_tokens, int(config.chunked_prefill_size or 0)
+    )
     explicit = config.prefill_graph_capture_sizes
     if explicit:
         buckets = {int(b) for b in explicit if 0 < int(b) <= max_tokens}
@@ -232,19 +239,19 @@ def resolve_prefill_capture_batch_sizes(
     """Resolve defaults, validate limits and select BS candidates for this bucket.
 
     Capture fabricates positive-length requests that fit the model context.
-    Unset captures ``PREFILL_DEFAULT_CAPTURE_REQUESTS`` within the valid range.
-    When the scan can skip empty slots, every fitting live count reuses the
-    largest configured capacity, capped by the number of tokens in the bucket.
-    Otherwise capture each fitting configured count. Invalid configured counts
-    fail before capture. The result is sorted and deduplicated.
+    When the scan can skip empty slots, every fitting live count reuses one
+    capacity. Its default is the scheduler's rank-local request limit and an
+    explicit list selects its largest value. Each bucket caps it at its token
+    count. Scans with positive sequence lengths capture each fitting configured
+    count and default to ``PREFILL_DEFAULT_CAPTURE_REQUESTS`` within the valid
+    range. Invalid configured counts fail before capture.
     """
     minimum = dummy_batch_size(token_bucket, config.context_len)
     maximum = config.max_num_seqs // config.data_parallel_size
     sizes = config.prefill_graph_capture_batch_sizes
     if sizes is None:
-        sizes = [
-            max(minimum, min(PREFILL_DEFAULT_CAPTURE_REQUESTS, maximum, token_bucket))
-        ]
+        default = maximum if allow_empty_slots else PREFILL_DEFAULT_CAPTURE_REQUESTS
+        sizes = [max(minimum, min(default, maximum, token_bucket))]
     if any(size <= 0 or size > maximum for size in sizes):
         raise ValueError(
             "prefill graph capture batch sizes must be positive and no larger "

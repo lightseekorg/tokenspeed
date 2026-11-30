@@ -5738,13 +5738,11 @@ class ServerArgs:
             nargs="+",
             help="Request capacities for inline prefill attention capture; "
             "replay rounds up to the smallest fitting captured batch size. "
-            "Unset: 4, capped by --max-num-seqs per data-parallel rank and the "
-            "token bucket, and at least the request count that fits each token "
-            "bucket within the model context. For indexed GDN, only the largest "
-            "configured capacity is used, capped by the bucket, and empty slots "
-            "consume zero tokens. Other recurrent scans capture one variant "
-            "per compatible count. "
-            "This does not replace the scheduler's --max-num-seqs limit. "
+            "Indexed GDN captures one capacity per token bucket, capped by its "
+            "token count. It uses the largest configured capacity or defaults to "
+            "--max-num-seqs per data-parallel rank. Empty slots consume zero tokens. "
+            "Other recurrent scans capture one variant per compatible count and "
+            "default to 4 within the bucket's valid range. "
             "Batches without a fitting capacity retain the ordinary attention breaks.",
         )
         parser.add_argument(

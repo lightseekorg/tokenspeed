@@ -172,23 +172,37 @@ class TestPrefillCaptureArgsTest:
         with pytest.raises((TypeError), match=("prefill_graph_capture_batch_sizes")):
             ModelExecutorConfig(**config_args)
 
-        # Unset captures 4 requests, never more than max_num_seqs.
-        for sizes, max_num_seqs, expected in (
-            (None, 4, [4]),
-            (None, 2, [2]),
-            ([1, 2, 4], 4, [1, 2, 4]),
+        for sizes, max_num_seqs, dp_size, bucket, dense, indexed in (
+            (None, 64, 1, 2048, [4], [64]),
+            (None, 64, 1, 32, [4], [32]),
+            (None, 64, 2, 2048, [4], [32]),
+            (None, 2, 1, 1024, [2], [2]),
+            ([1, 2, 4], 64, 1, 2048, [1, 2, 4], [4]),
         ):
-            with subtests.test(capture_batch_sizes=sizes, max_num_seqs=max_num_seqs):
+            with subtests.test(
+                capture_batch_sizes=sizes,
+                max_num_seqs=max_num_seqs,
+                dp_size=dp_size,
+                token_bucket=bucket,
+            ):
                 config = ModelExecutorConfig(
                     **{**config_args, "max_num_seqs": max_num_seqs},
+                    data_parallel_size=dp_size,
                     prefill_graph_capture_batch_sizes=sizes,
                 )
                 assert (config.prefill_graph_capture_batch_sizes) is (sizes)
                 assert (
                     resolve_prefill_capture_batch_sizes(
-                        config, 1024, allow_empty_slots=False
+                        config, bucket, allow_empty_slots=False
                     )
-                ) == (expected)
+                    == dense
+                )
+                assert (
+                    resolve_prefill_capture_batch_sizes(
+                        config, bucket, allow_empty_slots=True
+                    )
+                    == indexed
+                )
 
 
 class TestPrefillCaptureStreamTest:

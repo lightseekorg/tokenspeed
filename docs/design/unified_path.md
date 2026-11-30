@@ -2323,25 +2323,27 @@ must stay rank-uniform. Retained metadata rejects a replacement cache pool; grap
 release and recapture remain the orchestrator's responsibility.
 
 Replay uses a captured request capacity and refreshes live counts, row
-identities and lengths. The outer owner reads
-`prefill_graph_capture_batch_sizes`. The default is 4 slots, capped by
-`max_num_seqs` per DP rank and the token bucket, and at least the minimum
-count that fits the model context. Capture requests have positive lengths
-and fit the request buffers. At replay, unused slots have zero convolution
-length and both state-block indices are `-1`. The live context, scheduler
+identities and lengths. Capture requests have positive lengths and fit the
+model context and request buffers. At replay, unused slots have zero
+convolution length and both state-block indices are `-1`. The live context, scheduler
 and full-attention breaks use the actual request count. The recurrent layer
 zeroes padded output rows using the live device boundary.
 
 An indexed GDN scan skips repeated boundaries and writes no state or
-checkpoints for an empty slot. Each eligible token bucket captures one
-inline graph with the largest configured request capacity, capped by the
-number of tokens in the bucket. For example, a four-slot capture of 2048
-tokens can replay lengths `[2048, 0, 0, 0]` with cumulative offsets
+checkpoints for an empty slot. Each eligible token bucket captures one inline
+graph. Its capacity defaults to `max_num_seqs` per attention-DP rank. An explicit
+`prefill_graph_capture_batch_sizes` list selects its largest value. The token
+count of each bucket caps its capacity. The startup memory probe budgets pages
+for the widest candidate capture before the GDN backend binds the state pool.
+A four-slot capture of 2048 tokens can replay lengths `[2048, 0, 0, 0]`
+with cumulative offsets
 `[0, 2048, 2048, 2048, 2048]`. Any live request count up to the capacity
 can use the smallest fitting token bucket, including a full one.
 
 Scans that require positive lengths capture one variant per configured
-request count that fits the bucket. Each unused slot scans one padding
+request count that fits the bucket. The default is 4 slots, bounded by the
+rank-local request limit, the token bucket and the minimum count required
+by the model context. Each unused slot scans one padding
 row past the live tokens and the masked state writer drops its result.
 Selection reserves `live_tokens + padded_requests` and can use the next
 existing bucket when the smallest bucket is full.
