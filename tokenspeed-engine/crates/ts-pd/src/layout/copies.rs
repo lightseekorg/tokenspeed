@@ -409,10 +409,12 @@ fn strided_page_spans(
         )));
     }
     for (&src_page, &dst_page) in src_pages.iter().zip(dst_pages) {
+        // The bases are copy-row values (`signed`): an address's bits, read back
+        // unsigned here.
         let src_page_addr =
-            i128::from(src_base) + i128::from(src_page) * i128::from(src_page_stride);
+            i128::from(src_base as u64) + i128::from(src_page) * i128::from(src_page_stride);
         let dst_page_addr =
-            i128::from(dst_base) + i128::from(dst_page) * i128::from(dst_page_stride);
+            i128::from(dst_base as u64) + i128::from(dst_page) * i128::from(dst_page_stride);
         if dst_pitch == width && src_pitch == width {
             spans.push(src_page_addr, dst_page_addr, width * rows)?;
             continue;
@@ -430,7 +432,8 @@ fn strided_page_spans(
 
 #[cfg(test)]
 mod tests {
-    use super::signed;
+    use super::{signed, strided_page_spans, Spans};
+    use crate::layout::route::Fragment;
 
     #[test]
     fn a_row_address_keeps_its_bits_above_2_pow_63() {
@@ -441,5 +444,33 @@ mod tests {
         assert_eq!(signed(i128::from(u64::MAX)).unwrap(), -1);
         assert!(signed(1 << 64).is_err());
         assert!(signed(-1).is_err());
+    }
+
+    #[test]
+    fn strided_spans_start_at_page_bases_above_2_pow_63() {
+        let fragment = Fragment {
+            group_id: "g".to_owned(),
+            field_id: "k".to_owned(),
+            src_byte_offset: 0,
+            dst_byte_offset: 0,
+            src_row_stride_bytes: 256,
+            dst_row_stride_bytes: 128,
+            bytes_per_row: 128,
+            rows_per_page: 2,
+        };
+        let src_base = 0xff00_0000_0010_0000_u64;
+        let dst_base = 0xfe00_0000_0020_0000_u64;
+        let mut spans = Spans::default();
+        strided_page_spans(
+            &fragment,
+            (signed(i128::from(src_base)).unwrap(), 4096, &[3]),
+            (signed(i128::from(dst_base)).unwrap(), 2048, &[5]),
+            &mut spans,
+        )
+        .unwrap();
+        let (src_page, dst_page) = (src_base + 3 * 4096, dst_base + 5 * 2048);
+        assert_eq!(spans.sources, [src_page, src_page + 256]);
+        assert_eq!(spans.destinations, [dst_page, dst_page + 128]);
+        assert_eq!(spans.lengths, [128, 128]);
     }
 }
