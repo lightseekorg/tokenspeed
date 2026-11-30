@@ -1180,9 +1180,13 @@ concurrent Prefill senders writing to a Decode rank (`sender_count > 1` across
 attention TP and pipeline stages). Single-sender routes (replicated-KV models
 such as MLA with `shard_count == 1`, equal-TP, and fan-out layouts), tiny
 transfers (`< 256 KiB` and `< 256` spans), and layerwise transfers incur zero
-stagger. For multi-destination rooms (such as non-divisible TP ratios like
+stagger. Deadlines are anchored to when each room is enqueued by the forward
+thread (`enqueued_at + stagger`) and handled via a non-blocking per-worker
+delay heap (`TransferQueue`), so waiting rooms do not head-of-line block ready
+rooms on the same worker and are evicted immediately on cancellation or failure.
+For multi-destination rooms (such as non-divisible TP ratios like
 `TP8 -> TP3`), destinations are ordered by their per-destination stagger from
-the room transfer start for best-effort slot separation. At startup, rank 0
+`enqueued_at` for best-effort slot separation. At startup, rank 0
 logs `CachePD full-transfer incast pacing configured` at `info` level showing
 whether pacing is enabled and its active parameters.
 
@@ -1192,9 +1196,11 @@ whether pacing is enabled and its active parameters.
 | `TOKENSPEED_PD_INCAST_MIN_STAGGER_US` | Prefill ranks | `2000` | Minimum per-slot stagger interval in microseconds (`0..=50000`) when pacing is enabled. The per-slot interval is capped at `50000` us, so a rank's total delay for a destination is `slot * per_slot_us` (up to `(sender_count - 1) * 50 ms`, e.g. `350 ms` for 8 concurrent senders). |
 
 Known tradeoffs when enabled:
-- Pacing runs as cancellable 5 ms sleep slices on the `ts-pd-transfer` worker
-  thread before `write_copies`, which can serialize later rooms mapped to the
-  same worker queue shard under high concurrency.
+- Non-blocking per-worker deferral eliminates head-of-line blocking across
+  different destinations, but when a single prefill batch submits multiple
+  rooms targeting the **same** Decode rank simultaneously, each Prefill rank's
+  `slot == 0` room rotates across different rooms, so multiple Prefill ranks
+  may still write different rooms to that Decode rank concurrently.
 - Each sender computes its per-slot interval from its own transfer bytes, and
   multi-destination rooms write destinations serially; under symmetric KVP or
   divisible TP layouts (`TP8 -> TP1/2/4`) slots align cleanly, whereas under
@@ -1202,7 +1208,8 @@ Known tradeoffs when enabled:
   an earlier slow destination write make slot separation best-effort.
 - `kv_transfer_latency_seconds` records only the `write_cache` duration
   (excluding stagger wait); end-to-end handoff latency includes the wait, and
-  each non-zero stagger is logged at `debug` level (`pacing CachePD full transfer`).
+  each deferred stagger is logged at `debug` level
+  (`deferring CachePD full transfer for incast pacing`).
 - Pacing coordinates concurrent senders per Decode rank rather than per
   physical NIC when multiple Decode ranks share a NIC, and caps each slot
   interval at `50 ms` to bound worst-case added latency on very large transfers.

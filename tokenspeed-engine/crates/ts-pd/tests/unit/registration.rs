@@ -69,6 +69,7 @@ fn shared(native: &NativeLibrary) -> Shared {
         interval_fields: vec![],
         metadata_ready: Condvar::new(),
         incast: IncastConfig::default(),
+        transfer_queues: Vec::new(),
     }
 }
 
@@ -349,7 +350,7 @@ fn deferred_allocation_peer(
         },
         PrefillOutbox {
             shared,
-            queues: Arc::new(Vec::new()),
+            queues: Arc::new(WorkerQueues(Vec::new())),
             staged: Staged::default(),
             armed_steps: Arc::new(Mutex::new(0)),
         },
@@ -785,4 +786,659 @@ fn an_identical_registration_is_acknowledged_while_its_cache_is_written() {
     native.release_writes();
     writer.join().unwrap().unwrap();
     assert_eq!(*destination, *source);
+}
+
+const PACED_PAGE_BYTES: usize = 262_144; // 256 KiB (meets INCAST_MIN_BYTES)
+
+fn paced_sharded_contract(base: Option<u64>, shard_count: i64, page_count: i64) -> String {
+    let mut value = serde_json::json!({
+        "plan": {
+            "prefix_granularity": 2,
+            "lcm_block_bytes": PACED_PAGE_BYTES,
+            "num_lcm_blocks": page_count - 1,
+            "groups": [
+                {"group_id": "history", "cache_blocks_per_lcm_block": 1, "page_count": page_count}
+            ],
+            "planes": [
+                {"plane_id": "p0", "bytes_per_lcm_block": PACED_PAGE_BYTES, "arena_offset_bytes": 0}
+            ],
+            "fields": [
+                {"group_id": "history", "field_id": "layer.0.kv", "plane_id": "p0",
+                 "shape": [PACED_PAGE_BYTES / 2], "dtype": "bfloat16", "field_offset_bytes": 0,
+                 "page_stride_bytes": PACED_PAGE_BYTES}
+            ],
+            "resident_block_bytes": null
+        },
+        "group_specs": [
+            {"group_id": "history", "attn_kind": "full_history", "rows_per_page": 2,
+             "entry_stride_tokens": 1, "sliding_window_tokens": null, "replayable": false,
+             "transfer_policy": "full_suffix", "shard_count": shard_count}
+        ],
+        "transfer_schema": { "fields": [] },
+        "field_addresses": null
+    });
+    if let Some(base) = base {
+        value["field_addresses"] = serde_json::json!({ "layer.0.kv": base });
+    }
+    value.to_string()
+}
+
+fn paced_head_contract(base: Option<u64>, local_heads: i64, global_heads: i64) -> String {
+    let page_bytes = local_heads as usize * PACED_PAGE_BYTES;
+    let mut value = serde_json::json!({
+        "plan": {
+            "prefix_granularity": 2,
+            "lcm_block_bytes": page_bytes,
+            "num_lcm_blocks": 2,
+            "groups": [
+                {"group_id": "history", "cache_blocks_per_lcm_block": 1, "page_count": 3}
+            ],
+            "planes": [
+                {"plane_id": "p0", "bytes_per_lcm_block": page_bytes, "arena_offset_bytes": 0}
+            ],
+            "fields": [
+                {"group_id": "history", "field_id": "layer.0.kv", "plane_id": "p0",
+                 "shape": [local_heads, PACED_PAGE_BYTES / 2], "dtype": "bfloat16",
+                 "field_offset_bytes": 0, "page_stride_bytes": page_bytes}
+            ],
+            "resident_block_bytes": null
+        },
+        "group_specs": [
+            {"group_id": "history", "attn_kind": "full_history", "rows_per_page": 2,
+             "entry_stride_tokens": 1, "sliding_window_tokens": null, "replayable": false,
+             "transfer_policy": "full_suffix", "shard_count": 1}
+        ],
+        "transfer_schema": {
+            "fields": [
+                {"field_id": "layer.0.kv", "partition": {"axis": 0, "global_extent": global_heads, "global_parts": []}}
+            ]
+        },
+        "field_addresses": null
+    });
+    if let Some(base) = base {
+        value["field_addresses"] = serde_json::json!({ "layer.0.kv": base });
+    }
+    value.to_string()
+}
+
+fn start_paced_worker(
+    native: &NativeLibrary,
+    local_wire: &str,
+    remote_wire: &str,
+    arena_base: u64,
+    tp_size: i64,
+    tp_rank: i64,
+    incast: IncastConfig,
+) -> (
+    Arc<Shared>,
+    PrefillOutbox,
+    Arc<TransferQueue<QueuedChunk>>,
+    thread::JoinHandle<()>,
+) {
+    let (incoming, _received) = mpsc::channel();
+    let transport = Transport::start(
+        &PeerConfig {
+            library: native.path().to_path_buf(),
+            local_ip: "127.0.0.1".to_owned(),
+            protocol: "rdma".to_owned(),
+            ib_device: String::new(),
+            regions: vec![],
+            engine_rank: 0,
+            metrics: None,
+        },
+        incoming,
+    )
+    .unwrap();
+    let queue = Arc::new(TransferQueue::new());
+    let shared = Arc::new(Shared {
+        transport,
+        layout: PrefillLayout {
+            local: Contract::from_wire(local_wire.as_bytes()).unwrap(),
+            wire: Contract::from_wire(remote_wire.as_bytes()).unwrap(),
+            arena_base,
+            tp_size,
+            tp_rank,
+            pp_rank: 0,
+            fields_by_stage: vec![vec!["layer.0.kv".to_owned()]],
+        },
+        state: Mutex::new(State::default()),
+        status_rank: 0,
+        failed_session_ttl: Duration::from_secs(30),
+        metrics: None,
+        layerwise: None,
+        deferred: false,
+        interval_fields: vec![],
+        metadata_ready: Condvar::new(),
+        incast,
+        transfer_queues: vec![Arc::downgrade(&queue)],
+    });
+    let worker_queues = Arc::new(WorkerQueues(vec![queue.clone()]));
+    let worker = {
+        let shared = shared.clone();
+        let queue = queue.clone();
+        thread::spawn(move || shared.run_worker(&queue))
+    };
+    let outbox = PrefillOutbox {
+        shared: shared.clone(),
+        queues: worker_queues,
+        staged: Staged::default(),
+        armed_steps: Arc::new(Mutex::new(0)),
+    };
+    (shared, outbox, queue, worker)
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    pred()
+}
+
+fn single_group_manifest(block_ids: &[i64], prompt_len: i64) -> Arc<Manifest> {
+    let json = serde_json::json!({
+        "groups": [{"group_id": "history", "block_ids": block_ids}],
+        "prefix_len": 0,
+        "prompt_len": prompt_len,
+        "state_prefix_cached": false
+    })
+    .to_string();
+    Arc::new(Manifest::from_wire(json.as_bytes()).unwrap())
+}
+
+fn preallocate_history(peer: &Shared, cache: &str, room: u64, block_ids: &[i64], prompt_len: i64) {
+    let manifest = serde_json::json!({
+        "groups": [{"group_id": "history", "block_ids": block_ids}],
+        "prefix_len": 0,
+        "prompt_len": prompt_len,
+        "state_prefix_cached": false
+    })
+    .to_string();
+    peer.accept_preallocation(
+        room,
+        cache,
+        &wire::preallocation_frames(room, cache, Some(manifest.as_bytes())),
+    )
+    .unwrap();
+}
+
+#[test]
+fn paced_full_transfer_does_not_head_of_line_block_ready_room() {
+    let native = NativeLibrary::new();
+    // TP4 KVP4 (shard_count=4), rank 3 owns virtual block 4 -> local source page 1:
+    // - room 0 -> slot = (3 + 0) % 4 = 3 -> deferred 150ms
+    // - room 1 -> slot = (3 + 1) % 4 = 0 -> immediate (0ms)
+    let mut source = vec![0u8; 5 * PACED_PAGE_BYTES];
+    source[PACED_PAGE_BYTES..2 * PACED_PAGE_BYTES].fill(0x5A);
+    let dest = vec![0u8; 5 * PACED_PAGE_BYTES];
+    let src_base = source.as_ptr() as u64;
+    let dst_base = dest.as_ptr() as u64;
+
+    let p_local = paced_sharded_contract(Some(src_base), 4, 5);
+    let p_wire = paced_sharded_contract(None, 4, 5);
+    let d_wire = paced_sharded_contract(Some(dst_base), 1, 5);
+    let incast = IncastConfig {
+        pace_gbytes_per_sec: 100.0,
+        min_stagger_us: 50_000,
+    };
+    let (peer, outbox, queue, worker) =
+        start_paced_worker(&native, &p_local, &p_wire, src_base, 4, 3, incast);
+
+    let receiver =
+        ts_mooncake::Engine::start(peer.transport.library.clone(), "127.0.0.1", "rdma", "")
+            .unwrap();
+    peer.transport
+        .engine()
+        .register(source.as_ptr() as usize, source.len())
+        .unwrap();
+    receiver
+        .register(dest.as_ptr() as usize, dest.len())
+        .unwrap();
+    let (decode, received) = decode_socket();
+    let reg = wire::registration_frames(
+        "127.0.0.1",
+        decode.port(),
+        receiver.session_id(),
+        "cache-a",
+        dst_base,
+        d_wire.as_bytes(),
+        1,
+        0,
+        7,
+    );
+    peer.handle_registration(&reg);
+    let _ = received.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Room 0 lands on dst page 4 (deferred 150ms); Room 1 lands on dst page 3 (slot 0, immediate).
+    preallocate_history(&peer, "cache-a", 0, &[1, 2, 3, 4], 8);
+    preallocate_history(&peer, "cache-a", 1, &[1, 2, 4, 3], 8);
+    let m0 = single_group_manifest(&[1, 2, 3, 4], 8);
+    let m1 = single_group_manifest(&[1, 2, 3, 4], 8);
+
+    let started = Instant::now();
+    outbox.send("r0", 0, 11, None, Some(m0));
+    assert!(wait_until(Duration::from_secs(1), || queue.delayed_len() == 1));
+    outbox.send("r1", 1, 22, None, Some(m1));
+
+    // Room 1 (slot 0) must finish promptly without waiting for Room 0's 150ms stagger.
+    assert_eq!(status(&received), (1, TransferPoll::Success));
+    let r1_elapsed = started.elapsed();
+    assert!(
+        r1_elapsed < Duration::from_millis(100),
+        "ready room 1 waited {r1_elapsed:?} behind deferred room 0"
+    );
+    assert!(dest[3 * PACED_PAGE_BYTES..4 * PACED_PAGE_BYTES]
+        .iter()
+        .all(|&b| b == 0x5A));
+
+    // Room 0 finishes once its 150ms deadline arrives.
+    assert_eq!(status(&received), (0, TransferPoll::Success));
+    assert!(
+        started.elapsed() >= Duration::from_millis(120),
+        "deferred room 0 completed too early: {:?}",
+        started.elapsed()
+    );
+    assert!(dest[4 * PACED_PAGE_BYTES..5 * PACED_PAGE_BYTES]
+        .iter()
+        .all(|&b| b == 0x5A));
+    assert!(wait_until(Duration::from_secs(1), || {
+        peer.state().pending_chunks.is_empty()
+    }));
+
+    drop(outbox);
+    worker.join().unwrap();
+}
+
+#[test]
+fn cancelling_deferred_full_transfer_acknowledges_immediately_without_writing() {
+    let native = NativeLibrary::new();
+    let mut source = vec![0u8; 5 * PACED_PAGE_BYTES];
+    source[PACED_PAGE_BYTES..2 * PACED_PAGE_BYTES].fill(0xA5);
+    let dest = vec![0u8; 5 * PACED_PAGE_BYTES];
+    let src_base = source.as_ptr() as u64;
+    let dst_base = dest.as_ptr() as u64;
+
+    let p_local = paced_sharded_contract(Some(src_base), 4, 5);
+    let p_wire = paced_sharded_contract(None, 4, 5);
+    let d_wire = paced_sharded_contract(Some(dst_base), 1, 5);
+    let incast = IncastConfig {
+        pace_gbytes_per_sec: 100.0,
+        min_stagger_us: 50_000, // slot 3 -> 150ms
+    };
+    let (peer, outbox, queue, worker) =
+        start_paced_worker(&native, &p_local, &p_wire, src_base, 4, 3, incast);
+
+    let receiver =
+        ts_mooncake::Engine::start(peer.transport.library.clone(), "127.0.0.1", "rdma", "")
+            .unwrap();
+    peer.transport
+        .engine()
+        .register(source.as_ptr() as usize, source.len())
+        .unwrap();
+    receiver
+        .register(dest.as_ptr() as usize, dest.len())
+        .unwrap();
+    let (decode, received) = decode_socket();
+    let reg = wire::registration_frames(
+        "127.0.0.1",
+        decode.port(),
+        receiver.session_id(),
+        "cache-a",
+        dst_base,
+        d_wire.as_bytes(),
+        1,
+        0,
+        7,
+    );
+    peer.handle_registration(&reg);
+    let _ = received.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    preallocate_history(&peer, "cache-a", 0, &[1, 2, 3, 4], 8);
+    outbox.send(
+        "r0",
+        0,
+        11,
+        None,
+        Some(single_group_manifest(&[1, 2, 3, 4], 8)),
+    );
+    assert!(wait_until(Duration::from_secs(1), || queue.delayed_len() == 1));
+
+    let cancelled_at = Instant::now();
+    peer.handle_cancellation(&wire::cancellation_frames(0, "cache-a"));
+    peer.flush_cancellations();
+
+    // Must evict from the delay heap and acknowledge immediately without waiting 150ms.
+    let mut saw_ack = false;
+    while !saw_ack {
+        let frames = received.recv_timeout(Duration::from_millis(80)).unwrap();
+        if let Ok(ack) = wire::cancellation_ack(&frames) {
+            assert_eq!(ack, (0, "cache-a".to_owned(), 0));
+            saw_ack = true;
+        } else {
+            let msg = StatusMessage::from_frames(&frames).unwrap();
+            assert_eq!((msg.room, msg.status), (0, TransferPoll::Failed));
+        }
+    }
+    assert!(cancelled_at.elapsed() < Duration::from_millis(80));
+    assert!(peer.state().pending_chunks.is_empty());
+    assert_eq!(queue.delayed_len(), 0);
+
+    // Wait past the original deadline and confirm zero bytes were written.
+    thread::sleep(Duration::from_millis(180));
+    assert!(dest.iter().all(|&b| b == 0));
+
+    drop(outbox);
+    worker.join().unwrap();
+}
+
+#[test]
+fn multi_destination_prepared_full_succeeds_and_fails_fast_on_session_failure() {
+    let native = NativeLibrary::new();
+    // Non-divisible head-partitioned TP8 -> TP3 (global_heads=24, P local=3, D local=8).
+    // Prefill rank 2 owns heads [6..9):
+    // - Decode rank 0 ([0..8)) gets heads [6..8) (2 heads = 512 KiB), sender_index=2, sender_count=3
+    // - Decode rank 1 ([8..16)) gets head  [8..9) (1 head  = 256 KiB), sender_index=0, sender_count=4
+    // For room 0 and room 12:
+    // - Decode rank 1: slot = 0 -> writes immediately
+    // - Decode rank 0: slot = 2 -> deferred 100ms
+    let p_page_bytes = 3 * PACED_PAGE_BYTES;
+    let d_page_bytes = 8 * PACED_PAGE_BYTES;
+    let mut source = vec![0u8; 3 * p_page_bytes];
+    // Page 1 (block 1): mark heads 0,1 (for D0) with 0x11 and head 2 (for D1) with 0x22.
+    source[p_page_bytes..p_page_bytes + 2 * PACED_PAGE_BYTES].fill(0x11);
+    source[p_page_bytes + 2 * PACED_PAGE_BYTES..2 * p_page_bytes].fill(0x22);
+    // Page 2 (block 2): mark heads 0,1 with 0x33 and head 2 with 0x44.
+    source[2 * p_page_bytes..2 * p_page_bytes + 2 * PACED_PAGE_BYTES].fill(0x33);
+    source[2 * p_page_bytes + 2 * PACED_PAGE_BYTES..3 * p_page_bytes].fill(0x44);
+
+    let dest_d0 = vec![0u8; 3 * d_page_bytes];
+    let dest_d1 = vec![0u8; 3 * d_page_bytes];
+    let src_base = source.as_ptr() as u64;
+    let d0_base = dest_d0.as_ptr() as u64;
+    let d1_base = dest_d1.as_ptr() as u64;
+
+    let p_local = paced_head_contract(Some(src_base), 3, 24);
+    let p_wire = paced_head_contract(None, 3, 24);
+    let d0_wire = paced_head_contract(Some(d0_base), 8, 24);
+    let d1_wire = paced_head_contract(Some(d1_base), 8, 24);
+    let incast = IncastConfig {
+        pace_gbytes_per_sec: 100.0,
+        min_stagger_us: 50_000, // slot 2 -> 100ms
+    };
+    let (peer, outbox, queue, worker) =
+        start_paced_worker(&native, &p_local, &p_wire, src_base, 8, 2, incast);
+
+    let recv_d0 =
+        ts_mooncake::Engine::start(peer.transport.library.clone(), "127.0.0.1", "rdma", "")
+            .unwrap();
+    let recv_d1 =
+        ts_mooncake::Engine::start(peer.transport.library.clone(), "127.0.0.1", "rdma", "")
+            .unwrap();
+    peer.transport
+        .engine()
+        .register(source.as_ptr() as usize, source.len())
+        .unwrap();
+    recv_d0
+        .register(dest_d0.as_ptr() as usize, dest_d0.len())
+        .unwrap();
+    recv_d1
+        .register(dest_d1.as_ptr() as usize, dest_d1.len())
+        .unwrap();
+
+    let (sock_d0, rx_d0) = decode_socket();
+    let (sock_d1, rx_d1) = decode_socket();
+    peer.handle_registration(&wire::registration_frames(
+        "127.0.0.1",
+        sock_d0.port(),
+        recv_d0.session_id(),
+        "cache-d0",
+        d0_base,
+        d0_wire.as_bytes(),
+        3,
+        0,
+        7,
+    ));
+    peer.handle_registration(&wire::registration_frames(
+        "127.0.0.1",
+        sock_d1.port(),
+        recv_d1.session_id(),
+        "cache-d1",
+        d1_base,
+        d1_wire.as_bytes(),
+        3,
+        1,
+        8,
+    ));
+    let _ = rx_d0.recv_timeout(Duration::from_secs(2)).unwrap();
+    let _ = rx_d1.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Part A: room 0 (block 1) writes D1 immediately, defers D0 100ms, then reports Success to both.
+    preallocate_history(&peer, "cache-d0", 0, &[1], 2);
+    preallocate_history(&peer, "cache-d1", 0, &[1], 2);
+    outbox.send("r0", 0, 101, None, Some(single_group_manifest(&[1], 2)));
+
+    assert!(wait_until(Duration::from_secs(1), || queue.delayed_len() == 1));
+    // D1 page 1 head 0 already received 0x22, D0 page 1 heads 6..8 are still zeros, no Success yet.
+    assert!(dest_d1[d_page_bytes..d_page_bytes + PACED_PAGE_BYTES]
+        .iter()
+        .all(|&b| b == 0x22));
+    assert!(
+        dest_d0[d_page_bytes + 6 * PACED_PAGE_BYTES..d_page_bytes + 8 * PACED_PAGE_BYTES]
+            .iter()
+            .all(|&b| b == 0)
+    );
+    assert!(next_status(&rx_d1, Duration::from_millis(15)).is_none());
+
+    assert_eq!(status(&rx_d0), (0, TransferPoll::Success));
+    assert_eq!(status(&rx_d1), (0, TransferPoll::Success));
+    assert!(
+        dest_d0[d_page_bytes + 6 * PACED_PAGE_BYTES..d_page_bytes + 8 * PACED_PAGE_BYTES]
+            .iter()
+            .all(|&b| b == 0x11)
+    );
+
+    // Part B: room 12 (block 2) writes D1 immediately and defers D0; while D0 waits, D0's session fails.
+    // On resume, `transfer_prepared_full` must fail fast without writing D0 or marking `uncertain`.
+    preallocate_history(&peer, "cache-d0", 12, &[2], 2);
+    preallocate_history(&peer, "cache-d1", 12, &[2], 2);
+    outbox.send("r12", 12, 202, None, Some(single_group_manifest(&[2], 2)));
+
+    assert!(wait_until(Duration::from_secs(1), || queue.delayed_len() == 1));
+    assert!(
+        dest_d1[2 * d_page_bytes..2 * d_page_bytes + PACED_PAGE_BYTES]
+            .iter()
+            .all(|&b| b == 0x44)
+    );
+    peer.mark_session_failed("cache-d0");
+
+    assert_eq!(status(&rx_d0), (12, TransferPoll::Failed));
+    assert_eq!(status(&rx_d1), (12, TransferPoll::Failed));
+    assert!(dest_d0[2 * d_page_bytes..3 * d_page_bytes]
+        .iter()
+        .all(|&b| b == 0));
+    assert!(!peer.state().uncertain.contains(&12));
+    assert!(wait_until(Duration::from_secs(1), || {
+        peer.state().pending_chunks.is_empty()
+    }));
+
+    drop(outbox);
+    worker.join().unwrap();
+}
+
+#[test]
+fn cache_replacement_during_deferred_transfer_completes_without_waiting_for_stagger() {
+    let native = NativeLibrary::new();
+    let mut source = vec![0u8; 5 * PACED_PAGE_BYTES];
+    source[PACED_PAGE_BYTES..2 * PACED_PAGE_BYTES].fill(0x7E);
+    let dest_a = vec![0u8; 5 * PACED_PAGE_BYTES];
+    let dest_b = vec![0u8; 5 * PACED_PAGE_BYTES];
+    let src_base = source.as_ptr() as u64;
+    let dst_a_base = dest_a.as_ptr() as u64;
+    let dst_b_base = dest_b.as_ptr() as u64;
+
+    let p_local = paced_sharded_contract(Some(src_base), 4, 5);
+    let p_wire = paced_sharded_contract(None, 4, 5);
+    let d_a_wire = paced_sharded_contract(Some(dst_a_base), 1, 5);
+    let d_b_wire = paced_sharded_contract(Some(dst_b_base), 1, 5);
+    let incast = IncastConfig {
+        pace_gbytes_per_sec: 100.0,
+        min_stagger_us: 50_000, // slot 3 -> 150ms
+    };
+    let (peer, outbox, queue, worker) =
+        start_paced_worker(&native, &p_local, &p_wire, src_base, 4, 3, incast);
+
+    let receiver =
+        ts_mooncake::Engine::start(peer.transport.library.clone(), "127.0.0.1", "rdma", "")
+            .unwrap();
+    peer.transport
+        .engine()
+        .register(source.as_ptr() as usize, source.len())
+        .unwrap();
+    receiver
+        .register(dest_a.as_ptr() as usize, dest_a.len())
+        .unwrap();
+    receiver
+        .register(dest_b.as_ptr() as usize, dest_b.len())
+        .unwrap();
+
+    let (decode, received) = decode_socket();
+    let session = receiver.session_id();
+    peer.handle_registration(&wire::registration_frames(
+        "127.0.0.1",
+        decode.port(),
+        session,
+        "cache-a",
+        dst_a_base,
+        d_a_wire.as_bytes(),
+        1,
+        0,
+        7,
+    ));
+    let _ = received.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Room 0 (slot 3 -> 150ms) sits in `delayed` pointing at `cache-a`.
+    preallocate_history(&peer, "cache-a", 0, &[1, 2, 3, 4], 8);
+    outbox.send(
+        "r0",
+        0,
+        11,
+        None,
+        Some(single_group_manifest(&[1, 2, 3, 4], 8)),
+    );
+    assert!(wait_until(Duration::from_secs(1), || queue.delayed_len() == 1));
+
+    // Replacing `cache-a` with `cache-b` must succeed immediately (deferred work holds no gate).
+    let replaced_at = Instant::now();
+    peer.handle_registration(&wire::registration_frames(
+        "127.0.0.1",
+        decode.port(),
+        session,
+        "cache-b",
+        dst_b_base,
+        d_b_wire.as_bytes(),
+        1,
+        0,
+        8,
+    ));
+    peer.flush_registrations();
+
+    let mut saw_failed = false;
+    let mut saw_reg_ack = false;
+    while !(saw_failed && saw_reg_ack) {
+        let frames = received.recv_timeout(Duration::from_millis(80)).unwrap();
+        if let Ok((id, cache, rank)) = wire::registration_ack(&frames) {
+            assert_eq!((id, cache.as_str(), rank), (8, "cache-b", 0));
+            saw_reg_ack = true;
+        } else {
+            let msg = StatusMessage::from_frames(&frames).unwrap();
+            assert_eq!((msg.room, msg.status), (0, TransferPoll::Failed));
+            saw_failed = true;
+        }
+    }
+    assert!(replaced_at.elapsed() < Duration::from_millis(80));
+    assert!(peer.state().pending_chunks.is_empty());
+    assert!(dest_a.iter().all(|&b| b == 0));
+
+    // New room 1 (slot 0) transfers cleanly to `cache-b`.
+    preallocate_history(&peer, "cache-b", 1, &[1, 2, 3, 4], 8);
+    outbox.send(
+        "r1",
+        1,
+        22,
+        None,
+        Some(single_group_manifest(&[1, 2, 3, 4], 8)),
+    );
+    assert_eq!(status(&received), (1, TransferPoll::Success));
+    assert!(dest_b[4 * PACED_PAGE_BYTES..5 * PACED_PAGE_BYTES]
+        .iter()
+        .all(|&b| b == 0x7E));
+
+    drop(outbox);
+    worker.join().unwrap();
+}
+
+#[test]
+fn outbox_drop_drains_deferred_transfer_and_exits_worker() {
+    let native = NativeLibrary::new();
+    let mut source = vec![0u8; 5 * PACED_PAGE_BYTES];
+    source[PACED_PAGE_BYTES..2 * PACED_PAGE_BYTES].fill(0x3C);
+    let dest = vec![0u8; 5 * PACED_PAGE_BYTES];
+    let src_base = source.as_ptr() as u64;
+    let dst_base = dest.as_ptr() as u64;
+
+    let p_local = paced_sharded_contract(Some(src_base), 4, 5);
+    let p_wire = paced_sharded_contract(None, 4, 5);
+    let d_wire = paced_sharded_contract(Some(dst_base), 1, 5);
+    let incast = IncastConfig {
+        pace_gbytes_per_sec: 100.0,
+        min_stagger_us: 20_000, // slot 3 -> 60ms
+    };
+    let (peer, outbox, queue, worker) =
+        start_paced_worker(&native, &p_local, &p_wire, src_base, 4, 3, incast);
+
+    let receiver =
+        ts_mooncake::Engine::start(peer.transport.library.clone(), "127.0.0.1", "rdma", "")
+            .unwrap();
+    peer.transport
+        .engine()
+        .register(source.as_ptr() as usize, source.len())
+        .unwrap();
+    receiver
+        .register(dest.as_ptr() as usize, dest.len())
+        .unwrap();
+    let (decode, received) = decode_socket();
+    peer.handle_registration(&wire::registration_frames(
+        "127.0.0.1",
+        decode.port(),
+        receiver.session_id(),
+        "cache-a",
+        dst_base,
+        d_wire.as_bytes(),
+        1,
+        0,
+        7,
+    ));
+    let _ = received.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    preallocate_history(&peer, "cache-a", 0, &[1, 2, 3, 4], 8);
+    outbox.send(
+        "r0",
+        0,
+        11,
+        None,
+        Some(single_group_manifest(&[1, 2, 3, 4], 8)),
+    );
+    assert!(wait_until(Duration::from_secs(1), || queue.delayed_len() == 1));
+
+    // Dropping `outbox` closes the queue; the worker drains the delayed item and exits cleanly.
+    drop(outbox);
+    worker.join().unwrap();
+    assert_eq!(status(&received), (0, TransferPoll::Success));
+    assert!(dest[4 * PACED_PAGE_BYTES..5 * PACED_PAGE_BYTES]
+        .iter()
+        .all(|&b| b == 0x3C));
+    assert!(peer.state().pending_chunks.is_empty());
 }

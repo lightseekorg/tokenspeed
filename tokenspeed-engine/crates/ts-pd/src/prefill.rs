@@ -24,7 +24,7 @@
 //!
 //! Threads: one handles the control socket (registrations and
 //! pre-allocations), a few run transfers, sharded by destination session so
-//! one session's transfers stay ordered. The scheduling loop only registers
+//! one room's chunks stay ordered. The scheduling loop only registers
 //! requests, records usage and polls; the forward thread hands over each
 //! plan's remote decode and arms layerwise chunks ([`PrefillOutbox`]).
 //!
@@ -32,11 +32,11 @@
 //! transfer contract ([`crate::layout`]).
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque},
     ops::Range,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Condvar, Mutex, MutexGuard, RwLock,
+        mpsc, Arc, Condvar, Mutex, MutexGuard, RwLock, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -188,6 +188,33 @@ impl Destination {
     }
 }
 
+/// One destination of a full transfer that has been planned and awaits its
+/// incast pacing slot before `write_copies`.
+struct PreparedDestination {
+    stagger: Duration,
+    registration: Registration,
+    copies: Vec<Copy>,
+}
+
+/// Remaining destinations of a full transfer deferred in the worker's delay
+/// heap so waiting for an incast slot never head-of-line blocks other rooms.
+struct PreparedFull {
+    room: u64,
+    enqueued_at: Instant,
+    bootstrap_token: i64,
+    spec_candidate_ids: Option<Vec<i32>>,
+    /// Destinations still waiting to be written, sorted by `(stagger, decode_tp_rank)`.
+    pending: VecDeque<PreparedDestination>,
+    /// Destinations already written; reported together once `pending` drains.
+    completed_registrations: Vec<Registration>,
+}
+
+/// Result of running one chunk step on a transfer worker.
+enum TransferOutcome {
+    Done,
+    Deferred { deadline: Instant, chunk: Chunk },
+}
+
 /// Work for a transfer worker.
 enum Chunk {
     /// A room's whole KV is written: send it.
@@ -198,7 +225,13 @@ enum Chunk {
         source: Option<Arc<Manifest>>,
         bootstrap_token: i64,
         spec_candidate_ids: Option<Vec<i32>>,
+        /// When this rank's forward handed the room to the outbox; anchors
+        /// per-destination incast deadlines across concurrent Prefill ranks.
+        enqueued_at: Instant,
     },
+    /// Continuation of a `Full` transfer whose next destination waited for an
+    /// incast pacing deadline in the worker's non-blocking delay queue.
+    PreparedFull(Box<PreparedFull>),
     /// Layerwise: one prefill chunk's KV, sent an interval at a time as the
     /// forward writes it; the last chunk then reports the room done, once
     /// its bootstrap payload arrived.
@@ -225,6 +258,7 @@ impl Chunk {
                     .sum();
                 Some((source.prefix_len..source.prompt_len, pages))
             }
+            Self::PreparedFull(_) => None,
             Self::Layerwise {
                 selection,
                 final_window,
@@ -244,6 +278,7 @@ impl Chunk {
     fn room(&self) -> u64 {
         match self {
             Chunk::Full { room, .. } | Chunk::Layerwise { room, .. } => *room,
+            Chunk::PreparedFull(prepared) => prepared.room,
         }
     }
 }
@@ -496,11 +531,13 @@ struct Shared {
     metadata_ready: Condvar,
     /// RoCE many-to-one full-transfer incast pacing knobs, parsed at startup.
     incast: IncastConfig,
+    /// Weak handles to transfer worker queues so cancelling/failing a room
+    /// immediately evicts any delayed continuation without holding queues open.
+    transfer_queues: Vec<Weak<TransferQueue<QueuedChunk>>>,
 }
 
 const DEFAULT_INCAST_MIN_STAGGER_US: u64 = 2_000;
 const MAX_INCAST_PER_RANK_US: u64 = 50_000;
-const INCAST_SLEEP_SLICE: Duration = Duration::from_millis(5);
 /// Minimum transfer payload size (256 KiB) below which a transfer with few
 /// spans skips incast pacing so tiny prompts/metadata incur zero stagger.
 const INCAST_MIN_BYTES: u64 = 262_144;
@@ -617,7 +654,7 @@ fn compute_pd_incast_stagger<'a>(
         return Duration::ZERO;
     }
     let fanin = sender_count as u64;
-    let slot = (sender_index as u64).wrapping_add(room) % fanin;
+    let slot = ((sender_index as u64) + (room % fanin)) % fanin;
     if slot == 0 {
         return Duration::ZERO;
     }
@@ -716,6 +753,17 @@ impl Shared {
         };
         for route in routes {
             self.notify_failed(route, room);
+        }
+        self.cancel_delayed(room);
+    }
+
+    /// Evict any delayed incast-paced continuation for `room` so its
+    /// `PendingChunk` retires immediately on cancellation or failure.
+    fn cancel_delayed(&self, room: u64) {
+        for weak in &self.transfer_queues {
+            if let Some(queue) = weak.upgrade() {
+                queue.cancel_where(|queued| queued.chunk.room() == room);
+            }
         }
     }
 
@@ -1243,25 +1291,31 @@ impl Shared {
     }
 
     /// Run one chunk of transfer work.
-    fn transfer(&self, chunk: &Chunk) -> Result<(), String> {
+    fn transfer(&self, chunk: Chunk) -> Result<TransferOutcome, String> {
         match chunk {
             Chunk::Full {
                 room,
                 source,
                 bootstrap_token,
                 spec_candidate_ids,
+                enqueued_at,
             } => self.transfer_full(
-                *room,
+                room,
                 source.as_deref(),
-                *bootstrap_token,
+                bootstrap_token,
                 spec_candidate_ids,
+                enqueued_at,
             ),
+            Chunk::PreparedFull(prepared) => self.transfer_prepared_full(*prepared),
             Chunk::Layerwise {
                 room,
                 selection,
                 target_steps,
                 final_window,
-            } => self.transfer_layerwise(*room, selection, target_steps, final_window.is_some()),
+            } => {
+                self.transfer_layerwise(room, &selection, &target_steps, final_window.is_some())?;
+                Ok(TransferOutcome::Done)
+            }
         }
     }
 
@@ -1316,48 +1370,6 @@ impl Shared {
                     })
             })
             .collect()
-    }
-
-    /// Wait until a destination's stagger deadline relative to `transfer_start`
-    /// before starting its full-KV `write_copies`. Kept outside `write_copies`
-    /// so `kv_transfer_latency_seconds` records only the actual `write_cache`
-    /// duration; multi-destination rooms sort destinations by stagger so each
-    /// destination writes at its own collision-free slot without multiplying
-    /// wait time.
-    fn wait_for_incast_slot(
-        &self,
-        room: u64,
-        transfer_start: Instant,
-        registration: &Registration,
-        stagger: Duration,
-    ) -> Result<(), String> {
-        if stagger.is_zero() {
-            return Ok(());
-        }
-        let deadline = transfer_start + stagger;
-        let initial_wait = deadline.saturating_duration_since(Instant::now());
-        if initial_wait.is_zero() {
-            return Ok(());
-        }
-        tracing::debug!(
-            room,
-            decode_tp_rank = registration.decode_tp_rank,
-            sender_index = registration.planned.sender_index,
-            sender_count = registration.planned.sender_count,
-            stagger_us = stagger.as_micros() as u64,
-            wait_us = initial_wait.as_micros() as u64,
-            "pacing CachePD full transfer"
-        );
-        loop {
-            if self.state().ended(room) {
-                return Err("CachePD transfer room was cancelled or ended".to_owned());
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(());
-            }
-            thread::sleep(remaining.min(INCAST_SLEEP_SLICE));
-        }
     }
 
     fn write_copies(
@@ -1554,14 +1566,18 @@ impl Shared {
         Ok(())
     }
 
-    /// Write one room's KV to every destination and report.
+    /// Write one room's KV to every destination and report. When incast pacing
+    /// is enabled and a destination's stagger deadline is still in the future,
+    /// returns `TransferOutcome::Deferred` so the worker yields to ready rooms
+    /// instead of sleeping and head-of-line blocking its queue.
     fn transfer_full(
         &self,
         room: u64,
         source: Option<&Manifest>,
         bootstrap_token: i64,
-        spec_candidate_ids: &Option<Vec<i32>>,
-    ) -> Result<(), String> {
+        spec_candidate_ids: Option<Vec<i32>>,
+        enqueued_at: Instant,
+    ) -> Result<TransferOutcome, String> {
         let destinations = self
             .state()
             .destinations
@@ -1576,7 +1592,7 @@ impl Shared {
                 state.rooms.update(room, TransferPoll::Success);
                 state.destinations.remove(&room);
             }
-            return Ok(());
+            return Ok(TransferOutcome::Done);
         }
         let registrations = self.live_registrations(&destinations)?;
         let source = source.ok_or("Cache-transfer source manifest is unavailable")?;
@@ -1598,40 +1614,280 @@ impl Shared {
                 copies.iter(),
                 self.incast,
             );
-            prepared.push((stagger, registration, copies));
+            prepared.push(PreparedDestination {
+                stagger,
+                registration,
+                copies,
+            });
         }
-        if prepared.len() > 1 && prepared.iter().any(|(stagger, _, _)| !stagger.is_zero()) {
-            prepared
-                .sort_by_key(|(stagger, registration, _)| (*stagger, registration.decode_tp_rank));
+        if prepared.len() > 1 && prepared.iter().any(|dest| !dest.stagger.is_zero()) {
+            prepared.sort_by_key(|dest| (dest.stagger, dest.registration.decode_tp_rank));
         }
-        let transfer_start = Instant::now();
-        for (stagger, registration, copies) in &prepared {
-            self.wait_for_incast_slot(room, transfer_start, registration, *stagger)?;
-            self.write_copies(room, registration, copies)?;
-        }
-        let registrations: Vec<Registration> = prepared
-            .into_iter()
-            .map(|(_, registration, _)| registration)
-            .collect();
-        self.report_success(room, &registrations, bootstrap_token, spec_candidate_ids);
-        Ok(())
+        let total = prepared.len();
+        self.transfer_prepared_full(PreparedFull {
+            room,
+            enqueued_at,
+            bootstrap_token,
+            spec_candidate_ids,
+            pending: prepared.into(),
+            completed_registrations: Vec::with_capacity(total),
+        })
     }
 
-    fn run_worker(&self, queue: &mpsc::Receiver<QueuedChunk>) {
-        while let Ok(queued) = queue.recv() {
-            let chunk = &queued.chunk;
+    /// Continue sending a planned full transfer, deferring back to the worker's
+    /// delay queue whenever the next destination's stagger deadline is in the
+    /// future. Kept outside `write_copies` so `kv_transfer_latency_seconds`
+    /// records only the actual `write_cache` duration.
+    fn transfer_prepared_full(
+        &self,
+        mut prepared: PreparedFull,
+    ) -> Result<TransferOutcome, String> {
+        while let Some(next) = prepared.pending.front() {
+            if !next.stagger.is_zero() {
+                let deadline = prepared.enqueued_at + next.stagger;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    tracing::debug!(
+                        room = prepared.room,
+                        decode_tp_rank = next.registration.decode_tp_rank,
+                        sender_index = next.registration.planned.sender_index,
+                        sender_count = next.registration.planned.sender_count,
+                        stagger_us = next.stagger.as_micros() as u64,
+                        wait_us = remaining.as_micros() as u64,
+                        "deferring CachePD full transfer for incast pacing"
+                    );
+                    return Ok(TransferOutcome::Deferred {
+                        deadline,
+                        chunk: Chunk::PreparedFull(Box::new(prepared)),
+                    });
+                }
+            }
+            let dest = prepared.pending.pop_front().expect("checked front");
+            if self.session_failed(&dest.registration.cache_id) {
+                return Err(format!(
+                    "Decode session {} is not alive",
+                    dest.registration.cache_id
+                ));
+            }
+            self.write_copies(prepared.room, &dest.registration, &dest.copies)?;
+            prepared.completed_registrations.push(dest.registration);
+        }
+        self.report_success(
+            prepared.room,
+            &prepared.completed_registrations,
+            prepared.bootstrap_token,
+            &prepared.spec_candidate_ids,
+        );
+        Ok(TransferOutcome::Done)
+    }
+
+    fn run_worker(&self, queue: &TransferQueue<QueuedChunk>) {
+        while let Some(queued) = queue.recv() {
+            let QueuedChunk { chunk, retirement } = queued;
             let room = chunk.room();
             if !self.state().ended(room) {
                 tracing::debug!(room, "PD transfer worker received chunk");
-                if let Err(reason) = self.transfer(chunk) {
-                    if !self.state().ended(room) {
-                        tracing::error!(room, reason, "CachePD transfer failed");
-                        self.abort_room(room, &format!("CachePD transfer failed: {reason}"));
+                match self.transfer(chunk) {
+                    Ok(TransferOutcome::Done) => {
+                        tracing::debug!(room, "PD transfer worker finished chunk");
                     }
-                } else {
-                    tracing::debug!(room, "PD transfer worker finished chunk");
+                    Ok(TransferOutcome::Deferred { deadline, chunk }) => {
+                        queue.delay(deadline, QueuedChunk { chunk, retirement });
+                        // Close the race with a concurrent `end_room`: if the
+                        // room ended before `queue.delay` became visible to
+                        // `cancel_delayed`, evict our entry now.
+                        if self.state().ended(room) {
+                            queue.cancel_where(|queued| queued.chunk.room() == room);
+                        }
+                    }
+                    Err(reason) => {
+                        if !self.state().ended(room) {
+                            tracing::error!(room, reason, "CachePD transfer failed");
+                            self.abort_room(room, &format!("CachePD transfer failed: {reason}"));
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+struct DelayedItem<T> {
+    deadline: Instant,
+    seq: u64,
+    item: T,
+}
+
+impl<T> PartialEq for DelayedItem<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+
+impl<T> Eq for DelayedItem<T> {}
+
+impl<T> PartialOrd for DelayedItem<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T> Ord for DelayedItem<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Min-heap: earliest deadline first, then FIFO by sequence number.
+        other
+            .deadline
+            .cmp(&self.deadline)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct TransferQueueState<T> {
+    ready: VecDeque<T>,
+    delayed: BinaryHeap<DelayedItem<T>>,
+    next_seq: u64,
+    closed: bool,
+}
+
+/// Per-worker transfer queue with a non-blocking min-heap delay queue for
+/// incast-paced full transfers.
+///
+/// When a transfer defers until its stagger deadline, the worker keeps serving
+/// ready items immediately instead of sleeping; once a delayed item's deadline
+/// arrives, it takes priority over newly queued ready items.
+struct TransferQueue<T> {
+    state: Mutex<TransferQueueState<T>>,
+    wake: Condvar,
+}
+
+impl<T> TransferQueue<T> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(TransferQueueState {
+                ready: VecDeque::new(),
+                delayed: BinaryHeap::new(),
+                next_seq: 0,
+                closed: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn push(&self, item: T) -> Result<(), T> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err(item);
+        }
+        state.ready.push_back(item);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    fn delay(&self, deadline: Instant, item: T) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.delayed.push(DelayedItem {
+            deadline,
+            seq,
+            item,
+        });
+        self.wake.notify_one();
+    }
+
+    fn cancel_where(&self, mut pred: impl FnMut(&T) -> bool) {
+        let removed = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.ready.is_empty() && state.delayed.is_empty() {
+                return;
+            }
+            let mut removed = Vec::new();
+            if !state.ready.is_empty() {
+                let mut kept_ready = VecDeque::with_capacity(state.ready.len());
+                for item in state.ready.drain(..) {
+                    if pred(&item) {
+                        removed.push(item);
+                    } else {
+                        kept_ready.push_back(item);
+                    }
+                }
+                state.ready = kept_ready;
+            }
+            if !state.delayed.is_empty() {
+                let mut kept_delayed = BinaryHeap::with_capacity(state.delayed.len());
+                for entry in state.delayed.drain() {
+                    if pred(&entry.item) {
+                        removed.push(entry.item);
+                    } else {
+                        kept_delayed.push(entry);
+                    }
+                }
+                state.delayed = kept_delayed;
+            }
+            if !removed.is_empty() {
+                self.wake.notify_one();
+            }
+            removed
+        };
+        // Drop evicted items outside `self.state` so `PendingChunk::drop` never
+        // acquires `Shared.state` while holding `TransferQueue.state`.
+        drop(removed);
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        self.wake.notify_all();
+    }
+
+    #[cfg(test)]
+    fn delayed_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delayed
+            .len()
+    }
+
+    fn recv(&self) -> Option<T> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(top) = state.delayed.peek() {
+                if top.deadline <= Instant::now() {
+                    return state.delayed.pop().map(|entry| entry.item);
+                }
+            }
+            if let Some(item) = state.ready.pop_front() {
+                return Some(item);
+            }
+            if let Some(top) = state.delayed.peek() {
+                let wait = top.deadline.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    return state.delayed.pop().map(|entry| entry.item);
+                }
+                let (guard, _) = self
+                    .wake
+                    .wait_timeout(state, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                continue;
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Owns the transfer workers' queues and closes them once the last
+/// `PrefillOutbox` clone drops.
+struct WorkerQueues(Vec<Arc<TransferQueue<QueuedChunk>>>);
+
+impl Drop for WorkerQueues {
+    fn drop(&mut self) {
+        for queue in &self.0 {
+            queue.close();
         }
     }
 }
@@ -1639,7 +1895,7 @@ impl Shared {
 /// A queued or executing transfer holds its room until the job is dropped.
 struct QueuedChunk {
     chunk: Chunk,
-    _retirement: PendingChunk,
+    retirement: PendingChunk,
 }
 
 struct PendingChunk {
@@ -1676,7 +1932,7 @@ impl Drop for PendingChunk {
 #[derive(Clone)]
 pub struct PrefillOutbox {
     shared: Arc<Shared>,
-    queues: Arc<Vec<mpsc::Sender<QueuedChunk>>>,
+    queues: Arc<WorkerQueues>,
     staged: Staged,
     /// Layerwise: the producer steps armed so far, modulo `STEP_COUNT_MAX`
     /// (the host half of `StepCounter`).
@@ -1897,6 +2153,7 @@ impl PrefillOutbox {
                 source,
                 bootstrap_token,
                 spec_candidate_ids,
+                enqueued_at: Instant::now(),
             },
         );
     }
@@ -1950,15 +2207,15 @@ impl PrefillOutbox {
             *state.pending_chunks.entry(room).or_default() += 1;
             let queued = QueuedChunk {
                 chunk,
-                _retirement: PendingChunk {
+                retirement: PendingChunk {
                     shared: self.shared.clone(),
                     room,
                 },
             };
-            ((ports % self.queues.len() as u64) as usize, queued)
+            ((ports % self.queues.0.len() as u64) as usize, queued)
         };
         let final_transfer = queued.chunk.final_transfer();
-        if self.queues[shard].send(queued).is_err() {
+        if self.queues.0[shard].push(queued).is_err() {
             self.shared
                 .abort_room(room, "the PD transfer workers stopped");
         } else if let Some((window, pages)) = final_transfer {
@@ -2137,6 +2394,11 @@ impl PrefillPeer {
             .as_ref()
             .map(Layerwise::interval_fields)
             .unwrap_or_default();
+        let queues: Vec<Arc<TransferQueue<QueuedChunk>>> = (0..config.transfer_workers.max(1))
+            .map(|_| Arc::new(TransferQueue::new()))
+            .collect();
+        let transfer_queues: Vec<Weak<TransferQueue<QueuedChunk>>> =
+            queues.iter().map(Arc::downgrade).collect();
         let shared = Arc::new(Shared {
             transport,
             layout: config.layout,
@@ -2149,6 +2411,7 @@ impl PrefillPeer {
             interval_fields,
             metadata_ready: Condvar::new(),
             incast,
+            transfer_queues,
         });
         let stop = Arc::new(AtomicBool::new(false));
         {
@@ -2178,14 +2441,13 @@ impl PrefillPeer {
                     }
                 })?;
         }
-        let mut queues = Vec::with_capacity(config.transfer_workers.max(1));
-        for index in 0..config.transfer_workers.max(1) {
-            let (queue, chunks) = mpsc::channel();
+        let worker_queues = Arc::new(WorkerQueues(queues));
+        for (index, queue) in worker_queues.0.iter().enumerate() {
+            let queue = queue.clone();
             let shared = shared.clone();
             thread::Builder::new()
                 .name(format!("ts-pd-transfer-{index}"))
-                .spawn(move || shared.run_worker(&chunks))?;
-            queues.push(queue);
+                .spawn(move || shared.run_worker(&queue))?;
         }
 
         let mut payload = config.bootstrap_payload.clone();
@@ -2200,7 +2462,7 @@ impl PrefillPeer {
         }
         let outbox = PrefillOutbox {
             shared: shared.clone(),
-            queues: Arc::new(queues),
+            queues: worker_queues,
             staged: Staged::default(),
             armed_steps: Arc::new(Mutex::new(0)),
         };
@@ -2930,6 +3192,45 @@ mod tests {
             compute_pd_incast_stagger(0, 2, 8, std::slice::from_ref(&big_span), custom),
             Duration::from_micros(2_000)
         );
+        // Copy::Pages bandwidth-dominated path (`bw_us > min_stagger_us`):
+        // 60_000_000 bytes at 6.0 GB/s = 10_000 us per slot -> slot 3 = 30_000 us.
+        let bw_pages = Copy::Pages(ts_mooncake::PageGrid {
+            src_pages: vec![0; 60],
+            dst_pages: vec![0; 60],
+            fields: vec![[0, 0, 0, 0, 1_000_000]],
+        });
+        assert_eq!(
+            compute_pd_incast_stagger(0, 3, 8, std::slice::from_ref(&bw_pages), enabled),
+            Duration::from_micros(30_000)
+        );
+        // Per-slot cap (`MAX_INCAST_PER_RANK_US = 50_000` us):
+        // 600_000_000 bytes at 6.0 GB/s = 100_000 us -> clamped to 50_000 us per slot -> slot 2 = 100_000 us.
+        let huge_pages = Copy::Pages(ts_mooncake::PageGrid {
+            src_pages: vec![0; 600],
+            dst_pages: vec![0; 600],
+            fields: vec![[0, 0, 0, 0, 1_000_000]],
+        });
+        assert_eq!(
+            compute_pd_incast_stagger(0, 2, 8, std::slice::from_ref(&huge_pages), enabled),
+            Duration::from_micros(2 * MAX_INCAST_PER_RANK_US)
+        );
+        // `room = u64::MAX` with non-power-of-two `sender_count = 7` remains strictly collision-free.
+        let mut staggers: Vec<Duration> = (0..7)
+            .map(|idx| {
+                compute_pd_incast_stagger(
+                    u64::MAX,
+                    idx,
+                    7,
+                    std::slice::from_ref(&big_span),
+                    enabled,
+                )
+            })
+            .collect();
+        staggers.sort();
+        let expected: Vec<Duration> = (0..7u64)
+            .map(|slot| Duration::from_micros(slot * DEFAULT_INCAST_MIN_STAGGER_US))
+            .collect();
+        assert_eq!(staggers, expected);
     }
 
     #[test]
@@ -3157,6 +3458,111 @@ mod tests {
         assert!(IncastConfig::parse_values(Some("inf"), None).is_err());
         assert!(IncastConfig::parse_values(None, Some("abc")).is_err());
         assert!(IncastConfig::parse_values(None, Some("50001")).is_err());
+    }
+
+    #[test]
+    fn transfer_queue_does_not_head_of_line_block_ready_work() {
+        let queue = Arc::new(TransferQueue::new());
+        let now = Instant::now();
+        // Room 1 is deferred for 120ms; Room 2 arrives ready immediately.
+        queue.delay(now + Duration::from_millis(120), 1u64);
+        queue.push(2u64).unwrap();
+
+        let started = Instant::now();
+        assert_eq!(queue.recv(), Some(2));
+        assert!(
+            started.elapsed() < Duration::from_millis(60),
+            "ready item must not wait behind a delayed item"
+        );
+
+        queue.close();
+        assert_eq!(queue.recv(), Some(1));
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "delayed item should still wait until its deadline"
+        );
+        assert_eq!(queue.recv(), None);
+    }
+
+    #[test]
+    fn transfer_queue_orders_delayed_by_deadline_prioritizes_due_and_cancels_promptly() {
+        #[derive(Debug)]
+        struct DropFlag {
+            room: u64,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let queue = Arc::new(TransferQueue::new());
+        let now = Instant::now();
+        let cancelled_flag = Arc::new(AtomicBool::new(false));
+        let due_flag = Arc::new(AtomicBool::new(false));
+        let later_flag = Arc::new(AtomicBool::new(false));
+        let ready_flag = Arc::new(AtomicBool::new(false));
+
+        // Room 10 is already due; Room 20 is due in 30ms; Room 30 is due in 300ms (cancelled);
+        // Room 40 is freshly ready.
+        queue.delay(
+            now.checked_sub(Duration::from_millis(5)).unwrap_or(now),
+            DropFlag {
+                room: 10,
+                dropped: due_flag.clone(),
+            },
+        );
+        queue.delay(
+            now + Duration::from_millis(30),
+            DropFlag {
+                room: 20,
+                dropped: later_flag.clone(),
+            },
+        );
+        queue.delay(
+            now + Duration::from_millis(300),
+            DropFlag {
+                room: 30,
+                dropped: cancelled_flag.clone(),
+            },
+        );
+        queue
+            .push(DropFlag {
+                room: 40,
+                dropped: ready_flag.clone(),
+            })
+            .unwrap();
+
+        // Cancelling Room 30 drops its retirement handle immediately without waiting 300ms.
+        queue.cancel_where(|item| item.room == 30);
+        assert!(cancelled_flag.load(Ordering::SeqCst));
+
+        // Due delayed item (Room 10) takes priority over freshly queued ready item (Room 40).
+        let first = queue.recv().unwrap();
+        assert_eq!(first.room, 10);
+        drop(first);
+        assert!(due_flag.load(Ordering::SeqCst));
+
+        // Ready Room 40 runs immediately without waiting for Room 20's 30ms deadline.
+        let second = queue.recv().unwrap();
+        assert_eq!(second.room, 40);
+        drop(second);
+        assert!(ready_flag.load(Ordering::SeqCst));
+
+        // Room 20 runs once its 30ms deadline arrives, then closed queue exits cleanly.
+        queue.close();
+        let third = queue.recv().unwrap();
+        assert_eq!(third.room, 20);
+        drop(third);
+        assert!(later_flag.load(Ordering::SeqCst));
+        assert!(queue.recv().is_none());
+        assert!(queue
+            .push(DropFlag {
+                room: 50,
+                dropped: Arc::new(AtomicBool::new(false)),
+            })
+            .is_err());
     }
 }
 
