@@ -90,6 +90,15 @@ type BatchGetInto = unsafe extern "C" fn(
     usize,
     *mut i64,
 ) -> c_int;
+type BatchGetIntoWithRetirement = unsafe extern "C" fn(
+    *mut c_void,
+    *const *const c_char,
+    *const *mut c_void,
+    *const usize,
+    usize,
+    *mut i64,
+    *mut u8,
+) -> c_int;
 type BatchPutFrom = unsafe extern "C" fn(
     *mut c_void,
     *const *const c_char,
@@ -111,6 +120,7 @@ pub struct StoreLibrary {
     unregister_buffer: UnregisterBuffer,
     batch_is_exist: BatchIsExist,
     batch_get_into: BatchGetInto,
+    batch_get_into_with_retirement: Option<BatchGetIntoWithRetirement>,
     batch_put_from: BatchPutFrom,
     remove_by_regex: RemoveByRegex,
     /// Keeps the functions above mapped.
@@ -151,6 +161,12 @@ impl StoreLibrary {
                 batch_get_into: *library
                     .get(b"mooncake_store_batch_get_into")
                     .map_err(load_error)?,
+                batch_get_into_with_retirement: library
+                    .get::<BatchGetIntoWithRetirement>(
+                        b"mooncake_store_batch_get_into_with_retirement",
+                    )
+                    .ok()
+                    .map(|symbol| *symbol),
                 batch_put_from: *library
                     .get(b"mooncake_store_batch_put_from")
                     .map_err(load_error)?,
@@ -196,6 +212,29 @@ pub struct StoreSetup {
 pub struct Store {
     library: Arc<StoreLibrary>,
     raw: NonNull<c_void>,
+}
+
+/// Read statuses and independent evidence that each destination is no longer
+/// in use by native transfers. A failed metadata query can retire safely even
+/// when its status is a generic internal error.
+pub struct GetResults {
+    /// Bytes read on success, or a negative Store error code, for each key.
+    pub results: Vec<i64>,
+    /// Whether native I/O has finished using each corresponding destination.
+    pub retired: Vec<bool>,
+}
+
+impl GetResults {
+    fn new(results: Vec<i64>, native_retired: Vec<u8>) -> Self {
+        let retired = results
+            .iter()
+            .zip(native_retired)
+            // OBJECT_NOT_FOUND precedes transfers. Other negative statuses
+            // need explicit native evidence, never a status-code allowlist.
+            .map(|(&status, proof)| status >= 0 || status == -704 || proof == 1)
+            .collect();
+        Self { results, retired }
+    }
 }
 
 // SAFETY: the client is thread-safe; the Python binding relies on it from
@@ -340,24 +379,50 @@ impl Store {
         addrs: &[usize],
         sizes: &[usize],
     ) -> Result<Vec<i64>, Error> {
+        self.batch_get_into_with_retirement(keys, addrs, sizes)
+            .map(|outcome| outcome.results)
+    }
+
+    /// Read registered, nonoverlapping destinations and retain native
+    /// completion evidence. Older SDKs provide only conservative status-based
+    /// evidence; a generic error from them never permits buffer reuse.
+    pub fn batch_get_into_with_retirement(
+        &self,
+        keys: &[String],
+        addrs: &[usize],
+        sizes: &[usize],
+    ) -> Result<GetResults, Error> {
         if keys.len() != addrs.len() || keys.len() != sizes.len() {
             return Err(Error::Shape("keys, addresses and sizes"));
         }
         let keys_c = CKeys::new(keys)?;
         let buffers: Vec<*mut c_void> = addrs.iter().map(|&addr| addr as *mut c_void).collect();
         let mut results = vec![0_i64; keys.len()];
+        let mut retired = vec![0_u8; keys.len()];
         // SAFETY: every array holds `keys.len()` entries and outlives the
         // call; the ranges lie in a registered buffer the caller keeps
         // mapped until the call returns.
         let status = unsafe {
-            (self.library.batch_get_into)(
-                self.raw.as_ptr(),
-                keys_c.pointers.as_ptr(),
-                buffers.as_ptr(),
-                sizes.as_ptr(),
-                keys.len(),
-                results.as_mut_ptr(),
-            )
+            if let Some(read) = self.library.batch_get_into_with_retirement {
+                read(
+                    self.raw.as_ptr(),
+                    keys_c.pointers.as_ptr(),
+                    buffers.as_ptr(),
+                    sizes.as_ptr(),
+                    keys.len(),
+                    results.as_mut_ptr(),
+                    retired.as_mut_ptr(),
+                )
+            } else {
+                (self.library.batch_get_into)(
+                    self.raw.as_ptr(),
+                    keys_c.pointers.as_ptr(),
+                    buffers.as_ptr(),
+                    sizes.as_ptr(),
+                    keys.len(),
+                    results.as_mut_ptr(),
+                )
+            }
         };
         if status != 0 {
             return Err(Error::Call {
@@ -365,7 +430,7 @@ impl Store {
                 status: i64::from(status),
             });
         }
-        Ok(results)
+        Ok(GetResults::new(results, retired))
     }
 
     /// Store the registered `sizes[i]` bytes at `addrs[i]` as object
@@ -444,6 +509,20 @@ pub fn regex_escape(pattern: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_failure_retires_only_with_native_completion_evidence() {
+        let failed_query = GetResults::new(vec![-1, -800], vec![1, 0]);
+        assert_eq!(failed_query.results, [-1, -800]);
+        assert_eq!(failed_query.retired, [true, false]);
+
+        let old_sdk = GetResults::new(vec![-1, -704, 8], vec![0, 0, 0]);
+        assert_eq!(old_sdk.retired, [false, true, true]);
+        // A later successful query/read can use the same retired destination.
+        let retried = GetResults::new(vec![8], vec![1]);
+        assert_eq!(retried.results, [8]);
+        assert_eq!(retried.retired, [true]);
+    }
 
     unsafe extern "C" fn default_setup(
         _: *mut c_void,

@@ -3466,6 +3466,33 @@ mod tests {
         assert_eq!(closes.load(Ordering::SeqCst), 1);
     }
     #[test]
+    fn retired_metadata_error_allows_retry_and_clean_shutdown() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let calls = attempts.clone();
+        let closes = Arc::new(AtomicUsize::new(0));
+        let mut harness = Harness::new(
+            TestStore {
+                closes: closes.clone(),
+                metadata_get: Some(Box::new(move |_| {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(StoreError("placement query failed before transfer".into()))
+                    } else {
+                        Ok(Some(b"layout".to_vec()))
+                    }
+                })),
+                ..TestStore::new()
+            },
+            CONFIG,
+        );
+        let handle = harness.executor().metadata();
+        assert!(handle.get("layout").is_err());
+        assert_eq!(handle.get("layout").unwrap(), Some(b"layout".to_vec()));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        harness.close(Duration::from_secs(1)).unwrap();
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn unretired_metadata_quarantines_the_connection() {
         let closes = Arc::new(AtomicUsize::new(0));
         let mut harness = Harness::new(

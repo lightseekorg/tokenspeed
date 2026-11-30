@@ -842,6 +842,12 @@ winner; readers validate descriptors and keep a bounded in-memory snapshot.
 Publication and discovery run every ten seconds on a background worker through
 the existing Store client, outside the scheduler lock. Metadata scratch memory
 is registered separately and participates in executor retirement and shutdown.
+The optional Store C ABI `batch_get_into_with_retirement` preserves per-target
+completion evidence: a failed placement query has submitted no transfer, so its
+scratch buffer stays reusable and a later catalog refresh can recover without
+restarting the worker. Status-only SDKs retain conservative handling of generic
+errors. Unknown transfer completion still quarantines the destination; a timer
+or a healthy replacement Master is not proof that old I/O has ended.
 Missing, evicted or incompatible descriptors yield a conservative miss;
 ordinary PUT and same-layout restoration continue. Cross-layout reuse requires
 both the descriptor and the complete source checkpoint to remain available.

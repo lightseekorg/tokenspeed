@@ -163,6 +163,31 @@ impl MetadataBuffer {
             len: self.bytes.len(),
         }
     }
+
+    fn available(&mut self) -> Result<&mut Self, StoreError> {
+        if !self.retired {
+            return Err(StoreError("layout metadata staging is quarantined".into()));
+        }
+        Ok(self)
+    }
+
+    fn finish_read(&mut self, outcome: IoResult) -> Result<Option<Vec<u8>>, StoreError> {
+        self.retired = outcome.retired;
+        if !outcome.retired {
+            return Err(StoreError("layout metadata read has not retired".into()));
+        }
+        if !outcome.success[0] {
+            if outcome.object_failures[0] {
+                return Ok(None);
+            }
+            return Err(StoreError("layout metadata read failed".into()));
+        }
+        let length = u32::from_le_bytes(self.bytes[..4].try_into().unwrap()) as usize;
+        if length > self.bytes.len() - 4 {
+            return Err(StoreError("invalid layout metadata frame".into()));
+        }
+        Ok(Some(self.bytes[4..4 + length].to_vec()))
+    }
 }
 
 impl MooncakeStore {
@@ -173,10 +198,7 @@ impl MooncakeStore {
         let buffer = slot
             .as_mut()
             .ok_or_else(|| StoreError("layout metadata staging is closed".into()))?;
-        if !buffer.retired {
-            return Err(StoreError("layout metadata staging is quarantined".into()));
-        }
-        Ok(buffer)
+        buffer.available()
     }
 
     /// Load `library`, connect as `setup` says and register the Host pool.
@@ -301,21 +323,7 @@ impl Store for MooncakeStore {
                 size: buffer.bytes.len(),
             }],
         )?;
-        buffer.retired = outcome.retired;
-        if !outcome.retired {
-            return Err(StoreError("layout metadata read has not retired".into()));
-        }
-        if !outcome.success[0] {
-            if outcome.object_failures[0] {
-                return Ok(None);
-            }
-            return Err(StoreError("layout metadata read failed".into()));
-        }
-        let length = u32::from_le_bytes(buffer.bytes[..4].try_into().unwrap()) as usize;
-        if length > buffer.bytes.len() - 4 {
-            return Err(StoreError("invalid layout metadata frame".into()));
-        }
-        Ok(Some(buffer.bytes[4..4 + length].to_vec()))
+        buffer.finish_read(outcome)
     }
     fn metadata_put(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
         if bytes.len() > crate::store::MAX_METADATA_BYTES - 4 {
@@ -388,9 +396,11 @@ impl Store for MooncakeStore {
         let (addrs, sizes) = Self::addresses(host, ranges);
         let results = self
             .client
-            .batch_get_into(keys, &addrs, &sizes)
+            .batch_get_into_with_retirement(keys, &addrs, &sizes)
             .map_err(failed)?;
-        Ok(get_outcome(&results, &sizes))
+        let mut outcome = get_outcome(&results.results, &sizes);
+        outcome.retired = results.retired.iter().all(|&retired| retired);
+        Ok(outcome)
     }
 
     fn batch_put_from(
@@ -474,6 +484,47 @@ mod tests {
 
     const RPC_FAIL: i32 = -900;
     const RPC_TIMEOUT: i32 = -901;
+
+    #[test]
+    fn retired_query_failure_allows_next_metadata_read_without_reopening() {
+        let mut buffer = MetadataBuffer::allocate();
+        let address = buffer.host().base;
+        buffer.retired = false;
+        let failed = IoResult {
+            success: vec![false],
+            retired: true, // Native placement-query failure, before transfer.
+            object_failures: vec![false],
+        };
+        assert!(buffer.finish_read(failed).is_err());
+        assert!(buffer.available().is_ok());
+        buffer.bytes[..4].copy_from_slice(&6_u32.to_le_bytes());
+        buffer.bytes[4..10].copy_from_slice(b"layout");
+        buffer.retired = false;
+        let read = buffer
+            .finish_read(IoResult {
+                success: vec![true],
+                retired: true,
+                object_failures: vec![false],
+            })
+            .unwrap();
+        assert_eq!(read, Some(b"layout".to_vec()));
+        assert_eq!(buffer.host().base, address);
+        assert!(buffer.available().is_ok());
+    }
+
+    #[test]
+    fn unknown_transfer_completion_still_blocks_metadata_buffer_reuse() {
+        let mut buffer = MetadataBuffer::allocate();
+        buffer.retired = false;
+        assert!(buffer
+            .finish_read(IoResult {
+                success: vec![false],
+                retired: false,
+                object_failures: vec![false],
+            })
+            .is_err());
+        assert!(buffer.available().is_err());
+    }
 
     #[test]
     fn put_claims_filter_only_overlapping_objects_and_release_before_submission() {
