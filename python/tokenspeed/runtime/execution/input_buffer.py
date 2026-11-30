@@ -110,27 +110,23 @@ class InputBuffers:
             self.mrope_positions_buf = torch.zeros(
                 (3, max_num_tokens), dtype=torch.int64
             )
-            # Per-row slot vectors, adjacent so one H2D carries them all (see
-            # _stage_row_slots): [fresh execution slots | execution slots |
-            # request-pool rows], max_bs each. A forward's k fresh slots are
-            # staged at the END of the first segment, so they, the execution
-            # slots (padding tail included) and the request-pool rows form one
-            # contiguous range.
+            # Per-row slot vectors, stacked as (3, max_bs) so one H2D carries
+            # them all (see _stage_row_slots): [fresh execution slots,
+            # execution slots, request-pool rows].
             self.execution_slot_padding = RequestSlotLayout(max_bs).padding
-            row_slots = torch.zeros((3, max_bs), dtype=torch.int64)
-            row_slots[1].fill_(self.execution_slot_padding)
-            self._row_slots_flat = row_slots.view(-1)
-            self._fresh_execution_slots = self._row_slots_flat[:0]
+            self._row_slots = torch.zeros((3, max_bs), dtype=torch.int64)
+            self._row_slots[1].fill_(self.execution_slot_padding)
+            self._fresh_execution_slots = self._row_slots[0, :0]
             # Each row's execution slot (1..max_bs): the record row a backend
             # keeps per-forward-row workspace in (a PD decode node's decode
             # permit, the request-pool row on every other role). Rows past the
             # batch, graph padding included, hold execution_slot_padding.
-            self.execution_slots_buf = row_slots[1]
-            self.req_pool_indices_buf = row_slots[2]
-            # What a dummy forward reads from the last two segments: every
+            self.execution_slots_buf = self._row_slots[1]
+            self.req_pool_indices_buf = self._row_slots[2]
+            # What a dummy forward reads from the last two rows: every
             # execution slot padding, every request-pool row 0. One device
-            # copy of a prefix restores them (_reset_row_slots).
-            self._dummy_row_slots = row_slots[1:].clone().view(-1)
+            # copy restores them (_reset_row_slots).
+            self._dummy_row_slots = self._row_slots[1:].clone()
             self.state_write_req_pool_indices_buf = torch.full(
                 (max_bs,), state_write_padding_pool_index, dtype=torch.int64
             )
@@ -410,53 +406,48 @@ class InputBuffers:
     ) -> torch.Tensor:
         """Upload a forward's per-row slot vectors in ONE H2D.
 
-        ``staging`` is this step's pinned int64 vector of
-        ``k + max_bs + bs`` entries, laid out like the device range it fills:
-        the k fresh execution slots (the last k entries of the first
-        ``_row_slots_flat`` segment), every row's execution slot followed by
-        the padding slot up to ``max_bs`` (all of ``execution_slots_buf``, so
-        graph padding rows read ``execution_slot_padding`` with no separate
-        fill), then the bs request-pool rows. Saves the fresh-slot slice for
-        :meth:`fresh_execution_slots`.
+        ``staging`` is this step's pinned int64 buffer of ``3 * max_bs``
+        entries viewed as ``(3, max_bs)`` matching ``_row_slots``: row 0 holds
+        the k fresh execution slots left-aligned (the unused bubble
+        ``[k:max_bs]`` is unread), row 1 holds every row's execution slot
+        followed by the padding slot (all of ``execution_slots_buf``, so graph
+        padding rows read ``execution_slot_padding`` with no separate fill),
+        and row 2 holds the request-pool rows followed by 0s. Saves the
+        fresh-slot slice for :meth:`fresh_execution_slots`.
 
         Returns:
             The staged request-pool rows, a view of ``staging``.
         """
         num_fresh = len(fresh_execution_slots)
         batch_size = len(req_pool_indices)
-        rows = staging.numpy()
-        rows[:num_fresh] = fresh_execution_slots
-        slots = rows[num_fresh : num_fresh + self.max_bs]
-        slots[:batch_size] = execution_slots
-        slots[batch_size:] = self.execution_slot_padding
-        rows[num_fresh + self.max_bs :] = req_pool_indices
-        start = self.max_bs - num_fresh
-        self._row_slots_flat[start : start + staging.numel()].copy_(
-            staging, non_blocking=True
-        )
-        self._fresh_execution_slots = self._row_slots_flat[start : self.max_bs]
-        return staging[num_fresh + self.max_bs :]
+        staged = staging.view(3, self.max_bs)
+        rows = staged.numpy()
+        rows[0, :num_fresh] = fresh_execution_slots
+        rows[1, :batch_size] = execution_slots
+        rows[1, batch_size:] = self.execution_slot_padding
+        rows[2, :batch_size] = req_pool_indices
+        rows[2, batch_size:] = 0
+        self._row_slots.copy_(staged, non_blocking=True)
+        self._fresh_execution_slots = self._row_slots[0, :num_fresh]
+        return staged[2, :batch_size]
 
-    def _reset_row_slots(self, batch_size: int) -> None:
-        """Give a dummy forward every execution slot as padding and request
-        rows ``[:batch_size]`` as 0, and forget the fresh slots.
+    def _reset_row_slots(self) -> None:
+        """Give a dummy forward every execution slot as padding and every
+        request row as 0, and forget the fresh slots.
 
         One device copy of the packed template does both, the whole execution
         slot vector included: a dummy batch smaller than the last served one
         (a DP-idle replay at a smaller graph bucket, a capture) must read no
         served slot past its rows either.
         """
-        self._fresh_execution_slots = self._row_slots_flat[:0]
-        end = self.max_bs + batch_size
-        self._row_slots_flat[self.max_bs : self.max_bs + end].copy_(
-            self._dummy_row_slots[:end]
-        )
+        self._fresh_execution_slots = self._row_slots[0, :0]
+        self._row_slots[1:].copy_(self._dummy_row_slots)
 
     def forget_served_slots(self) -> None:
         """Return the execution slots to their startup state: all padding, no
         fresh slot. On the current stream, outside any graph; for the dummy
         forwards of a recapture after serving."""
-        self._reset_row_slots(0)
+        self._reset_row_slots()
 
     def fresh_execution_slots(self) -> torch.Tensor:
         """The device execution slots of the last filled forward's fresh rows.
@@ -514,7 +505,7 @@ class InputBuffers:
             compress(execution_slots, forward_op.execution_slot_fresh)
         )
         row_slots_cpu, input_lengths_cpu = self._bulk_pinned(
-            (len(fresh_execution_slots) + self.max_bs + batch_size, torch.int64),
+            (3 * self.max_bs, torch.int64),
             (len(input_lengths), torch.int32),
         )
         req_pool_indices_cpu = self._stage_row_slots(
@@ -884,7 +875,7 @@ class InputBuffers:
             self.mrope_positions_buf[:, :total_tokens].zero_()
         # Request rows 0 and every execution slot padding, in the launch that
         # zeroed the request rows alone before execution slots.
-        self._reset_row_slots(batch_size)
+        self._reset_row_slots()
         if batch_size > 0:
             self.input_lengths_buf[:batch_size].zero_()
             self.state_write_req_pool_indices_buf[:batch_size].fill_(
