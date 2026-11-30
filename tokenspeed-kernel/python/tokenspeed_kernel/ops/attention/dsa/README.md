@@ -132,8 +132,7 @@ in int32, but past 2048 rows of a 1M-wide table their products do not. The
 runtime also keeps one tile below 2^31 logits elements, because the
 persistent top-k and the portable scorer offset rows in 32-bit arithmetic.
 The mask preserves mandatory
-global windows as `+inf`; do not apply the ordinary decode non-finite cleanup
-after those markings. Gathering bounds every selected offset before reading
+global windows as `+inf`. Gathering bounds every selected offset before reading
 positions or logits, then emits interleaved int32 position/FP32-score-bit views
 that runtime can exchange without repacking. Tie order remains unspecified,
 and gathering drops candidates scoring `-inf`. Attention-core selection and
@@ -366,13 +365,13 @@ On SM100-SM103 the `cute_dsl` leaf runs a decode step's indexer tail in two
 PDL-chained launches (`thirdparty/cute_dsl/k3_decode/dsa/indexer.py`) after the
 shared query quantization: a persistent tcgen05 scorer and a one-CTA-per-row
 select. It replaces the DeepGEMM leaf's block-table expansion, paged MQA logits,
-non-finite scrub, radix top-k and slot mapping, and ignores the `dsa_plan`.
+radix top-k and slot mapping, and ignores the `dsa_plan`.
 
 - Logits are bit-identical to `deep_gemm.fp8_paged_mqa_logits` on the same FP8
   query and FP32 weights: the same FP8 MMA (K 128 in four K 32 steps, FP32
   accumulator, keys as operand A) and DeepGEMM's FP32 head sum (`x + |x|`, two
   FMA chains over the head pairs, their sum halved, times the key's scale), with
-  NaN and `+inf` stored as `-inf` as the scrub would. They live in a
+  NaN and `+inf` stored as `-inf`. They live in a
   request-compact FP32 scratch no larger than DeepGEMM's `[tokens, block-table
   capacity]` output.
 - Selection is exact over FP32 order keys (`-0` ranks as `+0`): a row's top-k is
@@ -551,9 +550,10 @@ DeepGEMM's FP8 logits kernels take no query scale, so
 `quantize_index_query_weights` quantizes each (token, head) query to E4M3
 with the 1x128 token-group quantizer's arithmetic and folds that scale and
 `softmax_scale` into the head weights in one launch, bit-exact with NVIDIA's
-`quantize_fp8` followed by `combine_topk_weights`. Before the decode top-k,
-`scrub_nonfinite_logits` reads the per-request lengths and derives each
-verify row's causal candidate count itself.
+`quantize_fp8` followed by `combine_topk_weights`. DeepGEMM scores pass directly
+to top-k: ordinary prefill and decode selectors use each row's candidate
+length, including the causal window of each verify row. Batch-invariant
+selection masks the unused columns before its full-row top-k.
 
 FlashMLA sparse prefill (regular BF16 KV) and sparse decode (packed FP8 KV)
 also support `return_lse=True`. Both return natural-log LSE `[tokens, heads]`
