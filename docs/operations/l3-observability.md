@@ -120,7 +120,7 @@ settings; scale them with your `wait_timeout_ms` and watermarks.
 
 The example rules fire the following alerts:
 
-| Alert | Fires when | Severity |
+| Alert | Trigger condition | Severity |
 | --- | --- | --- |
 | `TokenSpeedL3OperationStuck` | A queued or running age stays above 30 s for 5 minutes | warning |
 | `TokenSpeedL3CompletionsUndelivered` | A completed age stays above 30 s for 5 minutes | warning |
