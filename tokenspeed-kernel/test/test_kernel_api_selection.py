@@ -3951,6 +3951,17 @@ def test_gfx950_dynamic_mxfp4_moe_selects_gluon_a4w4(
         a4w4 = plan()
         with_bias = plan(with_bias=True)
         bf16_activations = plan(internal_activation_dtype="input")
+        # GLM-5.3 at TP4: 512 intermediate values a rank, which the
+        # deferred-finalize EP kernel also serves, but only for callers that
+        # defer the finalize (Muse Spark at TP8).
+        glm_tp4 = plan(ispp=512, hidden=6144, a2a_backend="none", ep_size=1)
+        glm_tp4_deferred = plan(
+            ispp=512,
+            hidden=6144,
+            a2a_backend="none",
+            ep_size=1,
+            requires_deferred_finalize=True,
+        )
     finally:
         Platform.override(real_platform)
         registry.clear_cache()
@@ -3959,6 +3970,11 @@ def test_gfx950_dynamic_mxfp4_moe_selects_gluon_a4w4(
         a4w4,
         apply="gluon_mxfp4_a4w4_moe_apply_gfx950",
         preprocessor="gluon_mxfp4_a4w4_moe_weights_gfx950",
+    )
+    assert glm_tp4["apply_kernel_name"] == "gluon_mxfp4_a4w4_moe_apply_gfx950"
+    assert (
+        glm_tp4_deferred["apply_kernel_name"]
+        == "gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply"
     )
     assert with_bias["apply_kernel_name"] == "triton_mxfp4_precomputed_moe_apply"
     assert bf16_activations["apply_kernel_name"] == "gluon_mxfp4_precomputed_moe_apply"
