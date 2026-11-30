@@ -33,7 +33,9 @@
 //! serve, and [`EngineClient::wait_closed`] reports why: an engine announced
 //! its shutdown, the output socket failed, or the client was dropped. A
 //! supervisor waits on that instead of discovering the close from a failed
-//! request.
+//! request. A rank that dies without either signal shows only as silence;
+//! [`EngineClient::stale_engines`] answers that case, within the limits its
+//! documentation states.
 //!
 //! ```no_run
 //! # async fn run() -> ts_client::Result<()> {

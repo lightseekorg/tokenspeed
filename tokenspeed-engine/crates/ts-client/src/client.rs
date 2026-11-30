@@ -37,7 +37,7 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use tracing::{debug, error, warn};
+use tracing::{debug, warn};
 use ts_wire::{
     frames::{REQUEST_ADD, REQUEST_CONTROL, REQUEST_ENCODE},
     output::{FinishDetails, PromptTopLogprobs, TopLogprobs},
@@ -209,6 +209,13 @@ pub struct EngineLoad {
     received_at: Option<Instant>,
 }
 
+impl EngineLoad {
+    /// Reported within `max_age`.
+    fn received_within(&self, max_age: Duration) -> bool {
+        self.received_at.is_some_and(|at| at.elapsed() < max_age)
+    }
+}
+
 type StreamItem = std::result::Result<OutputChunk, StreamError>;
 
 struct Engine {
@@ -217,6 +224,21 @@ struct Engine {
     /// This client's attached request streams on the engine.
     in_flight: AtomicUsize,
     load: Mutex<EngineLoad>,
+    /// When the client finished the group handshake: the baseline an engine
+    /// that has not reported load yet is judged from, so a just-started group
+    /// is not stale before `max_age` has passed. The client reads
+    /// registrations only after every engine is ready, so this is the group's
+    /// completion, not each engine's own registration; a straggler delays
+    /// only everyone's baseline, never resets an earlier one.
+    connected_at: Instant,
+}
+
+impl Engine {
+    /// When this engine last showed it was alive: its latest load report, or
+    /// the completed group handshake when it has not reported yet.
+    fn last_activity(&self) -> Instant {
+        lock(&self.load).received_at.unwrap_or(self.connected_at)
+    }
 }
 
 struct Pending {
@@ -284,6 +306,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether the engine publishes load on its output wire: every engine that
+/// serves generate requests is its replica's frontend owner, and every
+/// frontend owner reports load (an encode server reports none).
+fn publishes_load(info: &EngineInfo) -> bool {
+    info.ready.takes(REQUEST_ADD)
 }
 
 /// Record `reason` as the client's close reason unless one is already set,
@@ -552,6 +581,9 @@ impl ClientListener {
         let config = self.config;
         let connected = handshake::accept(self.bound, &config).await?;
         let (input, input_recv) = connected.input.split();
+        // One instant for the whole group: the no-report baseline is the
+        // handshake's completion, not each map entry's own sampling.
+        let connected_at = Instant::now();
         let engines = connected
             .engines
             .into_iter()
@@ -560,6 +592,7 @@ impl ClientListener {
                 info,
                 in_flight: AtomicUsize::new(0),
                 load: Mutex::new(EngineLoad::default()),
+                connected_at,
             })
             .collect();
         let (closed_tx, _) = watch::channel(None);
@@ -609,12 +642,55 @@ impl EngineClient {
             .iter()
             .map(|engine| {
                 let load = *lock(&engine.load);
-                (load.kv_total_pages > 0
-                    && load.received_at.is_some_and(|at| at.elapsed() < max_age))
-                .then_some((engine.info.ready.data_parallel_rank, load))
+                (load.kv_total_pages > 0 && load.received_within(max_age))
+                    .then_some((engine.info.ready.data_parallel_rank, load))
             })
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default()
+    }
+
+    /// The generate-serving engines that have shown no sign of life within
+    /// `max_age`, by engine index: the ones a supervisor may treat as gone.
+    /// An engine that has not reported yet is judged from the completed group
+    /// handshake, so a worker that just started is not named until `max_age`
+    /// has passed; a rank that dies before its first report is still named
+    /// then, and is absent from both this set and `fresh_loads` during the
+    /// grace. This is not [`Self::fresh_loads`] inverted:
+    /// that set also requires capacity and is complete or empty as a whole,
+    /// and it is keyed by attention-DP rank (an engine index is
+    /// `first_engine_index` plus that rank).
+    ///
+    /// An ordinary peer EOF leaves no event: the output socket drops that
+    /// peer from its queue silently, so a rank whose process disappears may
+    /// close nothing in [`Self::wait_closed`], and its silence is the only
+    /// evidence. An abnormal peer read error or reset can still fail the
+    /// output socket and close the client.
+    ///
+    /// Only ages are judged: a report's for an engine that has reported, the
+    /// completed handshake's for one that has not. An idle engine reports
+    /// about once a second, so a bound below that names healthy idle engines;
+    /// a round publishes its report at the end and blocks for a weight load,
+    /// a memory release or resume, or a forward longer than `max_age`. The
+    /// client cannot see such an operation, so a caller that may run one must
+    /// keep `max_age` above its worst case instead of withdrawing on the
+    /// first sample; a rank blocked that way cannot be told from a dead one.
+    /// A quiet subset while other engines keep reporting points at those
+    /// engines; the whole group quiet points at a blocked group, not at every
+    /// rank dying at once, so never withdraw on a non-empty set alone.
+    /// The result is advisory and recoverable: a later report clears an
+    /// engine, and after the client closes no reports arrive, so every engine
+    /// eventually becomes stale. Routing keeps selecting a stale engine
+    /// until the caller acts. An encode server publishes no load and is left
+    /// out, so a killed one is reported by neither this nor
+    /// [`Self::wait_closed`].
+    pub fn stale_engines(&self, max_age: Duration) -> Vec<u16> {
+        self.shared
+            .engines
+            .iter()
+            .filter(|engine| publishes_load(&engine.info))
+            .filter(|engine| engine.last_activity().elapsed() >= max_age)
+            .map(|engine| engine.info.index)
+            .collect()
     }
 
     /// This client's attached request streams per engine, in index order.
@@ -644,6 +720,9 @@ impl EngineClient {
     /// The future owns its subscription, so it does not borrow the client: a
     /// supervisor may drop its last handle and still observe the
     /// [`StreamError::ClientClosed`] that the drop publishes.
+    ///
+    /// This misses a rank that disappears without announcing it; see
+    /// [`Self::stale_engines`] for that case.
     pub fn wait_closed(&self) -> impl Future<Output = StreamError> + Send + 'static {
         let mut closed = self.shared.closed_tx.subscribe();
         async move {
@@ -654,13 +733,10 @@ impl EngineClient {
                 if let Some(reason) = current {
                     return reason;
                 }
-                if closed.changed().await.is_err() {
-                    // The drop publishes this reason before it releases the
-                    // last sender, so losing the sender without one is a bug
-                    // worth reporting rather than hiding.
-                    error!("the client's close sender vanished without a reason");
-                    return StreamError::ClientClosed;
-                }
+                closed
+                    .changed()
+                    .await
+                    .expect("the client's close sender vanished without publishing a reason");
             }
         }
     }
@@ -899,9 +975,11 @@ async fn receive_outputs(shared: Arc<Shared>, mut output: PullSocket) {
         let message = match output.recv().await {
             Ok(message) => message,
             Err(error) => {
-                // This client's own output socket failed. A peer that goes
-                // away is not reported: a PULL socket drops it from its queue
-                // silently, so a rank that disappeared shows only as silence.
+                // An ordinary peer EOF is not reported: a PULL socket drops
+                // that peer from its queue silently, so a rank that
+                // disappeared may show only as silence (see
+                // `EngineClient::stale_engines`). A peer read error does
+                // surface here and closes the client.
                 warn!(%error, "output socket failed");
                 shared.close(StreamError::Transport(error.to_string()));
                 return;
