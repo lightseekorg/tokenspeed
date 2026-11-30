@@ -1154,8 +1154,8 @@ class GdnWYKernel:
                 value_values = cute.make_rmem_tensor((4, buffered), Float32)
                 for key_stage in cutlass.range_constexpr(128 // self.key_chunk):
                     if cutlass.const_expr(key_stage != 0):
-                        # Each buffer toggles phase when it is refilled two chunks later.
                         if cutlass.const_expr(self.pipeline_stages == 2):
+                            # Each buffer toggles phase when refilled two chunks later.
                             cute.arch.mbarrier_wait(
                                 state_barrier.iterator + key_stage % 2,
                                 (key_stage // 2) % 2,
@@ -1198,7 +1198,7 @@ class GdnWYKernel:
                     if cutlass.const_expr(
                         key_stage + self.pipeline_stages < 128 // self.key_chunk
                     ):
-                        # All warps must finish reading before TMA reuses this buffer.
+                        # All warps finish reading before the loader reuses this buffer.
                         cute.arch.sync_threads()
                         next_h = sH
                         next_barrier = state_barrier
@@ -1588,7 +1588,7 @@ def launch_gdn_wy(
         )
         warming_up = is_warming_up()
         if warming_up or key not in _COMPILED:
-            # Graph replay can change both the alignment and the launch tier.
+            # Different graph captures can require different alignment and launch tiers.
             for qkv_variant in (False, True):
                 for state_variant in (False, True):
                     if warming_up:
