@@ -32,6 +32,7 @@ from collections.abc import Iterable, Iterator
 from typing import Any
 
 import torch
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.qwen3_vision_config import Qwen3VLVisionConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -324,9 +325,10 @@ class Qwen3OmniMoeForConditionalGeneration(Qwen3MoeForCausalLM):
         )
         return {"image_encoder": shared, "video_encoder": shared}
 
+    @override
     def prepare_model_kwargs(
-        self, ctx: ForwardContext, input_ids: torch.Tensor, kwargs: dict
-    ) -> dict:
+        self, ctx: ForwardContext, input_ids: torch.Tensor, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
         model_kwargs = super().prepare_model_kwargs(ctx, input_ids, kwargs)
         multimodal_context = kwargs.get("multimodal_context")
         if (

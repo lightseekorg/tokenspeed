@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
 from tokenspeed_kernel.ops.quantization import try_output_fp8_quant_pack
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.qwen3_5_config import (
     Qwen3_5Config,
@@ -1526,9 +1527,10 @@ class Qwen3_5ForConditionalGeneration(BaseCausalLM):
             layer_idx: i for i, layer_idx in enumerate(sorted_capture_layers)
         }
 
+    @override
     def prepare_model_kwargs(
-        self, ctx: ForwardContext, input_ids: torch.Tensor, kwargs: dict
-    ) -> dict:
+        self, ctx: ForwardContext, input_ids: torch.Tensor, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
         model_kwargs = super().prepare_model_kwargs(ctx, input_ids, kwargs)
         multimodal_context = kwargs.get("multimodal_context")
         if (

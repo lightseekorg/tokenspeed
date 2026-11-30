@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Iterable, Sequence
+from typing import Any
 
 import torch
 from tokenspeed_kernel.ops.attention.prologue import qk_norm_rope
@@ -32,6 +33,7 @@ from tokenspeed_kernel.ops.gemm.cuda import dsv3_router_gemm
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 from transformers import MiniMaxM3VLTextConfig
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.minimax_m3_config import (
     MiniMaxM3Config,
@@ -1507,9 +1509,10 @@ class MiniMaxM3SparseForConditionalGeneration(MiniMaxM3SparseForCausalLM):
     def get_input_embeddings(self):
         return self.model.embed_tokens
 
+    @override
     def prepare_model_kwargs(
-        self, ctx: ForwardContext, input_ids: torch.Tensor, kwargs: dict
-    ) -> dict:
+        self, ctx: ForwardContext, input_ids: torch.Tensor, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
         model_kwargs = super().prepare_model_kwargs(ctx, input_ids, kwargs)
         multimodal_context = kwargs.get("multimodal_context")
         if (
