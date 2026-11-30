@@ -169,11 +169,22 @@ def _ragged_counts(size, tokens, shared, device):
     return counts.to(torch.int32)
 
 
+def _sent_words(counts, words):
+    """Mark which of every rank's ragged rows' ``words`` words travel.
+
+    Those in the units holding a row's counted words do, and so does every
+    rank's first unit."""
+    units = (counts.clamp(max=words) + 3) // 4
+    sent = torch.arange(words, device=counts.device) // 4 < units[..., None]
+    sent[:, 0, :4] = True
+    return sent
+
+
 def _check_ragged(state, size, generator, shared, tokens, rider):
     """Check one ragged gather of ``tokens`` rows of 2048 words.
 
-    ``rider`` bytes of rows ride along. Counted units match NCCL's, and the
-    rest keep 7."""
+    ``rider`` bytes of rows ride along. Sent units match NCCL's, and the rest
+    keep 7."""
     device = state.device
     counts = _ragged_counts(size, tokens, shared, device)
     words = _bytes(tokens * 8192, generator, device).view(torch.int32)
@@ -192,8 +203,7 @@ def _check_ragged(state, size, generator, shared, tokens, rider):
         cute_dsl_ll_all_gather_floats(state, words, out.view(-1), counts)
     got = out[:, : words.numel() * 4].view(torch.int32).view(size, tokens, 2048)
     want = expected[:, : words.numel() * 4].view(torch.int32).view(size, tokens, 2048)
-    units = (counts.clamp(max=2048) + 3) // 4
-    sent = torch.arange(2048, device=device) // 4 < units[..., None]
+    sent = _sent_words(counts, 2048)
     assert torch.equal(got[sent], want[sent])
     assert torch.all(got[~sent] == 0x07070707)
 
@@ -286,10 +296,50 @@ def _graph_replays_fresh_inputs(rank, size, rendezvous):
         lead = ragged_words.numel()
         got = ragged_out[:, :lead].view(torch.int32).view(size, 8, 2048)
         want = expected[:, :lead].view(torch.int32).view(size, 8, 2048)
-        sent = torch.arange(2048, device=device) // 4 < ((counts.clamp(max=2048) + 3) // 4)[..., None]  # fmt: skip
+        sent = _sent_words(counts, 2048)
         assert torch.equal(got[sent], want[sent])
         assert torch.all(got[~sent] == 0x07070707)
         assert torch.equal(ragged_rows, expected[:, lead:].view(size, 8, 1152).transpose(0, 1))  # fmt: skip
+    dist.destroy_process_group()
+
+
+def _lagging_empty_rank(rank, size, rendezvous):
+    """A rank whose ragged rows are all empty still holds its peers back.
+
+    Rank 0 starts its calls late and counts no words: its peers must not run
+    two calls ahead and overwrite the parity slots it has yet to read."""
+    device, group = _init(rank, size, rendezvous)
+    state = create_ll_exchange_state(
+        group,
+        device,
+        cap_bytes=CAP_BYTES,
+        float_cap_bytes=CAP_BYTES,
+        timeout_ns=5_000_000_000,
+        eligible=True,
+    )
+    generator = torch.Generator(device=device).manual_seed(6000 + rank)
+    shared = torch.Generator(device=device).manual_seed(6000)
+    tokens = 8
+    counts = torch.randint(1, 2049, (size, tokens), device=device, generator=shared)
+    counts = counts.to(torch.int32)
+    counts[0] = 0
+    calls = [_bytes(tokens * 8192, generator, device) for _ in range(4)]
+    expected = [_gathered_float_words(words) for words in calls]
+    outs = [torch.full_like(want, 7) for want in expected]
+    torch.cuda.synchronize()
+    dist.barrier()
+    if rank == 0:
+        torch.cuda._sleep(200_000_000)
+    for words, out in zip(calls, outs):
+        cute_dsl_ll_all_gather_floats(
+            state, words.view(torch.int32), out.view(-1), counts
+        )
+    torch.cuda.synchronize()
+    sent = _sent_words(counts, 2048)
+    for out, want in zip(outs, expected):
+        got = out.view(torch.int32).view(size, tokens, 2048)
+        want = want.view(torch.int32).view(size, tokens, 2048)
+        assert torch.equal(got[sent], want[sent])
     dist.destroy_process_group()
 
 
@@ -434,6 +484,10 @@ def test_exchange_matches_nccl(tmp_path):
 
 def test_graph_replays_fresh_inputs(tmp_path):
     _spawn(_graph_replays_fresh_inputs, tmp_path)
+
+
+def test_a_lagging_rank_with_empty_rows_holds_its_peers(tmp_path):
+    _spawn(_lagging_empty_rank, tmp_path)
 
 
 def test_epochs_skip_the_zeroed_workspace_past_32_bits(tmp_path):

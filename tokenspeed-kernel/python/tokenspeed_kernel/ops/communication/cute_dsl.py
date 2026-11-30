@@ -955,9 +955,9 @@ if current_platform().is_nvidia:
             counts: ``None``, or int32 ``[ranks, rows]`` on the state's
                 device, equal on every rank, that cuts ``input`` into
                 ``rows`` equal rows of whole 16-byte units: rank ``r`` sends
-                only the units holding row ``t``'s first ``counts[r][t]``
-                4-byte words, and the rest of its rows' landing keeps what
-                ``out`` held.
+                only its first unit and the units holding row ``t``'s first
+                ``counts[r][t]`` 4-byte words, and the rest of its rows'
+                landing keeps what ``out`` held.
 
         Returns:
             ``out``.

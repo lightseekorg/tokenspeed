@@ -270,8 +270,10 @@ calls as described earlier, and its workspace holds
 gather of 256 KiB per rank or more runs on every SM, a smaller one on 64 CTAs.
 Given `counts`, int32 `[ranks, rows]` and equal on every rank, its words are
 that many equal rows of whole units, and a rank sends, and every rank polls,
-only the units holding its row `t`'s first `counts[rank][t]` words: the others
-leave no rank, their slots stay armed, and their landing keeps what it held.
+only its first unit and the units holding its row `t`'s first
+`counts[rank][t]` words: the others leave no rank, their slots stay armed, and
+their landing keeps what it held. The first unit keeps every call waiting on
+every rank, so no rank runs two calls ahead of one whose counts are all zero.
 The owned decode top-k cuts every rank's score rows at that rank's local length
 this way.
 `AutoBackend.all_gather_float_words_single` takes it where it serves the size;

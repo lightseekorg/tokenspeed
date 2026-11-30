@@ -47,9 +47,11 @@ other ranks' in a second output, token-major.
 
 A float gather's units before ``lead`` can be ragged rows: equal rows of
 which every rank sends, and every rank receives, only the units holding a
-rank's first ``counts[rank][row]`` words, the counts every rank holds alike.
-Units past them are neither sent nor polled, so their slots stay armed and
-their landing keeps what it held.
+rank's first ``counts[rank][row]`` words, the counts every rank holds alike,
+and its first unit. Other units before ``lead`` are neither sent nor polled,
+so their slots stay armed and their landing keeps what it held. The first
+unit keeps the order above: with every count zero, a rank still sends one
+unit that every peer waits for, so no peer runs two calls ahead of it.
 """
 
 from __future__ import annotations
@@ -250,8 +252,8 @@ class LLExchange:
         # ``rows_src`` and landed token-major in ``rows_out``.
         self.rows = rows
         # A gather's units before ``lead`` are ``lead_rows`` rows of
-        # ``lead_row_units``; rank s sends those holding the first
-        # ``counts[s][row]`` 4-byte words of each (``counts`` int32).
+        # ``lead_row_units``; rank s sends its first unit and those holding
+        # the first ``counts[s][row]`` 4-byte words of each (``counts`` int32).
         self.ragged = ragged
         self.slot = UNIT if floats else 2 * UNIT
 
@@ -341,11 +343,12 @@ class LLExchange:
     def live(self, counts: Int64, sender: Int32, j: Int64, lead: Int32, lead_rows: Int32, lead_row_units: Int32) -> cutlass.Boolean:  # fmt: skip
         """Whether ``sender``'s unit ``j`` travels.
 
-        Every unit does, but in ragged rows only those holding the row's
-        counted words."""
+        Every unit does, but in ragged rows only the first unit and those
+        holding a row's counted words."""
         travels = cutlass.Boolean(True)
         if cutlass.const_expr(self.ragged):
-            if j < Int64(lead):
+            # The first unit always travels, so every call waits on every rank.
+            if j > Int64(0) and j < Int64(lead):
                 t = j // Int64(lead_row_units)
                 c = j - t * Int64(lead_row_units)
                 at = counts + (Int64(sender) * Int64(lead_rows) + t) * 4
@@ -492,8 +495,8 @@ class LLExchangeState:
 
         ``floats`` (gathers only) sends float words as themselves. ``counts``
         (float gathers only), int32 ``[ranks, rows]``, makes the payload
-        ragged rows: rank ``r`` sends its row ``t``'s first ``counts[r][t]``
-        words.
+        ragged rows: rank ``r`` sends its first unit and its row ``t``'s
+        first ``counts[r][t]`` words.
         """
         payload = src.numel() * src.element_size() // (1 if gather else self.ranks)
         self._run(src, out, None, None, counts, payload, gather=gather, floats=floats)

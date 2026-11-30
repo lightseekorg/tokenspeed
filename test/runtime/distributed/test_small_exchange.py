@@ -291,6 +291,8 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
                 want[want == -1] = 0x7FFFFFFF
             units = (counts.clamp(max=512) + 3) // 4
             sent = torch.arange(512, device=device) // 4 < units[..., None]
+            # Every rank's first unit travels as well.
+            sent[:, 0, :4] = True
             assert torch.equal(got[sent], want[sent])
             if fits:
                 assert torch.all(got[~sent] == 0x07070707)

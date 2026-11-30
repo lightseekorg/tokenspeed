@@ -251,6 +251,54 @@ def test_decode_scores_every_row_in_one_tile(recorded):
     assert max_logits_bytes is None
 
 
+@pytest.mark.parametrize("ragged", [True, False])
+def test_owner_lengths_follow_ragged_owned_selection(monkeypatch, ragged):
+    """Owner lengths are built only for a ragged owned selection.
+
+    An owned decode top-k counts every rank's local lengths only where its
+    selection takes ragged scores."""
+    built, asked = [], []
+
+    def build(
+        q, weights, index_k_cache, page_table, requests, causal, *, placement, **kw
+    ):
+        built.append(kw)
+        return DCPIndexMetadata(
+            page_table,
+            page_table.clone(),
+            requests.contiguous(),
+            causal.contiguous(),
+            None,
+            placement,
+        )
+
+    def supported(**kw):
+        asked.append(kw)
+        return ragged
+
+    def select(q, *args, **kw):
+        rows = q.shape[0]
+        return (
+            torch.zeros((rows, _TOPK), dtype=torch.int32),
+            torch.zeros(rows, dtype=torch.int32),
+        )
+
+    monkeypatch.setattr(glm5, "build_dcp_index_metadata", build)
+    monkeypatch.setattr(glm5, "dsa_select_owned_candidates_supported", supported)
+    monkeypatch.setattr(glm5, "owned_dsa_topk_fits", lambda *args, **kw: False)
+    monkeypatch.setattr(glm5, "select_dsa_topk", select)
+    monkeypatch.setattr(glm5, "local_topk_to_global_slots", lambda **kw: None)
+    seq_lens, page_table, q_len = _batch()
+    ctx = _ctx(seq_lens, q_len)
+    ctx.attn_backend.takes_owned_decode_topk = lambda layer: True
+    layer = _layer()
+    layer.owned_decode_topk = True
+    _decode_layer(layer, ctx, page_table, seq_lens, q_len)
+
+    assert built[0]["owner_lengths"] is ragged
+    assert asked == [dict(ranks=4, rows=1, topk=_TOPK, rank_stride=_TOPK, ragged=True)]
+
+
 def test_unsharded_decode_keeps_no_dcp_record(monkeypatch):
     seq_lens, page_table, q_len = _batch(requests=1, q_len=1)
     ctx = _ctx(seq_lens, q_len, placement=None)

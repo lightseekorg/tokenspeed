@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode_topk,
     dsa_prefill_topk,
     dsa_quantize_index_query_mxfp4,
+    dsa_select_owned_candidates_supported,
 )
 from tokenspeed_kernel.ops.attention.dsa.triton import (
     local_topk_to_global_slots,
@@ -808,9 +809,17 @@ class GlmDsaSparseAttentionMixin:
                     causal_lens,
                     placement=placement,
                     page_size=page_size,
-                    # An owned top-k gathers only each rank's live candidates.
+                    # An owned top-k gathers only each rank's live candidates
+                    # where its selection takes ragged scores.
                     owner_lengths=self.owned_decode_topk
-                    and ctx.attn_backend.takes_owned_decode_topk(self.attn_mqa),
+                    and ctx.attn_backend.takes_owned_decode_topk(self.attn_mqa)
+                    and dsa_select_owned_candidates_supported(
+                        ranks=len(placement.group),
+                        rows=1,
+                        topk=topk,
+                        rank_stride=topk,
+                        ragged=True,
+                    ),
                     index_k_format=ctx.token_to_kv_pool.index_k_format,
                 )
             if (
