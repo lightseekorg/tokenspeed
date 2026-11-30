@@ -1532,6 +1532,9 @@ def _use_gfx1250_moe_decode(num_routed_rows: int, num_experts: int) -> bool:
 
 
 if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp4 import (
+        preshuffle_mxfp4_weight as _preshuffle_dense_mxfp4_weight,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
         A8W4_SORT_BLOCK_SIZE,
         A8W4_SORTED_DECODE_ROWS,
@@ -1557,6 +1560,7 @@ if platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
         n16_mxfp4_shape,
         preprocess_n16_mxfp4_weights,
+        shuffle_shared_expert_scales,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_mxfp8 import (
         mxfp8_situ_prefill,
@@ -2939,6 +2943,78 @@ if platform.is_amd:
         del plan
         preprocess_n16_mxfp4_weights(w)
 
+    @dataclass(frozen=True)
+    class _A4W4SharedExpert:
+        """A shared expert the gfx950 A4W4 launch runs as one more expert.
+
+        Weights are in the dense MXFP4 GEMMs' MFMA-tile order (gate rows over
+        up rows), scales single-expert N16 banks; see
+        ``launch_gluon_mxfp4_a4w4_moe_apply_gfx950``.
+        """
+
+        w13: torch.Tensor
+        w13_scale: torch.Tensor
+        w2: torch.Tensor
+        w2_scale: torch.Tensor
+
+    def fuse_gluon_mxfp4_a4w4_moe_shared_expert_gfx950(
+        plan: dict,
+        w: torch.nn.Module,
+        gate_up_weight: torch.Tensor,
+        gate_up_scale: torch.Tensor,
+        down_weight: torch.Tensor,
+        down_scale: torch.Tensor,
+    ) -> bool:
+        """Run one dynamic-MXFP4 SwiGLU shared expert inside each A4W4 launch.
+
+        Every token routes to it once more, and its BF16 output is added to
+        the BF16 routed sum as ``routed + shared`` does, so the caller stops
+        running it. It runs the routed experts' SwiGLU, their clamp
+        included. Both weights are re-laid out in place into the dense MXFP4
+        GEMMs' MFMA-tile order; the scales get new N16 banks.
+
+        Args:
+            plan: The layer's A4W4 plan.
+            w: The MoE layer, with its routed weights already processed.
+            gate_up_weight: Packed E2M1 ``[2 * intermediate, hidden // 2]``
+                in checkpoint order, gate rows first.
+            gate_up_scale: UE8M0 bytes ``[2 * intermediate, hidden // 32]``.
+            down_weight: Packed E2M1 ``[hidden, intermediate // 2]``.
+            down_scale: UE8M0 bytes ``[hidden, intermediate // 32]``.
+
+        Returns:
+            True once fused; False, leaving every tensor untouched, when the
+            shapes or dtypes do not fit one routed expert, or the
+            intermediate size is not a multiple of 128.
+        """
+        del plan
+        if w._moe_backend_state is not None:
+            raise RuntimeError("the A4W4 MoE already runs a shared expert")
+        _, hidden, inter = n16_mxfp4_shape(
+            w.w13_weight, w.w13_weight_scale, w.w2_weight, w.w2_weight_scale
+        )
+        expected = (
+            (gate_up_weight, (2 * inter, hidden // 2)),
+            (gate_up_scale, (2 * inter, hidden // 32)),
+            (down_weight, (hidden, inter // 2)),
+            (down_scale, (hidden, inter // 32)),
+        )
+        if inter % 128 or any(
+            tuple(tensor.shape) != shape
+            or tensor.dtype != torch.uint8
+            or tensor.device != w.w13_weight.device
+            or not tensor.is_contiguous()
+            for tensor, shape in expected
+        ):
+            return False
+        gate_up_weight.copy_(_preshuffle_dense_mxfp4_weight(gate_up_weight))
+        down_weight.copy_(_preshuffle_dense_mxfp4_weight(down_weight))
+        w13_scale, w2_scale = shuffle_shared_expert_scales(gate_up_scale, down_scale)
+        w._moe_backend_state = _A4W4SharedExpert(
+            gate_up_weight, w13_scale, down_weight, w2_scale
+        )
+        return True
+
     @register_kernel(
         "moe",
         "apply",
@@ -3008,7 +3084,8 @@ if platform.is_amd:
         Returns:
             BF16 output ``[tokens, hidden]``, or with ``do_finalize=False``
             ``(route_outputs [tokens * top_k, hidden], FP32 route weights,
-            None)``.
+            None)``; a shared expert fused by ``fuse_shared_expert`` adds its
+            ``[tokens, hidden]`` rows after the routed ones.
         """
         del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
         del enable_pdl
@@ -3033,7 +3110,23 @@ if platform.is_amd:
             topk_ids,
             do_finalize,
             swiglu_limit=swiglu_limit,
+            shared=_a4w4_shared_expert(w),
+            prepared=None,
         )
+
+    def _a4w4_shared_expert(
+        w: torch.nn.Module,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        state = w._moe_backend_state
+        if state is None:
+            return None
+        if not isinstance(state, _A4W4SharedExpert):
+            raise TypeError("invalid gfx950 A4W4 MoE state")
+        return state.w13, state.w13_scale, state.w2, state.w2_scale
+
+    gluon_mxfp4_a4w4_moe_apply_gfx950._tokenspeed_fuse_shared_expert = (  # type: ignore[attr-defined]
+        fuse_gluon_mxfp4_a4w4_moe_shared_expert_gfx950
+    )
 
     @register_kernel(
         "moe",
