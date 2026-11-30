@@ -3348,7 +3348,10 @@ def test_moe_plan_rejects_persistent_workspace_for_ordinary_kernel(
 
 
 def test_cake_mxfp4_situ_moe_serves_sm103_only(b200_platform, b300_platform) -> None:
-    """FlashInfer builds the Cake MXFP4 MoE kernels for sm_103a, which SM100 cannot load."""
+    """Cake MXFP4 SiTU MoE serves SM103 only.
+
+    FlashInfer builds the Cake kernels for sm_103a, which SM100 cannot load.
+    """
     kernel_name = "flashinfer_cake_mxfp4_situ_routed_moe_apply"
     registry = KernelRegistry.get()
     if registry.get_by_name(kernel_name) is None:
