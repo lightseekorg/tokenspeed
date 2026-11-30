@@ -51,7 +51,7 @@ use ts_control::{
         DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
         LoopError, PrefillDelay, Ranks, Subsystems,
     },
-    grammar::{GrammarConfig, GrammarKey, Grammars},
+    grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
     ingress::{Admission, IngressLimits, LogprobServability},
     output::{FinishLog, ForwardResult, LogprobPlan, OutputProcessor, Role, StreamedOutput},
     shared_l2::{PoolClient, PoolError},
@@ -409,6 +409,8 @@ struct FakeDevice {
     epd_released: Arc<Mutex<Vec<usize>>>,
     /// Grammar: each constrained request's matcher handle.
     grammars: HashMap<String, u64>,
+    /// The requests among them whose matcher is a thinking budget.
+    thinking: HashSet<String>,
 }
 
 /// EPLB chunks applied: their layers and those layers' new rows.
@@ -453,6 +455,43 @@ fn lowest_allowed(handle: u64) -> i32 {
     assert_eq!(fill(handle, bitmask.as_mut_ptr() as usize, 1, 1, 0), 0);
     (0..9)
         .find(|token| bitmask[0] >> token & 1 == 1)
+        .expect("some token is allowed")
+}
+
+/// The toy vocabulary's thinking markers: ids inside its nine tokens.
+const THINK_OPEN: i32 = 7;
+const THINK_CLOSE: i32 = 8;
+
+/// A reasoning parser with markers [`THINK_OPEN`] and [`THINK_CLOSE`].
+fn thinking_markers() -> ReasoningGrammar {
+    ReasoningGrammar {
+        continues: String::new(),
+        may_open: String::new(),
+        schema_slot: String::new(),
+        bounded: None,
+        budget_slot: String::new(),
+        markers: Some((THINK_OPEN, THINK_CLOSE)),
+        implicit_closer: None,
+        boundary: None,
+    }
+}
+
+/// The lowest token the matcher behind `handle` allows other than `avoid`,
+/// or `avoid` when it is the only one.
+#[allow(unsafe_code)]
+fn lowest_allowed_but_not(handle: u64, avoid: i32) -> i32 {
+    let entries: HashMap<&str, usize> = ts_grammar::table::entries().into_iter().collect();
+    // SAFETY: the entries' own addresses, with their signatures.
+    let fill = unsafe {
+        std::mem::transmute::<usize, extern "C" fn(u64, usize, i64, i64, i32) -> i32>(
+            entries["fill_bitmask"],
+        )
+    };
+    let mut bitmask = [0i32; 1];
+    assert_eq!(fill(handle, bitmask.as_mut_ptr() as usize, 1, 1, 0), 0);
+    (0..9)
+        .find(|&token| token != avoid && bitmask[0] >> token & 1 == 1)
+        .or_else(|| (0..9).find(|&token| bitmask[0] >> token & 1 == 1))
         .expect("some token is allowed")
 }
 
@@ -896,8 +935,13 @@ impl DataPlane for FakeDevice {
                 0
             } else if let Some(&handle) = self.grammars.get(rid) {
                 // A constrained request samples the lowest token its grammar
-                // allows, read through the entries the data plane uses.
-                lowest_allowed(handle)
+                // allows, read through the entries the data plane uses; a
+                // thinking budget avoids its closer until the mask forces it.
+                if self.thinking.contains(rid) {
+                    lowest_allowed_but_not(handle, THINK_CLOSE)
+                } else {
+                    lowest_allowed(handle)
+                }
             } else {
                 let generated = self.generated.entry(rid.clone()).or_default();
                 *generated += 1;
@@ -1108,8 +1152,13 @@ impl DataPlane for FakeDevice {
         &mut self,
         grammars: &[(String, u64, Vec<i32>)],
     ) -> Result<(), DataPlaneError> {
-        for (rid, handle, _) in grammars {
+        for (rid, handle, stops) in grammars {
             self.grammars.insert(rid.clone(), *handle);
+            // This fake tells a budget by its empty stop list; the real data
+            // plane does not need to.
+            if stops.is_empty() {
+                self.thinking.insert(rid.clone());
+            }
         }
         Ok(())
     }
@@ -1754,6 +1803,9 @@ struct Setup {
     epd_receivers: Option<Arc<Mutex<Vec<Option<ts_pd::epd::receiver::Receiver>>>>>,
     /// Grammar-constrained decoding over the toy vocabulary.
     grammar: bool,
+    /// A thinking budget enforced with the toy vocabulary's markers
+    /// ([`THINK_OPEN`], [`THINK_CLOSE`]).
+    thinking_budget: bool,
     /// Grammar (`Setup::grammar`): the compile timeouts each rank recorded
     /// for [`TIMED_OUT_GRAMMAR`] before serving.
     grammar_timeouts: Option<fn(usize) -> u32>,
@@ -1857,7 +1909,7 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
             multimodal: setup.epd_receive_enabled,
             grammar: setup.grammar,
             reasoning: None,
-            reasoning_usage: None,
+            reasoning_usage: setup.thinking_budget.then(thinking_markers),
             logprobs: LogprobServability {
                 full_vocab_top_k: 0,
                 supports_prompt_logprobs: true,
@@ -4018,6 +4070,77 @@ async fn constrained_requests_follow_their_grammars_on_every_rank() {
         engine.settle().await;
         assert_eq!(engine.released_on(1), engine.released_on(0));
     }
+}
+
+/// A request whose prompt ends inside an open thinking block.
+fn thinking_request(
+    rid: &str,
+    thinking_budget: Option<i64>,
+    max_new_tokens: i64,
+) -> TokenizedGenerateReqInput {
+    let mut request = request(rid, 4, budget(max_new_tokens));
+    request.input_ids = Some(vec![1, 2, 3, THINK_OPEN]);
+    request.sampling_params.thinking_budget = thinking_budget;
+    request
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thinking_budget_closes_the_block_through_the_mask_on_every_rank() {
+    for depth in [0, 1] {
+        let engine = start_ranks_with(
+            Layout::Tp(2),
+            depth,
+            Tiers::DeviceOnly,
+            Setup {
+                grammar: true,
+                thinking_budget: true,
+                ..Setup::default()
+            },
+        )
+        .await;
+        let closed = {
+            let mut request = thinking_request("closed", Some(2), 6);
+            // The template closed the block: nothing to bound.
+            request.input_ids = Some(vec![1, 2, THINK_OPEN, THINK_CLOSE]);
+            request
+        };
+        let outputs = run_all(
+            &engine.client,
+            vec![
+                thinking_request("zero", Some(0), 4),
+                thinking_request("three", Some(3), 8),
+                thinking_request("free", None, 3),
+                closed,
+            ],
+        )
+        .await;
+        assert_eq!(tokens(&outputs[0]), [THINK_CLOSE, 0, 0, 0], "depth {depth}");
+        assert_eq!(
+            tokens(&outputs[1]),
+            [0, 0, 0, THINK_CLOSE, 0, 0, 0, 0],
+            "depth {depth}"
+        );
+        // No matcher: the unconstrained device sequence.
+        assert_eq!(tokens(&outputs[2]), [1000, 1001, 1002], "depth {depth}");
+        assert_eq!(tokens(&outputs[3]), [1000, 1001, 1002, 1003, 1004, 1005]);
+        engine.settle().await;
+        assert_eq!(engine.released_on(1), engine.released_on(0));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thinking_budget_the_engine_does_not_enforce_changes_nothing() {
+    let engine = start_engine(0).await;
+    let outputs = run_all(
+        &engine.client,
+        vec![
+            thinking_request("a", Some(1), 3),
+            thinking_request("b", None, 3),
+        ],
+    )
+    .await;
+    assert_eq!(tokens(&outputs[0]), tokens(&outputs[1]));
+    assert_eq!(tokens(&outputs[0]), [1000, 1001, 1002]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

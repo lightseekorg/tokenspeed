@@ -182,11 +182,8 @@ impl ReasoningTokens {
     /// Start a counter from the request's rendered prompt.
     pub fn new(grammar: &ReasoningGrammar, prompt_ids: &[i32]) -> Self {
         let (open_id, close_id) = grammar.markers.unwrap_or((-1, -1));
-        let in_reasoning = open_id >= 0
-            && prompt_ids
-                .iter()
-                .rposition(|&id| id == open_id || id == close_id)
-                .is_some_and(|i| prompt_ids[i] == open_id);
+        let in_reasoning =
+            open_id >= 0 && crate::grammar::prompt_ends_inside_block(prompt_ids, open_id, close_id);
         // Templates without known single-token markers cannot account by
         // token id; leave them at zero rather than counting the whole reply.
         Self {
@@ -690,6 +687,8 @@ mod tests {
             continues: String::new(),
             may_open: String::new(),
             schema_slot: String::new(),
+            bounded: None,
+            budget_slot: String::new(),
             markers,
             implicit_closer,
             boundary: None,

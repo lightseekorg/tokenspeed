@@ -20,11 +20,14 @@
 
 """The structural tags the engine defers a request's JSON schema with: the
 templates ``reasoning_grammar`` gives the host, with the schema in the slot
-the host fills and the template it picks for the prompt."""
+the host fills and the template it picks for the prompt, and the bounded tag
+that also holds the reasoning block to a request's ``thinking_budget``."""
 
 from __future__ import annotations
 
 import json
+import os
+import sys
 
 import pytest
 from tokenizers import Tokenizer
@@ -36,6 +39,12 @@ from tokenspeed.runtime.grammar.reasoning_structural_tag import (
     reasoning_block_markers,
     reasoning_grammar,
 )
+
+# CI registration (AST-parsed, runtime no-op).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
 xgrammar = pytest.importorskip("xgrammar")
 
@@ -317,3 +326,148 @@ def test_longcat_unknown_tokens_are_not_reasoning_markers():
     grammar = reasoning_grammar("longcat_xml", longcat_tokenizer)
     assert grammar is not None
     assert grammar.markers is None
+
+
+class _BlockTokenizer:
+    """A tokenizer whose only block markers are ``opener`` (id 1) and
+    ``closer`` (id 2)."""
+
+    def __init__(self, opener: str, closer: str):
+        self._ids = {opener: 1, closer: 2}
+
+    def convert_tokens_to_ids(self, token):
+        return self._ids.get(token)
+
+    def convert_ids_to_tokens(self, ids):
+        names = {token_id: name for name, token_id in self._ids.items()}
+        return [names.get(token_id) for token_id in ids]
+
+
+# Ids 1 and 2 are the block's markers. "<" and "</" are the prefixes of the
+# closer's text, which a block ended by its text would still allow.
+_VOCAB = [
+    "[UNK]",
+    "OPEN",
+    "CLOSE",
+    "a",
+    "b",
+    "<",
+    "</",
+    "{",
+    "}",
+    '"',
+    ":",
+    " ",
+    "\n\n",
+    "answer",
+    "Paris",
+    "</s>",
+]
+_OPEN, _CLOSE, _GAP, _EOS = 1, 2, 12, len(_VOCAB) - 1
+_THINKING_PARSERS = [
+    ("longcat_xml", "<longcat_think>", "</longcat_think>"),
+    ("deepseek_r1", "<think>", "</think>"),
+    ("deepseek_v31", "<think>", "</think>"),
+    ("deepseek_v41", "<think>", "</think>"),
+    ("kimi", "<think>", "</think>"),
+    ("kimi_k25", "<think>", "</think>"),
+    ("minimax", "<think>", "</think>"),
+    ("qwen3", "<think>", "</think>"),
+    ("qwen3_thinking", "<think>", "</think>"),
+    ("glm45", "<think>", "</think>"),
+]
+
+
+def _budgeted_matcher(parser: str, opener: str, closer: str, budget: int):
+    """A matcher for the bounded tag the host builds, over ``_VOCAB``."""
+    pytest.importorskip("torch")
+    grammar = reasoning_grammar(parser, _BlockTokenizer(opener, closer))
+    assert grammar is not None and grammar.bounded is not None
+    tag = grammar.bounded.replace(grammar.budget_slot, str(budget), 1).replace(
+        grammar.schema_slot, json.dumps(_SCHEMA), 1
+    )
+    vocab = list(_VOCAB)
+    vocab[1], vocab[2] = opener, closer
+    info = xgrammar.TokenizerInfo(
+        vocab, vocab_type=xgrammar.VocabType.RAW, stop_token_ids=[len(vocab) - 1]
+    )
+    matcher = xgrammar.GrammarMatcher(
+        xgrammar.GrammarCompiler(info, cache_enabled=False).compile_structural_tag(tag)
+    )
+
+    def allowed() -> set[int]:
+        bitmask = xgrammar.allocate_token_bitmask(1, len(vocab))
+        matcher.fill_next_token_bitmask(bitmask)
+        return {
+            token_id
+            for token_id in range(len(vocab))
+            if (bitmask[0, token_id // 32].item() >> (token_id % 32)) & 1
+        }
+
+    return matcher, allowed
+
+
+@pytest.mark.parametrize("parser,opener,closer", _THINKING_PARSERS)
+def test_a_thinking_budget_leaves_only_the_closer_once_it_is_spent(
+    parser, opener, closer
+):
+    matcher, allowed = _budgeted_matcher(parser, opener, closer, budget=2)
+    everything = set(range(len(_VOCAB))) - {_EOS}
+    assert 2 in allowed() and 5 in allowed() and 6 in allowed()
+    assert matcher.accept_token(3)
+    assert 2 in allowed()
+    assert matcher.accept_token(4)
+    # Spent: the closer alone, not "<" or "</".
+    assert allowed() == {2}
+    assert not matcher.accept_token(3)
+    assert matcher.accept_token(2)
+    assert 2 not in allowed() and allowed() <= everything
+    matcher.rollback(2)
+    assert allowed() >= {2, 3}
+
+
+@pytest.mark.parametrize("parser,opener,closer", _THINKING_PARSERS)
+@pytest.mark.parametrize("budget", [0, 1])
+def test_a_thinking_budget_of_zero_or_one_closes_the_block_at_that_token(
+    parser, opener, closer, budget
+):
+    matcher, allowed = _budgeted_matcher(parser, opener, closer, budget=budget)
+    for _ in range(budget):
+        assert matcher.accept_token(3)
+    assert allowed() == {_CLOSE}
+    assert matcher.accept_token(_CLOSE)
+
+
+@pytest.mark.parametrize("parser,opener,closer", _THINKING_PARSERS)
+def test_the_answer_after_a_forced_closer_is_the_schema_and_then_ends(
+    parser, opener, closer
+):
+    matcher, allowed = _budgeted_matcher(parser, opener, closer, budget=1)
+    assert matcher.accept_token(3) and matcher.accept_token(_CLOSE)
+    # Some parsers require "\n\n" after the closer.
+    if _GAP in allowed() and 7 not in allowed():
+        assert matcher.accept_token(_GAP)
+    assert 7 in allowed()
+    for token in (7, 9, 13, 9, 10, 9, 14, 9, 8):
+        assert matcher.accept_token(token), token
+    assert _EOS in allowed()
+    assert matcher.accept_token(_EOS)
+    assert matcher.is_terminated()
+
+
+@pytest.mark.parametrize("parser,opener,closer", _THINKING_PARSERS)
+def test_a_closer_the_model_writes_before_the_budget_is_spent_frees_the_answer(
+    parser, opener, closer
+):
+    matcher, allowed = _budgeted_matcher(parser, opener, closer, budget=5)
+    assert matcher.accept_token(3)
+    assert matcher.accept_token(_CLOSE)
+    if _GAP in allowed() and 7 not in allowed():
+        assert matcher.accept_token(_GAP)
+    for token in (7, 9, 13, 9, 10, 9, 14, 14, 14, 14, 14, 14, 14, 9, 8):
+        assert matcher.accept_token(token), token
+
+
+def test_a_thinking_budget_needs_markers_that_are_single_tokens():
+    assert reasoning_grammar("qwen3", _NoTokenizer()).bounded is None
+    assert reasoning_grammar("longcat_xml", _NoTokenizer()).bounded is None

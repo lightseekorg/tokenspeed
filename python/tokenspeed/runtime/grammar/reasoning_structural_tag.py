@@ -303,6 +303,41 @@ def structural_tag_for_reasoning_response(
 _SCHEMA_SLOT = {"__tokenspeed_reasoning_schema__": True}
 
 
+# The bounded tag's budget until the host substitutes the request's.
+_BUDGET_SLOT = 2_147_483_647
+
+
+def _bound_reasoning_block(tag: str, closer: str, closer_id: int) -> str:
+    """``tag`` with its reasoning block (the tag ending in ``closer``) held to
+    ``_BUDGET_SLOT`` tokens and ended by the single token ``closer_id``: ending
+    it by the closer's text would leave ``<`` and ``</`` open once spent."""
+
+    def blocks_ending_in(node):
+        if isinstance(node, dict):
+            if node.get("type") == "tag" and node.get("end") == closer:
+                yield node
+            for child in node.values():
+                yield from blocks_ending_in(child)
+        elif isinstance(node, list):
+            for child in node:
+                yield from blocks_ending_in(child)
+
+    structural_tag = json.loads(tag)
+    blocks = list(blocks_ending_in(structural_tag["format"]))
+    if len(blocks) != 1 or blocks[0]["content"]["type"] != "any_text":
+        raise RuntimeError(
+            f"the structural tag has {len(blocks)} blocks ending in {closer!r}; "
+            "a thinking budget needs exactly one, holding free text"
+        )
+    blocks[0]["content"] = {
+        "type": "any_tokens",
+        "exclude_tokens": [closer_id],
+        "max_tokens": _BUDGET_SLOT,
+    }
+    blocks[0]["end"] = {"type": "token", "token": closer_id}
+    return json.dumps(structural_tag, ensure_ascii=False, separators=(",", ":"))
+
+
 @dataclasses.dataclass(frozen=True)
 class ReasoningGrammar:
     """How the engine lets a request's JSON schema wait for the reasoning
@@ -315,6 +350,10 @@ class ReasoningGrammar:
         may_open: The tag for a reply that may open the block itself or
             answer directly.
         schema_slot: The JSON text in both tags that the schema replaces.
+        bounded: ``continues`` with the block held to ``budget_slot``
+            tokens, for a request with a ``thinking_budget``. None when
+            ``markers`` is None.
+        budget_slot: The number in ``bounded`` that the budget replaces.
         markers: The block's opener and closer token ids, which tell
             whether a prompt ends inside the block: it does when the last of
             them in the prompt is the opener. None when they are not single
@@ -331,6 +370,8 @@ class ReasoningGrammar:
     continues: str
     may_open: str
     schema_slot: str
+    bounded: str | None
+    budget_slot: str
     markers: tuple[int, int] | None
     implicit_closer: int | None
     boundary: MessageBoundary | None
@@ -397,11 +438,24 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
                 f"reasoning-parser={reasoning_parser}: the structural tag "
                 f"carries the schema slot {tag.count(schema_slot)} times"
             )
+    markers = _reasoning_marker_ids(reasoning_parser, tokenizer)
+    bounded = None
+    if markers is not None:
+        closer = reasoning_block_markers(reasoning_parser)[1]
+        bounded = _bound_reasoning_block(tags[0], closer, markers[1])
+        for slot in (schema_slot, str(_BUDGET_SLOT)):
+            if bounded.count(slot) != 1:
+                raise RuntimeError(
+                    f"reasoning-parser={reasoning_parser}: the bounded structural "
+                    f"tag carries {slot} {bounded.count(slot)} times"
+                )
     return ReasoningGrammar(
         continues=tags[0],
         may_open=tags[1],
         schema_slot=schema_slot,
-        markers=_reasoning_marker_ids(reasoning_parser, tokenizer),
+        bounded=bounded,
+        budget_slot=str(_BUDGET_SLOT),
+        markers=markers,
         implicit_closer=_reasoning_implicit_closer_id(reasoning_parser, tokenizer),
         boundary=boundary,
     )

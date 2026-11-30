@@ -32,7 +32,7 @@ use ts_scheduler::{profile, RequestSpec};
 use ts_wire::{SamplingParams, StrOrList, TokenizedGenerateReqInput};
 
 use crate::{
-    grammar::ReasoningGrammar,
+    grammar::{ReasoningGrammar, ThinkingBudgetTokens},
     request::{
         LogprobRequest, ReasoningTokens, RequestState, MAX_CACHE_SESSION_ID_BYTES,
         MAX_STOP_TOKEN_IDS,
@@ -197,8 +197,23 @@ pub struct Admission {
     /// EPD: the items whose embeddings an encode node computes (an item
     /// names its encode handshake), which must land before it is scheduled.
     pub embeddings: Vec<EmbeddingItem>,
-    /// The grammar its output follows, compiled before it is scheduled.
-    pub grammar: Option<crate::grammar::GrammarKey>,
+    /// What its output is held to, if anything.
+    pub constraint: Option<Constraint>,
+}
+
+/// What an admitted request's output is held to: at most one matcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Constraint {
+    /// A grammar, compiled before scheduling; a JSON schema's also carries
+    /// the thinking budget.
+    Grammar(crate::grammar::GrammarKey),
+    /// A thinking budget with no grammar to carry it.
+    ThinkingBudget {
+        /// The block's markers.
+        tokens: ThinkingBudgetTokens,
+        /// Most tokens the block may hold.
+        budget: u64,
+    },
 }
 
 /// The outcome of admitting one request.
@@ -242,14 +257,21 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
     });
     let mut params = request.sampling_params;
     sampling::resolve(&mut params, &rid);
-    let unanswerable = limits.reasoning.as_ref().and_then(|reasoning| {
-        reasoning
-            .defer_schema(
-                &mut params,
-                request.input_ids.as_deref().unwrap_or_default(),
-            )
-            .err()
-    });
+    let prompt = request.input_ids.as_deref().unwrap_or_default();
+    let thinking_budget = thinking_budget_of(&params, prompt, limits);
+    // A budget goes into the JSON schema's grammar, if the request has one.
+    let deferred = match &limits.reasoning {
+        Some(reasoning) => reasoning.defer_schema(
+            &mut params,
+            prompt,
+            thinking_budget.map(|(_, budget)| budget),
+        ),
+        None => Ok(false),
+    };
+    let (unanswerable, budget_merged) = match deferred {
+        Ok(merged) => (None, merged),
+        Err(reason) => (Some(reason), false),
+    };
     // Checked as the client sent them: the context clamp below is the
     // engine's, so `min_new_tokens` is bounded by the budget asked for, not
     // the one the context leaves (the request then finishes at its length).
@@ -284,6 +306,14 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
             (request.shared_prefix_tokens.len() > 64 || request.shared_prefix_tokens.iter().any(|&boundary|
                 boundary <= 0 || boundary as usize >= request.input_ids.as_ref().map_or(0, Vec::len)))
                 .then(|| "shared_prefix_tokens requires at most 64 positive boundaries shorter than the input".to_owned())
+        })
+        .or_else(|| {
+            thinking_budget_refusal(
+                &params,
+                request.input_ids.as_deref().unwrap_or_default(),
+                limits,
+                budget_merged,
+            )
         })
         .or_else(|| {
             refusal(
@@ -404,7 +434,12 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
             i32::MAX
         },
     };
-    let grammar = crate::grammar::GrammarKey::of(&params);
+    // The refusal above leaves a budget either merged or with no grammar.
+    let constraint = match (crate::grammar::GrammarKey::of(&params), thinking_budget) {
+        (Some(key), _) => Some(Constraint::Grammar(key)),
+        (None, Some((tokens, budget))) => Some(Constraint::ThinkingBudget { tokens, budget }),
+        (None, None) => None,
+    };
     Some(Admitted::Run(Box::new(Admission {
         rid,
         spec,
@@ -413,8 +448,73 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         bootstrap,
         multimodal,
         embeddings: embeddings.unwrap_or_default(),
-        grammar,
+        constraint,
     })))
+}
+
+/// The block markers a budget is enforced with; none without a reasoning
+/// parser whose markers are single tokens.
+fn thinking_tokens(limits: &IngressLimits) -> Option<ThinkingBudgetTokens> {
+    limits.reasoning_usage.as_ref()?.thinking_tokens()
+}
+
+/// The request's budget, if its prompt ends inside an open block.
+fn thinking_budget_of(
+    params: &SamplingParams,
+    prompt: &[i32],
+    limits: &IngressLimits,
+) -> Option<(ThinkingBudgetTokens, u64)> {
+    let tokens = thinking_tokens(limits)?;
+    let budget = u64::try_from(params.thinking_budget?).ok()?;
+    tokens
+        .prompt_opens_block(prompt)
+        .then_some((tokens, budget))
+}
+
+/// Why the request's `thinking_budget` cannot be honoured, or `None`. A budget
+/// with nothing to bound is ignored; one that binds is refused rather than
+/// dropped when no bitmask carries it or another grammar constrains the block.
+fn thinking_budget_refusal(
+    params: &SamplingParams,
+    input_ids: &[i32],
+    limits: &IngressLimits,
+    budget_merged: bool,
+) -> Option<String> {
+    let budget = params.thinking_budget?;
+    if budget < 0 {
+        return Some(format!("thinking_budget must be at least 0, got {budget}."));
+    }
+    if budget_merged {
+        return None;
+    }
+    let tokens = thinking_tokens(limits)?;
+    if !tokens.prompt_opens_block(input_ids) {
+        return None;
+    }
+    if !limits.grammar {
+        return Some(
+            "thinking_budget is enforced through the grammar bitmask, which \
+             --grammar-backend none turns off; start the server with --grammar-backend xgrammar"
+                .to_owned(),
+        );
+    }
+    if [&params.regex, &params.ebnf, &params.structural_tag]
+        .iter()
+        .any(|grammar| grammar.is_some())
+    {
+        return Some(
+            "thinking_budget cannot be combined with regex, ebnf or structural_tag: they \
+             constrain the reply from its first token, the reasoning block included"
+                .to_owned(),
+        );
+    }
+    // Not deferred: a json_object response (`$$ANY$$`) or a schema that is not JSON.
+    params.json_schema.is_some().then(|| {
+        "thinking_budget can be combined with a JSON schema, but not with a json_object \
+         response or a schema that is not valid JSON: those constrain the reply from its \
+         first token, the reasoning block included"
+            .to_owned()
+    })
 }
 
 /// EPD: the items naming an encode node's handshake (`bootstrap_room`,
@@ -989,6 +1089,8 @@ mod tests {
             continues: r#"{"continues":SLOT}"#.to_owned(),
             may_open: r#"{"may_open":SLOT}"#.to_owned(),
             schema_slot: "SLOT".to_owned(),
+            bounded: None,
+            budget_slot: String::new(),
             markers: Some((7, 8)),
             implicit_closer: None,
             boundary: None,
@@ -1017,7 +1119,7 @@ mod tests {
             opened.sampling_params.structural_tag.as_deref(),
             Some(r#"{"continues":{"type":"object"}}"#)
         );
-        assert_eq!(opened.grammar.map(|key| key.kind), Some("structural_tag"));
+        assert_eq!(grammar_kind(&opened), Some("structural_tag"));
         // A block the prompt closed, or never opened: the reply may open one.
         for prompt in [vec![1, 7, 8, 3], vec![1, 2]] {
             assert_eq!(
@@ -1070,6 +1172,8 @@ mod tests {
                 continues: r#"{"continues":SLOT}"#.to_owned(),
                 may_open: r#"{"may_open":SLOT}"#.to_owned(),
                 schema_slot: "SLOT".to_owned(),
+                bounded: None,
+                budget_slot: String::new(),
                 markers: None,
                 implicit_closer: None,
                 boundary: Some(MessageBoundary {
@@ -1454,5 +1558,286 @@ mod tests {
             refused_message(admit(request, &limits).expect("answered")),
             "Invalid request: item 0's encode handshake is malformed"
         );
+    }
+
+    const OPEN: i32 = 36;
+    const CLOSE: i32 = 37;
+
+    /// Markers `OPEN` and `CLOSE`, with placeholder tags.
+    fn bounded_reasoning() -> ReasoningGrammar {
+        ReasoningGrammar {
+            continues: r#"{"continues":SLOT}"#.to_owned(),
+            may_open: r#"{"may_open":SLOT}"#.to_owned(),
+            schema_slot: "SLOT".to_owned(),
+            bounded: Some(r#"{"bounded":BUDGET,"answer":SLOT}"#.to_owned()),
+            budget_slot: "BUDGET".to_owned(),
+            markers: Some((OPEN, CLOSE)),
+            implicit_closer: None,
+            boundary: None,
+        }
+    }
+
+    fn budgeted() -> IngressLimits {
+        IngressLimits {
+            grammar: true,
+            reasoning_usage: Some(bounded_reasoning()),
+            ..limits()
+        }
+    }
+
+    fn with_budget(budget: i64) -> SamplingParams {
+        SamplingParams {
+            thinking_budget: Some(budget),
+            ..Default::default()
+        }
+    }
+
+    fn budget_of(admission: &Admission) -> Option<(ThinkingBudgetTokens, u64)> {
+        match admission.constraint {
+            Some(Constraint::ThinkingBudget { tokens, budget }) => Some((tokens, budget)),
+            _ => None,
+        }
+    }
+
+    fn grammar_kind(admission: &Admission) -> Option<&'static str> {
+        match &admission.constraint {
+            Some(Constraint::Grammar(key)) => Some(key.kind),
+            _ => None,
+        }
+    }
+
+    fn admission(admitted: Admitted) -> Box<Admission> {
+        match admitted {
+            Admitted::Run(admission) => admission,
+            Admitted::Refused { .. } => panic!("expected an admission"),
+        }
+    }
+
+    #[test]
+    fn a_budget_binds_only_a_prompt_that_ends_inside_an_open_block() {
+        let limits = budgeted();
+        let opened = request("a", vec![5, 6, OPEN], with_budget(100));
+        let got = admission(admit(opened, &limits).unwrap());
+        assert_eq!(
+            budget_of(&got),
+            Some((
+                ThinkingBudgetTokens {
+                    open: OPEN,
+                    close: CLOSE,
+                    implicit_close: None,
+                },
+                100
+            ))
+        );
+        let zero = request("z", vec![5, OPEN], with_budget(0));
+        assert_eq!(
+            budget_of(&admission(admit(zero, &limits).unwrap())).map(|(_, budget)| budget),
+            Some(0)
+        );
+        // Thinking off, or no block in the prompt.
+        for prompt in [vec![5, OPEN, CLOSE, 7], vec![5, 6, 7]] {
+            let plain = request("b", prompt, with_budget(100));
+            assert_eq!(budget_of(&admission(admit(plain, &limits).unwrap())), None);
+        }
+        let none = request("c", vec![5, OPEN], SamplingParams::default());
+        assert_eq!(budget_of(&admission(admit(none, &limits).unwrap())), None);
+    }
+
+    #[test]
+    fn an_engine_without_budget_enforcement_leaves_the_request_alone() {
+        let limits = limits();
+        let carrying = request("a", vec![5, OPEN], with_budget(100));
+        assert_eq!(
+            budget_of(&admission(admit(carrying, &limits).unwrap())),
+            None
+        );
+    }
+
+    #[test]
+    fn a_negative_budget_is_the_requests_error() {
+        let with_schema = IngressLimits {
+            reasoning: Some(bounded_reasoning()),
+            ..budgeted()
+        };
+        for (limits, params) in [
+            (limits(), with_budget(-1)),
+            (budgeted(), with_budget(-1)),
+            (with_schema, with_schema_budget(-1)),
+        ] {
+            let negative = request("n", vec![5, OPEN], params);
+            assert_eq!(
+                refused_message(admit(negative, &limits).unwrap()),
+                "Invalid request: thinking_budget must be at least 0, got -1."
+            );
+        }
+    }
+
+    #[test]
+    fn a_budget_with_regex_ebnf_or_a_structural_tag_on_an_open_block_is_refused_not_dropped() {
+        let limits = budgeted();
+        let grammars = [
+            SamplingParams {
+                regex: Some("[a-z]+".into()),
+                ..with_budget(100)
+            },
+            SamplingParams {
+                ebnf: Some(r#"root ::= "a""#.into()),
+                ..with_budget(100)
+            },
+            SamplingParams {
+                structural_tag: Some("{}".into()),
+                ..with_budget(100)
+            },
+        ];
+        for params in grammars {
+            let opened = request("g", vec![5, OPEN], params.clone());
+            assert!(refused_message(admit(opened, &limits).unwrap())
+                .contains("cannot be combined with regex, ebnf or structural_tag"));
+            let closed = request("h", vec![5, OPEN, CLOSE], params);
+            assert!(grammar_kind(&admission(admit(closed, &limits).unwrap())).is_some());
+        }
+    }
+
+    fn with_schema_budget(budget: i64) -> SamplingParams {
+        with_schema(Some(budget))
+    }
+
+    fn with_schema(budget: Option<i64>) -> SamplingParams {
+        SamplingParams {
+            json_schema: Some(r#"{"type":"object"}"#.to_owned()),
+            thinking_budget: budget,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_budget_joins_the_json_schema_grammar_instead_of_a_matcher_of_its_own() {
+        let limits = IngressLimits {
+            reasoning: Some(bounded_reasoning()),
+            ..budgeted()
+        };
+        let got =
+            admission(admit(request("a", vec![5, OPEN], with_schema(Some(7))), &limits).unwrap());
+        assert_eq!(
+            got.sampling_params.structural_tag.as_deref(),
+            Some(r#"{"bounded":7,"answer":{"type":"object"}}"#)
+        );
+        assert_eq!(got.sampling_params.json_schema, None);
+        assert_eq!(grammar_kind(&got), Some("structural_tag"));
+        let zero =
+            admission(admit(request("z", vec![5, OPEN], with_schema(Some(0))), &limits).unwrap());
+        assert_eq!(
+            zero.sampling_params.structural_tag.as_deref(),
+            Some(r#"{"bounded":0,"answer":{"type":"object"}}"#)
+        );
+        let huge = admission(
+            admit(
+                request("h", vec![5, OPEN], with_schema(Some(i64::MAX))),
+                &limits,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            huge.sampling_params.structural_tag.as_deref(),
+            Some(r#"{"bounded":2147483647,"answer":{"type":"object"}}"#)
+        );
+        // The budget slot is filled before the schema, which may contain its text.
+        let tricky = SamplingParams {
+            json_schema: Some(r#"{"const":"BUDGET"}"#.to_owned()),
+            ..with_budget(3)
+        };
+        let tricky = admission(admit(request("t", vec![5, OPEN], tricky), &limits).unwrap());
+        assert_eq!(
+            tricky.sampling_params.structural_tag.as_deref(),
+            Some(r#"{"bounded":3,"answer":{"const":"BUDGET"}}"#)
+        );
+    }
+
+    #[test]
+    fn a_json_schema_without_a_budget_or_on_a_closed_block_keeps_its_ordinary_tag() {
+        let limits = IngressLimits {
+            reasoning: Some(bounded_reasoning()),
+            ..budgeted()
+        };
+        let tag = |prompt: Vec<i32>, budget: Option<i64>| {
+            admission(admit(request("a", prompt, with_schema(budget)), &limits).unwrap())
+                .sampling_params
+                .structural_tag
+        };
+        let ordinary = |tag: &str| Some(format!(r#"{{"{tag}":{{"type":"object"}}}}"#));
+        assert_eq!(tag(vec![5, OPEN], None), ordinary("continues"));
+        assert_eq!(tag(vec![5, OPEN, CLOSE], Some(7)), ordinary("may_open"));
+        assert_eq!(tag(vec![5], Some(7)), ordinary("may_open"));
+    }
+
+    #[test]
+    fn a_budget_with_a_schema_that_cannot_wait_for_the_block_is_refused_not_dropped() {
+        let limits = IngressLimits {
+            reasoning: Some(bounded_reasoning()),
+            ..budgeted()
+        };
+        for schema in ["$$ANY$$", "{not json"] {
+            let params = SamplingParams {
+                json_schema: Some(schema.to_owned()),
+                ..with_budget(7)
+            };
+            let message =
+                refused_message(admit(request("a", vec![5, OPEN], params), &limits).unwrap());
+            assert!(
+                message.contains("not with a json_object response"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_budget_carries_the_parsers_implicit_closer() {
+        let limits = IngressLimits {
+            reasoning_usage: Some(ReasoningGrammar {
+                implicit_closer: Some(9),
+                ..bounded_reasoning()
+            }),
+            ..budgeted()
+        };
+        let got = admission(admit(request("a", vec![5, OPEN], with_budget(3)), &limits).unwrap());
+        assert_eq!(
+            budget_of(&got).map(|(tokens, _)| tokens.implicit_close),
+            Some(Some(9))
+        );
+    }
+
+    #[test]
+    fn an_engine_that_knows_no_block_markers_leaves_the_budget_alone() {
+        for reasoning_usage in [
+            None,
+            Some(ReasoningGrammar {
+                markers: None,
+                bounded: None,
+                ..bounded_reasoning()
+            }),
+        ] {
+            let limits = IngressLimits {
+                reasoning_usage,
+                ..budgeted()
+            };
+            let carrying = request("a", vec![5, OPEN], with_budget(100));
+            assert_eq!(
+                budget_of(&admission(admit(carrying, &limits).unwrap())),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_budget_on_an_open_block_is_refused_when_grammar_constraints_are_off() {
+        let limits = IngressLimits {
+            grammar: false,
+            ..budgeted()
+        };
+        let open = request("a", vec![5, OPEN], with_budget(100));
+        let message = refused_message(admit(open, &limits).unwrap());
+        assert!(message.contains("--grammar-backend xgrammar"), "{message}");
+        let closed = request("b", vec![5, OPEN, CLOSE], with_budget(100));
+        assert!(admit(closed, &limits).is_some_and(|got| matches!(got, Admitted::Run(_))));
     }
 }
