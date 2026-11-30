@@ -231,6 +231,7 @@ never convert a plane:
 | `uint8` | `fp8_scaled` | `packed` | `[slots, head_dim + 4 * head_dim / 128]`: FP8 E4M3 keys followed by one four-byte scale word per 128 elements |
 | `uint8` | `fp8_scaled` | `page_planar` | any other uint8 shape: per-page planes of keys and scales, the outer page stride possibly padded |
 | `bfloat16` | `bf16` | `packed` | `[slots, head_dim]`: the keys as the indexer produced them, no scale plane |
+| `uint8`, named by the caller | `mxfp4` | `packed` or `page_planar` | `[slots, head_dim / 2 + head_dim / 32]` (DSV4.1's 68-byte index rows): each page stores the E2M1 code bytes of all its slots first, then one word of four UE8M0 scales per slot |
 
 An index-K plane can be a view into a shared cache arena. Both its key view
 and its scale view must preserve the plane's storage offset. The packed FP8
@@ -257,6 +258,18 @@ selection does not promise lowest-index ties), no `forced_initial_local`, and
 no `index_k_workspace_rows`. They serve the plane path with
 `batch_invariant=False`; `plan_dsa_topk` and workspace-row prefill do not
 select them.
+
+On sm100, `deep_gemm_dsa_decode_topk_mxfp4`,
+`deep_gemm_dsa_prefill_topk_mxfp4` and `deep_gemm_dsa_index_candidates_mxfp4`
+score a packed `mxfp4` plane with mxfp4 queries (`MXFP4_INDEX_QUERY_FORMAT`, as
+`dsa_quantize_index_query_mxfp4` packs them): DeepGEMM's sm100 MQA logits
+apply the query and key scales inside the MMA, so only `softmax_scale` is
+folded into the weights. They take 32 or 64 heads, `head_dim` 128 and page
+size 64 (the top-k leaves top-k 512/1024/2048), and share the FP8 leaves'
+scoring launch and selection, features included; the candidates leaf serves
+KVP decode and prefill. The prefill leaf gathers its workspace rows from the
+plane and takes no rows (`index_k_workspace_rows`), so query-context-parallel
+prefill refuses an mxfp4 plane at construction.
 
 `dsa_prefill_topk` also takes the index keys as rows already in
 workspace-row order instead of a plane (the query-context-parallel history
@@ -600,7 +613,7 @@ Rows that several calls score against the same table, such as every DCP
 decode indexer layer of one forward, can share one compaction.
 `plan_dsa_index_candidates` selects the leaf `dsa_index_candidates` would
 select and compacts the table once when that leaf declares
-`INDEX_CANDIDATE_PAGES_FEATURE` (`deep_gemm_dsa_index_candidates` does).
+`INDEX_CANDIDATE_PAGES_FEATURE` (both DeepGEMM candidate leaves do).
 For any other leaf, or for zero rows, it returns `None`. The query, weights
 and cache only supply the selection signature and traits. The result is a
 `DSAIndexCandidatePages`; `rows(start, end)` views a query tile's rows.
