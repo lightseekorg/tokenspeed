@@ -30,11 +30,14 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel.ops.gemm import mv_fp8_weight  # noqa: E402
+from tokenspeed_kernel.ops.gemm import mm, mv_fp8_weight  # noqa: E402
 from tokenspeed_kernel.ops.gemm.native import torch_mv_fp8_weight  # noqa: E402
+from tokenspeed_kernel.ops.quantization import quantize_fp8  # noqa: E402
+from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (  # noqa: E402
     gluon_gemv_a16w8_gfx950,
     launch_gluon_gemv_a16w8_gfx950,
+    prefers_gluon_gemv_a16w8_gfx950,
 )
 
 # FP32 sums of exact products, one scale multiply and one rounding: within one
@@ -44,11 +47,14 @@ _RTOL = {torch.bfloat16: 2**-7, torch.float16: 2**-10}
 _ATOL = 1e-3
 
 # (N, K): a draft MLP's gate/up and down at TP8, an LM-head shard (several
-# programs a CU), ragged N, a K tail inside the last iteration, and a tiny N.
+# programs a CU), a ragged whole-vocabulary-wide output (64-column programs
+# from 256 columns a CU on 256 CUs), ragged N, a K tail inside the last
+# iteration, and a tiny N.
 _SHAPES = [
     (7168, 8192),
     (8192, 3584),
     (25256, 8192),
+    (65601, 512),
     (1000, 1040),
     (300, 8208),
     (8, 64),
@@ -65,9 +71,17 @@ def _reference(x, q, scale):
     return exact.to(x.dtype)
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+# BF16 on every row tile (BLOCK_M 16 at one and seven rows, 32, 64, 128) of
+# every shape; FP16 changes only the MFMA operand type, so it takes the single
+# row and one multi-row tile.
+@pytest.mark.parametrize(
+    "m,dtype",
+    [
+        *(pytest.param(m, torch.bfloat16, id=f"{m}-bf16") for m in (1, 7, 24, 64, 128)),
+        *(pytest.param(m, torch.float16, id=f"{m}-fp16") for m in (1, 24)),
+    ],
+)
 @pytest.mark.parametrize("n,k", _SHAPES)
-@pytest.mark.parametrize("m", [1, 7, 24, 64, 128])
 def test_gemv_matches_reference(m, n, k, dtype):
     torch.manual_seed(n + k + m)
     x = torch.randn(m, k, device="cuda", dtype=dtype)
@@ -169,3 +183,124 @@ def test_mv_fp8_weight_matches_the_reference_at_any_row_count(m):
     torch.testing.assert_close(
         out, _reference(x, q, scale), rtol=_RTOL[torch.bfloat16], atol=_ATOL
     )
+
+
+# Qwen3.8-Flash-Next TP1 FP8 projections with measured tiles (GDN in_proj and
+# out_proj, attention QKV, QSA indexer).
+_MEASURED_SHAPES = [(16480, 2560), (2560, 6144), (13312, 2560), (640, 2560)]
+
+
+@pytest.mark.parametrize("m", [1, 3, 4, 8, 13, 16, 24, 32])
+@pytest.mark.parametrize("n,k", _MEASURED_SHAPES)
+def test_measured_tiles_match_reference(m, n, k):
+    torch.manual_seed(n + k + m)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    q, scale = _quantize(torch.randn(n, k, device="cuda") / k**0.5)
+    out = torch.full((m, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+    launch_gluon_gemv_a16w8_gfx950(x, q, scale, out)
+    torch.testing.assert_close(
+        out, _reference(x, q, scale), rtol=_RTOL[torch.bfloat16], atol=_ATOL
+    )
+
+
+def _mm_kernel_name(x, q, scale) -> str:
+    from tokenspeed_kernel.ops.gemm import _gemm_format_signature, _mm_traits
+    from tokenspeed_kernel.selection import select_kernel
+
+    m, k = x.shape
+    n = q.shape[0]
+    b = q.t()
+    traits = _mm_traits(
+        x,
+        b,
+        None,
+        scale[:, None],
+        M=m,
+        N=n,
+        K=k,
+        b_layout="KN",
+        out=None,
+        out_dtype=torch.bfloat16,
+        alpha=None,
+        quant="fp8",
+        block_size=None,
+        enable_pdl=False,
+    )
+    signature = _gemm_format_signature(
+        x, b, None, scale[:, None], torch.bfloat16, "fp8", None
+    )
+    return select_kernel("gemm", "mm", signature, traits=traits).name
+
+
+@pytest.mark.parametrize("n,k", _MEASURED_SHAPES)
+def test_online_fp8_mm_takes_the_gemv_only_where_it_measured_faster(n, k):
+    q, scale = _quantize(torch.randn(n, k, device="cuda") / k**0.5)
+    for m in (1, 4, 16, 17, 32, 33, 64):
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        name = _mm_kernel_name(x, q, scale)
+        expected = prefers_gluon_gemv_a16w8_gfx950(m, n, k)
+        assert (name == "gluon_mm_fp8_channel_gemv_gfx950") == expected, (m, name)
+
+
+@pytest.mark.parametrize("m", [4, 64])
+def test_online_fp8_mm_matches_its_numerics_on_both_sides_of_the_gemv(m):
+    # Within the GEMV's rows mm keeps the activations 16-bit (weight-only FP8
+    # product, one output rounding); past them it quantizes them per token
+    # first, which adds the activation codes' rounding.
+    n, k = 13312, 2560
+    torch.manual_seed(m)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    q, scale = _quantize(torch.randn(n, k, device="cuda") / k**0.5)
+    out = mm(x, q.t(), B_scales=scale[:, None], out_dtype=torch.bfloat16, quant="fp8")
+    if prefers_gluon_gemv_a16w8_gfx950(m, n, k):
+        torch.testing.assert_close(
+            out, _reference(x, q, scale), rtol=_RTOL[torch.bfloat16], atol=_ATOL
+        )
+    else:
+        codes, x_scale = quantize_fp8(x, granularity="token")
+        expected = (
+            (codes.double() * x_scale.double())
+            @ (q.double() * scale.double()[:, None]).T
+        ).to(torch.bfloat16)
+        torch.testing.assert_close(out, expected, rtol=_RTOL[torch.bfloat16], atol=1e-2)
+
+
+def test_prequantized_fp8_rows_never_take_the_gemv():
+    n, k, m = 13312, 2560, 4
+    q, scale = _quantize(torch.randn(n, k, device="cuda") / k**0.5)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    codes, x_scale = quantize_fp8(x, granularity="token")
+    out = mm(
+        codes,
+        q.t(),
+        A_scales=x_scale,
+        B_scales=scale[:, None],
+        out_dtype=torch.bfloat16,
+        quant="fp8",
+    )
+    expected = (
+        (codes.double() * x_scale.double()) @ (q.double() * scale.double()[:, None]).T
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(out, expected, rtol=_RTOL[torch.bfloat16], atol=1e-2)
+
+
+def test_warmup_compiles_every_row_bucket_of_the_online_fp8_gemv():
+    n, k = 2560, 6144
+    q, scale = _quantize(torch.randn(n, k, device="cuda") / k**0.5)
+    with kernel_warmup(enabled=True):
+        mm(
+            torch.randn(4, k, device="cuda", dtype=torch.bfloat16),
+            q.t(),
+            B_scales=scale[:, None],
+            out_dtype=torch.bfloat16,
+            quant="fp8",
+        )
+    with assert_no_triton_compile(gluon_gemv_a16w8_gfx950):
+        for m in range(1, 33):
+            mm(
+                torch.randn(m, k, device="cuda", dtype=torch.bfloat16),
+                q.t(),
+                B_scales=scale[:, None],
+                out_dtype=torch.bfloat16,
+                quant="fp8",
+            )

@@ -177,7 +177,7 @@ expert_apply = prepare_sm90_fp8_moe(
 ```
 
 Private modes apply `sm90_moe.patch` to a cached source copy of FlashInfer
-0.7.5 and compile isolated modules, operators, and tuning caches. They require
+0.7.6 and compile isolated modules, operators, and tuning caches. They require
 matching upstream sources, JIT enabled, and both CUDA toolkit and runtime
 12.8 or newer. Initialization reports unsupported sources or build settings.
 Private cold JIT compilations bind their include path to that versioned source
@@ -252,7 +252,7 @@ replay. Performance depends on routing; benchmark the intended workload.
 
 ### NVFP4 routing-map padding
 
-The pinned FlashInfer version (0.7.5) initializes unused rows inside active
+The pinned FlashInfer version (0.7.6) initializes unused rows inside active
 expert tiles of `permuted_idx_to_token_idx` to `-1` in its routing producers.
 This prevents unnecessary activation loads in the first GEMM without a separate
 fill-kernel launch. Routing refreshes live mappings and tile padding on every
@@ -617,8 +617,9 @@ byte on random rows, tie, edge, and NaN corpora and in CUDA-graph replay.
 ## Routing weight storage and deferred finalize
 
 `moe_plan` records the selected expert kernel's `topk_weights_dtype`. DeepSeek V4
-routing stores its weights in that dtype after FP32 scoring, normalization, and
-scaling.
+and Kimi K3 routing store their weights in that dtype after FP32 scoring,
+normalization, and scaling. Kimi K3 uses BF16 for TRT-LLM SiTU and FP32 for
+MegaMoE and Gluon Petit.
 
 On NVIDIA, the DeepSeek V4 MoE defers finalization for BF16 activations
 whenever the selected kernel supports it (TRT-LLM MXFP4 SwiGLU, Triton MXFP4,
@@ -629,6 +630,15 @@ hidden width. Some kernels (Triton MXFP4) return no weights; `MoELayer` then
 returns the precomputed route weights it passed in. FP16 inputs, ROCm builds
 without the fused finalizer, and kernels without deferred finalize keep the
 kernel's own finalized output.
+
+Qwen3.5-style shared experts with a sigmoid gate fold the routed finalize into
+the gate add (`moe_finalize_gate_add`, portable Triton) when the selected
+kernel declares `deferred_finalize_is_slot_sum`: its own finalize is the FP32
+top-k slot-order sum, one FMA per route, rounded to BF16 once, so the fold is
+bit-identical to the kernel's finalize followed by the gate add. The TRT-LLM
+NVFP4 kernels and the gfx950 A4W4 kernel declare it; the A4W4 kernel defers
+with token-order rows (zero for experts outside `[0, E)`) and no row map,
+which `moe_finalize_gate_add` takes as `None`.
 
 ## Kimi-K3 router
 
@@ -685,6 +695,40 @@ The programs are JIT-built through FlashInfer's toolchain like the Kimi-K3
 router and do not depend on the FlashInfer package shipping its experimental
 kernel sources (release wheels omit them). Prepare/warm up before graph capture;
 no persistent activation tensors are cached per layer by this adapter.
+
+## Kimi-K3 MXFP4 MegaMoE (`flashinfer_cutedsl.py`)
+
+`flashinfer_mxfp4_situ_mega_moe_apply` (`solution="mega_moe"`) runs FlashInfer's
+Kimi K3 MegaMoE: the expert kernel dispatches routed rows to their owners and
+runs both MXFP4 expert GEMMs with SiTU on MXFP8 activations. A final top-k
+reduction combines the returned expert outputs.
+
+The preprocessor rewrites the checkpoint's packed experts in place into the
+kernel's layout (gate/up rows interleaved in 16-row groups, block scales
+swizzled), so the layer keeps one copy of its weights. Weights are launch
+arguments: MoE layers with matching dimensions and activation in an EP group
+share one set of workspaces (`thirdparty/flashinfer/kimi_mega_moe.py`).
+
+A workspace's token capacity is a compile-time parameter; the live row count
+is not. Both MegaMoE runners use the runtime's startup tuning capacity.
+`MoELayer.input_buffers` prepares shared storage in the CPU-backed workspace
+region during warmup. MXFP4 compiles power-of-two capacities from 128 to that
+bound over shared storage, with fixed region and counter offsets across variants.
+Each variant is warmed before capture. The router writes IDs and scores directly
+into the selected capacity's buffers, and the quantizer writes MXFP8 values
+and scales there. Only unused route rows need masking; there is no routing-copy
+kernel on this path. All EP ranks use the same per-step capacity.
+
+The kernel is sized for every SM of the device. Above 128 rows per rank its
+router spans several CTAs and deadlocks across ranks when another kernel holds
+SMs during the launch, so the caller must not overlap it with work on another
+stream. Both MXFP4 and NVFP4 MegaMoE join shared-expert work immediately before
+launch. Routing and latent projection may overlap shared computation beforehand;
+shared-expert TP reduction may overlap routed normalization and projection
+afterward.
+
+The kernel takes BF16 rows, int32 expert ids and FP32 route weights, and
+returns a view of the workspace that is valid until its next launch.
 
 ## NVFP4 MegaMoE for Qwen3.5
 

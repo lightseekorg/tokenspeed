@@ -99,9 +99,9 @@ one request, so the decode monokernel serves every step. The batched GSM8K
 eval runs more than four token rows per step, so it keeps the regular path.
 One server start gates two things. The benchmark exits with status 1 when
 accuracy is below 0.88. `perf_reference` gates the per-request decode rate,
-which leaves out time to first token. The reference is the median of three
-runs on that runner, rounded down. The task stays optional until later runs
-confirm it. The benchmark
+which leaves out time to first token. The reference comes from main runs on
+that runner and sits just below the latest of them, with a threshold of 0.95.
+A failure blocks the pull request. The benchmark
 writes per-request records under
 `.ci-artifacts/published/gsm8k-single-request`.
 
@@ -244,6 +244,16 @@ test files:
 - The tests that import any of these, directly or through other test files.
 
 Any other change runs every test.
+
+The scan makes the same plan before any runner starts
+(`test/ci_system/runtime_suite.py`, which `run_ci_suite.py` uses too): for
+each runner of a task, it narrows the suite as above, drops the files disabled
+on that runner, and takes the partition. It drops the entries that would run no
+test file, so a pull request that changes only kernel tests starts no runtime
+suite, and one that reaches a single runtime test file starts only the
+partition that holds it. The scan reads only tasks whose every command is a
+plain `python3 test/runtime/run_ci_suite.py ...`; any other command, such as
+`pytest test/cli` in `ut-runtime-1gpu-part-i`, keeps the task.
 
 A reviewer can widen a pull request's tests. The `ci-full-tests` label turns
 off every changed-path narrowing (vendor path filtering, `ignore_changes`,
@@ -701,11 +711,12 @@ The approved-PR and latest-main retry workflows also cover this workflow.
 `Slurm Dispatch` includes `slurm-gb200-4gpu` in its default bulk runners.
 Its default `eval,perf` selection covers the two migrated evaluations.
 
-The `NVIDIA GB300 Tests` workflow selects only multi-node model tasks with
-the `per-commit` trigger and submits them through the same
-`slurm-dispatch-gb300` coordinator pool used by manual dispatch. It runs for
-pushes to `main` and for non-draft pull requests whose head branch belongs to
-this repository. Pull-request runs execute the merge commit's dispatcher, so
+The `NVIDIA GB300 Tests` workflow selects single-node unit tests and
+multi-node model tasks and submits them through the `slurm-dispatch-gb300`
+coordinator pool used by manual dispatch. The BF16 TP projection task runs
+on four GB300 GPUs on one node. The workflow runs for pushes to `main` and
+for non-draft pull requests whose head branch belongs to this repository.
+Pull-request runs execute the merge commit's dispatcher, so
 the run covers dispatcher changes before merge. The workflow skips fork pull
 requests until the coordinator pool uses ephemeral runners with a protected
 approval environment. Use the manual `Slurm Dispatch` workflow after review.
@@ -716,7 +727,7 @@ Submission is fail-closed and requires the repository variable
 `TOKENSPEED_CI_GB300_SLURM_PER_COMMIT_ENABLED` to equal `true`. The dedicated
 switch is separate from `TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS`: this workflow
 does not pass that variable to its matrix scan, so entries such as `gb300`
-cannot filter the multi-node matrix here. During this workflow's
+cannot filter the matrix here. During this workflow's
 bootstrap only, leave the switch unset. After dispatcher support reaches
 `main`, set it to `true` and re-run the merge commit's workflow.
 
@@ -786,11 +797,11 @@ with `TS_CI_ARTIFACT_ROOT`, `TS_CI_CACHE_DIR`, or
 `TS_CI_CONTAINER_IMAGE`.
 
 The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.5 by image digest.
-When upgrading, keep the FlashInfer Python requirement, release cubin checksum,
-and runner JIT-cache version aligned. FlashInfer 0.7.5 also requires
-cuDNN frontend 1.32.0 or newer and splits its JIT cache into provider packages.
-GB200/B200 setup resolves those providers from the matching FlashInfer CUDA
-index and checks their installed versions again after dependency installation.
+CUDA job setup installs FlashInfer 0.7.6 and cuDNN Frontend 1.33.0 from
+the checkout's CUDA requirements. Keep the FlashInfer Python pin, release
+cubin checksum, and JIT-cache version aligned. Blackwell job setup resolves
+the JIT-cache providers from the matching FlashInfer CUDA index and verifies
+their installed versions after dependency installation.
 
 `--pr` accepts a pull request number or GitHub URL. It fetches the PR head and
 merges it into the launcher's committed `HEAD` in an isolated temporary
