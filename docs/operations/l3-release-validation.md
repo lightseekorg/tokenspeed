@@ -53,8 +53,8 @@ Evidence comprises:
 
 - The overall `report.json`.
 - An `iteration-NNN.log` raw-output file after the subprocess runner opens it.
-- Published `iteration-NNN.json` receipts; registered receipts are listed in
-  `report.json`.
+- Published `iteration-NNN.json` receipts, which `report.json` lists when
+  registered.
 
 The output directory must be absent or empty; earlier evidence is never
 overwritten.
