@@ -515,8 +515,6 @@ class DSABackend(PagedAttentionBackend):
         self._dcp_records_core: bool = False
         # Whether that selection runs the trtllm-gen core, which takes a padded query.
         self._dcp_padded_query: bool = False
-        # Resolved decode solution, probed after the router's solution pin lands.
-        self._decode_solution: str | None = None
         # Whether every KVP decode selection runs gfx950's dense core on an
         # FP8 cache, whose DCP records form the head-sharded decode runs.
         self._dcp_decode_records_core: bool = False
@@ -619,7 +617,6 @@ class DSABackend(PagedAttentionBackend):
         if not self._uses_builtin_attention:
             return
         # Probed here: a router's solution pin lands after construction.
-        self._decode_solution = self._probe_decode_solution()
         self._dcp_records_core = self._probe_dcp_records_core()
         self._dcp_padded_query = self._probe_dcp_padded_query()
         self._dcp_decode_records_core = self._probe_dcp_decode_records_core()
@@ -741,35 +738,6 @@ class DSABackend(PagedAttentionBackend):
             return core.name == "flashinfer_trtllm_dsa_prefill"
         return False
 
-    def _probe_decode_solution(self) -> str | None:
-        """Prefer Prims-TS where it serves every decode and verify selection.
-
-        Keep explicit pins and plans. Prims-TS consumes unpadded FP8 heads
-        and supplies LSE for KVP's partial merge.
-        """
-        if (
-            self.kernel_solution is not None
-            or self.decode_kernel_plan is not None
-            or self.data_type != torch.float8_e4m3fn
-            or current_platform().is_npu
-        ):
-            return self.kernel_solution
-        decodes = [
-            probe for probe in self._sparse_leaf_probes() if probe[1] == "dsa_decode"
-        ]
-        for _, mode, signature, traits, _, _ in decodes:
-            try:
-                select_kernel(
-                    "attention",
-                    mode,
-                    signature,
-                    traits=traits,
-                    solution="flashinfer_prims",
-                )
-            except NoKernelFoundError:
-                return self.kernel_solution
-        return "flashinfer_prims" if decodes else self.kernel_solution
-
     def _probe_dcp_decode_records_core(self) -> bool:
         """Whether the head-sharded KVP decode may run the DCP records core.
 
@@ -858,7 +826,7 @@ class DSABackend(PagedAttentionBackend):
                     "dsa_decode",
                     signature,
                     {**traits, "q_len": q_len, "return_lse": use_dcp},
-                    self._decode_solution,
+                    self.kernel_solution,
                     self.decode_kernel_plan,
                 )
             )
@@ -2803,7 +2771,7 @@ class DSABackend(PagedAttentionBackend):
             logit_cap=layer.logit_cap,
             k_scale=1.0,
             return_lse=use_dcp,
-            solution=self._decode_solution,
+            solution=self.kernel_solution,
             kernel_plan=self.decode_kernel_plan,
             slot_order=self.slot_order,
         )

@@ -150,7 +150,7 @@ def test_prims_sparse_attention_graph_and_reference(heads, mode, width, with_len
             out=out,
             lse=True,
             k_scale=0.7,
-            solution="flashinfer_prims",
+            solution=None,
         )
 
     def check(output, lse):

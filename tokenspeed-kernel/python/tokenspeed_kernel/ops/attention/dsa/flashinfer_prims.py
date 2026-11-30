@@ -154,8 +154,7 @@ if current_platform().is_nvidia:
                 vendors=frozenset({"nvidia"}),
             ),
             signatures=format_signatures("q", "dense", {torch.float8_e4m3fn}),
-            # Keep TRTLLM's established default until end-to-end validation.
-            priority=Priority.PERFORMANT,
+            priority=Priority.SPECIALIZED + 1,
             traits={
                 "q_len": (
                     frozenset(range(1, 9)) if _mode == "dsa_decode" else frozenset({1})

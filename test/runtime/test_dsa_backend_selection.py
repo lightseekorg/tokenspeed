@@ -27,7 +27,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from tokenspeed_kernel import platform as platform_module
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.selection import NoKernelFoundError
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -225,7 +224,6 @@ _K31_SPARSE_LEAF = dict(
     kvp_prefill_query_layout=False,
     _dcp_records_core=False,
     _dcp_padded_query=False,
-    _decode_solution=None,
     _dcp_decode_records_core=False,
     _row_shard_prefill=False,
 )
@@ -784,52 +782,6 @@ def test_dcp_decode_records_core_follows_every_decode_selection(monkeypatch, cas
     assert backend._dcp_decode_records_core is (case == "gfx950")
 
 
-@pytest.mark.parametrize(
-    "case",
-    ["prims", "kvp1", "verify_unserved", "pinned", "planned", "bf16_cache", "pdl_off"],
-)
-def test_decode_pins_prims_where_it_serves_every_decode(monkeypatch, case):
-    """Decode pins Prims-TS with or without KVP where it serves both widths.
-
-    Those are one row per request and the verify rows, on an FP8 cache
-    without a pin or plan of the leaf's own; the probes then ask
-    for it, as the forward does.
-    """
-    backend, _ = _sparse_leaf_backend(
-        monkeypatch,
-        data_type=torch.bfloat16 if case == "bf16_cache" else torch.float8_e4m3fn,
-        kvp_group=(0,) if case == "kvp1" else (0, 1, 2, 3),
-        kernel_solution="triton" if case == "pinned" else None,
-        decode_kernel_plan=_plan("planned_decode", []) if case == "planned" else None,
-    )
-
-    def select(family, mode, signature, *, traits, solution):
-        if solution == "flashinfer_prims":
-            assert mode == "dsa_decode"
-            assert traits["return_lse"] is (len(backend.kvp_group) > 1)
-            if case == "verify_unserved" and traits["q_len"] > 1:
-                raise NoKernelFoundError("no verify-width Prims-TS core")
-            return SimpleNamespace(name="flashinfer_prims_dsa_decode")
-        return SimpleNamespace(name=f"fake_{mode}")
-
-    monkeypatch.setattr(dsa, "select_kernel", select)
-    monkeypatch.setattr(platform_module, "_pdl_enabled", case != "pdl_off")
-    backend.configure_runtime(
-        block_granularity=128,
-        virtual_block_count=17,
-        shard_count=len(backend.kvp_group),
-    )
-    expected = {
-        "prims": "flashinfer_prims",
-        "kvp1": "flashinfer_prims",
-        "pdl_off": "flashinfer_prims",
-        "pinned": "triton",
-    }.get(case)
-    assert backend._decode_solution == expected
-    decodes = [p for p in backend._sparse_leaf_probes() if p[1] == "dsa_decode"]
-    assert decodes and all(probe[4] == expected for probe in decodes)
-
-
 @pytest.mark.parametrize("kvp", [1, 8])
 def test_trtllm_sparse_buffers_are_reserved_before_any_forward(monkeypatch, kvp):
     """configure_runtime reserves the trtllm-gen cores' persistent buffers for
@@ -884,7 +836,7 @@ def test_trtllm_sparse_buffers_are_reserved_before_any_forward(monkeypatch, kvp)
 @pytest.mark.parametrize("solution", [None, "triton", "flashmla"])
 @pytest.mark.parametrize("kvp", [1, 8])
 def test_dcp_records_core_on_the_real_k31_selection(monkeypatch, solution, kvp):
-    # On Blackwell trtllm-gen outranks the Triton core; FlashMLA (BF16 only) gets none.
+    # Blackwell prefers Prims-TS; explicit solution pins keep their own core.
     backend = object.__new__(dsa.DSABackend)
     values = dict(
         _K31_SPARSE_LEAF,
@@ -902,17 +854,19 @@ def test_dcp_records_core_on_the_real_k31_selection(monkeypatch, solution, kvp):
     assert backend._dcp_records_core is (
         kvp > 1 and (solution == "triton" or (solution is None and not trtllm_outranks))
     )
-    # Where trtllm-gen runs the 96 gathered heads, as 128, qlayout pads them.
-    assert backend._dcp_padded_query is (
-        kvp > 1 and solution is None and trtllm_outranks
-    )
-    # Decode takes the Prims-TS core on SM100 to SM103 unless pinned.
     prims = current_platform().is_nvidia and (10, 0) <= tuple(
         torch.cuda.get_device_capability()
     ) <= (10, 3)
-    assert backend._decode_solution == (
-        "flashinfer_prims" if solution is None and prims else solution
+    assert backend._dcp_padded_query is (
+        kvp > 1 and solution is None and trtllm_outranks and not prims
     )
+    if solution is None and prims:
+        for _, mode, signature, traits, pin, _ in backend._sparse_leaf_probes():
+            if mode in ("dsa_prefill", "dsa_decode"):
+                core = dsa.select_kernel(
+                    "attention", mode, signature, traits=traits, solution=pin
+                )
+                assert core.name == f"flashinfer_prims_{mode}"
 
 
 @pytest.mark.skipif(
