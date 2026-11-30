@@ -487,7 +487,7 @@ def register_kernel(
     """
     priority_int = _validate_priority(priority)
     normalized_weight_preprocessor = _validate_weight_preprocessor(weight_preprocessor)
-    registration_module = sys._getframe(1).f_globals["__name__"]
+    registration_module = sys._getframe(1).f_globals.get("__name__", "")
 
     def decorator(impl: Callable) -> Callable:
         kernel_name = name or f"{solution}_{family}_{mode}"

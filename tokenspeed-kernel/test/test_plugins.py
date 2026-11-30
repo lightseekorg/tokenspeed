@@ -40,8 +40,17 @@ from tokenspeed_kernel.plugins import (
     reset_plugins,
 )
 from tokenspeed_kernel.plugins.cli import main as cli_main
-from tokenspeed_kernel.registry import KernelRegistry, register_kernel
-from tokenspeed_kernel.selection import KernelPlan, select_kernel
+from tokenspeed_kernel.registry import KernelRegistry, KernelSpec, register_kernel
+from tokenspeed_kernel.selection import (
+    KernelPlan,
+    SelectionOracle,
+    SelectionPolicy,
+    SelectionStrategy,
+    explain_selection,
+    register_oracle,
+    select_kernel,
+    set_selection_policy,
+)
 from tokenspeed_kernel.signature import format_signature, format_signatures
 
 # ---------------------------------------------------------------------------
@@ -115,6 +124,7 @@ def _make_register(
     capability: CapabilityRequirement | None = None,
     traits=None,
     signatures=None,
+    features=None,
 ) -> Callable[[], None]:
     sol = solution or name
 
@@ -134,6 +144,7 @@ def _make_register(
             priority=priority,
             capability=capability,
             traits=traits,
+            features=features,
         )
         def impl(*args, **kwargs):
             return name
@@ -184,6 +195,26 @@ class TestExplicitRegistration:
 
 
 class TestDiscovery:
+    def test_registration_without_module_metadata(
+        self, fresh_plugins, patch_entry_points
+    ):
+        def register():
+            exec(
+                "register_kernel('test', 'direct', name='dynamic', "
+                "solution='dynamic', signatures=signatures)(impl)",
+                {
+                    "register_kernel": register_kernel,
+                    "signatures": {format_signature()},
+                    "impl": lambda: "dynamic",
+                },
+            )
+
+        patch_entry_points([_FakeEntryPoint("dynamic", register)])
+        info = discover_plugins()[0]
+        assert info.kernel_names == ("dynamic",)
+        assert info.num_kernels == 1
+        assert KernelRegistry.get().get_impl("dynamic")() == "dynamic"
+
     @pytest.mark.parametrize("import_during_load", [True, False])
     def test_lazy_builtins_are_not_owned_by_plugin(
         self,
@@ -437,183 +468,46 @@ class TestDisable:
 # ---------------------------------------------------------------------------
 
 
-class TestCollision:
-    @pytest.mark.parametrize(
-        "left,right",
-        [
-            (
-                {"capability": CapabilityRequirement(vendors=frozenset({"nvidia"}))},
-                {"capability": CapabilityRequirement(vendors=frozenset({"amd"}))},
-            ),
-            (
-                {
-                    "capability": CapabilityRequirement(
-                        max_arch_version=ArchVersion(9, 0)
-                    )
-                },
-                {
-                    "capability": CapabilityRequirement(
-                        min_arch_version=ArchVersion(10, 0)
-                    )
-                },
-            ),
-            (
-                {
-                    "capability": CapabilityRequirement(
-                        vendors=frozenset({"nvidia", "amd"}),
-                        vendor_min_arch_versions={
-                            "nvidia": ArchVersion(10, 0),
-                            "amd": ArchVersion(9, 5),
-                        },
-                    )
-                },
-                {
-                    "capability": CapabilityRequirement(
-                        vendors=frozenset({"nvidia"}),
-                        max_arch_version=ArchVersion(9, 0),
-                    )
-                },
-            ),
-            ({"storage_dtypes": {torch.bfloat16}}, {"storage_dtypes": {torch.float16}}),
-            (
-                {"traits": {"m": frozenset({16, 32})}},
-                {"traits": {"m": frozenset({64})}},
-            ),
-            (
-                {"traits": {"tokens": range(1, 257)}},
-                {"traits": {"tokens_min": frozenset({2560})}},
-            ),
-            (
-                {"traits": {"m_max": frozenset({128})}},
-                {"traits": {"m_min": frozenset({256})}},
-            ),
-            (
-                {"traits": {"m": frozenset({3, 5})}},
-                {"traits": {"m_align": frozenset({2})}},
-            ),
-            (
-                {"traits": {"hidden": frozenset({96})}},
-                {"traits": {"hidden_alignment": frozenset({128})}},
-            ),
-        ],
-        ids=[
-            "vendor",
-            "arch",
-            "vendor-arch",
-            "dtype",
-            "shape",
-            "range-bound",
-            "bounds",
-            "alignment",
-            "moe-alignment",
-        ],
-    )
-    def test_disjoint_domains_are_silent(
-        self, fresh_plugins, patch_entry_points, left, right
-    ):
-        _make_register("existing", **left)()
-        patch_entry_points([_FakeEntryPoint("plugin", _make_register("new", **right))])
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            loaded = discover_plugins()
-        assert not caught
-        assert loaded[0].kernel_names == ("new",)
-        assert len(KernelRegistry.get().get_for_operator("gemm", "mm")) == 2
+@pytest.mark.usefixtures("fresh_registry", "fresh_plugins")
+class TestSelectionTie:
+    signature = next(iter(format_signatures(("a", "b"), "dense", {torch.bfloat16})))
 
-    @pytest.mark.parametrize(
-        "traits",
-        [
-            ({"m_max": frozenset({128})}, {"m_min": frozenset({128})}),
-            ({"m_align": frozenset({32})}, {"m_align": frozenset({128})}),
-            (
-                {"hidden_alignment": frozenset({32})},
-                {"hidden_alignment": frozenset({128})},
-            ),
-            ({"head_dim": frozenset({64})}, {"head_dim": frozenset({128})}),
-        ],
-    )
-    def test_possible_overlap_still_warns(
-        self, fresh_plugins, patch_entry_points, traits
-    ):
-        _make_register("existing", traits=traits[0])()
-        patch_entry_points(
-            [_FakeEntryPoint("plugin", _make_register("new", traits=traits[1]))]
-        )
-        with pytest.warns(UserWarning, match="equal priority"):
-            discover_plugins()
-
-    def test_predicates_are_not_executed(self, fresh_plugins, patch_entry_points):
-        def predicate(*args):
-            raise AssertionError("Discovery must not execute predicates")
-
-        _make_register("existing", traits={"problem_filter": frozenset({predicate})})()
-        patch_entry_points([_FakeEntryPoint("plugin", _make_register("new"))])
-        with pytest.warns(UserWarning, match="equal priority"):
-            discover_plugins()
-
-    def test_positive_features_can_coexist(self, fresh_plugins, patch_entry_points):
-        _make_register(
-            "existing",
-            capability=CapabilityRequirement(
-                required_features=frozenset({"feature_a"})
-            ),
-        )()
-        patch_entry_points(
-            [
-                _FakeEntryPoint(
-                    "plugin",
-                    _make_register(
-                        "new",
-                        capability=CapabilityRequirement(
-                            required_features=frozenset({"feature_b"})
-                        ),
-                    ),
-                )
-            ]
-        )
-        with pytest.warns(UserWarning, match="equal priority"):
-            discover_plugins()
-
-    def test_layouts_can_be_ignored(self, fresh_plugins, patch_entry_points):
-        def layout_a():
-            pass
-
-        def layout_b():
-            pass
-
-        _make_register("existing", signatures={format_signature(layouts={layout_a})})()
-        patch_entry_points(
-            [
-                _FakeEntryPoint(
-                    "plugin",
-                    _make_register(
-                        "new", signatures={format_signature(layouts={layout_b})}
-                    ),
-                )
-            ]
-        )
-        with pytest.warns(UserWarning, match="equal priority"):
-            discover_plugins()
-
-    def test_pair_warned_once_without_changing_selection(
-        self, fresh_plugins, patch_entry_points, h100_platform
+    def test_tie_logs_once_and_preserves_both_selection_rules(
+        self, patch_entry_points, h100_platform, caplog
     ):
         def register():
             _make_register("z_first")()
             _make_register("a_second")()
 
         patch_entry_points([_FakeEntryPoint("plugin", register)])
-        with pytest.warns(UserWarning, match="equal priority") as caught:
-            discover_plugins()
-        assert len(caught) == 1
-        signature = next(iter(format_signatures(("a", "b"), "dense", {torch.bfloat16})))
-        selected = select_kernel("gemm", "mm", signature, platform=h100_platform)
-        assert selected.name == "z_first"
-        assert selected() == "z_first"
+        discover_plugins()
+        assert not caplog.records
+        assert [
+            s.name for s in KernelRegistry.get().get_for_operator("gemm", "mm")
+        ] == ["z_first", "a_second"]
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            first = select_kernel("gemm", "mm", self.signature, platform=h100_platform)
+        again = select_kernel("gemm", "mm", self.signature, platform=h100_platform)
+        assert first is again
+        assert first.name == "z_first"
+        assert first() == "z_first"
+        assert len(caplog.records) == 1
+        message = caplog.records[0].getMessage()
+        assert "Kernel selection tie for gemm.mm" in message
+        assert "z_first" in message and "a_second" in message
+        assert "plugin (fake-plugin)" in message
+        assert f"module={__name__}" in message
+        assert "ora=10 pri=12" in message
+        assert "Selected 'z_first' by registration order" in message
+        assert h100_platform.device_name in message
+        assert f"{h100_platform.vendor} {h100_platform.arch}" in message
+
         planned = KernelPlan.select(
             "gemm",
             "mm",
-            signature,
+            self.signature,
             features=frozenset(),
             static_traits={},
             variable_traits=frozenset(),
@@ -624,30 +518,251 @@ class TestCollision:
         )
         assert planned.kernel.name == "a_second"
         assert planned.kernel() == "a_second"
+        assert len(caplog.records) == 1
+        explanation = explain_selection(
+            "gemm", "mm", self.signature, platform=h100_platform
+        )
+        assert "z_first  [SELECTED]" in explanation
+        assert f"registration: {__name__}" in explanation
+        assert len(caplog.records) == 1
 
-    def test_equal_priority_emits_warning(self, fresh_plugins, patch_entry_points):
-        # Pre-existing kernel (built-in style) at priority 14.
-        @register_kernel(
+        KernelRegistry.get().clear_cache()
+        assert (
+            select_kernel("gemm", "mm", self.signature, platform=h100_platform).name
+            == "z_first"
+        )
+        assert len(caplog.records) == 2
+
+    @pytest.mark.parametrize(
+        "left,right,traits",
+        [
+            ({"capability": CapabilityRequirement(vendors=frozenset({"amd"}))}, {}, {}),
+            (
+                {
+                    "capability": CapabilityRequirement(
+                        min_arch_version=ArchVersion(10, 0)
+                    )
+                },
+                {},
+                {},
+            ),
+            ({"storage_dtypes": {torch.float16}}, {}, {}),
+            (
+                {"traits": {"m": frozenset({16})}},
+                {"traits": {"m": frozenset({32})}},
+                {"m": 32},
+            ),
+            (
+                {"traits": {"tokens_max": frozenset({256})}},
+                {"traits": {"tokens_min": frozenset({2560})}},
+                {"tokens": 2560},
+            ),
+            (
+                {"traits": {"hidden_alignment": frozenset({128})}},
+                {"traits": {"hidden_alignment": frozenset({32})}},
+                {"hidden": 96},
+            ),
+        ],
+        ids=["vendor", "arch", "format", "exact-shape", "bounds", "alignment"],
+    )
+    def test_only_actual_candidates_compete(
+        self, patch_entry_points, h100_platform, caplog, left, right, traits
+    ):
+        _make_register("existing", **left)()
+        patch_entry_points(
+            [_FakeEntryPoint("plugin", _make_register("plugin_kernel", **right))]
+        )
+        discover_plugins()
+        result = select_kernel(
+            "gemm", "mm", self.signature, platform=h100_platform, traits=traits
+        )
+        assert result() == "plugin_kernel"
+        assert not caplog.records
+
+    @pytest.mark.parametrize("winner_is_plugin", [True, False])
+    def test_oracle_breaks_priority_tie_without_extra_evaluation(
+        self, patch_entry_points, h100_platform, caplog, winner_is_plugin
+    ):
+        class PreferKernel(SelectionOracle):
+            def __init__(self, name):
+                self.name = name
+                self.evaluated = []
+
+            def adjust(self, spec, platform, traits):
+                self.evaluated.append(spec.name)
+                return 15 if spec.name == self.name else 10
+
+        _make_register("existing")()
+        patch_entry_points([_FakeEntryPoint("plugin", _make_register("plugin_kernel"))])
+        discover_plugins()
+        preferred = "plugin_kernel" if winner_is_plugin else "existing"
+        oracle = PreferKernel(preferred)
+        register_oracle("gemm", oracle)
+        result = select_kernel("gemm", "mm", self.signature, platform=h100_platform)
+        assert result() == preferred
+        assert oracle.evaluated == ["existing", "plugin_kernel"]
+        assert not caplog.records
+
+    def test_lower_ranked_plugin_tie_is_silent(
+        self, patch_entry_points, h100_platform, caplog
+    ):
+        _make_register("winner", priority=14)()
+        _make_register("lower")()
+        patch_entry_points([_FakeEntryPoint("plugin", _make_register("plugin_kernel"))])
+        discover_plugins()
+        assert (
+            select_kernel("gemm", "mm", self.signature, platform=h100_platform)()
+            == "winner"
+        )
+        assert not caplog.records
+
+    def test_required_features_filter_before_tie(
+        self, patch_entry_points, h100_platform, caplog
+    ):
+        _make_register("invariant", features={"batch_invariant"})()
+        patch_entry_points([_FakeEntryPoint("plugin", _make_register("plugin_kernel"))])
+        discover_plugins()
+        selected = select_kernel(
             "gemm",
             "mm",
-            name="builtin_eq",
-            solution="builtin",
-            signatures=format_signatures(("a", "b"), "dense", {torch.bfloat16}),
-            priority=14,
+            self.signature,
+            features=frozenset({"batch_invariant"}),
+            platform=h100_platform,
         )
-        def b(a, x):
-            return "b"
+        assert selected() == "invariant"
+        assert not caplog.records
 
-        patch_entry_points(
-            [
-                _FakeEntryPoint(
-                    "tied",
-                    _make_register("tied_kernel", priority=14),
-                ),
-            ]
+    def test_explicit_solution_filters_before_tie(
+        self, patch_entry_points, h100_platform, caplog
+    ):
+        _make_register("existing")()
+        patch_entry_points([_FakeEntryPoint("plugin", _make_register("plugin_kernel"))])
+        discover_plugins()
+        selected = select_kernel(
+            "gemm",
+            "mm",
+            self.signature,
+            solution="plugin_kernel",
+            platform=h100_platform,
         )
-        with pytest.warns(UserWarning, match="equal priority"):
-            discover_plugins()
+        assert selected() == "plugin_kernel"
+        assert not caplog.records
+
+    def test_predicate_runs_only_during_existing_filtering(
+        self, patch_entry_points, h100_platform, caplog
+    ):
+        evaluated = []
+
+        def accepts(traits):
+            evaluated.append(traits["m"])
+            return traits["m"] == 32
+
+        _make_register("existing", traits={"problem_filter": frozenset({accepts})})()
+        patch_entry_points([_FakeEntryPoint("plugin", _make_register("plugin_kernel"))])
+        discover_plugins()
+        assert evaluated == []
+        result = select_kernel(
+            "gemm", "mm", self.signature, platform=h100_platform, traits={"m": 32}
+        )
+        assert result() == "existing"
+        assert evaluated == [32]
+        assert len(caplog.records) == 1
+
+    def test_direct_registration_keeps_unknown_source_and_participates(
+        self, patch_entry_points, h100_platform, caplog
+    ):
+        _make_register("existing")()
+
+        def register():
+            KernelRegistry.get().register(
+                KernelSpec(
+                    name="direct",
+                    family="gemm",
+                    mode="mm",
+                    solution="direct",
+                    format_signatures=frozenset({self.signature}),
+                    priority=12,
+                ),
+                lambda: "direct",
+            )
+
+        patch_entry_points([_FakeEntryPoint("plugin", register)])
+        info = discover_plugins()[0]
+        assert info.kernel_names == ("direct",) and info.num_kernels == 1
+        assert (
+            select_kernel("gemm", "mm", self.signature, platform=h100_platform)()
+            == "existing"
+        )
+        assert len(caplog.records) == 1
+        assert "module=unknown" in caplog.text
+
+    def test_host_only_ties_stay_silent(self, h100_platform, caplog):
+        _make_register("first")()
+        _make_register("second")()
+        assert (
+            select_kernel("gemm", "mm", self.signature, platform=h100_platform)()
+            == "first"
+        )
+        assert not caplog.records
+
+    def test_explicit_override_is_silent(
+        self, patch_entry_points, h100_platform, caplog
+    ):
+        _make_register("existing")()
+        patch_entry_points([_FakeEntryPoint("plugin", _make_register("plugin_kernel"))])
+        discover_plugins()
+        assert (
+            select_kernel(
+                "gemm",
+                "mm",
+                self.signature,
+                platform=h100_platform,
+                override="plugin_kernel",
+            )()
+            == "plugin_kernel"
+        )
+        assert not caplog.records
+
+    def test_plan_tie_is_silent(self, patch_entry_points, h100_platform, caplog):
+        _make_register("z_existing")()
+        patch_entry_points([_FakeEntryPoint("plugin", _make_register("a_plugin"))])
+        discover_plugins()
+        plan = KernelPlan.select(
+            "gemm",
+            "mm",
+            self.signature,
+            features=frozenset(),
+            static_traits={},
+            variable_traits=frozenset(),
+            declared_traits=frozenset(),
+            solution=None,
+            ignore_layout=False,
+            platform=h100_platform,
+        )
+        assert plan.kernel() == "a_plugin"
+        assert not caplog.records
+
+    def test_autotune_tie_is_silent(self, patch_entry_points, h100_platform, caplog):
+        _make_register("existing")()
+        patch_entry_points([_FakeEntryPoint("plugin", _make_register("plugin_kernel"))])
+        discover_plugins()
+        set_selection_policy(
+            SelectionPolicy(default_strategy=SelectionStrategy.AUTOTUNE)
+        )
+        try:
+            assert (
+                select_kernel("gemm", "mm", self.signature, platform=h100_platform)()
+                == "existing"
+            )
+            assert not caplog.records
+        finally:
+            set_selection_policy(SelectionPolicy())
+
+    def test_malformed_traits_do_not_break_discovery(self, patch_entry_points):
+        _make_register("existing", traits={"m_min": 5})()
+        patch_entry_points([_FakeEntryPoint("plugin", _make_register("plugin_kernel"))])
+        assert discover_plugins()[0].kernel_names == ("plugin_kernel",)
+        assert KernelRegistry.get().get_impl("plugin_kernel")() == "plugin_kernel"
 
 
 # ---------------------------------------------------------------------------
