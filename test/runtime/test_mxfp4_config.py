@@ -219,6 +219,94 @@ def test_rejects_unsupported_layer_quant_config(monkeypatch) -> None:
         Mxfp4Config.from_config(config)
 
 
+def _fp8_per_tensor_table() -> dict:
+    """Per-layer FP8 embedding-table override (static per-tensor weight)."""
+    per_tensor = {
+        "dtype": "fp8_e4m3",
+        "is_dynamic": False,
+        "qscheme": "per_tensor",
+        "ch_axis": None,
+    }
+    return {
+        "input_tensors": dict(per_tensor),
+        "output_tensors": None,
+        "weight": per_tensor,
+    }
+
+
+def _fp8_attention_and_table_config(monkeypatch) -> Mxfp4Config:
+    # The layout of amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8: FP8
+    # attention and linear attention, a per-tensor FP8 PLE n-gram table.
+    _mock_platform(monkeypatch, is_amd=True)
+    config = _amd_quark_mxfp4_config(
+        _fp4_e8m0_per_group(is_dynamic=True),
+        exclude=["model.language_model.layers.0.linear_attn.conv1d"],
+    )
+    config["layer_quant_config"] = {
+        "*ple.ple_embedding.ngram_embedding*": _fp8_per_tensor_table(),
+        "*linear_attn.*": _fp8_per_channel_w8a8(),
+        "*self_attn.*": _fp8_per_channel_w8a8(),
+    }
+    return Mxfp4Config.from_config(config)
+
+
+def test_layer_quant_config_stores_per_tensor_fp8_tables(monkeypatch) -> None:
+    quant_config = _fp8_attention_and_table_config(monkeypatch)
+
+    table = "model.layers.1.ple.ple_embedding.ngram_embedding"
+    assert quant_config.stores_fp8_embedding(table)
+    assert not quant_config.stores_fp8_embedding("model.embed_tokens")
+    route = quant_config.fp8_override_route
+    assert route("model.layers.0.linear_attn.in_proj_qkvzba") == "w8a8"
+    assert route("model.layers.3.self_attn.indexer.index_qk_proj") == "w8a8"
+    assert route("mtp.layers.0.self_attn.o_proj") == "w8a8"
+    assert route("model.layers.0.linear_attn.conv1d") is None
+    # A linear under the table-only scheme fails instead of loading as MXFP4.
+    with pytest.raises(ValueError, match="embedding tables only"):
+        route(table)
+
+
+def test_rejects_dynamic_per_tensor_layer_quant_config(monkeypatch) -> None:
+    _mock_platform(monkeypatch, is_amd=True)
+    config = _amd_quark_mxfp4_config(_fp4_e8m0_per_group(is_dynamic=True))
+    dynamic_inputs = _fp8_per_tensor_table()
+    dynamic_inputs["input_tensors"]["is_dynamic"] = True
+    config["layer_quant_config"] = {"*ngram_embedding*": dynamic_inputs}
+
+    with pytest.raises(ValueError, match="Unsupported per-layer quantization scheme"):
+        Mxfp4Config.from_config(config)
+
+
+def test_preprocess_passes_per_tensor_fp8_tables_through(monkeypatch) -> None:
+    quant_config = _fp8_attention_and_table_config(monkeypatch)
+    rows = torch.ones(4, 2).to(torch.float8_e4m3fn)
+    table_scale = torch.tensor([0.5], dtype=torch.bfloat16)
+    codes = torch.ones(3, 2).to(torch.float8_e4m3fn)
+    channel_scale = torch.tensor([1.0, 2.0, 3.0])
+    prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+    stream = [
+        (f"{prefix}.shard_0.weight", rows),
+        (f"{prefix}.weight_scale", table_scale),
+        ("model.language_model.layers.0.linear_attn.out_proj.weight", codes),
+        (
+            "model.language_model.layers.0.linear_attn.out_proj.weight_scale",
+            channel_scale,
+        ),
+    ]
+
+    out = dict(
+        preprocess_mxfp4_checkpoint_weights(
+            stream, quant_config, dequantize_mxfp4_module=lambda module: False
+        )
+    )
+
+    assert out[f"{prefix}.shard_0.weight"] is rows
+    assert out[f"{prefix}.weight_scale"] is table_scale
+    assert out["model.language_model.layers.0.linear_attn.out_proj.weight"] is codes
+    scale = out["model.language_model.layers.0.linear_attn.out_proj.weight_scale"]
+    assert scale.shape == (3, 1)
+
+
 def test_dequantize_mxfp4_uses_low_nibble_first_and_e8m0_scale() -> None:
     # Codes 1 (0.5) in the low nibble and 0xA (-1.0) in the high nibble,
     # repeated over one 32-element group; scale 2^(128 - 127) = 2.

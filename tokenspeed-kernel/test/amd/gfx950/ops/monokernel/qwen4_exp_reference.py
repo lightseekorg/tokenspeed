@@ -56,3 +56,25 @@ def index_norm(x: torch.Tensor, w1: torch.Tensor) -> torch.Tensor:
     """The indexer's RMS norm: ``w1`` is the BF16 ``1 + w``."""
     s = x[:32].square().sum() + x[32:64].square().sum() + x[64:].square().sum()
     return (x * (1.0 / torch.sqrt(s / 128 + 1e-6))) * w1.float()
+
+
+def fp8_rows(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(E4M3 weight, FP32 row scales)`` of ``weight [N, K]`` quantized per
+    row (``amax / 448``), as a per-channel FP8 checkpoint holds a projection."""
+    w = weight.float()
+    scale = (w.abs().amax(1) / 448.0).clamp(min=1e-12)
+    return (w / scale[:, None]).to(torch.float8_e4m3fn).contiguous(), scale
+
+
+def a16w8(x: torch.Tensor, codes: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """TokenSpeed's FP8-weight decode GEMV, the regular path of a per-channel
+    FP8 projection at decode rows: BF16 ``(x @ codes.T) * scale`` of BF16
+    rows ``x [M, K]``."""
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
+        launch_gluon_gemv_a16w8_gfx950,
+    )
+
+    x = x.bfloat16().contiguous()
+    out = torch.empty(x.shape[0], codes.shape[0], dtype=torch.bfloat16, device=x.device)
+    launch_gluon_gemv_a16w8_gfx950(x, codes, scale, out)
+    return out

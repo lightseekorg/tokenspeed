@@ -27,6 +27,8 @@ from unittest.mock import patch
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
+    dsv41_clean_logits_for_selection,
+    dsv41_mask_table_pages,
     torch_dsv41_cache_quantize,
     torch_dsv41_compressor_pairs,
 )
@@ -1839,30 +1841,6 @@ def test_indexer_rope_weight_dispatch_graph_replay(device, rows):
         torch.testing.assert_close(actual_w, initial_w * scale, rtol=0, atol=0)
 
 
-def _clean_selection_reference(values, lengths, table, pages, capacity, size, align):
-    """clean_logits_for_selection on [0, end); NaN marks what it leaves unspecified."""
-    width = (capacity + align - 1) // align * align
-    out = torch.full((values.shape[0], width), torch.nan, dtype=values.dtype)
-    column = torch.arange(capacity)
-    page = table[:, column // size]
-    valid = (column[None] < lengths.clamp(0, capacity)[:, None]) & (
-        (page >= 0) & (page < pages)
-    )
-    out[:, :capacity] = values[:, :capacity].masked_fill(~valid, -torch.inf)
-    return out
-
-
-def _mask_table_pages_reference(values, lengths, table, pages, size):
-    capacity = table.shape[1] * size
-    column = torch.arange(capacity)
-    page = table[:, column // size]
-    hole = (column[None] < lengths.clamp(0, capacity)[:, None]) & (
-        (page < 0) | (page >= pages)
-    )
-    values[:, :capacity].masked_fill_(hole, -torch.inf)
-    return values
-
-
 @pytest.mark.parametrize("alignment_bytes", [256, 2048])
 def test_paged_scores_mask_native_rows_in_place(monkeypatch, alignment_bytes):
     """Paged scoring selects from DeepGEMM's rows masked in place.
@@ -1897,11 +1875,11 @@ def test_paged_scores_mask_native_rows_in_place(monkeypatch, alignment_bytes):
 
     def clean(*args):
         calls.append("clean")
-        return _clean_selection_reference(*args)
+        return dsv41_clean_logits_for_selection(*args)
 
     def mask(*args):
         calls.append("mask")
-        return _mask_table_pages_reference(*args)
+        return dsv41_mask_table_pages(*args)
 
     monkeypatch.setattr(native, "_api", lambda queries: Api())
     monkeypatch.setattr(
@@ -1935,7 +1913,7 @@ def test_paged_scores_mask_native_rows_in_place(monkeypatch, alignment_bytes):
     native_rows = 512 * 2 % alignment_bytes == 0
     assert calls == (["mask"] if native_rows else ["clean"])
     assert blocks is None and ends.tolist() == [200, 320, 0]
-    expected = _clean_selection_reference(
+    expected = dsv41_clean_logits_for_selection(
         original, ends, table, pages, capacity, 64, alignment
     )
     assert scores.shape == expected.shape
@@ -2034,9 +2012,7 @@ def test_mask_invalid_table_pages_chunks_match_the_reference(
     storage[:, capacity:] = torch.nan
 
     reference = storage.to("cpu", copy=True)
-    _mask_table_pages_reference(
-        reference[:, :capacity], lengths.cpu(), table, pages, 64
-    )
+    dsv41_mask_table_pages(reference[:, :capacity], lengths.cpu(), table, pages, 64)
     out = implementation.mask_invalid_table_pages(
         storage[:, :capacity], lengths, device_table, pages, 64
     )
@@ -2205,7 +2181,7 @@ def test_mask_invalid_table_pages_rows_past_int32(triton_device):
     table = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7], [1, -1, 3, 9]], dtype=torch.int32)
     lengths = torch.full((3,), capacity, dtype=torch.int32, device=device)
     reference = values.to("cpu", copy=True)
-    _mask_table_pages_reference(reference, lengths.cpu(), table, 8, 64)
+    dsv41_mask_table_pages(reference, lengths.cpu(), table, 8, 64)
 
     implementation.mask_invalid_table_pages(values, lengths, table.to(device), 8, 64)
     assert torch.equal(_bits(values).cpu(), _bits(reference))
@@ -2523,7 +2499,7 @@ def test_native_index_topk_fused_selection_matches_the_separate_passes(
     monkeypatch.setattr(indexer, "_warmup_sparse_mqa", lambda *args: None)
     # _clean_logits strides its tiles with a loop the interpreter cannot run.
     monkeypatch.setattr(
-        native, "clean_logits_for_selection", _clean_selection_reference
+        native, "clean_logits_for_selection", dsv41_clean_logits_for_selection
     )
     for module in (native, deep_select, indexer):
         monkeypatch.setattr(module, "deep_select_alignment", lambda: (256, 32))
