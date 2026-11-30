@@ -949,6 +949,7 @@ def test_k31_layers_take_the_attention_iris_state(
     state = object()
     model = object.__new__(kimi_k31.KimiK31ForConditionalGeneration)
     torch.nn.Module.__init__(model)
+    model.mapping = SimpleNamespace(attn=SimpleNamespace(kvp_size=1))
     model.language_model = SimpleNamespace(
         model=SimpleNamespace(
             layers=[
@@ -1336,7 +1337,11 @@ def test_the_query_norm_and_projection_match_the_two_launches(
     )
     q_norm = torch.empty_like(want_norm)
     got = kimi_k31.KimiK31SparseMLAAttention._normalize_project_query(
-        layer, projected[:, :1536], projected[:, 1536:2048], q_norm
+        layer,
+        projected[:, :1536],
+        projected[:, 1536:2048],
+        q_norm,
+        layer.q_b_wq_b_weight,
     )
     assert len(launches) == int(rows <= 8 and current_platform().is_cdna4)
     assert torch.equal(got, want)

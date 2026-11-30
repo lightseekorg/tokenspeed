@@ -22,6 +22,9 @@
 
 from __future__ import annotations
 
+import logging
+from typing import TYPE_CHECKING
+
 import torch
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -35,6 +38,13 @@ from tokenspeed_kernel.signature import (
     format_signatures,
 )
 from tokenspeed_kernel.workspace import zeroed_state
+
+logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_value import (
+        GluonDcpValueTail,
+    )
 
 if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.mla.decode import (
@@ -990,3 +1000,73 @@ if current_platform().is_amd:
     )
     def gluon_mla_prefill_gfx1250(*args, **kwargs):
         return _mla_prefill_gfx1250_impl(*args, **kwargs)
+
+
+def create_gluon_dcp_value_tail(
+    group: torch.distributed.ProcessGroup,
+    device: torch.device,
+    *,
+    heads: int,
+    rows: int,
+    eligible: bool,
+) -> GluonDcpValueTail | None:
+    """Collectively build a KVP group's gfx950 decode value tail, or None.
+
+    The tail (``GluonDcpValueTail``) merges the eight ranks' partials of this
+    rank's ``heads`` heads and projects them through ``W_UV`` in one launch,
+    projecting each source before the merge. Every rank of the group calls
+    this at the same program point, before graph capture and before the KV
+    cache is sized; every refusal is voted on, so all ranks get a tail or
+    None.
+
+    Args:
+        group: CPU (gloo) process group over eight ranks.
+        device: This rank's device, with its index.
+        heads: Local query heads per rank, equal on every rank.
+        rows: Most decode rows of one call, equal on every rank.
+        eligible: The caller's own verdict for this rank, voted on with the rest.
+
+    Returns:
+        The tail, or None on every rank.
+    """
+    import torch.distributed as dist
+
+    local_ok = (
+        eligible
+        and current_platform().is_cdna4
+        and device.type == "cuda"
+        and group.size() == 8
+        and 0 < heads
+        and 0 < rows
+    )
+    if local_ok:
+        # Imported before the vote: a rank failing after it would strand its peers.
+        try:
+            from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_value import (
+                GluonDcpValueTail,
+                dcp_value_tail_supported,
+            )
+        except Exception as exc:  # noqa: BLE001 - local failure is voted on
+            logger.warning(
+                f"gluon dcp value tail: kernel module import failed: {exc!r}"
+            )
+            local_ok = False
+        else:
+            local_ok = dcp_value_tail_supported(heads, rows)
+    votes = torch.tensor([int(local_ok), heads, -heads, rows, -rows], dtype=torch.int64)
+    dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=group)
+    ok, low_heads, high_heads, low_rows, high_rows = votes.tolist()
+    if ok and (low_heads != -high_heads or low_rows != -high_rows):
+        raise ValueError(
+            "gluon dcp value tail: heads or rows differ across ranks "
+            f"{dist.get_process_group_ranks(group)}"
+        )
+    if not ok:
+        return None
+    return GluonDcpValueTail(
+        group,
+        dist.get_group_rank(group, dist.get_rank()),
+        device,
+        heads=heads,
+        max_rows=rows,
+    )
