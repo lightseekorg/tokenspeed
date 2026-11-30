@@ -524,6 +524,17 @@ Harness, suite, correctness, timing, and local reproduction details are in the
 
 ## Slurm with Pyxis/Enroot
 
+`NVIDIA Kernel Library Tests` runs parts i and ii in parallel by default,
+each with its own four-GPU allocation. Part i runs the DeepGEMM and MLA checks;
+part ii runs the remaining kernel and distributed runtime tests. Both parts
+use the same resolved commit and share the existing installation recipe, but
+each allocation performs its own setup. Workflow runs remain serialized.
+Turn off `split_tests` in the Actions UI to run the original combined suite in
+one allocation, or pass `-f split_tests=false` to `gh workflow run`. Scheduled
+runs use the split mode. Each part uploads its own report artifact.
+Direct dispatch of `ut-tokenspeed-kernel-nvidia-arm.yaml` keeps the combined
+suite unless `TOKENSPEED_KERNEL_TEST_PART` is explicitly set to `i` or `ii`.
+
 `slurm_submit.py` submits an existing task YAML without copying its server,
 evaluation, performance, or threshold configuration into a second format. It
 targets one task at a time. By default the task uses one node, and the GPU count
