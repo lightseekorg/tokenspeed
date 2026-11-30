@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tokenspeed.runtime.utils import server_args as server_args_module
-from tokenspeed.runtime.utils.server_args import ServerArgs
+from tokenspeed.runtime.utils.server_args import ServerArgs, prepare_server_args
 from tokenspeed.runtime.utils.spec_block_geometry import BLOCK_SPEC_RULES
 
 
@@ -117,6 +117,23 @@ class TestCLIConfigCompat:
         args = self._parse_args(["deepseek-ai/DeepSeek-V3", "--model", "other/model"])
         with pytest.raises((ValueError)):
             self._from_cli_args_no_init(args)
+
+    def test_server_args_remote_code_requires_opt_in(self, tmp_path):
+        model = str(tmp_path)
+        assert ServerArgs(model=model).trust_remote_code is False
+        assert ServerArgs(model=model, trust_remote_code=True).trust_remote_code is True
+
+    @pytest.mark.parametrize(
+        ("flags", "expected"),
+        [
+            ([], False),
+            (["--trust-remote-code"], True),
+            (["--no-trust-remote-code"], False),
+        ],
+    )
+    def test_cli_remote_code_requires_opt_in(self, tmp_path, flags, expected):
+        server_args = prepare_server_args(["--model", str(tmp_path), *flags])
+        assert server_args.trust_remote_code is expected
 
     # ---- Tensor parallel size ----
 
