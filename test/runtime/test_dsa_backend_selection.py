@@ -601,9 +601,12 @@ def test_dsa_sparse_leaf_probes_match_the_facade_selections(monkeypatch, kv_dtyp
 
 def test_dsa_sparse_leaf_log_sees_a_router_factory_solution_pin(monkeypatch, caplog):
     # A leaf factory's solution pin precedes configure_runtime, so the probes honor it.
+    from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
+
     from tokenspeed.runtime.layers.attention.backends.paged.router import (
         CacheGroupRouter,
     )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 
     built = []
 
@@ -614,23 +617,14 @@ def test_dsa_sparse_leaf_log_sees_a_router_factory_solution_pin(monkeypatch, cap
         built.append(calls)
         return leaf
 
-    spec = SimpleNamespace(
+    spec = CacheGroupSpec(
         group_id="dsa",
         attn_kind="full_history",
-        block_granularity=64,
         rows_per_page=64,
         entry_stride_tokens=1,
-        sliding_window_tokens=None,
-        shard_count=1,
+        replayable=False,
     )
-    pool = SimpleNamespace(
-        paged_group_ids=("dsa",),
-        arena=SimpleNamespace(
-            offload=None,
-            cache_group_specs=(spec,),
-            runtime_contract=SimpleNamespace(virtual_block_counts={"dsa": 1}),
-        ),
-    )
+    pool = make_mha_pool_for_groups((spec,), device="cpu")
     router = CacheGroupRouter(
         leaf_factory,
         is_draft=False,
