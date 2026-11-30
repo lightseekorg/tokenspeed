@@ -229,3 +229,42 @@ def test_the_pool_writes_mxfp4_rows_and_reads_them_back_decoded():
     assert torch.equal(pe[:, 0], latent[:, rank:])
     target = pool.kv_write_target(layer_id, loc, None)
     assert target.format is KVCacheFormat.MXFP4
+
+
+@pytest.mark.parametrize(
+    "tokens, heads, kvp, admitted",
+    [
+        (1, 12, 1, True),
+        (64, 12, 1, True),
+        (128, 12, 1, True),
+        (256, 12, 1, False),  # two key splits: the unfused merge is faster
+        (600, 12, 1, False),  # one key split: the decode returns the latent
+        (4, 16, 1, False),  # not the projected reduction's Kimi TP8 shape
+        (4, 12, 2, False),
+    ],
+)
+def test_the_mxfp4_decode_projects_values_where_its_merge_can(
+    tokens, heads, kvp, admitted
+):
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+
+    backend = SimpleNamespace(
+        kv_cache_mxfp4=True,
+        kvp_group=list(range(kvp)),
+        num_local_heads=heads,
+        kv_lora_rank=512,
+    )
+    projects = DSABackend.projects_decode_values(
+        backend,
+        None,
+        tokens=tokens,
+        topk=2048,
+        q_len_per_req=1,
+        value_head_dim=128,
+        gated=True,
+    )
+    assert projects is (admitted and current_platform().is_cdna4)
