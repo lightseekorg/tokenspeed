@@ -708,9 +708,11 @@ The launch resolves the same registered architecture that the model loader
 uses, before worker environment export and process-group creation. This lets
 the model select its verified arithmetic and parallel mapping before those
 choices become fixed. Standard models retain the existing RL resolver.
-When plugins register model policies during headless CLI preparation, RL
-resolution completes their deferred registration before reading checkpoint
-configuration or selecting a model profile. `auto` retains deferred loading.
+Plugins publish model policies and lightweight profile factories during the
+same registration pass used by every launcher. Both `auto` and `rl-bitwise`
+resolve checkpoint facts from those declarations without importing execution
+classes or replaying registration. Implementation imports remain owned by model
+construction and kernel planning.
 
 Consumers with a narrower qualification scope can inspect the selected policy
 with `launch_rl_numerics(server_args)` without applying the resolver again.

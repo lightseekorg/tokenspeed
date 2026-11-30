@@ -330,6 +330,16 @@ bitwise equivalence with FA2 or a model-level quality acceptance result.
 
 ## Metadata and recent writes
 
+Compressed and recent token write locations are int64, including target verify
+staging and draft writes. Physical page IDs, request IDs and complete-block
+counts remain int32. Write-slot range does not cap cache capacity to int32;
+each cache binding still validates the physical page IDs it produces. QSA
+full-attention selected-slot rows and TMA coordinates remain int32 read
+addresses, so QSA full K/V views retain that reader's token-slot capacity bound.
+Compressed-key Triton readers use int64 offsets; CuTe stream top-k declines
+unsupported cache sizes during selection. Recent-ring readers also use int64
+offsets.
+
 Padded MTP rows with negative logical positions retain them for masking,
 but contribute zero complete blocks to scoring and top-k selection.
 

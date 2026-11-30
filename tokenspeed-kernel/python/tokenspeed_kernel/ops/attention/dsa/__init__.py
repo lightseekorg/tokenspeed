@@ -40,6 +40,12 @@ from tokenspeed_kernel.signature import (
     format_signature,
     tensor_format,
 )
+from tokenspeed_kernel.traits import (
+    CANDIDATE_LENS_CPU_FEATURE,
+    INDEX_K_WORKSPACE_ROWS_FEATURE,
+    ROW_STARTS_CPU_FEATURE,
+    SLOT_ORDERS,
+)
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
 
@@ -206,17 +212,14 @@ LSE_LN = math.log2(math.e)
 #     would follow the page placement.
 #
 # The default form first, as the host's ``DSA_SLOT_ORDERS`` lists them.
-SLOT_ORDERS = ("selection", "sorted")
 
 # Feature a ``dsa_prefill_topk`` leaf declares when its signature takes the
 # ``candidate_lens_cpu`` keyword (the host mirror of each token's candidate
 # count, from which it sizes its launches without a stream sync). The facade
 # hands the mirror to exactly the leaves declaring it, by registry lookup;
 # a ``*args, **kwargs`` wrapper that does not declare it never sees it.
-CANDIDATE_LENS_CPU_FEATURE = "candidate_lens_cpu"
 
 # Required when a caller supplies the host mirror of prefill workspace starts.
-ROW_STARTS_CPU_FEATURE = "row_starts_cpu"
 
 # Feature a ``dsa_prefill_topk`` leaf declares when its launcher takes index-K
 # rows handed to it already in workspace-row order instead of resolving them
@@ -229,7 +232,6 @@ ROW_STARTS_CPU_FEATURE = "row_starts_cpu"
 # ranking, not by an override -- and the failure is a ``NoKernelFoundError``
 # at selection, not the leaf raising mid-forward. A host probes the selection
 # at construction through :func:`select_dsa_prefill_topk_for_rows`.
-INDEX_K_WORKSPACE_ROWS_FEATURE = "index_k_workspace_rows"
 
 # Leaves declaring this get `pages` planned once per forward and must not recompact.
 INDEX_CANDIDATE_PAGES_FEATURE = "index_candidate_pages"

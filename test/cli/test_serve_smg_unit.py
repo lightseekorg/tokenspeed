@@ -43,6 +43,7 @@ from tokenspeed.cli._argsplit import OrchestratorOpts, split_argv
 from tokenspeed.cli.serve_smg import (
     _DEFAULT_SMG_DISABLE_FLAGS,
     INKLING2_REASONING_PARSER,
+    INKLING2_TOOL_CALL_PARSER,
     INKLING_ATTENTION_BACKEND,
     INKLING_REASONING_PARSER,
     INKLING_TOOL_CALL_PARSER,
@@ -745,9 +746,9 @@ def test_inkling2_alias_defaults_do_not_require_legacy_fa4(tmp_path, config, is_
             "--model",
             model,
             "--reasoning-parser",
-            INKLING_REASONING_PARSER,
+            INKLING2_REASONING_PARSER,
             "--tool-call-parser",
-            INKLING_TOOL_CALL_PARSER,
+            INKLING2_TOOL_CALL_PARSER,
         ]
         explicit_engine = [
             "--model",
@@ -793,12 +794,18 @@ def test_inkling2_detection_reads_config_before_the_name(
         "tokenspeed.cli.serve_smg.current_platform",
         return_value=SimpleNamespace(is_nvidia=False),
     ):
-        engine, _ = _args_with_default_model_parsers(
+        engine, gateway = _args_with_default_model_parsers(
             ["--model", model], ["--model", model]
         )
-    assert _get_from_args(engine, "--reasoning-parser") == (
+    reasoning_parser = (
         INKLING2_REASONING_PARSER if is_inkling2 else INKLING_REASONING_PARSER
     )
+    tool_call_parser = (
+        INKLING2_TOOL_CALL_PARSER if is_inkling2 else INKLING_TOOL_CALL_PARSER
+    )
+    assert _get_from_args(engine, "--reasoning-parser") == reasoning_parser
+    assert _get_from_args(gateway, "--reasoning-parser") == reasoning_parser
+    assert _get_from_args(gateway, "--tool-call-parser") == tool_call_parser
 
 
 @patch(

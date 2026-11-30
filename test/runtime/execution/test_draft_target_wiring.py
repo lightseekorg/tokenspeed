@@ -979,7 +979,7 @@ def _sink_dflash(
     drafter.attn_backend = _draft_locations()
     drafter.spec_num_tokens = 2
     drafter.context_starts_buf = torch.zeros(2, dtype=torch.int64)
-    drafter.context_locs_buf = torch.zeros(4, dtype=torch.int32)
+    drafter.context_locs_buf = torch.zeros(4, dtype=torch.int64)
     return drafter
 
 
@@ -1013,7 +1013,8 @@ def test_every_dflash_target_answers_whether_it_stores_the_taps():
     # A block drafter asks each round, so a target it can attach to must answer.
     missing = sorted(
         name
-        for name, cls in ModelRegistry.models.items()
+        for name in ModelRegistry.models
+        for cls, _ in (ModelRegistry.resolve_model_cls([name]),)
         if hasattr(cls, "set_dflash_layers_to_capture")
         and not hasattr(cls, "stores_capture_taps")
     )
@@ -1145,9 +1146,9 @@ def test_context_cache_ownership_preserves_prefix_lengths(
     drafter.runtime_states = SimpleNamespace(valid_cache_lengths=torch.tensor([10]))
     drafter.draft_seq_lens_buf = torch.zeros(1, dtype=torch.int32)
     drafter.context_starts_buf = torch.zeros(1, dtype=torch.int64)
-    drafter.context_locs_buf = torch.zeros(4, dtype=torch.int32)
+    drafter.context_locs_buf = torch.zeros(4, dtype=torch.int64)
     drafter._write_native_cache = mock.Mock()
-    locations = torch.arange(4, dtype=torch.int32)
+    locations = torch.arange(4, dtype=torch.int64)
     backend = SimpleNamespace(
         draft_write_locations_uniform=lambda out, starts, width: out.copy_(locations),
         extend_span_locations=lambda: locations,
