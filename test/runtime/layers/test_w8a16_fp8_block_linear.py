@@ -129,23 +129,26 @@ def test_launch_parser_accepts_weight_only_block_mode():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_w8a16_partial_blocks_keep_composite_projection_and_bias():
-    from tokenspeed_kernel.ops.gemm import mm
+    from tokenspeed_kernel.ops.gemm import mm, plan_dense_gemm
     from tokenspeed_kernel.ops.gemm.w8a16 import (
-        plan_w8a16_fp8_block_mm,
         w8a16_fp8_block_mm,
     )
 
-    # Fused leaves may require full blocks. The existing partial-block decoder
-    # remains usable, including non-contiguous input rows and an empty batch.
+    # Exercise composite behavior independently of registered fused providers.
+    # Partial blocks, non-contiguous input rows and an empty batch stay valid.
     with torch.device("cuda"):
         codes = torch.randn(129, 257).to(torch.float8_e4m3fn)
         scales = torch.rand(2, 3, dtype=torch.float32) * 0.1 + 0.01
         x = torch.randn(5, 514, dtype=torch.bfloat16)[:, ::2]
         bias = torch.randn(129, dtype=torch.bfloat16)
-    plan = plan_w8a16_fp8_block_mm(
-        input_size=257, output_size=129, batch_invariant=False
+    plan = plan_dense_gemm(
+        mode="mm",
+        input_size=257,
+        output_size=129,
+        dtype=torch.bfloat16,
+        batch_size=None,
+        batch_invariant=False,
     )
-    assert plan.mode == "mm"
     weight = (
         codes.float()
         * scales.repeat_interleave(128, 0).repeat_interleave(128, 1)[:129, :257]

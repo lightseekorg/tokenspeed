@@ -24,6 +24,7 @@ from tokenspeed_kernel.ops.gemm.w8a16 import (
     plan_w8a16_fp8_block_mm,
     w8a16_fp8_block_mm,
 )
+from tokenspeed_kernel.platform import Platform
 from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
@@ -42,7 +43,12 @@ def _reference_w8a16(x, codes, scales, out):
 @pytest.mark.usefixtures("fresh_registry")
 @pytest.mark.parametrize("batch_invariant", [False, True])
 @pytest.mark.parametrize("with_bias", [False, True])
-def test_registered_w8a16_projection(batch_invariant, with_bias):
+def test_registered_w8a16_projection(
+    batch_invariant, with_bias, h100_platform, monkeypatch
+):
+    # Only selection needs device metadata; the reference leaf runs on CPU.
+    # Restore any previous singleton after the test, without detecting a GPU.
+    monkeypatch.setattr(Platform, "_instance", h100_platform)
     KernelRegistry.get().register(
         KernelSpec(
             name="reference_w8a16",

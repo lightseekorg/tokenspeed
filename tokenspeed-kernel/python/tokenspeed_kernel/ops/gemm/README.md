@@ -426,7 +426,8 @@ The leaf calling convention is positional: `leaf(x_contiguous, codes, scales,
 out)`. All four tensors are contiguous; `out` is a preallocated BF16 `[M, N]`
 tensor that the leaf must write in place. Its return value is ignored. The
 wrapper skips the leaf for `M == 0` and returns an empty output. Optional bias
-is added by the wrapper after the projection and is never passed to the leaf.
+is added in place by the wrapper after the projection and is never passed to
+the leaf; the wrapper returns the same output storage.
 
 Providers declare hardware, alignment and batch-invariance requirements in
 the registry. When no fused leaf supports the layer, the planner retains

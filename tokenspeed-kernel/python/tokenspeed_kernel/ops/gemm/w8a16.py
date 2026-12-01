@@ -96,8 +96,9 @@ def w8a16_fp8_block_mm(
     materialize a full BF16 weight matrix. A leaf is called positionally as
     ``leaf(x_contiguous, codes, scales, out)`` and writes ``out`` in place;
     its return value is ignored. It is never called for M == 0. Bias is added
-    by this wrapper after the leaf, not passed to it. Fused providers preserve
-    their numerical envelope, not bitwise equality with a different GEMM leaf.
+    in place by this wrapper after the leaf, not passed to it. Fused providers
+    preserve their numerical envelope, not bitwise equality with a different
+    GEMM leaf.
 
     Args:
         x: BF16 input rows [M, K]; strided rows are accepted.
@@ -148,4 +149,6 @@ def w8a16_fp8_block_mm(
     output = x.new_empty((x.shape[0], codes.shape[0]))
     if x.shape[0]:
         plan.kernel(x.contiguous(), codes, scales, output)
-    return output if bias is None else output + bias
+    if bias is not None:
+        output.add_(bias)
+    return output
