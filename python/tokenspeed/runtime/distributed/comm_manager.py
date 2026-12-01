@@ -280,8 +280,10 @@ def head_tp_row_counts(
 class CommManager:
     """Manages communication patterns (all_reduce vs RSAG) for each decoder layer.
 
-    ``query_sharded`` declares the model slices its extend rows by
-    ``ctx.query_shard`` (query context parallelism). Under that mapping an
+    ``query_sharded`` declares that the model accepts the local extend rows
+    selected by the executor. ``ctx.query_shard`` carries the count-only
+    ``QueryShardPlan``. Consumers that need row indices get ``QueryShardInputs``
+    from ``ctx.attn_backend.require_query_shard_inputs()``. Under that mapping an
     attention output row is complete wherever it is computed -- the
     attention weights are head-replicated on every rank, or, under head TP
     over the query shards (``--attn-head-tp-size``), the attention's own
@@ -296,8 +298,7 @@ class CommManager:
     each be 1 or the attention TP width (``validate_qcp``). The logits
     processor gathers only the sampled rows of the shard
     (:func:`gather_sampled_rows` over its TP group). The flag must agree with
-    ``mapping.attn.has_qcp``: a model that does not slice its rows cannot run
-    under a query-sharding mapping, and one that does cannot run without it.
+    ``mapping.attn.has_qcp`` for each model configuration.
 
     ``dense_batch_invariant`` selects the TP-batch-invariant dense tail: the
     layer's ``down_proj`` is column-parallel on hidden and ``post_dense_comm``
@@ -320,9 +321,11 @@ class CommManager:
         if query_sharded != mapping.attn.has_qcp:
             raise ValueError(
                 f"CommManager(query_sharded={query_sharded}) disagrees with the "
-                f"attention mapping (qcp_size={mapping.attn.qcp_size}): a model "
-                "declares query sharding only when it slices its extend rows by "
-                "ctx.query_shard, and must when the mapping shards queries"
+                f"attention mapping (qcp_size={mapping.attn.qcp_size}): "
+                "query_sharded must match mapping.attn.has_qcp and declares "
+                "that the model accepts the executor-selected local extend rows. "
+                "ctx.query_shard holds counts. Row indices are available via "
+                "ctx.attn_backend.require_query_shard_inputs()"
             )
         if query_sharded and (
             mapping.dense.tp_size not in (1, mapping.attn.tp_size)

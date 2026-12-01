@@ -2496,8 +2496,9 @@ before reduce-scatter.
 The contract a model (in tree or a plugin) implements:
 
 * `CommManager(query_sharded=mapping.attn.has_qcp)` — declares that the
-  model slices its rows by `ctx.query_shard`; a model that does not slice
-  passes `False` and is refused at construction under a sharding mapping.
+  model accepts the local extend rows selected by the executor when QCP is active.
+  `ctx.query_shard` carries the count-only `QueryShardPlan`. Consumers that need
+  row indices get `QueryShardInputs` from `ctx.attn_backend.require_query_shard_inputs()`.
   Attention returns complete rows under this mapping — its weights are
   head-replicated (the default, `mapping.attn.head_tp_size == 1`), or under
   head TP over the shard group its own tail returns this rank's rows (below)
