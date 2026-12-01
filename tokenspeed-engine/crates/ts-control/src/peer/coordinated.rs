@@ -811,6 +811,7 @@ impl Control {
                 }
             }
             let (v, m) = a.tick(
+                self.retirement_bound_ms,
                 reads,
                 self.meter.as_ref().map(|m| (m, self.rank)),
                 self.push_timeout,

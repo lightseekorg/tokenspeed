@@ -498,7 +498,7 @@ impl MultiRankReplica {
             semantic,
             push_us,
             quarantine_us,
-            0,
+            100,
             custom_pusher,
             None,
             false,

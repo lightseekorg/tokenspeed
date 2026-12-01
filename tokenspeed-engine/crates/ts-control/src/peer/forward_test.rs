@@ -500,7 +500,7 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
         assert!(round.events[0].num_tokens > 0);
         sched.advance_peer(2, &round.events).unwrap();
         let now = 2 + wait();
-        a.tick(None, None, Duration::from_secs(1), now, &mut round);
+        a.tick(100, None, None, Duration::from_secs(1), now, &mut round);
         assert!(a.finished());
         for (h, c) in offers.iter_mut().zip(&caches) {
             h.expire(now, 0, &mut c.lock(), &NoPush);
@@ -607,9 +607,14 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             a.fence();
             let wait = Instant::now();
             loop {
-                if let (Some(v), _) =
-                    a.tick(Some(&pool), None, Duration::from_secs(1), now, &mut round)
-                {
+                if let (Some(v), _) = a.tick(
+                    100,
+                    Some(&pool),
+                    None,
+                    Duration::from_secs(1),
+                    now,
+                    &mut round,
+                ) {
                     done.push(v);
                     break;
                 }
@@ -891,7 +896,7 @@ fn tier_feedback_follows_the_reserved_suffix_once_per_business_outcome() {
                 ack == Some(Closure::Closed)
             ))
         );
-        a.tick(None, None, Duration::from_secs(1), 100, &mut round);
+        a.tick(100, None, None, Duration::from_secs(1), 100, &mut round);
         assert!(a.take_read_sample(100).is_none());
     }
 }

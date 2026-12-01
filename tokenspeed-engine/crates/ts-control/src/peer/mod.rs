@@ -39,6 +39,9 @@ mod offers;
 mod progress;
 pub use autonomous::Peer;
 pub(crate) use progress::CacheWait;
+/// Default last-access bound shared by the versioned reader and Disk holder.
+pub const DEFAULT_RETIREMENT_BOUND_MS: u32 = 300_000;
+
 pub mod geometry;
 pub mod landing;
 pub mod layout;

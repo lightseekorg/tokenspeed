@@ -37,7 +37,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Weak,
     },
     thread,
@@ -435,74 +435,120 @@ fn max_inflight_slots_per_job(total_slots: usize) -> usize {
 struct Slots {
     total: usize,
     max_per_job: usize,
-    quarantined: AtomicUsize,
-    free: Mutex<Vec<usize>>,
+    bound: Duration,
+    pool: Mutex<SlotPool>,
     returned: Condvar,
 }
 
+struct SlotPool {
+    free: Vec<usize>,
+    serial: u64,
+    owners: HashMap<usize, SlotOwner>,
+}
+
+struct SlotOwner {
+    serial: u64,
+    reusable_at: Option<Instant>,
+    quarantined: bool,
+}
+
+impl SlotPool {
+    fn reap(&mut self, now: Instant) {
+        self.owners.retain(|slot, owner| {
+            if owner.reusable_at.is_some_and(|end| end <= now) {
+                self.free.push(*slot);
+                return false;
+            }
+            true
+        });
+    }
+}
+
 impl Slots {
+    fn new(total: usize, max_per_job: usize, free: Vec<usize>, bound: Duration) -> Self {
+        Self {
+            total,
+            max_per_job,
+            bound,
+            pool: Mutex::new(SlotPool {
+                free,
+                serial: 0,
+                owners: HashMap::new(),
+            }),
+            returned: Condvar::new(),
+        }
+    }
+
     fn has_available_slots(&self) -> bool {
-        self.quarantined.load(Ordering::Acquire) < self.total
+        let mut pool = self.pool.lock();
+        pool.reap(Instant::now());
+        pool.owners.values().filter(|o| o.quarantined).count() < self.total
+    }
+
+    fn acquire(&self, pool: &mut SlotPool) -> Option<SlotGuard<'_>> {
+        let slot = pool.free.pop()?;
+        pool.serial = pool
+            .serial
+            .checked_add(1)
+            .expect("peer slot identity exhausted");
+        let serial = pool.serial;
+        pool.owners.insert(
+            slot,
+            SlotOwner {
+                serial,
+                reusable_at: None,
+                quarantined: false,
+            },
+        );
+        Some(SlotGuard {
+            slots: self,
+            slot,
+            serial,
+        })
     }
 
     fn take(&self, deadline: Instant, cancelled: &AtomicBool) -> Option<SlotGuard<'_>> {
-        let mut free = self.free.lock();
+        let mut pool = self.pool.lock();
         loop {
-            if cancelled.load(Ordering::Acquire) || !self.has_available_slots() {
+            let now = Instant::now();
+            if cancelled.load(Ordering::Acquire) || now >= deadline {
                 return None;
             }
-            if let Some(slot) = free.pop() {
-                return Some(SlotGuard { slots: self, slot });
+            pool.reap(now);
+            if let Some(guard) = self.acquire(&mut pool) {
+                return Some(guard);
             }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            if self.returned.wait_until(&mut free, deadline).timed_out() {
-                if cancelled.load(Ordering::Acquire) || !self.has_available_slots() {
-                    return None;
-                }
-                return free.pop().map(|slot| SlotGuard { slots: self, slot });
-            }
+            let wake = pool
+                .owners
+                .values()
+                .filter_map(|o| o.reusable_at)
+                .min()
+                .unwrap_or(deadline);
+            self.returned.wait_until(&mut pool, wake.min(deadline));
         }
     }
-
     fn try_take(&self) -> Option<SlotGuard<'_>> {
-        self.free
-            .lock()
-            .pop()
-            .map(|slot| SlotGuard { slots: self, slot })
+        let mut pool = self.pool.lock();
+        pool.reap(Instant::now());
+        self.acquire(&mut pool)
     }
-
-    fn give_back(&self, slot: usize) {
-        self.free.lock().push(slot);
-        // Wake every blocked waiter: a single wakeup could land on a waiter
-        // that just saw `cancelled` and returns `None` without popping.
-        self.returned.notify_all();
-    }
-
-    fn mark_quarantined(&self) {
-        let prev = self.quarantined.fetch_add(1, Ordering::AcqRel);
-        if prev + 1 >= self.total {
-            self.wake_all();
-        }
-    }
-
     fn free_count(&self) -> usize {
-        self.free.lock().len()
+        let mut pool = self.pool.lock();
+        pool.reap(Instant::now());
+        pool.free.len()
     }
-
     fn wake_all(&self) {
-        let _guard = self.free.lock();
+        let _pool = self.pool.lock();
         self.returned.notify_all();
     }
 }
 
-/// RAII guard returning a staging slot on normal scope exit; leaks on panic or
-/// explicit [`SlotGuard::quarantine`] so an unretired NVMe DMA read or RDMA
-/// WRITE cannot access a reused slot.
+/// CPU manipulation has exclusive ownership. Only a submitted I/O (or an
+/// uncertain return) arms timed reuse. A late callback cannot free a new owner.
 struct SlotGuard<'a> {
     slots: &'a Slots,
     slot: usize,
+    serial: u64,
 }
 
 impl SlotGuard<'_> {
@@ -510,19 +556,54 @@ impl SlotGuard<'_> {
         self.slot
     }
 
-    /// Permanently retains this slot without returning it to the free pool.
+    fn set_cutoff(&self, cutoff: Option<Instant>) -> bool {
+        let mut pool = self.slots.pool.lock();
+        let Some(owner) = pool
+            .owners
+            .get_mut(&self.slot)
+            .filter(|o| o.serial == self.serial)
+        else {
+            return false;
+        };
+        owner.reusable_at = cutoff.and_then(|t| t.checked_add(self.slots.bound));
+        self.slots.returned.notify_all();
+        true
+    }
+
+    fn fence(&self) {
+        let mut pool = self.slots.pool.lock();
+        if let Some(o) = pool
+            .owners
+            .get_mut(&self.slot)
+            .filter(|o| o.serial == self.serial)
+        {
+            let until = Instant::now() + self.slots.bound;
+            o.reusable_at = Some(o.reusable_at.map_or(until, |old| old.min(until)));
+            o.quarantined = true;
+            self.slots.returned.notify_all();
+        }
+    }
+
     fn quarantine(self) {
-        self.slots.mark_quarantined();
-        std::mem::forget(self);
+        self.fence();
     }
 }
 
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.slots.mark_quarantined();
-        } else {
-            self.slots.give_back(self.slot);
+        if thread::panicking() {
+            self.fence();
+            return;
+        }
+        let mut pool = self.slots.pool.lock();
+        if pool
+            .owners
+            .get(&self.slot)
+            .is_some_and(|o| o.serial == self.serial && !o.quarantined)
+        {
+            pool.owners.remove(&self.slot);
+            pool.free.push(self.slot);
+            self.slots.returned.notify_all();
         }
     }
 }
@@ -761,6 +842,7 @@ enum CancelAck {
 /// A push the holder runs, and whether the reader cancelled it.
 struct Running {
     offer: Option<(u64, u64)>,
+    revoked_at: std::sync::OnceLock<Instant>,
     cancelled: AtomicBool,
     /// State machine preventing lost `Cancelled`/`Unknown` ACKs when Cancel races finish.
     ack: Mutex<CancelAck>,
@@ -770,6 +852,7 @@ impl Running {
     fn new(offer: Option<(u64, u64)>) -> Self {
         Self {
             offer,
+            revoked_at: Default::default(),
             cancelled: AtomicBool::new(false),
             ack: Mutex::new(CancelAck::Pending(None)),
         }
@@ -966,6 +1049,24 @@ impl Holder {
         offer_accept_window: Duration,
         offer_push_deadline: Duration,
     ) -> Result<Self, String> {
+        Self::with_bound(
+            source,
+            offer_accept_window,
+            offer_push_deadline,
+            Duration::from_millis(super::DEFAULT_RETIREMENT_BOUND_MS.into()),
+        )
+    }
+
+    fn with_bound(
+        source: PushSource,
+        offer_accept_window: Duration,
+        offer_push_deadline: Duration,
+        bound: Duration,
+    ) -> Result<Self, String> {
+        if bound.is_zero() {
+            return Err("peer DMA retirement bound must be positive".into());
+        }
+
         let slots = source.ring.size() / source.slot_bytes.max(1);
         if slots == 0 || source.slot_bytes % ts_disk::ALIGNMENT != 0 {
             return Err("the staging ring holds no aligned slot".to_owned());
@@ -980,13 +1081,12 @@ impl Holder {
         }
         let state = Arc::new(HolderState {
             source,
-            slots: Slots {
-                total: slots,
-                max_per_job: max_inflight_slots_per_job(slots),
-                quarantined: AtomicUsize::new(0),
-                free: Mutex::new((0..slots).collect()),
-                returned: Condvar::new(),
-            },
+            slots: Slots::new(
+                slots,
+                max_inflight_slots_per_job(slots),
+                (0..slots).collect(),
+                bound,
+            ),
             running: Mutex::new(HashMap::new()),
             fenced: Mutex::new(FencedJobs::default()),
             active_offers: Mutex::new(HashMap::new()),
@@ -1310,6 +1410,7 @@ impl Holder {
             for running in running_map.values() {
                 if running.offer == Some(pair) {
                     running.cancelled.store(true, Ordering::Release);
+                    running.revoked_at.get_or_init(Instant::now);
                 }
             }
         }
@@ -1320,12 +1421,13 @@ impl Holder {
             .drain_matching(|q| q.guard.running.offer == Some(pair));
         drop(evicted);
         self.state.slots.wake_all();
-        !self
-            .state
-            .running
-            .lock()
-            .values()
-            .any(|running| running.offer == Some(pair))
+        !self.state.running.lock().values().any(|running| {
+            running.offer == Some(pair)
+                && running
+                    .revoked_at
+                    .get()
+                    .is_none_or(|t| t.elapsed() < self.state.slots.bound)
+        })
     }
 
     /// Cancels all active jobs, closes the queue, and joins every worker.
@@ -1594,6 +1696,10 @@ impl HolderState {
                 let range = blocks[next].range;
                 let done = done.clone();
                 let index = next;
+                if stopped(ok) {
+                    break;
+                }
+                slot_guard.set_cutoff(Some(deadline));
                 let submitted = self.source.executor.submit(
                     Job {
                         direction: Direction::Read,
@@ -1664,7 +1770,8 @@ impl HolderState {
             };
             entry.completed = true;
             let mut slot_guard = entry.slot.take();
-            ok &= read;
+            // Reacquire exclusive CPU access before reading or packing bytes.
+            ok &= read && slot_guard.as_ref().is_some_and(|g| g.set_cutoff(None));
             if !stopped(ok) {
                 let base = (ring + slot_idx * self.source.slot_bytes) as u64;
                 let range_size = blocks[index].range.size;
@@ -1678,6 +1785,17 @@ impl HolderState {
                     }
                     let (spans, pack_slot) =
                         self.build_write_spans(ring, base, range_size, allow_in_place, batch_spans);
+                    if stopped(ok) {
+                        block_ok = false;
+                        ok = false;
+                        break;
+                    }
+                    if let Some(g) = &slot_guard {
+                        g.set_cutoff(Some(deadline));
+                    }
+                    if let Some(g) = &pack_slot {
+                        g.set_cutoff(Some(deadline));
+                    }
                     let write_ns = profile::now_ns();
                     if let Err(error) = self.source.writer.write(session, &spans) {
                         tracing::warn!(%error, slot = slot_idx, "peer push write failed");
@@ -1712,6 +1830,12 @@ impl HolderState {
                         write_failed = true;
                         block_ok = false;
                         ok = false;
+                    }
+                    if let Some(g) = &slot_guard {
+                        if !g.set_cutoff(None) {
+                            block_ok = false;
+                            ok = false;
+                        }
                     }
                     if let Some(lane) = &lane {
                         lane.record(profile::HOST, "write".into(), write_ns, profile::now_ns());
@@ -2228,7 +2352,18 @@ impl PushEndpoint {
 
     /// Serve pushes of `source`'s Disk pages from now on.
     pub fn serve(&self, source: PushSource) -> Result<(), PushError> {
-        let next = Arc::new(Holder::new(source).map_err(PushError::Settings)?);
+        self.serve_bounded(
+            source,
+            Duration::from_millis(super::DEFAULT_RETIREMENT_BOUND_MS.into()),
+        )
+    }
+
+    /// Use the same last-access contract for Disk file pins and staging DMA.
+    pub fn serve_bounded(&self, source: PushSource, bound: Duration) -> Result<(), PushError> {
+        let next = Arc::new(
+            Holder::with_bound(source, OFFER_PUSH_ACCEPT_WINDOW, OFFER_PUSH_DEADLINE, bound)
+                .map_err(PushError::Settings)?,
+        );
         let prev = self.holder.lock().replace(next);
         if let Some(prev) = prev {
             prev.shutdown();
@@ -2989,13 +3124,7 @@ mod tests {
         );
         driver.join().unwrap();
 
-        let slots = Arc::new(Slots {
-            total: 1,
-            max_per_job: 1,
-            quarantined: AtomicUsize::new(0),
-            free: Mutex::new(Vec::new()),
-            returned: Condvar::new(),
-        });
+        let slots = Arc::new(Slots::new(1, 1, Vec::new(), Duration::from_secs(300)));
         let cancelled = Arc::new(AtomicBool::new(false));
         let (sw, cw) = (slots.clone(), cancelled.clone());
         let w = thread::spawn(move || {
@@ -3009,14 +3138,31 @@ mod tests {
     }
 
     #[test]
+    fn bounded_slots_ignore_stale_guards_after_a_hung_or_failed_transfer() {
+        let bound = Duration::from_secs(1);
+        let slots = Slots::new(1, 1, vec![0], bound);
+        let claim = Instant::now();
+        let old = slots.try_take().unwrap();
+        assert!(old.set_cutoff(Some(claim)));
+        slots
+            .pool
+            .lock()
+            .reap(claim + bound - Duration::from_nanos(1));
+        assert!(slots.try_take().is_none());
+        slots.pool.lock().reap(claim + bound);
+        let new = slots.try_take().unwrap();
+        assert!(!old.set_cutoff(None));
+        old.quarantine();
+        assert_eq!(slots.free_count(), 0);
+        new.quarantine();
+        assert!(!slots.has_available_slots());
+        slots.pool.lock().reap(Instant::now() + bound);
+        assert_eq!(slots.free_count(), 1);
+    }
+
+    #[test]
     fn slot_guard_leaks_on_panic_and_returns_normally() {
-        let slots = Slots {
-            total: 2,
-            max_per_job: 1,
-            quarantined: AtomicUsize::new(0),
-            free: Mutex::new(vec![0, 1]),
-            returned: Condvar::new(),
-        };
+        let slots = Slots::new(2, 1, vec![0, 1], Duration::from_secs(300));
         {
             let guard = slots.try_take().unwrap();
             assert_eq!(slots.free_count(), 1);
@@ -3171,13 +3317,7 @@ mod tests {
 
     #[test]
     fn slots_give_back_wakes_live_waiter_when_sibling_cancelled() {
-        let slots = Arc::new(Slots {
-            total: 1,
-            max_per_job: 1,
-            quarantined: AtomicUsize::new(0),
-            free: Mutex::new(vec![0]),
-            returned: Condvar::new(),
-        });
+        let slots = Arc::new(Slots::new(1, 1, vec![0], Duration::from_secs(300)));
         let held = slots.try_take().expect("initial single slot");
 
         // Park multiple cancelled waiters alongside one live waiter so a single
@@ -4400,13 +4540,12 @@ mod tests {
             };
             let state = HolderState {
                 source,
-                slots: Slots {
-                    total: num_slots,
-                    max_per_job: num_slots,
-                    quarantined: AtomicUsize::new(0),
-                    free: Mutex::new((0..num_slots).rev().collect()),
-                    returned: Condvar::new(),
-                },
+                slots: Slots::new(
+                    num_slots,
+                    num_slots,
+                    (0..num_slots).rev().collect(),
+                    Duration::from_secs(300),
+                ),
                 running: Mutex::new(HashMap::new()),
                 fenced: Mutex::new(FencedJobs::default()),
                 active_offers: Mutex::new(HashMap::new()),

@@ -115,6 +115,19 @@ pub struct MemberRead {
 }
 
 impl MemberRead {
+    #[cfg(test)]
+    pub(super) fn pending_for_test() -> (Self, mpsc::Sender<ReadRetirement>) {
+        let (tx, result) = mpsc::channel();
+        (
+            Self {
+                sealed: Default::default(),
+                cancelling: Default::default(),
+                result,
+            },
+            tx,
+        )
+    }
+
     /// Stop claiming new batches. A batch claimed just before seal remains in flight.
     pub fn seal(&self) {
         self.sealed.store(true, Ordering::SeqCst);

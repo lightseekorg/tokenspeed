@@ -314,14 +314,19 @@ pub fn start(
     if !settings.contract.is_empty() && registered.is_none() {
         return Err("peer members require a common identity and registered layout".into());
     }
+    let retirement_bound_ms =
+        resolve_retirement_bound_ms(std::env::var("TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS"))?;
     if let Some((executor, disk_layout, ring, slot_bytes)) = push_source {
-        push.serve(PushSource {
-            executor,
-            disk_layout,
-            ring,
-            slot_bytes,
-            writer: Arc::new(EngineWriter(engine.clone())),
-        })
+        push.serve_bounded(
+            PushSource {
+                executor,
+                disk_layout,
+                ring,
+                slot_bytes,
+                writer: Arc::new(EngineWriter(engine.clone())),
+            },
+            std::time::Duration::from_millis(retirement_bound_ms.into()),
+        )
         .map_err(|error| error.to_string())?;
     }
     tracing::debug!(
@@ -385,23 +390,6 @@ pub fn start(
     )
     .map_err(|error| error.to_string())?;
     if let Some(layout) = registered {
-        let retirement_env = std::env::var("TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS");
-        let retirement_env_unset = matches!(retirement_env, Err(std::env::VarError::NotPresent));
-        let retirement_bound_ms =
-            resolve_retirement_bound_ms(retirement_env, layout.can_push_disk())?;
-        if replica.index() == 0 {
-            if retirement_bound_ms == 0 {
-                tracing::warn!(
-                    disk_push = layout.can_push_disk(),
-                    "TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS is unset (0); orphaned grants from crashed readers retain holder pins until restart"
-                );
-            } else if layout.can_push_disk() && retirement_env_unset {
-                tracing::info!(
-                    retirement_bound_ms,
-                    "TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS unset on Disk-push holder; defaulting to bounded orphan-grant reclamation"
-                );
-            }
-        }
         let progress_mesh = if replica.size() > 1 {
             let listener =
                 ts_collective::Listener::bind(&settings.bind_host).map_err(|e| e.to_string())?;
@@ -435,26 +423,13 @@ pub fn start(
     Ok(peer)
 }
 
-/// Default orphan-grant reclamation bound (ms past `SUBMIT_WINDOW`) for v1
-/// holders that can push Disk pages when `TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS`
-/// is unset. Leaves ~2x headroom past the ~65s cancel+quarantine window while
-/// ensuring crashed readers cannot permanently pin Disk/Device/Host blocks.
-const DEFAULT_DISK_PUSH_RETIREMENT_BOUND_MS: u32 = 90_000;
-
-fn resolve_retirement_bound_ms(
-    env_var: Result<String, std::env::VarError>,
-    can_push_disk: bool,
-) -> Result<u32, String> {
+fn resolve_retirement_bound_ms(env_var: Result<String, std::env::VarError>) -> Result<u32, String> {
     match env_var {
         Ok(s) => Ok(s
             .parse::<std::num::NonZeroU32>()
             .map_err(|_| "TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS must be a positive u32")?
             .get()),
-        Err(std::env::VarError::NotPresent) => Ok(if can_push_disk {
-            DEFAULT_DISK_PUSH_RETIREMENT_BOUND_MS
-        } else {
-            0
-        }),
+        Err(std::env::VarError::NotPresent) => Ok(ts_control::peer::DEFAULT_RETIREMENT_BOUND_MS),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -464,19 +439,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retirement_bound_defaults_for_disk_holders_and_preserves_explicit_and_non_disk() {
+    fn retirement_bound_is_shared_by_readers_and_holders() {
         assert_eq!(
-            resolve_retirement_bound_ms(Err(std::env::VarError::NotPresent), true),
-            Ok(DEFAULT_DISK_PUSH_RETIREMENT_BOUND_MS)
+            resolve_retirement_bound_ms(Err(std::env::VarError::NotPresent)),
+            Ok(300_000)
         );
-        assert_eq!(
-            resolve_retirement_bound_ms(Err(std::env::VarError::NotPresent), false),
-            Ok(0)
-        );
-        assert_eq!(
-            resolve_retirement_bound_ms(Ok("45000".into()), true),
-            Ok(45_000)
-        );
-        assert!(resolve_retirement_bound_ms(Ok("0".into()), true).is_err());
+        assert_eq!(resolve_retirement_bound_ms(Ok("45000".into())), Ok(45_000));
+        assert!(resolve_retirement_bound_ms(Ok("0".into())).is_err());
     }
 }
