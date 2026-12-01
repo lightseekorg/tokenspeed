@@ -471,6 +471,13 @@ library GEMM. It also requires a batch-invariant `--numerics` envelope (such as
 `rl-bitwise`): the flag covers those two operators only, and the launch is
 refused under any other envelope.
 
+The guarantee is over sampled proposals, so the role that drafts must enable
+`--enable-speculative-sampling`; without it the draft's proposals never enter
+the served trajectory and the launch is refused. The draft's attention backend
+must resolve to the Triton leaf (`--drafter-attention-backend triton`): the
+`trtllm` draft backend has no batch-invariant decode, and any other solution
+the invariant leaf cannot serve is refused when the backend is built.
+
 **Supported and verified: a DFLASH GQA draft whose layers all use a sliding
 window, with unquantized weights** (32 query and 8 KV heads, head dim 128,
 window 1024 with a 16-token sink, verify width 8, on H200). Anything else stops

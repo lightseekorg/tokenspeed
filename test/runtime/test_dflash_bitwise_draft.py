@@ -446,6 +446,68 @@ def test_the_flag_reaches_the_draft_backend_only(flag) -> None:
     assert not _backend(is_draft=False).batch_invariant
 
 
+def test_a_draft_solution_without_the_invariant_leaf_stops_the_launch(flag) -> None:
+    """The flag decodes through the Triton leaf, so a pinned solution that
+    cannot select it fails when the backend is built, not at the first
+    decode."""
+    spec = MHAConfig(
+        backend_name="flashinfer",
+        num_attention_heads=HEADS,
+        num_kv_heads=KV_HEADS,
+        head_dim=HEAD_DIM,
+        attn_tp_size=1,
+    )
+    config = AttnConfig(
+        device="cuda",
+        dtype=torch.bfloat16,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_quant_method="none",
+        context_len=CONTEXT,
+        max_bs=1,
+        max_resident_requests=1,
+        speculative_num_draft_tokens=8,
+        is_draft=True,
+        draft_block_decode=True,
+        components=(spec,),
+    )
+    with pytest.raises(ValueError, match="cannot select"):
+        MHAAttnBackend(config, spec, kernel_page_size=PAGE)
+    # Without the flag the same draft keeps its adaptive leaf.
+    flag(False)
+    assert not MHAAttnBackend(config, spec, kernel_page_size=PAGE).batch_invariant
+
+
+def test_the_trtllm_draft_backend_is_refused(flag) -> None:
+    """The trtllm draft backend decodes through its own leaf, which the flag
+    cannot make batch invariant, so it stops the launch."""
+    from tokenspeed.runtime.layers.attention.backends.paged.trtllm import (
+        TRTLLMMHAAttnBackend,
+    )
+
+    spec = MHAConfig(
+        backend_name="trtllm",
+        num_attention_heads=HEADS,
+        num_kv_heads=KV_HEADS,
+        head_dim=HEAD_DIM,
+        attn_tp_size=1,
+    )
+    config = AttnConfig(
+        device="cuda",
+        dtype=torch.bfloat16,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_quant_method="none",
+        context_len=CONTEXT,
+        max_bs=1,
+        max_resident_requests=1,
+        speculative_num_draft_tokens=8,
+        is_draft=True,
+        draft_block_decode=True,
+        components=(spec,),
+    )
+    with pytest.raises(ValueError, match="trtllm backend has none"):
+        TRTLLMMHAAttnBackend(config, spec, kernel_page_size=128)
+
+
 def test_a_batch_invariant_draft_builds(flag) -> None:
     """The structure the flag supports: a GQA draft whose layers all slide."""
     assert _model().layers

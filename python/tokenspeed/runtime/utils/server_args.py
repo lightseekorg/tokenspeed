@@ -2705,6 +2705,19 @@ class ServerArgs:
             )
         if (
             self.enable_draft_forward_batch_invariant
+            and self.disaggregation_mode != "prefill"
+            and not self.enable_speculative_sampling
+        ):
+            # The guarantee is over sampled proposals: without speculation the
+            # draft's tokens never enter the served trajectory, and the greedy
+            # proposal reads the head through a path the flag does not cover.
+            raise ValueError(
+                "--enable-draft-forward-batch-invariant covers sampled draft "
+                "proposals; enable --enable-speculative-sampling on the role "
+                "that drafts (decode)"
+            )
+        if (
+            self.enable_draft_forward_batch_invariant
             and self.numerics not in BITWISE_ENVELOPES
         ):
             # The flag covers the draft's decode attention and context K|V
@@ -5631,8 +5644,10 @@ class ServerArgs:
             "in: its decode attention folds a row's keys in index order (the "
             "default leaf splits them by batch size and SM count) and its "
             "context K|V write uses a batch-invariant GEMM plan. Requires a "
-            "batch-invariant --numerics envelope (such as rl-bitwise): the "
-            "flag does not cover the draft's other operators. Supported and "
+            "batch-invariant --numerics envelope (such as rl-bitwise) and "
+            "--enable-speculative-sampling on the role that drafts: the flag "
+            "does not cover the draft's other operators, and only sampled "
+            "proposals enter the served trajectory. Supported and "
             "verified only for a DFLASH GQA draft whose layers all use a "
             "sliding window, unquantized; any other draft "
             "fails at startup. The attention leaf costs time where the batch "

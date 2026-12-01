@@ -175,6 +175,14 @@ class MHAAttnBackend(PagedAttentionBackend):
         # Map the selected backend to the corresponding kernel solution string.
         backend_name = spec.backend_name or "mha"
         self.kernel_solution = _KERNEL_SOLUTION_BY_BACKEND[backend_name]
+        if self.batch_invariant and self.kernel_solution not in (None, "triton"):
+            raise ValueError(
+                "--enable-draft-forward-batch-invariant decodes the draft with "
+                "triton_invariant_mha_decode_with_kvcache, which the "
+                f"{backend_name!r} draft backend (solution "
+                f"{self.kernel_solution!r}) cannot select; use "
+                "--drafter-attention-backend triton"
+            )
         # ``None`` leaves selection free, so the sink-capable leaf is reachable;
         # a pinned solution must be the one that declares the trait.
         self.supports_layer_window_sink = self.kernel_solution in (None, "triton")

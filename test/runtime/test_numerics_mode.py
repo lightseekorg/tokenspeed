@@ -1125,7 +1125,23 @@ class TestDraftForwardBatchInvariantFlag:
                 numerics="auto",
                 speculative_algorithm="DFLASH",
                 enable_draft_forward_batch_invariant=True,
+                enable_speculative_sampling=True,
             )
+
+    def test_sampled_proposals_are_required_on_a_drafting_role(self):
+        base = dict(
+            model="x",
+            numerics="rl-bitwise",
+            speculative_algorithm="DFLASH",
+            enable_draft_forward_batch_invariant=True,
+        )
+        with pytest.raises(ValueError, match="covers sampled draft"):
+            ServerArgs(**base, disaggregation_mode="decode")
+        ServerArgs(
+            **base, disaggregation_mode="decode", enable_speculative_sampling=True
+        )
+        # A prefill role never drafts, so its preset may carry the flag.
+        ServerArgs(**base, disaggregation_mode="prefill")
 
     def test_the_bitwise_envelope_is_accepted(self):
         args = ServerArgs(
@@ -1133,6 +1149,7 @@ class TestDraftForwardBatchInvariantFlag:
             numerics="rl-bitwise",
             speculative_algorithm="DFLASH",
             enable_draft_forward_batch_invariant=True,
+            enable_speculative_sampling=True,
         )
         assert args.enable_draft_forward_batch_invariant
 
