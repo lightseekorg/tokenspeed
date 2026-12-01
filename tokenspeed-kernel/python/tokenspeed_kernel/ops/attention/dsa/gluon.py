@@ -1230,14 +1230,15 @@ if current_platform().is_amd:
             gather_index_candidates,
             mask_index_scores,
         )
+        from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_rows_logits import (
+            launch_gluon_dsa_owned_rows_logits_gfx1250,
+            owned_rows_logits_supported,
+        )
         from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
             gluon_dsa_logical_topk_gfx1250,
             launch_gluon_dsa_owned_page_logits_gfx1250,
         )
 
-        # Verify rows are scored one at a time: the gfx1250 scorer does not
-        # share key tiles across a query group.
-        del query_group_size
         if not 0 < topk <= 2048:
             raise ValueError(
                 "gfx1250 owned-page top-k supports at most 2048 candidates"
@@ -1249,16 +1250,38 @@ if current_platform().is_amd:
         else:
             physical, positions, lengths = pages.pages, pages.positions, pages.lengths
         lengths = lengths.reshape(-1)
-        scores = launch_gluon_dsa_owned_page_logits_gfx1250(
-            q.contiguous(),
-            None if q_scales is None else q_scales.contiguous(),
-            weights.contiguous(),
+        if owned_rows_logits_supported(
+            q,
+            q_scales,
+            weights,
             index_k_cache,
             physical,
-            lengths,
             page_size=page_size,
-            softmax_scale=softmax_scale,
-        )
+            query_group_size=query_group_size,
+        ):
+            # A query group's verify rows share every key tile.
+            scores = launch_gluon_dsa_owned_rows_logits_gfx1250(
+                q,
+                q_scales,
+                weights,
+                index_k_cache,
+                physical,
+                lengths.contiguous(),
+                page_size=page_size,
+                softmax_scale=softmax_scale,
+                query_group_size=query_group_size,
+            )
+        else:
+            scores = launch_gluon_dsa_owned_page_logits_gfx1250(
+                q.contiguous(),
+                None if q_scales is None else q_scales.contiguous(),
+                weights.contiguous(),
+                index_k_cache,
+                physical,
+                lengths,
+                page_size=page_size,
+                softmax_scale=softmax_scale,
+            )
         if initial_tokens or local_tokens:
             mask_index_scores(
                 scores,

@@ -207,6 +207,81 @@ def test_owned_page_candidates_match_reference(q_dtype, heads, degree, rank):
     _check_selection(offsets, scores, reference, 2048, 0, 0, causal)
 
 
+@pytest.mark.parametrize("q_len", [1, 2, 6, 8])
+def test_grouped_rows_scorer_matches_the_row_scorer(q_len):
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_rows_logits import (
+        launch_gluon_dsa_owned_rows_logits_gfx1250,
+        owned_rows_logits_supported,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
+        launch_gluon_dsa_owned_page_logits_gfx1250,
+    )
+
+    lens = [40_000, 6_100, 3_001, 64 * 7 + 3, 70]
+    table, cache, _, requests, causal, q, q_scales, _, weights = _owned_case(
+        lens,
+        q_len=q_len,
+        heads=32,
+        degree=8,
+        rank=3,
+        q_dtype=torch.float8_e4m3fn,
+        seed=1203 + q_len,
+    )
+    # A NaN key stores -inf in every row that sees it.
+    cache[_PAGE_SIZE * 2, :8] = 0x7F
+    pages = plan_dsa_index_candidates(
+        q,
+        weights,
+        cache,
+        table,
+        requests,
+        causal,
+        page_size=_PAGE_SIZE,
+        logits_dtype=torch.float32,
+    )
+    assert owned_rows_logits_supported(
+        q,
+        q_scales,
+        weights,
+        cache,
+        pages.pages,
+        page_size=_PAGE_SIZE,
+        query_group_size=q_len,
+    )
+    lengths = pages.lengths.reshape(-1).contiguous()
+    grouped = launch_gluon_dsa_owned_rows_logits_gfx1250(
+        q,
+        q_scales,
+        weights,
+        cache,
+        pages.pages,
+        lengths,
+        page_size=_PAGE_SIZE,
+        softmax_scale=0.1,
+        query_group_size=q_len,
+    )
+    expected = launch_gluon_dsa_owned_page_logits_gfx1250(
+        q,
+        q_scales,
+        weights.contiguous(),
+        cache,
+        pages.pages,
+        lengths,
+        page_size=_PAGE_SIZE,
+        softmax_scale=0.1,
+    )
+    saw_nan = False
+    for row, length in enumerate(lengths.tolist()):
+        got, want = grouped[row, :length], expected[row, :length]
+        nonfinite = ~torch.isfinite(want)
+        saw_nan |= bool(nonfinite.any())
+        assert torch.isneginf(got[nonfinite]).all(), row
+        torch.testing.assert_close(
+            got[~nonfinite], want[~nonfinite], rtol=1e-4, atol=1e-4
+        )
+    assert saw_nan
+
+
 def test_owned_page_candidates_windows_scores_out_and_graph_replay():
     lens = [5_000, 1_300, 64 * 9 + 7]
     table, cache, keys, requests, causal, q, q_scales, q_values, weights = (
