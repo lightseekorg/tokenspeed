@@ -18,19 +18,20 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GFX950 DCP selection: the row-bounded logical top-k over owned rows of a
-table-wide buffer, the merge of every rank's candidates, and each rank's owned
-share of the merged selection."""
+"""AMD DCP selection: the row-bounded logical top-k over owned rows of a
+table-wide buffer and the merge of every rank's candidates (GFX950), and each
+rank's owned share of the merged selection (GFX950 and GFX1250)."""
 
 from __future__ import annotations
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, is_cdna4, is_cdna5
 
-if not is_cdna4():
+if not (is_cdna4() or is_cdna5()):
     pytest.skip(
-        "AMD GFX950 is required for the Gluon DCP top-k", allow_module_level=True
+        "AMD GFX950 or GFX1250 is required for the Gluon DCP top-k",
+        allow_module_level=True,
     )
 
 from tokenspeed_kernel.ops.attention.dsa import (  # isort: skip
@@ -49,17 +50,25 @@ from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (  # isort: ski
     compact_owned_slots,
     virtual_slots_to_local,
 )
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.candidate_merge import (  # isort: skip
-    gluon_dsa_merge_candidates_gfx950,
-    launch_gluon_dsa_merge_candidates_gfx950,
-    merge_candidates_supported,
-)
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.owned_selection import (  # isort: skip
-    _select_owned_from_gathered_kernel,
-)
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (  # isort: skip
-    gluon_dsa_row_bounded_logical_topk_gfx950,
-)
+
+if is_cdna4():
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.candidate_merge import (  # isort: skip
+        gluon_dsa_merge_candidates_gfx950,
+        launch_gluon_dsa_merge_candidates_gfx950,
+        merge_candidates_supported,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.owned_selection import (  # isort: skip
+        _select_owned_from_gathered_kernel,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (  # isort: skip
+        gluon_dsa_row_bounded_logical_topk_gfx950,
+    )
+else:
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_selection import (  # isort: skip
+        _select_owned_from_gathered_kernel,
+    )
+
+gfx950_only = pytest.mark.skipif(not is_cdna4(), reason="a GFX950 Gluon kernel")
 
 
 def _assert_row_topk(logits, offsets, counts, lengths, row, topk):
@@ -78,6 +87,7 @@ def _assert_row_topk(logits, offsets, counts, lengths, row, topk):
     )
 
 
+@gfx950_only
 @pytest.mark.parametrize(
     "topk,width",
     [
@@ -112,6 +122,7 @@ def test_row_bounded_topk_selects_each_rows_largest_owned_scores(topk, width):
         _assert_row_topk(logits, offsets, counts, lengths, row, topk)
 
 
+@gfx950_only
 def test_row_bounded_topk_reads_rows_past_int32_offsets():
     # A max-model-len-wide buffer whose last rows start past 2**31 logits;
     # the rows before them are empty and never read.
@@ -401,6 +412,7 @@ def _threshold_merge(records: torch.Tensor, topk: int):
     return select_through_threshold(records, scores, order, topk=topk)
 
 
+@gfx950_only
 @pytest.mark.parametrize(
     "degree,rows,width,topk",
     [
@@ -425,6 +437,7 @@ def test_merge_is_the_threshold_selection(degree, rows, width, topk, band):
     torch.testing.assert_close(counts, expected_counts, atol=0, rtol=0)
 
 
+@gfx950_only
 def test_merge_reads_records_past_int32_offsets():
     # Every rank's rows of 2048 candidates, the last rows of the last rank
     # past 2**31 records; only those rows hold real candidates.
@@ -442,6 +455,7 @@ def test_merge_reads_records_past_int32_offsets():
     torch.testing.assert_close(counts[-2:], expected_counts, atol=0, rtol=0)
 
 
+@gfx950_only
 def test_merge_launches_one_specialization_across_batch_rows():
     def merge(rows):
         dsa_merge_candidates(
@@ -456,6 +470,7 @@ def test_merge_launches_one_specialization_across_batch_rows():
             merge(rows)
 
 
+@gfx950_only
 def test_merge_refuses_rows_past_the_registers():
     assert merge_candidates_supported(ranks=16, candidates=2048)
     # Such merges keep the portable kernel.
