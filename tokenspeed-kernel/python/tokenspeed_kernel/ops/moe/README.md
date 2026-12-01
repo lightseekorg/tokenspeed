@@ -113,6 +113,13 @@ zeros absent routes. A kernel declaring `deferred_output_is_token_order` writes
 each route it owns to row `token * topk + slot`; with EP > 1 the other rows are
 stale, so `gather_moe_routes` still zeros them.
 
+`moe_finalize_add_shared` finalizes the routes of a kernel declaring
+`deferred_finalize_is_slot_sum`: one FMA per route in FP32 slot order, one BF16
+rounding, then an optional shared-expert row added and rounded again. Every
+provider computes the same bits. The portable Triton kernel takes a row map or
+token order; on gfx950 token-order routes up to 8192 columns and top-8 take
+`gluon_moe_finalize_add_shared_gfx950`.
+
 The solution modules register these operations. Shared Triton helpers live in
 `_triton/`, and the CuTe DSL routed reduction lives in `_cute_dsl/`. They use
 the same registry and public dispatchers as the other MoE operations.
