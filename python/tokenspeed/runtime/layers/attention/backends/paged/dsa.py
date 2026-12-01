@@ -53,6 +53,7 @@ from tokenspeed_kernel.ops.attention.dsa.mxfp4 import (
 )
 from tokenspeed_kernel.ops.attention.mla import mla_project_value
 from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
+from tokenspeed_kernel.ops.kvcache.mla_mxfp4 import mla_mxfp8_query_bytes
 from tokenspeed_kernel.ops.metadata import expand_k_row_lengths
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry, priority_band_name
@@ -1126,6 +1127,13 @@ class DSABackend(PagedAttentionBackend):
             )
         )
 
+    def reads_mxfp8_decode_query(self, layer) -> bool:
+        """Over an MXFP4 latent cache the sparse decode reads the packed
+        MXFP8 query the MLA prologue quantizes as it stores the rows
+        (``LatentKVCache.mxfp8_query``), so its key splits do not each
+        quantize the BF16 query."""
+        return self.kv_cache_mxfp4
+
     def dcp_decode_query_rider(self, layer, q: torch.Tensor) -> torch.Tensor | None:
         """This rank's decode query heads as the bytes an owned top-k's
         score gather can carry (``select_owned_dsa_topk``), when the sparse
@@ -1162,8 +1170,9 @@ class DSABackend(PagedAttentionBackend):
 
     def _decode_query_view(self, q: torch.Tensor, layer, heads: int) -> torch.Tensor:
         """``q`` as the sparse decode cores read it: ``[rows, heads,
-        head_dim]``, FP8 over an FP8 cache."""
-        q_view = q.view(q.shape[0], heads, layer.head_dim)
+        head_dim]``, FP8 over an FP8 cache; the packed MXFP8 query's bytes
+        over an MXFP4 cache."""
+        q_view = q.view(q.shape[0], heads, self._query_head_width(q, layer))
         if self.data_type == torch.float8_e4m3fn:
             q_view = q_view.to(self.data_type)
         return q_view
@@ -1940,6 +1949,13 @@ class DSABackend(PagedAttentionBackend):
     # Validation helpers
     # ------------------------------------------------------------------
 
+    def _query_head_width(self, q: torch.Tensor, layer) -> int:
+        """Elements of one query head: ``layer.head_dim``, or the bytes of a
+        packed MXFP8 decode query head over an MXFP4 cache."""
+        if self.kv_cache_mxfp4 and q.dtype == torch.uint8:
+            return mla_mxfp8_query_bytes(self.kv_lora_rank, self.qk_rope_head_dim)
+        return layer.head_dim
+
     def _query_heads(self, q: torch.Tensor, layer) -> int:
         """The heads ``q`` carries: ``[rows, heads, head_dim]``, or
         ``[rows, heads * head_dim]``.
@@ -1952,17 +1968,17 @@ class DSABackend(PagedAttentionBackend):
         forwards of a head-TP engine, which exchange nothing). Any other
         count is a layout bug, refused here.
         """
+        width = self._query_head_width(q, layer)
         if q.dim() == 3:
             heads, head_dim = q.shape[1], q.shape[2]
         elif q.dim() == 2:
-            heads, head_dim = divmod(q.shape[1], layer.head_dim)
-            head_dim = layer.head_dim if head_dim == 0 else -1
+            heads, head_dim = divmod(q.shape[1], width)
+            head_dim = width if head_dim == 0 else -1
         else:
             raise ValueError(f"DSA query must be 2-D or 3-D, got {tuple(q.shape)}")
-        if head_dim != layer.head_dim:
+        if head_dim != width:
             raise ValueError(
-                f"DSA query {tuple(q.shape)} does not split into heads of "
-                f"{layer.head_dim}"
+                f"DSA query {tuple(q.shape)} does not split into heads of {width}"
             )
         if heads not in (self.num_local_heads, self.num_attention_heads):
             raise ValueError(
@@ -2705,10 +2721,12 @@ class DSABackend(PagedAttentionBackend):
         allow_fp8_query = (
             self.data_type == torch.float8_e4m3fn and q.dtype == torch.float8_e4m3fn
         )
-        if q.dtype != torch.bfloat16 and not allow_fp8_query:
+        packed_query = self.kv_cache_mxfp4 and q.dtype == torch.uint8
+        if q.dtype != torch.bfloat16 and not (allow_fp8_query or packed_query):
             raise RuntimeError(
-                "DSA sparse decode requires BF16 query tensors, or FP8 query "
-                f"tensors on FP8 KV sparse paths, got {q.dtype}."
+                "DSA sparse decode requires BF16 query tensors, FP8 query "
+                "tensors on FP8 KV sparse paths, or the packed MXFP8 query on "
+                f"the MXFP4 path, got {q.dtype}."
             )
         if topk_indices.dtype != torch.int32:
             topk_indices = topk_indices.to(torch.int32)

@@ -171,13 +171,8 @@ def test_the_ordinary_mla_recipe_refuses_mxfp4_rows():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
-def test_the_pool_writes_mxfp4_rows_and_reads_them_back_decoded():
-    from tokenspeed_kernel.ops.attention.prologue import KVCacheFormat
-    from tokenspeed_kernel.ops.kvcache.mla_mxfp4 import (
-        dequant_gather_mla_latent_mxfp4,
-        quantize_store_mla_latent_mxfp4,
-    )
-
+def _mxfp4_pool():
+    """A Kimi-K3.1 hybrid pool over MXFP4 latent rows, and its DSA layer id."""
     text_config = KimiLinearConfig()
     recipe = _mxfp4_recipe()
     _, layout = kimi_layout(recipe)
@@ -196,8 +191,18 @@ def test_the_pool_writes_mxfp4_rows_and_reads_them_back_decoded():
         index_k_format="fp8_scaled",
         index_k_page_size=dsa_kernel_page_size(recipe.attn_config),
     )
+    return text_config, pool, recipe.target_group_ids.index(FULL_ATTENTION)
+
+
+def test_the_pool_writes_mxfp4_rows_and_reads_them_back_decoded():
+    from tokenspeed_kernel.ops.attention.prologue import KVCacheFormat
+    from tokenspeed_kernel.ops.kvcache.mla_mxfp4 import (
+        dequant_gather_mla_latent_mxfp4,
+        quantize_store_mla_latent_mxfp4,
+    )
+
+    text_config, pool, layer_id = _mxfp4_pool()
     rank, rope = text_config.kv_lora_rank, text_config.qk_rope_head_dim
-    layer_id = recipe.target_group_ids.index(FULL_ATTENTION)
     layer = type("Layer", (), {"layer_id": layer_id})()
     tokens = 50
     g = torch.Generator(device="cuda").manual_seed(0)
@@ -229,6 +234,92 @@ def test_the_pool_writes_mxfp4_rows_and_reads_them_back_decoded():
     assert torch.equal(pe[:, 0], latent[:, rank:])
     target = pool.kv_write_target(layer_id, loc, None)
     assert target.format is KVCacheFormat.MXFP4
+
+
+@pytest.mark.parametrize("mode", ["decode", "extend"])
+def test_a_decode_prologue_hands_the_dsa_decode_its_packed_query(mode):
+    """Over MXFP4 rows a decode's prologue returns the packed MXFP8 query the
+    DSA decode reads, stored by the same launch as the rows; an extend keeps
+    the BF16 query its prefill reads."""
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel.ops.kvcache.mla_mxfp4 import (
+        mla_mxfp8_query_bytes,
+        quantize_store_mla_latent_mxfp4,
+    )
+
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+    from tokenspeed.runtime.layers.paged_attention import PagedAttention
+
+    text_config, pool, layer_id = _mxfp4_pool()
+    rank, rope = text_config.kv_lora_rank, text_config.qk_rope_head_dim
+    heads, tokens = 12, 5
+    layer = PagedAttention(
+        heads,
+        rank + rope,
+        1.0,
+        num_kv_heads=1,
+        layer_id=layer_id,
+        v_head_dim=rank,
+        rotary_emb=None,
+        qk_norm=None,
+    )
+    backend = SimpleNamespace(
+        cache_placement=lambda layer: None,
+        sparse_topk=SparseTopKShare(),
+        reads_mxfp8_decode_query=lambda layer: DSABackend.reads_mxfp8_decode_query(
+            SimpleNamespace(kv_cache_mxfp4=True), layer
+        ),
+    )
+    forward_mode = ForwardMode.DECODE if mode == "decode" else ForwardMode.EXTEND
+    ctx = SimpleNamespace(
+        token_to_kv_pool=pool, attn_backend=backend, forward_mode=forward_mode
+    )
+    g = torch.Generator(device="cuda").manual_seed(0)
+    query = torch.randn(
+        tokens, heads, rank + rope, device="cuda", generator=g, dtype=torch.bfloat16
+    )
+    latent = torch.randn(
+        tokens, rank + rope, device="cuda", generator=g, dtype=torch.bfloat16
+    )
+    capacity = pool.get_key_buffer(layer_id)[..., 0].numel()
+    loc = torch.randperm(capacity, device="cuda", generator=g)[:tokens]
+
+    out = layer.latent_prologue(
+        query.clone(),
+        query[..., rank:].clone(),
+        latent,
+        torch.arange(tokens, device="cuda"),
+        ctx,
+        slots=loc,
+        expanded=None,
+        key_rows=None,
+    )
+
+    if mode == "extend":
+        assert out.query.dtype is torch.bfloat16
+        return
+    expected = torch.empty(
+        tokens,
+        heads,
+        mla_mxfp8_query_bytes(rank, rope),
+        device="cuda",
+        dtype=torch.uint8,
+    )
+    quantize_store_mla_latent_mxfp4(
+        latent[:, :rank],
+        latent[:, rank:],
+        torch.zeros(tokens, 1, _ROW_BYTES, dtype=torch.uint8, device="cuda"),
+        torch.arange(tokens, device="cuda"),
+        write_mask=None,
+        sanitize=pool.latent_write_sanitizes,
+        query=query.clone(),
+        q_pe=query[..., rank:].clone(),
+        query_mxfp8=expected,
+    )
+    assert torch.equal(out.query, expected)
 
 
 @pytest.mark.parametrize(

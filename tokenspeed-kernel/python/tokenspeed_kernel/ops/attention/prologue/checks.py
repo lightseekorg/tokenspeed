@@ -121,7 +121,7 @@ def _cache_key(cache: HeadKVCache | LatentKVCache) -> tuple:
     else:
         kv_key = (_layout(kv.latent), _layout(kv.scale), _layout(kv.rope))
     mask = None if cache.write_mask is None else _layout(cache.write_mask)
-    return (kv_key, cache.sanitize, _layout(cache.slots), mask)
+    return (kv_key, cache.sanitize, _layout(cache.slots), mask, cache.mxfp8_query)
 
 
 _checked: set[tuple] = set()
@@ -680,6 +680,10 @@ def _check_latent_cache(
 ) -> None:
     _check_slots(cache, num_tokens)
     _check_write_mask(cache)
+    if cache.mxfp8_query and cache.format is not KVCacheFormat.MXFP4:
+        raise ValueError(
+            f"a packed MXFP8 decode query reads an MXFP4 cache, not {cache.format}"
+        )
     if cache.format is KVCacheFormat.MXFP8_PACKED:
         width = kv_lora_rank + rope_dim
         rows = cache.kv_cache.rows

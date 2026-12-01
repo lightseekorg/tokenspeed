@@ -39,6 +39,7 @@ from tokenspeed_kernel.ops.attention.prologue import (
 from tokenspeed_kernel.ops.kvcache.mla_mxfp4 import (
     dequant_gather_mla_latent_mxfp4,
     mla_mxfp4_row_bytes,
+    mla_mxfp8_query_bytes,
     quantize_store_mla_latent_mxfp4,
 )
 from tokenspeed_kernel.platform import current_platform
@@ -830,6 +831,159 @@ def test_gluon_decode_projected_value_refuses_other_sizes():
             launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950(
                 q, cache, topk_slots, topk_lens, **bad, **launch
             )
+
+
+def _packed_query_reference(query: torch.Tensor, q_pe: torch.Tensor) -> torch.Tensor:
+    """``[T, heads, 656]`` bytes of the packed MXFP8 decode query: per 32
+    latent channels the smallest power-of-two scale bringing the amax within
+    448 (floored at 2**-126), E4M3 codes, then UE8M0 exponents, then ``q_pe``
+    as BF16."""
+    t, heads, _ = query.shape
+    groups = query[..., :RANK].float().reshape(t, heads, RANK // 32, 32)
+    scaled = torch.clamp(groups.abs().amax(-1), min=448.0 * _FLT_MIN) / 448.0
+    bits = scaled.view(torch.int32)
+    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+    exponent = exponent.clamp(max=254)
+    scale = (exponent << 23).view(torch.float32)
+    codes = (groups / scale[..., None]).to(torch.float8_e4m3fn).view(torch.uint8)
+    rope = q_pe.to(torch.bfloat16).contiguous().view(torch.uint8)
+    return torch.cat(
+        [codes.reshape(t, heads, RANK), exponent.to(torch.uint8), rope], dim=-1
+    )
+
+
+@pytest.mark.parametrize("tokens,heads,slots", [(1, 12, 1), (7, 12, 5), (3, 21, 0)])
+def test_store_packs_the_mxfp8_decode_query(tokens, heads, slots):
+    cache = _cache(64, True)
+    latent = _latent(tokens, 3)
+    g = torch.Generator(device="cuda").manual_seed(4)
+    query = torch.randn(tokens, heads, RANK + ROPE, device="cuda", generator=g).to(
+        torch.bfloat16
+    )
+    query[0, 0, :32] = 0  # an all-zero group takes the floored scale
+    query[-1, -1, 32:64] *= 1e4
+    q_pe = torch.randn(tokens, heads, ROPE, device="cuda", generator=g).to(
+        torch.bfloat16
+    )
+    assert mla_mxfp8_query_bytes(RANK, ROPE) == 656
+    packed = torch.full((tokens, heads, 656), 0xAA, dtype=torch.uint8, device="cuda")
+    unchanged = query.clone()
+    quantize_store_mla_latent_mxfp4(
+        latent[:, :RANK],
+        latent[:, RANK:],
+        cache,
+        torch.arange(slots, device="cuda"),
+        write_mask=None,
+        sanitize=False,
+        q_pe=q_pe,
+        query=query,
+        query_mxfp8=packed,
+    )
+    assert torch.equal(query, unchanged)
+    assert torch.equal(packed, _packed_query_reference(query, q_pe))
+    stored = torch.arange(slots, device="cuda")
+    assert torch.equal(
+        _rows(cache, stored),
+        _reference_rows(latent[:slots, :RANK], latent[:slots, RANK:]),
+    )
+
+
+def test_store_refuses_a_packed_query_without_q_pe():
+    cache = _cache(64, True)
+    latent = _latent(2, 3)
+    query = torch.zeros(2, 12, RANK + ROPE, dtype=torch.bfloat16, device="cuda")
+    packed = torch.empty(2, 12, 656, dtype=torch.uint8, device="cuda")
+    with pytest.raises(ValueError, match="q_pe"):
+        quantize_store_mla_latent_mxfp4(
+            latent[:, :RANK],
+            latent[:, RANK:],
+            cache,
+            torch.arange(2, device="cuda"),
+            write_mask=None,
+            sanitize=False,
+            query=query,
+            query_mxfp8=packed,
+        )
+    with pytest.raises(ValueError, match="query_mxfp8 must be"):
+        quantize_store_mla_latent_mxfp4(
+            latent[:, :RANK],
+            latent[:, RANK:],
+            cache,
+            torch.arange(2, device="cuda"),
+            write_mask=None,
+            sanitize=False,
+            q_pe=query[..., RANK:],
+            query=query,
+            query_mxfp8=packed[..., :528],
+        )
+
+
+@_gfx950
+@pytest.mark.parametrize("tokens", [1, 4, 64, 600])
+@pytest.mark.parametrize("projected", [False, True])
+def test_gluon_decode_reads_the_packed_mxfp8_query(tokens, projected):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_decode import (
+        launch_gluon_mxfp4_sparse_mla_decode_gfx950,
+        launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950,
+    )
+
+    if projected and tokens == 600:
+        pytest.skip("one key split: no projected merge")
+    heads = 12
+    cache, q, topk_slots, topk_lens, scale = _attention_inputs(
+        tokens, heads, 2048, True
+    )
+    packed = _packed_query_reference(q, q[..., RANK:])
+    geo = dict(
+        page_size=64, page_stride=cache.stride(0), row_stride=ROW, softmax_scale=scale
+    )
+    if projected:
+        weight = _value_weight(heads, 2)
+        gate = _gate(tokens, heads, 3)
+        outs = [
+            torch.empty(tokens, heads * _VALUE, dtype=torch.bfloat16, device="cuda")
+            for _ in range(2)
+        ]
+        for out, query in zip(outs, (q, packed)):
+            launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950(
+                query,
+                cache,
+                topk_slots,
+                topk_lens,
+                value_weight=weight,
+                gate=gate,
+                out=out,
+                **geo,
+            )
+    else:
+        outs = [
+            torch.empty(tokens, heads, RANK, dtype=torch.bfloat16, device="cuda")
+            for _ in range(2)
+        ]
+        for out, query in zip(outs, (q, packed)):
+            launch_gluon_mxfp4_sparse_mla_decode_gfx950(
+                query, cache, topk_slots, topk_lens, out=out, **geo
+            )
+    # The in-kernel quantization's codes and exponents: the same products,
+    # bit for bit.
+    assert torch.equal(outs[0], outs[1])
+
+
+@_gfx950
+def test_mxfp4_decode_wrappers_take_the_packed_query():
+    tokens, heads = 4, 12
+    cache, q, topk_slots, topk_lens, scale = _attention_inputs(
+        tokens, heads, 2048, True
+    )
+    packed = _packed_query_reference(q, q[..., RANK:])
+    expected = mxfp4_sparse_mla_decode(
+        q, cache, topk_slots, topk_lens, kv_lora_rank=RANK, softmax_scale=scale
+    )
+    out = mxfp4_sparse_mla_decode(
+        packed, cache, topk_slots, topk_lens, kv_lora_rank=RANK, softmax_scale=scale
+    )
+    assert out.dtype == torch.bfloat16
+    assert torch.equal(out, expected)
 
 
 def test_sparse_attention_writes_into_a_strided_out():

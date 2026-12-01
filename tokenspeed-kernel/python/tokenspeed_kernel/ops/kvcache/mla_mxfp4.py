@@ -49,6 +49,7 @@ __all__ = [
     "dequant_gather_mla_latent_mxfp4",
     "mla_latent_mxfp4_geometry",
     "mla_mxfp4_row_bytes",
+    "mla_mxfp8_query_bytes",
     "quantize_store_mla_latent_mxfp4",
 ]
 
@@ -67,6 +68,18 @@ def mla_mxfp4_row_bytes(kv_lora_rank: int, rope_dim: int) -> int:
     if rope_dim < 0:
         raise ValueError(f"rope_dim must be non-negative, got {rope_dim}")
     return kv_lora_rank // 2 + kv_lora_rank // MXFP4_LATENT_GROUP + 2 * rope_dim
+
+
+def mla_mxfp8_query_bytes(kv_lora_rank: int, rope_dim: int) -> int:
+    """Bytes of one head of a packed MXFP8 decode query::
+
+        [ kv_lora_rank E4M3 | kv_lora_rank / 32 UE8M0 | rope_dim BF16 ]
+
+    656 for Kimi-K3.1's 512 + 64: the latent quantized as the MXFP4 decode
+    reads it (per 32 channels the smallest power-of-two scale that brings the
+    amax within E4M3's 448), the RoPE channels as they are."""
+    mla_mxfp4_row_bytes(kv_lora_rank, rope_dim)
+    return kv_lora_rank + kv_lora_rank // MXFP4_LATENT_GROUP + 2 * rope_dim
 
 
 def mla_latent_mxfp4_geometry(
@@ -106,7 +119,8 @@ def _quantize_store_mla_latent_mxfp4_kernel(
     slots_ptr,  # [num_slots] destination slots
     mask_ptr,  # [num_slots] bool write mask (read only when HAS_MASK)
     q_pe_ptr,  # [T, H, ROPE] query RoPE rows (read only when COPY_Q_PE)
-    query_ptr,  # [T, H, RANK + ROPE] query (written only when COPY_Q_PE)
+    query_ptr,  # [T, H, RANK + ROPE] query (RoPE written when COPY_Q_PE)
+    qmx_ptr,  # [T, H, mla_mxfp8_query_bytes] u8 packed query (when QUANT_Q)
     num_slots,
     kv_stride,
     pe_stride,
@@ -117,16 +131,74 @@ def _quantize_store_mla_latent_mxfp4_kernel(
     q_pe_stride_h,
     query_stride_t,
     query_stride_h,
+    qmx_stride_t,
+    qmx_stride_h,
     num_heads,
     RANK: tl.constexpr,
     ROPE: tl.constexpr,
     HAS_MASK: tl.constexpr,
     SANITIZE: tl.constexpr,
     COPY_Q_PE: tl.constexpr,
+    QUANT_Q: tl.constexpr,
+    Q_HEADS: tl.constexpr,
     BLOCK_HEADS: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
-    if COPY_Q_PE:
+    # Query head block: block 0 also stores the row; the others only quantize.
+    q_block = tl.program_id(1)
+    groups: tl.constexpr = RANK // 32
+    if QUANT_Q:
+        # The decode's packed MXFP8 query (the Gluon decode kernel's in-kernel
+        # quantization, done once here) for Q_HEADS heads: per 32 channels the
+        # smallest power of two that brings the amax within E4M3's 448,
+        # floored so the scale stays normal; then the RoPE channels.
+        q_rows = tl.arange(0, Q_HEADS * groups)
+        q_cols = tl.arange(0, 32)
+        q_head = q_block * Q_HEADS + q_rows // groups
+        q_mask = (q_head < num_heads)[:, None]
+        q_lat = tl.load(
+            query_ptr
+            + tok * query_stride_t
+            + q_head[:, None] * query_stride_h
+            + (q_rows % groups)[:, None] * 32
+            + q_cols[None, :],
+            mask=q_mask,
+            other=0.0,
+        ).to(tl.float32)
+        q_amax = tl.max(tl.abs(q_lat), 1)
+        q_scaled = tl.div_rn(tl.maximum(q_amax, 448.0 * 1.1754943508222875e-38), 448.0)
+        q_exp = tl.minimum(_ue8m0_exponent(q_scaled), 254)
+        q_scale = (q_exp << 23).to(tl.float32, bitcast=True)
+        q_codes = tl.div_rn(q_lat, q_scale[:, None]).to(tl.float8e4nv)
+        qmx_row = qmx_ptr + tok * qmx_stride_t + q_head * qmx_stride_h
+        tl.store(
+            qmx_row[:, None] + (q_rows % groups)[:, None] * 32 + q_cols[None, :],
+            q_codes.to(tl.uint8, bitcast=True),
+            mask=q_mask,
+        )
+        tl.store(
+            qmx_row + RANK + q_rows % groups,
+            q_exp.to(tl.uint8),
+            mask=q_head < num_heads,
+        )
+        if ROPE > 0:
+            r_heads = q_block * Q_HEADS + tl.arange(0, Q_HEADS)
+            r_cols = tl.arange(0, ROPE)
+            r_mask = (r_heads < num_heads)[:, None]
+            q_rope = tl.load(
+                q_pe_ptr
+                + tok * q_pe_stride_t
+                + r_heads[:, None] * q_pe_stride_h
+                + r_cols[None, :],
+                mask=r_mask,
+            )
+            r_row = (
+                qmx_ptr + tok * qmx_stride_t + r_heads * qmx_stride_h + RANK + groups
+            ).to(tl.pointer_type(tl.bfloat16))
+            tl.store(r_row[:, None] + r_cols[None, :], q_rope, mask=r_mask)
+        if q_block > 0:
+            return
+    elif COPY_Q_PE:
         # The query's RoPE channels: every row the prologue returns, written
         # or not.
         heads = tl.arange(0, BLOCK_HEADS)
@@ -157,7 +229,6 @@ def _quantize_store_mla_latent_mxfp4_kernel(
     row = (
         cache_ptr + (slot // page_size) * page_stride + (slot % page_size) * row_stride
     )
-    groups: tl.constexpr = RANK // 32
 
     x = tl.load(kv_ptr + tok * kv_stride + tl.arange(0, RANK)).to(tl.float32)
     if SANITIZE:
@@ -194,10 +265,12 @@ def quantize_store_mla_latent_mxfp4(
     sanitize: bool,
     q_pe: torch.Tensor | None = None,
     query: torch.Tensor | None = None,
+    query_mxfp8: torch.Tensor | None = None,
 ) -> None:
     """Quantize the leading ``slots.numel()`` latent rows to MXFP4 and store
     them with their RoPE rows (as BF16) at ``slots``, in one launch that can
-    also assemble the attention query's RoPE channels.
+    also assemble the attention query: its RoPE channels, or the whole packed
+    MXFP8 query the decode reads.
 
     Args:
         kv_c: ``[T, kv_lora_rank]`` latent rows (trailing stride 1).
@@ -210,8 +283,14 @@ def quantize_store_mla_latent_mxfp4(
             written.
         sanitize: store NaN as 0 and +-inf as +-BF16 max before quantizing.
         q_pe: optional ``[T, heads, rope_dim]`` query RoPE rows, copied into
-            ``query[..., kv_lora_rank:]`` for all ``T`` rows.
+            ``query[..., kv_lora_rank:]`` (or ``query_mxfp8``) for all ``T``
+            rows.
         query: ``[T, heads, kv_lora_rank + rope_dim]`` with ``q_pe``.
+        query_mxfp8: optional uint8 ``[T, heads, mla_mxfp8_query_bytes]``
+            output, with ``q_pe``: the packed MXFP8 decode query for all
+            ``T`` rows -- ``query``'s (absorbed) latent channels as E4M3
+            codes and UE8M0 exponents, then ``q_pe`` as BF16. ``query``'s
+            own RoPE channels are then not written.
     """
     kv_c = kv_c.reshape(kv_c.shape[0], -1)
     k_pe = k_pe.reshape(k_pe.shape[0], -1)
@@ -232,7 +311,10 @@ def quantize_store_mla_latent_mxfp4(
     page_size, page_stride, row_stride = mla_latent_mxfp4_geometry(
         cache, mla_mxfp4_row_bytes(rank, rope)
     )
+    quant_q = query_mxfp8 is not None
     copy_q_pe = q_pe is not None
+    if quant_q and not copy_q_pe:
+        raise ValueError("query_mxfp8 takes its RoPE channels from q_pe")
     if copy_q_pe:
         if query is None or query.dim() != 3 or q_pe.dim() != 3:
             raise ValueError("q_pe needs the [T, heads, rank + rope] query")
@@ -246,12 +328,28 @@ def quantize_store_mla_latent_mxfp4(
                 f"query {tuple(query.shape)} and q_pe {tuple(q_pe.shape)} do not "
                 f"hold {t} rows of rank {rank} + rope {rope} channels"
             )
-        if q_pe.data_ptr() == query[..., rank:].data_ptr():
+        if quant_q:
+            q_bytes = mla_mxfp8_query_bytes(rank, rope)
+            if (
+                query_mxfp8.dtype != torch.uint8
+                or query_mxfp8.shape != (t, query.shape[1], q_bytes)
+                or query_mxfp8.stride(-1) != 1
+                or any(stride % 2 for stride in query_mxfp8.stride()[:2])
+                or query_mxfp8.data_ptr() % 2
+            ):
+                raise ValueError(
+                    f"query_mxfp8 must be uint8 [{t}, {query.shape[1]}, {q_bytes}] "
+                    "rows with dense channels on 2-byte boundaries, got "
+                    f"{tuple(query_mxfp8.shape)} {query_mxfp8.dtype}"
+                )
+        elif q_pe.data_ptr() == query[..., rank:].data_ptr():
             copy_q_pe = False
     if t == 0 or (num_slots == 0 and not copy_q_pe):
         return
     grid_rows = t if copy_q_pe else num_slots
-    _quantize_store_mla_latent_mxfp4_kernel[(grid_rows,)](
+    q_heads = 2
+    q_blocks = triton.cdiv(query.shape[1], q_heads) if quant_q else 1
+    _quantize_store_mla_latent_mxfp4_kernel[(grid_rows, q_blocks)](
         kv_c,
         k_pe,
         cache,
@@ -259,6 +357,7 @@ def quantize_store_mla_latent_mxfp4(
         slots if write_mask is None else write_mask,
         q_pe if copy_q_pe else kv_c,
         query if copy_q_pe else kv_c,
+        query_mxfp8 if quant_q else cache,
         num_slots,
         kv_c.stride(0),
         k_pe.stride(0),
@@ -269,12 +368,16 @@ def quantize_store_mla_latent_mxfp4(
         q_pe.stride(1) if copy_q_pe else 0,
         query.stride(0) if copy_q_pe else 0,
         query.stride(1) if copy_q_pe else 0,
+        query_mxfp8.stride(0) if quant_q else 0,
+        query_mxfp8.stride(1) if quant_q else 0,
         query.shape[1] if copy_q_pe else 1,
         RANK=rank,
         ROPE=rope,
         HAS_MASK=write_mask is not None,
         SANITIZE=sanitize,
         COPY_Q_PE=copy_q_pe,
+        QUANT_Q=quant_q,
+        Q_HEADS=q_heads,
         BLOCK_HEADS=triton.next_power_of_2(query.shape[1]) if copy_q_pe else 1,
     )
 

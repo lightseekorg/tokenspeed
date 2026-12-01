@@ -348,6 +348,23 @@ def mxfp4_sparse_mla_attention(
     return out
 
 
+def _query_rope_dim(q: torch.Tensor, kv_lora_rank: int) -> int:
+    """RoPE channels of a ``[tokens, heads, rank + rope]`` query, or of the
+    MLA prologue's packed MXFP8 decode query (uint8 ``[tokens, heads,
+    mla_mxfp8_query_bytes]``)."""
+    if q.dim() != 3:
+        raise ValueError(f"q must be [tokens, heads, rank + rope], got {q.shape}")
+    if q.dtype != torch.uint8:
+        return q.shape[2] - kv_lora_rank
+    rope_bytes = q.shape[2] - kv_lora_rank - kv_lora_rank // 32
+    if rope_bytes < 0 or rope_bytes % 2:
+        raise ValueError(
+            f"a packed MXFP8 query of rank {kv_lora_rank} is not "
+            f"{tuple(q.shape)} bytes"
+        )
+    return rope_bytes // 2
+
+
 def _mxfp4_sparse_mla_gluon(
     launch,
     q: torch.Tensor,
@@ -359,10 +376,10 @@ def _mxfp4_sparse_mla_gluon(
     softmax_scale: float,
     out: torch.Tensor | None,
 ) -> torch.Tensor:
-    if q.dim() != 3:
-        raise ValueError(f"q must be [tokens, heads, rank + rope], got {q.shape}")
-    tokens, num_heads, head_dim = q.shape
-    rope = head_dim - kv_lora_rank
+    rope = _query_rope_dim(q, kv_lora_rank)
+    tokens, num_heads, _ = q.shape
+    # A packed MXFP8 query attends to the activation dtype, BF16.
+    out_dtype = torch.bfloat16 if q.dtype == torch.uint8 else q.dtype
     page_size, page_stride, row_stride = mla_latent_mxfp4_geometry(
         kv_cache, mla_mxfp4_row_bytes(kv_lora_rank, rope)
     )
@@ -378,16 +395,16 @@ def _mxfp4_sparse_mla_gluon(
     )
     shape = (tokens, num_heads, kv_lora_rank)
     if out is not None and (
-        out.numel() != tokens * num_heads * kv_lora_rank or out.dtype != q.dtype
+        out.numel() != tokens * num_heads * kv_lora_rank or out.dtype != out_dtype
     ):
         raise ValueError(
-            f"out {tuple(out.shape)} {out.dtype} does not hold {shape} {q.dtype}"
+            f"out {tuple(out.shape)} {out.dtype} does not hold {shape} {out_dtype}"
         )
     direct = out is not None and out.is_contiguous()
     result = (
         out.view(shape)
         if direct
-        else torch.empty(shape, dtype=q.dtype, device=q.device)
+        else torch.empty(shape, dtype=out_dtype, device=q.device)
     )
     launch(
         q,
@@ -463,7 +480,11 @@ def mxfp4_sparse_mla_decode(
     quantized to MXFP8 inside the attention kernel, the next tile's rows are
     copied into LDS while the current one computes, and the top-k range is
     split across CTAs and merged. Same geometry contract as
-    ``mxfp4_sparse_mla_prefill``; anything else raises.
+    ``mxfp4_sparse_mla_prefill``; anything else raises. ``q`` may instead
+    be the MLA prologue's packed MXFP8 decode query (uint8 ``[tokens, heads,
+    mla_mxfp8_query_bytes]``, ``quantize_store_mla_latent_mxfp4``'s
+    ``query_mxfp8``), which the kernel reads as quantized; the output is
+    then BF16.
 
     Args and return value as ``mxfp4_sparse_mla_attention``'s.
     """
@@ -529,7 +550,8 @@ def mxfp4_sparse_mla_decode_projected_value(
 
     ``value_weight`` is the K-major ``[heads, kv_lora_rank, value_head_dim]``
     view of a contiguous BF16 weight; ``gate`` (or None) and ``out`` are BF16
-    ``[tokens, heads * value_head_dim]``. Check
+    ``[tokens, heads * value_head_dim]``; ``q`` is either query form
+    ``mxfp4_sparse_mla_decode`` takes. Check
     ``mxfp4_sparse_mla_decode_projected_value_supported`` first; anything it
     refuses raises. Returns ``out``.
     """
@@ -539,11 +561,10 @@ def mxfp4_sparse_mla_decode_projected_value(
         launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950,
     )
 
-    if q.dim() != 3:
-        raise ValueError(f"q must be [tokens, heads, rank + rope], got {q.shape}")
-    tokens, _, head_dim = q.shape
+    rope = _query_rope_dim(q, kv_lora_rank)
+    tokens = q.shape[0]
     page_size, page_stride, row_stride = mla_latent_mxfp4_geometry(
-        kv_cache, mla_mxfp4_row_bytes(kv_lora_rank, head_dim - kv_lora_rank)
+        kv_cache, mla_mxfp4_row_bytes(kv_lora_rank, rope)
     )
     if topk_slots.dim() != 2 or topk_slots.shape[0] != tokens:
         raise ValueError(
