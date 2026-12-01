@@ -48,6 +48,24 @@ _GLM53_CONFIG = {
     "max_logits_bytes": 512 * 1024 * 1024,
 }
 
+_KIMI_K3_CONFIG = {
+    "model_profile": "kimi_k3_tp8",
+    "dtype": "bfloat16",
+    "kv_cache_dtype": "float8_e4m3fn",
+    "index_heads": 32,
+    "index_head_dim": 128,
+    "local_attention_heads": 12,
+    "kv_lora_rank": 512,
+    "qk_nope_head_dim": 128,
+    "qk_rope_head_dim": 64,
+    "pool_size": 1,
+    "index_page_stride_bytes": 8448,
+    "kv_page_size": 64,
+    "topk_tokens": 2048,
+    "max_context": 65536,
+    "max_logits_bytes": 512 * 1024 * 1024,
+}
+
 
 def _request(
     mode: str = "test",
@@ -90,6 +108,17 @@ def test_dsa_generator_supports_fp8_kv_cache_configuration() -> None:
     assert config.dtype is torch.bfloat16
     assert config.kv_cache_dtype is torch.float8_e4m3fn
     assert dsa_generator._common_parameters(config)["kv_cache_dtype"] == "float8_e4m3fn"
+
+
+def test_dsa_generator_resolves_kimi_k3_tp8_geometry() -> None:
+    config = dsa_generator._resolve_config(_request(parameters=_KIMI_K3_CONFIG))
+
+    assert config.kv_cache_dtype is torch.float8_e4m3fn
+    assert config.local_attention_heads == 12
+    assert config.index_rows_per_page == 64
+    assert config.selected_width == 2048
+    assert config.qk_head_dim == 576
+    assert config.dsa_softmax_scale == pytest.approx(192**-0.5)
 
 
 @pytest.mark.parametrize(
@@ -172,6 +201,37 @@ def test_kpool_generator_selection_traits_match_operation_api(
         prepare(request, None)
 
     assert captured[trait_name] == trait_value
+
+
+def test_kimi_k3_dsa_decode_generator_selects_the_lse_core(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def capture_selection(*_args, traits, **_kwargs):
+        captured.update(traits)
+        raise RuntimeError("selection captured")
+
+    monkeypatch.setattr(dsa_generator, "load_builtin_kernels", lambda: None)
+    monkeypatch.setattr(dsa_generator, "_select_registration", capture_selection)
+    request = _request(
+        "dsa_decode",
+        {
+            **_KIMI_K3_CONFIG,
+            "local_attention_heads": 96,
+            "batch": 2,
+            "q_len_per_req": 4,
+            "sequence_length": 65536,
+            "return_lse": True,
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="selection captured"):
+        dsa_generator.prepare_dsa_decode(request, None)
+
+    assert captured["q_len"] == 4
+    assert captured["topk"] == 2048
+    assert captured["return_lse"] is True
 
 
 def test_dsa_generator_builds_page_aligned_prefill_metadata() -> None:

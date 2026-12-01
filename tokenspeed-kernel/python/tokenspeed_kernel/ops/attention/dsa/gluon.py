@@ -939,6 +939,42 @@ if current_platform().is_amd:
 
     @register_kernel(
         "attention",
+        "dsa_decode",
+        name="gluon_dsa_decode_lse_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(q=dense_tensor_format(torch.bfloat16)),
+                format_signature(q=dense_tensor_format(torch.float8_e4m3fn)),
+                format_signature(q=dense_tensor_format(torch.float8_e5m2)),
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "q_len": frozenset({1, 2, 3, 4, 5, 6}),
+            "qk_nope_head_dim": frozenset({128, 192, 256}),
+            "kv_lora_rank": frozenset({128, 512}),
+            "qk_rope_head_dim": frozenset({0, 64}),
+            "page_size": frozenset({64}),
+            "topk": _DSA_FULL_TOPK_WIDTHS,
+            "has_kv_cache": frozenset({True}),
+            "has_sparse_kv_cache": frozenset({False}),
+            "logit_cap": frozenset({False}),
+            "return_lse": frozenset({True}),
+            "topk_layout": frozenset({"global_slots"}),
+        },
+    )
+    def gluon_dsa_decode_lse_gfx1250(*args, enable_pdl: bool = False, **kwargs):
+        kwargs.pop("kv_seq_lens", None)
+        return _dsa_decode_gfx1250_impl(*args, **kwargs)
+
+    @register_kernel(
+        "attention",
         "dsa_prefill",
         name="gluon_dsa_prefill_gfx1250",
         solution="gluon",

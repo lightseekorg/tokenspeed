@@ -182,7 +182,7 @@ if current_platform().is_amd:
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False}),
             "sinks": frozenset({False}),
-            "sliding_window": frozenset({False}),
+            "sliding_window": frozenset({False, True}),
         },
     )
     def gluon_mha_decode_gfx1250(*args, enable_pdl: bool = False, **kwargs):

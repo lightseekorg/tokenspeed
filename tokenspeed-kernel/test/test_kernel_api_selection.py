@@ -2142,6 +2142,28 @@ def _attention_dsa_decode() -> object:
     )
 
 
+def _attention_dsa_decode_k31_kvp_lse() -> object:
+    q = torch.empty((2, 96, 576), dtype=torch.float8_e4m3fn)
+    kv_cache = torch.empty((4096, 576), dtype=torch.float8_e4m3fn)
+    topk_slots = torch.empty((2, 2048), dtype=torch.int32)
+    topk_lens = torch.empty((2,), dtype=torch.int32)
+    return _attention_dsa_pkg.dsa_decode(
+        slot_order="selection",
+        q=q,
+        kv_cache=kv_cache,
+        sparse_kv_cache=None,
+        topk_slots=topk_slots,
+        topk_lens=topk_lens,
+        max_seqlen_k=4096,
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        softmax_scale=192**-0.5,
+        page_size=64,
+        return_lse=True,
+    )
+
+
 def _attention_dsv41_dense_prefill(width: int, heads: int) -> object:
     q = torch.empty((1, heads, 512), dtype=torch.bfloat16)
     kv = torch.empty((width, 512), dtype=torch.bfloat16)
@@ -6962,6 +6984,14 @@ _CASES = [
         "dsa_decode",
         "gluon_dsa_decode_gfx1250",
         _attention_dsa_decode,
+    ),
+    _case(
+        _is_cdna5,
+        "cdna5",
+        "attention",
+        "dsa_decode_k31_kvp_lse",
+        "gluon_dsa_decode_lse_gfx1250",
+        _attention_dsa_decode_k31_kvp_lse,
     ),
     _case(
         _is_cdna5,
