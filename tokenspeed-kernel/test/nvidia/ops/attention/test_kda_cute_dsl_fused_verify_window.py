@@ -37,16 +37,16 @@ from __future__ import annotations
 import pytest
 import torch
 import torch.nn.functional as F
-from utils import assert_no_cute_compile, is_nvidia
+from utils import assert_no_cute_compile, is_nvidia, kernel_supported
 
 if not is_nvidia():
     pytest.skip("requires an NVIDIA GPU", allow_module_level=True)
 pytest.importorskip("cutlass")
 pytest.importorskip("quack")
-from tokenspeed_kernel.platform import ArchVersion, current_platform
+import tokenspeed_kernel.ops.attention.kda  # noqa: F401
 
-if not ArchVersion(10, 0) <= current_platform().arch_version <= ArchVersion(10, 3):
-    pytest.skip("requires SM100 or SM103", allow_module_level=True)
+if not kernel_supported("cute_dsl_kda_fused_paged_verify_window"):
+    pytest.skip("requires the CuTe DSL KDA verify window", allow_module_level=True)
 from kda_retained_reference import prepare_history  # noqa: E402
 from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
     rmsnorm_gated_sigmoid,

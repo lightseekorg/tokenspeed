@@ -1,7 +1,7 @@
 """Regression test: GPT-OSS MXFP4 weight loading streams the iterator.
 
-A GPU-direct loader (``--load-format instanttensor``) yields each checkpoint
-tensor already resident on the GPU. ``_load_mxfp4_weights`` must therefore
+A GPU-direct loader yields each checkpoint tensor already resident on the
+GPU. ``_load_mxfp4_weights`` must therefore
 consume the weight iterator lazily and copy each (large) MoE expert tensor
 straight into its slot, rather than buffering every expert tensor into a list
 first -- the latter keeps the whole checkpoint on the device at once and OOMs

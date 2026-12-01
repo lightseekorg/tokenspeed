@@ -11,8 +11,9 @@ Materialization casts the result to the dense base dtype.
 
 ## CuTe prefill (`cutedsl_kda`)
 
-The backend selects FlashInfer's ordinary or persistent CuTe KDA scan, reading
-token-strided Q/K/V directly from convolution output. Persistent prefill admits
+On SM100, SM103 and SM107, the backend selects FlashInfer's ordinary or
+persistent CuTe KDA scan, reading token-strided Q/K/V directly from
+convolution output. Persistent prefill admits
 BF16 gates, head counts divisible by eight and gate bounds in `[-5, 0)`, and is
 selected when `2 * requests * heads > SM count`; smaller workloads retain the
 ordinary decomposed scan. FP32 initial and final states are
@@ -76,8 +77,8 @@ The registry keeps the same split, one-token and multi-token producer choices:
 | Kernel | Selection |
 | --- | --- |
 | `vllm_triton_kda_recoverssm_verify` | FP16/BF16 activations and generic head geometry |
-| `cute_dsl_kda_recoverssm_verify` | SM100/103, BF16 activations, key dimensions aligned to 32 and at most 128, value dimensions aligned to 32, windows up to 16 |
-| `cute_dsl_kda_fused_paged_verify_step` | SM100/103, BF16, 128-wide heads/gate rank, one-token windows |
+| `cute_dsl_kda_recoverssm_verify` | SM100/103/107, BF16 activations, key dimensions aligned to 32 and at most 128, value dimensions aligned to 32, windows up to 16 |
+| `cute_dsl_kda_fused_paged_verify_step` | SM100/103/107, BF16, 128-wide heads/gate rank, one-token windows |
 | `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–16 and batches up to 16 |
 
 `kda_fused_paged_verify_fuses_producers` resolves the fixed window and padded

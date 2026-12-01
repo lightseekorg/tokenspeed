@@ -56,7 +56,9 @@ from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
     build_kda_prefill_plan,
 )
 
-_SUPPORTED_ARCHES = frozenset({ArchVersion(10, 0), ArchVersion(10, 3)})
+_SUPPORTED_ARCHES = frozenset(
+    {ArchVersion(10, 0), ArchVersion(10, 3), ArchVersion(10, 7)}
+)
 
 
 def cutedsl_kda_supported() -> bool:
@@ -79,7 +81,7 @@ __all__ = ["cutedsl_kda_chunk_prefill", "cutedsl_kda_supported"]
     solution="cutedsl_kda",
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
         vendors=frozenset({"nvidia"}),
     ),
     signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
@@ -182,7 +184,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         solution="cute_dsl",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
@@ -303,7 +305,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         solution="cute_dsl",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
@@ -454,7 +456,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         solution="cute_dsl",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),

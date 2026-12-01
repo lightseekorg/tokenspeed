@@ -20,6 +20,7 @@
 
 """Bounded packed CSA2 scoring and DeepSelect through existing TS integrations."""
 
+import os
 from functools import lru_cache
 
 import torch
@@ -101,8 +102,23 @@ def is_native_indexer_available() -> bool:
     return platform.is_blackwell and has_optional_package("deep_gemm")
 
 
+@lru_cache(maxsize=1)
+def _full_mqa_weights_dtype() -> torch.dtype:
+    # On Blackwell the head weights select the reduction precision.
+    value = os.environ.get("TOKENSPEED_DSV41_MQA_REDUCE_DTYPE", "float32")
+    if value == "float32":
+        return torch.float32
+    if value == "bfloat16":
+        return torch.bfloat16
+    raise ValueError(
+        f"TOKENSPEED_DSV41_MQA_REDUCE_DTYPE must be float32 or bfloat16, got {value!r}"
+    )
+
+
 @lru_cache(maxsize=32)
-def _warmup_indexer(heads: int, device: torch.device, enable_pdl: bool) -> None:
+def _warmup_indexer(
+    heads: int, device: torch.device, enable_pdl: bool, weights_dtype: torch.dtype
+) -> None:
     """Compile packed MQA kernels before capture; retain no tensors."""
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Warm up packed indexer kernels before graph capture")
@@ -113,13 +129,14 @@ def _warmup_indexer(heads: int, device: torch.device, enable_pdl: bool) -> None:
         cache_block_size=64,
         max_decode_tokens=32,
         device=device,
+        weights_dtype=weights_dtype,
         logits_dtype=torch.bfloat16,
     )
 
 
 def _api_for(heads, device):
     enabled = pdl_enabled()
-    _warmup_indexer(heads, device, enabled)
+    _warmup_indexer(heads, device, enabled, _full_mqa_weights_dtype())
     if deep_gemm.get_pdl() != enabled:
         deep_gemm.set_pdl(enabled)
     return deep_gemm
@@ -247,7 +264,7 @@ def _paged_scores(
             queries[1].contiguous().unsqueeze(1),
         ),
         kv_cache=_mxfp4_cache_view(cache, page_size),
-        weights=weights.float().contiguous(),
+        weights=weights.contiguous(),
         context_lens=context_lens,
         block_table=table,
         schedule_meta=schedule,
@@ -436,7 +453,7 @@ def index_topk(
     cache = index_cache.as_strided(
         (index_cache.shape[0], 64 * 68), (index_cache.stride(0), 1)
     )
-    weight_dtype = torch.bfloat16 if sparse else torch.float32
+    weight_dtype = torch.bfloat16 if sparse else _full_mqa_weights_dtype()
     if isinstance(index_q, IndexQueryInput):
         queries, weights = triton_dsv41_index_query_rope_quant(
             index_q.values,
