@@ -227,8 +227,8 @@ pub trait PagePusher: Send + Sync {
 
     /// Revoke authorization for `(incarnation, offer_id)` and signal any
     /// queued/in-flight holder-side Disk pushes tagged with it to stop. Returns
-    /// `true` only once zero pushes for that offer remain in flight (so
-    /// scheduler Disk pins may be safely released).
+    /// `true` when each push is drained or has crossed its revoked-access bound
+    /// and the scheduler can release this offer's Disk pins.
     fn cancel_offer(&self, _incarnation: u64, _offer_id: u64) -> bool {
         true
     }
@@ -1109,8 +1109,8 @@ impl Holder {
                     // Isolate a per-job panic so a fixed-size worker pool is never
                     // permanently drained by an unexpected fault in a single push
                     // (e.g. an external writer/FFI panic). During unwind, `SlotGuard`
-                    // intentionally leaks any staging slot with in-flight NVMe DMA
-                    // rather than reusing it, while `JobGuard` still fails the job
+                    // quarantines potentially active slots until the access bound,
+                    // while `JobGuard` still fails the job
                     // back to the reader.
                     let outcome =
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1397,8 +1397,8 @@ impl Holder {
 
     /// Revokes authorization for `(incarnation, offer_id)`, evicts still-queued
     /// pushes immediately, and signals active workers tagged with it to stop.
-    /// Returns `true` only once zero jobs for that offer remain in `running`
-    /// (so Disk block pins may be released safely).
+    /// Subsequent polls use the original revocation time. A native caller
+    /// which outlives the access bound can no longer hold the offer's file pin.
     fn cancel_offer(&self, incarnation: u64, offer_id: u64) -> bool {
         if offer_id == 0 {
             return true;

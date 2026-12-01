@@ -656,8 +656,8 @@ impl Attempt {
             self.plan = None;
             self.phase = Phase::Quarantine { closed: false };
             self.deadline = now.saturating_add(wait_us);
-            // All member calls have returned. The holder drains its own pushes;
-            // only the reader target needs the remaining quarantine.
+            // Each member has clean retirement or has passed its last-access bound.
+            // An early Abort ACK cannot shorten the target's additional quarantine.
             return Some(Message::Release(v.key.clone(), v.offer, Disposition::Abort));
         }
         if self.frozen {

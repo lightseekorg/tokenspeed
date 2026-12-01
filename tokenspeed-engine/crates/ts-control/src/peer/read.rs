@@ -102,7 +102,7 @@ pub enum ReadRetirement {
     Complete,
     /// Submission was sealed and all previously submitted batches retired.
     Aborted,
-    /// A transport failure did not establish retirement. Keep both endpoints pinned.
+    /// Fence the landing until the last-access bound. Abort permits source KV reuse.
     Unknown(String),
 }
 
