@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
 from tokenspeed_kernel.ops.communication._iris.kimi_k3.allreduce_sharded import (
     k3_kernels_supported,
 )
+from tokenspeed_kernel.platform import current_platform
 
 hip_utils = triton.language.extra.hip.utils
 
