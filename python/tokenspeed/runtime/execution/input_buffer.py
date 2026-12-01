@@ -167,6 +167,13 @@ class InputBuffers:
             self._query_shard_buffer is None
             or self._query_shard_buffer.numel() < capacity
         ):
+            old = self._query_shard_buffer
+            if old is not None and old.device.type in ("cuda", "npu"):
+                # Warmup can allocate on a different stream. Readers have joined
+                # this stream, but the allocator also needs their completion.
+                old.record_stream(
+                    torch.get_device_module(old.device).current_stream(old.device)
+                )
             with memory_saver_adapter.named_region("executor_inputs"):
                 self._query_shard_buffer = torch.empty(
                     capacity, dtype=torch.int64, device=self.device

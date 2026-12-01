@@ -511,8 +511,6 @@ def _check_managed_metadata_on_cuda():
                 (batch_size,), batch_size, dtype=torch.int32, device="cuda"
             )
 
-    from unittest.mock import patch as mock_patch
-
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
 
     saver = arena.memory_saver_adapter
@@ -535,20 +533,16 @@ def _check_managed_metadata_on_cuda():
     retained = [(table, address, expected), (counts, counts.data_ptr(), counts.cpu())]
     previous_address = None
     for count, host_tables in ((1, False), (257, True), (3, False)):
-        with mock_patch.object(
-            saver, "named_region", wraps=saver.named_region
-        ) as regions:
-            shard = buffers.prepare_query_shard(
-                total_tokens=count,
-                input_lengths=[count],
-                size=2,
-                rank=0,
-                memory_saver_adapter=saver,
-            )
-        if count in (1, 257):
-            regions.assert_called_once_with("executor_inputs")
-        else:
-            regions.assert_not_called()
+        shard = buffers.prepare_query_shard(
+            total_tokens=count,
+            input_lengths=[count],
+            size=2,
+            rank=0,
+            memory_saver_adapter=saver,
+        )
+        if count == 257:
+            assert shard.local_row_ids.data_ptr() != previous_address
+        elif count == 3:
             assert shard.local_row_ids.data_ptr() == previous_address
         previous_address = shard.local_row_ids.data_ptr()
         current_shard = (

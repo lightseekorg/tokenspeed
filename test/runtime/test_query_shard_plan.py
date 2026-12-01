@@ -369,5 +369,64 @@ def test_unindexed_cuda_rejects_an_output_on_another_device():
                 )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA streams")
+def test_growing_packed_indices_preserves_outstanding_reads_on_another_stream():
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    lengths = [64, 1]  # Rank zero owns rows and sampled rows.
+    args = {
+        "total_tokens": sum(lengths),
+        "input_lengths": lengths,
+        "size": 2,
+        "rank": 0,
+    }
+    names = (
+        "local_row_ids",
+        "gather_to_span",
+        "span_to_gather",
+        "local_index_of_row",
+        "local_sampled_index",
+        "sampled_to_request",
+    )
+    expected = QueryShardInputs.from_forward(**args, device="cpu")
+    saver = TorchMemorySaverAdapter.create(False, device="cuda")
+    warmup, serving = torch.cuda.Stream(), torch.cuda.Stream()
+    with torch.cuda.stream(warmup):
+        buffers = InputBuffers(2, 130, 0, device="cuda")
+        old = buffers.prepare_query_shard(**args, memory_saver_adapter=saver)
+        capacity = (
+            old.local_row_ids.untyped_storage().nbytes()
+            // old.local_row_ids.element_size()
+        )
+    with torch.cuda.stream(serving):
+        serving.wait_stream(warmup)
+        observed = [torch.empty_like(getattr(old, name)) for name in names]
+        # Prime device and pinned-host allocations so first-use allocation
+        # during growth cannot synchronize away the pending read.
+        scratch = torch.empty(4 * 130 + 2, dtype=torch.int64, device="cuda")
+        growth = {"total_tokens": 130, "input_lengths": [130], "size": 2, "rank": 0}
+        QueryShardInputs.from_forward(**growth, device="cuda", out=scratch)
+        serving.synchronize()
+        del scratch
+        torch.cuda._sleep(200_000_000)
+        for dest, name in zip(observed, names):
+            dest.copy_(getattr(old, name))
+        buffers.prepare_query_shard(**growth, memory_saver_adapter=saver)
+        del old
+    with torch.cuda.stream(warmup):
+        pressure = [
+            torch.full((capacity,), -1, device="cuda", dtype=torch.int64)
+            for _ in range(16)
+        ]
+    serving.synchronize()
+    warmup.synchronize()
+    for actual, name in zip(observed, names):
+        assert torch.equal(actual.cpu(), getattr(expected, name))
+    del pressure
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

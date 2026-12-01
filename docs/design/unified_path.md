@@ -2463,7 +2463,9 @@ consumers such as communication sizing and vocabulary embeddings read it directl
 the packed int64 indices to reusable device storage. Only allocation or growth enters
 the managed `executor_inputs` region. The six device views are borrowed for one
 forward, including its draft. The next upload runs on the execution stream after
-any pending draft has finished using the buffer.
+any pending draft has finished using the buffer. On growth, the allocator tracks
+outstanding reads on that stream before recycling the old storage, including
+storage first allocated on the warmup stream.
 The CPU permutation tables are `span_to_gather_cpu` and `gather_to_span_cpu`;
 their target-device copies are `span_to_gather` and `gather_to_span`.
 
