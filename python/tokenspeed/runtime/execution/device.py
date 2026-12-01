@@ -1270,6 +1270,12 @@ class DeviceHandle:
                 )
             if any(controller.released for controller in controllers):
                 return False, "Resume weight storage before updating"
+            if any(not controller.owned_updates_enabled for controller in controllers):
+                return (
+                    False,
+                    "Peer expert weights are immutable for this model; "
+                    "restart to change the checkpoint",
+                )
         state = self._weight_memory
         if state is None:
             return True, "ready for weight update"
