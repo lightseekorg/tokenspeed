@@ -698,6 +698,8 @@ class ServerArgs:
     enable_kvstore: bool = False
     kvstore_ratio: float = 2.0
     kvstore_size: int = 0
+    kvstore_host_register_chunk_size: float = 0.0
+    kvstore_host_register_serialize: bool = False
     kvstore_host_headroom_gib: int = 10
     kvstore_release_checkpoint_cache: bool = False
     kvstore_io_backend: str = "kernel"
@@ -981,6 +983,7 @@ class ServerArgs:
     # Storage of Kimi-K3.1's DSA indexer key plane; None keeps its default.
     # Other models refuse a set value.
     dsa_index_k_format: str | None = None
+    indexer_logits_dtype: str = "float32"
     low_latency_max_num_tokens_per_gpu: int = 256
     max_cudagraph_capture_size: int | None = None
     disable_prefill_graph: bool | None = False
@@ -3139,6 +3142,30 @@ class ServerArgs:
         DiskTierTuning.from_json(self.disk_tier_config)
 
     def validate_cache_options(self):
+        import math
+        import mmap
+
+        chunk_gib = self.kvstore_host_register_chunk_size
+        if not math.isfinite(chunk_gib) or chunk_gib < 0:
+            raise ValueError(
+                "--kvstore-host-register-chunk-size must be finite and nonnegative"
+            )
+        if chunk_gib > 0:
+            chunk_bytes = chunk_gib * 1024**3
+            if not self.enable_kvstore:
+                raise ValueError("--kvstore-host-register-chunk-size requires KVStore")
+            if (
+                not math.isfinite(chunk_bytes)
+                or chunk_bytes != int(chunk_bytes)
+                or int(chunk_bytes) % mmap.PAGESIZE
+            ):
+                raise ValueError(
+                    "--kvstore-host-register-chunk-size must specify whole OS pages"
+                )
+        elif self.kvstore_host_register_serialize:
+            raise ValueError(
+                "--kvstore-host-register-serialize requires a positive chunk size"
+            )
         self.validate_peer_prefix_options()
         self.validate_disk_tier_options()
         if self.kvstore_storage_backend is not None and self.pipeline_parallel_size > 1:
@@ -4384,6 +4411,18 @@ class ServerArgs:
             help="The ratio of Host L2 LCM block count to Device LCM block count. "
             "Host blocks use compact payload packing, so this is not a ratio of allocated bytes. "
             "Capped, with a warning, to what fits in this rank's share of the Host memory its node has available.",
+        )
+        parser.add_argument(
+            "--kvstore-host-register-chunk-size",
+            type=float,
+            default=ServerArgs.kvstore_host_register_chunk_size,
+            help="NVIDIA L2 registration chunk size in GiB. Positive values register a "
+            "continuous mapping in sequential chunks; 0 keeps the PyTorch allocator.",
+        )
+        parser.add_argument(
+            "--kvstore-host-register-serialize",
+            action="store_true",
+            help="Serialize chunked L2 registration across this node's worker processes.",
         )
         parser.add_argument(
             "--kvstore-size",
@@ -6369,6 +6408,14 @@ class ServerArgs:
             "'mxfp4': E2M1 keys with one UE8M0 scale per 32 elements, 68 "
             "bytes, scored against MXFP4 queries on gfx950 and sm100-sm103; "
             "refused under bitwise numerics.",
+        )
+        parser.add_argument(
+            "--indexer-logits-dtype",
+            choices=["float32", "bfloat16"],
+            default=ServerArgs.indexer_logits_dtype,
+            help="DSA indexer score precision. 'float32' preserves FP32 head "
+            "reduction and logits. 'bfloat16' uses BF16 head reduction and "
+            "logits with supported DeepGEMM FP8/MXFP4 index-K kernels.",
         )
         parser.add_argument(
             "--disable-sampling-tp-sync",

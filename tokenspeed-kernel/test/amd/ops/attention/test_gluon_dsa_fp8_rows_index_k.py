@@ -191,6 +191,7 @@ def _decode(
         index_k_cache=plane,
         q_scales=q_scales,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -217,6 +218,7 @@ def _prefill(
         max_logits_bytes=max_logits_bytes,
         q_scales=q_scales,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -574,6 +576,7 @@ def test_fp8_pages_decode_cuda_graph_replays_changed_inputs() -> None:
             out=out,
             lens_out=lens_out,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
 
     invoke()

@@ -870,3 +870,17 @@ vocabulary; the prompt and the first (verified) decode token retain input bounds
 The existing defensive clamp still prevents a stale proposal from indexing
 outside output probability tensors. This extra clamp only runs for split
 vocabularies, stays on the device and is shared by eager and graph execution.
+
+
+## Dummy checkpoint initialization
+
+The dummy loader fills ordinary floating weights before post-processing and
+again afterwards to cover replacement layouts and dtypes. A parameter with
+`dummy_initializer(param, generator)` owns its dummy values: generic fills skip
+it, and the loader invokes its initializer once before post-processing. This
+keeps derived copies consistent and lets quantized weights initialize codes and
+scales together. Every parameter in a coupled pair must have an initializer;
+the companion may use a no-op when the primary initializer writes both.
+Post-processing that replaces a custom-owned parameter must preserve the
+initializer attribute if its result must survive the final fill. Checkpoint
+loads and weight updates do not invoke dummy initializers.

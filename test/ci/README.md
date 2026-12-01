@@ -297,6 +297,33 @@ The NVIDIA PR workflow routes `b200-<Ngpu>` task labels to
 variable in GitHub Actions (`Settings` -> `Secrets and variables` -> `Actions`
 -> `Variables`) to a non-empty runner family, such as `b200`, to override the
 default without editing task YAML.
+Slurm submissions clear this ARC-only mapping and use the declared task labels,
+including when the NVIDIA workflow routes single-GPU tests to GB200.
+
+To move only B200 1-GPU unit tests to GB200, set the Actions repository
+variable `TOKENSPEED_CI_1GPU_UT_BACKEND` to `gb200`. Set it to `b200`, or
+remove it, to restore B200. New workflow runs read this setting; changing it
+does not move jobs already queued or running. The NVIDIA B200 Tests manual
+workflow also accepts a `ut_1gpu_backend` override for that run.
+
+Two-GPU unit tests have an independent `TOKENSPEED_CI_2GPU_UT_BACKEND` variable
+with the same `b200` default and `gb200` option. The manual workflow accepts
+`ut_2gpu_backend` for that run. Changing either setting leaves the other unchanged.
+
+The GB200 route packs up to four single-GPU tests or two two-GPU tests into
+one four-GPU Slurm allocation, keeping the two sizes in separate packs. Each
+test runs concurrently in its own container and exclusive step, with separate
+scratch space, logs, results, and a task timeout. CPU and memory shares follow
+the GPU count: one quarter for a single-GPU task, one half for a two-GPU task.
+Each container sees its assigned GPUs starting at logical `cuda:0`; concurrent
+steps use disjoint physical GPUs. A final incomplete pack runs without waiting
+for more work. A required failure fails the pack after the other tasks
+finish. Missing results fail the task. The workflow retains changed-path
+selection and waits for both unit-test routes before model tests.
+
+Tests using four or more GPUs, model tests, and other vendors retain their existing routes.
+Fork pull requests retain the B200 route. The GB200 route uses the existing
+Slurm dispatcher, independently of exclusions for legacy GB200 GitHub runners.
 
 Only `b200v2-*` jobs enable a persistent, node-local package cache. They reuse
 pip downloads from `/raid/cache/pip` and explicitly downloaded release wheels
@@ -841,6 +868,10 @@ test/ci/run_slurm.sh \
 This is a manual launcher, not a GitHub Actions runner. Override its defaults
 with `TS_CI_ARTIFACT_ROOT`, `TS_CI_CACHE_DIR`, or
 `TS_CI_CONTAINER_IMAGE`.
+
+Slurm containers set `FLASHINFER_WORKSPACE_BASE` so FlashInfer's C++ and
+CuTe-DSL JIT artifacts use the shared cache. FlashInfer appends
+`.cache/flashinfer` to this base; `XDG_CACHE_HOME` alone does not redirect it.
 
 The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.5 by image digest.
 CUDA job setup installs FlashInfer 0.7.6 and cuDNN Frontend 1.33.0 from
