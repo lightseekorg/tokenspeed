@@ -32,7 +32,7 @@ configure_mla_attention = ImportRef(
 )
 
 
-def _is_dflash_mla_config(hf_config) -> bool:
+def is_dflash_mla_config(hf_config) -> bool:
     """Whether the checkpoint asks for the MLA parameterization.
 
     Reads both ``dflash_config.attention_mode`` (DFlash2's spelling) and
@@ -79,7 +79,7 @@ def dflash_model_profile(hf_config) -> ModelProfile:
         # MLA when the checkpoint asks for it, else the MHA default.
         configure_attention=(
             configure_mla_attention
-            if _is_dflash_mla_config(hf_config)
+            if is_dflash_mla_config(hf_config)
             else configure_mha_attention
         ),
         cache_family=None,
