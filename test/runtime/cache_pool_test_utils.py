@@ -3,7 +3,9 @@ from __future__ import annotations
 import inspect
 import math
 from collections.abc import Iterator
+from types import SimpleNamespace
 
+import numpy as np
 import torch
 
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
@@ -549,3 +551,67 @@ def _tensors(value: object, seen: set[int]) -> Iterator[torch.Tensor]:
         seen.add(id(value))
         for item in vars(value).values():
             yield from _tensors(item, seen)
+
+
+def execute_cached_extend(buffers, target, draft, *, group_id):
+    """Run a one-request, zero-token extend on the CPU executor path."""
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.execution.multimodal_runtime import MultimodalRuntime
+    from tokenspeed.runtime.execution.nan_guard import NanGuard
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.execution.types import StopCriteria
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.input_buffers = buffers
+    executor.attn_backend = target
+    executor.draft_attn_backend = draft
+    executor.device = "cpu"
+    executor.device_module = torch.cpu
+    executor.default_stream = torch.cpu.current_stream()
+    executor.execution_stream = torch.cpu.Stream()
+    executor.log_step = 0
+    executor.forward_step = SimpleNamespace(draft_overlap=None)
+    executor.config = SimpleNamespace(overlap_schedule_depth=0, spec_algo=None)
+    executor.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
+    executor._cache_runtime_contract = SimpleNamespace(
+        group_specs=(SimpleNamespace(group_id=group_id, attn_kind="full_history"),),
+        virtual_block_counts={group_id: 4},
+    )
+    executor._validate_page_ids = False
+    executor.drafter = executor.tree_spec = None
+    executor.request_ends = torch.zeros(1, dtype=torch.bool)
+    executor.nan_guard = NanGuard(1, "cpu")
+    executor.runtime_states = RuntimeStates(3, 128, 128, 1, device="cpu")
+    criteria = [StopCriteria(stop_token_ids=(), token_limit=16)]
+    executor.runtime_states.bind_stop_criteria([1], [1], criteria)
+    executor.mm_runtime = MultimodalRuntime(
+        model_is_mrope=False, input_buffers=executor.input_buffers, device="cpu"
+    )
+    executor.sampling_backend = SimpleNamespace(
+        config=SimpleNamespace(synthetic_acceptance_length=None),
+        get_packed_output_d2h=lambda *args: None,
+    )
+    executor._write_valid_cache_lengths = lambda *args: None
+    executor.input_buffers.fill_input_buffers = lambda **kwargs: None
+    cached = SimpleNamespace(
+        block_table_windows=lambda: {group_id: (np.array([[1, 2]], dtype=np.int32), 2)},
+        block_table_spans=lambda: {group_id: np.array([[0, 2]], dtype=np.int32)},
+        request_ids=["cached"],
+        request_pool_indices=[1],
+        num_extends=lambda: 1,
+        input_lengths=[0],
+        extend_prefix_lens=[4],
+    )
+    return executor.execute_forward_op(
+        cached,
+        [],
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=criteria,
+        admission_ids=[1],
+    )

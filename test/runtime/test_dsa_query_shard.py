@@ -35,6 +35,7 @@ import sys
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
+from test.runtime.cache_pool_test_utils import execute_cached_extend
 from test.runtime.dsa_index_k_test_utils import (
     expected_index_k_rows,
     index_k_pool,
@@ -42,7 +43,6 @@ from test.runtime.dsa_index_k_test_utils import (
 )
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 
@@ -1289,90 +1289,34 @@ def test_dsa_draft_refresh_keeps_shard_and_history_until_pure_decode(monkeypatch
 
 def test_cached_round_invalidates_target_and_draft_shards():
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
-    from tokenspeed.runtime.execution.model_executor import ModelExecutor
-    from tokenspeed.runtime.execution.multimodal_runtime import MultimodalRuntime
-    from tokenspeed.runtime.execution.nan_guard import NanGuard
-    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-    from tokenspeed.runtime.execution.types import StopCriteria
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
 
-    executor = ModelExecutor.__new__(ModelExecutor)
-    executor.input_buffers = InputBuffers(3, sum(EXTEND), 0, device="cpu")
-    executor.attn_backend = _backend(0, workspace_rows=11, index_k_format="fp8_scaled")
-    executor.draft_attn_backend = _backend(
-        0, workspace_rows=11, index_k_format="fp8_scaled"
-    )
+    buffers = InputBuffers(3, sum(EXTEND), 0, device="cpu")
+    target = _backend(0, workspace_rows=11, index_k_format="fp8_scaled")
+    draft = _backend(0, workspace_rows=11, index_k_format="fp8_scaled")
     saver = TorchMemorySaverAdapter.create(False, device="cpu")
 
     def prepare(lengths):
-        inputs = executor.input_buffers.prepare_query_shard(
+        inputs = buffers.prepare_query_shard(
             memory_saver_adapter=saver,
             total_tokens=sum(lengths),
             input_lengths=lengths,
             size=WORLD,
             rank=0,
         )
-        for backend in (executor.attn_backend, executor.draft_attn_backend):
+        for backend in (target, draft):
             _init(backend, inputs, lengths=lengths)
             assert backend.require_query_shard_inputs() is inputs
         return inputs
 
     previous = prepare(EXTEND)
-    # Exercise the scheduled forward's zero-token branch. The slot, both DSA
-    # leaves and output tensors are real; cache I/O and sampling are idle.
-    executor.device = "cpu"
-    executor.device_module = torch.cpu
-    executor.default_stream = torch.cpu.current_stream()
-    executor.execution_stream = torch.cpu.Stream()
-    executor.log_step = 0
-    executor.forward_step = SimpleNamespace(draft_overlap=None)
-    executor.config = SimpleNamespace(overlap_schedule_depth=0, spec_algo=None)
-    executor.memory_saver_adapter = saver
-    executor._cache_runtime_contract = SimpleNamespace(
-        group_specs=(SimpleNamespace(group_id="dsa", attn_kind="dsa"),),
-        virtual_block_counts={"dsa": 4},
-    )
-    executor._validate_page_ids = False
-    executor.drafter = executor.tree_spec = None
-    executor.request_ends = torch.zeros(1, dtype=torch.bool)
-    executor.nan_guard = NanGuard(1, "cpu")
-    executor.runtime_states = RuntimeStates(3, 128, 128, 1, device="cpu")
-    criteria = [StopCriteria(stop_token_ids=(), token_limit=16)]
-    executor.runtime_states.bind_stop_criteria([1], [1], criteria)
-    executor.mm_runtime = MultimodalRuntime(
-        model_is_mrope=False, input_buffers=executor.input_buffers, device="cpu"
-    )
-    executor.sampling_backend = SimpleNamespace(
-        config=SimpleNamespace(synthetic_acceptance_length=None),
-        get_packed_output_d2h=lambda *args: None,
-    )
-    executor._write_valid_cache_lengths = lambda *args: None
-    executor.input_buffers.fill_input_buffers = lambda **kwargs: None
-    cached = SimpleNamespace(
-        block_table_windows=lambda: {"dsa": (np.array([[1, 2]], dtype=np.int32), 2)},
-        block_table_spans=lambda: {"dsa": np.array([[0, 2]], dtype=np.int32)},
-        request_ids=["cached"],
-        request_pool_indices=[1],
-        num_extends=lambda: 1,
-        input_lengths=[0],
-        extend_prefix_lens=[4],
-    )
-    result = executor.execute_forward_op(
-        cached,
-        [],
-        ngram_inputs=None,
-        request_history_seeds=None,
-        input_logprob_plan=None,
-        sampled_top_k=0,
-        stop_criteria=criteria,
-        admission_ids=[1],
-    )
+    result = execute_cached_extend(buffers, target, draft, group_id="dsa")
     assert result.output_tokens.numel() == 0
     assert result.output_lengths.tolist() == [0]
-    assert executor.input_buffers.query_shard is None
-    for backend in (executor.attn_backend, executor.draft_attn_backend):
+    assert buffers.query_shard is None
+    for backend in (target, draft):
         with pytest.raises(RuntimeError, match="not a sharded DSA extend"):
             backend.require_query_shard_inputs()
     current = prepare((2, 1, 3))

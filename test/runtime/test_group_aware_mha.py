@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import os
 import sys
-from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
+from test.runtime.cache_pool_test_utils import (
+    execute_cached_extend,
+    make_mha_pool_for_groups,
+)
 from types import SimpleNamespace
 
 import pytest
@@ -102,6 +105,15 @@ class TestRouterOverMhaLeavesTest:
         )
         router.init_cuda_graph_state(4)
         return router, leaves
+
+    def test_fully_cached_extend_returns_empty_output(self):
+        from tokenspeed.runtime.execution.input_buffer import InputBuffers
+
+        router, _ = self._router(group_ids=(FULL,))
+        buffers = InputBuffers(1, 1, 0, device="cpu")
+        result = execute_cached_extend(buffers, router, None, group_id=FULL)
+        assert result.output_tokens.numel() == 0
+        assert result.output_lengths.tolist() == [0]
 
     def _refresh(self, router, raw_by_group, seq_lens):
         from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
