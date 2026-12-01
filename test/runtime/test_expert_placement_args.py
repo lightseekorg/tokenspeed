@@ -131,17 +131,23 @@ class TestServerArgsPlacementValidation:
         defaults = ServerArgs(
             model="x", **{**full, "eplb_rebalance_layers_per_chunk": None}
         )
-        assert defaults.eplb_window_size is None and defaults.eplb_balance_draft
+        assert defaults.eplb_window_size is None and defaults.eplb_balance_draft is None
         assert [defaults.effective_eplb_layers_per_chunk(n) for n in (3, 40)] == [3, 8]
         for window in (0, 10001):
             with pytest.raises(ValueError, match="window-size"):
                 ServerArgs(model="x", eplb_window_size=window, **full)
         parser = argparse.ArgumentParser()
         ServerArgs.add_cli_args(parser)
-        opts = parser.parse_args(
-            ["--model", "x", "--eplb-window-size", "2", "--no-eplb-balance-draft"]
-        )
-        assert opts.eplb_window_size == 2 and not opts.eplb_balance_draft
+        opts = parser.parse_args(["--model", "x", "--eplb-window-size", "2"])
+        assert opts.eplb_window_size == 2 and opts.eplb_balance_draft is None
+        for flag, balance in (
+            ("--eplb-balance-draft", True),
+            ("--no-eplb-balance-draft", False),
+        ):
+            opts = parser.parse_args(["--model", "x", flag])
+            assert opts.eplb_balance_draft is balance
+            with pytest.raises(ValueError, match="without --enable-eplb"):
+                ServerArgs.from_cli_args(opts)
         from tokenspeed.runtime.moe.expert_location import build_expert_placement
 
         assert (

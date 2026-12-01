@@ -971,7 +971,8 @@ def build_expert_placement(
             or unsupported. When false, use the target's configured placement.
     """
     if not expert_placement_requested(server_args) or (
-        draft and (not server_args.enable_eplb or not server_args.eplb_balance_draft)
+        draft
+        and (not server_args.enable_eplb or server_args.eplb_balance_draft is False)
     ):
         return None
     # Deferred: the model base imports the MoE layers, whose router imports
@@ -980,8 +981,14 @@ def build_expert_placement(
 
     model_class, architecture = get_model_architecture(model_config)
     is_causal_lm = issubclass(model_class, BaseCausalLM)
-    if draft and not (is_causal_lm and model_class.supports_draft_eplb):
-        return None
+    if draft:
+        if not (is_causal_lm and model_class.supports_draft_eplb):
+            return None
+        if server_args.eplb_balance_draft is None:
+            raise ValueError(
+                f"{architecture} supports draft EPLB. With --enable-eplb, pass "
+                "--eplb-balance-draft or --no-eplb-balance-draft explicitly."
+            )
     # A model class outside BaseCausalLM (Kimi-K3's multimodal wrapper) opts
     # in by declaring the flag on itself.
     opted_in = (

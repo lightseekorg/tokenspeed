@@ -1100,9 +1100,10 @@ rank-identical — and decides when a rebalance's steps are due; the round
 queues them for the gate. EP rank 0 derives the placement on a solver thread
 of its own, off the round; the other ranks take the broadcast. Nothing in
 the round knows a rebalance exists beyond the one call that notes the
-round's forward. An eligible draft contributes separate rows and receives its own
-apply chunks. Manual triggers require resident weights on all ranks, and a forward
-reload preserves each model's sample across warmup and rollback.
+round's forward. With `--eplb-balance-draft`, an eligible draft contributes
+separate rows and receives its own apply chunks. Manual triggers require resident
+weights on all ranks, and a forward reload preserves each model's sample across
+warmup and rollback.
 
 **Cache-op acknowledgments** (`cache_ops`). The scheduler is mirrored on
 every rank of the replica, so an acknowledgment may only advance once every

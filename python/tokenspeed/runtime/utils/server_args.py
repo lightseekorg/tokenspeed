@@ -675,7 +675,7 @@ class ServerArgs:
     eplb_rebalance_num_iterations: int | None = None
     eplb_rebalance_layers_per_chunk: int | None = None
     eplb_window_size: int | None = None
-    eplb_balance_draft: bool = True
+    eplb_balance_draft: bool | None = None
 
     # Dense GEMM selection is independent of routed-expert kernels.
     dense_gemm_backend: str = "auto"
@@ -3574,7 +3574,7 @@ class ServerArgs:
             self.eplb_rebalance_num_iterations is not None
             or self.eplb_rebalance_layers_per_chunk is not None
             or self.eplb_window_size is not None
-            or not self.eplb_balance_draft
+            or self.eplb_balance_draft is not None
         ):
             raise ValueError(
                 "Online EPLB options have no effect without --enable-eplb."
@@ -4863,7 +4863,8 @@ class ServerArgs:
             "--eplb-balance-draft",
             action=argparse.BooleanOptionalAction,
             default=ServerArgs.eplb_balance_draft,
-            help="Include a draft model that supports its own online expert placement.",
+            help="Choose whether to rebalance the draft. Required with --enable-eplb "
+            "when the draft supports online expert placement.",
         )
         parser.add_argument(
             "--enable-fp8-attn-proj",

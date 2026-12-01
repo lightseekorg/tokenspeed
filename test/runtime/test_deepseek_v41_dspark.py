@@ -76,6 +76,7 @@ from tokenspeed.runtime.models.deepseek_v41_dspark import (
     _WindowSelection,
     _write_window_rows,
 )
+from tokenspeed.runtime.moe.expert_location import build_expert_placement
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.hf_transformers_utils import get_config
 from tokenspeed.runtime.utils.server_args import ServerArgs, prepare_server_args
@@ -1121,11 +1122,9 @@ def _assert_drafter_run_writes_rows_and_drafts(adapter, windows, pool):
     assert windows[:, dropped // 64, dropped % 64].count_nonzero() == 0
 
 
-@pytest.mark.parametrize("checkpoint_source", ["temporary", "reference"])
-def test_checkpoint_model_config_and_no_draft_paged_attention(
-    monkeypatch, tmp_path, checkpoint_source
-):
-    if checkpoint_source == "reference":
+@pytest.fixture(params=["temporary", "reference"])
+def dspark_checkpoint_dir(request, tmp_path):
+    if request.param == "reference":
         root = os.environ.get("DEEPSEEK_V41_REFERENCE_DIR")
         if root is None:
             pytest.skip("set DEEPSEEK_V41_REFERENCE_DIR for JSON-only integration")
@@ -1159,6 +1158,43 @@ def test_checkpoint_model_config_and_no_draft_paged_attention(
             encoding="utf-8",
         )
 
+    return root
+
+
+def test_online_eplb_draft_choice(dspark_checkpoint_dir):
+    args = ServerArgs(
+        model=dspark_checkpoint_dir,
+        device="cpu",
+        data_parallel_size=2,
+        ep_size=2,
+        speculative_algorithm="DSPARK",
+        enable_eplb=True,
+        ep_dispatch_algorithm="static",
+        expert_distribution_recorder_mode="stat",
+        eplb_rebalance_num_iterations=10,
+    )
+    args.mapping.rank = 0
+    target = ModelConfig(args.model, model_override_args="{}", server_args=args)
+    draft = ModelConfig(
+        args.model, model_override_args="{}", server_args=args, is_draft_worker=True
+    )
+    assert build_expert_placement(args, target, draft=False) is not None
+    # The target architecture only supports EPLB in the target role.
+    assert build_expert_placement(args, target, draft=True) is None
+    with pytest.raises(
+        ValueError, match="--eplb-balance-draft or --no-eplb-balance-draft"
+    ):
+        build_expert_placement(args, draft, draft=True)
+    args.eplb_balance_draft = False
+    assert build_expert_placement(args, draft, draft=True) is None
+    args.eplb_balance_draft = True
+    placement = build_expert_placement(args, draft, draft=True)
+    assert placement.num_logical_experts == draft.hf_text_config.dspark_n_routed_experts
+
+
+def test_checkpoint_model_config_and_no_draft_paged_attention(
+    monkeypatch, dspark_checkpoint_dir
+):
     class ConfigArgs(SimpleNamespace):
         validate_tp_batch_invariant_weights = (
             ServerArgs.validate_tp_batch_invariant_weights
@@ -1186,7 +1222,7 @@ def test_checkpoint_model_config_and_no_draft_paged_attention(
     )
     configs = [
         ModelConfig(
-            model_path=root,
+            model_path=dspark_checkpoint_dir,
             trust_remote_code=False,
             revision=None,
             context_length=512,
