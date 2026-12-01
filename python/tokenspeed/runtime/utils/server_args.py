@@ -5135,14 +5135,15 @@ class ServerArgs:
         parser.add_argument(
             "--kda-backend",
             type=str,
-            choices=["auto", "fla", "flashkda", "cutedsl_kda", "cudnn"],
+            choices=["auto", "triton", "flashkda", "cutedsl_kda", "cudnn"],
             default=ServerArgs.kda_backend,
             help="KDA (Kimi Delta Attention) prefill kernel policy. On AMD, "
             "this setting is ignored and compatible kernels are selected using "
             "registry priority. On NVIDIA, 'auto' selects the fastest available "
             "backend "
-            "(cutedsl_kda > flashkda > fla). Named backends are NVIDIA-specific: "
-            "'fla' uses the portable FLA scan, 'flashkda' uses the optional "
+            "(cutedsl_kda > flashkda > triton). Named backends are NVIDIA-specific: "
+            "'triton' uses the portable Triton scan from flash-linear-attention "
+            "(fla), 'flashkda' uses the optional "
             "FlashKDA library (source build, SM90+), and 'cutedsl_kda' uses the "
             "FlashInfer CuTe DSL KDA prefill kernel on SM100/SM103/SM107. 'cudnn' uses FlashInfer's "
             "cuDNN KDA prefill engine on SM100/SM103. Decode is unaffected.",

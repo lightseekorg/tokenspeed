@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from tokenspeed_kernel.ops.attention.gdn import GdnStateCheckpoints
+from tokenspeed_kernel.ops.attention.kda import KdaPrefillConv
 from tokenspeed_kernel.ops.attention.mamba2 import (
     Mamba2ChunkMetadata,
     build_mamba2_chunk_metadata,
@@ -193,6 +194,7 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
         qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
         state_checkpoints: GdnStateCheckpoints | None = None,
+        conv: KdaPrefillConv | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Chunked SSD scan from the gathered states; see the base seam.
 
@@ -205,6 +207,10 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
             )
         if not qk_l2norm:
             raise ValueError("Mamba2 has no q/k L2 norm for a convolution to take over")
+        if conv is not None:
+            raise NotImplementedError(
+                f"{type(self).__name__} applies no prefill convolution"
+            )
         del seq_len, num_real_tokens
         D = _require_mamba2_inputs(
             D, b, g_raw, f_a_out, f_b_weight, beta_raw, lower_bound
