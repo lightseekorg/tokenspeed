@@ -279,9 +279,13 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # it before its first forward. A verify round applies it only within
         # [0, capacity - window]; past that its prepare folds the records.
         self._replay_length: torch.Tensor | None = None
-        # INT64 [max_bs]: left-aligned execution slots (records) and request rows (stop flags).
-        self._record_slots: torch.Tensor | None = None
-        self._commit_request_slots: torch.Tensor | None = None
+        # INT64 [max_bs] each: the verify round's decode rows, left-aligned so a
+        # captured graph reads them at fixed addresses. _decode_execution_slots
+        # copies their rows of _execution_slots (the records' index);
+        # _decode_request_slots copies their req_pool_indices (the stop flags'
+        # index), which may be a temporary.
+        self._decode_execution_slots: torch.Tensor | None = None
+        self._decode_request_slots: torch.Tensor | None = None
         # The recurrent state dtype every layer shares (validate_cache_pool).
         self._retained_state_dtype: torch.dtype | None = None
         self._retained_histories: dict[tuple[int, int], KdaRetainedHistory] = {}
@@ -420,7 +424,9 @@ class KdaAttnBackend(CapacityPrefillBackend):
         history = self._retained_histories.get(key)
         if history is None or history.live_state_indices is not live_indices:
             history = self._history_for_rows(
-                layer_id, live_indices, self._record_slots[: live_indices.numel()]
+                layer_id,
+                live_indices,
+                self._decode_execution_slots[: live_indices.numel()],
             )
             self._retained_histories[key] = history
         return history
@@ -610,10 +616,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
             self._replay_length = torch.zeros(
                 (self._record_slot_count, 1), dtype=torch.int32, device=self.device
             )
-            self._record_slots = torch.zeros(
+            self._decode_execution_slots = torch.zeros(
                 self.max_bs, dtype=torch.int64, device=self.device
             )
-            self._commit_request_slots = torch.zeros(
+            self._decode_request_slots = torch.zeros(
                 self.max_bs, dtype=torch.int64, device=self.device
             )
             if self._verify_split_producers and first_conv.is_cuda:
@@ -694,7 +700,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                     padding,
                     padding,
                     torch.zeros(2, dtype=torch.int32, device=self.device),
-                    self._record_slots[:1],
+                    self._decode_execution_slots[:1],
                 )
 
         self._replay_workspace_ready = True
@@ -765,8 +771,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         draft_token_num: int,
         req_pool_indices: torch.Tensor,
     ) -> None:
-        # Copy request rows for commit stop-flag lookup (req_pool_indices may be temporary).
-        self._commit_request_slots[:bs].copy_(req_pool_indices[:bs])
+        self._decode_request_slots[:bs].copy_(req_pool_indices[:bs])
         if self._replay_record_metadata is not None and seq_lens.is_cuda:
             from tokenspeed_kernel.ops.attention.kda.vllm_recoverssm import (
                 prepare_recoverssm_metadata,
@@ -814,7 +819,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # decode rows. Each reaches its verify only after this point.
         if self._verify_commit_ctx is not None:
             # Left-align decode rows' execution slots so verify/commit index from 0.
-            self._record_slots[:bs].copy_(
+            self._decode_execution_slots[:bs].copy_(
                 self._execution_slots[num_extends : num_extends + bs]
             )
             self._prepare_retained_history(bs, actual_bs)
@@ -840,7 +845,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             self.state_in_tables[bs - 1][:, :actual_bs],
             self.state_out_tables[bs - 1][:, :actual_bs],
             self.forward_metadata.query_start_loc[: actual_bs + 1],
-            self._record_slots[:actual_bs],
+            self._decode_execution_slots[:actual_bs],
         )
 
     def _prepare_retained_rows(
@@ -940,8 +945,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 self._replay_commit_steps,
                 self._replay_record_metadata,
                 self._replay_record_stamps,
-                self._record_slots,
-                self._commit_request_slots,
+                self._decode_execution_slots,
+                self._decode_request_slots,
             )
             if tensor is not None
         )
@@ -1138,7 +1143,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             write_indices=write_stack,
             accepted_length=steps,
             query_start_loc=metadata.query_start_loc[: bs + 1],
-            record_slots=self._record_slots[:bs],
+            record_slots=self._decode_execution_slots[:bs],
             record_slot_count=self._record_slot_count,
             record_metadata=self._replay_record_metadata[:bs],
             record_stamps=self._replay_record_stamps,
@@ -1146,7 +1151,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             retained_key=key,
             retained_decay=decay,
             replay_length=self._replay_length,
-            request_slots=self._commit_request_slots[:bs],
+            request_slots=self._decode_request_slots[:bs],
             request_stopped=self._request_stopped,
             request_ends=self._request_ends[first_row : first_row + bs],
             draft_token_num=draft_token_num,

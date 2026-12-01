@@ -2018,7 +2018,8 @@ def test_retained_workspace_matches_recipe_and_rebind_invalidates_history():
     assert old_history.length.numel() == harness.config.max_bs + 2
     assert old_history.length.untyped_storage().data_ptr() != arena_storage
     assert (
-        old_history.record_slots.data_ptr() == harness.backend._record_slots.data_ptr()
+        old_history.record_slots.data_ptr()
+        == harness.backend._decode_execution_slots.data_ptr()
     )
     for records in (old_history.correction, old_history.key, old_history.decay):
         assert records.untyped_storage().data_ptr() != arena_storage
