@@ -204,3 +204,86 @@ fn replacing_cache_sender_preserves_the_advertised_epd_receiver() {
         .unwrap();
     assert_eq!(embedding_pool, embedding);
 }
+
+#[test]
+fn deregistration_failure_emits_ranked_errors_and_keeps_the_registration_live() {
+    use std::{io::Read, os::unix::net::UnixStream};
+
+    // Both protocols use the CPU native fixture; this tests error routing,
+    // not the hardware's deregistration or DMA-fencing guarantees.
+    for protocol in ["rdma", "ascend_direct"] {
+        for stage in ["memory_release", "revocation"] {
+            let library = NativeLibrary::new();
+            let source = vec![7; 32];
+            let destination = vec![0; 32];
+            let sender = transport(&library, &source);
+            let (incoming, _messages) = std::sync::mpsc::channel();
+            let receiver = Transport::start(
+                &PeerConfig {
+                    library: library.path().to_owned(),
+                    local_ip: "127.0.0.1".to_owned(),
+                    protocol: protocol.to_owned(),
+                    ib_device: String::new(),
+                    regions: vec![(destination.as_ptr() as usize, destination.len())],
+                    engine_rank: 3,
+                    metrics: Some(library.retirement_metrics()),
+                },
+                incoming,
+            )
+            .unwrap();
+            receiver.release_regions().unwrap();
+            assert!(library.retirement_samples().is_empty());
+            receiver.restore_regions(false).unwrap();
+            let session = receiver.session_id();
+            let (writer, mut reader) = UnixStream::pair().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.try_clone().unwrap())
+                .finish();
+            library.fail_unregistrations();
+            tracing::subscriber::with_default(subscriber, || {
+                let result = if stage == "memory_release" {
+                    receiver.release_regions()
+                } else {
+                    let replaced = receiver.install_engine(receiver.fresh_engine().unwrap());
+                    let result = receiver.deregister(&replaced);
+                    // Hold the old engine through the write proving its keys
+                    // still work after failed deregistration.
+                    sender
+                        .write(&session, &spans(&source, &destination))
+                        .unwrap();
+                    result
+                };
+                assert!(result.unwrap_err().contains("memory must remain allocated"));
+            });
+            if stage == "memory_release" {
+                sender
+                    .write(&session, &spans(&source, &destination))
+                    .unwrap();
+            }
+            assert_eq!(source, destination);
+            let samples = library.retirement_samples();
+            assert_eq!(
+                samples,
+                vec![serde_json::json!({
+                    "value": 1.0, "labels": {"model_name": "model", "app_key": "app", "protocol": protocol, "stage": stage, "rank": "3"}
+                })]
+            );
+            let mut log = String::new();
+            reader.read_to_string(&mut log).unwrap();
+            assert!(
+                log.contains("ERROR") && log.contains("event=ts_transfer_deregistration_failed"),
+                "{log}"
+            );
+            assert!(
+                log.contains("rank=3") && log.contains(protocol) && log.contains(stage),
+                "{log}"
+            );
+            assert!(
+                log.contains("failed_regions=1") && log.contains("memory must remain allocated"),
+                "{log}"
+            );
+        }
+    }
+}

@@ -57,6 +57,8 @@ struct CheckpointConfig {
     CheckpointRetentionHints retention;
 };
 
+enum class PrefillSchedulingPolicyKind : std::uint8_t { kFifo, kShortPrefillFirst };
+
 struct SchedulerConfig {
     CheckpointConfig ResolveCheckpoints() const;
     std::int32_t prefix_granularity{};
@@ -189,6 +191,9 @@ struct SchedulerConfig {
     // cap and the next round decodes (docs/design/scheduler.md §3.3). 0
     // always owes them.
     std::int32_t prefill_interval_min_decoding{0};
+    // Explicit selector. Omission preserves the legacy boolean below.
+    std::optional<PrefillSchedulingPolicyKind> prefill_scheduling_policy;
+    // Legacy selector, used only when prefill_scheduling_policy is absent.
     // P and fused roles: rank new local prefills by work after Device/Host
     // prefix reuse, keeping resident chunks first. Off preserves submission order.
     // See docs/design/scheduler.md section 1.1.

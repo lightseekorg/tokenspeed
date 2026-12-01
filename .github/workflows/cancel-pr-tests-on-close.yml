@@ -31,6 +31,8 @@ jobs:
             group: gb200-slurm-per-commit
           - name: NVIDIA GB300 Tests
             group: gb300-slurm-per-commit
+          - name: NVIDIA Kernel Library Tests
+            group: nvidia-gpu-library-tests
           - name: PR Review
             group: claude-review
     concurrency:

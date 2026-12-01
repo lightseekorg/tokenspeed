@@ -24,6 +24,7 @@ batched commit."""
 import pytest
 import torch
 from kda_retained_reference import prepare_history
+from tokenspeed_kernel.numerics.torch.attention.kda import kda_delta_rule_steps
 from tokenspeed_kernel.ops.attention import kda
 from tokenspeed_kernel.ops.metadata import REQUEST_ENDED, REQUEST_ENDED_INCOMPLETE
 from tokenspeed_kernel.platform import current_platform
@@ -67,7 +68,7 @@ def _reference_tokens(running, taps, raw, weights, gate, beta, begin, end):
     Two heads of dim 128, gate bound -5. Returns the per-token outputs,
     corrections, keys and decays as [tokens, heads, dim] and the final state.
     """
-    outputs, corrections, keys, decays = [], [], [], []
+    qs, keys, values, decays, betas = [], [], [], [], []
     for token in range(begin, end):
         window_taps = torch.cat([taps, raw[token, :, None].float()], dim=-1)
         convolved = (
@@ -77,20 +78,16 @@ def _reference_tokens(running, taps, raw, weights, gate, beta, begin, end):
         )
         taps = window_taps[:, 1:]
         q, key, value = (x.reshape(2, 128) for x in convolved.chunk(3))
-        q = q / torch.sqrt(q.square().sum(-1, keepdim=True) + 1e-6) / (128**0.5)
-        key = key / torch.sqrt(key.square().sum(-1, keepdim=True) + 1e-6)
-        decay = (-5.0 * torch.sigmoid(gate[token].float().view(2, 128))).exp()
-        running = running * decay[:, None, :]
-        correction = (value - (running * key[:, None, :]).sum(-1)) * torch.sigmoid(
-            beta[token].float()
-        )[:, None]
-        running = running + correction[:, :, None] * key[:, None, :]
-        outputs.append((running * q[:, None, :]).sum(-1))
-        corrections.append(correction)
-        keys.append(key)
-        decays.append(decay)
-    stacked = [torch.stack(x) for x in (outputs, corrections, keys, decays)]
-    return (*stacked, running)
+        qs.append(q / torch.sqrt(q.square().sum(-1, keepdim=True) + 1e-6) / (128**0.5))
+        keys.append(key / torch.sqrt(key.square().sum(-1, keepdim=True) + 1e-6))
+        values.append(value)
+        decays.append((-5.0 * torch.sigmoid(gate[token].float().view(2, 128))).exp())
+        betas.append(torch.sigmoid(beta[token].float()))
+    keys, decays = torch.stack(keys), torch.stack(decays)
+    outputs, states, corrections = kda_delta_rule_steps(
+        torch.stack(qs), keys, torch.stack(values), decays, torch.stack(betas), running
+    )
+    return outputs, corrections, keys, decays, states[-1]
 
 
 @pytest.mark.parametrize("layout", ["v_major", "k_major"])

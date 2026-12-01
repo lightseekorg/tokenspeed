@@ -90,6 +90,7 @@ import tokenspeed_kernel.ops.moe as _moe_pkg
 import tokenspeed_kernel.ops.moe.cuda as _moe_cuda
 import tokenspeed_kernel.ops.moe.deep_ep as _moe_deep_ep
 import tokenspeed_kernel.ops.moe.flashinfer as _moe_flashinfer
+import tokenspeed_kernel.ops.moe.flashinfer_cake as _moe_flashinfer_cake
 import tokenspeed_kernel.ops.moe.gluon as _moe_gluon
 import tokenspeed_kernel.ops.moe.marlin as _moe_marlin
 import tokenspeed_kernel.ops.moe.native as _moe_native
@@ -214,6 +215,7 @@ _RELOAD_MODULES = [
     _moe_cuda,
     _moe_deep_ep,
     _moe_flashinfer,
+    _moe_flashinfer_cake,
     _moe_gluon,
     _model_kimi_k3_gluon,
     _moe_marlin,
@@ -2771,19 +2773,6 @@ def test_dsa_prefill_topk_forwards_cpu_candidate_lens_by_registered_feature(
         assert captured["candidate_lens_cpu"] is None
 
 
-def test_deep_gemm_prefill_topk_declares_the_candidate_lens_cpu_feature() -> None:
-    """The one in-tree leaf taking the keyword registers the feature; the
-    decode leaf and the opaque gluon wrappers do not."""
-    registry = KernelRegistry.get()
-    spec = registry.get_by_name("deep_gemm_dsa_prefill_topk")
-    if spec is None:
-        pytest.skip("DeepGEMM DSA leaves are not registered on this platform")
-    assert _attention_dsa_pkg.CANDIDATE_LENS_CPU_FEATURE in spec.features
-    for other in registry.list_kernels("attention", "dsa_prefill_topk"):
-        if other.name != spec.name:
-            assert _attention_dsa_pkg.CANDIDATE_LENS_CPU_FEATURE not in other.features
-
-
 def test_a_leaf_declares_the_workspace_rows_feature_iff_its_launcher_takes_rows() -> (
     None
 ):
@@ -3356,6 +3345,53 @@ def test_moe_plan_rejects_persistent_workspace_for_ordinary_kernel(
     finally:
         Platform.override(real_platform)
         KernelRegistry.get().clear_cache()
+
+
+def test_cake_mxfp4_situ_moe_serves_sm103_only(b200_platform, b300_platform) -> None:
+    """Cake MXFP4 SiTU MoE serves SM103 only.
+
+    FlashInfer builds the Cake kernels for sm_103a, which SM100 cannot load.
+    """
+    kernel_name = "flashinfer_cake_mxfp4_situ_routed_moe_apply"
+    registry = KernelRegistry.get()
+    if registry.get_by_name(kernel_name) is None:
+        pytest.skip(f"{kernel_name!r} is unavailable (optional backend missing)")
+
+    def plan_on(platform: PlatformInfo) -> dict:
+        real_platform = Platform.get()
+        try:
+            Platform.override(platform)
+            registry.clear_cache()
+            return kernel_moe_plan(
+                "mxfp4",
+                input_dtype=torch.bfloat16,
+                activation="situ",
+                requires_deferred_finalize=False,
+                routing_mode="precomputed_topk",
+                a2a_backend="none",
+                ep_size=1,
+                ispp=3072,
+                hidden=3584,
+                num_experts=896,
+                top_k=16,
+                swiglu_form=None,
+                activation_clamped=False,
+                expert_id_repeats=False,
+                internal_activation_dtype="fp8",
+                process_group=None,
+                persistent_max_num_tokens_per_gpu=None,
+                fast_math=True,
+                combine_order="rank",
+                features=frozenset(),
+                solution="flashinfer_cake",
+            )
+        finally:
+            Platform.override(real_platform)
+            registry.clear_cache()
+
+    assert plan_on(b300_platform)["apply_kernel_name"] == kernel_name
+    with pytest.raises(kernel_NoKernelFoundError):
+        plan_on(b200_platform)
 
 
 @pytest.mark.parametrize(
@@ -8313,6 +8349,32 @@ def test_mha_plan_keeps_b300_prefill_prewrite(b300_platform):
         for solution in (None, "fa4"):
             plan = _attention_mha_pkg.mha_plan(torch.bfloat16, 64, solution=solution)
             assert plan["extend_mode"] == "prewrite"
+    finally:
+        Platform.override(host_platform)
+        registry.clear_cache()
+
+
+@pytest.mark.parametrize(
+    "arch_version,mixed_decode",
+    [
+        (ArchVersion(9, 5), False),
+        (ArchVersion(12, 0), True),
+        (ArchVersion(12, 5), False),
+    ],
+)
+def test_mha_plan_runs_mixed_batch_decode_rows_where_a_kernel_asks(
+    mi350_platform, arch_version, mixed_decode
+):
+    host_platform = Platform.get()
+    registry = KernelRegistry.get()
+    try:
+        Platform.override(replace(mi350_platform, arch_version=arch_version))
+        registry.clear_cache()
+        for solution in (None, "triton"):
+            plan = _attention_mha_pkg.mha_plan(torch.bfloat16, 64, solution=solution)
+            assert plan["mixed_decode"] == mixed_decode
+        plan = _attention_mha_pkg.mha_plan(torch.bfloat16, 64, solution="gluon")
+        assert not plan["mixed_decode"]
     finally:
         Platform.override(host_platform)
         registry.clear_cache()

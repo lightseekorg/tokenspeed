@@ -82,6 +82,9 @@ C1_BASE = 96
 # The routed and shared experts' formats a plan supports: MXFP4 weights and
 # activations (moe.py) or BF16 (moe_bf16.py).
 EXPERTS = ("mxfp4", "bf16")
+# The KV cache dtypes the QSA layer reads and writes: BF16, or FP8 E4M3 at
+# unit scale (the regular QSA path's FP8 cache, which takes no KV scales).
+KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
 # Past 2 rows, a Gated DeltaNet layer's CTAs 0 .. WARM_TASKS - 1 warm the
 # next launch's late first-projection weights (warm.py) before C1. They are
 # idle from B1's end to the MoE once M1 starts after them.
@@ -192,6 +195,7 @@ def qsa_plan(final: bool, rows: int, chain: int, experts: str, prefix: bool) -> 
     attention = qsa.stages(
         {"q1": 28, "q2": 200, "q3": 0, "q4": 20, "q4f": 255, "q5": 68, "q6": 0},
         rows,
+        chain,
         "a_",
     )
     mixer = hc.stages("a_", {"a1": 0, "a2": 176}, rows, (), False)
@@ -494,10 +498,21 @@ def _attention_stages(mb, cache, PLAN: gl.constexpr):
     """Q3-Q6, one row per task, on the operands of that row."""
     G: gl.constexpr = schedule.grid(PLAN)
     CHAIN: gl.constexpr = schedule.chain(PLAN)
+    # Q3 runs a task per group of up to SCORE_ROWS rows of a request.
+    GROUPS: gl.constexpr = (CHAIN + qsa.SCORE_ROWS - 1) // qsa.SCORE_ROWS
     first, rounds = schedule.stage_rounds(PLAN, "q3")
     for i in range(rounds):
-        row, task, tok = schedule.row_task(PLAN, first + i * G, qsa.SCORE_TASKS)
-        qsa.score_stage(mb.row(row), task, tok, cache.row(row, CHAIN), "q3")
+        group = (first + i * G) // qsa.SCORE_TASKS
+        tok = group % GROUPS * qsa.SCORE_ROWS
+        row = group // GROUPS * CHAIN + tok
+        qsa.score_stage(
+            mb.row(row),
+            (first + i * G) % qsa.SCORE_TASKS,
+            tok,
+            cache.row(row, CHAIN),
+            CHAIN,
+            "q3",
+        )
     task, active = schedule.stage_task(PLAN, "q4")
     if active:
         row, chunk, _ = schedule.row_task(PLAN, task, qsa.SELECT_CHUNKS)
@@ -863,7 +878,7 @@ def launch_gluon_qwen4_exp_delta_layer_gfx950(
         weights.attn_mixer.kernel_args(),
         weights.gdn_args(),
         gdn_state,
-        weights.out_w,
+        weights.out_args(),
         weights.mlp_mixer.kernel_args(),
         weights.moe.kernel_args(),
         None if ple_step is None else weights.ple.kernel_args(),
@@ -922,7 +937,8 @@ def launch_gluon_qwen4_exp_qsa_layer_gfx950(
             ``L - chain + 1 + t`` (TokenSpeed's verify layout).
         full_table, page_size: The requests' KV page tables (int32
             ``[requests, pages]``) and the page size in tokens.
-        k_cache, v_cache: ``[slots, KV_HEADS, HEAD]`` BF16, token rows dense.
+        k_cache, v_cache: ``[slots, KV_HEADS, HEAD]`` BF16 or unit-scale FP8
+            E4M3 (both the same dtype), token rows dense.
         qsa_table, recent_table: The requests' compressed-key (256 tokens a
             page) and recent-ring (64 tokens a page) page tables,
             ``[requests, pages]``.
@@ -932,7 +948,7 @@ def launch_gluon_qwen4_exp_qsa_layer_gfx950(
         staging: None in decode (the index keys go to the recent ring). In a
             verify, the TokenSpeed ``QSAVerifyState`` rows ``(raw keys [>= rows,
             IDX_DIM] of this layer, positions [>= rows, 3] int64, logical
-            positions [>= rows] int64, recent locations [>= rows] int32)``,
+            positions [>= rows] int64, recent locations [>= rows] int64)``,
             which the launch writes instead of the ring (TokenSpeed commits the
             accepted ones).
         draft: None, or in an MTP draft step (``chain`` 1, one row per
@@ -985,7 +1001,7 @@ def launch_gluon_qwen4_exp_qsa_layer_gfx950(
             or token_k.stride(0) != int(qsa.IDX_DIM)
             or staged_positions.stride(0) != 3
             or logical.dtype != torch.int64
-            or recent.dtype != torch.int32
+            or recent.dtype != torch.int64
         ):
             raise ValueError("staging needs dense rows of QSAVerifyState")
     if draft is not None:
@@ -1031,6 +1047,11 @@ def launch_gluon_qwen4_exp_qsa_layer_gfx950(
             raise ValueError(f"{name} pages must be dense, got strides {t.stride()}")
     if k_cache.stride(0) != v_cache.stride(0):
         raise ValueError("k_cache and v_cache must share the slot stride")
+    if k_cache.dtype not in KV_DTYPES or v_cache.dtype != k_cache.dtype:
+        raise ValueError(
+            f"k_cache and v_cache must both be one of {KV_DTYPES}, got "
+            f"{k_cache.dtype} and {v_cache.dtype}"
+        )
     cache = (
         cos_sin,
         positions,
@@ -1068,7 +1089,7 @@ def launch_gluon_qwen4_exp_qsa_layer_gfx950(
         weights.attn_mixer.kernel_args(),
         weights.qsa_args(),
         cache,
-        weights.out_w,
+        weights.out_args(),
         weights.mlp_mixer.kernel_args(),
         weights.moe.kernel_args(),
         weights.final_mixer.kernel_args() if final else None,

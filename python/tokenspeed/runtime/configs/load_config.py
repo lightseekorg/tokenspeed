@@ -33,7 +33,6 @@ class LoadFormat(str, enum.Enum):
     AUTO = "auto"
     PT = "pt"
     SAFETENSORS = "safetensors"
-    INSTANTTENSOR = "instanttensor"
     RUNAI_STREAMER = "runai_streamer"
     NPCACHE = "npcache"
     DUMMY = "dummy"
@@ -53,10 +52,6 @@ class LoadConfig:
             not available.
         "pt" will load the weights in the pytorch bin format.
         "safetensors" will load the weights in the safetensors format.
-        "instanttensor" will load the safetensors weights on NVIDIA GPUs
-            using InstantTensor, which accelerates loading via distributed
-            loading, pipelined prefetching, and direct I/O (with optional
-            GPUDirect Storage support).
         "runai_streamer" will stream safetensors weights from local storage or
             cloud object stores (``gs://``, ``s3://``) using Run:ai Model
             Streamer.
@@ -69,11 +64,12 @@ class LoadConfig:
         checkpoints.
     decryption_key_file: If set, decrypts the output files with a password read
         from this file (after PBKDF2).
-    checkpoint_load_group: Global ranks a distributed loader (InstantTensor)
-        synchronizes with when the model declares no ``checkpoint_load_group``
-        of its own; None means every rank. A model loaded on a subset of the
-        ranks -- a pipeline stage's draft -- must name that subset, or the
-        collective waits for ranks that never load it.
+    checkpoint_load_group: Global ranks loading the same checkpoint when the
+        model declares no ``checkpoint_load_group`` of its own; None means
+        every rank. Safetensors prefetch shares reads among participating
+        local ranks. A pipeline stage's draft must name its stage so reads
+        are not assigned to ranks that never load it. Run:ai distributed
+        streaming rejects rank subsets because it uses the full process group.
     """
 
     load_format: str | LoadFormat = LoadFormat.AUTO

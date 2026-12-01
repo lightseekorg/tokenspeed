@@ -330,11 +330,27 @@ bitwise equivalence with FA2 or a model-level quality acceptance result.
 
 ## Metadata and recent writes
 
+Compressed and recent token write locations are int64, including target verify
+staging and draft writes. Physical page IDs, request IDs and complete-block
+counts remain int32. Write-slot range does not cap cache capacity to int32;
+each cache binding still validates the physical page IDs it produces. QSA
+full-attention selected-slot rows and TMA coordinates remain int32 read
+addresses, so QSA full K/V views retain that reader's token-slot capacity bound.
+Compressed-key Triton readers use int64 offsets; CuTe stream top-k declines
+unsupported cache sizes during selection. Recent-ring readers also use int64
+offsets.
+
 Padded MTP rows with negative logical positions retain them for masking,
 but contribute zero complete blocks to scoring and top-k selection.
 
 Compressed-key RoPE is read only at compression write boundaries. Non-boundary
 draft rows may have valid raw-key tags before their group-start header is staged.
+
+In decode the compression kernel is latency-bound: a chain of dependent loads,
+which overlapped target verify also runs beside the attention projections on the
+other stream. With a fused query, a second program per row normalizes and
+rotates the query, so its loads do not delay the key's dependent loads, and the
+compression-group tags are masked loads that issue together.
 
 Each recent-cache page owns a separate raw-key ring. A later token suppresses
 an earlier writer only when both address the same physical page and ring slot.
@@ -348,6 +364,23 @@ and the exclusive request-id bound. The ordinary unlimited prefill call also
 prepares request-limited variants: pure target verification skips the writer
 when there are no extends. Changed table widths and mixed-prefill request
 counts can then reuse startup binaries.
+
+## Selected-slot expansion
+
+`qwen4_exp_qsa_selected_slots` expands each row's selected blocks, plus the
+in-progress compression group, into full-cache slots. Small row counts use
+256-column programs, which spread each row over several programs. Once that
+grid would take four waves of resident programs on the GPU, one program expands
+a whole row as a block-by-member tile instead: each block id is loaded once and
+a block's slots are stored together, with warps scaled to the tile. Alone on
+the GPU the row programs already win from about two waves, but at decode they
+share the SMs with work on other streams and lose there, so the switch keeps a
+two-fold margin. The switch was measured with 2048-token top-k at ratio 4
+(width 2051), whose threshold sits above the 512 rows of an overlapped verify;
+row tiles wider than that one (2048 block-by-member entries) keep the column
+programs. Each column's arithmetic is the same in both layouts, so the slots
+are identical across the switch. Startup warmup compiles both kernels without
+launching the one it does not use.
 
 ## Materialized Triton scoring
 
@@ -449,9 +482,10 @@ without further compilation after warmup.
 caller-owned BF16 scratch and rewrites the call's selected slots to it, so a
 large prefill call over an FP8 cache can run the direct-slot CuTe kernel's
 BF16 path, one query row at a time (`max_seqlen_q=1`), instead of the FP8
-prefill kernel that selection picks: FlashInfer FA2 by default on NVIDIA,
-where the CuTe kernel is registered for decode only, or the CuTe kernel's FP8
-path under a kernel override. The runtime uses it behind
+prefill kernel that selection picks: `cute_dsl_fp8_qsa_sparse_prefill` on SM107
+with twelve query heads per KV head, FlashInfer FA2 otherwise (the direct-slot
+CuTe kernel is registered for decode only), or the CuTe kernel's FP8 path
+under a kernel override. The runtime uses it behind
 `--enable-qsa-prefill-bf16-scratch`.
 
 Request `r` owns scratch pages `[first_r, first_r + n_r)`, with
@@ -474,6 +508,27 @@ entry and becomes padding or another page of the call, never an address past
 the copied pages. Page, slot and row offsets are 64-bit. Request and slot
 counts and the table and slot-row strides opt out of scalar specialization;
 the page size, slot width and PDL are compile-time.
+
+On SM107 with twelve query heads per KV head over two KV heads,
+`qsa_prefill_reads_fp8_cache` holds and the runtime skips the scratch: its
+large prefill calls run the direct-slot kernel on the FP8 cache through the
+unregistered `cute_dsl_blackwell_qsa_sparse_attention_prefill`
+(`prefill=True`). That prefill tactic keeps three FP8 copies in flight and
+computes the 0-3 token private tail on the otherwise idle MMA warp as a
+separate FP32 partial, which the epilogue merges exactly as the BF16 path
+merges its overlapped tail. The prefix runs the same converted operands
+through the same MMA and softmax order, so the output is bitwise equal to the
+BF16 kernel on the dequantized cache. The tactic needs one query row and one
+KV split per CTA, which the launch heuristics pick for every call of at least
+2048 rows; `prefill=True` raises for a launch without it. With real 16K-row
+selections it saves about 0.25-0.34 ms per layer call against copy, remap and
+BF16 attention at 16K-256K contexts. The scratch's capacity and tokens-per-row
+gates exist only for the copy, so calls beyond them, which the scratch leaves
+to `cute_dsl_fp8_qsa_sparse_prefill`, take this route too. On synthetic 2K-
+and 16K-row calls of that kind the tactic is faster (0.33 vs 0.43 ms and 2.52
+vs 3.10 ms per layer call) and closer to an FP64 reference (max abs error
+0.010-0.011 vs 0.24-0.27), since Q and the probabilities stay BF16 instead of
+FP8. Other GPUs keep the scratch.
 
 The direct-slot CuTe kernel's BF16 gathers zero-fill padded entries, a
 `cp.async` with zero source bytes, instead of reading slot 1, a line every CTA

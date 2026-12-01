@@ -136,32 +136,76 @@ def _is_fp8_per_channel_w8a8_spec(spec: object) -> bool:
     )
 
 
-def _fp8_override_layer_patterns(config: Mapping[str, Any]) -> list[str]:
+def _is_fp8_per_tensor_table_spec(spec: object) -> bool:
+    """Whether a per-layer override is a static per-tensor FP8 E4M3 weight.
+
+    It is the scheme of an embedding table: FP8 rows with one scale for the
+    whole table. A lookup quantizes no activation, so the input spec must be
+    absent or static (exporters record one anyway).
+    """
+    if not isinstance(spec, Mapping):
+        return False
+    weight = spec.get("weight") or {}
+    inputs = spec.get("input_tensors")
+    if not isinstance(weight, Mapping):
+        return False
+    return (
+        str(weight.get("dtype", "")).lower() == "fp8_e4m3"
+        and weight.get("is_dynamic") is False
+        and str(weight.get("qscheme", "")).lower() == "per_tensor"
+        and (
+            inputs is None
+            or (isinstance(inputs, Mapping) and inputs.get("is_dynamic") is False)
+        )
+        and spec.get("output_tensors") is None
+    )
+
+
+def _fp8_override_layer_patterns(
+    config: Mapping[str, Any],
+) -> tuple[list[str], list[str]]:
     """Collect the module globs of the checkpoint's per-layer FP8 overrides.
 
     ``layer_quant_config`` maps module globs (e.g. ``*self_attn*``) to a scheme
-    that replaces the global MXFP4 one for matching modules. Only FP8 W8A8 with
-    per-channel weight scales is supported; any other scheme would otherwise
-    silently load as MXFP4, so it is rejected. The globs are normalized like
-    ignored-layer patterns.
+    that replaces the global MXFP4 one for matching modules. Two FP8 schemes
+    are supported: W8A8 with per-channel weight scales (linear layers) and a
+    static per-tensor FP8 weight (embedding tables, e.g. Qwen4-Exp's PLE
+    n-gram table). Any other scheme would otherwise silently load as MXFP4,
+    so it is rejected. The globs are normalized like ignored-layer patterns.
+
+    Returns:
+        ``(linear_patterns, table_patterns)``: globs of W8A8 linear modules
+        and of per-tensor FP8 embedding tables.
     """
     layer_quant_config = config.get("layer_quant_config") or {}
     if not isinstance(layer_quant_config, Mapping):
         raise ValueError("layer_quant_config must map module globs to schemes")
-    patterns: list[str] = []
+    linear_patterns: list[str] = []
+    table_patterns: list[str] = []
     for glob, spec in layer_quant_config.items():
-        if not _is_fp8_per_channel_w8a8_spec(spec):
+        if _is_fp8_per_channel_w8a8_spec(spec):
+            linear_patterns.append(glob)
+        elif _is_fp8_per_tensor_table_spec(spec):
+            table_patterns.append(glob)
+        else:
             raise ValueError(
                 f"Unsupported per-layer quantization scheme for {glob!r}; only "
                 "static per-channel FP8 E4M3 weights with dynamic per-token FP8 "
-                "activations are supported"
+                "activations (linear layers) and static per-tensor FP8 E4M3 "
+                "weights (embedding tables) are supported"
             )
-        patterns.append(glob)
-    return _normalize_ignored_layer_patterns(patterns)
+    return (
+        _normalize_ignored_layer_patterns(linear_patterns),
+        _normalize_ignored_layer_patterns(table_patterns),
+    )
 
 
 def _iter_ignored_layer_pattern_aliases(raw: str):
     yield raw
+    # Some exporters (AMD Quark) list tensor names; layers match module names.
+    if raw.endswith(".weight"):
+        yield from _iter_ignored_layer_pattern_aliases(raw.removesuffix(".weight"))
+        return
     if raw.startswith("language_model."):
         yield raw.removeprefix("language_model.")
         return
@@ -220,6 +264,7 @@ class Mxfp4Config(QuantizationConfig):
         use_dynamic_mxfp4_activations: bool = False,
         quant_method: str | None = None,
         fp8_layer_patterns: list[str] | None = None,
+        fp8_table_patterns: list[str] | None = None,
     ):
         super().__init__(ignored_layers=ignored_layers)
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
@@ -229,8 +274,10 @@ class Mxfp4Config(QuantizationConfig):
         self.group_size = 32
         # Per-layer FP8 overrides from the checkpoint (e.g. ``*self_attn*``),
         # matched like ignored-layer patterns against runtime and checkpoint
-        # module names.
+        # module names: W8A8 linear modules, and embedding tables stored as
+        # FP8 with one per-tensor scale.
         self.fp8_layer_patterns = fp8_layer_patterns or []
+        self.fp8_table_patterns = fp8_table_patterns or []
         self.fp8_config: W8A8Fp8Config | None = (
             W8A8Fp8Config(is_checkpoint_fp8_serialized=True)
             if self.fp8_layer_patterns
@@ -248,10 +295,10 @@ class Mxfp4Config(QuantizationConfig):
 
         raw_ignored = cls.get_from_keys_or(config, ["ignored_layers", "exclude"], None)
         ignored_layers = _normalize_ignored_layer_patterns(raw_ignored)
-        fp8_layer_patterns = (
+        fp8_layer_patterns, fp8_table_patterns = (
             _fp8_override_layer_patterns(config)
             if _is_amd_quark_mxfp4_checkpoint(config)
-            else []
+            else ([], [])
         )
 
         return cls(
@@ -261,6 +308,12 @@ class Mxfp4Config(QuantizationConfig):
             use_dynamic_mxfp4_activations=use_dynamic_mxfp4_activations,
             quant_method=quant_method,
             fp8_layer_patterns=fp8_layer_patterns,
+            fp8_table_patterns=fp8_table_patterns,
+        )
+
+    def _matches_fp8_table(self, module_name: str) -> bool:
+        return bool(self.fp8_table_patterns) and should_ignore_quant_layer(
+            prefix=module_name, ignored_layers=self.fp8_table_patterns
         )
 
     def fp8_override_route(self, module_name: str) -> str | None:
@@ -269,17 +322,34 @@ class Mxfp4Config(QuantizationConfig):
         Returns ``"w8a8"`` for FP8-resident modules, ``"dequant"`` for weights
         model code consumes raw (dequantized to BF16 at load), or ``None``
         when no FP8 override applies (the module keeps the global scheme).
+
+        Raises:
+            ValueError: ``module_name`` falls under a per-tensor FP8 table
+                override, which only embedding tables support
+                (:meth:`stores_fp8_embedding`).
         """
-        if not self.fp8_layer_patterns or should_ignore_quant_layer(
+        if should_ignore_quant_layer(
             prefix=module_name, ignored_layers=self.ignored_layers
         ):
             return None
-        if not should_ignore_quant_layer(
+        if self._matches_fp8_table(module_name):
+            raise ValueError(
+                f"{module_name} falls under a per-tensor FP8 layer_quant_config "
+                "override, which TokenSpeed supports for embedding tables only"
+            )
+        if not self.fp8_layer_patterns or not should_ignore_quant_layer(
             prefix=module_name, ignored_layers=self.fp8_layer_patterns
         ):
             return None
         leaf = module_name.rsplit(".", 1)[-1]
         return "dequant" if leaf in _FP8_OVERRIDE_DEQUANT_LEAVES else "w8a8"
+
+    def stores_fp8_embedding(self, prefix: str) -> bool:
+        """Whether a per-tensor FP8 override covers the embedding table at
+        ``prefix``; its checkpoint holds FP8 rows and one ``weight_scale``."""
+        return not should_ignore_quant_layer(
+            prefix=prefix, ignored_layers=self.ignored_layers
+        ) and self._matches_fp8_table(prefix)
 
     @classmethod
     def override_quantization_method(cls, hf_quant_cfg, user_quant) -> str | None:
@@ -404,6 +474,7 @@ def preprocess_mxfp4_checkpoint_weights(
 
     * FP8 ``"w8a8"`` modules pass their codes through; the per-channel
       ``weight_scale`` ``[N]`` is reshaped to the ``[N, 1]`` parameter layout.
+    * Per-tensor FP8 embedding tables (``stores_fp8_embedding``) pass through.
     * FP8 ``"dequant"`` modules (raw-consumed weights) and the MXFP4 modules
       selected by ``dequantize_mxfp4_module`` pair each weight with its
       ``weight_scale`` and are yielded as one BF16 ``.weight``.
@@ -422,6 +493,10 @@ def preprocess_mxfp4_checkpoint_weights(
             yield name, weight
             continue
         module = name.rsplit(".", 1)[0]
+        if quant_config.stores_fp8_embedding(module):
+            # A per-tensor FP8 table loads as stored: its rows and one scale.
+            yield name, weight
+            continue
         route = quant_config.fp8_override_route(module)
         if route == "w8a8":
             yield name, weight.reshape(-1, 1) if is_scale else weight

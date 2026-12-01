@@ -26,8 +26,11 @@ the rules for writing a stage.
 - `rows` is 1 to `MAX_ROWS` (8). `chain` is 1 for decode and `k + 1` for an
   MTP verify of `k` draft tokens. The rows are request-major.
 - The kernels read and write the regular path's caches in place: the GDN
-  conv and SSM pages, the PLE pages, the paged KV cache, and the QSA indexer
-  caches.
+  conv and SSM pages, the PLE pages, the paged KV cache (BF16, or FP8 E4M3
+  at unit scale as the regular QSA path keeps it: the KV write rounds each
+  value once from FP32, and the attention widens the FP8 values to BF16
+  exactly, as the regular sparse kernel does), and the QSA indexer caches
+  (BF16 either way).
 - A verify writes TokenSpeed's verify buffers and no state page: the GDN and
   PLE verify scratch rows, the ReplaySSM payload, and `QSAVerifyState`.
   TokenSpeed's post-verify commit then writes the accepted state.
@@ -52,7 +55,9 @@ monokernel classes `Qwen4ExpMonokernelLinearDecoderLayer` and
 `Qwen4ExpMonokernelAttentionDecoderLayer`.
 
 - A layer can be packed when it has a sparse MoE with a shared expert, and
-  no attention TP or expert parallelism. A PLE layer also needs its n-gram table
+  no attention TP or expert parallelism. Its attention or GDN projections are
+  BF16, or per-channel FP8 (`W8A8Fp8LinearMethod`, the AttnFP8-PLEFP8
+  checkpoint), and a PLE `kv_proj` is BF16. A PLE layer also needs its n-gram table
   on the device, unsharded: BF16, or FP8 E4M3 with its scalar scale
   (`ple_embed_dtype` `float8_e4m3fn` without `ple_offload_embedding`), which
   `p1` dequantizes as TokenSpeed's device lookup does,
@@ -88,11 +93,11 @@ once.
 | `b1` | `gdn.py` | 256 | 0 | 64 rows of `in_proj_qkvzba`. Tasks 0 to 159 also run the causal conv. Tasks 160 to 255 also compute one `in_proj_b` / `in_proj_a` logit each. |
 | `b3` | `gdn.py` | 48 per request | 28 | The gated delta rule of one value head, then the gated RMS norm, for each token of the request in order. Publishes the result as BF16. Past 5 requests, the tasks run in rounds. |
 | `q1` | `qsa.py` | 218 | 28 | 64 rows of `qkv_proj` or `index_qk_proj`. |
-| `q2` | `qsa.py` | 31 per row | 200 | Q and K norm and MRoPE, the KV cache write, the index q heads, and the index key with its block compression. |
-| `q3` | `qsa.py` | 255 per row | 0 | Block scores `sum_h relu(q_h . k_b)`. Only when there are more complete blocks than `TOPK_BLOCKS`. |
+| `q2` | `qsa.py` | 31 per row | 200 | Q and K norm and MRoPE, the KV cache write (rounded once to the cache dtype), the index q heads, and the index key with its block compression. |
+| `q3` | `qsa.py` | 255 per group of up to 4 rows of a request | 0 | Block scores `sum_h relu(q_h . k_b)` of a run of blocks for every row of the group: the rows' 16 index heads are the rows of one MFMA, which reads each compressed-key tile once for them; the next tile loads while the task scores one. Only when there are more complete blocks than `TOPK_BLOCKS`. |
 | `q4` | `qsa.py` | 8 per row | 20 | The top `TOPK_BLOCKS` blocks of one chunk of `SELECT_CHUNK` blocks: four 8-bit radix passes in LDS. |
 | `q4f` | `qsa.py` | 1 per row | 255 | The top blocks of the chunks' candidates, when there is more than one chunk. |
-| `q5` | `qsa.py` | 64 per row | 68 | Attention of one KV head over one of 32 splits of 128 tokens. Publishes `acc / l` and the base-2 LSE. A split past the attended tokens does nothing. The tasks are split-major: split `s` of every row comes before split `s + 1`. Past 4 rows, the tasks run in rounds; the later rounds hold the high splits. |
+| `q5` | `qsa.py` | 64 per row | 68 | Attention of one KV head over one of 32 splits of 128 tokens (BF16 MFMAs; an FP8 cache's K / V widen to BF16). Publishes `acc / l` and the base-2 LSE. A split past the attended tokens does nothing. The tasks are split-major: split `s` of every row comes before split `s + 1`. Past 4 rows, the tasks run in rounds; the later rounds hold the high splits. |
 | `q6` | `qsa.py` | 48 per row, up to 2 rows | 0 | The LSE merge of 128 dims of a head over the used splits, then the output gate. Publishes the result as BF16. Past 2 rows, a task also merges the same dims of the further rows. |
 | `w1` | `warm.py` | 28, past 2 rows | 0 | Reads the next layer's late first-projection weights (`layer.late_weights`) into the memory-side cache. |
 | `c1` | `out_proj.py` | 160 | 96 | The output projection of 16 hidden columns, then the gated residual combine of the 4 streams. |
@@ -266,9 +271,14 @@ dataclasses that the stages read (`DeltaLayerWeights`, `QsaLayerWeights`).
   GEMV's tile order (`bf16_tiles`): a wave loads 1 KiB of contiguous weights
   per instruction. The copies add about 6.7 GB per GPU. The regular path
   keeps its row-major weights for prefill.
-- MXFP4 dense projections in TokenSpeed's MFMA linear layout are already in
-  N16 tile order. `pack_dense` uses them in place and builds only the
-  `"k4"` scale dwords.
+- A per-channel FP8 projection (E4M3 rows, an FP32 scale each) is copied
+  into the same value order (512 bytes a load) with its scales. `b1`, `q1`
+  and `c1` widen its values to BF16 exactly before the MFMA and scale each
+  FP32 sum once before the output rounding, the numerics of TokenSpeed's
+  FP8-weight decode GEMV (`gluon_gemv_a16w8_gfx950`).
+- The shared expert's MXFP4 projections in TokenSpeed's MFMA linear layout
+  are already in N16 tile order. `pack_moe` uses them in place and builds
+  only their `"n32"` scale cells.
 - The routed MXFP4 experts are TokenSpeed's N16 MoE banks, read in place
   with their `"n32"` scales. BF16 experts (`pack_moe_bf16`) are read in
   place, row-major.
@@ -306,3 +316,10 @@ Tests are in `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/`:
 
 Each stage test runs a slice of the real plan (`Plan.only`) and compares it
 with a torch reference of TokenSpeed's math.
+
+## Benchmark
+
+`tokenspeed-kernel/benchmarks/amd/gfx950/qwen4_exp/monokernel/layer_bench.py`
+times one layer launch on one GPU (random weights of the real shapes, the
+caches of requests at given context lengths, decode, verify or MTP draft
+rows, cold or warm caches) and prints the stage timeline with `--trace`.

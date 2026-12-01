@@ -63,6 +63,7 @@ from tokenspeed_kernel.ops.conv import (
     PREFILL_QKV_CHANNEL_MULTIPLE,
     causal_conv1d_fn,
     causal_conv1d_qkv_fn,
+    causal_conv1d_qkv_l2norm_supported,
     causal_conv1d_update,
 )
 from tokenspeed_kernel.ops.kvcache.triton import (
@@ -224,6 +225,10 @@ class MambaForwardMetadata:
     scan_checkpoint_rows: torch.Tensor | None = None
     # Request slots for families with off-page replay records.
     req_pool_indices: torch.Tensor | None = None
+    # Launch schedules every layer's prefill scan reads, built once per forward
+    # from scan_query_start_loc (``_build_prefill_scan_plan``); None for scans
+    # that plan inside each launch.
+    prefill_scan_plan: Any = None
 
     @property
     def prefill_token_extent(self) -> int | None:
@@ -1139,6 +1144,11 @@ class MambaAttnBackend(AttentionBackend):
             state_checkpoints=batch_checkpoints,
             scan_state_checkpoints=scan_state_checkpoints,
             scan_checkpoint_rows=scan_checkpoint_rows,
+            prefill_scan_plan=(
+                None
+                if split_mixed
+                else self._build_prefill_scan_plan(scan_query_start_loc)
+            ),
         )
 
         if split_mixed:
@@ -1255,6 +1265,13 @@ class MambaAttnBackend(AttentionBackend):
             state_checkpoints=state_checkpoints,
             scan_state_checkpoints=scan_state_checkpoints,
             scan_checkpoint_rows=scan_checkpoint_rows,
+            prefill_scan_plan=(
+                self._build_prefill_scan_plan(
+                    full_metadata.scan_query_start_loc[: num_extends + 1]
+                )
+                if num_extends
+                else None
+            ),
         )
         decode_bs = bs - num_extends
         self.refresh_decode_metadata(
@@ -2056,6 +2073,7 @@ class MambaAttnBackend(AttentionBackend):
         conv_replay = None
         conv_rows = None
         conv_qkv = None
+        conv_l2norm_head_dim = None
         if is_target_verify:
             draft_token_num = self.speculative_num_draft_tokens
             batch_size = seq_len // draft_token_num
@@ -2167,6 +2185,17 @@ class MambaAttnBackend(AttentionBackend):
                 key_dim // attn_tp_size, value_dim // attn_tp_size
             ):
                 # The convolution writes q, k and v rows directly; no split pass.
+                if self._prefill_scan_normalizes_qk() and (
+                    causal_conv1d_qkv_l2norm_supported(
+                        mixed_qkv_t,
+                        conv_weights,
+                        bias,
+                        conv_states,
+                        l2norm_head_dim=head_k_dim,
+                        prefill_metadata=self.forward_metadata.conv_prefill_metadata,
+                    )
+                ):
+                    conv_l2norm_head_dim = head_k_dim
                 conv_qkv = tuple(
                     rows[:seq_len]
                     for rows in causal_conv1d_qkv_fn(
@@ -2180,6 +2209,7 @@ class MambaAttnBackend(AttentionBackend):
                         query_start_loc=query_start_loc,
                         prefill_metadata=self.forward_metadata.conv_prefill_metadata,
                         key_dim=key_dim // attn_tp_size,
+                        l2norm_head_dim=conv_l2norm_head_dim,
                     )
                 )
                 if extend_seq_lens_cpu is not None:
@@ -2308,6 +2338,7 @@ class MambaAttnBackend(AttentionBackend):
                 value,
                 recurrent_state,
                 scan_query_start_loc,
+                layer_id=layer_id,
                 A_log=A_log,
                 dt_bias=dt_bias,
                 D=D,
@@ -2320,6 +2351,7 @@ class MambaAttnBackend(AttentionBackend):
                 seq_len=seq_len,
                 num_real_tokens=num_real_tokens,
                 lower_bound=gate_lower_bound,
+                qk_l2norm=conv_l2norm_head_dim is None,
                 cu_seqlens_cpu=metadata.cu_extend_seq_lens_cpu,
                 state_checkpoints=metadata.scan_state_checkpoints,
             )
@@ -2574,6 +2606,11 @@ class MambaAttnBackend(AttentionBackend):
     def _prefill_supports_strided_qkv(self) -> bool:
         return False
 
+    def _prefill_scan_normalizes_qk(self) -> bool:
+        """Whether the prefill scan L2-normalizes q and k, so the q/k/v
+        convolution may do it in its place."""
+        return True
+
     def _prefill_scan(
         self,
         query: torch.Tensor,
@@ -2582,6 +2619,7 @@ class MambaAttnBackend(AttentionBackend):
         recurrent_state: torch.Tensor,
         query_start_loc: torch.Tensor,
         *,
+        layer_id: int,
         A_log: torch.Tensor,
         dt_bias: torch.Tensor,
         D: torch.Tensor | None,
@@ -2594,6 +2632,7 @@ class MambaAttnBackend(AttentionBackend):
         seq_len: int,
         num_real_tokens: int,
         lower_bound: float | None,
+        qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
         state_checkpoints: GdnStateCheckpoints | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2625,6 +2664,9 @@ class MambaAttnBackend(AttentionBackend):
             num_real_tokens: Input extent to retain: live tokens for ordinary
                 metadata, packed storage capacity for capacity metadata.
             lower_bound: KDA decay clamp.
+            qk_l2norm: Whether the scan L2-normalizes q and k; False when the
+                q/k/v convolution already did (``_prefill_scan_normalizes_qk``
+                families only).
             cu_seqlens_cpu: Metadata-built host int64 copy of
                 ``query_start_loc``'s contents (see
                 ``MambaForwardMetadata.cu_extend_seq_lens_cpu``). The KDA
@@ -2655,7 +2697,7 @@ class MambaAttnBackend(AttentionBackend):
             scale=head_k_dim**-0.5,
             initial_state=recurrent_state,
             cu_seqlens=query_start_loc,
-            qk_l2norm=True,
+            qk_l2norm=qk_l2norm,
             output_final_state=True,
             output_h=False,
             state_checkpoints=state_checkpoints,
@@ -2667,3 +2709,16 @@ class MambaAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         """Return the device boundary tensor consumed by prefill scans."""
         return query_start_loc
+
+    def _build_prefill_scan_plan(self, scan_query_start_loc: torch.Tensor) -> Any:
+        """Plan this forward's prefill scans once for all layers.
+
+        Returns the plan ``_prefill_scan`` reads, owned by this forward, or
+        None when the scan plans inside each launch (GDN).
+        """
+        return None
+
+    def _refresh_prefill_scan_plan(
+        self, scan_query_start_loc: torch.Tensor, plan: Any
+    ) -> None:
+        """Rebuild a captured shape's retained plan in place before its replay."""
