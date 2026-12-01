@@ -1437,3 +1437,113 @@ fn outbox_drop_drains_deferred_transfer_and_exits_worker() {
         .all(|&b| b == 0x3C));
     assert!(peer.state().pending_chunks.is_empty());
 }
+
+#[test]
+fn unpaced_worker_holds_pending_chunk_until_write_completes() {
+    let native = NativeLibrary::new();
+    let mut source = vec![0u8; 2 * PACED_PAGE_BYTES];
+    source[PACED_PAGE_BYTES..2 * PACED_PAGE_BYTES].fill(0x6B);
+    let dest = vec![0u8; 2 * PACED_PAGE_BYTES];
+    let src_base = source.as_ptr() as u64;
+    let dst_base = dest.as_ptr() as u64;
+
+    let p_local = paced_sharded_contract(Some(src_base), 1, 2);
+    let p_wire = paced_sharded_contract(None, 1, 2);
+    let d_wire = paced_sharded_contract(Some(dst_base), 1, 2);
+    let (incoming, _received) = mpsc::channel();
+    let transport = Transport::start(
+        &PeerConfig {
+            library: native.path().to_path_buf(),
+            local_ip: "127.0.0.1".to_owned(),
+            protocol: "rdma".to_owned(),
+            ib_device: String::new(),
+            regions: vec![],
+            engine_rank: 0,
+            metrics: None,
+        },
+        incoming,
+    )
+    .unwrap();
+    let peer = Arc::new(Shared {
+        transport,
+        layout: PrefillLayout {
+            local: Contract::from_wire(p_local.as_bytes()).unwrap(),
+            wire: Contract::from_wire(p_wire.as_bytes()).unwrap(),
+            arena_base: src_base,
+            tp_size: 1,
+            tp_rank: 0,
+            pp_rank: 0,
+            fields_by_stage: vec![vec!["layer.0.kv".to_owned()]],
+        },
+        state: Mutex::new(State::default()),
+        status_rank: 0,
+        failed_session_ttl: Duration::from_secs(30),
+        metrics: None,
+        layerwise: None,
+        deferred: false,
+        interval_fields: vec![],
+        metadata_ready: Condvar::new(),
+        incast: IncastConfig::default(),
+        transfer_queues: Vec::new(),
+    });
+    let (sender, receiver_q) = mpsc::channel();
+    let worker = {
+        let peer = peer.clone();
+        thread::spawn(move || peer.run_worker(&receiver_q))
+    };
+    let outbox = PrefillOutbox {
+        shared: peer.clone(),
+        queues: Arc::new(WorkerQueues::Unpaced(vec![sender])),
+        staged: Staged::default(),
+        armed_steps: Arc::new(Mutex::new(0)),
+    };
+
+    let receiver =
+        ts_mooncake::Engine::start(peer.transport.library.clone(), "127.0.0.1", "rdma", "")
+            .unwrap();
+    peer.transport
+        .engine()
+        .register(source.as_ptr() as usize, source.len())
+        .unwrap();
+    receiver
+        .register(dest.as_ptr() as usize, dest.len())
+        .unwrap();
+    let (decode, received) = decode_socket();
+    peer.handle_registration(&wire::registration_frames(
+        "127.0.0.1",
+        decode.port(),
+        receiver.session_id(),
+        "cache-a",
+        dst_base,
+        d_wire.as_bytes(),
+        1,
+        0,
+        7,
+    ));
+    let _ = received.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    preallocate_history(&peer, "cache-a", 42, &[1], 2);
+    native.block_writes();
+    outbox.send("r42", 42, 11, None, Some(single_group_manifest(&[1], 2)));
+    assert!(native.wait_write_entered(Duration::from_secs(2)));
+
+    // `PendingChunk` must stay alive while `write_copies` executes so a
+    // cancellation cannot acknowledge and release Decode pages mid-RDMA.
+    assert_eq!(peer.state().pending_chunks.get(&42), Some(&1));
+    peer.handle_cancellation(&wire::cancellation_frames(42, "cache-a"));
+    peer.flush_cancellations();
+    assert!(peer
+        .state()
+        .cancellation_replies
+        .contains_key(&(42, "cache-a".to_owned())));
+
+    native.release_writes();
+    drop(outbox);
+    worker.join().unwrap();
+    assert!(peer.state().pending_chunks.is_empty());
+    peer.flush_cancellations();
+    assert!(!peer
+        .state()
+        .cancellation_replies
+        .contains_key(&(42, "cache-a".to_owned())));
+}

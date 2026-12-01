@@ -1687,7 +1687,10 @@ impl Shared {
 
     fn run_worker(&self, queue: &mpsc::Receiver<QueuedChunk>) {
         while let Ok(queued) = queue.recv() {
-            let QueuedChunk { chunk, .. } = queued;
+            let QueuedChunk {
+                chunk,
+                retirement: _retirement,
+            } = queued;
             let room = chunk.room();
             if !self.state().ended(room) {
                 tracing::debug!(room, "PD transfer worker received chunk");
@@ -1697,6 +1700,16 @@ impl Shared {
                     }
                     Ok(TransferOutcome::Deferred { .. }) => {
                         debug_assert!(false, "unpaced worker should never defer a chunk");
+                        if !self.state().ended(room) {
+                            tracing::error!(
+                                room,
+                                "CachePD transfer unexpectedly deferred on unpaced worker"
+                            );
+                            self.abort_room(
+                                room,
+                                "CachePD transfer unexpectedly deferred on unpaced worker",
+                            );
+                        }
                     }
                     Err(reason) => {
                         if !self.state().ended(room) {
