@@ -1042,4 +1042,66 @@ mod tests {
         );
         assert_eq!(*closed.borrow(), Some(StreamError::EngineDead));
     }
+
+    /// A close that drains a stream after another close already published
+    /// ends it with the first close's reason, not its own: a submission that
+    /// raced the earlier drain still learns the reason the client closed for.
+    #[tokio::test]
+    async fn a_later_close_ends_drained_streams_with_the_first_reason() {
+        use ts_wire::EngineCoreReadyResponse;
+        use zeromq::{RouterSocket, Socket};
+
+        let socket = RouterSocket::new();
+        let (input, _input_recv) = socket.split();
+        let (closed_tx, _) = watch::channel(None);
+        let shared = Shared {
+            engines: vec![Engine {
+                info: EngineInfo {
+                    index: 7,
+                    ready: EngineCoreReadyResponse::default(),
+                },
+                identity: Bytes::new(),
+                in_flight: AtomicUsize::new(0),
+                load: Mutex::new(EngineLoad::default()),
+                connected_at: Instant::now(),
+            }],
+            first_engine_index: 7,
+            routing: Routing::Aggregated(LoadBalance::RoundRobin),
+            send_timeout: Duration::from_secs(5),
+            input,
+            requests: Mutex::new(HashMap::new()),
+            controls: Mutex::new(HashMap::new()),
+            control_turns: Mutex::new(HashMap::new()),
+            closed_tx,
+            round_robin: AtomicUsize::new(0),
+            runtime: Handle::current(),
+        };
+        shared.close(StreamError::EngineDead);
+
+        // A submission that passed its closed check before the first close
+        // can land in `requests` after that close drained them.
+        let (tx, mut stream) = mpsc::unbounded_channel();
+        shared.engines[0].in_flight.fetch_add(1, Ordering::Relaxed);
+        lock(&shared.requests).insert(
+            "racing".to_owned(),
+            Pending {
+                engine: 0,
+                tx,
+                prompt_tokens: 3,
+                completion_tokens: 0,
+                cached_tokens: 0,
+                reasoning_tokens: 0,
+                spec_verify_ct: None,
+            },
+        );
+
+        shared.close(StreamError::ClientClosed);
+
+        let ended = stream.recv().await.expect("the later close ends the stream");
+        let Err(reason) = ended else {
+            panic!("the stream ended with output, not a close reason");
+        };
+        assert_eq!(reason, StreamError::EngineDead);
+        assert_eq!(shared.engines[0].in_flight.load(Ordering::Relaxed), 0);
+    }
 }
