@@ -529,6 +529,8 @@ type Landing = (Option<(i32, Vec<i32>)>, Option<i32>);
 /// What two PD engines' stand-in transfer peers share, by room.
 #[derive(Default)]
 struct Wire {
+    /// Decode registrations that carried an embedding readiness proof, by rank.
+    ready_routes: Vec<(usize, u64, String)>,
     rooms: HashMap<u64, WireRoom>,
     /// How many attention-TP ranks the prefill engine has; each sends its
     /// part of a request's KV.
@@ -574,6 +576,22 @@ struct FakePeer {
 }
 
 impl TransferPeer for FakePeer {
+    fn register_at_route(
+        &mut self,
+        rid: &str,
+        bootstrap: &BootstrapInfo,
+        version: Option<String>,
+    ) -> Result<(), PdError> {
+        if let Some(version) = version {
+            self.wire
+                .lock()
+                .unwrap()
+                .ready_routes
+                .push((self.rank, bootstrap.room, version));
+        }
+        self.register(rid, bootstrap)
+    }
+
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError> {
         if self.tracked.iter().any(|(id, ..)| id == rid) {
             return Err(PdError::Peer(format!(
@@ -4989,6 +5007,67 @@ async fn pending_decode_embeddings_leave_text_capacity_and_do_not_register_a_rec
         input.multimodal_inputs = Some(mm);
         input
     };
+    // A one-rank P has a ready room. The D owner discovers it over HTTP
+    // and all eight real D loops must proceed through ordinary KV admission.
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap();
+    let status = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let body = if request.starts_with("GET /epd-route ") {
+                serde_json::json!(["current-P", [[[address.to_string(), "rank-0"]]]])
+            } else {
+                assert!(request.starts_with("GET /ready?instance=rank-0&rooms=86 "));
+                serde_json::json!([1])
+            }
+            .to_string();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let mut ready = image("ready", 86);
+    ready.bootstrap_port = Some(address.port().into());
+    let p = prefill
+        .client
+        .generate(disaggregated("ready", 86, 8, 3))
+        .await
+        .unwrap();
+    let d = tokio::time::timeout(Duration::from_secs(8), run(&decode.client, ready))
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out with ready registrations {:?}",
+                wire.lock().unwrap().ready_routes
+            )
+        });
+    status.abort();
+    assert_eq!(tokens(&d), [1000, 1001, 1002], "{d:?}");
+    assert_eq!(tokens(&collect(p).await), [1000]);
+    let mut routes = wire.lock().unwrap().ready_routes.clone();
+    routes.sort();
+    assert_eq!(
+        routes,
+        (0..8)
+            .map(|rank| (rank, 86, "current-P".to_owned()))
+            .collect::<Vec<_>>()
+    );
+
     let first = decode.client.generate(image("waiting", 82)).await.unwrap();
     let snapshot = admission_on_every_rank(&decode).await;
     assert_eq!(snapshot.len(), 8);
@@ -9977,6 +10056,7 @@ fn scheduler_metrics_follow_dispatched_forwards_and_return_to_zero() {
             ));
             let wire = Arc::new(Mutex::new(Wire {
                 prefill_ranks: 1,
+                ready_routes: Vec::new(),
                 rooms: (0..12)
                     .map(|room| {
                         (
@@ -10045,6 +10125,7 @@ fn scheduler_metrics_count_ready_decode_requests_waiting_for_a_permit() {
     let directory = std::env::temp_dir().join(format!("ts-metrics-ready-{}", std::process::id()));
     let wire = Arc::new(Mutex::new(Wire {
         prefill_ranks: 1,
+        ready_routes: Vec::new(),
         rooms: (0..12)
             .map(|room| {
                 (

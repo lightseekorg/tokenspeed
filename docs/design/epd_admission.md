@@ -307,8 +307,11 @@ This measures wire bytes; Python or Rust object overhead and ingress transport
 buffers have separate lifetimes. D accepts at most 32 new waiting attempts
 and promotes at most 32 per round. Each owner checks batches of up to 32
 rooms, waits 100 ms between batches and bounds a status I/O at 500 ms.
-Unreachable ranks can increase image latency. Ordinary text admission and
-forwards perform no status I/O.
+Unreachable ranks can increase image latency. The query worker has a bounded
+input queue. When cancelled queries are still queued behind an outstanding
+read, a new image can receive a temporary admission failure even after its
+host-table slot becomes free. A retry uses a fresh PD room. Ordinary text
+admission and forwards perform no status I/O.
 
 Each P rank publishes a read-only HTTP endpoint on a dynamically assigned
 port reachable from D. Bootstrap exposes the complete rank topology at
