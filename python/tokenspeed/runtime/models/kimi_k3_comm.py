@@ -42,7 +42,6 @@ from tokenspeed_kernel.ops.communication import (
 from tokenspeed_kernel.ops.communication.multimem import (
     multimem_all_reduce_staged,
     multimem_prealloc,
-    multimem_stage,
     multimem_view,
 )
 from tokenspeed_kernel.ops.gemm import mm
@@ -322,7 +321,12 @@ class K3AttnComm:
         *,
         producer_direct: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Return the residual and optional delta consumed by the AttnRes mixer."""
+        """Return the residual and optional delta consumed by the AttnRes mixer.
+
+        A multimem-reduced delta stays in the staging buffer: add it into owned
+        storage before the MoE's shared partial (``acquire_shared_output``)
+        overwrites it.
+        """
         # The reduce lands in owned storage, which outlives the producer's input reuse.
         reduced = (
             self.iris_state.reduce_attention(partial)
@@ -332,10 +336,10 @@ class K3AttnComm:
             else None
         )
         if reduced is None and producer_direct and self.staged_projection is not None:
-            # The MoE tail restages the buffer; AttnRes keeps the sum past it.
-            reduced = multimem_all_reduce_staged(
-                partial, self.staged_projection[0]
-            ).clone()
+            reduced = multimem_all_reduce_staged(partial, self.staged_projection[0])
+            if prefix is None:
+                # This residual outlives the shared partial that lands in the buffer.
+                reduced = reduced.clone()
         if reduced is None:
             if producer_direct:
                 reduced = all_reduce((partial,), self.mapping.attn.tp_group)[0]
@@ -875,6 +879,25 @@ class K3MoeTailComm:
             num_tokens, self.hidden_size
         )[:, start : start + width]
 
+    def acquire_shared_output(self, num_tokens: int) -> torch.Tensor | None:
+        """Return the staging view the shared experts write a wide partial into.
+
+        Returns None at or below ``_MULTIMEM_AR_MIN_TOKENS`` rows and for
+        one-rank groups. ``up_proj_inject_ar`` reduces the partial in place in
+        this view.
+        """
+        if self.mapping.moe.tp_ep_size == 1 or num_tokens <= _MULTIMEM_AR_MIN_TOKENS:
+            return None
+        capacity = self._stage2_capacity
+        if capacity is None:
+            raise RuntimeError("K3 MoE tail must be prepared before forward")
+        if num_tokens > capacity:
+            raise ValueError("K3 token count exceeds the prepared MoE workspace")
+        view = multimem_view(num_tokens, self.hidden_size, self._multimem_group_name)
+        if view is None:
+            raise RuntimeError("K3 Multimem staging was not prepared")
+        return view
+
     def up_proj_inject_ar(
         self,
         routed_latent: torch.Tensor,
@@ -885,7 +908,8 @@ class K3MoeTailComm:
 
         Args:
             routed_latent: Replicated normalized BF16 [M,L].
-            shared_partial: Unreduced rank-local BF16 [M,H] shared-expert output.
+            shared_partial: Unreduced rank-local BF16 [M,H] shared-expert
+                output, in the ``acquire_shared_output`` view for M>1024.
             prefix_sum: Replicated BF16 [M,H] attention residual, or None
                 when inject_residual already added it to ``shared_partial``.
 
@@ -904,12 +928,6 @@ class K3MoeTailComm:
         if num_tokens > capacity:
             raise ValueError("K3 token count exceeds the prepared MoE workspace")
         shared_partial = shared_partial.view(num_tokens, self.hidden_size)
-        if num_tokens > _MULTIMEM_AR_MIN_TOKENS:
-            shared_partial = multimem_stage(
-                shared_partial, self._multimem_group_name, capacity
-            )
-            if shared_partial is None:
-                raise RuntimeError("K3 Multimem staging was not prepared")
         if prefix_sum is not None:
             self.inject_residual(shared_partial, prefix_sum)
         start, width = self.up_proj.shard_slice

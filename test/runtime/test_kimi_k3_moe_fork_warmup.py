@@ -111,6 +111,7 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
 
     comm = SimpleNamespace(
         defer_finalize=False,
+        acquire_shared_output=lambda num_tokens: None,
         shared_rs=shared_rs,
         inject_residual=inject_residual,
         routed_ar_fusion=routed_ar_fusion,
