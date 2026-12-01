@@ -766,7 +766,9 @@ class TestKdaBackendPolicy:
                 "tokenspeed_kernel.ops.attention.kda.cute_dsl.cutedsl_kda_supported",
                 return_value=False,
             ),
-            pytest.raises((ValueError), match=("requires an NVIDIA sm_100 or sm_103")),
+            pytest.raises(
+                (ValueError), match=("requires an NVIDIA sm_100, sm_103 or sm_107")
+            ),
         ):
             kda.resolve_kda_backend("cutedsl_kda")
 
