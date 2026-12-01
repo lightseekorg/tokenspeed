@@ -665,8 +665,10 @@ def _muse_collective_policy_worker(rank, world_size, device):
 
 
 def _muse_twoshot_boundary_worker(rank, world_size, device):
-    """The fused TP4 two-shot boundary (27-172 rows) equals the unfused path bit
-    for bit: reduce_outputs (the Lamport two-shot) and then the Triton boundary.
+    """The fused TP4 two-shot boundary equals the unfused path bit for bit.
+
+    At 27-172 rows, the unfused path being reduce_outputs (the Lamport
+    two-shot) and then the Triton boundary.
 
     Checks the row window, eager calls over a mixed row-count sequence with the
     plain two-shot interleaved on the shared state, graph replays with fresh
@@ -817,8 +819,10 @@ def test_muse_twoshot_boundary_matches_unfused():
 
 
 def _twoshot_boundary_assembly() -> str:
-    """gfx950 assembly of the fused TP4 two-shot boundary on rank 1, at the
-    region size of the two-shot's capacity."""
+    """gfx950 assembly of the fused TP4 two-shot boundary on rank 1.
+
+    The region is sized at the two-shot's capacity.
+    """
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         ProducerAllReduce,
         iris_arch_policy,
@@ -842,7 +846,7 @@ def _twoshot_boundary_assembly() -> str:
         "sender_epochs": "*i32",
         "finisher_epochs": "*i32",
         "regions": ("i64",) * 4,
-        "ROWS": "i32",
+        "rows": "i32",
     }
     kernel = _compile_gfx950(
         fn,
@@ -863,7 +867,7 @@ def _twoshot_boundary_assembly() -> str:
             ).peer_signal_store,
         },
         num_warps=16,
-        unspecialized=("ROWS",),
+        unspecialized=("rows",),
     )
     return kernel.asm["amdgcn"]
 
@@ -888,9 +892,12 @@ def test_twoshot_boundary_codegen():
 
 
 def test_twoshot_boundary_polling_codegen():
-    """Every poll (the senders' reduce-scatter wait and the finishers' row
-    wait) rereads its system-cache words on each retry and branches on one
-    subgroup lane mask, with no workgroup exchange or barrier in the loop."""
+    """Every poll rereads its words on each retry, with no barrier in the loop.
+
+    The polls are the senders' reduce-scatter wait and the finishers' row
+    wait. Each rereads its system-cache words on each retry and branches on
+    one subgroup lane mask, with no workgroup exchange or barrier.
+    """
     # Polls: loops that read with system scope and store nothing.
     polls = [
         cycle

@@ -262,7 +262,11 @@ class MuseIrisState:
     def _twoshot_boundary_region_shape(
         max_rows: int, world_size: int
     ) -> tuple[int, int, int, int]:
-        """[stage][reduce-scatter, all-gather][source rank][shard], max_rows rows."""
+        """Shape of the fused two-shot boundary's mailbox region.
+
+        [stage][reduce-scatter, all-gather][source rank][shard], sized for
+        max_rows rows.
+        """
         return (3, 2, world_size, max_rows // world_size * _MUSE_BOUNDARY_WIDTH)
 
     @staticmethod
@@ -1665,8 +1669,10 @@ class MuseIrisState:
         pre_eps: float,
         pre_weight_offset: float,
     ) -> None:
-        """Compile the small-boundary Lamport push for each peer order, and the
-        fused two-shot boundary, without running them.
+        """Compile the boundary kernels without running them.
+
+        These are the small-boundary Lamport push for each peer order and the
+        fused two-shot boundary.
 
         Rows pick the peer order at launch (staggered from
         ``_MUSE_BOUNDARY_ROTATE_MIN_ROWS`` rows), and startup's warmup and
@@ -1808,11 +1814,12 @@ class MuseIrisState:
         rows: int,
         compile_only: bool,
     ) -> None:
-        """Launch ``iris_fused_lamport_twoshot_muse_attntail`` for ``rows`` rows
-        of producer output.
+        """Launch the fused two-shot boundary for ``rows`` rows.
 
-        ``branch`` is the producer view, so the kernel reads the same input as
-        the unfused two-shot (``reduce_outputs``) would.
+        The kernel is ``iris_fused_lamport_twoshot_muse_attntail``, on
+        ``rows`` rows of producer output. ``branch`` is the producer view, so
+        the kernel reads the same input as the unfused two-shot
+        (``reduce_outputs``) would.
         """
         if self.twoshot_boundary_region is None:
             raise RuntimeError("the fused two-shot boundary is not prepared")

@@ -2106,7 +2106,7 @@ class ProducerAllReduce:
         )
 
     def lamport_two_shot_serves(self, numel: int) -> bool:
-        """Whether run reduces a numel-element payload with the Lamport two-shot."""
+        """Whether run reduces numel elements with the Lamport two-shot."""
         return (
             self.lamport_two_shot_min_numel <= numel <= self.lamport_two_shot_max_numel
             and numel % (self.world_size * self.LAMPORT_TWO_SHOT_TILE) == 0
@@ -2660,8 +2660,10 @@ def iris_lamport_twoshot_clear(
     WORLD_SIZE: gl.constexpr,
     MAX_SHARD_ELEMENTS: gl.constexpr,
 ):
-    """Restore the empty markers in both phases' peer slots at offsets
-    (iris_lamport_twoshot_clear_phase for each)."""
+    """Restore the empty markers in both phases' peer slots at offsets.
+
+    Runs iris_lamport_twoshot_clear_phase for each phase.
+    """
     for phase in gl.static_range(2):
         iris_lamport_twoshot_clear_phase(
             region_sym_ptr, stage, offsets, phase, RANK, WORLD_SIZE, MAX_SHARD_ELEMENTS
