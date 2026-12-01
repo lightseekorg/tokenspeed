@@ -557,10 +557,16 @@ Harness, suite, correctness, timing, and local reproduction details are in the
 each with its own four-GPU allocation. Part i runs the DeepGEMM and MLA checks;
 part ii runs the remaining kernel and distributed runtime tests. Both parts
 use the same resolved commit and share the existing installation recipe, but
-each allocation performs its own setup. Workflow runs remain serialized.
+each allocation performs its own setup. Scheduled and manual runs remain
+serialized. Same-repository PRs whose titles contain `sm107` (case-insensitive)
+also run both parts, including draft PRs. Opening, updating, reopening, editing,
+or marking a PR ready for review rechecks the title. PR runs test the event's
+merge commit, with independent concurrency per PR; newer runs supersede that
+PR's previous run, and closing the PR cancels it. Fork PRs remain manual-only
+after review, matching the other Slurm workflows.
 Turn off `split_tests` in the Actions UI to run the original combined suite in
 one allocation, or pass `-f split_tests=false` to `gh workflow run`. Scheduled
-runs use the split mode. Each part uploads its own report artifact.
+runs and matching PRs use the split mode. Each part uploads its own report artifact.
 Direct dispatch of `ut-tokenspeed-kernel-nvidia-arm.yaml` keeps the combined
 suite unless `TOKENSPEED_KERNEL_TEST_PART` is explicitly set to `i` or `ii`.
 
