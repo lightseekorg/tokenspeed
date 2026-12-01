@@ -162,7 +162,6 @@ class CacheGroupRouter(AttentionBackend):
         self._leaf_factory = leaf_factory
         self._consumed_group_ids = consumed_group_ids
         self.leaves: dict[str, PagedAttentionBackend] = {}
-        self._query_shard_inputs: QueryShardInputs | None = None
         self._geometry: CacheGroupGeometry | None = None
         self._offload_adapter: KVOffloadAdapter | None = None
         self.is_draft = bool(is_draft)
@@ -213,6 +212,7 @@ class CacheGroupRouter(AttentionBackend):
 
     def _forget_bound_pool_state(self) -> None:
         """The table stacks and write locations built for a bound pool; init rebuilds them."""
+        self._query_shard_inputs: QueryShardInputs | None = None
         self._offload_adapter = None
         self._stacks: GroupTableStacks | None = None
         self._decode_views: dict[tuple[int, int], RouterDecodeWriteLocations] = {}

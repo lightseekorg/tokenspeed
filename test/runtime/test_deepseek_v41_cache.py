@@ -5075,6 +5075,22 @@ def test_prefill_query_shard_is_planned_per_forward():
     assert local.decoder_plan.row_counts == (32, 32, 32, 32)
     assert local.decoder_plan.sampled_rows_per_rank == (1, 0, 0, 0)
     assert local.sampled_rows.tolist() == [127]
+    tables = _tables("cpu")
+    backend.refresh_decode_metadata(
+        1,
+        1,
+        torch.tensor([0]),
+        torch.tensor([257], dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+        num_extends=1,
+        for_graph_replay=False,
+    )
+    assert backend.require_query_shard_inputs() is plan
+    assert backend.prefill_query_shard().decoder_plan is local.decoder_plan
+    _refresh_decode(backend, tables, 1, [257, 1])
+    with pytest.raises(RuntimeError, match="not prepared with a query shard"):
+        backend.require_query_shard_inputs()
     _extend(backend, _tables("cpu"), [257], [0], [0], [257])
     with pytest.raises(RuntimeError, match="not prepared with a query shard"):
         backend.prefill_query_shard()

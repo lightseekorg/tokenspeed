@@ -1292,6 +1292,8 @@ class DSABackend(PagedAttentionBackend):
             num_extends=num_extends,
             for_graph_replay=for_graph_replay,
         )
+        if num_extends == 0:
+            self.query_shard_metadata = None
         metadata = self.forward_decode_metadata
         if metadata._dsa_seq_lens_2d is None:
             # First refresh at a lazily-built bs (no capture ran): allocate the

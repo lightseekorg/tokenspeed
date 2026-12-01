@@ -730,7 +730,6 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             copy_page_table(src, dest, actual_bs)
         meta.num_extends = num_extends
         self.forward_metadata = self.forward_decode_metadata = meta
-        self._prefill_query_shard = None
         from tokenspeed_kernel.ops.attention.dsv41 import decode_rows
 
         decode_rows(
@@ -751,6 +750,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             self.sparse_topk.decode = None
         else:
             self.forward_prefill_metadata = None
+            self._prefill_query_shard = None
             # Decode rows all reach the decoder: an identity view, no tensors.
             self._decoder_view = V41DecoderView(meta, None, (), None, None)
             self.sparse_topk.clear()
