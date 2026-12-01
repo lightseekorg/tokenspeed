@@ -194,6 +194,7 @@ if current_platform().is_hopper_plus:
             index_k_scale=index_k_scale,
             max_logits_bytes=max_logits_bytes,
             max_seqlen_k=max(max_num_pools, 1),
+            logits_dtype=torch.float32,
         )
         valid = workspace_indices >= 0
         pool_indices = torch.where(

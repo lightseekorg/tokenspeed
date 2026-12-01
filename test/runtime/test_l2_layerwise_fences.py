@@ -179,6 +179,7 @@ def host_cache(request, io_backend):
                     index_head_dim=128,
                     index_n_heads=1,
                     index_k_format="fp8_scaled",
+                    indexer_logits_dtype=torch.float32,
                 ),
             ),
             **model_wide,

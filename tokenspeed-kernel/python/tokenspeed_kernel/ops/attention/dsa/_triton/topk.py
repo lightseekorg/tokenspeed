@@ -485,7 +485,10 @@ def _quantize_index_query_weights_kernel(
 
 
 def _quantize_index_query_weights_args(
-    q: torch.Tensor, weights: torch.Tensor, softmax_scale: float
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    softmax_scale: float,
+    weights_out: torch.Tensor | None = None,
 ) -> tuple[tuple, torch.Tensor, torch.Tensor]:
     """Validate :func:`quantize_index_query_weights`' inputs (same arguments).
 
@@ -500,7 +503,11 @@ def _quantize_index_query_weights_args(
     q_fp8 = torch.empty(
         (tokens, heads, dim), dtype=torch.float8_e4m3fn, device=q.device
     )
-    folded = torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
+    folded = (
+        torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
+        if weights_out is None
+        else weights_out
+    )
     args = (
         q,
         weights,
@@ -518,7 +525,11 @@ def _quantize_index_query_weights_args(
 
 
 def quantize_index_query_weights(
-    q: torch.Tensor, weights: torch.Tensor, softmax_scale: float
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    softmax_scale: float,
+    *,
+    weights_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize index queries to E4M3 with one scale per (token, head) and fold
     that scale and ``softmax_scale`` into the head weights, in one launch.
@@ -530,12 +541,15 @@ def quantize_index_query_weights(
         q: ``[tokens, heads, 128]`` BF16 index queries, unit stride on the last dim.
         weights: ``[tokens, heads]`` head weights, unit stride on the last dim.
         softmax_scale: Constant score scale folded into the weights.
+        weights_out: Optional contiguous combined-weight output; otherwise FP32.
 
     Returns:
         ``[tokens, heads, 128]`` contiguous E4M3 queries and ``[tokens, heads]``
-        contiguous FP32 combined weights.
+        contiguous combined weights in ``weights_out``'s dtype, or FP32.
     """
-    args, q_fp8, folded = _quantize_index_query_weights_args(q, weights, softmax_scale)
+    args, q_fp8, folded = _quantize_index_query_weights_args(
+        q, weights, softmax_scale, weights_out
+    )
     tokens, heads = q.shape[:2]
     if tokens:
         # One head per program while the grid is small, eight once rows fill the GPU.
@@ -729,19 +743,23 @@ def _combine_topk_weights_kernel(
     numel,
     BLOCK: tl.constexpr,
 ):
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < numel
     t = offs // heads
     h = offs % heads
     w = tl.load(weights_ptr + t * weights_row_stride + h, mask=mask).to(tl.float32)
-    q_scale = tl.load(q_scale_ptr + offs, mask=mask)
+    q_scale = 1.0
+    if q_scale_ptr is not None:
+        q_scale = tl.load(q_scale_ptr + offs, mask=mask)
     tl.store(out_ptr + offs, w * q_scale * softmax_scale, mask=mask)
 
 
 def combine_topk_weights(
     weights: torch.Tensor,
-    q_scale: torch.Tensor,
+    q_scale: torch.Tensor | None,
     softmax_scale: float,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Build the combined per-(token, head) weights for DSA logits scoring.
 
@@ -756,27 +774,31 @@ def combine_topk_weights(
             is required.
         q_scale: fp32 per-``(token, head)`` dequant scales with
             ``tokens * heads`` elements in row-major order (any unit-trailing
-            shape such as ``[tokens * heads, 1]`` or ``[tokens, heads, 1]``).
+            shape such as ``[tokens * heads, 1]`` or ``[tokens, heads, 1]``),
+            or None for unit query scales.
         softmax_scale: Constant score scale folded into the weights.
+        out: Optional contiguous combined-weight output; otherwise FP32.
 
     Returns:
-        ``[tokens, heads]`` contiguous fp32 combined weights.
+        ``[tokens, heads]`` contiguous combined weights in ``out``'s dtype, or FP32.
     """
     tokens, heads = weights.shape
     if weights.stride(-1) != 1:
         raise ValueError("combine_topk_weights expects unit-stride weights rows")
-    if q_scale.dtype != torch.float32:
+    if q_scale is not None and q_scale.dtype != torch.float32:
         raise TypeError(f"q_scale must be fp32, got {q_scale.dtype}")
     # The quantizer may pad the per-row scale vector (an alignment multiple of
     # its launch width); real rows lead, padding trails. 16-head indexers hit
     # this on every odd token count.
-    q_scale = q_scale.reshape(-1)
-    if q_scale.numel() < tokens * heads:
-        raise ValueError(
-            f"q_scale has {q_scale.numel()} entries for {tokens * heads} rows"
-        )
-    q_scale = q_scale[: tokens * heads]
-    out = torch.empty(tokens, heads, dtype=torch.float32, device=weights.device)
+    if q_scale is not None:
+        q_scale = q_scale.reshape(-1)
+        if q_scale.numel() < tokens * heads:
+            raise ValueError(
+                f"q_scale has {q_scale.numel()} entries for {tokens * heads} rows"
+            )
+        q_scale = q_scale[: tokens * heads]
+    if out is None:
+        out = torch.empty(tokens, heads, dtype=torch.float32, device=weights.device)
     numel = tokens * heads
     if numel == 0:
         return out

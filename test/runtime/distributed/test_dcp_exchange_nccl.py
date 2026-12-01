@@ -288,6 +288,7 @@ def _row_owner_worker(rank, degree, rendezvous):
                 local_tokens=0,
                 max_logits_bytes=budget,
                 row_owner=row_owner,
+                logits_dtype=torch.float32,
             )
 
         def check(result, count, budget, active_ranks):
@@ -305,7 +306,9 @@ def _row_owner_worker(rank, degree, rendezvous):
             _check_candidates(*result, parts, _OWNER_TOPK)
 
         # Budgeted: exchanges of 6, 6, 5 rows; else 17 padded, 16 even, 1 (rank 1 pads).
-        tile_rows = indexer._tile_rows(rows, _OWNER_COLUMNS, 64, _OWNER_BUDGET)
+        tile_rows = indexer._tile_rows(
+            rows, _OWNER_COLUMNS, 64, _OWNER_BUDGET, logits_dtype=torch.float32
+        )
         exchange_rows = indexer._exchange_rows(
             rows, tile_rows, degree, _OWNER_TOPK, _OWNER_BUDGET, row_owner=True
         )

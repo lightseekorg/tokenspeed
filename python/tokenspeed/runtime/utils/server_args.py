@@ -981,6 +981,7 @@ class ServerArgs:
     # Storage of Kimi-K3.1's DSA indexer key plane; None keeps its default.
     # Other models refuse a set value.
     dsa_index_k_format: str | None = None
+    indexer_logits_dtype: str = "float32"
     low_latency_max_num_tokens_per_gpu: int = 256
     max_cudagraph_capture_size: int | None = None
     disable_prefill_graph: bool | None = False
@@ -6369,6 +6370,14 @@ class ServerArgs:
             "'mxfp4': E2M1 keys with one UE8M0 scale per 32 elements, 68 "
             "bytes, scored against MXFP4 queries on gfx950 and sm100-sm103; "
             "refused under bitwise numerics.",
+        )
+        parser.add_argument(
+            "--indexer-logits-dtype",
+            choices=["float32", "bfloat16"],
+            default=ServerArgs.indexer_logits_dtype,
+            help="DSA indexer score precision. 'float32' preserves FP32 head "
+            "reduction and logits. 'bfloat16' uses BF16 head reduction and "
+            "logits with supported DeepGEMM FP8/MXFP4 index-K kernels.",
         )
         parser.add_argument(
             "--disable-sampling-tp-sync",
