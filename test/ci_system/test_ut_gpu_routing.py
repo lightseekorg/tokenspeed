@@ -26,7 +26,14 @@ from pathlib import Path
 
 import pytest
 import yaml
-from slurm_submit import PackedTask, Submission, Task, render_pack_script, write_report
+from slurm_submit import (
+    PackedTask,
+    Submission,
+    Task,
+    render_pack_script,
+    render_script,
+    write_report,
+)
 from ut_gpu_routing import route_unit_tests
 
 
@@ -101,6 +108,47 @@ def test_finish_requires_the_selected_unit_branch(tmp_path):
         subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
         == 1
     )
+
+
+def test_slurm_executes_declared_runner_with_inherited_arc_alias(tmp_path):
+    """Exercise pipeline validation through the generated Slurm shell."""
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    srun = commands / "srun"
+    # Replace the unavailable Slurm/container boundary, but execute the real CLI.
+    srun.write_text("""#!/usr/bin/env python3
+import os,sys
+args = sys.argv[sys.argv.index("test/ci_system/pipeline.py"):]
+args = [f"--work-dir={os.getcwd()}" if a.startswith("--work-dir=") else a for a in args]
+os.execv(sys.executable, [sys.executable, *args, "--dry-run"])
+""")
+    srun.chmod(0o755)
+    source = tmp_path / "source.tar"
+    with tarfile.open(source, "w"):
+        pass
+    task = Task(
+        "test/ci/ut/ut-tokenspeed-kernel-part-ii.yaml",
+        "ut-tokenspeed-kernel-part-ii",
+        "ut",
+        "b200-1gpu",
+        1,
+    )
+    script = render_script(task, source, tmp_path / "runs", tmp_path / "cache", "image")
+    result = subprocess.run(
+        ["bash", "-c", script],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PATH": f"{commands}:{os.environ['PATH']}",
+            "TOKENSPEED_B200_RUNNER_LABEL": "b200v2",
+            "SLURM_JOB_ID": "123",
+            "SLURM_TMPDIR": str(tmp_path),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["runner"] == "b200-1gpu"
 
 
 @pytest.mark.parametrize("failure", ["exit", "missing", "optional"])
