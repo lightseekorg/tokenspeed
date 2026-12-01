@@ -53,6 +53,7 @@ from tokenspeed_kernel.ops.attention.gdn.triton import (
 )
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
+    KdaPrefillConv,
     apply_kda_output_norm,
 )
 from tokenspeed_kernel.ops.attention.kda.triton import (
@@ -2074,6 +2075,7 @@ class MambaAttnBackend(AttentionBackend):
         conv_rows = None
         conv_qkv = None
         conv_l2norm_head_dim = None
+        prefill_conv = None
         if is_target_verify:
             draft_token_num = self.speculative_num_draft_tokens
             batch_size = seq_len // draft_token_num
@@ -2181,8 +2183,21 @@ class MambaAttnBackend(AttentionBackend):
                 )
 
             mixed_qkv_t = mixed_qkv.transpose(0, 1)
-            if not self._prefill_supports_strided_qkv() and _prefill_conv_writes_qkv(
-                key_dim // attn_tp_size, value_dim // attn_tp_size
+            prefill_conv = self._fused_prefill_conv(
+                mixed_qkv,
+                conv_weights,
+                bias,
+                activation,
+                conv_states=conv_states,
+                blocks=conv_cache_indices,
+                has_history=has_initial_states,
+            )
+            if (
+                prefill_conv is None
+                and not self._prefill_supports_strided_qkv()
+                and _prefill_conv_writes_qkv(
+                    key_dim // attn_tp_size, value_dim // attn_tp_size
+                )
             ):
                 # The convolution writes q, k and v rows directly; no split pass.
                 if self._prefill_scan_normalizes_qk() and (
@@ -2214,7 +2229,7 @@ class MambaAttnBackend(AttentionBackend):
                 )
                 if extend_seq_lens_cpu is not None:
                     self.forward_metadata.scrub_padding(*conv_qkv)
-            else:
+            elif prefill_conv is None:
                 mixed_qkv = causal_conv1d_fn(
                     mixed_qkv_t,
                     conv_weights,
@@ -2250,6 +2265,22 @@ class MambaAttnBackend(AttentionBackend):
             and self._tree_node_states is None
         ):
             scan_replay, replay_inputs = replay_inputs[0], None
+        # Scans supporting strided QKV consume views of the convolution output,
+        # or of the projection rows when they apply the convolution themselves.
+        # Replay payloads still need the split kernel to save recovery inputs.
+        verify_reads_packed_qkv = is_target_verify and (
+            self._verify_packed_qkv_views
+            or scan_replay is not None
+            or conv_rows is not None
+        )
+        prefill_reads_packed_qkv = not is_target_verify and (
+            self._prefill_supports_strided_qkv() or prefill_conv is not None
+        )
+        reads_packed_qkv = (
+            (verify_reads_packed_qkv or prefill_reads_packed_qkv)
+            and replay_inputs is None
+            and mixed_qkv.stride(-1) == 1
+        )
         if conv_qkv is not None:
             query, key, value = (
                 rows.view(1, seq_len, -1, head_dim)
@@ -2257,22 +2288,7 @@ class MambaAttnBackend(AttentionBackend):
                     conv_qkv, (head_k_dim, head_k_dim, head_v_dim)
                 )
             )
-        # Scans supporting strided QKV consume views of the convolution output.
-        # Replay payloads still need the split kernel to save recovery inputs.
-        elif (
-            (
-                is_target_verify
-                and (
-                    self._verify_packed_qkv_views
-                    or scan_replay is not None
-                    or conv_rows is not None
-                )
-                or not is_target_verify
-                and self._prefill_supports_strided_qkv()
-            )
-            and replay_inputs is None
-            and mixed_qkv.stride(-1) == 1
-        ):
+        elif reads_packed_qkv:
             query, key, value = _packed_qkv_views(
                 mixed_qkv,
                 num_q_heads=num_heads,
@@ -2354,6 +2370,7 @@ class MambaAttnBackend(AttentionBackend):
                 qk_l2norm=conv_l2norm_head_dim is None,
                 cu_seqlens_cpu=metadata.cu_extend_seq_lens_cpu,
                 state_checkpoints=metadata.scan_state_checkpoints,
+                conv=prefill_conv,
             )
             # The final state goes to the live slot. Capacity metadata pads the
             # request dimension with -1 blocks whose dummy scan result the
@@ -2611,6 +2628,27 @@ class MambaAttnBackend(AttentionBackend):
         convolution may do it in its place."""
         return True
 
+    def _fused_prefill_conv(
+        self,
+        mixed_qkv: torch.Tensor,
+        conv_weights: torch.Tensor,
+        bias: torch.Tensor | None,
+        activation: str | None,
+        *,
+        conv_states: torch.Tensor,
+        blocks: torch.Tensor,
+        has_history: torch.Tensor,
+    ) -> KdaPrefillConv | None:
+        """The prefill convolution this forward's scan applies itself, if any.
+
+        ``mixed_qkv`` holds the projection rows the convolution would read,
+        ``blocks`` the window block of each sequence and ``has_history``
+        whether it resumes from that window. When this returns a convolution,
+        the scan reads q, k and v as views of ``mixed_qkv`` and is passed it
+        as ``conv``; else they are convolved first.
+        """
+        return None
+
     def _prefill_scan(
         self,
         query: torch.Tensor,
@@ -2635,6 +2673,7 @@ class MambaAttnBackend(AttentionBackend):
         qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
         state_checkpoints: GdnStateCheckpoints | None = None,
+        conv: KdaPrefillConv | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Chunked scan of an extend/prefill batch, from the gathered state.
 
@@ -2677,11 +2716,17 @@ class MambaAttnBackend(AttentionBackend):
                 (``MambaForwardMetadata.scan_state_checkpoints``), or ``None``;
                 only a family with ``_stores_in_forward_state_checkpoints``
                 takes them.
+            conv: The convolution ``_fused_prefill_conv`` left to the scan,
+                with q/k/v the raw projection rows, or ``None``.
 
         Returns:
             ``(core_attn_out, last_recurrent_state)``.
         """
         _reject_skip_term(D)
+        if conv is not None:
+            raise NotImplementedError(
+                f"{type(self).__name__} applies no prefill convolution"
+            )
         head_k_dim = query.shape[3]
         beta = b.sigmoid()
         g = fused_gdn_gating(A_log, a, dt_bias)

@@ -64,3 +64,14 @@ back-to-back calls, microseconds per call:
 
 The LL all-to-all takes up to 64 rows (its 1 MiB per-rank cap); larger
 batches take NCCL.
+
+### gfx950: projection first (`create_gluon_dcp_value_tail`)
+
+On gfx950 the KVP8 tail (`GluonDcpValueTail`) projects every rank's partials
+through their heads' `W_UV` before it merges, so the exchange carries 128-wide
+values instead of 512-wide latents. It therefore needs every rank's `w_vc`
+heads (`ValueProjection.group_weight`, gathered before capture), and its
+outputs are not bit-identical to the merge-then-project path: they agree to
+cosine above 0.9999 and a maximum error within 2^-7 of the output's maximum.
+The kernel's contract and protocol are in the `tokenspeed_kernel_amd` ops
+README.

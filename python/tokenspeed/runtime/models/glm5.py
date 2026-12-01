@@ -419,6 +419,11 @@ class GlmDsaSparseAttentionMixin:
     projected itself (``index_key_weights``) gives its indexer
     ``from_key_weights(q_lora, key_weights)``, which returns the indexer
     output over them without projecting the attention input.
+
+    ``group_value_weight`` (default None) holds every KVP rank's
+    ``owned_decode_value_weight`` heads (``gather_group_value_weight``), set
+    before graph capture where the group's decode value tail projects before
+    it merges.
     """
 
     index_query_fp8: bool = False
@@ -426,6 +431,7 @@ class GlmDsaSparseAttentionMixin:
     owned_decode_topk: bool = False
     decode_topk_solution: str | None = None
     index_k_write_quantizes_query: bool = False
+    group_value_weight: torch.Tensor | None = None
 
     def _scorer_index_query(
         self, q: torch.Tensor, index_k_cache: torch.Tensor
@@ -1662,19 +1668,35 @@ class GlmDsaSparseAttentionMixin:
             and self.owned_decode_topk
             and backend.takes_owned_decode_topk(self.attn_mqa)
         ):
-            q = self.q_b_proj(q_norm)[0] if projected_q is None else projected_q
+            q = projected_q
+            if q is None and not self.dcp_gather_projects_query(
+                q_norm[decode_start:decode_end], decode_ctx
+            ):
+                q = self.q_b_proj(q_norm)[0]
             # Absorbed on the fork's stream, beside the indexer on main.
             with self.decode_topk_fork.branch_after_main():
-                decode_query = self.forward_absorb_qkv_proj(
-                    q[decode_start:decode_end],
+                gathered = self.dcp_gathered_decode_query(
+                    None if q is None else q[decode_start:decode_end],
                     latent_cache[decode_start:decode_end],
-                    positions[decode_start:decode_end],
                     decode_ctx,
                     decode_locs,
+                    q_norm=q_norm[decode_start:decode_end],
                 )
-                query_rider = backend.dcp_decode_query_rider(
-                    self.attn_mqa, decode_query
-                )
+                if gathered is not None:
+                    decode_query, gathered_query = gathered
+                else:
+                    if q is None:
+                        q = self.q_b_proj(q_norm)[0]
+                    decode_query = self.forward_absorb_qkv_proj(
+                        q[decode_start:decode_end],
+                        latent_cache[decode_start:decode_end],
+                        positions[decode_start:decode_end],
+                        decode_ctx,
+                        decode_locs,
+                    )
+                    query_rider = backend.dcp_decode_query_rider(
+                        self.attn_mqa, decode_query
+                    )
         if should_compute_indexer:
             if index_key_weights is None:
                 hidden_states = comm_manager.pre_attn_comm(hidden_states, ctx)
@@ -1791,15 +1813,19 @@ class GlmDsaSparseAttentionMixin:
                 if decode_topk is not None and decode_topk.gathered_query is not None:
                     gathered_query = decode_topk.gathered_query
                     decode_topk = replace(decode_topk, gathered_query=None)
+                elif decode_topk is None or decode_topk.owned_placement is None:
+                    # A gathered query serves an owned top-k's decode only;
+                    # any other gathers the local query heads itself.
+                    gathered_query = None
                 shared_topk.decode = decode_topk
 
-        if q is None:
+        if q is None and decode_query is None:
             q = self.q_b_proj(q_norm)[0] if projected_q is None else projected_q
         attn_output = torch.empty(
-            q.size(0),
+            num_attn_tokens,
             self.num_local_heads * self.v_head_dim,
-            dtype=q.dtype,
-            device=q.device,
+            dtype=q_norm.dtype,
+            device=q_norm.device,
         )
 
         if ctx.num_extends > 0:
@@ -1971,7 +1997,10 @@ class GlmDsaSparseAttentionMixin:
             value_weight = None
         if value_weight is not None:
             owned["value_projection"] = ValueProjection(
-                weight=value_weight, gate=output_gate, out=output
+                weight=value_weight,
+                gate=output_gate,
+                out=output,
+                group_weight=self.group_value_weight,
             )
         attn_output = self.attn_mqa(
             Q,
@@ -1995,6 +2024,31 @@ class GlmDsaSparseAttentionMixin:
 
         With a weight the merge projects (``ValueProjection``); without one the
         values project after it.
+        """
+        return None
+
+    def dcp_gather_projects_query(
+        self, q_norm: torch.Tensor, ctx: ForwardContext
+    ) -> bool:
+        """Whether ``dcp_gathered_decode_query`` projects these decode rows'
+        ``q_b_proj`` from ``q_norm`` itself, so the caller need not."""
+        return False
+
+    def dcp_gathered_decode_query(
+        self,
+        q: torch.Tensor | None,
+        latent_cache: torch.Tensor,
+        ctx: ForwardContext,
+        out_cache_loc: torch.Tensor,
+        q_norm: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """An owned decode top-k's query, gathered in one launch: the
+        absorption and latent prologue of ``forward_absorb_qkv_proj`` over
+        these decode rows with every KVP rank's heads gathered as the score
+        gather's rider would land them. ``q`` is None where
+        ``dcp_gather_projects_query`` admitted the rows, which then project
+        from ``q_norm``. Returns ``(decode_query, gathered_query)``, or None
+        where the rows take the unfused path.
         """
         return None
 

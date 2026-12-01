@@ -50,8 +50,8 @@ that Kimi K3.1 replays (`semianalysisai/cc-traces-weka-062126` on Hugging Face):
   normal dispatch. Rows that dispatch elsewhere are not listed, for example 288
   decode rows or the 3808-wide DSA input projection past 16 rows.
 - DSA cases time KV-parallel rank 0. Index-K rows and queries are random. The
-  other ranks' candidate scores are rank 0's, permuted and slightly perturbed, so
-  each rank keeps about `topk / 8` of the selection.
+  KV-parallel decode's owned top-k is a multi-rank launch from 48 rows, timed
+  on eight GPUs by `topk_gather_merge_bench.py` rather than here.
 - Not covered yet: DSA prefill (index top-k and the sparse prefill core), the
   RMSNorm GEMV that serves the stacked `[q_b; wq_b]` projection at 8 rows, the
   MoE layer tail, and the DSpark drafter.

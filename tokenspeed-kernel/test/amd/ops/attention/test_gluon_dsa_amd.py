@@ -3028,3 +3028,102 @@ def test_dsa_glm52_selected_attention_cases(case: _DSACase) -> None:
     assert out.shape == (tokens, case.num_heads, case.kv_lora_rank)
     assert out.dtype == torch.bfloat16
     torch.testing.assert_close(out.float(), ref.float(), rtol=8e-2, atol=8e-2)
+
+
+@pytest.mark.skipif(
+    not is_cdna4(), reason="the cache offset widths are specific to gfx950"
+)
+@pytest.mark.parametrize("wide", (False, True), ids=("uint32", "pointer"))
+def test_dsa_fp8_reads_cache_rows_past_2gib(
+    wide: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A serving latent cache spans more than 2**31 bytes. Keys past that
+    offset read exactly as the same keys at the cache's start."""
+    device = "cuda"
+    kv_lora_rank, qk_rope_head_dim, qk_nope_head_dim = 512, 64, 128
+    dim = kv_lora_rank + qk_rope_head_dim
+    ctx, topk = 1000, 2048
+    num_slots = 2**31 // dim + ctx
+    if wide:
+        monkeypatch.setattr(
+            gfx950_dsa_backend, "_kv_needs_wide_offsets", lambda kv_cache: True
+        )
+    gen = _generator(device, 7)
+    kv_cache = torch.empty((num_slots, dim), device=device, dtype=torch.float8_e4m3fn)
+    # E4M3 NaN wherever no key lives.
+    kv_cache.view(torch.uint8).fill_(0x7F)
+    rows = torch.arange(ctx, device=device, dtype=torch.int32)
+    values = _randn_bf16((ctx, dim), device=device, generator=gen).to(
+        torch.float8_e4m3fn
+    )
+    kv_cache[rows.long()] = values
+    kv_cache[(num_slots - ctx + rows).long()] = values
+    softmax_scale = 1.0 / math.sqrt(qk_nope_head_dim + qk_rope_head_dim)
+    sizes = {
+        "kv_lora_rank": kv_lora_rank,
+        "qk_rope_head_dim": qk_rope_head_dim,
+        "qk_nope_head_dim": qk_nope_head_dim,
+        "softmax_scale": softmax_scale,
+        "page_size": 64,
+    }
+
+    def selection(first: int, tokens: int) -> tuple[torch.Tensor, torch.Tensor]:
+        slots = torch.full((tokens, topk), -1, device=device, dtype=torch.int32)
+        slots[:, :ctx] = first + rows
+        return slots, torch.full((tokens,), ctx, device=device, dtype=torch.int32)
+
+    for launch, tokens in ((gluon_dsa_decode, 2), (gluon_dsa_prefill, 64)):
+        q = _randn_bf16((tokens, 8, dim), device=device, generator=gen).to(
+            torch.float8_e4m3fn
+        )
+        low, high = (
+            launch(
+                q=q,
+                kv_cache=kv_cache,
+                sparse_kv_cache=None,
+                topk_slots=slots,
+                topk_lens=lens,
+                max_seqlen_k=ctx,
+                **sizes,
+            )
+            for slots, lens in (
+                selection(0, tokens),
+                selection(num_slots - ctx, tokens),
+            )
+        )
+        ref = torch_dsa_sparse_attention(
+            q,
+            values[:, :kv_lora_rank],
+            values[:, kv_lora_rank:],
+            *selection(0, tokens),
+            softmax_scale,
+        )
+        torch.testing.assert_close(low.float(), ref.float(), rtol=8e-2, atol=8e-2)
+        torch.testing.assert_close(high, low, rtol=0.0, atol=0.0)
+
+    # Two rows take the dense core's records, 96 rows of 96 heads the row
+    # records.
+    for tokens, local_heads in ((2, 8), (96, 12)):
+        q = _randn_bf16((8, tokens, local_heads, dim), device=device, generator=gen).to(
+            torch.float8_e4m3fn
+        )
+        assert gfx950_dsa_backend._use_row_records(
+            tokens=tokens,
+            heads=8 * local_heads,
+            q_dtype=q.dtype,
+            kv_dtype=kv_cache.dtype,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+        ) == (tokens == 96)
+        low, high = (
+            gfx950_dsa_backend.launch_gluon_dsa_decode_dcp_records_gfx950(
+                q=q, kv_cache=kv_cache, topk_slots=slots, topk_lens=lens, **sizes
+            )
+            for slots, lens in (
+                selection(0, tokens),
+                selection(num_slots - ctx, tokens),
+            )
+        )
+        assert torch.isfinite(low.view(torch.bfloat16)[..., :kv_lora_rank]).all()
+        assert torch.isfinite(low.view(torch.float32)[..., -1]).all()
+        torch.testing.assert_close(high, low, rtol=0, atol=0)
