@@ -41,28 +41,37 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from tokenspeed_kernel.import_ref import ImportRef
+
 from tokenspeed.runtime.configs.model_profile import ModelProfile
 from tokenspeed.runtime.configs.numerics import (
     register_model_rl_numerics,
     register_numerics_envelope,
 )
+from tokenspeed.runtime.plugins.server_args import (
+    get_extra_server_args,
+    register_extra_server_args,
+)
 from tokenspeed.runtime.utils import get_colorful_logger
 
 if TYPE_CHECKING:
-    from torch import nn
+    from torch import device, nn
+    from torch.distributed import ProcessGroup
     from transformers import PretrainedConfig
 
-    from tokenspeed.runtime.configs.model_config import AttentionArch
+    from tokenspeed.runtime.configs.model_config import AttentionArch, ModelConfig
+    from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+    from tokenspeed.runtime.utils.server_args import ServerArgs
 
 logger = get_colorful_logger(__name__)
 
 
 def register_drafter(
     algorithm: str,
-    drafter_cls: type,
+    drafter_cls: type | ImportRef[type],
     *,
-    model_cls: type | None = None,
+    model_cls: type | ImportRef[type] | None = None,
     defaults_to_base_checkpoint: bool = False,
     override: bool = False,
 ) -> None:
@@ -86,6 +95,10 @@ def register_drafter(
 
 
 __all__ = [
+    "PostModelInitContext",
+    "PostModelInitHook",
+    "register_post_model_init_hook",
+    "get_post_model_init_hooks",
     "PeerHostRegionPlanner",
     "register_peer_host_region_planner",
     "get_peer_host_region_planner",
@@ -103,6 +116,9 @@ __all__ = [
     "register_model",
     "register_numerics_envelope",
     "register_model_rl_numerics",
+    "register_sampling_backend",
+    "register_extra_server_args",
+    "get_extra_server_args",
     "registered_architectures",
     "registered_model",
     "resolve_model_profile",
@@ -111,16 +127,39 @@ __all__ = [
 
 @dataclass(frozen=True)
 class RegisteredModel:
-    """A model class registered by a plugin under one architecture name.
+    """Model facts and an independently resolvable execution class.
 
     Attributes:
-        cls: The model entry class; it defines ``model_profile(hf_config)``.
+        implementation: The model entry class or its import reference.
+        profile_factory: Lightweight model facts, callable before model loading.
         override: Whether the registration may replace an in-tree class of
             the same architecture name.
     """
 
-    cls: type[nn.Module]
+    implementation: type[nn.Module] | ImportRef[type[nn.Module]]
+    profile_factory: Callable[[PretrainedConfig], ModelProfile]
     override: bool
+
+    @property
+    def cls(self) -> type[nn.Module]:
+        """Resolve the execution class when a model loader needs it."""
+        implementation = self.implementation
+        if isinstance(implementation, ImportRef):
+            implementation = implementation.resolve()
+        if not isinstance(implementation, type):
+            raise TypeError(
+                f"Model implementation {self.implementation} is not a class"
+            )
+        return implementation
+
+    def model_profile(self, hf_config: PretrainedConfig) -> ModelProfile:
+        """Read model facts without resolving the execution implementation."""
+        profile = self.profile_factory(hf_config)
+        if not isinstance(profile, ModelProfile):
+            raise TypeError(
+                f"Model profile factory returned {type(profile).__name__}, not ModelProfile"
+            )
+        return profile
 
 
 @dataclass
@@ -198,6 +237,67 @@ def record_external(kind: str, name: str, undo) -> None:
         _active.undo.append(undo)
 
 
+@dataclass(frozen=True, kw_only=True)
+class PostModelInitContext:
+    """Startup inputs available after local language-model initialization.
+
+    Encode-only engines do not invoke these hooks.
+
+    Target and local draft weights, multimodal runtimes and communication
+    buffers are ready. The host has read its tokenizer and captured available
+    checkpoint metadata.
+    Cache profiling and allocation have not started. No device model escapes
+    through this context; hooks must not retain it beyond startup.
+
+    ``world_cpu_group`` includes every language-model engine rank, including pipeline stages
+    without a local draft. It is None for a single-rank engine. Hooks own any
+    synchronization they require and must use the same order on every rank.
+    This group does not coordinate other engines sharing a checkpoint source.
+    Hooks must not retain GPU allocations after startup, except in the memory
+    saver's CPU-backed named regions that participate in weights release/resume.
+    """
+
+    server_args: ServerArgs
+    model_config: ModelConfig
+    draft_model_config: ModelConfig | None
+    mapping: Mapping
+    device: device
+    world_cpu_group: ProcessGroup | None
+
+
+PostModelInitHook = Callable[[PostModelInitContext], None]
+_POST_MODEL_INIT_HOOKS: dict[str, PostModelInitHook] = {}
+
+
+def register_post_model_init_hook(name: str, hook: PostModelInitHook) -> None:
+    """Register a synchronous callback before the first cache build.
+
+    Names are unique. Callbacks run once per language-model engine rank, in name order, after
+    both target and local draft initialization. Exceptions fail startup.
+    """
+    if not name or name != name.strip():
+        raise ValueError(
+            "Post-model-init hook name must be nonempty without surrounding whitespace"
+        )
+    if not callable(hook):
+        raise TypeError("Post-model-init hook must be callable")
+    for target in (hook, hook.__call__):
+        if (
+            inspect.iscoroutinefunction(target)
+            or inspect.isasyncgenfunction(target)
+            or inspect.isgeneratorfunction(target)
+        ):
+            raise TypeError("Post-model-init hook must be synchronous")
+    _put(_POST_MODEL_INIT_HOOKS, name, hook, kind="post_model_init", override=False)
+
+
+def get_post_model_init_hooks() -> tuple[PostModelInitHook, ...]:
+    """Return an immutable snapshot of the hooks in deterministic name order."""
+    return tuple(
+        _POST_MODEL_INIT_HOOKS[name] for name in sorted(_POST_MODEL_INIT_HOOKS)
+    )
+
+
 # A planner maps the pool length and compact parent stride to consecutive region
 # lengths. All sizes are in bytes.
 PeerHostRegionPlanner = Callable[[int, int], tuple[int, ...]]
@@ -272,37 +372,47 @@ def get_trace_provider(name: str) -> TraceProvider:
 
 
 def register_model(
-    cls: type[nn.Module],
+    cls: type[nn.Module] | ImportRef[type[nn.Module]],
     *,
     architectures: tuple[str, ...] = (),
+    profile_factory: Callable[[PretrainedConfig], ModelProfile] | None = None,
     override: bool = False,
 ) -> None:
     """Register a model entry class.
 
     Args:
-        cls: The entry class. It must define a ``model_profile(hf_config)``
-            classmethod returning a :class:`ModelProfile`.
+        cls: The entry class or an import reference to it.
         architectures: HF ``architectures`` names the class serves; empty
-            means the class name.
+            means the concrete class name. Import references require explicit names.
+        profile_factory: Model facts independent of execution imports. Required
+            for an import reference; a concrete class may supply model_profile.
         override: Allow replacing a class already registered, in tree or by
             another plugin, under one of these names. A collision with an
             in-tree class is detected when the model loader first resolves
             the architecture.
 
     Raises:
-        TypeError: ``cls`` defines no ``model_profile`` classmethod.
+        TypeError: The registration has no callable profile factory, or a
+            reference omits its architecture names.
         ValueError: A name is already registered and ``override`` is False.
     """
-    if not callable(getattr(cls, "model_profile", None)):
+    if isinstance(cls, ImportRef):
+        if not architectures or profile_factory is None:
+            raise TypeError(
+                "A model import reference requires architectures and profile_factory"
+            )
+    elif profile_factory is None:
+        profile_factory = getattr(cls, "model_profile", None)
+    if not callable(profile_factory):
         raise TypeError(
-            f"{cls.__name__} must define a model_profile(hf_config) classmethod "
-            "returning a ModelProfile"
+            "A model registration requires a callable model_profile factory"
         )
-    for name in architectures or (cls.__name__,):
+    names = architectures or (cls.__name__,)
+    for name in names:
         _put(
             _MODELS,
             name,
-            RegisteredModel(cls=cls, override=override),
+            RegisteredModel(cls, profile_factory, override),
             kind="model",
             override=override,
         )
@@ -311,6 +421,31 @@ def register_model(
 def registered_model(architecture: str) -> RegisteredModel | None:
     """Return the plugin registration for ``architecture``, if any."""
     return _MODELS.get(architecture)
+
+
+def register_sampling_backend(
+    name: str, cls: type | ImportRef[type], *, override: bool = False
+) -> None:
+    """Register a plugin sampling backend with transactional activation.
+
+    Unlike in-tree backend imports, this explicit registration is reverted if
+    the plugin fails to activate. The selected name is accepted by the CLI and
+    resolved through the ordinary sampling registry at execution startup.
+    """
+    from tokenspeed.runtime.sampling.registry import (
+        _BACKEND_REGISTRY,
+        BUILTIN_SAMPLING_BACKENDS,
+    )
+
+    if (
+        name in BUILTIN_SAMPLING_BACKENDS
+        and name not in _BACKEND_REGISTRY
+        and not override
+    ):
+        raise ValueError(
+            f"sampling backend {name!r} is already registered; pass override=True to replace it"
+        )
+    _put(_BACKEND_REGISTRY, name, cls, kind="sampling backend", override=override)
 
 
 def registered_architectures() -> frozenset[str]:
@@ -339,13 +474,7 @@ def resolve_model_profile(
         registered = _MODELS.get(architecture)
         if registered is None:
             continue
-        profile = registered.cls.model_profile(hf_config)
-        if not isinstance(profile, ModelProfile):
-            raise TypeError(
-                f"{registered.cls.__name__}.model_profile returned "
-                f"{type(profile).__name__}, not ModelProfile"
-            )
-        return architecture, profile
+        return architecture, registered.model_profile(hf_config)
     return None
 
 
@@ -436,7 +565,7 @@ def register_config(
 def register_attention_backend(
     name: str,
     archs: set[AttentionArch],
-    cls: type[AttentionBackend],
+    cls: type[AttentionBackend] | ImportRef[type[AttentionBackend]],
     *,
     override: bool = False,
 ) -> None:
@@ -448,15 +577,10 @@ def register_attention_backend(
         cls: The backend class.
         override: Allow replacing an existing backend of this name.
     """
-    # Built-in backends register when this package imports; load them before
-    # the plugin's entry, so replacing a built-in name collides (or, with
-    # override=True, wins) here instead of being silently overwritten by the
-    # built-in import later in startup.
-    import tokenspeed.runtime.layers.attention.backends  # noqa: F401
-    from tokenspeed.runtime.layers.attention import registry as attention_registry
+    from tokenspeed.runtime.layers.attention.registration import _BACKEND_REGISTRY
 
     _put(
-        attention_registry._BACKEND_REGISTRY,
+        _BACKEND_REGISTRY,
         name,
         (set(archs), cls),
         kind="attention backend",
@@ -481,10 +605,10 @@ def register_linear_attention_backend(
             ``config`` is the model's ``AttnConfig``.
         override: Allow replacing an existing backend of this name.
     """
-    from tokenspeed.runtime.layers.attention import registry as attention_registry
+    from tokenspeed.runtime.layers.attention.registration import _LINEAR_ATTN_BACKENDS
 
     _put(
-        attention_registry._LINEAR_ATTN_BACKENDS,
+        _LINEAR_ATTN_BACKENDS,
         name,
         factory,
         kind="linear attention backend",
@@ -506,7 +630,7 @@ def register_cache_recipe(
             keyword arguments; a subclass must declare ``family == family``.
         override: Allow replacing an existing recipe of this family.
     """
-    from tokenspeed.runtime.layers.attention.kv_cache.recipes import setup
+    from tokenspeed.runtime.layers.attention.kv_cache.registration import _RECIPES
 
     if isinstance(recipe, type):
         try:
@@ -522,7 +646,7 @@ def register_cache_recipe(
             f"recipe {recipe.__name__} declares family {declared!r}, "
             f"registered as {family!r}"
         )
-    _put(setup._RECIPES, family, recipe, kind="cache recipe", override=override)
+    _put(_RECIPES, family, recipe, kind="cache recipe", override=override)
 
 
 def register_cache_pool(
@@ -539,10 +663,12 @@ def register_cache_pool(
             field_layer_offset) -> CachePool``.
         override: Allow replacing an existing factory of this family.
     """
-    from tokenspeed.runtime.layers.attention.kv_cache import factory as pool_factory
+    from tokenspeed.runtime.layers.attention.kv_cache.registration import (
+        _POOL_FACTORIES,
+    )
 
     _put(
-        pool_factory._POOL_FACTORIES,
+        _POOL_FACTORIES,
         family,
         factory,
         kind="cache pool",

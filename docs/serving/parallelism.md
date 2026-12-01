@@ -1015,14 +1015,13 @@ pipeline, context or attention data parallelism, an MoE TP x EP size other
 than the attention TP size, `--mm-encoder-tp-mode data`, PD disaggregation,
 fused all-reduce, or an `--all2all-backend` transport.
 
-## Headless plugin registration
+## Plugin registration at startup
 
-A compatible headless launcher can register a plugin's numerical profiles
-before parsing, start the engine ranks, and finish the supervisor's plugin
-registration while the ranks initialize. The full registration must finish
-before the supervisor reports readiness. Compatibility requires the plugin's
-`register_cli_options()` hook and a supported set of enabled plugins. Other
-installations use eager plugin loading.
+All launchers use the same plugin discovery and registration lifecycle before
+argument parsing. Plugins publish schemas, model profiles, reporter callbacks and
+execution references once. Ranks resolve model and kernel implementations during
+initialization; the launcher can prepare metrics without importing model code.
+See [plugin registration](../design/plugin-registration.md).
 
 ## Runtime notes
 

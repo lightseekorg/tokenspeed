@@ -65,18 +65,20 @@ STEP = 5
 H = DIMS.hidden
 SCALE = 0.4472135954999579  # 5 ** -0.5
 CACHE_SLOTS = 128  # KV cache rows of the head tests (at least the rows)
-ROWS = [(1, 1), (8, 8), (16, 8), (32, 8), (64, 8)]
 
 
 # The head tests' row counts at every geometry, and the 4-token verify
-# blocks of the half-width geometry's checkpoint.
+# blocks of the half-width geometry's checkpoint: a decode row, and verify
+# batches of several requests (each its own ring slot and length) at each
+# head task shape (a head a task up to 16 rows, grouped heads past them;
+# ``plan.HEAD_SHAPES``).
 HEAD_ROWS = [
     pytest.param(d, rows, chain, id=f"{d.hidden}-r{rows}-c{chain}")
     for d in ip.GEOMETRIES
-    for rows, chain in ROWS
+    for rows, chain in [(1, 1), (16, 8), (64, 8)]
 ] + [
     pytest.param(ip.GEOMETRIES[1], rows, 4, id=f"{ip.GEOMETRIES[1].hidden}-r{rows}-c4")
-    for rows in (4, 8, 16, 32)
+    for rows in (4, 16, 32)
 ]
 
 
@@ -208,7 +210,7 @@ def _regular_head(dims, qkvr, weights, ring, slots, positions, locations, chain)
     return tuple(x.cpu() for x in (out.q, out.rel_logits, cache[0], cache[1], ring))
 
 
-def _run_head(dims, rows, chain, g, spread):
+def _run_head(dims, rows, chain, g, spread, *, first_slot=0):
     """One head-stage launch over random rows: ``(inputs, outputs)``. With
     ``spread`` the projection rows' magnitudes vary over ``[0.5, 4)``, so
     some clips cut and some do not."""
@@ -229,9 +231,13 @@ def _run_head(dims, rows, chain, g, spread):
         (torch.randn(kv, 4, generator=g) / 2).bfloat16(),  # k taps
         (torch.randn(kv, 4, generator=g) / 2).bfloat16(),  # v taps
     )
-    k_cache = torch.zeros(CACHE_SLOTS, hkv, 128, dtype=torch.bfloat16, device="cuda")
-    v_cache = torch.zeros_like(k_cache)
-    locations = torch.randperm(CACHE_SLOTS, generator=g)[:rows].int()
+    # K and V write adjacent, disjoint rows at the end of this allocation.
+    cache = torch.empty(
+        first_slot + 2 * CACHE_SLOTS, hkv, 128, dtype=torch.bfloat16, device="cuda"
+    )
+    cache[first_slot:].zero_()
+    k_cache, v_cache = cache[:-CACHE_SLOTS], cache[CACHE_SLOTS:]
+    locations = torch.randperm(CACHE_SLOTS, generator=g)[:rows]
     requests = rows // chain
     ring = torch.randn(
         requests + 3, _ring_rows(chain), dims.ring_width, generator=g
@@ -245,7 +251,7 @@ def _run_head(dims, rows, chain, g, spread):
         scratch,
         torch.full((1,), STEP, dtype=torch.int32, device="cuda"),
         tuple(t.cuda() for t in weights),
-        (k_cache, v_cache, locations.cuda()),
+        (k_cache, v_cache, (locations + first_slot).cuda()),
         (
             ring_gpu,
             torch.tensor(slots, dtype=torch.int32, device="cuda"),
@@ -267,11 +273,23 @@ def _run_head(dims, rows, chain, g, spread):
         region("q", dims.q_dim),
         region("rel", hq * 1024),
         region("kv", 2 * kv).view(rows, 2 * hkv, 128),
-        k_cache.cpu(),
-        v_cache.cpu(),
+        k_cache[first_slot:].cpu(),
+        v_cache[first_slot:].cpu(),
         ring_gpu.cpu(),
     )
     return inputs, outputs
+
+
+def test_head_store_past_int32_word_offsets():
+    # At 2^32 words an int32 multiply wraps to the low rows of the same allocation.
+    words_per_slot = DIMS.kv_heads * 128 // 2
+    first_slot = (1 << 32) // words_per_slot
+    inputs, (_, _, _, k, v, _) = _run_head(
+        DIMS, 1, 1, torch.Generator().manual_seed(42), False, first_slot=first_slot
+    )
+    _, _, expected_k, expected_v, _ = _regular_head(DIMS, *inputs, chain=1)
+    assert torch.equal(k, expected_k)
+    assert torch.equal(v, expected_v)
 
 
 @pytest.mark.parametrize("dims,rows,chain", HEAD_ROWS)
@@ -340,10 +358,13 @@ def test_head_prologue_matches_tokenspeed_math(dims, rows, chain):
 
 # The mix stages at every geometry the plans lay out: the regular combine
 # kernel's tiles follow the row width (Small's 4608 as 4096 + 512 columns,
-# 2304 as 2048 + 256 of a masked tile), and so do the stages'.
+# 2304 as 2048 + 256 of a masked tile), and so do the stages'. They take a
+# task a row (a full layer's mix three), the same code at every row count:
+# one row, a verify block and the largest launch cover their placements.
 _MIX_DIMS = pytest.mark.parametrize(
     "dims", ip.GEOMETRIES, ids=[f"h{d.hidden}" for d in ip.GEOMETRIES]
 )
+_MIX_ROWS = [(1, 1), (8, 8), (64, 8)]
 
 
 def _assert_writes_only(before, after, plan, regions):
@@ -473,8 +494,7 @@ def _run_attention_mix(dims, rows, chain, terms, g):
 
 @_MIX_DIMS
 @pytest.mark.parametrize(
-    "rows,chain,terms",
-    [(1, 1, 3), (4, 4, 2), (8, 8, 3), (8, 8, 2), (16, 8, 3), (32, 8, 2), (64, 8, 3)],
+    "rows,chain,terms", [(1, 1, 3), (8, 8, 3), (8, 8, 2), (64, 8, 3)]
 )
 def test_attention_mix_is_the_regular_kernel(dims, rows, chain, terms):
     """Bit for bit the regular decode path's attention mix (it stores the
@@ -493,8 +513,7 @@ def test_attention_mix_is_the_regular_kernel(dims, rows, chain, terms):
 
 @_MIX_DIMS
 @pytest.mark.parametrize(
-    "rows,chain,terms",
-    [(1, 1, 3), (4, 4, 2), (8, 8, 3), (8, 8, 2), (16, 8, 3), (32, 8, 2), (64, 8, 3)],
+    "rows,chain,terms", [(1, 1, 3), (8, 8, 3), (8, 8, 2), (64, 8, 3)]
 )
 def test_attention_mix_matches_tokenspeed_math(dims, rows, chain, terms):
     g = torch.Generator().manual_seed(100 + rows + terms)
@@ -564,7 +583,7 @@ def _run_mlp_mix(dims, rows, chain, g):
 
 
 @_MIX_DIMS
-@pytest.mark.parametrize("rows,chain", ROWS + [(4, 4)])
+@pytest.mark.parametrize("rows,chain", _MIX_ROWS)
 def test_mlp_mix_is_the_regular_kernel(dims, rows, chain):
     """Bit for bit the regular decode path's MLP mix of the terms ``(P,
     A)``, over enough launches that a different summation order or
@@ -577,7 +596,7 @@ def test_mlp_mix_is_the_regular_kernel(dims, rows, chain):
 
 
 @_MIX_DIMS
-@pytest.mark.parametrize("rows,chain", ROWS + [(4, 4)])
+@pytest.mark.parametrize("rows,chain", _MIX_ROWS)
 def test_mlp_mix_matches_tokenspeed_math(dims, rows, chain):
     g = torch.Generator().manual_seed(200 + rows)
     (p_term, a_term, w, gain, acc, m, s), x = _run_mlp_mix(dims, rows, chain, g)
@@ -809,8 +828,7 @@ def _full_mix_kernel(scratch, step, terms, cand_out, queries, PLAN: gl.constexpr
 
 @_MIX_DIMS
 @pytest.mark.parametrize(
-    "rows,chain,terms",
-    [(4, 4, 1), (8, 8, 1), (8, 8, 3), (16, 8, 1), (32, 8, 3), (64, 8, 1), (64, 8, 3)],
+    "rows,chain,terms", [(4, 4, 1), (8, 8, 1), (8, 8, 3), (64, 8, 1), (64, 8, 3)]
 )
 def test_full_attention_mix_is_the_regular_kernel(dims, rows, chain, terms):
     """A full layer's three-query mix (Q, K and V sources, each its own

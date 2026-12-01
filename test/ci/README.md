@@ -54,17 +54,27 @@ concurrently with unit tests. Matrix entries within
 each stage run in parallel. The workflow treats a stage with no matching tasks
 as satisfied.
 
-On NVIDIA runners, `ut-tokenspeed-kernel-part-i` runs tests outside
-`tokenspeed-kernel/test/ops/` and `tokenspeed-kernel/test/nvidia/thirdparty/`,
-keeping the numerics suite in a separate process. `ut-tokenspeed-kernel-part-ii`
-runs those two directories, keeping the TRT-LLM communication and CUDA suites in
-separate processes. `ut-tokenspeed-kernel-post-submit` runs the slow files that
-`ut-tokenspeed-kernel-part-i` ignores (the non-FP8 GEMM autotune capacity test)
-on pushes to `main` only. Together the three tasks cover the kernel suite once.
-On AMD runners, `ut-tokenspeed-kernel-part-amd-gfx950` runs
-`tokenspeed-kernel/test/amd/gfx950/` and `ut-tokenspeed-kernel-part-amd-ops`
-runs `tokenspeed-kernel/test/ops/`; `ut-tokenspeed-kernel` runs the rest, with
-the numerics, TRT-LLM communication, and CUDA suites in separate processes.
+NVIDIA kernel unit tests are split by path to keep individual jobs around
+30 minutes including setup; compilation caches and hardware affect actual time:
+
+| Task suffix | Coverage |
+| --- | --- |
+| `part-i` | Core tests, NVIDIA third-party tests, and portable DSV4.1 attention |
+| `part-ii` | Remaining portable `test/ops/` tests |
+| `part-iii` | NVIDIA `ops/attention/` and `ops/moe/` |
+| `part-iv` | NVIDIA `ops/test_qsa*.py` and `ops/test_gdn*.py` |
+| `part-v` | Remaining NVIDIA `ops/` tests |
+
+Numerics, TRT-LLM communication, and CUDA suites keep separate processes.
+`ut-tokenspeed-kernel-post-submit` retains the non-FP8 GEMM autotune capacity
+test on pushes to `main` only. The five partitions plus post-submit cover the
+kernel suite once. New files enter the corresponding remainder partition.
+
+On AMD runners, `ut-tokenspeed-kernel-part-amd-monokernel` runs
+`test/amd/gfx950/ops/monokernel/`; `ut-tokenspeed-kernel-part-amd-gfx950` runs
+the rest of `test/amd/gfx950/`. `ut-tokenspeed-kernel-part-amd-ops` runs
+`test/ops/`, and `ut-tokenspeed-kernel` runs the rest, preserving its separate
+numerics, TRT-LLM communication, and CUDA processes.
 
 All runners split the `runtime-1gpu` suite across `ut-runtime-1gpu-part-i` and
 `ut-runtime-1gpu-part-ii`, which balance test files by their registered
@@ -99,11 +109,30 @@ one request, so the decode monokernel serves every step. The batched GSM8K
 eval runs more than four token rows per step, so it keeps the regular path.
 One server start gates two things. The benchmark exits with status 1 when
 accuracy is below 0.88. `perf_reference` gates the per-request decode rate,
-which leaves out time to first token. The reference is the median of three
-runs on that runner, rounded down. The task stays optional until later runs
-confirm it. The benchmark
+which leaves out time to first token. The reference comes from main runs on
+that runner and sits just below the latest of them, with a threshold of 0.95.
+A failure blocks the pull request. The benchmark
 writes per-request records under
 `.ci-artifacts/published/gsm8k-single-request`.
+
+An optional server smoke task covers EAGLE-4 speculative decoding of
+Qwen3.8-27B on one MI355 GPU with the MHA attention backend
+(`test/eagle4_serving/eagle4_check.py`). It serves three modes:
+
+- static chain (top-k 1, 7 steps, 8 draft tokens);
+- static tree (top-k 4, 5 steps, 16 draft tokens);
+- EAGLE-Harness (`--speculative-exec-mode 0`, top-k 4, 12 steps, 16 draft
+  tokens).
+
+EAGLE-Harness needs a cost table measured on the serving hardware. The table
+for the full batch range is too large to keep in the repository. The script
+therefore runs `eagle_harness.measure_run --fast` for batch sizes up to the
+server's `--max-num-seqs` (8) first, which takes about six minutes. The
+measurement retries a batch whose timings stay unstable, so it needs a GPU no
+other job is using.
+
+The task sends 16 chat prompts to each mode, eight at a time, and fails when a
+request fails or a mode's mean acceptance length is below 1.5.
 
 The long-context performance report accepts both current EvalScope metrics
 (`Avg TPOT (ms)`, `Avg Decoded Tok/Iter`) and their older names. Missing or
@@ -244,6 +273,16 @@ test files:
 - The tests that import any of these, directly or through other test files.
 
 Any other change runs every test.
+
+The scan makes the same plan before any runner starts
+(`test/ci_system/runtime_suite.py`, which `run_ci_suite.py` uses too): for
+each runner of a task, it narrows the suite as above, drops the files disabled
+on that runner, and takes the partition. It drops the entries that would run no
+test file, so a pull request that changes only kernel tests starts no runtime
+suite, and one that reaches a single runtime test file starts only the
+partition that holds it. The scan reads only tasks whose every command is a
+plain `python3 test/runtime/run_ci_suite.py ...`; any other command, such as
+`pytest test/cli` in `ut-runtime-1gpu-part-i`, keeps the task.
 
 A reviewer can widen a pull request's tests. The `ci-full-tests` label turns
 off every changed-path narrowing (vendor path filtering, `ignore_changes`,
@@ -513,6 +552,23 @@ Harness, suite, correctness, timing, and local reproduction details are in the
 [kernel benchmark documentation](../../tokenspeed-kernel/benchmarks/README.md).
 
 ## Slurm with Pyxis/Enroot
+
+`NVIDIA Kernel Library Tests` runs parts i and ii in parallel by default,
+each with its own four-GPU allocation. Part i runs the DeepGEMM and MLA checks;
+part ii runs the remaining kernel and distributed runtime tests. Both parts
+use the same resolved commit and share the existing installation recipe, but
+each allocation performs its own setup. Scheduled and manual runs remain
+serialized. Same-repository PRs whose titles contain `sm107` (case-insensitive)
+also run both parts, including draft PRs. Opening, updating, reopening, editing,
+or marking a PR ready for review rechecks the title. PR runs test the event's
+merge commit, with independent concurrency per PR; newer runs supersede that
+PR's previous run, and closing the PR cancels it. Fork PRs remain manual-only
+after review, matching the other Slurm workflows.
+Turn off `split_tests` in the Actions UI to run the original combined suite in
+one allocation, or pass `-f split_tests=false` to `gh workflow run`. Scheduled
+runs and matching PRs use the split mode. Each part uploads its own report artifact.
+Direct dispatch of `ut-tokenspeed-kernel-nvidia-arm.yaml` keeps the combined
+suite unless `TOKENSPEED_KERNEL_TEST_PART` is explicitly set to `i` or `ii`.
 
 `slurm_submit.py` submits an existing task YAML without copying its server,
 evaluation, performance, or threshold configuration into a second format. It
@@ -787,11 +843,11 @@ with `TS_CI_ARTIFACT_ROOT`, `TS_CI_CACHE_DIR`, or
 `TS_CI_CONTAINER_IMAGE`.
 
 The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.5 by image digest.
-When upgrading, keep the FlashInfer Python requirement, release cubin checksum,
-and runner JIT-cache version aligned. FlashInfer 0.7.5 also requires
-cuDNN frontend 1.32.0 or newer and splits its JIT cache into provider packages.
-GB200/B200 setup resolves those providers from the matching FlashInfer CUDA
-index and checks their installed versions again after dependency installation.
+CUDA job setup installs FlashInfer 0.7.6 and cuDNN Frontend 1.33.0 from
+the checkout's CUDA requirements. Keep the FlashInfer Python pin, release
+cubin checksum, and JIT-cache version aligned. Blackwell job setup resolves
+the JIT-cache providers from the matching FlashInfer CUDA index and verifies
+their installed versions after dependency installation.
 
 `--pr` accepts a pull request number or GitHub URL. It fetches the PR head and
 merges it into the launcher's committed `HEAD` in an isolated temporary

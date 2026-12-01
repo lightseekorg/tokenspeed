@@ -146,6 +146,11 @@ def load_model_config(
             list(getattr(draft_of.hf_config, "architectures", None) or []),
             list(getattr(config.hf_config, "architectures", None) or []),
         )
+        # Declared on every draft's config as well; only a draft that
+        # ServerArgs admits for it (DRAFT_QUANTIZATION_ARCHITECTURES) reads it.
+        config.hf_text_config.draft_moe_quantization = (
+            server_args.speculative_draft_moe_quantization
+        )
     return config
 
 
@@ -331,6 +336,7 @@ def scheduler_config_from_args(
         max_consecutive_prefill_rounds=server_args.max_consecutive_prefill_rounds,
         prefill_interval_min_decoding=server_args.prefill_interval_min_decoding,
         enable_short_prefill_first=server_args.enable_short_prefill_first,
+        prefill_scheduling_policy=server_args.prefill_scheduling_policy,
         state_checkpoint_in_forward=server_args.writes_state_checkpoints_in_forward,
         demote_superseded_state_checkpoints=server_args.checkpoint_config.retention.demote_superseded,
         drop_short_prompt_end_checkpoints=server_args.checkpoint_config.publication.drop_short_prompt_end,

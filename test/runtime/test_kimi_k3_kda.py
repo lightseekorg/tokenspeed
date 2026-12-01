@@ -84,6 +84,8 @@ def test_prefill_hands_the_stored_state_to_the_op_untouched(
     backend.kda_recurrent_layout = "v_major"
     backend.kda_backend = "auto"
     backend._kda_gate = lambda g_raw, *_args: g_raw
+    # KDA keeps its own q/k handling; the convolution never normalizes for it.
+    assert not backend._prefill_scan_normalizes_qk()
     # Prepare boundaries once; repeated preparation must preserve their identity.
     boundaries = torch.tensor([0, *np.cumsum(lengths)], dtype=torch.int32)
     scan_boundaries = backend._prepare_prefill_scan_query_start_loc(boundaries)
@@ -134,6 +136,7 @@ def test_prefill_hands_the_stored_state_to_the_op_untouched(
         seq_len=num_tokens,
         num_real_tokens=num_tokens,
         lower_bound=-5.0,
+        qk_l2norm=True,
         cu_seqlens_cpu=boundaries.to(torch.int64),
     )
     assert captured["initial_state"] is stored

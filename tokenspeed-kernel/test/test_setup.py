@@ -4,6 +4,7 @@ import runpy
 import shutil
 import subprocess
 import tarfile
+import zipfile
 from collections import Counter
 from pathlib import Path
 
@@ -162,7 +163,7 @@ def test_cuda_install_requires_include_runtime_dependencies(monkeypatch) -> None
     assert "torch-npu-memory-saver" not in requirements
     assert "tokenspeed-triton-kernels" not in requirements
     assert requirements["nvidia-cutlass-dsl"].extras == {"cu13"}
-    assert str(requirements["nvidia-cudnn-frontend"].specifier) == "==1.32.0"
+    assert str(requirements["nvidia-cudnn-frontend"].specifier) == "==1.33.0"
 
 
 def test_cuda_thirdparty_requirements_are_exactly_pinned() -> None:
@@ -320,6 +321,37 @@ def test_sdist_includes_requirements_and_python_sources(
             "tokenspeed_kernel/thirdparty/gluon_petit/petit_kernel/__init__.py",
         }
     )
+    assert expected_files <= archived_files
+
+
+@pytest.mark.parametrize("backend", ["cuda", "rocm"])
+def test_wheel_includes_python_sources(tmp_path, monkeypatch, backend) -> None:
+    source = tmp_path / "python"
+    shutil.copytree(
+        SETUP_PY.parent,
+        source,
+        ignore=shutil.ignore_patterns(
+            "build", "dist", "*.egg-info", "__pycache__", "objs"
+        ),
+    )
+    monkeypatch.chdir(source)
+    kwargs = _capture_setup_kwargs(monkeypatch, backend)
+    # Exercise wheel assembly without compiling GPU binaries or installing deps.
+    monkeypatch.setattr(kwargs["cmdclass"]["build_native"], "run", lambda self: None)
+    distribution = setuptools.Distribution(kwargs)
+    distribution.script_name = str(source / "setup.py")
+    command = distribution.get_command_obj("bdist_wheel")
+    command.dist_dir = str(tmp_path / "dist")
+    command.ensure_finalized()
+    command.run()
+
+    [wheel] = (tmp_path / "dist").glob("*.whl")
+    with zipfile.ZipFile(wheel) as archive:
+        archived_files = set(archive.namelist())
+    expected_files = {
+        path.relative_to(source).as_posix()
+        for path in (source / "tokenspeed_kernel").rglob("*.py")
+    }
     assert expected_files <= archived_files
 
 

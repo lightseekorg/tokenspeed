@@ -26,13 +26,13 @@ import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from enum import IntEnum, auto
 
 import torch
 import yaml
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from transformers import PretrainedConfig
 
+from tokenspeed.runtime.configs.attention import AttentionArch
 from tokenspeed.runtime.configs.inkling2 import Inkling2ModelConfig
 from tokenspeed.runtime.configs.model_profile import ModelProfile
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -118,13 +118,6 @@ _CACHE_LAYER_VIEW_ARCHITECTURES = frozenset(
         "NemotronH_Omni_Reasoning_V3",
     }
 )
-
-
-class AttentionArch(IntEnum):
-    MLA = auto()
-    MHA = auto()
-    DSA = auto()
-    MSA = auto()
 
 
 @dataclass(frozen=True)
@@ -836,6 +829,7 @@ class ModelConfig:
         self.model_profile: ModelProfile | None = (
             resolved_profile[1] if resolved_profile is not None else None
         )
+        self.runtime_config: object | None = None
         self.spec_block_size: int | None = None
         self.draft_sample_from_anchor: bool = False
         if is_draft_worker:
@@ -1046,6 +1040,10 @@ class ModelConfig:
                 attention_family, resolve_architecture(self.hf_config), server_args
             )
         if self.model_profile is not None:
+            if self.model_profile.create_runtime_config is not None:
+                self.runtime_config = self.model_profile.create_runtime_config(
+                    self, server_args
+                )
             _apply_attention_defaults(
                 server_args,
                 name=resolve_architecture(self.hf_config),

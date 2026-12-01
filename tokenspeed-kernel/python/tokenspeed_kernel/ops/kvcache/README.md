@@ -67,7 +67,7 @@ metadata pointer in a graph. Model forward graph replay is unchanged.
 The private `_cute_dsl` Python package ships in both wheels and source archives.
 NVIDIA tests check the GPU vendor before importing CuTe; ROCm also exposes
 `torch.cuda`, so GPU availability alone does not identify this backend.
-It accepts physical history IDs (positive int32; zero/negative are invalid),
+It accepts physical history IDs (positive int64; zero/negative are invalid),
 request IDs (int32 or scheduler int64), persistent hot tags/LRU, and preallocated
 scratch. An invocation resolves the whole request's Q×K selection union.
 Original order, duplicate references, and invalid masks survive in the output.
@@ -81,8 +81,19 @@ tags, an unconditional device trap rejects capacity overflow; probes are bounded
 The new LRU is remaining old slots, installed misses, then protected old slots.
 Reserved/ring rows participate in lookup but cannot be victims.
 
-The hash uses two int32 arrays at a load factor ≤0.5. `hash_geometry` selects
-shared tables up to 128 KiB, and budgeted global tables above that threshold.
+History tags, hash keys, miss/writeback history IDs, and complete hot row
+addresses use int64 throughout lookup, seeding and accepted-prefix writeback.
+The final Top-K read mapping remains int32 for attention's read ABI, so the
+bound configuration rejects hot partitions whose row addresses exceed int32.
+This does not limit authoritative Host history addresses. Page IDs, logical
+positions, request IDs, counts, and per-request LRU slot indices retain their
+existing types. Runtime-scaled address products widen before multiplication.
+The allocator and budget planner share per-entry widths, including int64
+`entry_dest` scratch and int32 final read mappings.
+
+The hash uses int64 keys and int32 owners at a load factor ≤0.5.
+`hash_geometry` selects shared tables whose keys and owners occupy at most
+128 KiB, and budgeted global tables above that threshold.
 Global `entry_dest` separates canonical destinations from the final output.
 Miss pairs occupy their canonical input positions, with other entries masked;
 the static copy grid therefore requires no CPU read of the miss count.
@@ -102,6 +113,15 @@ The residency path uses only CuTe DSL. The former resident/selection sorting,
 binary-search lookup, and adjacent-entry miss deduplication have been removed.
 Hash ownership merges duplicate loads while preserving all attention references;
 upstream top-k ordering remains part of the attention numerical contract.
+
+## KVP page tables
+
+Under KV parallelism (KVP), `virtual_pages_to_local_table` translates a
+virtual page table to one rank's local pages in one launch. A page lies in
+virtual block `page // pages_per_block`, which the cyclic block rule of
+`virtual_slots_to_local` places with the page's offset kept; pages the rank
+does not hold become -1 rather than a safe 0, so the table needs no owner
+mask.
 
 ## Ascend KVP page compaction
 

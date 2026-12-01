@@ -1,7 +1,5 @@
 """Concrete cache-pool construction from a prepared cache spec."""
 
-from collections.abc import Callable
-
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
     SoftmaxAttnConfig,
@@ -16,6 +14,7 @@ from tokenspeed.runtime.layers.attention.configs.msa import MSAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import CachePoolSpec
+from tokenspeed.runtime.layers.attention.kv_cache.registration import _POOL_FACTORIES
 
 
 def create_cache_arena(
@@ -320,20 +319,6 @@ def _hybrid_kda_pool(
 # family -> the pool its recipe's plan binds to. A factory takes
 # ``(spec, config, arena, *, num_layers, rank, field_layer_offset)``. Plugins
 # add families via ``tokenspeed.runtime.plugins.registry.register_cache_pool``.
-_POOL_FACTORIES: dict[str, Callable[..., CachePool]] = {
-    "mha": _mha_shaped_pool,
-    "inkling": _mha_shaped_pool,
-    "qwen_gdn": _mha_shaped_pool,
-    "qwen4_exp": _mha_shaped_pool,
-    "mamba2": _mha_shaped_pool,
-    "mla": _mla_pool,
-    "kimi_k3": _hybrid_kda_pool,
-    "dsa": _dsa_pool,
-    "dots3_note": _dots3_note_pool,
-    "msa": _msa_pool,
-    "glm53_flash": _glm53_flash_pool,
-    "deepseek_v41": _deepseek_v41_pool,
-}
 
 
 def create_cache_pool(

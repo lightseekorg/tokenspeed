@@ -15,7 +15,7 @@ For a compact compatibility table, see
 | `--model` | Equivalent to positional `model`. |
 | `--tokenizer` | Tokenizer path when it differs from the model path. |
 | `--tokenizer-mode` | Select tokenizer behavior. `auto` uses fast tokenizers and model-specific hooks when available. |
-| `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `instanttensor`, `runai_streamer`, `npcache`, `dummy`, or `extensible`. See [InstantTensor](/guides/instanttensor) for the accelerated NVIDIA loader. `runai_streamer` requires `runai-model-streamer>=0.16.1` and streams safetensors from local paths or object-store URIs (`gs://`, `s3://`). |
+| `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `runai_streamer`, `npcache`, `dummy`, or `extensible`. `runai_streamer` requires `runai-model-streamer>=0.16.1` and streams safetensors from local paths or object-store URIs (`gs://`, `s3://`). |
 | `--model-loader-extra-config` | Optional JSON object of loader-specific options. For `runai_streamer` (requires `runai-model-streamer>=0.16.1`, or `pip install "tokenspeed[runai]"`): `concurrency` (positive int), `memory_limit` (non-negative int bytes), `distributed` (bool), and `distributed_scope` (`"local"` or `"global"`, required when `distributed` is `true` and rejected when `false`). `"local"` sets `RUNAI_STREAMER_DIST_GLOBAL=0` (broadcast within each node); `"global"` sets `RUNAI_STREAMER_DIST_GLOBAL=1` (shard reads and broadcast across all hosts in the default NCCL process group). Distributed streaming requires CUDA and a multi-rank process group with NCCL serving CUDA, pins `RUNAI_STREAMER_DIST=1`, and streams through `cuda:<rank>` (subject to `runai-model-streamer`'s internal `2 * max_chunk` free-VRAM check). Yielded tensors are copied out of streamer staging buffers to standalone CPU storage in both distributed and non-distributed modes. |
 | `--trust-remote-code` | Allow custom model code from the model repository. |
 | `--revision` | Model branch, tag, or commit. |
@@ -51,6 +51,17 @@ files with the checkpoint. Pass a custom filename pattern through
 `{"pattern": "model-rank-{rank}-part-{part}.safetensors"}`. The serving CLI does
 not expose this loader or its extra configuration.
 
+## Plugin server arguments
+
+Installed plugins may register typed options for the flat `--extra-server-args`
+JSON object, for example `--extra-server-args '{"extension_tile_size":64}'` when
+a plugin owns that field. This is the only CLI entry for plugin options;
+registration does not add per-field flags. Python callers pass the same dictionary through
+`ServerArgs(extra_server_args=...)`. Unknown fields, invalid values and duplicate
+field registrations are rejected. HF overrides remain for model definitions.
+See [plugin server arguments](../design/plugin-server-args.md) for registration
+and model-construction contracts.
+
 ## Sparse KV offloading
 
 `--kv-offload-config` accepts a JSON object with four required fields:
@@ -60,9 +71,10 @@ boolean enabling cross-layer prefetch). Omitting the argument disables offload.
 The model cache recipe validates supported fields, selection capacity, and
 execution constraints; unsupported recipes reject the configuration.
 
-Model-specific behavior stays in `--hf-overrides`. For a plugin supporting a
-window ring, set its `kv_offload_window_ring` option explicitly. Do not put
-`window_ring` in the runtime object or use the legacy `hf_overrides.kv_offload`
+Plugin execution options use `--extra-server-args`, a flat JSON object whose
+fields are registered and validated by the owning plugin. For a plugin supporting
+a window ring, set `kv_offload_window_ring` there explicitly. Do not put
+`window_ring` in the offload object or use the legacy `hf_overrides.kv_offload`
 entry; both are rejected. This option does not enable MTP, CUDA Graph, scheduler
 overlap, or change numerical settings implicitly.
 
@@ -207,6 +219,8 @@ policy applies in eager execution, graph replay and chain verification.
 | Parameter | Purpose |
 | --- | --- |
 | `--enable-output-logprobs` | Gate for every logprob request. Off by default; the sampler gathers logprobs only when on, and a request asking for them on a server without the flag is rejected. |
+| `--full-vocab-top-k K` | Enable fixed-width binary head/tail scoring for requests with `return_full_vocab_topk=true`; 0 disables it. Requires output logprobs, a blockwise logprob order, and request `top_logprobs_num=K` (1–128). See [binary output](../design/full-vocabulary-output.md). |
+| `--full-vocab-top-k-solution SOLUTION` | Explicit block-sum-exp provider for binary full-vocabulary scoring; required when K is nonzero. Choose the provider matching the deployment's numerical contract. |
 | `--input-logprob-chunk-tokens` | Prompt rows pushed through the LM head per chunk when a request asks for prompt (input) logprobs. Defaults to `256`. A sizing knob only: the transient per-chunk cost is about `chunk × vocab × (2 + 2 + 4)` bytes (the bf16 logits shard, the bf16 TP-gathered logits, the fp32 log-softmax), so the default costs about 256 MiB at a 128K vocabulary, and the value never changes a result (log-softmax is row-local). |
 
 A request asks for logprobs with `return_logprob`. Its output frames carry
@@ -322,6 +336,14 @@ DP rank holds it (see
 [Weight updates under attention DP](#weight-updates-under-attention-dp)).
 Real rollout log probabilities require `--enable-output-logprobs`.
 
+A one-rank world (TP1, no DP) defaults `NCCL_BUFFSIZE` to 64 KiB for its
+process, since its own communicators move no data between peers. NCCL reads
+the size once per process, so the NCCL group that `init_weights_update_group`
+joins inherits it, and weight broadcasts stage through those small buffers;
+the engine warns when it joins. For RL weight sync on a single-GPU engine, set
+`NCCL_BUFFSIZE` in the server environment (for example `4194304`, NCCL's
+default); an explicit setting is never overridden.
+
 #### Releasing GPU memory (`--enable-memory-saver`)
 
 Set `--weight-memory-policy cpu_backup|discard` explicitly whenever
@@ -404,7 +426,14 @@ kernel, or the Gluon kernel on gfx950), reload in place.
 For a safetensors checkpoint the shard headers are read before the first
 write. A shard shorter than its header declares (for example, one still being
 written) or a tensor whose shape differs from the same name in the checkpoint
-the model holds fails the request with the weights unchanged. A failure after
+the model holds fails the request with the weights unchanged. The held shapes
+are captured from the files selected at startup, so this check survives removal
+of the original source. A dummy/config-only startup snapshots already-local
+safetensors headers if readable; it does not download weights for this check.
+Unreadable optional dummy headers produce a warning and an empty snapshot.
+Without a snapshot (including object-store streams and loaders that do not
+provide canonical checkpoint shapes), only the new shards' header validity is
+checked, without a held-source shape comparison. A failure after
 the load has started says that the worker's weights may now mix the two
 checkpoints: reload a complete checkpoint or restart the engine before relying
 on its output. The weight version does not advance on any failure.
@@ -507,8 +536,16 @@ Trainer-side contract:
 
 Host L2 allocation honors PyTorch's original allocator environment variables;
 TokenSpeed does not temporarily override the user's registration or thread
-settings. With no allocator configuration, the original serial path is used.
-To opt into parallel page touching and `cudaHostRegister`, set before startup:
+settings. With no registration option set, NVIDIA uses the original serial
+path. On ROCm the launcher instead defaults to parallel registration
+(`pinned_use_hip_host_register:True,pinned_num_register_threads:64`), which
+page-locks large buffers faster than serial `hipHostMalloc`: about 3x on bare
+metal with the GPUs in IOMMU passthrough, and orders of magnitude on cloud VMs
+behind a virtualizing IOMMU, where serial allocation of a large Host L2 can hold
+startup for tens of minutes. Setting any registration
+option, in either the `cuda` or `hip` spelling, keeps your choice.
+To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
+startup:
 
 ```bash
 export PYTORCH_ALLOC_CONF="pinned_use_cuda_host_register:True,pinned_num_register_threads:8"
@@ -541,7 +578,8 @@ LCM blocks when possible. Other policies keep their original allocation sizes.
 | `--chunked-prefill-size` | Token budget the scheduler may issue in one iteration; it also bounds the multimodal placeholder tokens one encoder call produces (an item larger than that runs alone). Defaults to `8192`. Set `-1` to disable chunked prefill. On Muse Spark with Iris owned-row prefill (gfx950, attention TP 4 or 8), chunks above 8192 tokens stay on the owned-row layout instead of replicated rows: their attention-output and expert sums are then taken in another order, and the owned-row buffers grow with the chunk size (three per-rank buffers of that many 8192-wide BF16 rows), up to 24576 rows: larger chunks replicate their rows; `--numerics rl-bitwise` keeps 8192. |
 | `--prefill-chunk-yield-tokens` | Prefill servers: the room, in tokens, a prefill chunk that cannot finish its prompt makes for bootstrapped prompts waiting behind it that fit whole (counted past their prefix hit), so they run complete in the same forward instead of waiting for the long prompt's chunk to pass. The chunk ends on an earlier page and gives up fewer than N plus one page, only while such prompts wait and only what they take, so the long prompt keeps about half of every round or more. `0` (default) is off: no chunk gives way; at most half of `--chunked-prefill-size`; a decode server ignores it. Whatever N, a prefill server fills the budget a chunk leaves on its own with bootstrapped prompts that fit whole in it; [scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue) describes both. |
 | `--max-prefill-tokens` | Prefill token budget used when chunked prefill is disabled. Defaults to `8192`. |
-| `--enable-short-prefill-first` | Prefill and aggregated servers: rank new local prefills by remaining work after Device/Host prefix reuse, including replay work, with stable ties and oldest-request protection after eight successful bypasses. Resident chunks keep priority. Off by default, preserving submission order ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
+| `--prefill-scheduling-policy` | Select local engine prefill admission order: fifo preserves submission order; short-prefill-first ranks remaining work after reusable Device/Host prefixes, including replay work, with stable ties and oldest-request protection after eight successful bypasses. Both policies keep resident chunks first. Unset preserves the default or the legacy short-prefill flag; cannot be combined with `--enable-short-prefill-first` ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
+| `--enable-short-prefill-first` | Legacy flag temporarily retained for backward compatibility. Use `--prefill-scheduling-policy short-prefill-first` for new configurations and migrate existing uses to that option. Selects the same short-prefill-first policy on prefill and aggregated servers. Cannot be combined with `--prefill-scheduling-policy`. Off by default, preserving submission order ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
 | `--prefill-decode-interval` | After a round that runs a prefill chunk, run this many decode rounds before the next prefill round, unless no decode can run or `--prefill-interval-min-decoding` waives it. Every chunk starts a new interval, but no prompt is held back more than this many decode rounds in total (per chunk under `--max-consecutive-prefill-rounds`; below `--prefill-interval-min-decoding` the count may pass it), so running decodes stall less often and, while that threshold is met or unset, TTFT grows by at most this many decode steps; below it, one decode round follows each run of at most `--max-consecutive-prefill-rounds` prefill rounds that held decodes back. Aggregated serving only. `0` (default) is off; nonzero values are mutually exclusive with the [DP prefill gate](../design/prefill-delay.md) ([scheduler §3.3](../design/scheduler.md#33-fused--one-engine-everything-local)). |
 | `--prefill-decode-min-interval` | After every round that runs a prefill chunk, run at least this many decode rounds before the next prefill round, unless no decode can run or `--prefill-interval-min-decoding` waives it. Unlike `--prefill-decode-interval`, this floor still applies once a prompt has been held back for its full interval, so a long prompt's chunks alternate with decode rounds instead of stalling running decodes back to back. Aggregated serving only. `0` (default) is off; nonzero values are mutually exclusive with the [DP prefill gate](../design/prefill-delay.md). |
 | `--max-consecutive-prefill-rounds` | With `--prefill-decode-interval`: the most back-to-back prefill rounds that hold a decode back while an overdue prompt suspends the interval. The round that reaches it owes the decodes the whole interval again, and a prompt's held-back count restarts whenever one of its chunks runs, so the interval's bound applies to each chunk. Rounds with nothing to decode, and in mixed mode rounds that decode beside their prefill, end the run. Aggregated serving only. `0` (default) keeps the unbounded suspension ([scheduler §3.3](../design/scheduler.md#33-fused--one-engine-everything-local)). |
@@ -716,6 +754,8 @@ parser option keeps its existing behavior.
 | `--speculative-draft-model-path` | Draft model path or repo ID. |
 | `--speculative-draft-model-revision` | Branch, tag, or commit of a draft in its own repo. Defaults to the repo's default branch. A draft inside the target checkpoint uses `--revision`. |
 | `--speculative-draft-model-quantization` | Draft model quantization. Defaults to `unquant`. |
+| `--speculative-draft-lm-head-quantization {none,fp8_weight_only}` | Qwen3.8 MTP: `fp8_weight_only` makes a copy of the target's 16-bit LM head with E4M3 rows and one FP32 scale per vocabulary row at startup (allocated with the draft's weights, counted before the KV-cache budget; releasing `weights` releases it), and the draft steps project through it (`gemm.mv_fp8_weight`, half the bytes of the BF16 head); the target's verify keeps the BF16 head, so target outputs are unchanged. A draft numerics change: it can change acceptance, refused under `--numerics rl-bitwise` and `--model-update-config`. `none` (default) shares the target's head. |
+| `--speculative-draft-moe-quantization {none,mxfp4}` | Qwen3.8 MTP: `mxfp4` quantizes the draft layer's BF16 routed experts to MXFP4 while they load, with the target's AMD Quark scheme (E8M0 scales from the group amax rounded to E2M1's mantissa, round-half-even codes; a serialized Quark expert re-quantizes to the same bits), so the draft runs the target's MXFP4 MoE kernels; the draft's other modules stay BF16. A draft numerics change, refused under `--numerics rl-bitwise`, `--model-update-config` and `--decode-monokernel`. `none` (default) keeps them BF16. |
 | `--speculative-num-steps` | Number of draft model steps. Defaults to `3`. |
 | `--speculative-num-draft-tokens` | Number of draft tokens. Defaults to `--speculative-num-steps + 1`; required for draft trees. |
 | `--synthetic-acceptance-length` | Benchmark-only mean emitted tokens per speculative verification, including the guaranteed target token. Unset disables it. |
@@ -2322,18 +2362,24 @@ request computes the prefix itself.
 | `--peer-prefix-min-fetch-tokens` | 256 | The fewest tokens past the local prefix hit worth reading from a peer. |
 | `--peer-prefix-landing-tier` | required | `device` reads the prefix into the GPU pages the request's admission allocates, which wait out the transfer; `host` reads it into Host blocks before the admission, which then takes it as a Host hit, at the cost of Host capacity and one host-to-device copy ([RFC 0006](../rfcs/0006-disk-tier.md)). |
 
-Peer sharing needs the Host tier (`--enable-kvstore`) and prefix caching.
-A `--disaggregation-mode decode` server serves the history it decoded, its
-prompts and replies, so the next turn's prefill server reads a reply rather
-than computing it; it never reads itself, since its prefill server sends what
-it lacks ([RFC 0005](../rfcs/0005-runtime-pd-roles.md)). Run it with
-`--kvstore-write-policy write_back` for its Host to hold what its GPU evicts.
+Peer sharing requires prefix caching. Prefill and fused workers also require
+Host L2 (`--enable-kvstore`). A Decode worker receives its prompt through
+the [PD path](../rfcs/0005-runtime-pd-roles.md) and offers the prompt and
+generated tokens to subsequent Prefill requests. With Host L2 enabled, use
+`--kvstore-write-policy write_back` to retain pages evicted from Device.
+
+A TP1/KVP1 Decode worker can serve device-resident prefixes with
+`--disable-kvstore --peer-prefix-landing-tier device` and a configured
+`--peer-prefix-port`. Omit the Host write-back policy in this mode. A
+TP8/KVP8 Prefill worker can read the resident history, including draft cache
+fields. Once the Decode worker evicts those pages, it cannot serve them.
+
 Peer sharing is refused with
 `--kvstore-storage-backend`, `--pipeline-parallel-size > 1`,
 `--query-context-parallel-size > 1` and `--enable-memory-saver` (releasing
-Device KV memory invalidates registered Mooncake MRs); the
-scheduler also refuses KV-page sharding (`--kv-parallel-size` with sharded
-groups). RDMA devices come from `--disaggregation-ib-device`. Replicas read
+Device KV memory invalidates registered Mooncake MRs). KV-page sharding
+requires the [sharded peer protocol](../rfcs/0004-peer-prefix-sharing.md).
+RDMA devices come from `--disaggregation-ib-device`. Replicas read
 each other within one namespace when their configured model and draft revisions,
 cache layout and numerical settings are compatible. Deploy the same weights on
 all peers and identify each generation with the same `--weight-version`. At

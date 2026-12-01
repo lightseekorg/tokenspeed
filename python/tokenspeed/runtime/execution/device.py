@@ -386,6 +386,7 @@ class DeviceBuild:
     shared_l2_client_config: SharedL2ClientConfig | None
     encoder_model_facts: Any
     peer_geometry: PeerGeometry | None
+    peer_deployment_id: str | None = None
 
 
 class DeviceRole(enum.Enum):
@@ -1856,6 +1857,7 @@ def build_device_side(
     from tokenspeed.runtime.layers.attention.registry import (
         create_attn_components,
     )
+    from tokenspeed.runtime.models.deepseek_v41_engram import RowShardedEngramEmbedding
     from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin
 
     target, draft = create_model_runner(
@@ -1923,6 +1925,33 @@ def build_device_side(
             prepare_all_reduce_runtime(groups, draft_model_config.dtype, backend=None)
     if communication_first:
         prepare_multimodal()
+
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager as pg_manager,
+    )
+    from tokenspeed.runtime.plugins.registry import (
+        PostModelInitContext,
+        get_post_model_init_hooks,
+    )
+
+    hooks = get_post_model_init_hooks()
+    if hooks:
+        with startup_phase("model.post_init"):
+            mapping = server_args.mapping
+            context = PostModelInitContext(
+                server_args=server_args,
+                model_config=model_config,
+                draft_model_config=draft_model_config,
+                mapping=mapping,
+                device=torch.device(server_args.device, gpu_id),
+                world_cpu_group=(
+                    pg_manager.get_process_group("gloo", mapping.world_group)
+                    if mapping.world_size > 1
+                    else None
+                ),
+            )
+            for hook in hooks:
+                hook(context)
 
     post_profile_bytes = recv_pool_bytes(server_args, model_config.is_multimodal_active)
     if post_profile_bytes:
@@ -2079,13 +2108,12 @@ def build_device_side(
     host_cache_executor = None
     host_cache = None
     host_tail_packing = {}
-    if server_args.enable_kvstore:
-        from tokenspeed.runtime.cache.host_storage import compute_host_group_packing
+    contract = views.token_to_kv_pool.arena.runtime_contract
+    if server_args.enable_kvstore or peer_outbox is not None:
         from tokenspeed.runtime.cache.transfer.layout import (
             combine_cache_transfer_layouts,
         )
 
-        contract = views.token_to_kv_pool.arena.runtime_contract
         layout = combine_cache_transfer_layouts(
             views.token_to_kv_pool.cache_transfer_layout(),
             (
@@ -2095,6 +2123,9 @@ def build_device_side(
             ),
             group_ids=tuple(spec.group_id for spec in contract.group_specs),
         )
+    if server_args.enable_kvstore:
+        from tokenspeed.runtime.cache.host_storage import compute_host_group_packing
+
         shards = {spec.group_id: spec.shard_count for spec in contract.group_specs}
         host_tail_packing = {
             group.group_id: packing * shards[group.group_id]
@@ -2110,7 +2141,7 @@ def build_device_side(
         }
     snapshot_pool = _retraction_pool_request(
         server_args,
-        views.token_to_kv_pool.arena.runtime_contract,
+        contract,
         host_group_packing=host_tail_packing,
         max_batch_size=max_batch_size,
         max_resident_requests=max_resident_requests,
@@ -2133,12 +2164,11 @@ def build_device_side(
             if server_args.mapping.world_size > 1
             else None
         )
-        checkpoint_granularities = tuple(
-            (spec.group_id, spec.checkpoint_granularity)
-            for spec in views.token_to_kv_pool.arena.runtime_contract.group_specs
-            if spec.checkpoint_granularity is not None
-            and spec.checkpoint_granularity > 1
-        )
+    checkpoint_granularities = tuple(
+        (spec.group_id, spec.checkpoint_granularity)
+        for spec in contract.group_specs
+        if spec.checkpoint_granularity is not None and spec.checkpoint_granularity > 1
+    )
     if server_args.shared_l2_config is not None:
         from tokenspeed.runtime.cache.shared_l2.rank import join_shared_l2_pool
 
@@ -2215,15 +2245,26 @@ def build_device_side(
 
     # Per-rank GPU memory breakdown (weights by group, KV/graph/non-torch).
     if attn_tp_rank == 0:
+        draft_model = draft.model if draft is not None else None
+        host_backed_parameter_ids: set[int] = set()
+        for model in (target.model, draft_model):
+            if model is None:
+                continue
+            for module in model.modules():
+                if isinstance(module, RowShardedEngramEmbedding) and module.host_backed:
+                    host_backed_parameter_ids.update(
+                        (id(module.weight), id(module.scale))
+                    )
         log_gpu_memory_summary(
             target.model,
             gpu_id,
             global_rank,
             logger,
             device=server_args.device,
-            draft_model=draft.model if draft is not None else None,
+            draft_model=draft_model,
             kv_pool=views.token_to_kv_pool,
             draft_kv_pool=views.draft_token_to_kv_pool,
+            host_backed_parameter_ids=host_backed_parameter_ids,
         )
 
     if host_cache_executor is not None and host_cache_executor.host_storage is not None:
@@ -2241,15 +2282,25 @@ def build_device_side(
         )
 
     peer_geometry = None
+    peer_deployment_id = None
     if peer_outbox is not None:
+        from tokenspeed.runtime.cache.l3.factory import cache_layout_deployment_id
         from tokenspeed.runtime.cache.peer import build_peer_geometry, peer_semantic_id
         from tokenspeed.runtime.plugins.registry import get_peer_host_region_planner
 
-        if host_cache is None:
-            raise ValueError(
-                "peer prefix sharing needs the Host tier (--enable-kvstore)"
-            )
         arena = views.token_to_kv_pool.arena
+        peer_deployment_id = cache_layout_deployment_id(
+            server_args,
+            model_config,
+            draft_model_config,
+            cache_layout=layout,
+            checkpoint_granularities=checkpoint_granularities,
+            group_shard_counts=tuple(spec.shard_count for spec in contract.group_specs),
+            attention_backend_name=attention.attention_backend_name,
+            draft_attention_backend_name=attention.draft_attention_backend_name,
+            world_cpu_group=None,
+            for_peer=True,
+        )
         transfer_contract = b""
         mapping = server_args.mapping
         topology = (
@@ -2283,14 +2334,14 @@ def build_device_side(
             scheduler_group_ids=tuple(
                 spec.group_id for spec in arena.runtime_contract.group_specs
             ),
-            groups=host_cache.groups,
+            groups=layout.groups,
             field_addresses={
                 field.field_id: arena.field_address(field.field_id)
-                for group in host_cache.groups
+                for group in layout.groups
                 for field in group.fields
             },
             device_regions=arena.registration_regions(),
-            host_storage=host_cache.storage,
+            host_storage=host_cache.storage if host_cache is not None else None,
             transfer_contract=transfer_contract,
             semantic_id=(
                 peer_semantic_id(
@@ -2303,8 +2354,16 @@ def build_device_side(
                 if transfer_contract
                 else b""
             ),
-            host_virtual_bounds=host_cache.ownership.host_virtual_counts,
-            host_region_planner=get_peer_host_region_planner(server_args.device),
+            host_virtual_bounds=(
+                host_cache.ownership.host_virtual_counts
+                if host_cache is not None
+                else ()
+            ),
+            host_region_planner=(
+                get_peer_host_region_planner(server_args.device)
+                if host_cache is not None
+                else None
+            ),
         )
 
     kv_transfer = kv_transfer_builder(
@@ -2405,6 +2464,7 @@ def build_device_side(
         host_cache=host_cache,
         shared_l2_client_config=shared_l2_client_config,
         peer_geometry=peer_geometry,
+        peer_deployment_id=peer_deployment_id,
         specs=specs,
         transfer=kv_transfer,
         encoder_model_facts=encoder_model_facts,

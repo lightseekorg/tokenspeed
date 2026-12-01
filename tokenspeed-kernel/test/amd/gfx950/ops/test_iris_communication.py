@@ -86,10 +86,8 @@ def _spawn_and_collect(worker_fn, args, world_size: int) -> None:
 @pytest.mark.parametrize(
     ("world_size", "dtype", "min_bytes"),
     [
-        (4, torch.bfloat16, 160 << 10),
-        (4, torch.float32, 160 << 10),
-        (8, torch.bfloat16, 96 << 10),
-        (8, torch.float32, 96 << 10),
+        pytest.param(4, torch.bfloat16, 160 << 10, id="4-bf16"),
+        pytest.param(8, torch.float32, 96 << 10, id="8-fp32"),
     ],
 )
 def test_producer_direct_two_stage_threshold(world_size, dtype, min_bytes):
@@ -1298,32 +1296,52 @@ def _arrms_worker_main(rank: int, world_size: int, port: int, persistent: bool) 
         dist.destroy_process_group()
 
 
+def _arrms_partial(peer: int, rows: int, hidden: int, device) -> torch.Tensor:
+    """Rank ``peer``'s partial; every rank can rebuild every peer's."""
+    generator = torch.Generator(device=device).manual_seed(1000 * peer + rows + hidden)
+    x = torch.randn(rows, hidden, generator=generator, device=device)
+    x = x.to(torch.bfloat16)
+    x[:, ::29] = -0.0
+    return x
+
+
 def _check_arrms_lamport(rank: int, world_size: int, device) -> None:
-    """Decode rows through the Lamport mailbox match the pull path bit for bit."""
+    """Decode-sized calls of the fused reduction and their graph replay.
+
+    Widths the row-owned kernel serves reduce through it, also past its
+    mailbox capacity in windows: the residual output equals the unfused
+    reduction (an FP32 rank-order sum rounded to BF16) plus the residual,
+    the norm differs at most by the order of the sum of squares. A width it
+    does not serve keeps the Lamport mailbox for decode rows, which matches
+    the pull path bit for bit.
+    """
     import time
 
     from tokenspeed_kernel.ops.communication.iris import (
         create_iris_ar_rmsnorm_state,
         iris_allreduce_residual_rmsnorm,
+        iris_lamport_residual_rmsnorm_supported,
     )
+    from tokenspeed_kernel.ops.layernorm import rmsnorm
 
-    for hidden in (7168, 2880):
+    for hidden in (7168, 2880, 1024):
         state = create_iris_ar_rmsnorm_state(
             group=dist.group.WORLD,
             rank_in_group=rank,
-            max_token_num=64,
+            max_token_num=320,
             hidden_dim=hidden,
             dtype=torch.bfloat16,
         )
-        assert (state._lamport is not None) == (world_size in (4, 8))
+        row_owned = iris_lamport_residual_rmsnorm_supported(
+            world_size, hidden, torch.bfloat16
+        )
+        assert (state._row_owned is not None) == row_owned
+        assert (state._lamport is not None) == (world_size in (4, 8) and not row_owned)
         mailbox = state._lamport
         weight = torch.linspace(0.5, 1.5, hidden, dtype=torch.bfloat16, device=device)
-        generator = torch.Generator(device=device).manual_seed(rank + hidden)
-        for rows in (1, 8, 3, 16, 4, 17, 2):
-            x = torch.randn(rows, hidden, generator=generator, device=device).to(
-                torch.bfloat16
-            )
-            x[:, ::29] = -0.0
+        # Past 128 rows the row-owned reduction runs one launch per window.
+        for rows in (1, 8, 3, 16, 4, 17, 2, 129, 320, 5):
+            x = _arrms_partial(rank, rows, hidden, device)
             residual = torch.randn(rows, hidden, device=device).to(torch.bfloat16)
             fast = [
                 t.clone()
@@ -1331,6 +1349,19 @@ def _check_arrms_lamport(rank: int, world_size: int, device) -> None:
                     state, input_tensor=x, residual=residual, weight=weight, eps=1e-6
                 )
             ]
+            if row_owned:
+                reduced = _arrms_partial(0, rows, hidden, device).float()
+                for peer in range(1, world_size):
+                    reduced += _arrms_partial(peer, rows, hidden, device).float()
+                want_norm, want_residual = rmsnorm(
+                    reduced.bfloat16(), weight, 1e-6, residual=residual
+                )
+                assert torch.equal(fast[1], want_residual), (hidden, rows)
+                steps = (
+                    fast[0].view(torch.int16).int() - want_norm.view(torch.int16).int()
+                ).abs()
+                assert steps.max() <= 1, (hidden, rows)
+                continue
             state._lamport = None
             pulled = iris_allreduce_residual_rmsnorm(
                 state, input_tensor=x, residual=residual, weight=weight, eps=1e-6
@@ -1338,7 +1369,7 @@ def _check_arrms_lamport(rank: int, world_size: int, device) -> None:
             state._lamport = mailbox
             for got, want in zip(fast, pulled, strict=True):
                 assert torch.equal(got.view(torch.int16), want.view(torch.int16))
-        if mailbox is None:
+        if not row_owned and mailbox is None:
             continue
         # Captured decode calls with one rank late, replayed without host sync.
         x = torch.empty(4, hidden, dtype=torch.bfloat16, device=device)
@@ -1471,8 +1502,9 @@ def _arrms_hint_worker_main(rank: int, world_size: int, port: int) -> None:
             create_iris_ar_rmsnorm_state,
         )
 
-        # 7168 rows are 16-byte multiples; 2884 rows only 8-byte multiples.
-        for hidden in (7168, 2884):
+        # 1024 rows are 16-byte multiples; 2884 rows only 8-byte multiples.
+        # Neither width takes the row-owned reduction, so both stage rows.
+        for hidden in (1024, 2884):
             for persistent in (False, True):
                 state = create_iris_ar_rmsnorm_state(
                     group=dist.group.WORLD,

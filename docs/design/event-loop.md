@@ -70,6 +70,39 @@ encode requests.
 The launcher snapshots each rank's environment inside its start context so
 allocator preload hooks reach the child along with the native logging defaults.
 
+Runtime plugins may register `register_post_model_init_hook(name, hook)` through
+`tokenspeed.runtime.plugins.registry`. Each language-model engine rank invokes
+an immutable snapshot of these synchronous callbacks in name order, once during startup,
+after target and local draft loading, multimodal preparation and communication
+preparation, and before the first cache profile or allocation. Cache rebuilds
+do not invoke them again. Encode-only engines do not run these hooks.
+`PostModelInitContext` exposes launch parameters, model configurations, mapping,
+the local device and the world CPU process group; it exposes no device model. The group includes pipeline stages without
+a draft. Hooks own their synchronization, must run in the same order on every
+rank, and propagate failures to startup. Registration joins the plugin loader's
+normal recording and rollback.
+
+The host reads its tokenizer and preserves safetensors shapes from the selected
+files while loading weights, before this boundary. Dummy/config-only startup
+snapshots already-local safetensors headers if present, without downloading a
+checkpoint for this metadata. Unreadable optional dummy headers are warned
+about and leave an empty snapshot, so an incomplete checkpoint cannot prevent
+a weights-free startup. Later disk updates validate against the saved
+shapes rather than reopening the initial source. Rank-local state and custom
+loaders must supply canonical checkpoint shapes to support this comparison;
+their storage layouts need not match a regular checkpoint. Without a snapshot,
+new shards are still validated before loading. Explicit reload requests require
+the new checkpoint they name.
+
+Plugins must prepare their own metadata before retiring a source. The world
+CPU group coordinates one engine only: a source shared by independently
+starting engines (including prefill/decode or external frontends and encode
+services) requires cross-engine coordination owned by the plugin, or a separate
+copy for each engine. A barrier on this group alone cannot protect that source.
+Hooks must not retain GPU allocations after startup except in the memory
+saver's CPU-backed named regions, preserving zero occupancy on weights release
+and restoration on resume.
+
 What an engine registers with tells its frontend what it serves: the
 request types it takes (an encode server takes encode requests only), the
 field order of the positional structs on its wire, its role and, for a
@@ -91,6 +124,29 @@ interpret an LCM block as a fixed-size token page.
 
 EPD encode-mode metric ownership and units are documented in
 [encoder-metrics.md](encoder-metrics.md).
+
+## Binary full-vocabulary outputs
+
+A request may set `return_full_vocab_topk` and select the server's fixed
+`--full-vocab-top-k` width through `top_logprobs_num`. Ingress requires
+sampled logprobs, a blockwise normalizer and the unmodified
+full-vocabulary temperature-one distribution; pipeline parallelism is refused.
+This does not change the semantics of ordinary requests in the same batch.
+
+The forward reports sampled logprobs and a flat binary matrix in output-token
+order, including verification padding. One pinned D2H allocation owns both;
+the existing copy event lands it before Rust copies the exported buffer views. The existing commit loop selects accepted
+positions, validates rows and appends only emitted tokens, stopping at the
+same condition as token output. The request owns the packed bytes, which the
+transport sends as `output_full_vocab_topk` (MessagePack binary). Public
+frontends decide how to consume these bytes; the event loop performs no
+external storage or publication I/O.
+
+P/D completion carries the first token's packed row beside its sampled
+logprob. Decode validates and owns it before appending later decode rows.
+Missing or invalid rows abort the requesting sequence rather than producing
+misaligned output; older peers can omit the frame only for ordinary requests.
+
 
 ## Request identity and submission failures
 
@@ -427,6 +483,25 @@ each image's other rows with NCCL broadcasts — on the forward thread, the
 same issuing thread as the model's collectives, which keeps the cross-rank
 launch order. `epd_released`, a completion query, reports the slots whose
 copies finished, so the receiver leases them again.
+
+A failed embedding receive retains its published slots until the expected encode
+rank confirms that its writes retired. Empty shards hold no receive memory:
+their cancellation retries do not block memory drain. Cancellation retries
+continue without staged requests; elapsed time never releases a slot. Queued and
+executing writes own their retirement through RAII. Fanout destinations retire
+independently; unknown native-write outcomes pin those destinations and the shared
+source, blocking memory release until the transport can be torn down safely.
+Replies must match the receiver incarnation, room, lease generation and encode
+rank; retired generations and failed rooms cannot be revived by delayed messages.
+Empty-lease replay fences use the receiver incarnation and room, independently
+of physical slots. They remain until sender teardown, since messages have no
+bounded lifetime; their metadata grows with the number of distinct empty rooms.
+
+Duplicate rooms and conflicting destinations cannot replace existing ownership.
+Encode completion is consumed before its source admission is reused; successful
+receive slots wait for the data plane's local copy. These rules apply per rank
+under TP and row sharding, with replica-wide agreement on request admission.
+The lease-aware E/P wire requires matching versions.
 
 An EPD encode rank's loop is its own, with the same split. Each round the
 attention-TP group's first rank relays the frontend's requests to the
@@ -930,6 +1005,14 @@ registered, before CUDA capture begins. They keep their addresses and values
 across weights sleep/wake; the graph's private temporary buffers remain
 discardable under the separate `cuda_graph` tag.
 
+When deterministic RS/AG is forced and communication fusion is disabled,
+startup does not allocate unused TRTLLM IPC or MNNVL workspaces. These would
+otherwise retain ordinary allocator segments across sleep even though the
+selected collective route never consumes them. Fusion that is enabled, either
+explicitly or by topology-dependent defaults, still prepares its workspace
+before serving. The skip therefore requires fusion to resolve to disabled;
+forcing deterministic RS/AG alone does not guarantee this.
+
 A resume containing NCCL uses the same-round operation gate: it waits until
 every attention-DP engine holds its resume before entering device collectives.
 For engines with DP projections, the NCCL release drops captured graphs before
@@ -1403,7 +1486,7 @@ identical cancellation or status occupies at most one queued/in-flight entry.
 Queue refusal fails registration/manifest publication; partial publication
 still uses the cancellation fence. Cancellation polling retries refused or
 undelivered notifications. Network delivery itself remains best effort: a
-locally accepted message is not a remote acknowledgment. A connect or send
+locally accepted message is not a remote acknowledgment. A connect or send I/O
 failure discards that endpoint's queued backlog and retires its task; it does
 not spend another I/O timeout on every queued message. Requests still use
 their failure/timeout and cancellation paths. After 60 seconds with no queued
@@ -1412,6 +1495,30 @@ registry entry. The next send recreates them. Idle retirement and enqueue
 share a lock so a new message cannot be stranded on a closing FIFO; an old
 task's teardown cannot erase its replacement. Socket retirement does not
 retire cache identities, room tombstones or possible remote writes.
+
+Before buffering PD/EPD control frames, the project-owned ZMTP reader validates flags and
+enforces a 64 MiB payload limit per frame and multipart message, plus at most
+1024 frames per message. These sockets carry metadata; KV and embedding data
+use the transfer engine. Before READY, the handshake frame has a separate
+64 KiB limit checked before reading its body. Receive storage grows only with
+bytes actually received, never with an untrusted
+advertised length. A protocol error disconnects that peer while the PULL socket
+continues serving others; it cannot authorize request or page retirement.
+`tokenspeed-engine/crates/ts-pd/src/net/zmtp.rs`
+owns these checks and the TCP ZMTP 3.0 NULL/PUSH/PULL wire, below business-message
+decoding. It shares no receive state across connections. Each peer task owns
+its stream and dies on protocol errors or partial I/O cancellation; a listener
+owns and reaps those tasks. Inbound handshakes share the five-second I/O deadline.
+Accept errors preserve the listener and existing peer tasks: aborted or
+interrupted accepts retry immediately, while other errors log and back off
+asynchronously so resource exhaustion cannot busy-loop. The listener and its
+peers close when their task or runtime is explicitly shut down.
+The send path validates a whole message before writing it. An empty or
+over-budget local message is skipped without closing the connection or
+discarding its backlog; its pending notification reservation is released.
+Outgoing frame writes are buffered until the multipart message is complete,
+and receive errors log
+the remote TCP address. Other engine ZMQ sockets keep the upstream dependency.
 
 A decode cache's registration with a route is therefore acknowledged. Each
 registration carries an id; a prefill rank acknowledges it once the
