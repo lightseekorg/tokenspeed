@@ -469,7 +469,7 @@ def render_script(
         "--container-writable",
         "--container-remap-root",
         "--container-env=SLURM_JOB_ID,RUNNER_NAME,HF_TOKEN,"
-        "HUGGING_FACE_HUB_TOKEN,HF_HOME,XDG_CACHE_HOME,"
+        "HUGGING_FACE_HUB_TOKEN,HF_HOME,XDG_CACHE_HOME,FLASHINFER_WORKSPACE_BASE,"
         "INSTALL_TOKENSPEED_MLA_FROM_SOURCE,TOKENSPEED_CI_SOURCE_SHA,"
         "TOKENSPEED_KERNEL_TEST_PART,"
         "TOKENSPEED_CI_CHANGED_PATHS,MAX_JOBS,CMAKE_BUILD_PARALLEL_LEVEL,CARGO_BUILD_JOBS,"
@@ -532,6 +532,8 @@ export RUNNER_NAME="slurm-${{SLURM_JOB_ID}}{suffix}"
 export TOKENSPEED_CI_SOURCE_SHA={shlex.quote(source.stem)}
 export HF_HOME=/home/runner/.cache/huggingface
 export XDG_CACHE_HOME=/home/runner/.cache
+# FlashInfer appends .cache/flashinfer to this base, ignoring XDG_CACHE_HOME.
+export FLASHINFER_WORKSPACE_BASE=/home/runner
 # Slurm uses declared task labels, not the ARC runner family alias.
 unset TOKENSPEED_B200_RUNNER_LABEL
 unset GITHUB_STEP_SUMMARY GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STATE \
