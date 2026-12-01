@@ -3288,6 +3288,111 @@ def test_dsa_decode_gfx1250_k31_kvp_lse_matches_the_reference(
     torch.testing.assert_close(lse[1:], ref_lse[1:], rtol=0, atol=2e-2)
 
 
+@pytest.mark.skipif(not is_cdna5(), reason="the split partials are gfx1250's")
+def test_dsa_decode_gfx1250_graphs_share_split_partials() -> None:
+    device = "cuda"
+    num_heads = 12
+    num_slots = 8192
+    topk = 2048
+    kv_lora_rank = 512
+    qk_rope_head_dim = 64
+    softmax_scale = 1.0 / math.sqrt(128 + qk_rope_head_dim)
+    generator = _generator(device, 1251)
+    kv_cache = _randn_bf16(
+        (num_slots, kv_lora_rank + qk_rope_head_dim),
+        device=device,
+        generator=generator,
+    ).to(torch.float8_e4m3fn)
+
+    def make_inputs(rows: int):
+        q = torch.empty(
+            (rows, num_heads, kv_lora_rank + qk_rope_head_dim),
+            device=device,
+            dtype=torch.float8_e4m3fn,
+        )
+        topk_slots = torch.empty((rows, topk), device=device, dtype=torch.int32)
+        topk_lens = torch.empty((rows,), device=device, dtype=torch.int32)
+        out = torch.empty(
+            (rows, num_heads, kv_lora_rank), device=device, dtype=torch.bfloat16
+        )
+        return q, topk_slots, topk_lens, out
+
+    def fill(inputs) -> None:
+        q, topk_slots, topk_lens, _ = inputs
+        rows = q.shape[0]
+        q.copy_(_randn_bf16(q.shape, device=device, generator=generator).to(q.dtype))
+        topk_lens.copy_(
+            torch.randint(0, topk + 1, (rows,), device=device, generator=generator).to(
+                torch.int32
+            )
+        )
+        topk_lens[0] = topk
+        topk_slots.fill_(-1)
+        for row, count in enumerate(topk_lens.tolist()):
+            topk_slots[row, :count] = torch.randperm(
+                num_slots, device=device, generator=generator
+            )[:count]
+
+    def invoke(inputs) -> None:
+        q, topk_slots, topk_lens, out = inputs
+        gluon_dsa_decode(
+            q=q,
+            kv_cache=kv_cache,
+            sparse_kv_cache=None,
+            topk_slots=topk_slots,
+            topk_lens=topk_lens,
+            max_seqlen_k=131096,
+            qk_nope_head_dim=128,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            softmax_scale=softmax_scale,
+            page_size=64,
+            out=out,
+        )
+
+    def check(inputs) -> None:
+        q, topk_slots, topk_lens, out = inputs
+        ref = torch_dsa_sparse_attention(
+            q,
+            kv_cache[:, :kv_lora_rank],
+            kv_cache[:, kv_lora_rank:],
+            topk_slots,
+            topk_lens,
+            softmax_scale,
+        )
+        torch.testing.assert_close(out.float(), ref.float(), rtol=8e-2, atol=8e-2)
+
+    # A seven-draft verify (eight rows per request) and a five-draft verify
+    # with two back-to-back layers, as the runtime captures them.
+    eight = make_inputs(8)
+    six_a = make_inputs(6)
+    six_b = make_inputs(6)
+    for inputs in (eight, six_a, six_b):
+        fill(inputs)
+        invoke(inputs)
+    torch.cuda.synchronize()
+    q_device = eight[0].device
+    workspace = gfx1250_dsa_backend._SPLIT_PARTIALS[q_device]
+
+    graph_eight = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_eight):
+        invoke(eight)
+    graph_six = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_six):
+        invoke(six_a)
+        invoke(six_b)
+    assert gfx1250_dsa_backend._SPLIT_PARTIALS[q_device] is workspace
+
+    for _ in range(3):
+        for inputs in (eight, six_a, six_b):
+            fill(inputs)
+        graph_eight.replay()
+        graph_six.replay()
+        torch.cuda.synchronize()
+        for inputs in (eight, six_a, six_b):
+            check(inputs)
+
+
 @pytest.mark.skipif(
     not is_cdna4(),
     reason="GLM-5.3-Flash dense prefill is specific to gfx950",

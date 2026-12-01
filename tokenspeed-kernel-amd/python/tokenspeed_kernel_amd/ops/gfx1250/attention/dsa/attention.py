@@ -1079,6 +1079,37 @@ def _allocate_output(q: torch.Tensor, kv_lora_rank: int) -> torch.Tensor:
     )
 
 
+_SPLIT_PARTIALS: dict[torch.device, torch.Tensor] = {}
+# Graphs captured against a smaller workspace keep replaying into it.
+_RETIRED_SPLIT_PARTIALS: list[torch.Tensor] = []
+
+
+def _split_partials(
+    q: torch.Tensor, num_kv_splits: int, kv_lora_rank: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return split-K ``(m, l, acc)`` views of a persistent per-device workspace.
+
+    Every launch fully writes its partials before the reduce reads them, so
+    launches on one stream share the workspace instead of allocating from the
+    graph pool on every call.
+    """
+    stats_shape = (q.shape[0], num_kv_splits, q.shape[1])
+    stats_numel = stats_shape[0] * stats_shape[1] * stats_shape[2]
+    acc_numel = stats_numel * kv_lora_rank
+    numel = acc_numel + 2 * stats_numel
+    workspace = _SPLIT_PARTIALS.get(q.device)
+    if workspace is None or workspace.numel() < numel:
+        if workspace is not None:
+            _RETIRED_SPLIT_PARTIALS.append(workspace)
+        workspace = torch.empty((numel,), dtype=torch.float32, device=q.device)
+        _SPLIT_PARTIALS[q.device] = workspace
+    # The reducer reads acc through a TDM descriptor; keep it at the base.
+    partial_acc = workspace[:acc_numel].view(*stats_shape, kv_lora_rank)
+    partial_m = workspace[acc_numel : acc_numel + stats_numel].view(stats_shape)
+    partial_l = workspace[acc_numel + stats_numel : numel].view(stats_shape)
+    return partial_m, partial_l, partial_acc
+
+
 def _output_within_2gb(out: torch.Tensor) -> bool:
     """Return whether the output storage span stays below the 2 GiB limit."""
 
@@ -1208,16 +1239,8 @@ def _run_dense(
         num_kv_splits = 1
     needs_reduce = num_kv_splits > 1 or return_lse
     if needs_reduce:
-        partial_m = torch.empty(
-            (q.shape[0], num_kv_splits, q.shape[1]),
-            dtype=torch.float32,
-            device=q.device,
-        )
-        partial_l = torch.empty_like(partial_m)
-        partial_acc = torch.empty(
-            (q.shape[0], num_kv_splits, q.shape[1], kv_lora_rank),
-            dtype=torch.float32,
-            device=q.device,
+        partial_m, partial_l, partial_acc = _split_partials(
+            q, num_kv_splits, kv_lora_rank
         )
     else:
         partial_m = partial_l = partial_acc = out
@@ -1314,16 +1337,8 @@ def _run_packed(
         q.dtype == torch.bfloat16 or q.dtype in _FP8_DTYPES
     ):
         num_kv_splits = 16
-        partial_m = torch.empty(
-            (q.shape[0], num_kv_splits, q.shape[1]),
-            dtype=torch.float32,
-            device=q.device,
-        )
-        partial_l = torch.empty_like(partial_m)
-        partial_acc = torch.empty(
-            (q.shape[0], num_kv_splits, q.shape[1], kv_lora_rank),
-            dtype=torch.float32,
-            device=q.device,
+        partial_m, partial_l, partial_acc = _split_partials(
+            q, num_kv_splits, kv_lora_rank
         )
         _dsa_selected_packed_wmma_kernel[
             (q.shape[0], triton.cdiv(q.shape[1], 16), num_kv_splits)
