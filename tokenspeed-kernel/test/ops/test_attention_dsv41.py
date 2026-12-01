@@ -27,6 +27,8 @@ from unittest.mock import patch
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
+    dsv41_clean_logits_for_selection,
+    dsv41_mask_table_pages,
     torch_dsv41_cache_quantize,
     torch_dsv41_compressor_pairs,
 )
@@ -96,7 +98,11 @@ def test_public_argument_defaults():
             continue
         assert fn.__doc__, name
         for parameter in inspect.signature(fn).parameters.values():
-            if name == "index_topk" and parameter.name in ("index_metadata", "slots"):
+            if (name, parameter.name) in {
+                ("index_topk", "index_metadata"),
+                ("index_topk", "slots"),
+                ("selected_attention_fp8", "out"),
+            }:
                 assert parameter.default is None
                 continue
             assert (
@@ -858,7 +864,58 @@ def test_reject_unbounded_candidate_input(device):
         )
 
 
+def test_allocate_fp8_output_zeroed_layout():
+    rows, groups = 5, 8
+    codes, scales = dsv41.allocate_fp8_output(
+        torch.device("cpu"), groups, rows, zeroed=True
+    )
+    assert codes.dtype == torch.float8_e4m3fn
+    assert codes.shape == (rows, groups, 64 * 512 // groups)
+    assert codes.is_contiguous()
+    assert scales.dtype == torch.int32
+    assert scales.shape == (rows, groups, 64 * 512 // groups // 128)
+    # Rows are the fastest dimension, over storage padded to four rows.
+    assert scales.stride(0) == 1
+    assert scales.stride(1) == (rows + 3) // 4 * 4 * scales.shape[2]
+    assert not codes.view(torch.uint8).any()
+    assert not scales.any()
+
+
+@pytest.mark.parametrize(
+    "zeroed,selector,expected",
+    [
+        (True, [2, 0], [0, 3, 0, 2, 0]),
+        (False, [True, False, True, False], [1, 2, 1, 3, 1]),
+    ],
+    ids=["reordered-indices", "boolean-mask"],
+)
+def test_fp8_attention_output_scatter_to_row_view(zeroed, selector, expected):
+    device = torch.device("cpu")
+    codes, scales = dsv41.allocate_fp8_output(device, 16, 5, zeroed=zeroed)
+    if not zeroed:
+        codes.view(torch.uint8).fill_(1)
+        scales.fill_(10)
+    result = dsv41.allocate_fp8_output(device, 16, 2, zeroed=False)
+    markers = torch.tensor([2, 3], dtype=torch.uint8)[:, None, None]
+    result[0].view(torch.uint8).copy_(markers)
+    result[1].copy_(10 * markers)
+
+    # The four-row destination starts at row one of an eight-row scale allocation.
+    dsv41.scatter_attention_output_fp8(
+        (codes[1:], scales[1:]), torch.tensor(selector), result
+    )
+    expected = torch.tensor(expected, dtype=torch.uint8)[:, None, None]
+    assert torch.all(codes.view(torch.uint8) == expected)
+    assert torch.all(scales == 10 * expected)
+    assert scales.stride() == (1, 32 * 8, 8)
+    physical_scales = scales.as_strided((8, 16, 32), scales.stride())
+    assert not physical_scales[5:].count_nonzero()
+
+
 def test_empty_cache_and_zero_width_attention(device):
+    codes, scales = dsv41.allocate_fp8_output(device, 8, 0, zeroed=True)
+    assert codes.shape == (0, 8, 4096)
+    assert scales.shape == (0, 8, 32)
     for fmt, (dim, _, _, width) in _LAYOUTS.items():
         cache = torch.empty((0, 64, width), dtype=torch.uint8, device=device)
         slots = torch.tensor([[-1, 0, 64]], device=device)
@@ -1839,30 +1896,6 @@ def test_indexer_rope_weight_dispatch_graph_replay(device, rows):
         torch.testing.assert_close(actual_w, initial_w * scale, rtol=0, atol=0)
 
 
-def _clean_selection_reference(values, lengths, table, pages, capacity, size, align):
-    """clean_logits_for_selection on [0, end); NaN marks what it leaves unspecified."""
-    width = (capacity + align - 1) // align * align
-    out = torch.full((values.shape[0], width), torch.nan, dtype=values.dtype)
-    column = torch.arange(capacity)
-    page = table[:, column // size]
-    valid = (column[None] < lengths.clamp(0, capacity)[:, None]) & (
-        (page >= 0) & (page < pages)
-    )
-    out[:, :capacity] = values[:, :capacity].masked_fill(~valid, -torch.inf)
-    return out
-
-
-def _mask_table_pages_reference(values, lengths, table, pages, size):
-    capacity = table.shape[1] * size
-    column = torch.arange(capacity)
-    page = table[:, column // size]
-    hole = (column[None] < lengths.clamp(0, capacity)[:, None]) & (
-        (page < 0) | (page >= pages)
-    )
-    values[:, :capacity].masked_fill_(hole, -torch.inf)
-    return values
-
-
 @pytest.mark.parametrize("alignment_bytes", [256, 2048])
 def test_paged_scores_mask_native_rows_in_place(monkeypatch, alignment_bytes):
     """Paged scoring selects from DeepGEMM's rows masked in place.
@@ -1897,11 +1930,11 @@ def test_paged_scores_mask_native_rows_in_place(monkeypatch, alignment_bytes):
 
     def clean(*args):
         calls.append("clean")
-        return _clean_selection_reference(*args)
+        return dsv41_clean_logits_for_selection(*args)
 
     def mask(*args):
         calls.append("mask")
-        return _mask_table_pages_reference(*args)
+        return dsv41_mask_table_pages(*args)
 
     monkeypatch.setattr(native, "_api", lambda queries: Api())
     monkeypatch.setattr(
@@ -1935,7 +1968,7 @@ def test_paged_scores_mask_native_rows_in_place(monkeypatch, alignment_bytes):
     native_rows = 512 * 2 % alignment_bytes == 0
     assert calls == (["mask"] if native_rows else ["clean"])
     assert blocks is None and ends.tolist() == [200, 320, 0]
-    expected = _clean_selection_reference(
+    expected = dsv41_clean_logits_for_selection(
         original, ends, table, pages, capacity, 64, alignment
     )
     assert scores.shape == expected.shape
@@ -2034,9 +2067,7 @@ def test_mask_invalid_table_pages_chunks_match_the_reference(
     storage[:, capacity:] = torch.nan
 
     reference = storage.to("cpu", copy=True)
-    _mask_table_pages_reference(
-        reference[:, :capacity], lengths.cpu(), table, pages, 64
-    )
+    dsv41_mask_table_pages(reference[:, :capacity], lengths.cpu(), table, pages, 64)
     out = implementation.mask_invalid_table_pages(
         storage[:, :capacity], lengths, device_table, pages, 64
     )
@@ -2205,7 +2236,7 @@ def test_mask_invalid_table_pages_rows_past_int32(triton_device):
     table = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7], [1, -1, 3, 9]], dtype=torch.int32)
     lengths = torch.full((3,), capacity, dtype=torch.int32, device=device)
     reference = values.to("cpu", copy=True)
-    _mask_table_pages_reference(reference, lengths.cpu(), table, 8, 64)
+    dsv41_mask_table_pages(reference, lengths.cpu(), table, 8, 64)
 
     implementation.mask_invalid_table_pages(values, lengths, table.to(device), 8, 64)
     assert torch.equal(_bits(values).cpu(), _bits(reference))
@@ -2523,7 +2554,7 @@ def test_native_index_topk_fused_selection_matches_the_separate_passes(
     monkeypatch.setattr(indexer, "_warmup_sparse_mqa", lambda *args: None)
     # _clean_logits strides its tiles with a loop the interpreter cannot run.
     monkeypatch.setattr(
-        native, "clean_logits_for_selection", _clean_selection_reference
+        native, "clean_logits_for_selection", dsv41_clean_logits_for_selection
     )
     for module in (native, deep_select, indexer):
         monkeypatch.setattr(module, "deep_select_alignment", lambda: (256, 32))

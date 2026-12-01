@@ -25,6 +25,7 @@ import math
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.dsa import (
+    dsa_pack_fp8_sparse_kv,
     torch_dsa_logits_topk,
     torch_dsa_sparse_attention,
 )
@@ -138,6 +139,7 @@ def test_dsa_decode_topk_fp8(device: str, require) -> None:
         index_k_cache=packed_index_k,
         solution="triton",
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
     expected = torch.full_like(topk_slots, -1)
@@ -198,6 +200,7 @@ def test_dsa_decode_topk_fp8_mtp(device: str, q_len_per_req: int, require) -> No
         index_k_cache=packed_index_k,
         solution="triton",
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
     for r in range(num_reqs):
@@ -248,6 +251,7 @@ def test_dsa_prefill_topk_fp8(device: str, require) -> None:
         page_size=page_size,
         solution="triton",
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
     expected = torch.full_like(workspace_indices, -1)
@@ -441,28 +445,6 @@ def test_dsa_workspace_conversion_graph_replay(device: str) -> None:
     torch.testing.assert_close(captured, expected)
 
 
-def _pack_sparse_kv(
-    latent: torch.Tensor,
-    rope: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    kv_lora_rank = latent.shape[1]
-    qk_rope_head_dim = rope.shape[1]
-    scale = latent.float().abs().amax(dim=1, keepdim=True).clamp_min(1.0e-6) / 448.0
-    latent_fp8 = (latent.float() / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    row_bytes = kv_lora_rank + kv_lora_rank // 128 * 4 + qk_rope_head_dim * 2
-    sparse = torch.empty(
-        (latent.shape[0], row_bytes),
-        dtype=torch.uint8,
-        device=latent.device,
-    )
-    sparse[:, :kv_lora_rank].copy_(latent_fp8.view(torch.uint8))
-    scale_start = kv_lora_rank
-    scale_end = scale_start + kv_lora_rank // 128 * 4
-    sparse[:, scale_start:scale_end].view(torch.float32).copy_(scale)
-    sparse[:, scale_end:].view(torch.bfloat16).copy_(rope)
-    return sparse, latent_fp8.float() * scale
-
-
 @pytest.mark.parametrize(
     "mode,api_name",
     [
@@ -506,7 +488,7 @@ def test_dsa_with_kvcache(
     q = q_bf16.to(q_dtype)
     latent = torch.randn(num_slots, kv_lora_rank, device=device, dtype=torch.bfloat16)
     rope = torch.randn(num_slots, qk_rope_head_dim, device=device, dtype=torch.bfloat16)
-    sparse_kv, dequant_latent = _pack_sparse_kv(latent, rope)
+    sparse_kv, dequant_latent = dsa_pack_fp8_sparse_kv(latent, rope)
     topk_slots = torch.full((tokens, topk), -1, device=device, dtype=torch.int32)
     topk_lens = torch.tensor([5, 7, 4], device=device, dtype=torch.int32)
     for token in range(tokens):
@@ -620,7 +602,7 @@ def test_dsa_lse_partials_reconstruct_full_attention(packed, degree):
     query = torch.randn((3, 4, 576), device="cuda", dtype=torch.bfloat16)
     dense = torch.cat((latent, rope), dim=-1)
     sparse, reference_latent = (
-        _pack_sparse_kv(latent, rope) if packed else (None, latent)
+        dsa_pack_fp8_sparse_kv(latent, rope) if packed else (None, latent)
     )
     slots = torch.full((3, 512), -1, device="cuda", dtype=torch.int32)
     slots[0, :4] = torch.tensor([64, 65, 128, 193], device="cuda")
@@ -745,11 +727,17 @@ def test_dsa_sharded_index_candidates_global_windows(device, degree):
         # The portable leaf does not declare INDEX_CANDIDATE_SCORES_OUT_FEATURE:
         # the facade fills a send buffer's rows, wider than the scores.
         leaf_offsets, leaf_scores = _by_offset(
-            dsa_index_candidates(*args, solution="triton", **kwargs)
+            dsa_index_candidates(
+                *args, solution="triton", **kwargs, logits_dtype=torch.float32
+            )
         )
         buffer = torch.full((3, topk + 2), 11.0, device=device)
         sent = dsa_index_candidates(
-            *args, solution="triton", scores_out=buffer[:, 1:-1], **kwargs
+            *args,
+            solution="triton",
+            scores_out=buffer[:, 1:-1],
+            **kwargs,
+            logits_dtype=torch.float32,
         )
         assert sent[1].data_ptr() == buffer[:, 1:-1].data_ptr()
         sent_offsets, sent_scores = _by_offset(sent)
@@ -764,6 +752,7 @@ def test_dsa_sharded_index_candidates_global_windows(device, degree):
                 solution="triton",
                 scores_out=torch.empty((3, topk - 1), device=device),
                 **kwargs,
+                logits_dtype=torch.float32,
             )
         all_offsets.append(offsets)
         all_scores.append(scores)
@@ -945,6 +934,7 @@ def test_deep_gemm_sharded_index_candidates_global_windows(device, degree):
         initial_tokens=4,
         local_tokens=8,
         solution="deep_gemm",
+        logits_dtype=torch.float32,
     )
     deep_reference = torch.full_like(reference, -float("inf"))
     for row in range(q.shape[0]):
@@ -976,6 +966,7 @@ def test_deep_gemm_sharded_index_candidates_global_windows(device, degree):
             initial_tokens=4,
             local_tokens=8,
             solution="deep_gemm",
+            logits_dtype=torch.float32,
         )
         valid = offsets >= 0
         expected_scores = reference.gather(1, offsets.clamp_min(0).long())
@@ -1034,6 +1025,7 @@ def test_deep_gemm_index_candidates_graph_and_empty_rows(device, heads):
             initial_tokens=4,
             local_tokens=8,
             solution="deep_gemm",
+            logits_dtype=torch.float32,
         )
 
     offsets, scores = run()
@@ -1050,6 +1042,7 @@ def test_deep_gemm_index_candidates_graph_and_empty_rows(device, heads):
         initial_tokens=4,
         local_tokens=8,
         solution=None,
+        logits_dtype=torch.float32,
     )
     torch.testing.assert_close(selected_offsets, offsets)
     torch.testing.assert_close(selected_scores, scores)
@@ -1096,6 +1089,7 @@ def test_deep_gemm_index_candidates_empty_shard_large_batch(device, tokens):
         initial_tokens=4,
         local_tokens=8,
         solution="deep_gemm",
+        logits_dtype=torch.float32,
     )
     assert (offsets == -1).all()
     assert torch.isneginf(scores).all()
@@ -1151,7 +1145,14 @@ def test_deep_gemm_index_candidates_precomputed_pages(device):
 
     def plan():
         return plan_dsa_index_candidates(
-            q, weights, cache, table, requests, lens, page_size=page_size
+            q,
+            weights,
+            cache,
+            table,
+            requests,
+            lens,
+            page_size=page_size,
+            logits_dtype=torch.float32,
         )
 
     def candidates(start, end, pages=None):
@@ -1164,12 +1165,21 @@ def test_deep_gemm_index_candidates_precomputed_pages(device):
             lens[start:end],
             pages=None if pages is None else pages.rows(start, end),
             **kwargs,
+            logits_dtype=torch.float32,
         )
 
     # The portable leaf compacts per call and declares no pages.
     assert (
         plan_dsa_index_candidates(
-            q, weights, cache, table, requests, lens, page_size=64, solution="triton"
+            q,
+            weights,
+            cache,
+            table,
+            requests,
+            lens,
+            page_size=64,
+            solution="triton",
+            logits_dtype=torch.float32,
         )
         is None
     )
@@ -1191,7 +1201,15 @@ def test_deep_gemm_index_candidates_precomputed_pages(device):
     )
     with pytest.raises(ValueError, match="planned for"):
         dsa_index_candidates(
-            q, weights, cache, table, requests, lens, pages=foreign, **kwargs
+            q,
+            weights,
+            cache,
+            table,
+            requests,
+            lens,
+            pages=foreign,
+            **kwargs,
+            logits_dtype=torch.float32,
         )
     with pytest.raises(ValueError, match="rows x columns"):
         dsa_index_candidates(
@@ -1203,6 +1221,7 @@ def test_deep_gemm_index_candidates_precomputed_pages(device):
             lens[:4],
             pages=pages.rows(0, 5),
             **kwargs,
+            logits_dtype=torch.float32,
         )
     with pytest.raises(ValueError, match="rows x columns"):
         dsa_index_candidates(
@@ -1214,6 +1233,7 @@ def test_deep_gemm_index_candidates_precomputed_pages(device):
             lens,
             pages=pages,
             **kwargs,
+            logits_dtype=torch.float32,
         )
 
     # Two calls read one captured plan, like decode indexer layers; replay refreshes it.
@@ -1279,7 +1299,7 @@ def test_dsa_tensor_core_tiles(
         tokens, heads, rank + rope_dim, device=device, dtype=torch.bfloat16
     ).to(q_dtype)
     sparse, reference_latent = (
-        _pack_sparse_kv(latent, rope) if packed else (None, latent)
+        dsa_pack_fp8_sparse_kv(latent, rope) if packed else (None, latent)
     )
     slots = torch.randperm(width, device=device).int().repeat(tokens, 1)
     slots[:, 11::17] = -1
@@ -1348,7 +1368,7 @@ def test_dsa_batch_shapes_reuse_compilation(device, packed):
 
     latent = torch.randn(64, 128, device=device, dtype=torch.bfloat16)
     rope = torch.empty(64, 0, device=device, dtype=torch.bfloat16)
-    sparse = _pack_sparse_kv(latent, rope)[0] if packed else None
+    sparse = dsa_pack_fp8_sparse_kv(latent, rope)[0] if packed else None
     query = torch.randn(1024, 2, 128, device=device, dtype=torch.bfloat16)
     slots = torch.full((1024, 512), -1, device=device, dtype=torch.int32)
     slots[:, :64] = torch.arange(64, device=device)

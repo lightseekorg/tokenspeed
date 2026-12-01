@@ -57,6 +57,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode_dcp_records_workspace_bytes,
 )
 from tokenspeed_kernel.ops.attention.mla import mla_project_value
+from tokenspeed_kernel.ops.attention.prologue import KVCacheFormat, LatentKVCache
 from tokenspeed_kernel.ops.gemm import (
     kimi3_mla_gate_projection,
     mm,
@@ -80,6 +81,7 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
+from tokenspeed.runtime.layers.attention.dcp.comm import gather_group_value_weight
 from tokenspeed.runtime.layers.layernorm import LayerNorm
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
@@ -94,8 +96,10 @@ from tokenspeed.runtime.models.kimi_k3 import (
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.dsa.query_gather import DcpQueryGather
     from tokenspeed_kernel.ops.communication._iris.kimi_k3 import K3IrisState
 
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -250,7 +254,7 @@ class KimiK31Indexer(nn.Module):
 
 
 def _scorers_take_quantized_index_queries(
-    indexer: KimiK31Indexer, index_k_format: str = "fp8_scaled"
+    indexer: KimiK31Indexer, index_k_format: str, logits_dtype: torch.dtype
 ) -> bool:
     """Whether both paged top-k scorers (prefill and decode) of an
     ``index_k_format`` plane are registered for this indexer's quantized
@@ -263,6 +267,7 @@ def _scorers_take_quantized_index_queries(
         q=q_format, weights=dense_tensor_format(torch.bfloat16)
     )
     traits = {
+        "logits_dtype": logits_dtype,
         "index_heads": indexer.index_n_heads,
         "head_dim": indexer.index_head_dim,
         "topk": indexer.index_topk,
@@ -270,13 +275,20 @@ def _scorers_take_quantized_index_queries(
     }
     try:
         for mode in ("dsa_prefill_topk", "dsa_decode_topk"):
-            select_kernel("attention", mode, signature, traits=traits)
+            select_kernel(
+                "attention",
+                mode,
+                signature,
+                traits=traits,
+            )
     except NoKernelFoundError:
         return False
     return True
 
 
-def _fused_decode_topk_solution(indexer: KimiK31Indexer) -> str | None:
+def _fused_decode_topk_solution(
+    indexer: KimiK31Indexer, logits_dtype: torch.dtype
+) -> str | None:
     """``"cute_dsl"`` where the fused decode top-k serves this indexer, else None.
 
     It serves BF16 queries, and the E4M3 ones the index-K write quantizes, over
@@ -296,6 +308,7 @@ def _fused_decode_topk_solution(indexer: KimiK31Indexer) -> str | None:
         ),
     )
     traits = {
+        "logits_dtype": logits_dtype,
         "q_len": frozenset(range(1, 9)),
         "index_heads": indexer.index_n_heads,
         "head_dim": indexer.index_head_dim,
@@ -416,6 +429,10 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             output_parallel=output_parallel,
         )
         self.index_topk = config.index_topk
+        self.indexer_logits_dtype = {
+            "float32": torch.float32,
+            "bfloat16": torch.bfloat16,
+        }[global_server_args_dict["indexer_logits_dtype"]]
         # Every K3.1 DSA layer computes its own top-k (index_topk_freq=1).
         self.is_nextn = False
         self.skip_indexer_topk = False
@@ -430,7 +447,9 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         # Quantized index queries where the platform registers the plane's
         # scorers: mxfp4 over an mxfp4 plane (its only scorers), else FP8.
         index_k_format = global_server_args_dict["dsa_index_k_format"] or "fp8_scaled"
-        quantized = _scorers_take_quantized_index_queries(self.indexer, index_k_format)
+        quantized = _scorers_take_quantized_index_queries(
+            self.indexer, index_k_format, self.indexer_logits_dtype
+        )
         self.index_query_mxfp4 = index_k_format == "mxfp4"
         self.index_query_fp8 = quantized and not self.index_query_mxfp4
         if self.index_query_mxfp4 and not quantized:
@@ -439,7 +458,9 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             )
         # The fused decode top-k takes BF16 or unit-scale E4M3 index queries.
         self.decode_topk_solution = (
-            None if quantized else _fused_decode_topk_solution(self.indexer)
+            None
+            if quantized
+            else _fused_decode_topk_solution(self.indexer, self.indexer_logits_dtype)
         )
         # A decode round quantizes its index query in the index-K write's launch.
         self.index_k_write_quantizes_query = self.decode_topk_solution is not None
@@ -467,6 +488,13 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         self.q_b_wq_b_weight: torch.Tensor | None = None
         # [q_a | kv_a | gate | wk | weights_proj], once the decode chain packs it.
         self.decode_projection: torch.Tensor | None = None
+        # The KVP group's query gather and every rank's K-major W_UK [ranks *
+        # heads, kv_lora_rank, qk_nope_head_dim], once communication is prepared.
+        self.query_gather: DcpQueryGather | None = None
+        self.w_uk_all_heads: torch.Tensor | None = None
+        # This rank's q_b_proj in the fused gather's operand order, which
+        # projects the gathered decode query itself (gather_fused).
+        self.packed_q_b: torch.Tensor | None = None
 
     def _gather_prefill_topk_rows(
         self, local: torch.Tensor, local_lens: torch.Tensor, gather_dtype: torch.dtype
@@ -504,6 +532,28 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             for dtype in (torch.float8_e4m3fn, torch.bfloat16)
         )
         return max(gather, records)
+
+    def kvp_decode_topk_merge_capacity(self, max_rows: int) -> tuple[int, int]:
+        """Rows of this layer's owned KVP decode top-k, up to ``max_rows``,
+        that the K3 state's gather-merge holds, and the bytes of the query
+        heads riding each (at most two bytes a value); zeros where it serves
+        none."""
+        # Only gfx950 merges through Iris, which is packaged for ROCm only.
+        if not current_platform().is_cdna4:
+            return 0, 0
+        from tokenspeed_kernel.ops.communication._iris.kimi_k3.topk_merge import (
+            IrisTopkGatherMerge,
+        )
+
+        if (
+            max_rows <= 0
+            or not self.owned_decode_topk
+            or not IrisTopkGatherMerge.supported(self.mapping.attn.kvp_size)
+        ):
+            return 0, 0
+        rows = IrisTopkGatherMerge.max_rows_for(max_rows, self.index_topk)
+        head_dim = self.kv_lora_rank + self.qk_rope_head_dim
+        return rows, (self.num_local_heads * head_dim * 2 if rows else 0)
 
     def precomputable_qkv_a_weight(self) -> torch.Tensor | None:
         """The BF16 q_a/kv_a rows a caller may project ahead of ``forward``.
@@ -762,12 +812,18 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         # Decode rounds only: a prefill projects wq_b for its rank's top-k share of rows.
         if self.q_b_wq_b_weight is not None and ctx.num_extends == 0:
             # Token-shaped, so it may run before the eager break.
-            projected_q, index_query = self._normalize_project_query(
-                q_a, kv_a, q_norm
-            ).split(
-                (self.q_b_proj.weight.shape[0], self.indexer.wq_b.weight.shape[0]),
-                dim=-1,
-            )
+            if self.dcp_gather_projects_query(q_norm, ctx):
+                # The gather projects q_b itself (dcp_gathered_decode_query).
+                index_query = self._normalize_project_query(
+                    q_a, kv_a, q_norm, self.indexer.wq_b.weight
+                )
+            else:
+                projected_q, index_query = self._normalize_project_query(
+                    q_a, kv_a, q_norm, self.q_b_wq_b_weight
+                ).split(
+                    (self.q_b_proj.weight.shape[0], self.indexer.wq_b.weight.shape[0]),
+                    dim=-1,
+                )
             index_query = index_query.view(
                 -1, self.indexer.index_n_heads, self.indexer.index_head_dim
             )
@@ -789,13 +845,17 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         return attn_output, None if fuse_value_gate else gate
 
     def _normalize_project_query(
-        self, q_a: torch.Tensor, kv_a: torch.Tensor, q_norm: torch.Tensor
+        self,
+        q_a: torch.Tensor,
+        kv_a: torch.Tensor,
+        q_norm: torch.Tensor,
+        weight: torch.Tensor,
     ) -> torch.Tensor:
         """``fused_qk_layernorm`` into ``q_norm`` (``kv_a`` in place), then
-        ``q_norm``'s stacked [q_b; wq_b] projection; one launch, bit for bit,
-        where ``mv_rmsnorm`` serves the rows."""
+        ``q_norm``'s projection through ``weight`` (the stacked [q_b; wq_b] or
+        its wq_b rows); one launch, bit for bit, where ``mv_rmsnorm`` serves
+        the rows."""
         norms = self.fused_qk_layernorm
-        weight = self.q_b_wq_b_weight
         if mv_rmsnorm_supported(q_a, norms.weight_q_a, weight, kv_a, norms.weight_kv_a):
             return mv_rmsnorm(
                 q_a,
@@ -910,6 +970,117 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         """
         return self.w_vc if self.absorbed_weights_k_major else None
 
+    def dcp_gather_projects_query(
+        self, q_norm: torch.Tensor, ctx: ForwardContext
+    ) -> bool:
+        """Whether a decode round's gathered query comes from ``q_norm`` in
+        the fused gather (``DcpQueryGather.gather_fused``), which projects
+        q_b itself. Host values only; ``dcp_gathered_decode_query`` still
+        checks the rest and the caller projects q_b where it declines."""
+        gather = self.query_gather
+        return (
+            gather is not None
+            and self.packed_q_b is not None
+            and self.w_uk_all_heads is not None
+            and ctx.num_extends == 0
+            and self.attn_mqa.rotary_emb is None
+            and not self.head_tp_exchanges(ctx)
+            and ctx.query_shard is None
+            and gather.serves_fused(q_norm)
+        )
+
+    def dcp_gathered_decode_query(
+        self,
+        q: torch.Tensor | None,
+        latent_cache: torch.Tensor,
+        ctx: ForwardContext,
+        out_cache_loc: torch.Tensor,
+        q_norm: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The fused KVP8 query gather where it serves the round, including
+        the prologue's latent write; ``None`` keeps the score-gather rider."""
+        if (
+            q is not None
+            or q_norm is None
+            or not self.dcp_gather_projects_query(q_norm, ctx)
+        ):
+            return None
+        gather, w_uk = self.query_gather, self.w_uk_all_heads
+        assert gather is not None and w_uk is not None and self.packed_q_b is not None
+        rows = q_norm.shape[0]
+        query_shape = (
+            rows,
+            self.num_local_heads,
+            self.kv_lora_rank + self.qk_rope_head_dim,
+        )
+        rider = ctx.attn_backend.dcp_decode_query_rider(
+            self.attn_mqa,
+            torch.empty(query_shape, dtype=torch.float8_e4m3fn, device="meta"),
+        )
+        if rider is None or rider.shape != (rows, query_shape[1] * query_shape[2]):
+            return None
+        cache = self.attn_mqa._local_target(out_cache_loc[:rows], ctx)
+        if (
+            not isinstance(cache, LatentKVCache)
+            or cache.format is not KVCacheFormat.FP8
+        ):
+            return None
+        kv_buffer = cache.kv_cache.squeeze(-2)
+        if kv_buffer.dim() == 2:
+            kv_buffer = kv_buffer.unsqueeze(1)
+        latent_write = dict(
+            latent=latent_cache,
+            kv_buffer=kv_buffer,
+            slots=cache.slots,
+            write_mask=cache.write_mask,
+            sanitize=cache.sanitize,
+        )
+        gathered = gather.gather_fused(q_norm, self.packed_q_b, w_uk, **latent_write)
+        local = gathered[gather.rank]
+        return local, gathered.view(torch.uint8).view(gathered.shape[0], rows, -1)
+
+    def prepare_query_gather(
+        self, gather: DcpQueryGather, group: torch.distributed.ProcessGroup
+    ) -> bool:
+        """Bind the KVP group's query gather and replicate every rank's W_UK
+        for it over ``group`` (the KVP group's device process group); a weight
+        update re-running it refreshes the replica in place. Collective, before
+        graph capture. False where the layer's absorbed query is not the
+        gather's."""
+        w_kc = self.w_kc
+        q_b = self.q_b_proj.weight
+        world = gather.world_size
+        if (
+            w_kc is None
+            or w_kc.dtype != torch.bfloat16
+            or q_b.dtype != torch.bfloat16
+            or world * self.num_local_heads != self.num_heads
+            or (self.num_local_heads, self.qk_nope_head_dim, self.kv_lora_rank)
+            != (12, 128, 512)
+            or self.qk_rope_head_dim != 64
+        ):
+            return False
+        local = w_kc.transpose(1, 2).contiguous()
+        saver = TorchMemorySaverAdapter.create(
+            enable=global_server_args_dict["enable_memory_saver"],
+            device=global_server_args_dict["device"],
+        )
+        if self.w_uk_all_heads is None:
+            with saver.named_region("runtime_states"):
+                self.w_uk_all_heads = local.new_empty(
+                    (world * local.shape[0], *local.shape[1:])
+                )
+        torch.distributed.all_gather_into_tensor(
+            self.w_uk_all_heads, local, group=group
+        )
+        self.query_gather = gather
+        packed, _ = gather.pack_fused_weights(q_b, self.w_uk_all_heads)
+        if self.packed_q_b is None:
+            with saver.named_region("runtime_states"):
+                self.packed_q_b = torch.empty_like(packed)
+        self.packed_q_b.copy_(packed)
+        return True
+
     def _index_slot_owner(
         self, ctx: ForwardContext
     ) -> tuple[int, int, int, int] | None:
@@ -1004,14 +1175,12 @@ class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
                 "KimiK31ForConditionalGeneration requires text_config.dsa_config"
             )
         super().__init__(config, mapping, **kwargs)
+        # The KVP group's device process group, once the query gather is bound.
+        self._query_gather_group: torch.distributed.ProcessGroup | None = None
 
     def load_weights(self, weights) -> None:
         super().load_weights(weights)
-        self._fuse_indexer_projections()
-
-    def post_load_weights(self) -> None:
-        super().post_load_weights()
-        self._fuse_indexer_projections()
+        self._prepare_derived_weights()
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         prepared = super().prepare_communication_runtime(max_num_tokens)
@@ -1019,7 +1188,76 @@ class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
             for layer in self.language_model.model.layers:
                 if isinstance(layer.self_attn, KimiK31SparseMLAAttention):
                     layer.self_attn.topk_iris_state = layer.k3_comm.iris_state
-        return prepared
+        return self._prepare_query_gather() or prepared
+
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        self._prepare_derived_weights()
+
+    def _prepare_derived_weights(self) -> None:
+        """Fuse the indexer projections and, after a weight update, refresh
+        the KVP group's W_UK, packed q_b and W_UV replicas in place, which
+        captured graphs read. Collective over the KVP group once bound."""
+        self._fuse_indexer_projections()
+        for attention in self._dsa_attentions():
+            if attention.query_gather is not None:
+                attention.prepare_query_gather(
+                    attention.query_gather, self._query_gather_group
+                )
+            if attention.group_value_weight is not None:
+                gather_group_value_weight(
+                    attention.owned_decode_value_weight(),
+                    tuple(self.mapping.attn.kvp_group),
+                    attention.group_value_weight,
+                )
+
+    def _dsa_attentions(self) -> list[KimiK31SparseMLAAttention]:
+        if self.language_model is None:
+            return []
+        return [
+            layer.self_attn
+            for layer in self.language_model.model.layers
+            if isinstance(layer.self_attn, KimiK31SparseMLAAttention)
+        ]
+
+    def _prepare_query_gather(self) -> bool:
+        """Create the KVP group's query gather where the decode gathers every
+        rank's heads over the attention TP group (a KVP group that is that
+        group, on CDNA4) and bind it to the DSA layers with their replicated
+        W_UK. Collective over that group, before graph capture."""
+        attn = self.mapping.attn
+        attentions = self._dsa_attentions()
+        if (
+            not current_platform().is_cdna4
+            or attn.kvp_size != 8
+            or attn.kvp_group != attn.tp_group
+            or not attentions
+            or self._query_gather_group is not None
+        ):
+            return False
+        from tokenspeed_kernel.ops.attention.dsa.query_gather import DcpQueryGather
+
+        from tokenspeed.runtime.distributed.process_group_manager import (
+            process_group_manager,
+        )
+
+        saver = TorchMemorySaverAdapter.create(
+            enable=global_server_args_dict["enable_memory_saver"],
+            device=global_server_args_dict["device"],
+        )
+        with saver.named_region("runtime_states"):
+            gather = DcpQueryGather(
+                process_group_manager.get_process_group("gloo", attn.kvp_group),
+                attn.kvp_rank,
+                attn.kvp_size,
+                torch.device("cuda", torch.cuda.current_device()),
+            )
+        group = process_group_manager.get_process_group("nccl", attn.kvp_group)
+        bound = [
+            attention.prepare_query_gather(gather, group) for attention in attentions
+        ]
+        self._query_gather_group = group
+        return any(bound)
 
     def _fuse_indexer_projections(self) -> None:
         if self.language_model is None:

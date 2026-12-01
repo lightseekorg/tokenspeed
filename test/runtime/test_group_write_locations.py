@@ -58,7 +58,7 @@ class TestWindowWriteLocationsTest:
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for device in devices:
             for n, slots in expected.items():
-                out = torch.full((2, 24), -7, dtype=torch.int32, device=device)
+                out = torch.full((2, 24), -7, dtype=torch.int64, device=device)
                 window_write_locations(
                     tables.to(device),
                     page_sizes.to(device),
@@ -80,7 +80,7 @@ class TestHoleOverflowRoutingTest:
         # seq_len 5 -> pos 4 -> real page 7 -> 14.
         tables = torch.tensor([[[0, 5, 7, 0]]], dtype=torch.int32)
         page_sizes = torch.tensor([2], dtype=torch.int32)
-        out = torch.zeros((1, 2), dtype=torch.int32)
+        out = torch.zeros((1, 2), dtype=torch.int64)
         decode_write_locations(
             tables, page_sizes, torch.tensor([2], dtype=torch.int32), out, 1, 1
         )
@@ -94,7 +94,7 @@ class TestHoleOverflowRoutingTest:
         # A raw -1 (ragged pad that never went through the fill) is a hole too.
         tables = torch.tensor([[[3, -1]]], dtype=torch.int32)
         page_sizes = torch.tensor([2], dtype=torch.int32)
-        out = torch.zeros((1, 1), dtype=torch.int32)
+        out = torch.zeros((1, 1), dtype=torch.int64)
         decode_write_locations(
             tables, page_sizes, torch.tensor([4], dtype=torch.int32), out, 1, 1
         )
@@ -107,11 +107,41 @@ class TestHoleOverflowRoutingTest:
         prefix = torch.tensor([1], dtype=torch.int32)
         new = torch.tensor([4], dtype=torch.int32)
         locs = extend_write_locations(
-            tables, page_sizes, prefix, new, 4, torch.empty((1, 4), dtype=torch.int32)
+            tables, page_sizes, prefix, new, 4, torch.empty((1, 4), dtype=torch.int64)
         )
         # pos 1 -> page 3 slot 1 = 7; pos 2, 3 -> hole page 0 -> 0; pos 4 ->
         # page index 2 >= width -> 0.
         assert (locs[0].tolist()) == ([7, 0, 0, 0])
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_int64_write_slots_across_kernel_page_boundary(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    stacks = GroupTableStacks(
+        [GroupTableSpec(FULL, 128, 64, 4, 2)],
+        max_bs=2,
+        max_tokens_per_req=2,
+        max_extend_tokens=1,
+        device=device,
+    )
+    # The two raw IDs and their expanded 64-token page IDs fit int32.
+    # The trailing write window crosses 2**31 between its two tokens.
+    page = (1 << 31) // 128
+    table = torch.tensor([[page - 1, page]], dtype=torch.int32, device=device)
+    lengths = torch.tensor([129, 1], dtype=torch.int32, device=device)
+    expected = [(1 << 31) - 1, 1 << 31]
+    stacks.fill_decode(2, 1, {FULL: table}, lengths, 2, targets={})
+    locations = stacks.decode_locations(FULL, 2, 2)
+    assert locations.dtype == torch.int64
+    assert locations.tolist() == expected + [0, 0]
+    stacks.decode_locs.zero_()
+    stacks.compute_decode_locations(2, lengths, 2)
+    assert locations.tolist() == expected + [0, 0]
+    prefix = torch.tensor([127], dtype=torch.int32, device=device)
+    extent = torch.tensor([2], dtype=torch.int32, device=device)
+    assert stacks.extend_locations(prefix, extent, 2)[FULL].tolist() == expected
+    assert stacks.padded_extend_span(FULL, 3).tolist() == expected + [0]
 
 
 class _StubLeaf(PagedAttentionBackend):
@@ -241,7 +271,7 @@ if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
 
 
-class TestInt32WriteSlots:
+class TestInt64WriteSlots:
     def test_stacked_slots_refresh_and_pad_without_replacing_decode_storage(self):
         stacks = GroupTableStacks(
             [GroupTableSpec("history", 128, 128, 2, 1)],
@@ -255,15 +285,15 @@ class TestInt32WriteSlots:
         stacks.compute_decode_locations(1, lengths, 1)
         view = stacks.decode_locations("history", 1, 1)
         pointer = view.data_ptr()
-        assert view.dtype == torch.int32 and view.tolist() == [17 * 128 + 1]
+        assert view.dtype == torch.int64 and view.tolist() == [17 * 128 + 1]
         one = torch.ones(1, dtype=torch.int32)
         stacks.extend_locations(one, one, 1)
         stacks.append_decode_rows(0, 1)
         padded = stacks.padded_extend_span("history", 4)
-        assert padded.dtype == torch.int32
+        assert padded.dtype == torch.int64
         assert padded.tolist() == [17 * 128 + 1, 17 * 128 + 1, 0, 0]
         fresh = stacks.extend_locations(one, torch.full_like(one, 5), 5)["history"]
-        assert fresh.dtype == torch.int32
+        assert fresh.dtype == torch.int64
         assert fresh.tolist() == [17 * 128 + offset for offset in range(1, 6)]
         assert stacks.padded_extend_span("history", 7).tolist() == fresh.tolist() + [
             0,
@@ -323,7 +353,7 @@ class TestHostPageSizeMirror:
                 stacks.compute_decode_locations(3, lengths, width)
 
         def check():
-            expected = torch.empty((2, 3 * width), dtype=torch.int32)
+            expected = torch.empty((2, 3 * width), dtype=torch.int64)
             decode_write_locations(
                 tables, torch.tensor([2, 4]), lengths.cpu(), expected, 3, width
             )
@@ -344,7 +374,7 @@ class TestHostPageSizeMirror:
             check()
         with NoScalarReads():
             stacks.compute_window_locations(3, lengths, width)
-        expected = torch.empty((2, 3 * width), dtype=torch.int32)
+        expected = torch.empty((2, 3 * width), dtype=torch.int64)
         window_write_locations(
             tables, torch.tensor([2, 4]), lengths.cpu(), expected, 3, width
         )
@@ -357,7 +387,7 @@ class TestHostPageSizeMirror:
                 torch.ones((2, 1, 2), dtype=torch.int32),
                 torch.tensor([2, 4]),
                 torch.tensor([2]),
-                torch.empty((2, 1), dtype=torch.int32),
+                torch.empty((2, 1), dtype=torch.int64),
                 1,
                 1,
                 page_sizes_cpu=mirror,

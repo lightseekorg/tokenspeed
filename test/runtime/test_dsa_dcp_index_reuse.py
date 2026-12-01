@@ -78,6 +78,7 @@ def recorded(monkeypatch):
             causal.contiguous(),
             None,
             placement,
+            logits_dtype=torch.float32,
         )
         builds.append(metadata)
         return metadata
@@ -101,6 +102,7 @@ def recorded(monkeypatch):
 
 def _layer():
     layer = object.__new__(glm5.GlmDsaSparseAttentionMixin)
+    layer.indexer_logits_dtype = torch.float32
     layer.attn_mqa = SimpleNamespace(layer_id=3)
     layer.indexer = SimpleNamespace(weights_softmax_scale=0.25)
     layer._decode_topk_indices_buffer = None

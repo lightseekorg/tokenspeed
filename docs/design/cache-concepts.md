@@ -259,7 +259,7 @@ through the rank's host memory. The pool's capacity follows from the same
 geometry: a State checkpoint costs one parent for each State group, and KV
 pages share parents by their group's packing.
 
-Host allocations follow PyTorch's existing allocator configuration, including
+By default, Host allocations follow PyTorch's existing allocator configuration, including
 `PYTORCH_ALLOC_CONF` and its legacy `PYTORCH_CUDA_ALLOC_CONF` name. TokenSpeed
 never overrides an explicit registration method or thread count. Without one,
 NVIDIA keeps the original serial allocation policy, and ROCm defaults to
@@ -279,8 +279,29 @@ at least one block remains. Ratio sizing is also capped to every rank's Host
 memory share; an explicit size that exceeds the Host memory budget is refused.
 When the buffer is aligned, block alignment must divide its 4 KiB alignment;
 unsupported alignments are rejected before allocation.
-Ranks agree on the resulting block count before allocation. Tensor ownership
-and asynchronous-copy lifetime tracking remain with PyTorch.
+Ranks agree on the resulting block count before allocation. In the default
+path, tensor ownership and asynchronous-copy lifetime tracking remain with PyTorch.
+
+NVIDIA L2 may instead use an explicitly configured registration chunk size.
+Its dedicated anonymous mapping remains continuous and OS-page aligned; chunks
+change registration calls only, never cache geometry or pointers. The pinned
+budget uses the page-rounded payload rather than PyTorch allocator buckets.
+Registration proceeds sequentially within each worker and concurrently across
+workers unless node-local serialization is requested. Tensor storage retains
+the mapping through all views; its owner waits for the allocating worker's
+CUDA device before unregistering and unmapping. A failed registration rolls
+back completed chunks. If CUDA refuses cleanup, the mapping is retained
+rather than unmapped while potentially in use. Snapshot and slot-state pools
+continue to use PyTorch. These buffers are owned and used by one worker's
+CUDA device; they must not be submitted to another device.
+
+Registration chunks are rounded down to multiples of both the Host LCM block
+and the OS page size; the requested limit must fit at least one such unit on every rank. Ranks
+collectively reject an insufficient limit before allocating Host storage,
+including when pipeline stages have different Host LCM block sizes.
+CUDA DMA may not span separate registrations. Keeping each LCM block within
+one registration preserves the existing per-field DMA and mapped-host kernel
+transfer paths without splitting their cache geometry.
 
 The pool knows which child slots are occupied, never who holds them. Whether a
 child is pinned by a request table, published by a prefix-cache entry, or held
@@ -2503,20 +2524,20 @@ selected for padded state pages must declare
 `strided_state` support and address input and output pools with their own
 runtime page strides.
 
-Before building a group's kernel tables, the memory plan checks its largest
-translated atom-page ID against signed int32 and its largest token write slot
-against the integer type the table's consumer stores slots in: int32 for the
-router's group stacks, int64 for compressed QSA, whose metadata kernel emits
-int64 locations. These bounds include the stride-derived multiplier, every
-kernel subpage, and the null page in the group's capacity; overflowing
-geometry fails at startup before any table value is narrowed.
-The recipe also caps the agreed parent capacity at the largest count every
-target and draft field can address: K/V and recent-QSA write slots, and
-compressed-QSA atom-page IDs. This keeps a larger GPU
-memory budget from producing an unbindable pool; a smaller draft payload
-can set the limit. The bound is independent of the kernel page size and,
-for write slots, includes the final page's token span. The bind-time check remains in place
-for explicitly constructed plans.
+Before building a group's kernel tables, the memory plan checks that the
+largest translated atom-page ID fits signed int32 and the largest token
+write slot fits signed int64. The bounds include the null page, physical
+field stride, kernel subpages and virtual owners. The router publishes int64
+token write slots for every group; cache recipes and PD peers share the same
+page geometry regardless of local write buffers. DSA selection and the
+paged MLA prefill planners also flatten the virtual table into int32
+read indices; binding checks that limit for the group served by each leaf.
+V4.1 separately checks the 64-row SWA and global pages its readers use.
+
+Qwen4-Exp FlatKV also bounds parent capacity by the atom-page IDs each target
+and draft view can address. The sparse QSA reader has a separate signed int32
+limit on its selected full-KV rows. The binder checks that read limit for
+the QSA view.
 
 L3 compatibility follows the cache layout signature, including field strides,
 payloads and group packing. The FlatKV flag is not a separate KV-producer

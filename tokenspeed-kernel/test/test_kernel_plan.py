@@ -327,7 +327,7 @@ def _register_decode_topk(name, *, priority, traits):
             ),
             priority=priority,
             features=frozenset({"batch_invariant"}),
-            traits=traits,
+            traits={"logits_dtype": frozenset({torch.float32}), **traits},
         ),
         decode_topk,
     )
@@ -335,6 +335,7 @@ def _register_decode_topk(name, *, priority, traits):
 
 def _plan_decode_topk(**overrides):
     kwargs = dict(
+        logits_dtype=torch.float32,
         mode="dsa_decode_topk",
         index_heads=2,
         head_dim=8,
@@ -373,6 +374,7 @@ def _decode_topk(plan, rows, *, topk=3):
         index_k_cache=index_k_cache,
         slot_order="sorted",
         kernel_plan=plan,
+        logits_dtype=torch.float32,
     )
 
 

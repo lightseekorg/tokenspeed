@@ -108,6 +108,7 @@ def kimi_recipe(
             index_head_dim=128,
             index_n_heads=32,
             index_k_format=dsa_index_k_format,
+            indexer_logits_dtype=torch.float32,
         )
     attn_config = AttnConfig(
         device="cpu",

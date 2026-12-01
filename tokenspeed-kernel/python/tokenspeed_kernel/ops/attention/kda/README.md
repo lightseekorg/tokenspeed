@@ -11,22 +11,24 @@ Materialization casts the result to the dense base dtype.
 
 ## CuTe prefill (`cutedsl_kda`)
 
-The backend selects FlashInfer's ordinary or persistent CuTe KDA scan, reading
-token-strided Q/K/V directly from convolution output. Persistent prefill admits
+On SM100, SM103 and SM107, the backend selects FlashInfer's ordinary or
+persistent CuTe KDA scan, reading token-strided Q/K/V directly from
+convolution output. Persistent prefill admits
 BF16 gates, head counts divisible by eight and gate bounds in `[-5, 0)`, and is
 selected when `2 * requests * heads > SM count`; smaller workloads retain the
 ordinary decomposed scan. FP32 initial and final states are
 separate; the runtime retains its LCM gather/writeback and checkpoint policy.
-Live device boundaries build the scan plan for both eager execution and
-capacity-based CUDA graphs. Inputs beyond the live total follow the runtime's
-zero-padding contract: native scans may load a full tile at the tail.
-Persistent planning distributes 32-token chunks
-over resident workers, with at most one exact FP32 handoff per request/head
-chain. Its metadata launch also resets the handoff flags on every replay.
-Scratch belongs to each invocation or its graph
-pool; only compiled code is cached. The FlashInfer adapter owns the pinned
-native launch ABI, avoiding the public wrapper's in-place state updates and
-persistent GPU scratch.
+Live device boundaries build the scan plan (`build_kda_prefill_plan`) for
+both eager execution and capacity-based CUDA graphs. Layers that scan the same
+batch share one plan, each launch reading its own `plan_layer` handoff-flag
+row; `refresh_kda_prefill_plan` rebuilds a retained plan in place before a
+replay, and a call without a plan builds its own. Inputs beyond the live total
+follow the runtime's zero-padding contract: native scans may load a full tile
+at the tail. Persistent planning distributes 32-token chunks over resident
+workers, with at most one exact FP32 handoff per request/head chain. Scratch
+belongs to the plan, each invocation or its graph pool; only compiled code is
+cached. The FlashInfer adapter owns the pinned native launch ABI, avoiding the
+public wrapper's in-place state updates and persistent GPU scratch.
 
 ## Verify and publication
 
@@ -75,8 +77,8 @@ The registry keeps the same split, one-token and multi-token producer choices:
 | Kernel | Selection |
 | --- | --- |
 | `vllm_triton_kda_recoverssm_verify` | FP16/BF16 activations and generic head geometry |
-| `cute_dsl_kda_recoverssm_verify` | SM100/103, BF16 activations, key dimensions aligned to 32 and at most 128, value dimensions aligned to 32, windows up to 16 |
-| `cute_dsl_kda_fused_paged_verify_step` | SM100/103, BF16, 128-wide heads/gate rank, one-token windows |
+| `cute_dsl_kda_recoverssm_verify` | SM100/103/107, BF16 activations, key dimensions aligned to 32 and at most 128, value dimensions aligned to 32, windows up to 16 |
+| `cute_dsl_kda_fused_paged_verify_step` | SM100/103/107, BF16, 128-wide heads/gate rank, one-token windows |
 | `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–16 and batches up to 16 |
 
 `kda_fused_paged_verify_fuses_producers` resolves the fixed window and padded

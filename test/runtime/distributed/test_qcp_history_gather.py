@@ -407,7 +407,7 @@ def _dsa_leaf(rank: int, index_k_format: str, *, max_model_len: int):
     backend.kernel_page_size = PAGE
     backend.device = "cpu"
     backend.data_type = torch.bfloat16
-    backend.kv_cache_dim = DIM
+    backend.kv_row_elements = DIM
     backend.index_head_dim = INDEX_HEAD_DIM
     backend.index_k_format = index_k_format
     backend.kvp_group = tuple(range(WORLD))

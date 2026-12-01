@@ -22,18 +22,28 @@
 
 Exercises the full in-repo chain -- the weight preprocessor (concatenated
 [gate|up] loader layout -> shuffled TRTLLM [up|gate]) and the registered
-apply -- against ``mxfp4_situ_moe_experts`` on the same MXFP4 weights.
+apply -- against ``torch_moe_experts`` on the same MXFP4 weights, with the
+kernel's MXFP8 GEMM inputs. SiTU inputs are large enough that the SiTU cap
+binds, so a SwiGLU result fails the comparison.
 """
 
 from __future__ import annotations
 
 import pytest
 import torch
-from tokenspeed_kernel.numerics.torch.moe import mxfp4_situ_moe_experts
+from tokenspeed_kernel.numerics.torch.activation import torch_situ_and_mul
+from tokenspeed_kernel.numerics.torch.moe import (
+    DequantizedExperts,
+    dequantize_mxfp4,
+    torch_moe_experts,
+)
+from tokenspeed_kernel.numerics.torch.quantization import (
+    fake_quantize_block_scaled_mxfp8,
+)
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
-from utils import make_mxfp4_moe_weights
+from utils import kernel_supported, make_mxfp4_moe_weights
 
 NUM_EXPERTS = 8
 TOP_K = 2
@@ -42,18 +52,22 @@ ISPP = 128  # multiple of 128: no intermediate padding path
 SITU_BETA = 4.0  # K3 activation_situ_beta
 SITU_LINEAR_BETA = 25.0  # K3 activation_situ_linear_beta
 ROUTING_SCALE = 1.25
+SWIGLU_INPUT_SCALE = 0.2
+# fc1 outputs reach several times SITU_BETA, so the SiTU cap binds.
+SITU_INPUT_SCALE = 16.0
+# Output and row relative L2 errors; SM107 measures at most 2.6e-3 and 2.4e-2.
+SITU_REL_L2 = 1e-2
+SITU_ROW_REL_L2 = 1e-1
 
 
-def _situ_runtime_reason() -> str | None:
-    if not torch.cuda.is_available():
-        return "requires CUDA"
-    if not (10, 0) <= torch.cuda.get_device_capability() <= (10, 3):
-        return "flashinfer TRTLLM-Gen SiTU targets the sm_100 family"
-    return None
-
-
-_reason = _situ_runtime_reason()
-requires_flashinfer_situ = pytest.mark.skipif(_reason is not None, reason=str(_reason))
+requires_flashinfer_situ = pytest.mark.skipif(
+    not kernel_supported("flashinfer_trtllm_mxfp4_situ_moe_apply"),
+    reason="requires the FlashInfer TRTLLM-Gen MXFP4 SiTU MoE kernel",
+)
+requires_flashinfer_swiglu = pytest.mark.skipif(
+    not kernel_supported("flashinfer_trtllm_mxfp4_moe_apply"),
+    reason="requires the FlashInfer TRTLLM-Gen MXFP4 MoE kernel",
+)
 
 
 class _MoEWeights(torch.nn.Module):
@@ -76,11 +90,11 @@ class _MoEWeights(torch.nn.Module):
         self.activation_situ_linear_beta = SITU_LINEAR_BETA
 
 
-def _kernel_routing_case(seed: int, num_tokens: int):
+def _kernel_routing_case(seed: int, num_tokens: int, input_scale: float):
     generator = torch.Generator().manual_seed(seed)
     raw = make_mxfp4_moe_weights(NUM_EXPERTS, HIDDEN, ISPP, generator, device="cpu")
     hidden_states = (
-        torch.randn(num_tokens, HIDDEN, generator=generator) * 0.2
+        torch.randn(num_tokens, HIDDEN, generator=generator) * input_scale
     ).bfloat16()
     router_logits = torch.randn(
         num_tokens, NUM_EXPERTS, generator=generator, dtype=torch.float32
@@ -116,62 +130,75 @@ def _prepare_kernel_routing_weights(raw, correction_bias):
     return w
 
 
+def _mxfp8(values: torch.Tensor) -> torch.Tensor:
+    return fake_quantize_block_scaled_mxfp8(values.float())
+
+
+def _situ_reference(raw, hidden_states, topk_ids, topk_weights) -> torch.Tensor:
+    """MXFP8 GEMM inputs, SiTU of the FP32 fc1 output, BF16 expert outputs."""
+    raw = {name: value.cuda() for name, value in raw.items()}
+    return torch_moe_experts(
+        hidden_states.cuda(),
+        DequantizedExperts(dequantize_mxfp4, raw["w13_weight"], raw["w13_scale"]),
+        DequantizedExperts(dequantize_mxfp4, raw["w2_weight"], raw["w2_scale"]),
+        topk_ids.cuda(),
+        topk_weights.cuda(),
+        activation=lambda gate_up: torch_situ_and_mul(
+            gate_up, SITU_BETA, SITU_LINEAR_BETA
+        ),
+        w13_bias=None,
+        w2_bias=None,
+        quantize_input=_mxfp8,
+        quantize_intermediate=_mxfp8,
+        round_expert_output=torch.Tensor.bfloat16,
+        first_expert=0,
+    )
+
+
+def _assert_matches_reference(actual: torch.Tensor, expected: torch.Tensor):
+    """Bound the relative L2 error of the output and of each nonzero row."""
+    actual, expected = actual.float(), expected.float()
+    error = torch.linalg.vector_norm(actual - expected, dim=-1)
+    norm = torch.linalg.vector_norm(expected, dim=-1)
+    assert error.norm() <= SITU_REL_L2 * norm.norm()
+    assert (error <= SITU_ROW_REL_L2 * norm).logical_or(norm == 0).all()
+
+
 @requires_flashinfer_situ
-def test_flashinfer_situ_kernel_routing_matches_portable_reference() -> None:
+@pytest.mark.parametrize("num_tokens", [1, 65, 513, 8192])
+def test_flashinfer_situ_kernel_routing_matches_portable_reference(num_tokens) -> None:
     from tokenspeed_kernel.ops.moe.flashinfer import (
         flashinfer_trtllm_mxfp4_situ_moe_apply,
     )
 
-    num_tokens = 16
     raw, hidden_states, router_logits, bias, topk_ids, topk_weights = (
-        _kernel_routing_case(20260825, num_tokens)
+        _kernel_routing_case(20260825, num_tokens, SITU_INPUT_SCALE)
     )
-    expected = mxfp4_situ_moe_experts(
-        hidden_states,
-        raw["w13_weight"],
-        raw["w13_scale"],
-        raw["w2_weight"],
-        raw["w2_scale"],
-        topk_ids,
-        topk_weights,
-        activation_dtype=torch.bfloat16,
-        situ_beta=SITU_BETA,
-        situ_linear_beta=SITU_LINEAR_BETA,
-    )
+    expected = _situ_reference(raw, hidden_states, topk_ids, topk_weights)
 
     w = _prepare_kernel_routing_weights(raw, bias)
     actual = flashinfer_trtllm_mxfp4_situ_moe_apply(
         {}, hidden_states.cuda(), w, router_logits.cuda()
     )
 
-    torch.testing.assert_close(
-        actual.cpu().float(), expected.float(), atol=8e-2, rtol=8e-2
-    )
+    _assert_matches_reference(actual, expected)
 
 
 @requires_flashinfer_situ
-def test_flashinfer_situ_precomputed_routing_matches_portable_reference() -> None:
+@pytest.mark.parametrize("num_tokens", [1, 65, 513, 8192])
+def test_flashinfer_situ_precomputed_routing_matches_portable_reference(
+    num_tokens,
+) -> None:
     from tokenspeed_kernel.ops.moe.flashinfer import (
         flashinfer_trtllm_mxfp4_situ_moe_apply,
     )
 
     raw, hidden_states, router_logits, bias, topk_ids, topk_weights = (
-        _kernel_routing_case(20260827, 16)
+        _kernel_routing_case(20260827, num_tokens, SITU_INPUT_SCALE)
     )
-    topk_ids[0] = -1
-    topk_ids[1, 0] = -1
-    expected = mxfp4_situ_moe_experts(
-        hidden_states,
-        raw["w13_weight"],
-        raw["w13_scale"],
-        raw["w2_weight"],
-        raw["w2_scale"],
-        topk_ids,
-        topk_weights,
-        activation_dtype=torch.bfloat16,
-        situ_beta=SITU_BETA,
-        situ_linear_beta=SITU_LINEAR_BETA,
-    )
+    topk_ids[0, 0] = -1
+    topk_ids[1:2] = -1
+    expected = _situ_reference(raw, hidden_states, topk_ids, topk_weights)
 
     w = _prepare_kernel_routing_weights(raw, bias)
     actual = flashinfer_trtllm_mxfp4_situ_moe_apply(
@@ -183,9 +210,8 @@ def test_flashinfer_situ_precomputed_routing_matches_portable_reference() -> Non
         topk_ids=topk_ids.cuda(),
     )
 
-    torch.testing.assert_close(
-        actual.cpu().float(), expected.float(), atol=8e-2, rtol=8e-2
-    )
+    _assert_matches_reference(actual, expected)
+    assert not actual[1:2].any()
 
 
 @requires_flashinfer_situ
@@ -195,8 +221,8 @@ def test_flashinfer_situ_kernel_routing_deferred_matches_finalized() -> None:
     )
 
     num_tokens = 16
-    raw, hidden_states, router_logits, bias, _, _ = _kernel_routing_case(
-        20260826, num_tokens
+    raw, hidden_states, router_logits, bias, topk_ids, topk_weights = (
+        _kernel_routing_case(20260826, num_tokens, SITU_INPUT_SCALE)
     )
     hidden_states = hidden_states.cuda()
     router_logits = router_logits.cuda()
@@ -220,16 +246,25 @@ def test_flashinfer_situ_kernel_routing_deferred_matches_finalized() -> None:
 
     idx = expanded_idx.view(num_tokens, TOP_K).long()
     acc = torch.zeros(num_tokens, HIDDEN, dtype=torch.float32, device="cuda")
+    magnitude = torch.zeros_like(acc)
     for k in range(TOP_K):
         valid = idx[:, k] >= 0
         rows = gemm2_out[idx[:, k].clamp(min=0)].float()
-        acc += torch.where(
+        term = torch.where(
             valid[:, None],
             expert_weights[:, k].float()[:, None] * rows,
             torch.zeros_like(rows),
         )
+        acc += term
+        magnitude += term.abs()
     manual = acc.to(torch.bfloat16)
-    torch.testing.assert_close(manual, finalized, atol=1e-2, rtol=1e-2)
+    # One BF16 step, plus the FP32 summation-order error that dominates where the terms cancel.
+    torch.testing.assert_close(
+        manual, finalized, atol=2**-16 * float(magnitude.max()), rtol=2**-7
+    )
+    _assert_matches_reference(
+        finalized, _situ_reference(raw, hidden_states, topk_ids, topk_weights)
+    )
 
 
 @requires_flashinfer_situ
@@ -242,7 +277,7 @@ def test_situ_owner_shards_rebuild_resident_weights(precomputed) -> None:
     )
 
     raw, hidden_states, router_logits, bias, topk_ids, topk_weights = (
-        _kernel_routing_case(20260901, 16)
+        _kernel_routing_case(20260901, 16, SITU_INPUT_SCALE)
     )
     resident = _prepare_kernel_routing_weights(raw, bias)
     owned = NUM_EXPERTS // 2
@@ -279,7 +314,7 @@ def test_situ_owner_shards_rebuild_resident_weights(precomputed) -> None:
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@requires_flashinfer_situ
+@requires_flashinfer_swiglu
 def test_swiglu_defaults_match_silu_times_up() -> None:
     from tokenspeed_kernel.ops.moe.flashinfer import (
         flashinfer_trtllm_mxfp4_moe_apply,
@@ -316,14 +351,16 @@ def test_swiglu_defaults_match_silu_times_up() -> None:
     )
 
 
-@requires_flashinfer_situ
+@requires_flashinfer_swiglu
 @pytest.mark.parametrize("num_tokens", [0, 4, 1025])
 @pytest.mark.parametrize("precomputed", [False, True])
 def test_swiglu_deferred_finalize(num_tokens, precomputed, monkeypatch) -> None:
     from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
     from tokenspeed_kernel.platform import pdl_enabled
 
-    raw, x, logits, _, ids, weights = _kernel_routing_case(31, num_tokens)
+    raw, x, logits, _, ids, weights = _kernel_routing_case(
+        31, num_tokens, SWIGLU_INPUT_SCALE
+    )
     w = _MoEWeights(raw).cuda()
     plan = kernel_moe_plan(
         "mxfp4",
@@ -472,11 +509,11 @@ def test_moe_plan_selects_mxfp4_situ_hybrid_routing() -> None:
     assert plan["supports_precomputed_topk"] is True
 
 
-@requires_flashinfer_situ
+@requires_flashinfer_swiglu
 def test_swiglu_quantizer_keeps_native_padding(monkeypatch) -> None:
     from tokenspeed_kernel.ops.moe import flashinfer as flashinfer_moe
 
-    raw, x, logits, _, ids, weights = _kernel_routing_case(37, 4)
+    raw, x, logits, _, ids, weights = _kernel_routing_case(37, 4, SWIGLU_INPUT_SCALE)
     w = _MoEWeights(raw).cuda()
     plan = kernel_moe_plan(
         "mxfp4",
@@ -540,7 +577,7 @@ def test_situ_dispatch_autotune_preserves_normal_output(
     from tokenspeed_kernel.ops import tuning
 
     raw, hidden_states, router_logits, bias, topk_ids, topk_weights = (
-        _kernel_routing_case(20260913, 16)
+        _kernel_routing_case(20260913, 16, SITU_INPUT_SCALE)
     )
     w = _prepare_kernel_routing_weights(raw, bias)
     hidden_states, router_logits = hidden_states.cuda(), router_logits.cuda()
@@ -597,4 +634,6 @@ def test_situ_dispatch_autotune_preserves_normal_output(
             actual = apply()
         torch.cuda.synchronize()
     assert actual.data_ptr() == w._situ_output_buffer.data_ptr()
-    torch.testing.assert_close(actual, expected, atol=8e-2, rtol=8e-2)
+    reference = _situ_reference(raw, hidden_states, topk_ids, topk_weights)
+    _assert_matches_reference(expected, reference)
+    _assert_matches_reference(actual, reference)

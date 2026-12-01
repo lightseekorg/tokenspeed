@@ -32,7 +32,8 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import assert_no_cute_compile, is_nvidia
+from tokenspeed_kernel.numerics.torch.attention.kda import kda_delta_rule_steps
+from utils import assert_no_cute_compile, is_nvidia, kernel_supported
 
 if not is_nvidia():
     pytest.skip("requires an NVIDIA GPU", allow_module_level=True)
@@ -42,12 +43,11 @@ from tokenspeed_kernel.ops.attention.kda import KdaRetainedHistory
 from tokenspeed_kernel.ops.attention.kda.vllm_recoverssm import (
     vllm_triton_kda_recoverssm_verify,
 )
-from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
-if not ArchVersion(10, 0) <= current_platform().arch_version <= ArchVersion(10, 3):
-    pytest.skip("requires SM100 or SM103", allow_module_level=True)
+if not kernel_supported("cute_dsl_kda_recoverssm_verify"):
+    pytest.skip("requires the CuTe DSL KDA recoverssm verify", allow_module_level=True)
 import tokenspeed_kernel.ops.attention.kda.cute_dsl as cute_dsl_module  # noqa: E402
 from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (  # noqa: E402
     recoverssm_verify_supported,
@@ -293,25 +293,29 @@ def _reference(inputs):
         page = int(inputs["state_indices"][b])
         if page <= 0:
             continue
-        S = inputs["checkpoint_state"][page].double().clone()
-        for t in range(starts[b + 1] - starts[b]):
-            tok = starts[b] + t
-            q = inputs["q"][0, tok].double()
-            k = inputs["k"][0, tok].double()
-            x = inputs["raw_g"][0, tok].double() + inputs["dt_bias"].double()
-            if inputs["lower_bound"] is not None:
-                gate = inputs["lower_bound"] * torch.sigmoid(A[:, None] * x)
-            else:
-                gate = -A[:, None] * torch.nn.functional.softplus(x)
-            beta = torch.sigmoid(inputs["raw_beta"][0, tok].double())
-            k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
-            q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6) * key_dim**-0.5
-            S = S * gate.exp()[:, None, :]
-            value = inputs["v"][0, tok].double()
-            c = (value - (S * k[:, None, :]).sum(-1)) * beta[:, None]
-            S = S + c[:, :, None] * k[:, None, :]
-            out[0, tok] = (S * q[:, None, :]).sum(-1)
-            corrections[(b, t)] = c
+        begin, end = starts[b], starts[b + 1]
+        if begin == end:
+            continue
+        q = inputs["q"][0, begin:end].double()
+        k = inputs["k"][0, begin:end].double()
+        x = inputs["raw_g"][0, begin:end].double() + inputs["dt_bias"].double()
+        if inputs["lower_bound"] is not None:
+            gate = inputs["lower_bound"] * torch.sigmoid(A[:, None] * x)
+        else:
+            gate = -A[:, None] * torch.nn.functional.softplus(x)
+        beta = torch.sigmoid(inputs["raw_beta"][0, begin:end].double())
+        k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
+        q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6) * key_dim**-0.5
+        out[0, begin:end], _, c = kda_delta_rule_steps(
+            q,
+            k,
+            inputs["v"][0, begin:end].double(),
+            gate.exp(),
+            beta,
+            inputs["checkpoint_state"][page].double(),
+        )
+        for t in range(end - begin):
+            corrections[(b, t)] = c[t]
     return out, corrections
 
 

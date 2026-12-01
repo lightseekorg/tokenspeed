@@ -87,6 +87,7 @@ def _prefill(lengths: list[int], max_logits_bytes: int) -> list[set[int]]:
         initial_tokens=_INITIAL,
         local_tokens=_LOCAL,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
     rows, lens = rows.cpu(), lens.cpu()
     return [
@@ -134,6 +135,7 @@ def _decode(seq_lens: list[int]) -> list[set[int]]:
         initial_tokens=_INITIAL,
         local_tokens=_LOCAL,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
     slots, counts = slots.cpu(), counts.cpu()
     base = [r * max_pages * _PAGE for r in range(reqs)]

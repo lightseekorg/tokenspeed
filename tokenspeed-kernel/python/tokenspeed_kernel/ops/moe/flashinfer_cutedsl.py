@@ -384,3 +384,167 @@ if platform.is_nvidia:
     flashinfer_mxfp4_situ_mega_moe_apply._tokenspeed_prepare_input_buffers = (  # type: ignore[attr-defined]
         _prepare_kimi_mega_moe_input_buffers
     )
+
+
+def cute_dsl_mxfp4_situ_moe_weights(plan: dict, w: torch.nn.Module):
+    """Prepare expert-major MXFP4 weights and E8M0 scales for both grouped GEMMs.
+
+    Args:
+        plan: Selected registry plan.
+        w: Module with packed E2M1 W13 [gate|up] and W2, and group-32 E8M0 scales.
+
+    Returns:
+        The four expert-major weight shards for the peer-weight store.
+    """
+    from tokenspeed_kernel.ops.communication.peer_weights import (
+        ExpertWeightShard,
+        PreparedExpertWeights,
+    )
+    from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import (
+        Mxfp4SiTUState,
+        swizzle_scales,
+    )
+    from tokenspeed_kernel.ops.moe.flashinfer import _positive_situ_value
+
+    experts, hidden, half_intermediate = w.w2_weight.shape
+    intermediate = 2 * half_intermediate
+    if hidden % 128 or intermediate % 128:
+        raise ValueError("CuTe DSL MXFP4 SiTU requires 128-aligned hidden/intermediate")
+    expected = (
+        (w.w13_weight, (experts, 2 * intermediate, hidden // 2)),
+        (w.w13_weight_scale, (experts, 2 * intermediate, hidden // 32)),
+        (w.w2_weight, (experts, hidden, half_intermediate)),
+        (w.w2_weight_scale, (experts, hidden, intermediate // 32)),
+    )
+    for tensor, shape in expected:
+        if tuple(tensor.shape) != shape or not tensor.is_contiguous():
+            raise ValueError(
+                f"expected contiguous MXFP4 parameter with shape {shape}, got {tuple(tensor.shape)}"
+            )
+    if w.w13_input_layout != "concatenated":
+        raise ValueError("CuTe DSL MXFP4 SiTU requires [gate | up] W13 rows")
+
+    def interleave(t):
+        # Each fused epilogue loads one group-32 up tile and its gate tile.
+        return (
+            t.view(experts, 2, intermediate // 32, 32, t.shape[-1])
+            .flip(1)
+            .transpose(1, 2)
+            .contiguous()
+            .view_as(t)
+        )
+
+    w.w13_weight.data = interleave(w.w13_weight.data)
+    w.w13_weight_scale.data = interleave(w.w13_weight_scale.data.view(torch.uint8))
+    w.w13_weight_scale.data = swizzle_scales(w.w13_weight_scale.data.view(torch.uint8))
+    w.w2_weight_scale.data = swizzle_scales(w.w2_weight_scale.data.view(torch.uint8))
+    w._moe_backend_state = Mxfp4SiTUState(
+        hidden,
+        intermediate,
+        _positive_situ_value(w, "activation_situ_beta", "situ_beta"),
+        _positive_situ_value(w, "activation_situ_linear_beta", "situ_linear_beta"),
+    )
+    names = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+    parameters = dict(w.named_parameters(recurse=False))
+    return PreparedExpertWeights(
+        layout="cute-dsl-mxfp4-mxfp8-situ-v3",
+        shards=tuple(
+            ExpertWeightShard(name, parameters[name], False) for name in names
+        ),
+    )
+
+
+@register_kernel(
+    "moe",
+    "apply",
+    name="cute_dsl_mxfp4_situ_routed_moe_apply",
+    solution="flashinfer_cutedsl",
+    capability=CapabilityRequirement(
+        vendors=frozenset({"nvidia"}),
+        min_arch_version=ArchVersion(10, 0),
+        max_arch_version=ArchVersion(10, 3),
+    ),
+    signatures=format_signatures("x", "dense", {torch.bfloat16}),
+    traits={
+        "weight_dtype": frozenset({"mxfp4"}),
+        "activation": frozenset({"situ"}),
+        "routing_mode": frozenset({"precomputed_topk"}),
+        "topk_weights_dtype": frozenset({torch.bfloat16}),
+        "supports_deferred_finalize": frozenset({False}),
+        "supports_ep": frozenset({False}),
+        "supports_all_to_all_ep": frozenset({False}),
+        "ispp_alignment": frozenset({128}),
+        "hidden_alignment": frozenset({128}),
+        "internal_activation_dtype": frozenset({"fp8"}),
+        "supports_bias": frozenset({False}),
+        "supports_peer_weights": frozenset({True}),
+    },
+    weight_preprocessor=cute_dsl_mxfp4_situ_moe_weights,
+    priority=Priority.SPECIALIZED - 1,
+)
+def cute_dsl_mxfp4_situ_routed_moe_apply(
+    plan: dict,
+    x: torch.Tensor,
+    w: torch.nn.Module,
+    router_logits: torch.Tensor | None,
+    topk_weights: torch.Tensor | None,
+    topk_ids: torch.Tensor | None,
+    num_tokens_global: int | None,
+    max_num_tokens_per_gpu: int | None,
+    do_finalize: bool,
+    enable_pdl: bool,
+) -> torch.Tensor:
+    """MXFP4 SiTU experts using the in-repo TensorRT-LLM CuTe DSL port.
+
+    Args:
+        plan: Registry plan, selected with precomputed routing and FP8 activation.
+        x: Contiguous BF16 [tokens, hidden] input.
+        w: Expert module prepared by ``cute_dsl_mxfp4_situ_moe_weights``.
+        router_logits: Unused with precomputed routing.
+        topk_weights: Contiguous [tokens, top_k] route weights.
+        topk_ids: [tokens, top_k] global expert ids, with -1 for masked slots.
+        num_tokens_global: Distributed token count; local execution needs no bound.
+        max_num_tokens_per_gpu: Distributed capacity; scratch is sized from x.
+        do_finalize: Must be True; routes are summed in FP32.
+        enable_pdl: Whether the grouped GEMMs use programmatic dependent launch.
+
+    Returns:
+        BF16 [tokens, hidden] weighted expert outputs.
+    """
+    from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import apply_mxfp4_situ
+
+    if not do_finalize:
+        raise ValueError("CuTe DSL MXFP4 SiTU requires do_finalize=True")
+    if topk_ids is None or topk_weights is None:
+        raise ValueError("CuTe DSL MXFP4 SiTU requires precomputed top-k")
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_contiguous():
+        raise ValueError("CuTe DSL MXFP4 SiTU requires contiguous BF16 input")
+    if w.w13_weight.shape[0] != w.num_experts:
+        raise ValueError("CuTe DSL MXFP4 SiTU execution requires full expert views")
+    if x.shape[1] != w._moe_backend_state.hidden:
+        raise ValueError("CuTe DSL MXFP4 SiTU input hidden size differs from weights")
+    if (
+        topk_ids.ndim != 2
+        or topk_weights.shape != topk_ids.shape
+        or topk_ids.shape[0] != x.shape[0]
+    ):
+        raise ValueError("top-k tensors must have matching [tokens, top_k] shapes")
+    if not 0 < topk_ids.shape[1] <= w.num_experts:
+        raise ValueError("top-k width must be in [1, num_experts]")
+    if not topk_weights.is_contiguous():
+        raise ValueError("top-k weights must be contiguous")
+    if topk_ids.dtype not in (torch.int32, torch.int64):
+        raise TypeError("top-k ids must use int32 or int64")
+    if topk_weights.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError("top-k weights must use BF16 or FP32")
+    if not (x.device == w.w13_weight.device == topk_ids.device == topk_weights.device):
+        raise ValueError("MoE inputs, weights and routes must share one device")
+    # Match the existing TRT-LLM precomputed-routing wrapper's BF16 scores.
+    return apply_mxfp4_situ(
+        x,
+        w,
+        topk_weights.to(torch.bfloat16),
+        topk_ids,
+        output=None,
+        enable_pdl=enable_pdl,
+    )

@@ -27,6 +27,7 @@ from dataclasses import dataclass
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.dsa import (
+    dsa_pack_fp8_sparse_kv,
     torch_dsa_paged_index_topk,
     torch_dsa_sparse_attention,
     torch_dsa_workspace_index_topk,
@@ -1647,28 +1648,6 @@ def test_dsa_prefill_topk_gluon_long_row_uses_radix_path() -> None:
     )
 
 
-def _pack_sparse_kv(
-    latent: torch.Tensor,
-    rope: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    kv_lora_rank = latent.shape[1]
-    qk_rope_head_dim = rope.shape[1]
-    scale = latent.float().abs().amax(dim=1, keepdim=True).clamp_min(1.0e-6) / 448.0
-    latent_fp8 = (latent.float() / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    row_bytes = kv_lora_rank + kv_lora_rank // 128 * 4 + qk_rope_head_dim * 2
-    sparse = torch.empty(
-        (latent.shape[0], row_bytes),
-        dtype=torch.uint8,
-        device=latent.device,
-    )
-    sparse[:, :kv_lora_rank].copy_(latent_fp8.view(torch.uint8))
-    scale_start = kv_lora_rank
-    scale_end = scale_start + kv_lora_rank // 128 * 4
-    sparse[:, scale_start:scale_end].view(torch.float32).copy_(scale)
-    sparse[:, scale_end:].view(torch.bfloat16).copy_(rope)
-    return sparse, latent_fp8.float() * scale
-
-
 def _dsa_visible_ranges(case: _DSACase, device: str) -> tuple[list[range], int]:
     if case.mode == "decode":
         assert case.visible_lens is not None
@@ -1758,7 +1737,7 @@ def test_dsa_with_sparse_kvcache(api, q_dtype: torch.dtype) -> None:
     q = q_bf16.to(q_dtype)
     latent = torch.randn(num_slots, kv_lora_rank, device=device, dtype=torch.bfloat16)
     rope = torch.randn(num_slots, qk_rope_head_dim, device=device, dtype=torch.bfloat16)
-    sparse_kv, dequant_latent = _pack_sparse_kv(latent, rope)
+    sparse_kv, dequant_latent = dsa_pack_fp8_sparse_kv(latent, rope)
     topk_slots = torch.full((tokens, topk), -1, device=device, dtype=torch.int32)
     topk_lens = torch.tensor([5, 7, 4], device=device, dtype=torch.int32)
     for token in range(tokens):
@@ -2091,7 +2070,7 @@ def test_dsa_decode_sparse_kvcache_trims_large_topk_for_tiny_lens() -> None:
     ).to(torch.float8_e4m3fn)
     latent = torch.randn(num_slots, kv_lora_rank, device=device, dtype=torch.bfloat16)
     rope = torch.randn(num_slots, qk_rope_head_dim, device=device, dtype=torch.bfloat16)
-    sparse_kv, dequant_latent = _pack_sparse_kv(latent, rope)
+    sparse_kv, dequant_latent = dsa_pack_fp8_sparse_kv(latent, rope)
     topk_slots = torch.full((tokens, topk), -1, device=device, dtype=torch.int32)
     topk_lens = torch.tensor([1, 3], device=device, dtype=torch.int32)
     topk_slots[0, 0] = 2
@@ -2745,7 +2724,7 @@ def test_dsa_lse_matches_the_reference(
         (num_slots, qk_rope_head_dim), device=device, generator=generator
     )
     if kv_kind == "sparse":
-        sparse_kv, ref_latent = _pack_sparse_kv(latent, rope)
+        sparse_kv, ref_latent = dsa_pack_fp8_sparse_kv(latent, rope)
         caches = {"kv_cache": None, "sparse_kv_cache": sparse_kv}
         ref_rope = rope
     else:
@@ -3014,7 +2993,7 @@ def test_dsa_glm52_selected_attention_cases(case: _DSACase) -> None:
         reference_latent = kv_cache[:, : case.kv_lora_rank]
         reference_rope = kv_cache[:, case.kv_lora_rank :]
     elif case.kv_layout == "sparse":
-        sparse_kv_cache, reference_latent = _pack_sparse_kv(latent, rope)
+        sparse_kv_cache, reference_latent = dsa_pack_fp8_sparse_kv(latent, rope)
         reference_rope = rope
     else:
         raise AssertionError(f"unknown DSA KV layout {case.kv_layout!r}")
@@ -3049,3 +3028,102 @@ def test_dsa_glm52_selected_attention_cases(case: _DSACase) -> None:
     assert out.shape == (tokens, case.num_heads, case.kv_lora_rank)
     assert out.dtype == torch.bfloat16
     torch.testing.assert_close(out.float(), ref.float(), rtol=8e-2, atol=8e-2)
+
+
+@pytest.mark.skipif(
+    not is_cdna4(), reason="the cache offset widths are specific to gfx950"
+)
+@pytest.mark.parametrize("wide", (False, True), ids=("uint32", "pointer"))
+def test_dsa_fp8_reads_cache_rows_past_2gib(
+    wide: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A serving latent cache spans more than 2**31 bytes. Keys past that
+    offset read exactly as the same keys at the cache's start."""
+    device = "cuda"
+    kv_lora_rank, qk_rope_head_dim, qk_nope_head_dim = 512, 64, 128
+    dim = kv_lora_rank + qk_rope_head_dim
+    ctx, topk = 1000, 2048
+    num_slots = 2**31 // dim + ctx
+    if wide:
+        monkeypatch.setattr(
+            gfx950_dsa_backend, "_kv_needs_wide_offsets", lambda kv_cache: True
+        )
+    gen = _generator(device, 7)
+    kv_cache = torch.empty((num_slots, dim), device=device, dtype=torch.float8_e4m3fn)
+    # E4M3 NaN wherever no key lives.
+    kv_cache.view(torch.uint8).fill_(0x7F)
+    rows = torch.arange(ctx, device=device, dtype=torch.int32)
+    values = _randn_bf16((ctx, dim), device=device, generator=gen).to(
+        torch.float8_e4m3fn
+    )
+    kv_cache[rows.long()] = values
+    kv_cache[(num_slots - ctx + rows).long()] = values
+    softmax_scale = 1.0 / math.sqrt(qk_nope_head_dim + qk_rope_head_dim)
+    sizes = {
+        "kv_lora_rank": kv_lora_rank,
+        "qk_rope_head_dim": qk_rope_head_dim,
+        "qk_nope_head_dim": qk_nope_head_dim,
+        "softmax_scale": softmax_scale,
+        "page_size": 64,
+    }
+
+    def selection(first: int, tokens: int) -> tuple[torch.Tensor, torch.Tensor]:
+        slots = torch.full((tokens, topk), -1, device=device, dtype=torch.int32)
+        slots[:, :ctx] = first + rows
+        return slots, torch.full((tokens,), ctx, device=device, dtype=torch.int32)
+
+    for launch, tokens in ((gluon_dsa_decode, 2), (gluon_dsa_prefill, 64)):
+        q = _randn_bf16((tokens, 8, dim), device=device, generator=gen).to(
+            torch.float8_e4m3fn
+        )
+        low, high = (
+            launch(
+                q=q,
+                kv_cache=kv_cache,
+                sparse_kv_cache=None,
+                topk_slots=slots,
+                topk_lens=lens,
+                max_seqlen_k=ctx,
+                **sizes,
+            )
+            for slots, lens in (
+                selection(0, tokens),
+                selection(num_slots - ctx, tokens),
+            )
+        )
+        ref = torch_dsa_sparse_attention(
+            q,
+            values[:, :kv_lora_rank],
+            values[:, kv_lora_rank:],
+            *selection(0, tokens),
+            softmax_scale,
+        )
+        torch.testing.assert_close(low.float(), ref.float(), rtol=8e-2, atol=8e-2)
+        torch.testing.assert_close(high, low, rtol=0.0, atol=0.0)
+
+    # Two rows take the dense core's records, 96 rows of 96 heads the row
+    # records.
+    for tokens, local_heads in ((2, 8), (96, 12)):
+        q = _randn_bf16((8, tokens, local_heads, dim), device=device, generator=gen).to(
+            torch.float8_e4m3fn
+        )
+        assert gfx950_dsa_backend._use_row_records(
+            tokens=tokens,
+            heads=8 * local_heads,
+            q_dtype=q.dtype,
+            kv_dtype=kv_cache.dtype,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+        ) == (tokens == 96)
+        low, high = (
+            gfx950_dsa_backend.launch_gluon_dsa_decode_dcp_records_gfx950(
+                q=q, kv_cache=kv_cache, topk_slots=slots, topk_lens=lens, **sizes
+            )
+            for slots, lens in (
+                selection(0, tokens),
+                selection(num_slots - ctx, tokens),
+            )
+        )
+        assert torch.isfinite(low.view(torch.bfloat16)[..., :kv_lora_rank]).all()
+        assert torch.isfinite(low.view(torch.float32)[..., -1]).all()
+        torch.testing.assert_close(high, low, rtol=0, atol=0)

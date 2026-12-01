@@ -71,6 +71,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.deepseek_v41 import (
     DeepseekV41Recipe,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import pack
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import cache_recipe
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -134,7 +135,8 @@ def _config(device):
 
 
 def _recipe(device):
-    return DeepseekV41Recipe(
+    return cache_recipe(
+        "deepseek_v41",
         server_args=SimpleNamespace(
             kv_offload_config=None,
             pipeline_parallel_size=1,
@@ -304,10 +306,10 @@ def test_decode_swa_written_early_is_the_attention_write(monkeypatch, rope):
     )
     attended = []
 
-    def fused_attention(q, cache, *args):
+    def fused_attention(q, cache, *args, out=None):
         # Read the SWA field the way attention would: after the write.
         attended.append((cache.clone(), args[0], args[1]))
-        return q, q
+        return (q, q) if out is None else out
 
     def attention(q, cache, *args, lse):
         attended.append((cache.clone(), args[0], args[1]))
@@ -1593,14 +1595,13 @@ def test_recipe_exact_geometry_capacity_and_dispatch():
         <= recipe.cache_budget_bytes
     )
     from tokenspeed.runtime.configs.model_config import AttentionArch
-    from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import _RECIPES
     from tokenspeed.runtime.layers.attention.registry import (
         _create_attn_backend,
         _resolve_attn_side,
         _resolve_cache_family,
     )
 
-    assert _RECIPES["deepseek_v41"] is DeepseekV41Recipe
+    assert isinstance(recipe, DeepseekV41Recipe)
     assert isinstance(
         _create_attn_backend(AttentionArch.MLA, recipe.attn_config),
         DeepseekV41AttentionBackend,
@@ -2398,44 +2399,56 @@ def test_gpu_swa_prefill_cross_chunk_matches_full_and_null_is_untouched():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_gpu_mixed_swa_matches_separate_extend_and_decode():
-    """A mixed batch attends and writes exactly as its extend and decode
-    halves run as separate forwards."""
-    backend = _backend("cuda", 2)
-    backend.init_cuda_graph_state(2, max_tokens_per_req=1, overlap_schedule_depth=1)
-    tables = _tables("cuda")
+@pytest.mark.parametrize("canonical", [False, True])
+def test_gpu_mixed_swa_matches_separate_extend_and_decode(canonical):
+    _check_mixed_swa_matches_separate(
+        _backend("cuda", 2), _tables("cuda"), layer=0, rope=None, canonical=canonical
+    )
+
+
+def _check_mixed_swa_matches_separate(backend, tables, *, layer, rope, canonical):
+    """Compare mixed attention and cache writes with separate extend and decode."""
+    heads = backend.spec.num_attention_heads
     torch.manual_seed(9)
-    sink = torch.zeros(2, device="cuda", dtype=torch.float32)
+    sink = torch.zeros(heads, device="cuda", dtype=torch.float32)
 
     def attend(q, swa, meta, mode):
         return backend.forward_v41(
             q,
             swa,
-            layer_id=0,
-            positions=meta.positions,
-            request_indices=meta.request_indices,
+            layer_id=layer,
+            positions=(
+                meta.positions.clone()
+                if mode.is_mixed() and not canonical
+                else meta.positions
+            ),
+            request_indices=(
+                meta.request_indices.clone()
+                if mode.is_mixed() and not canonical
+                else meta.request_indices
+            ),
             forward_mode=mode,
             index_q=None,
             index_weights=None,
             attn_sink=sink,
             softmax_scale=512**-0.5,
             index_process_group=None,
-            swa_rope_cache=None,
+            swa_rope_cache=rope,
             swa_norm_weight=None,
             swa_norm_eps=0.0,
-            fused_decode_groups=None,
+            fused_decode_groups=heads // 8 if rope is not None else None,
             key_rows=None,
         )
 
     # Request 0 has two prompt rows cached; request 1 a 129-row history.
     meta = _extend(backend, tables, [2, 129], [0, 0], [0, 0], [5, 200])
     attend(
-        torch.randn(131, 2, 512, device="cuda", dtype=torch.bfloat16),
+        torch.randn(131, heads, 512, device="cuda", dtype=torch.bfloat16),
         torch.randn(131, 512, device="cuda", dtype=torch.bfloat16),
         meta,
         ForwardMode.EXTEND,
     )
-    q = torch.randn(4, 2, 512, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(4, heads, 512, device="cuda", dtype=torch.bfloat16)
     swa = torch.randn(4, 512, device="cuda", dtype=torch.bfloat16)
     before = backend.cache_pool.arena.buffer.clone()
     backend.init_forward_metadata(
@@ -2472,7 +2485,18 @@ def test_gpu_mixed_swa_matches_separate_extend_and_decode():
     decode = attend(
         q[3:], swa[3:], backend.query_metadata(ForwardMode.DECODE), ForwardMode.DECODE
     )
-    torch.testing.assert_close(mixed, torch.cat((extend, decode)), rtol=0, atol=0)
+    if rope is not None:
+        torch.testing.assert_close(
+            mixed[0].view(torch.uint8),
+            torch.cat((extend[0].view(torch.uint8), decode[0].view(torch.uint8))),
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            mixed[1], torch.cat((extend[1], decode[1])), rtol=0, atol=0
+        )
+    else:
+        torch.testing.assert_close(mixed, torch.cat((extend, decode)), rtol=0, atol=0)
     torch.testing.assert_close(
         backend.cache_pool.arena.buffer, mixed_cache, rtol=0, atol=0
     )
@@ -4954,3 +4978,66 @@ def test_prefill_indexer_native_architecture(monkeypatch, major, minor, expected
         assert not dsv41.prefill_indexer_batching_supported(132)
     finally:
         deep_gemm.is_native_indexer_available.cache_clear()
+
+
+def _meta_read_capacity_pool(recipe, parents, *, packing_overrides=None):
+    declarations = recipe.groups()
+    packing = {group.group_id: 1 for group, _ in declarations}
+    packing.update(packing_overrides or {})
+    layout = pack(
+        declarations,
+        prefix_granularity=recipe.prefix_granularity,
+        cache_blocks_per_lcm_block=packing,
+        alignment=recipe.alignment,
+        max_padding_fraction=float("inf"),
+    )
+    arena = CacheArena(
+        layout.bind(parents),
+        "meta",
+        cache_group_specs=tuple(group for group, _ in declarations),
+    )
+    return DeepseekV41CachePool(arena, layer_num=40, rank=0, field_layer_offset=0)
+
+
+@pytest.mark.parametrize("degree", [1, 4])
+@pytest.mark.parametrize("overflow", [False, True])
+def test_v41_read_range_checks_raw_stored_rows(degree, overflow):
+    recipe = _recipe("cpu")
+    recipe.attn_config = replace(
+        recipe.attn_config, kvp_size=degree, kvp_group=tuple(range(degree))
+    )
+    parents = ((1 << 31) // 64 - 1) // degree + int(overflow)
+    pool = _meta_read_capacity_pool(recipe, parents)
+    config = recipe.attn_config
+    backend = DeepseekV41AttentionBackend(config, config.component(DeepseekV41Config))
+    if overflow:
+        with pytest.raises(
+            ValueError, match="V4.1 .* attention read slot .* exceeds int32"
+        ):
+            backend.validate_cache_pool(pool)
+    else:
+        # R2 spans 128 logical tokens per page, but the reader addresses 64 rows.
+        backend.validate_cache_pool(pool)
+
+
+def test_v41_read_range_leaves_wide_compressor_tail_writes_available():
+    recipe = _recipe("cpu")
+    pool = _meta_read_capacity_pool(recipe, 2, packing_overrides={TAIL: 1 << 29})
+    config = recipe.attn_config
+    backend = DeepseekV41AttentionBackend(config, config.component(DeepseekV41Config))
+    assert (
+        pool.arena.cache_group_page_counts[TAIL] * V41_GROUP_GEOMETRY[TAIL][0] > 1 << 31
+    )
+    backend.validate_cache_pool(pool)
+
+
+def test_v41_read_range_ignores_global_groups_outside_the_layer_view():
+    recipe = _recipe("cpu")
+    pool = _meta_read_capacity_pool(recipe, 2, packing_overrides={R2: 1 << 24})
+    # The first two layers use only SWA; their view owns no compressed KV.
+    view = DeepseekV41CachePool(pool.arena, layer_num=2, rank=0, field_layer_offset=0)
+    config = recipe.attn_config
+    backend = DeepseekV41AttentionBackend(config, config.component(DeepseekV41Config))
+    backend.validate_cache_pool(view)
+    with pytest.raises(ValueError, match="V4.1 v41.global_r2 attention read slot"):
+        backend.validate_cache_pool(pool)

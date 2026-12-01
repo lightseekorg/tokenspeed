@@ -123,6 +123,8 @@ def construction(tmp_path):
             buffers=(torch.zeros(68, dtype=torch.uint8),),
             consumers=(("layer.0.k",),),
         ),
+        register_chunk_bytes=0,
+        register_serialize=False,
         group_specs=(
             CacheGroupSpec(
                 "full",
