@@ -37,7 +37,7 @@ use parking_lot::Mutex;
 
 use crate::peer::{
     geometry::Spans,
-    push::{PagePusher, PushItem, PushOutcome, PushTarget},
+    push::{PagePusher, PushOutcome, PushTarget},
 };
 
 /// What moves a read's bytes.
@@ -56,42 +56,6 @@ impl PageReader for EngineReader {
         self.0
             .read(session, &spans.sources, &spans.destinations, &spans.lengths)
             .map_err(|error| error.to_string())
-    }
-}
-
-/// One read to run: the landing it serves, the holder's session and the
-/// spans, and the push of the holder's Disk pages, if any.
-pub struct ReadJob {
-    /// The landing request.
-    pub request_id: String,
-    /// The holder rank's transfer session.
-    pub session: String,
-    /// What to copy.
-    pub spans: Spans,
-    /// The Disk pages the holder rank pushes into this member's pages.
-    pub push: Option<PushJob>,
-}
-
-/// A push the holder rank runs for a read (`push`).
-pub struct PushJob {
-    /// The holder rank's push endpoint.
-    pub endpoint: String,
-    /// This member's transfer session, which the holder writes into.
-    pub session: String,
-    /// How long the holder may take.
-    pub budget: Duration,
-    /// The blocks.
-    pub items: Vec<PushItem>,
-}
-
-impl PushJob {
-    /// The bytes it lands.
-    pub fn bytes(&self) -> u64 {
-        self.items
-            .iter()
-            .flat_map(|item| &item.spans)
-            .map(|span| span.length)
-            .sum()
     }
 }
 
@@ -315,15 +279,9 @@ impl MemberJob {
     }
 }
 
-enum Work {
-    Legacy(Box<ReadJob>, Option<ts_metrics::QueuedPeerRead>),
-    Member(MemberJob),
-}
-
 /// The member's bounded read workers: jobs in, outcomes out.
 pub struct Reads {
-    jobs: Option<mpsc::Sender<Work>>,
-    outcomes: mpsc::Receiver<(String, bool)>,
+    jobs: Option<mpsc::Sender<MemberJob>>,
     workers: Vec<thread::JoinHandle<()>>,
 }
 
@@ -336,117 +294,28 @@ impl Reads {
         pusher: Arc<dyn PagePusher>,
         concurrency: NonZeroUsize,
     ) -> std::io::Result<Self> {
-        let (jobs, incoming) = mpsc::channel::<Work>();
-        let (done, outcomes) = mpsc::channel();
+        let (jobs, incoming) = mpsc::channel::<MemberJob>();
         let incoming = Arc::new(Mutex::new(incoming));
         // Own each worker as soon as it starts, so a later spawn failure
         // closes the queue and joins the workers that already started.
         let mut reads = Self {
             jobs: Some(jobs),
-            outcomes,
             workers: Vec::with_capacity(concurrency.get()),
         };
         for index in 0..concurrency.get() {
-            let (reader, pusher, incoming, done) = (
-                reader.clone(),
-                pusher.clone(),
-                incoming.clone(),
-                done.clone(),
-            );
+            let (reader, pusher, incoming) = (reader.clone(), pusher.clone(), incoming.clone());
             let worker = thread::Builder::new()
                 .name(format!("ts-peer-read-{index}"))
                 .spawn(move || loop {
                     // Release the queue lock before the blocking transfer.
-                    let job = incoming.lock().recv();
-                    let (job, observation) = match job {
-                        Ok(Work::Member(member)) => {
-                            member.run(reader.as_ref(), pusher.as_ref());
-                            continue;
-                        }
-                        Ok(Work::Legacy(job, observation)) => (job, observation),
-                        Err(_) => return,
-                    };
-                    let started = std::time::Instant::now();
-                    let ReadJob {
-                        request_id,
-                        session,
-                        spans,
-                        push,
-                    } = *job;
-                    let total_spans = spans.lengths.len();
-                    let host_bytes = spans.host_bytes;
-                    tracing::debug!(
-                        request = request_id,
-                        spans = total_spans,
-                        "peer read started"
-                    );
-                    // Overlap `PushJob` concurrently with one-sided `READ`,
-                    // joining both before reporting the landing outcome so no
-                    // transfer trails behind settlement.
-                    let (outcome, disk_bytes) = match (push, !spans.is_empty()) {
-                        (Some(push), true) => {
-                            let bytes = push.bytes();
-                            let PushJob {
-                                endpoint,
-                                session: push_session,
-                                budget,
-                                items,
-                            } = push;
-                            let (read_res, push_res) = std::thread::scope(|scope| {
-                                let push_handle = scope
-                                    .spawn(|| pusher.push(&endpoint, &push_session, budget, items));
-                                let read_res = reader.read(&session, &spans);
-                                let push_res = push_handle.join().unwrap_or_else(|_| {
-                                    Err("peer push worker panicked".to_owned())
-                                });
-                                (read_res, push_res)
-                            });
-                            (read_res.and(push_res), bytes)
-                        }
-                        (Some(push), false) => {
-                            let bytes = push.bytes();
-                            let res =
-                                pusher.push(&push.endpoint, &push.session, push.budget, push.items);
-                            (res, bytes)
-                        }
-                        (None, true) => (reader.read(&session, &spans), 0),
-                        (None, false) => (Ok(()), 0),
-                    };
-                    let ok = outcome.is_ok();
-                    if let Some(observation) = observation {
-                        observation.finish(started, started.elapsed(), host_bytes, disk_bytes, ok);
-                    }
-                    tracing::debug!(
-                        request = request_id,
-                        ok,
-                        elapsed_us = started.elapsed().as_micros() as u64,
-                        "peer read ended"
-                    );
-                    if let Err(error) = outcome {
-                        tracing::warn!(
-                            request = request_id,
-                            %error,
-                            spans = total_spans,
-                            first_source = spans.sources.first().map(|a| format!("{a:#x}")),
-                            first_destination =
-                                spans.destinations.first().map(|a| format!("{a:#x}")),
-                            last_destination =
-                                spans.destinations.last().map(|a| format!("{a:#x}")),
-                            "peer read failed"
-                        );
-                    }
-                    if done.send((request_id, ok)).is_err() {
+                    let Ok(job) = incoming.lock().recv() else {
                         return;
-                    }
+                    };
+                    job.run(reader.as_ref(), pusher.as_ref());
                 })?;
             reads.workers.push(worker);
         }
         Ok(reads)
-    }
-
-    /// Queue a read.
-    pub fn submit(&self, job: ReadJob) {
-        self.submit_observed(job, None);
     }
 
     /// Queue this member's entire negotiated plan after its destination fence.
@@ -490,7 +359,7 @@ impl Reads {
         };
         self.jobs
             .as_ref()?
-            .send(Work::Member(MemberJob {
+            .send(MemberJob {
                 submit_until,
                 push_budget,
                 batches,
@@ -499,28 +368,13 @@ impl Reads {
                 sealed: sealed.clone(),
                 cancelling: cancelling.clone(),
                 done,
-            }))
+            })
             .ok()?;
         Some(MemberRead {
             sealed,
             cancelling,
             result,
         })
-    }
-
-    pub(super) fn submit_observed(
-        &self,
-        job: ReadJob,
-        observation: Option<ts_metrics::QueuedPeerRead>,
-    ) {
-        if let Some(jobs) = &self.jobs {
-            let _ = jobs.send(Work::Legacy(Box::new(job), observation));
-        }
-    }
-
-    /// The reads that ended since the last poll, by landing request.
-    pub fn poll(&self) -> Vec<(String, bool)> {
-        self.outcomes.try_iter().collect()
     }
 }
 
@@ -584,6 +438,7 @@ impl PageReader for Arena {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use crate::peer::push::PushItem;
     use parking_lot::Condvar;
 
     use super::*;
@@ -594,219 +449,21 @@ mod tests {
     struct NoPushes;
 
     impl PagePusher for NoPushes {
-        fn push(&self, _: &str, _: &str, _: Duration, _: Vec<PushItem>) -> Result<(), String> {
-            Err("no pushes".into())
-        }
-    }
-
-    /// Records the pushes it is asked for and lands them.
-    struct Pushes(std::sync::Mutex<Vec<(String, usize)>>);
-
-    impl PagePusher for Pushes {
         fn push(
             &self,
-            endpoint: &str,
+            _: (u64, u64),
+            _: &str,
             _: &str,
             _: Duration,
-            items: Vec<PushItem>,
+            _: Vec<PushItem>,
         ) -> Result<(), String> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((endpoint.to_owned(), items.len()));
-            Ok(())
+            Err("no pushes".into())
         }
     }
 
     impl PageReader for Failing {
         fn read(&self, _: &str, _: &Spans) -> Result<(), String> {
             Err("down".into())
-        }
-    }
-
-    fn wait_for(reads: &Reads) -> Vec<(String, bool)> {
-        let start = Instant::now();
-        loop {
-            let polled = reads.poll();
-            if !polled.is_empty() || start.elapsed() > Duration::from_secs(5) {
-                return polled;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    #[test]
-    fn a_read_copies_its_spans_and_reports_once_done() {
-        let arena = Arena::new(64);
-        arena.write(4, &[7; 8]);
-        let reads = Reads::start(
-            Arc::new(arena.clone()),
-            Arc::new(NoPushes),
-            NonZeroUsize::new(2).unwrap(),
-        )
-        .unwrap();
-        reads.submit(ReadJob {
-            request_id: "r".into(),
-            session: "s".into(),
-            spans: Spans {
-                sources: vec![4],
-                destinations: vec![32],
-                lengths: vec![8],
-                host_bytes: 0,
-            },
-            push: None,
-        });
-        assert_eq!(wait_for(&reads), vec![("r".to_owned(), true)]);
-        assert_eq!(arena.read_bytes(32, 8), vec![7; 8]);
-        assert_eq!(arena.read_bytes(40, 8), vec![0; 8]);
-    }
-
-    #[test]
-    fn a_job_reports_once_its_reads_and_its_push_ended() {
-        let arena = Arena::new(64);
-        arena.write(4, &[7; 8]);
-        let push = || PushJob {
-            endpoint: "holder:7200".into(),
-            session: "reader".into(),
-            budget: Duration::from_secs(1),
-            items: vec![PushItem {
-                group: 0,
-                block: 3,
-                spans: Vec::new(),
-            }],
-        };
-        let pushes = Arc::new(Pushes(Default::default()));
-        let reads = Reads::start(
-            Arc::new(arena.clone()),
-            pushes.clone(),
-            NonZeroUsize::new(1).unwrap(),
-        )
-        .unwrap();
-        reads.submit(ReadJob {
-            request_id: "r".into(),
-            session: "s".into(),
-            spans: Spans {
-                sources: vec![4],
-                destinations: vec![32],
-                lengths: vec![8],
-                host_bytes: 0,
-            },
-            push: Some(push()),
-        });
-        assert_eq!(wait_for(&reads), vec![("r".to_owned(), true)]);
-        assert_eq!(
-            *pushes.0.lock().unwrap(),
-            vec![("holder:7200".to_owned(), 1)]
-        );
-        // A failed push fails the read it rides with.
-        let reads = Reads::start(
-            Arc::new(arena),
-            Arc::new(NoPushes),
-            NonZeroUsize::new(1).unwrap(),
-        )
-        .unwrap();
-        reads.submit(ReadJob {
-            request_id: "r".into(),
-            session: "s".into(),
-            spans: Spans::default(),
-            push: Some(push()),
-        });
-        assert_eq!(wait_for(&reads), vec![("r".to_owned(), false)]);
-    }
-
-    #[test]
-    fn push_and_read_overlap_concurrently() {
-        use std::sync::Barrier;
-        struct BReader {
-            arena: Arena,
-            barrier: Arc<Barrier>,
-            calls: std::sync::Mutex<Vec<usize>>,
-        }
-        impl PageReader for BReader {
-            fn read(&self, session: &str, spans: &Spans) -> Result<(), String> {
-                self.calls.lock().unwrap().push(spans.lengths.len());
-                self.barrier.wait();
-                self.arena.read(session, spans)
-            }
-        }
-        struct BPusher {
-            barrier: Arc<Barrier>,
-            fail: bool,
-        }
-        impl PagePusher for BPusher {
-            fn push(&self, _: &str, _: &str, _: Duration, _: Vec<PushItem>) -> Result<(), String> {
-                self.barrier.wait();
-                if self.fail {
-                    Err("push failed".into())
-                } else {
-                    Ok(())
-                }
-            }
-        }
-        let arena = Arena::new(64);
-        arena.write(0, &[9; 8]);
-        arena.write(8, &[4; 8]);
-        let push = || PushJob {
-            endpoint: "holder:7200".into(),
-            session: "r".into(),
-            budget: Duration::from_secs(1),
-            items: vec![PushItem {
-                group: 0,
-                block: 1,
-                spans: Vec::new(),
-            }],
-        };
-        for (fail, want) in [(false, true), (true, false)] {
-            let barrier = Arc::new(Barrier::new(2));
-            let reader = Arc::new(BReader {
-                arena: arena.clone(),
-                barrier: barrier.clone(),
-                calls: Default::default(),
-            });
-            let reads = Reads::start(
-                reader.clone(),
-                Arc::new(BPusher { barrier, fail }),
-                NonZeroUsize::new(1).unwrap(),
-            )
-            .unwrap();
-            reads.submit(ReadJob {
-                request_id: "j".into(),
-                session: "s".into(),
-                spans: Spans {
-                    sources: vec![0, 8],
-                    destinations: vec![24, 32],
-                    lengths: vec![8, 8],
-                    host_bytes: 0,
-                },
-                push: Some(push()),
-            });
-            assert_eq!(wait_for(&reads), vec![("j".into(), want)]);
-            assert_eq!(*reader.calls.lock().unwrap(), vec![2]);
-        }
-        assert_eq!(arena.read_bytes(24, 8), vec![9; 8]);
-        assert_eq!(arena.read_bytes(32, 8), vec![4; 8]);
-    }
-
-    #[test]
-    fn a_failed_read_reports_its_failure() {
-        for reader in [
-            Arc::new(Failing) as Arc<dyn PageReader>,
-            Arc::new(Arena::new(4)),
-        ] {
-            let reads =
-                Reads::start(reader, Arc::new(NoPushes), NonZeroUsize::new(2).unwrap()).unwrap();
-            reads.submit(ReadJob {
-                request_id: "r".into(),
-                session: "s".into(),
-                spans: Spans {
-                    sources: vec![1],
-                    destinations: vec![2],
-                    lengths: vec![8],
-                    host_bytes: 0,
-                },
-                push: None,
-            });
-            assert_eq!(wait_for(&reads), vec![("r".to_owned(), false)]);
         }
     }
 
@@ -841,17 +498,12 @@ mod tests {
         }
     }
 
-    fn read_job(request: &str, session: &str, destination: u64) -> ReadJob {
-        ReadJob {
-            request_id: request.into(),
-            session: session.into(),
-            spans: Spans {
-                sources: vec![0],
-                destinations: vec![destination],
-                lengths: vec![8],
-                host_bytes: 0,
-            },
-            push: None,
+    fn spans(destination: u64) -> Spans {
+        Spans {
+            sources: vec![0],
+            destinations: vec![destination],
+            lengths: vec![8],
+            host_bytes: 0,
         }
     }
 
@@ -867,7 +519,7 @@ mod tests {
         });
         let reads = Reads::start(reader, Arc::new(NoPushes), NonZeroUsize::MIN).unwrap();
         let release = ReleaseReads(gate);
-        let spans = read_job("r", "unused", 16).spans;
+        let spans = spans(16);
         let job = reads
             .submit_member(vec![
                 ("paused".into(), spans.clone()),
@@ -893,7 +545,7 @@ mod tests {
         let reads = Reads::start(Arc::new(Failing), Arc::new(NoPushes), NonZeroUsize::MIN).unwrap();
         let job = reads
             .submit_member_observed(
-                vec![("unreachable".into(), read_job("r", "unused", 16).spans)],
+                vec![("unreachable".into(), spans(16))],
                 Vec::new(),
                 Duration::ZERO,
                 Instant::now(),
@@ -915,7 +567,7 @@ mod tests {
             ReadRetirement::Complete
         );
         let job = reads
-            .submit_member(vec![("failed".into(), read_job("r", "unused", 16).spans)])
+            .submit_member(vec![("failed".into(), spans(16))])
             .unwrap();
         assert!(matches!(
             job.result.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -937,17 +589,27 @@ mod tests {
         let reads =
             Reads::start(reader, Arc::new(NoPushes), NonZeroUsize::new(2).unwrap()).unwrap();
         let release = ReleaseReads(gate);
-        reads.submit(read_job("slow", "paused", 16));
+        let slow = reads
+            .submit_member(vec![("paused".into(), spans(16))])
+            .unwrap();
         assert_eq!(
             incoming.recv_timeout(Duration::from_secs(5)).unwrap(),
             "paused"
         );
-        reads.submit(read_job("fast", "ready", 32));
-        assert_eq!(wait_for(&reads), vec![("fast".to_owned(), true)]);
+        let fast = reads
+            .submit_member(vec![("ready".into(), spans(32))])
+            .unwrap();
+        assert_eq!(
+            fast.result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ReadRetirement::Complete
+        );
         assert_eq!(arena.read_bytes(32, 8), vec![7; 8]);
         assert_eq!(arena.read_bytes(16, 8), vec![0; 8]);
         drop(release);
-        assert_eq!(wait_for(&reads), vec![("slow".to_owned(), true)]);
+        assert_eq!(
+            slow.result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ReadRetirement::Complete
+        );
         assert_eq!(arena.read_bytes(16, 8), vec![7; 8]);
     }
 
@@ -966,7 +628,9 @@ mod tests {
             Reads::start(reader, Arc::new(NoPushes), NonZeroUsize::new(2).unwrap()).unwrap();
         let release = ReleaseReads(gate);
         for index in 1..=4 {
-            reads.submit(read_job(&format!("r{index}"), "paused", index * 8));
+            reads
+                .submit_member(vec![("paused".into(), spans(index * 8))])
+                .unwrap();
         }
         for _ in 0..2 {
             incoming.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1006,7 +670,14 @@ mod tests {
             outcome: PushOutcome,
         }
         impl PagePusher for MockPusher {
-            fn push(&self, _: &str, _: &str, _: Duration, _: Vec<PushItem>) -> Result<(), String> {
+            fn push(
+                &self,
+                _: (u64, u64),
+                _: &str,
+                _: &str,
+                _: Duration,
+                _: Vec<PushItem>,
+            ) -> Result<(), String> {
                 unreachable!()
             }
             fn start_push_many(
@@ -1043,7 +714,7 @@ mod tests {
                 }],
             }]
         };
-        let sample_batch = || vec![("h".into(), read_job("r", "h", 16).spans)];
+        let sample_batch = || vec![("h".into(), spans(16))];
 
         // 1. Both READ and Disk push run concurrently on a single worker via scope.
         let barrier = Arc::new(Barrier::new(2));
@@ -1168,7 +839,14 @@ mod tests {
             started: mpsc::Sender<()>,
         }
         impl PagePusher for DeferredPusher {
-            fn push(&self, _: &str, _: &str, _: Duration, _: Vec<PushItem>) -> Result<(), String> {
+            fn push(
+                &self,
+                _: (u64, u64),
+                _: &str,
+                _: &str,
+                _: Duration,
+                _: Vec<PushItem>,
+            ) -> Result<(), String> {
                 unreachable!()
             }
             fn start_push_many(
@@ -1216,9 +894,7 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(disk_job.try_retirement(), Err(mpsc::TryRecvError::Empty));
 
-        let fast_read = reads
-            .submit_member(vec![("h".into(), read_job("r", "h", 24).spans)])
-            .unwrap();
+        let fast_read = reads.submit_member(vec![("h".into(), spans(24))]).unwrap();
         assert_eq!(
             fast_read
                 .result

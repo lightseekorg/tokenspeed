@@ -29,7 +29,7 @@ use super::super::{
     registered::Member,
     start_endpoint,
     v1::Offer,
-    PeerListener, PeerProgress, PeerSettings, Timeouts,
+    PeerListener,
 };
 use super::*;
 use parking_lot::Mutex;
@@ -40,7 +40,14 @@ use ts_scheduler::{PeerPageView, PeerTier, RequestSpec};
 
 struct NoPush;
 impl PagePusher for NoPush {
-    fn push(&self, _: &str, _: &str, _: Duration, _: Vec<PushItem>) -> Result<(), String> {
+    fn push(
+        &self,
+        _: (u64, u64),
+        _: &str,
+        _: &str,
+        _: Duration,
+        _: Vec<PushItem>,
+    ) -> Result<(), String> {
         panic!("device read issued a push")
     }
 }
@@ -170,8 +177,8 @@ fn replica_meshes() -> Vec<Mesh> {
 
 fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: impl FnOnce()) {
     let layout = layout();
-    let mut listener = PeerListener::bind("127.0.0.1", 0).unwrap();
-    listener.set_registered_layout(layout.clone());
+    let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+
     let name = format!("127.0.0.1:{}", listener.port());
     let ch = listener.versioned_channel();
     let (tx, rx) = mpsc::channel();
@@ -184,22 +191,13 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
     let caches = (0..8).map(|_| scheduler(&name, budget)).collect::<Vec<_>>();
     let origin = Instant::now();
     let _endpoint = start_endpoint(
-        &PeerSettings {
+        listener,
+        layout.clone(),
+        Generation {
             name: name.clone(),
             incarnation: 1,
-            deployment_id: "deployment".into(),
-            weight_version: "1".into(),
-            timeouts: Timeouts {
-                answer_us: budget.as_micros() as i64,
-                quarantine_us: 10000,
-                push_us: 2000000,
-            },
-            record_lifetime: Duration::from_secs(5),
+            epoch: 1,
         },
-        PeerProgress::Coordinated,
-        layout.members.iter().map(|m| m.geometry.clone()).collect(),
-        listener,
-        caches[0].clone(),
     )
     .unwrap();
     let meshes = replica_meshes();
@@ -338,7 +336,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
     eprintln!("lock_sample case={delivery:?} idle_us={idle_us} resume_us={resume_us}");
     let reports = controls
         .iter()
-        .map(|c| c.lock().report(vec![]))
+        .map(|c| c.lock().report())
         .collect::<Vec<_>>();
     let now = origin.elapsed().as_micros() as i64;
     for (rank, ((c, w), s)) in controls
@@ -358,7 +356,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
             "background rank {rank}, {delivery:?}"
         );
         c.lock()
-            .advance(Control::unpack(&reports).unwrap().1, s, None, &mut round)
+            .advance(Control::unpack(&reports).unwrap(), s, None, &mut round)
             .unwrap();
         assert_eq!(round.events.len(), 1);
         if matches!(delivery, Delivery::Recompute) {

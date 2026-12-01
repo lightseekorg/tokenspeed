@@ -40,7 +40,7 @@ use ts_control::{
         push::{EngineWriter, PushEndpoint, PushSource},
         read::EngineReader,
         registered::{Member, Replica},
-        Peer, PeerFence, PeerListener, PeerProgress, PeerSettings, PeerTransfers,
+        Peer, PeerFence, PeerListener, PeerSettings, PeerTransfers,
     },
 };
 use ts_scheduler::Scheduler;
@@ -239,21 +239,13 @@ pub fn start(
         host: settings.host,
         push: Some(push.name().to_owned()),
     };
-    let gathered = mesh
-        .all_gather(replica, &local.encode())
-        .map_err(|error| error.to_string())?;
-    let geometries = gathered
-        .iter()
-        .map(|bytes| RankGeometry::decode(bytes))
-        .collect::<Option<Vec<_>>>()
-        .ok_or("a replica member's peer geometry does not decode")?;
     // Agree capability and rank-independent contract before any conditional
     // collective. All ranks participate even when one lacks a pinned identity.
     let mut capability = Vec::new();
     if !settings.contract.is_empty()
         && settings.semantic_id.len() == 32
         && matches!(
-            (settings.source_role.as_str(), geometries.len()),
+            (settings.source_role.as_str(), replica.size()),
             ("prefill" | "null", 1..=256) | ("decode", 1..=256)
         )
     {
@@ -311,9 +303,9 @@ pub fn start(
         } else {
             None
         };
-    if !settings.contract.is_empty() && registered.is_none() {
-        return Err("peer members require a common identity and registered layout".into());
-    }
+    let layout = registered.ok_or(
+        "peer sharing requires a common identity and registered layout on every replica member",
+    )?;
     let retirement_bound_ms =
         resolve_retirement_bound_ms(std::env::var("TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS"))?;
     if let Some((executor, disk_layout, ring, slot_bytes)) = push_source {
@@ -342,13 +334,10 @@ pub fn start(
             .collect::<Vec<_>>(),
         "peer geometry"
     );
-    let progress = PeerProgress::for_replica(geometries.len(), &mut scheduler.lock())
-        .map_err(|error| error.to_string())?;
     // Replicas read only holders of the same namespace; a mismatch answers
     // as a miss, so the namespace is worth seeing in the log.
     tracing::info!(
-        ?progress,
-        members = geometries.len(),
+        members = replica.size(),
         name = settings.peer.name,
         session = engine.session_id(),
         incarnation = settings.peer.incarnation,
@@ -356,7 +345,7 @@ pub fn start(
         weight_version = settings.peer.weight_version,
         "peer prefix sharing up"
     );
-    let mut listener = if replica.index() == 0 {
+    let listener = if replica.index() == 0 {
         Some(
             PeerListener::bind_node(
                 mesh,
@@ -370,52 +359,42 @@ pub fn start(
     } else {
         None
     };
-    if let (Some(listener), Some(layout)) = (listener.as_mut(), registered.as_ref()) {
-        listener.set_registered_layout(layout.clone());
-    }
-    let channel = listener.as_ref().map(PeerListener::versioned_channel);
-    let name = settings.peer.name.clone();
-    let incarnation = settings.peer.incarnation;
     let mut peer = Peer::start(
         settings.peer,
-        progress,
         replica.index(),
-        geometries,
+        layout,
         listener,
         scheduler,
         PeerTransfers {
             reader: Arc::new(EngineReader(engine)),
             pusher: Arc::new(push),
         },
+        retirement_bound_ms,
     )
     .map_err(|error| error.to_string())?;
-    if let Some(layout) = registered {
-        let progress_mesh = if replica.size() > 1 {
-            let listener =
-                ts_collective::Listener::bind(&settings.bind_host).map_err(|e| e.to_string())?;
-            let port = listener.port().map_err(|e| e.to_string())?;
-            let address = format!("{}:{port}", settings.push_host);
-            let addresses = mesh
-                .all_gather(replica, address.as_bytes())
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(String::from_utf8)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            let rank = replica.index();
-            let group =
-                Group::new(0, (0..addresses.len()).collect(), rank).map_err(|e| e.to_string())?;
-            let transport = Mesh::connect(rank, listener, &addresses, Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-            Some((transport, group))
-        } else {
-            None
-        };
-        peer.enable_versioned(layout, name, incarnation, channel, retirement_bound_ms)
+    let progress_mesh = if replica.size() > 1 {
+        let listener =
+            ts_collective::Listener::bind(&settings.bind_host).map_err(|e| e.to_string())?;
+        let port = listener.port().map_err(|e| e.to_string())?;
+        let address = format!("{}:{port}", settings.push_host);
+        let addresses = mesh
+            .all_gather(replica, address.as_bytes())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(String::from_utf8)
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        peer.start_versioned_progress(progress_mesh)
+        let rank = replica.index();
+        let group =
+            Group::new(0, (0..addresses.len()).collect(), rank).map_err(|e| e.to_string())?;
+        let transport = Mesh::connect(rank, listener, &addresses, Duration::from_secs(60))
             .map_err(|e| e.to_string())?;
-    }
+        Some((transport, group))
+    } else {
+        None
+    };
+    peer.start_versioned_progress(progress_mesh)
+        .map_err(|e| e.to_string())?;
     // A second start would be a second peer; there is one per process.
     if outbox.fence.set(peer.fence()).is_err() {
         return Err("the host's peer started twice".to_owned());

@@ -56,16 +56,14 @@ use crate::{
     peer::{geometry::Spans, net::split_endpoint},
 };
 
-const PUSH: &[u8] = b"p";
-/// Offer-bound v2 push frame carrying `(holder_incarnation, offer_id)` for v1
-/// readers; legacy readers continue speaking `PUSH` without wire breakage.
+/// Disk push authorized by a holder incarnation and offer ID.
 const PUSH_V2: &[u8] = b"P";
 const CANCEL: &[u8] = b"c";
 const DONE: &[u8] = b"d";
 const CANCELLED: &[u8] = b"x";
 const UNKNOWN: &[u8] = b"u";
 
-/// How long a reader waits for a cancelled push's acknowledgment (legacy sync push).
+/// How long a reader waits for a cancelled push's acknowledgment.
 const CANCEL_WAIT: Duration = Duration::from_secs(5);
 /// How often a multi-holder push polls the reader's seal flag and cancel timers.
 const SEAL_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -143,7 +141,7 @@ pub struct PushTarget {
     pub endpoint: String,
     /// This member's transfer session, which the holder writes into.
     pub session: String,
-    /// Expected holder incarnation authorizing `offer_id` (ignored when `offer_id == 0`).
+    /// Expected holder incarnation authorizing `offer_id`.
     pub holder_incarnation: u64,
     /// The v1 offer id authorizing this push on the holder (`0` when untagged).
     pub offer_id: u64,
@@ -183,6 +181,7 @@ pub trait PagePusher: Send + Sync {
     /// that wait ended too.
     fn push(
         &self,
+        offer: (u64, u64),
         endpoint: &str,
         session: &str,
         budget: Duration,
@@ -208,9 +207,13 @@ pub trait PagePusher: Send + Sync {
             if job_budget.is_zero() {
                 return PushOutcome::Aborted("peer push submission window elapsed".to_owned());
             }
-            if let Err(error) =
-                self.push(&target.endpoint, &target.session, job_budget, target.items)
-            {
+            if let Err(error) = self.push(
+                (target.holder_incarnation, target.offer_id),
+                &target.endpoint,
+                &target.session,
+                job_budget,
+                target.items,
+            ) {
                 return PushOutcome::Unknown(error);
             }
         }
@@ -279,9 +282,7 @@ pub struct PushSource {
 enum Message {
     Push {
         job: u64,
-        /// `Some((holder_incarnation, offer_id))` encodes as `PUSH_V2`; `None`
-        /// encodes as legacy `PUSH` for wire compatibility.
-        offer: Option<(u64, u64)>,
+        offer: (u64, u64),
         reply_to: String,
         session: String,
         budget_us: u64,
@@ -316,13 +317,8 @@ impl Message {
                 items,
             } => {
                 out.u64(*job);
-                let tag = if let Some((incarnation, offer_id)) = offer {
-                    out.u64(*incarnation);
-                    out.u64(*offer_id);
-                    PUSH_V2
-                } else {
-                    PUSH
-                };
+                out.u64(offer.0);
+                out.u64(offer.1);
                 out.bytes(reply_to.as_bytes());
                 out.bytes(session.as_bytes());
                 out.u64(*budget_us);
@@ -337,7 +333,7 @@ impl Message {
                         out.u64(span.length);
                     }
                 }
-                tag
+                PUSH_V2
             }
             Message::Cancel { job, reply_to } => {
                 out.u64(*job);
@@ -368,13 +364,9 @@ impl Message {
         let mut reader = Reader::new(payload);
         let text = |reader: &mut Reader<'_>| String::from_utf8(reader.bytes()?.to_vec()).ok();
         let message = match kind.as_ref() {
-            PUSH | PUSH_V2 => {
+            PUSH_V2 => {
                 let job = reader.u64()?;
-                let offer = if kind.as_ref() == PUSH_V2 {
-                    Some((reader.u64()?, reader.u64()?))
-                } else {
-                    None
-                };
+                let offer = (reader.u64()?, reader.u64()?);
                 let reply_to = text(&mut reader)?;
                 let session = text(&mut reader)?;
                 let budget_us = reader.u64()?;
@@ -896,16 +888,12 @@ struct JobGuard {
     sockets: Weak<Sockets>,
     key: JobKey,
     running: Arc<Running>,
-    /// True for v2 `PUSH_V2` (`P`) callers that understand `UNKNOWN` (`u`)
-    /// replies; false for legacy `PUSH` (`p`) callers that only speak `d`/`x`.
-    supports_unknown: bool,
     outcome: RunOutcome,
 }
 
 impl Drop for JobGuard {
     fn drop(&mut self) {
-        let unknown =
-            self.supports_unknown && matches!(self.outcome, RunOutcome::UnknownRetirement);
+        let unknown = matches!(self.outcome, RunOutcome::UnknownRetirement);
         {
             let mut running_map = self.state.running.lock();
             running_map.remove(&self.key);
@@ -922,13 +910,7 @@ impl Drop for JobGuard {
                     job: self.key.job,
                     ok: false,
                 },
-                RunOutcome::UnknownRetirement if self.supports_unknown => {
-                    Message::Unknown { job: self.key.job }
-                }
-                RunOutcome::UnknownRetirement => Message::Done {
-                    job: self.key.job,
-                    ok: false,
-                },
+                RunOutcome::UnknownRetirement => Message::Unknown { job: self.key.job },
             };
             send(&sockets, &self.key.reply_to, &reply);
             if let Some(acknowledge) = ack {
@@ -1155,7 +1137,7 @@ impl Holder {
         &self,
         sockets: Weak<Sockets>,
         key: JobKey,
-        offer: Option<(u64, u64)>,
+        offer: (u64, u64),
         session: String,
         budget: Duration,
         items: Vec<PushItem>,
@@ -1179,9 +1161,7 @@ impl Holder {
             }
             return;
         }
-        let supports_unknown = offer.is_some();
-        let active_offer = offer.filter(|&(_, id)| id != 0);
-        let running = Arc::new(Running::new(active_offer));
+        let running = Arc::new(Running::new(Some(offer)));
         enum Reject {
             InFlightDuplicate,
             FencedUnknown,
@@ -1196,11 +1176,7 @@ impl Holder {
             } else {
                 let mut fenced = self.state.fenced.lock();
                 if fenced.may_be_unknown(&key) {
-                    if supports_unknown {
-                        Some(Reject::FencedUnknown)
-                    } else {
-                        Some(Reject::Clean)
-                    }
+                    Some(Reject::FencedUnknown)
                 } else if fenced.is_unknown_overflowed() || !self.state.slots.has_available_slots()
                 {
                     // Holder Disk serving is quarantined (unknown-fence overflow or
@@ -1211,22 +1187,19 @@ impl Holder {
                     fenced.insert(key.clone(), false);
                     Some(Reject::Quarantined)
                 } else {
-                    let offer_unauthorized = match active_offer {
-                        Some(pair) => {
-                            let active = self.state.active_offers.lock();
-                            match active.get(&pair).copied() {
-                                Some(activated_at)
-                                    if arrived.saturating_duration_since(activated_at)
-                                        < self.state.offer_accept_window =>
-                                {
-                                    offer_deadline =
-                                        Some(activated_at + self.state.offer_push_deadline);
-                                    false
-                                }
-                                _ => true,
+                    let offer_unauthorized = {
+                        let active = self.state.active_offers.lock();
+                        match active.get(&offer).copied() {
+                            Some(activated_at)
+                                if arrived.saturating_duration_since(activated_at)
+                                    < self.state.offer_accept_window =>
+                            {
+                                offer_deadline =
+                                    Some(activated_at + self.state.offer_push_deadline);
+                                false
                             }
+                            _ => true,
                         }
-                        None => false,
                     };
                     if offer_unauthorized || fenced.contains(&key) {
                         Some(Reject::Clean)
@@ -1305,7 +1278,6 @@ impl Holder {
             sockets,
             key,
             running,
-            supports_unknown,
             outcome: RunOutcome::RetiredFailed,
         };
         let mut deadline = arrived + budget.min(MAX_PUSH_BUDGET);
@@ -1599,9 +1571,7 @@ impl HolderState {
     }
 
     /// Runs one push to its end: every block read into a slot and written to
-    /// the reader, unless `deadline` passes (arrival-anchored `arrived + budget`
-    /// for legacy pushes, and clamped to `activated_at + offer_push_deadline`
-    /// for offer-bound `PUSH_V2` pushes), the reader cancels, or an I/O fails.
+    /// the reader, within the job budget and the active offer deadline.
     /// Reports whether every block landed, or whether an RDMA write error left
     /// remote write retirement unknown.
     fn run(
@@ -2488,6 +2458,7 @@ impl PagePusher for PushEndpoint {
 
     fn push(
         &self,
+        offer: (u64, u64),
         endpoint: &str,
         session: &str,
         budget: Duration,
@@ -2507,7 +2478,7 @@ impl PagePusher for PushEndpoint {
         };
         let request = Message::Push {
             job,
-            offer: None,
+            offer,
             reply_to: self.name.clone(),
             session: session.to_owned(),
             budget_us: u64::try_from(budget.as_micros()).unwrap_or(u64::MAX),
@@ -2616,7 +2587,7 @@ impl PagePusher for PushEndpoint {
                     // Multi-holder callers always speak `PUSH_V2` (`P`), which
                     // also signals support for `UNKNOWN` (`u`) replies; an
                     // `offer_id == 0` simply omits offer-whitelist enforcement.
-                    offer: Some((target.holder_incarnation, target.offer_id)),
+                    offer: (target.holder_incarnation, target.offer_id),
                     reply_to: self.name.clone(),
                     session: target.session,
                     budget_us,
@@ -2710,26 +2681,9 @@ mod tests {
 
     #[test]
     fn wire_codec_validation_fencing_and_cancel_race() {
-        let legacy_push = Message::Push {
-            job: (7 << 32) + 1,
-            offer: None,
-            reply_to: "10.0.0.3:7200".into(),
-            session: "10.0.0.3:12345".into(),
-            budget_us: 2_000_000,
-            items: vec![PushItem {
-                group: 1,
-                block: 42,
-                spans: vec![PushSpan {
-                    offset: 0,
-                    address: 1 << 40,
-                    length: 4096,
-                }],
-            }],
-        };
-        assert_eq!(legacy_push.frames()[0].as_ref(), PUSH);
         let v2_push = Message::Push {
             job: (7 << 32) + 2,
-            offer: Some((99, 42)),
+            offer: (99, 42),
             reply_to: "10.0.0.3:7200".into(),
             session: "10.0.0.3:12345".into(),
             budget_us: 2_000_000,
@@ -2743,9 +2697,11 @@ mod tests {
                 }],
             }],
         };
+        let mut obsolete = v2_push.frames();
+        obsolete[0] = Bytes::from_static(b"p");
+        assert!(Message::decode(&obsolete).is_none());
         assert_eq!(v2_push.frames()[0].as_ref(), PUSH_V2);
         for msg in [
-            legacy_push,
             v2_push,
             Message::Cancel {
                 job: 3,
@@ -2972,6 +2928,7 @@ mod tests {
         let reader = PushEndpoint::bind("127.0.0.1", 0, "127.0.0.1", 2).unwrap();
 
         // 1. 3 PushItems naming block 1 -> 1 deduplicated NVMe read + 3 MR write batches.
+        holder.activate_offer(1, 1);
         let split = vec![
             PushItem {
                 group: 0,
@@ -3002,7 +2959,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            reader.push(holder.name(), "s1", Duration::from_secs(5), split),
+            reader.push((1, 1), holder.name(), "s1", Duration::from_secs(5), split),
             Ok(())
         );
         assert_eq!(executor.stats().read_jobs, 1);
@@ -3024,12 +2981,12 @@ mod tests {
             }]
         };
         assert!(reader
-            .push(holder.name(), "s2", Duration::from_secs(2), one(1))
+            .push((1, 1), holder.name(), "s2", Duration::from_secs(2), one(1))
             .is_err());
         assert_eq!(holder.push_ring_slot_counts(), Some((1, 2)));
         writer.fail.store(false, Ordering::Release);
         assert_eq!(
-            reader.push(holder.name(), "s3", Duration::from_secs(2), one(2)),
+            reader.push((1, 1), holder.name(), "s3", Duration::from_secs(2), one(2)),
             Ok(())
         );
 
@@ -3044,7 +3001,7 @@ mod tests {
         for i in 0..total {
             let msg = Message::Push {
                 job: (900u64 << 32) | (i as u64 + 1),
-                offer: None,
+                offer: (1, 1),
                 reply_to: reply_ep.clone(),
                 session: format!("q{i}"),
                 budget_us: 30_000_000,
@@ -3058,7 +3015,7 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert!(reader
-            .push(holder.name(), "ovf", Duration::from_secs(5), one(1))
+            .push((1, 1), holder.name(), "ovf", Duration::from_secs(5), one(1))
             .is_err());
         *writer.hold.0.lock().unwrap() = false;
         writer.hold.1.notify_all();
@@ -3116,10 +3073,10 @@ mod tests {
             }],
         }];
         assert!(reader
-            .push(&addr, "s", Duration::from_millis(50), items.clone())
+            .push((1, 1), &addr, "s", Duration::from_millis(50), items.clone())
             .is_err());
         assert_eq!(
-            reader.push(&addr, "s", Duration::from_millis(50), items),
+            reader.push((1, 1), &addr, "s", Duration::from_millis(50), items),
             Ok(())
         );
         driver.join().unwrap();
@@ -3286,6 +3243,7 @@ mod tests {
             })
             .unwrap();
         let reader = PushEndpoint::bind("127.0.0.1", 0, "127.0.0.1", 12).unwrap();
+        holder.activate_offer(1, 1);
         let one = vec![PushItem {
             group: 0,
             block: 1,
@@ -3299,6 +3257,7 @@ mod tests {
         for i in 0..MAX_PUSH_WORKERS {
             assert!(reader
                 .push(
+                    (1, 1),
                     holder.name(),
                     &format!("p{i}"),
                     Duration::from_secs(5),
@@ -3308,7 +3267,13 @@ mod tests {
         }
         assert_eq!(holder.push_ring_slot_counts(), Some((1, TOTAL_SLOTS)));
         assert_eq!(
-            reader.push(holder.name(), "survivor", Duration::from_secs(5), one),
+            reader.push(
+                (1, 1),
+                holder.name(),
+                "survivor",
+                Duration::from_secs(5),
+                one
+            ),
             Ok(())
         );
         assert_eq!(writer.ok_writes.load(Ordering::SeqCst), 1);
@@ -3488,11 +3453,13 @@ mod tests {
         let (h1, w1, _t1) = spawn_holder("h1", 0x11, 101);
         let (h2, w2, _t2) = spawn_holder("h2", 0x22, 102);
         let reader = PushEndpoint::bind("127.0.0.1", 0, "127.0.0.1", 103).unwrap();
+        h1.activate_offer(101, 1);
+        h2.activate_offer(102, 1);
         let target = |ep: &PushEndpoint, block: i32, dst: u64| PushTarget {
             endpoint: ep.name().to_owned(),
             session: "reader-sess".into(),
-            holder_incarnation: 0,
-            offer_id: 0,
+            holder_incarnation: if ep.name() == h1.name() { 101 } else { 102 },
+            offer_id: 1,
             items: vec![PushItem {
                 group: 0,
                 block,
@@ -3700,7 +3667,7 @@ mod tests {
             else {
                 panic!("expected Push");
             };
-            assert_eq!(offer, Some((99, 9)));
+            assert_eq!(offer, (99, 9));
 
             // Seal the reader push -> reader sends Cancel, waits freeze_wait,
             // signals `cancelling`, and keeps retrying Cancel until answered.
@@ -3989,7 +3956,7 @@ mod tests {
         // Send job 1 (occupies the single worker and blocks inside HoldWriter).
         let p1 = Message::Push {
             job: 1,
-            offer: Some((500, 1)),
+            offer: (500, 1),
             reply_to: reply_ep.clone(),
             session: "s".into(),
             budget_us: 10_000_000,
@@ -4013,7 +3980,7 @@ mod tests {
         // must evict job 2 IMMEDIATELY and report drained=true while job 1 is still blocked!
         let p2 = Message::Push {
             job: 2,
-            offer: Some((500, 2)),
+            offer: (500, 2),
             reply_to: reply_ep.clone(),
             session: "s".into(),
             budget_us: 10_000_000,
@@ -4096,39 +4063,14 @@ mod tests {
         let (h_host, h_port) = split_endpoint(holder.name()).unwrap();
         let _keep_temp2 = temp2;
 
-        // Legacy frame `p` (`offer: None`) hitting an RDMA write fault must reply
-        // `Done { ok: false }` (and `Cancelled` on Cancel), NEVER unrecognized frame `u`.
-        let legacy_job = (77u64 << 32) | 5;
-        let legacy_push = Message::Push {
-            job: legacy_job,
-            offer: None,
-            reply_to: reply_ep.clone(),
-            session: "s".into(),
-            budget_us: 10_000_000,
-            items: items.clone(),
-        };
-        assert_eq!(legacy_push.frames()[0].as_ref(), PUSH);
+        // Obsolete unbound pushes must never reach the Disk worker.
         raw_reader
-            .send(h_host, h_port, legacy_push.frames())
+            .send(h_host, h_port, vec![Bytes::from_static(b"p"), Bytes::new()])
             .unwrap();
-        assert_eq!(
-            Message::decode(&rrx.recv_timeout(Duration::from_secs(5)).unwrap()),
-            Some(Message::Done {
-                job: legacy_job,
-                ok: false,
-            })
-        );
-        let legacy_cancel = Message::Cancel {
-            job: legacy_job,
-            reply_to: reply_ep.clone(),
-        };
-        raw_reader
-            .send(h_host, h_port, legacy_cancel.frames())
-            .unwrap();
-        assert_eq!(
-            Message::decode(&rrx.recv_timeout(Duration::from_secs(2)).unwrap()),
-            Some(Message::Cancelled { job: legacy_job })
-        );
+        assert!(matches!(
+            rrx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
         // Verify production cancel retry budget bounds silent-holder recovery (~60s + 5s quarantine < 70s).
         assert_eq!(CANCEL_RETRY_BUDGET, Duration::from_secs(60));
 
@@ -4145,7 +4087,7 @@ mod tests {
         // Replay of overflowed job (job <= HWM) -> Unknown on Push and Cancel.
         let replay_ovf = Message::Push {
             job: ovf_job,
-            offer: Some((500, 3)),
+            offer: (500, 3),
             reply_to: reply_ep.clone(),
             session: "s".into(),
             budget_us: 10_000_000,
@@ -4174,7 +4116,7 @@ mod tests {
         let fresh_job = (42u64 << 32) | 11;
         let fresh_push = Message::Push {
             job: fresh_job,
-            offer: Some((500, 3)),
+            offer: (500, 3),
             reply_to: reply_ep.clone(),
             session: "s".into(),
             budget_us: 10_000_000,
@@ -4208,7 +4150,7 @@ mod tests {
         let other_ep = format!("127.0.0.1:{}", other_reader.port());
         let other_push = Message::Push {
             job: (42u64 << 32) | 1,
-            offer: Some((500, 3)),
+            offer: (500, 3),
             reply_to: other_ep,
             session: "s".into(),
             budget_us: 10_000_000,
@@ -4417,7 +4359,7 @@ mod tests {
         thread::sleep(Duration::from_millis(110));
         let late_push = Message::Push {
             job: 10,
-            offer: Some((600, 10)),
+            offer: (600, 10),
             reply_to: reply_ep.clone(),
             session: "s".into(),
             budget_us: 10_000_000,
@@ -4448,7 +4390,7 @@ mod tests {
         let started = Instant::now();
         let capped_push = Message::Push {
             job: 11,
-            offer: Some((600, 11)),
+            offer: (600, 11),
             reply_to: reply_ep,
             session: "s".into(),
             budget_us: 10_000_000,

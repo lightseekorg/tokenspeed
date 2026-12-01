@@ -242,7 +242,27 @@ impl Attempt {
                 self.deadline = round.now_us.saturating_add(2_000_000);
             }
         }
+        round.decisions.push((
+            self.lookup.request_id.clone(),
+            if e.num_tokens > 0 {
+                "admission"
+            } else {
+                "lookup_miss"
+            },
+        ));
         round.events.push(e);
+    }
+
+    pub fn reject_discovery(&mut self, round: &mut PeerRound) {
+        if self.phase == Phase::Discovery {
+            round
+                .decisions
+                .push((self.lookup.request_id.clone(), "incompatible"));
+            round
+                .events
+                .push(super::autonomous::fallback(self.lookup.lease.clone()));
+            self.phase = Phase::Finished;
+        }
     }
     /// The scheduler keeps the exact positive answer with the waiting request.
     /// Rehydrate it after the short-lived protocol attempt has been collected.
@@ -862,6 +882,9 @@ impl Attempt {
             match self.phase {
                 Phase::Pin | Phase::Planning | Phase::Renewing => self.seal(),
                 Phase::Discovery | Phase::Query => {
+                    round
+                        .decisions
+                        .push((self.lookup.request_id.clone(), "lookup_timeout"));
                     round
                         .events
                         .push(super::autonomous::fallback(self.lookup.lease.clone()));

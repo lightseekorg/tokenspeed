@@ -887,7 +887,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             self.startup_cache_clear = true;
             loop {
-                self.sync_peer_holder_changes()?;
                 if self.clear_cache()? == Some(true) {
                     break;
                 }
@@ -1543,7 +1542,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let (prompt_tokens, cache_hit_tokens) = self.outputs.take_request_tokens();
             metrics.record_request_tokens(prompt_tokens, cache_hit_tokens);
             let request = self.outputs.take_request_metrics();
-            for (rid, lookup, admission, aborted) in request.peer_stops {
+            for (_, lookup, admission, aborted) in request.peer_stops {
                 let outcome = if aborted { "cancelled" } else { "no_gain" };
                 if let Some(start) = admission {
                     metrics
@@ -1554,9 +1553,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     metrics
                         .peer
                         .stage("lookup_to_ready", outcome, start.elapsed().as_secs_f64());
-                }
-                if let Some(peer) = &mut self.peer {
-                    peer.end_lookup(&rid, outcome);
                 }
             }
             for reason in request.peer_local_reasons {
@@ -2308,14 +2304,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         mesh.all_reduce(world, row, Reduce::Max)
                     })?
                 };
-                // Any peer Lookup/Pin/Release answered while waiting on sibling DP
-                // ranks in `all_reduce` must be applied to `self.scheduler` before
-                // `clear_cache` or `next_execution_plan` runs in this round.
-                // Limited to single-member replicas so TP/PP adds no per-round broadcast,
-                // and only when no forward is in flight and every dispatched copy batch
-                // is behind a forward that completed. The round-head `bump`, the idle
-                // receive and `complete()` hand the scheduler over regardless, as on main.
-                self.sync_peer_holder_changes()?;
+                // The registered worker applies pin/release under the same scheduler lock.
+                // Cache transitions additionally require the replica to have no live leases.
                 reduced
             } else {
                 self.ranks.mesh.all_reduce(world, row, Reduce::Max)?
@@ -2556,7 +2546,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Ordinary clear keeps the original indexed-pin semantics, including
         // deployments without L3. Storage draining only discounts its own pins;
         // the stronger all-owner check belongs to actual retained recovery.
-        let can_clear = !self.replay_retirements_pending()
+        let can_clear = self
+            .peer
+            .as_ref()
+            .is_none_or(|peer| peer.num_landings() == 0)
+            && !self.replay_retirements_pending()
             && if storage_path {
                 self.scheduler.can_prepare_storage_clear()
             } else {
@@ -2826,9 +2820,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         self.controls
             .commit_prepared_shared_weight_version(controls);
-        if let Some(version) = peer_version {
+        if peer_version.is_some() {
             if let Some(peer) = &mut self.peer {
-                peer.set_weight_version(&version);
+                peer.invalidate();
             }
         }
         Ok((true, message))
@@ -2985,10 +2979,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .ok_or_else(|| LoopError::Control("expert rebalancing is not enabled".to_owned()))
     }
 
-    /// No PD transfer can still read or write the cache.
+    /// No PD transfer or peer lease can still own the cache.
     fn transfers_idle(&self) -> bool {
         let sizes = self.scheduler.sizes();
-        sizes.bootstrapping == 0
+        self.peer
+            .as_ref()
+            .is_none_or(|peer| peer.num_landings() == 0)
+            && sizes.bootstrapping == 0
             && sizes.pd_transfer == 0
             && self
                 .transfer
@@ -3056,12 +3053,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             false
         };
-        // Sync any peer Lookup/Pin/Release answered while `self.scheduler` was
-        // unlocked earlier in this round before `storage_non_storage_clearable`
-        // or `clear_l1_cache` inspects hard pins. Only runs when a Reload or
-        // Release drain is actually active, adding zero per-round collectives.
-        if self.controls.reload_pending() && self.peer.is_some() && self.replica_any(drained)? {
-            self.sync_peer_holder_changes()?;
+        // Keep a replica-wide drain decision before a weight reload. Pins are
+        // installed under the scheduler mutex before the holder can grant DMA.
+        if self.controls.reload_pending() && self.peer.is_some() {
+            let busy = self
+                .peer
+                .as_ref()
+                .is_some_and(|peer| peer.num_landings() != 0);
+            if self.replica_any(busy)? {
+                return Ok(());
+            }
         }
         let Some(drain) = self.controls.drain() else {
             return Ok(());
@@ -3091,7 +3092,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     return Ok(());
                 }
                 if clears_kv {
-                    self.sync_peer_holder_changes()?;
                     let ready = self.scheduler.can_clear_l1_cache();
                     if !self.memory_all(ready)? {
                         return Ok(());
@@ -3105,7 +3105,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     }
                 }
             } else if clears_kv {
-                self.sync_peer_holder_changes()?;
                 if !self.scheduler.clear_l1_cache() {
                     return Ok(());
                 }
@@ -3526,36 +3525,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
     }
 
-    /// Drain any holder changes answered on `ts-peer-servicer` while
-    /// `self.scheduler` was unlocked, share them across the replica so every
-    /// TP/PP member applies the exact same sequence, and advance `self.scheduler`.
-    fn sync_peer_holder_changes(&mut self) -> Result<(), LoopError> {
-        let Some(peer) = &self.peer else {
-            return Ok(());
-        };
-        let changes = if self.ranks.replica.size() == 1 {
-            peer.take_holder_changes()
-        } else {
-            let payload = if self.owns_frontend() {
-                Peer::encode_changes(&peer.take_holder_changes())
-            } else {
-                Vec::new()
-            };
-            let shared = self.ranks.mesh.broadcast(&self.ranks.replica, 0, payload)?;
-            Peer::decode_changes(&shared)?
-        };
-        if !changes.is_empty() {
-            self.scheduler
-                .advance_peer(self.peer_now_us, &changes)
-                .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
-        }
-        Ok(())
-    }
-
     /// With attention DP, every rank's batch this round, and whether any
     /// rank is stopping. When `allow_unlock` is true and no forward is in
     /// flight, releases `self.scheduler` across the DP `all_gather` so
-    /// `ts-peer-servicer` can answer while waiting on sibling DP ranks.
+    /// the peer worker can progress while sibling DP ranks synchronize.
     fn dp_round(
         &mut self,
         forward: Option<&ForwardBatchView>,

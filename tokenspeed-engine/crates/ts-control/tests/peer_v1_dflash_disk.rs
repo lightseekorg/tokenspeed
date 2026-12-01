@@ -24,7 +24,7 @@ use ts_control::{
         push::{PagePusher, PageWriter, PushEndpoint, PushSource},
         read::Arena,
         registered::{Member, Replica as RegisteredReplica},
-        Peer, PeerListener, PeerProgress, PeerSettings, PeerTransfers,
+        Peer, PeerListener, PeerSettings, PeerTransfers,
     },
 };
 use ts_disk::{Backend, ExecutorConfig, Memory};
@@ -475,7 +475,7 @@ impl DflashReplica {
         min_clean_tokens: i32,
         max_write_host_blocks: usize,
     ) -> Self {
-        let mut listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+        let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
         let name = format!("127.0.0.1:{}", listener.port());
         let total_spans_written = Arc::new(AtomicU64::new(0));
         let dr_bytes = draft_block_bytes(width) as u64;
@@ -634,12 +634,10 @@ impl DflashReplica {
             RegisteredReplica::register(semantic, &contract_wire, &member_blobs, width == 8)
                 .expect("registered replica"),
         );
-        listener.set_registered_layout(registered.clone());
-        let v1_channel = listener.versioned_channel();
 
         let mut ranks = Vec::with_capacity(width);
         let mut listener_opt = Some(listener);
-        let mut channel_opt = Some(v1_channel);
+
         for (rank, (disk, push)) in disks.into_iter().zip(push_eps).enumerate() {
             let sched = Arc::new(Mutex::new(make_scheduler(
                 &name,
@@ -652,24 +650,16 @@ impl DflashReplica {
                 max_write_host_blocks,
             )));
             let pusher: Arc<dyn PagePusher> = push;
-            let mut peer = Peer::start(
+            let peer = Peer::start(
                 peer_settings(&name, incarnation),
-                PeerProgress::Coordinated,
                 rank,
-                geometries.clone(),
+                registered.clone(),
                 listener_opt.take(),
                 sched.clone(),
                 PeerTransfers {
                     reader: Arc::new(arena.clone()),
                     pusher,
                 },
-            )
-            .unwrap();
-            peer.enable_versioned(
-                registered.clone(),
-                name.clone(),
-                incarnation,
-                channel_opt.take(),
                 0,
             )
             .unwrap();

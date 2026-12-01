@@ -484,6 +484,6 @@ mod tests {
             0x10, 5, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, b'a', b':', b'1',
         ];
         assert_eq!(query.encode(), golden);
-        assert!(super::super::wire::Request::decode(&golden).is_err());
+        assert!(Message::decode(&[0], false).is_none());
     }
 }

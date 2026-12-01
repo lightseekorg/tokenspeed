@@ -47,7 +47,7 @@ use ts_control::{
         },
         read::Arena,
         registered::{Member, Replica as RegisteredReplica},
-        Peer, PeerListener, PeerProgress, PeerSettings, PeerTransfers,
+        Peer, PeerListener, PeerSettings, PeerTransfers,
     },
 };
 use ts_disk::{Backend, ExecutorConfig, Memory};
@@ -523,7 +523,7 @@ impl MultiRankReplica {
         disk_enabled_flags: Option<Vec<Arc<AtomicBool>>>,
         host_landing: bool,
     ) -> Self {
-        let mut listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+        let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
         let name = format!("127.0.0.1:{}", listener.port());
         let fail_writes = Arc::new(AtomicBool::new(false));
         let state_bytes = (STATE_GLOBAL_HEADS / width) * STATE_HEAD_BYTES;
@@ -672,12 +672,10 @@ impl MultiRankReplica {
             RegisteredReplica::register(semantic, &contract_wire, &member_blobs, versioned_shards)
                 .expect("registered replica"),
         );
-        listener.set_registered_layout(registered.clone());
-        let v1_channel = listener.versioned_channel();
 
         let mut ranks = Vec::with_capacity(width);
         let mut listener_opt = Some(listener);
-        let mut channel_opt = Some(v1_channel);
+
         for (rank, (disk, push)) in disks.into_iter().zip(push_eps).enumerate() {
             let sched = Arc::new(Mutex::new(make_scheduler(
                 &name,
@@ -698,25 +696,17 @@ impl MultiRankReplica {
             } else {
                 push
             };
-            let progress = PeerProgress::for_replica(width, &mut sched.lock()).unwrap();
-            let mut peer = Peer::start(
+
+            let peer = Peer::start(
                 peer_settings(&name, incarnation, push_us, quarantine_us),
-                progress,
                 rank,
-                geometries.clone(),
+                registered.clone(),
                 listener_opt.take(),
                 sched.clone(),
                 PeerTransfers {
                     reader: Arc::new(arena.clone()),
                     pusher,
                 },
-            )
-            .unwrap();
-            peer.enable_versioned(
-                registered.clone(),
-                name.clone(),
-                incarnation,
-                channel_opt.take(),
                 retirement_bound_ms,
             )
             .unwrap();
@@ -1358,7 +1348,14 @@ fn dead_holder_unanswered_cancel_unfreezes_reader_after_budget_and_quarantine() 
         retry_budget: Duration,
     }
     impl PagePusher for SilentHolderPusher {
-        fn push(&self, _: &str, _: &str, _: Duration, _: Vec<PushItem>) -> Result<(), String> {
+        fn push(
+            &self,
+            _: (u64, u64),
+            _: &str,
+            _: &str,
+            _: Duration,
+            _: Vec<PushItem>,
+        ) -> Result<(), String> {
             Err("unused in v1".into())
         }
         fn start_push_many(
@@ -1653,12 +1650,13 @@ struct ToggleDiskPusher {
 impl PagePusher for ToggleDiskPusher {
     fn push(
         &self,
+        offer: (u64, u64),
         endpoint: &str,
         session: &str,
         budget: Duration,
         items: Vec<PushItem>,
     ) -> Result<(), String> {
-        self.inner.push(endpoint, session, budget, items)
+        self.inner.push(offer, endpoint, session, budget, items)
     }
 
     fn push_many(

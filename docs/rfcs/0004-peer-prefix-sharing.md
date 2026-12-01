@@ -1,6 +1,10 @@
 # RFC 0004: Sharing cached prefixes between engines
 
-Status: Draft for discussion.
+Historical proposal. The original same-layout wire protocol and its independent
+Host and Device drivers have been retired. Current deployments use registered
+peer reads on both single-member and sharded replicas. The current wire,
+publication and DMA retirement rules are documented in
+[Registered peer prefix reads](../design/cache-concepts.md#registered-peer-prefix-reads).
 
 ## Summary
 

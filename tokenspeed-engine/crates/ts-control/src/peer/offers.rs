@@ -575,7 +575,14 @@ mod verification {
 
     struct DummyPusher;
     impl PagePusher for DummyPusher {
-        fn push(&self, _: &str, _: &str, _: Duration, _: Vec<PushItem>) -> Result<(), String> {
+        fn push(
+            &self,
+            _: (u64, u64),
+            _: &str,
+            _: &str,
+            _: Duration,
+            _: Vec<PushItem>,
+        ) -> Result<(), String> {
             Ok(())
         }
     }

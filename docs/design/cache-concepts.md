@@ -20,7 +20,10 @@ A single-member reader uses the same offer, grant and close as a sharded one.
 Reader and holder count their own members. A one-member vote is local.
 Equal-layout whole-page routes resolve individual fields against each tier's
 registered addresses, just like a sliced route. The original same-layout
-namespace scopes replicas without a cross-layout recipe identity.
+namespace scopes replicas without a cross-layout recipe identity. All members
+must register a common contract before enabling peer sharing. An older peer
+that cannot answer revision 5 discovery yields a local prefill after the lookup
+deadline. Disk workers accept only offer-bound push frames.
 
 All source members must pin the proposed checkpoint before the holder grants a
 read. A matching Complete requires a successful DONE from every reader member.
