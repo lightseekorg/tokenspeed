@@ -298,6 +298,25 @@ variable in GitHub Actions (`Settings` -> `Secrets and variables` -> `Actions`
 -> `Variables`) to a non-empty runner family, such as `b200`, to override the
 default without editing task YAML.
 
+To move only B200 1-GPU unit tests to GB200, set the Actions repository
+variable `TOKENSPEED_CI_1GPU_UT_BACKEND` to `gb200`. Set it to `b200`, or
+remove it, to restore B200. New workflow runs read this setting; changing it
+does not move jobs already queued or running. The NVIDIA B200 Tests manual
+workflow also accepts a `ut_1gpu_backend` override for that run.
+
+The GB200 route packs up to four selected unit tests into one four-GPU Slurm
+allocation. Each test runs concurrently in its own container and exclusive
+one-GPU step, with separate CPU/memory shares, scratch space, logs, results,
+and a task timeout. Each container sees one logical `cuda:0`; the four steps
+use different physical GPUs. A final pack with one to three tasks runs without
+waiting for more work. A required failure fails the pack after the other tasks
+finish. Missing results fail the task. The workflow retains changed-path
+selection and waits for both unit-test routes before model tests.
+
+Multi-GPU tests, model tests, and other vendors retain their existing routes.
+Fork pull requests retain the B200 route. The GB200 route uses the existing
+Slurm dispatcher, independently of exclusions for legacy GB200 GitHub runners.
+
 Only `b200v2-*` jobs enable a persistent, node-local package cache. They reuse
 pip downloads from `/raid/cache/pip` and explicitly downloaded release wheels
 from `/raid/cache/wheelhouse`. When `FLASHINFER_CACHE_DIR` points elsewhere,
