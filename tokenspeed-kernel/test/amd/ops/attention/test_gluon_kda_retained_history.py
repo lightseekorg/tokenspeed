@@ -880,6 +880,7 @@ def test_retained_gfx950_whole_head_output_norm(batch, projected):
     )
 
 
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 verify wave selection")
 def test_retained_gfx950_verify_wave_selection():
     assert DECODE._kda_verify_warps(16, 16, 1, 1, 256) == 8
     assert DECODE._kda_verify_warps(16, 16, 1, 4, 256) == 8

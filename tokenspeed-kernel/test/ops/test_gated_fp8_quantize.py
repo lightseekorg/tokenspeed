@@ -20,7 +20,11 @@
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid, sigmoid_mul
+from tokenspeed_kernel.ops.activation.triton import (
+    _rmsnorm_gated_kernel,
+    rmsnorm_gated_sigmoid,
+    sigmoid_mul,
+)
 from tokenspeed_kernel.ops.quantization import quantize_fp8_with_gate
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
@@ -139,8 +143,6 @@ def test_gated_fp8_cuda_graph_uses_updated_inputs(normalize):
 def test_rmsnorm_gated_sigmoid_rows_match_per_token_kernel(
     rows, heads, head_dim, strided
 ):
-    from tokenspeed_kernel.ops.activation.triton import _rmsnorm_gated_kernel
-
     torch.manual_seed(rows * heads)
     width = heads * head_dim
     x = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
