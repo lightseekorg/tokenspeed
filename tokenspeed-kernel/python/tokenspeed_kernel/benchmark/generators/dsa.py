@@ -64,7 +64,7 @@ _IMPLEMENTED_KV_CACHE_DTYPES = {
     "bfloat16": torch.bfloat16,
     "float8_e4m3fn": torch.float8_e4m3fn,
 }
-_IMPLEMENTED_MODEL_PROFILES = frozenset({"glm53_flash_tp4"})
+_IMPLEMENTED_MODEL_PROFILES = frozenset({"glm53_flash_tp4", "kimi_k3_tp8"})
 _POOL_PERMUTATION_STRIDE = 1_000_003
 _TOKEN_PERMUTATION_STRIDE = 7_919
 
@@ -880,6 +880,7 @@ def _prepare_dsa_attention(
             device="cuda",
         ).repeat_interleave(q_len_per_req)
 
+    return_lse = bool(request.parameters.get("return_lse", False))
     traits = {
         "page_size": config.kv_page_size,
         "q_len": q_len_per_req,
@@ -891,7 +892,7 @@ def _prepare_dsa_attention(
         "has_sparse_kv_cache": False,
         "topk_layout": "global_slots",
         "logit_cap": False,
-        "return_lse": False,
+        "return_lse": return_lse,
     }
     load_builtin_kernels()
     spec = _select_registration(
@@ -943,6 +944,7 @@ def _prepare_dsa_attention(
         "page_size": config.kv_page_size,
         "kv_seq_lens": causal_lens,
         "out": out,
+        "return_lse": return_lse,
         # The benchmark times the tuned cores, which reduce the slots as
         # selected.
         "slot_order": "selection",
@@ -967,6 +969,7 @@ def _prepare_dsa_attention(
         "sequence_length": sequence_length,
         "selected_width": config.selected_width,
         "kv_region_slots_per_request": sequence_length,
+        "return_lse": return_lse,
     }
     if prefill:
         parameters["prefix_tokens"] = prefix_tokens
