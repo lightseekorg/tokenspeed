@@ -318,3 +318,21 @@ def test_a_concurrent_word_poller_sees_no_torn_word(m: int) -> None:
         final = words[:, LAST_RANK * row_words :].reshape(-1)
         assert (seen != SENTINEL).all(), "the poller timed out"
         assert torch.equal(seen, final)
+
+
+def test_a_row_pitch_the_kernel_was_not_compiled_for_is_declined() -> None:
+    wide = _integers(128, HIDDEN + 8, seed=3)
+    w = _integers(LATENT_SHARD, HIDDEN, seed=4)
+    budget = SPLITK_PROJECTION_CTAS
+    assert (
+        splitk_projection_tactic(
+            wide[:, :HIDDEN], w, None, rows=_SPLITK_ROWS, max_ctas=budget
+        )
+        is None
+    )
+    assert (
+        splitk_projection_tactic(
+            wide[:, :HIDDEN].contiguous(), w, None, rows=_SPLITK_ROWS, max_ctas=budget
+        )
+        is not None
+    )

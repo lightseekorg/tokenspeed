@@ -293,12 +293,13 @@ def _splitk_tactic(
 
 
 def _splitk_operand(tensor: torch.Tensor) -> bool:
-    """A 2-D matrix whose rows TMA and vector stores can address: unit inner
-    stride and 16-byte aligned base and row pitch."""
+    """A 2-D matrix the compiled kernel addresses: unit inner stride, a row
+    pitch divisible by 64 elements (as `compile_projection` declares) and a
+    16-byte aligned base."""
     return (
         tensor.ndim == 2
         and tensor.stride(1) == 1
-        and tensor.stride(0) * tensor.element_size() % 16 == 0
+        and tensor.stride(0) % 64 == 0
         and tensor.data_ptr() % 16 == 0
     )
 
@@ -409,6 +410,7 @@ def cute_dsl_splitk_projection(
 
 __all__ = [
     "MAX_M",
+    "SPLITK_PROJECTION_CTAS",
     "cute_dsl_dsv4_linear_fp32",
     "cute_dsl_ll_bf16_router",
     "cute_dsl_splitk_projection",
