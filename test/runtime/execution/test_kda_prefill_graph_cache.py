@@ -1308,6 +1308,8 @@ def kimi_host_cache():
     pool = make_kimi_pool("cuda", usable_pages=3)
     executor = HostCacheExecutor(
         pool,
+        host_register_chunk_bytes=0,
+        host_register_serialize=False,
         draft_pool=None,
         l2_tier=True,
         host_ratio=1.0,
