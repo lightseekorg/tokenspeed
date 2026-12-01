@@ -473,7 +473,9 @@ refused under any other envelope.
 
 The guarantee is over sampled proposals, so the role that drafts must enable
 `--enable-speculative-sampling`; without it the draft's proposals never enter
-the served trajectory and the launch is refused. The draft's attention backend
+the served trajectory and the launch is refused. The prefill and encode roles
+never draft, so a shared preset may carry the flag for them. The draft's
+attention backend
 must resolve to the Triton leaf (`--drafter-attention-backend triton`): the
 `trtllm` draft backend has no batch-invariant decode, and any other solution
 the invariant leaf cannot serve is refused when the backend is built.

@@ -1140,8 +1140,10 @@ class TestDraftForwardBatchInvariantFlag:
         ServerArgs(
             **base, disaggregation_mode="decode", enable_speculative_sampling=True
         )
-        # A prefill role never drafts, so its preset may carry the flag.
+        # The prefill and encode roles never draft (encode is a vision tower),
+        # so a shared preset may carry the flag for them.
         ServerArgs(**base, disaggregation_mode="prefill")
+        ServerArgs(**base, disaggregation_mode="encode")
 
     def test_the_bitwise_envelope_is_accepted(self):
         args = ServerArgs(
