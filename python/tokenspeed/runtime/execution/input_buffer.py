@@ -31,7 +31,7 @@ from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_
 
 from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_prep
 from tokenspeed.runtime.execution.forward_batch_info import compute_position_triton
-from tokenspeed.runtime.execution.query_shard import QueryShardInputs, QueryShardPlan
+from tokenspeed.runtime.execution.query_shard import QueryShardInputs
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.types import NGramInputs
 from tokenspeed.runtime.multimodal.inputs import Modality, substitute_mm_pad_
@@ -65,6 +65,7 @@ class InputBuffers:
         reads_state_checkpoints: bool = False,
     ):
         self.device = device
+        self._query_shard_buffer: torch.Tensor | None = None
         self.query_shard: QueryShardInputs | None = None
         # Whether the scheduler may give extend rows in-forward State
         # checkpoints (--enable-state-checkpoint-in-forward), so the batch
@@ -153,28 +154,35 @@ class InputBuffers:
     def prepare_query_shard(
         self,
         *,
-        plan: QueryShardPlan | None,
+        total_tokens: int,
         input_lengths: Sequence[int],
+        size: int,
+        rank: int,
         memory_saver_adapter: TorchMemorySaverAdapter,
-    ) -> QueryShardInputs | None:
-        """Stage this forward's query indices, or clear them for unsharded rows.
-
-        Args:
-            plan: This forward's host layout, or None for replicated rows.
-            input_lengths: New-token counts in request order.
-            memory_saver_adapter: Owns the device allocation retained by metadata.
-
-        Returns:
-            The staged inputs shared with attention metadata and draft inputs.
-        """
-        if plan is None:
-            self.query_shard = None
-        else:
+    ) -> QueryShardInputs:
+        """Publish views for this round. Target and draft finish reading before reuse."""
+        # Three span-sized maps, local row IDs, local sampled IDs and request order.
+        capacity = 4 * total_tokens + 2 * len(input_lengths)
+        if (
+            self._query_shard_buffer is None
+            or self._query_shard_buffer.numel() < capacity
+        ):
             with memory_saver_adapter.named_region("executor_inputs"):
-                self.query_shard = QueryShardInputs.from_plan(
-                    plan=plan, input_lengths=input_lengths, device=self.device
+                self._query_shard_buffer = torch.empty(
+                    capacity, dtype=torch.int64, device=self.device
                 )
+        self.query_shard = QueryShardInputs.from_forward(
+            total_tokens=total_tokens,
+            input_lengths=input_lengths,
+            size=size,
+            rank=rank,
+            device=self.device,
+            out=self._query_shard_buffer,
+        )
         return self.query_shard
+
+    def clear_query_shard(self) -> None:
+        self.query_shard = None
 
     def prepare_request_token_history_inputs(
         self,

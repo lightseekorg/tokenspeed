@@ -707,6 +707,9 @@ class AttentionBackend(CachePoolBinding, ABC):
             f"{type(self).__name__} must implement init_cuda_graph_state"
         )
 
+    def clear_query_shard_inputs(self) -> None:
+        """Drop this forward's staged indices on backends that own them."""
+
     def require_query_shard_inputs(self) -> QueryShardInputs:
         """Return the prepared query indices for this forward, or reject it."""
         raise RuntimeError("this backend has no prepared query shard inputs")

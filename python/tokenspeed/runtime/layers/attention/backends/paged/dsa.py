@@ -1820,6 +1820,9 @@ class DSABackend(PagedAttentionBackend):
             first = last + 1
         return DSAQueryShardMetadata(plan=plan, groups=tuple(groups))
 
+    def clear_query_shard_inputs(self) -> None:
+        self.query_shard_metadata = None
+
     def require_query_shard_inputs(self) -> QueryShardInputs:
         return self.require_query_shard_metadata().plan
 

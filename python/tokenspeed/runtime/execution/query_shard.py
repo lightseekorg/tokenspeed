@@ -50,7 +50,7 @@ the attention backend's extend metadata and draft inputs.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -127,6 +127,15 @@ class QueryShardPlan:
     sampled_rows_per_rank: tuple[int, ...]
 
     def __post_init__(self) -> None:
+        if type(self.size) is not int or type(self.rank) is not int:
+            raise TypeError("query shard size and rank must be integers")
+        for counts in (
+            self.row_counts,
+            self.local_rows_per_request,
+            self.sampled_rows_per_rank,
+        ):
+            if not isinstance(counts, tuple) or any(type(n) is not int for n in counts):
+                raise TypeError("query shard counts must be tuples of integers")
         if self.size < 1 or not 0 <= self.rank < self.size:
             raise ValueError(
                 f"query shard rank {self.rank} is outside a group of {self.size}"
@@ -144,6 +153,11 @@ class QueryShardPlan:
             )
         ):
             raise ValueError("query shard row counts are non-negative")
+        if any(
+            sampled > rows
+            for sampled, rows in zip(self.sampled_rows_per_rank, self.row_counts)
+        ):
+            raise ValueError("sampled rows cannot exceed the rows owned by a rank")
         if sum(self.local_rows_per_request) != self.local_rows:
             raise ValueError(
                 "query shard local_rows_per_request must sum to this rank's rows"
@@ -329,10 +343,32 @@ class QueryShardInputs:
         Returns:
             Host permutations and device views of the packed indices.
         """
-        size, rank, total_tokens = plan.size, plan.rank, plan.total_rows
-        lengths = torch.tensor(
-            [int(length) for length in input_lengths], dtype=torch.int64
+        inputs = cls.from_forward(
+            total_tokens=plan.total_rows,
+            size=plan.size,
+            rank=plan.rank,
+            input_lengths=input_lengths,
+            device=device,
         )
+        if inputs.plan != plan:
+            raise ValueError("query shard plan does not match input lengths")
+        return replace(inputs, plan=plan)
+
+    @classmethod
+    def from_forward(
+        cls,
+        *,
+        total_tokens: int,
+        input_lengths: Sequence[int],
+        size: int,
+        rank: int,
+        device: torch.device | str,
+        out: torch.Tensor | None = None,
+    ) -> QueryShardInputs:
+        """Build counts and permutations together. Device views borrow out until its next write."""
+        if min(input_lengths, default=1) <= 0:
+            raise ValueError("query shard input lengths must be positive")
+        lengths = torch.tensor(input_lengths, dtype=torch.int64)
         if int(lengths.sum()) != total_tokens:
             raise ValueError(
                 f"query shard: input lengths sum to {int(lengths.sum())}, not "
@@ -352,12 +388,6 @@ class QueryShardInputs:
         own = torch.stack((ranks, segments - 1 - ranks), dim=1)  # [N, 2]
         per_rank_lens = seg_lens[:, own]  # [bs, N, 2]
         row_counts = per_rank_lens.sum(dim=(0, 2))
-        if (
-            tuple(row_counts.tolist()) != plan.row_counts
-            or tuple(per_rank_lens[:, rank].sum(dim=1).tolist())
-            != plan.local_rows_per_request
-        ):
-            raise ValueError("query shard plan does not match input lengths")
         order = (
             torch.arange(bs).view(1, bs, 1) * segments + own.view(size, 1, 2)
         ).reshape(-1)
@@ -369,7 +399,7 @@ class QueryShardInputs:
             output_size=total_tokens,
         ) + torch.arange(total_tokens, dtype=torch.int64)
         return cls._from_layout(
-            plan=plan,
+            out=out,
             size=size,
             rank=rank,
             row_counts=row_counts,
@@ -383,7 +413,7 @@ class QueryShardInputs:
     def _from_layout(
         cls,
         *,
-        plan: QueryShardPlan | None,
+        out: torch.Tensor | None,
         size: int,
         rank: int,
         row_counts: torch.Tensor,
@@ -405,20 +435,15 @@ class QueryShardInputs:
             row_counts=row_counts,
             rank=rank,
         )
-        if plan is None:
-            local_ends = torch.searchsorted(local_row_ids, torch.cumsum(lengths, dim=0))
-            local_counts = torch.diff(
-                local_ends, prepend=torch.zeros(1, dtype=torch.int64)
-            )
-            plan = QueryShardPlan(
-                size=size,
-                rank=rank,
-                row_counts=tuple(row_counts.tolist()),
-                local_rows_per_request=tuple(local_counts.tolist()),
-                sampled_rows_per_rank=sampled.rows_per_rank,
-            )
-        elif sampled.rows_per_rank != plan.sampled_rows_per_rank:
-            raise ValueError("query shard plan does not match input lengths")
+        local_ends = torch.searchsorted(local_row_ids, torch.cumsum(lengths, dim=0))
+        local_counts = torch.diff(local_ends, prepend=torch.zeros(1, dtype=torch.int64))
+        plan = QueryShardPlan(
+            size=size,
+            rank=rank,
+            row_counts=tuple(row_counts.tolist()),
+            local_rows_per_request=tuple(local_counts.tolist()),
+            sampled_rows_per_rank=sampled.rows_per_rank,
+        )
         host = (
             local_row_ids,
             gather_to_span,
@@ -434,7 +459,23 @@ class QueryShardInputs:
 
             if is_pin_memory_available():
                 staged = staged.pin_memory()
-        staged = staged.to(device, non_blocking=True)
+        if out is None:
+            staged = staged.to(device, non_blocking=True)
+        else:
+            if out.device.type != device.type or (
+                device.index is not None and out.device.index != device.index
+            ):
+                raise ValueError("query shard output is on the wrong device")
+            if (
+                out.dtype != torch.int64
+                or out.ndim != 1
+                or not out.is_contiguous()
+                or out.numel() < staged.numel()
+            ):
+                raise ValueError(
+                    "query shard output must be a contiguous int64 buffer with sufficient capacity"
+                )
+            staged = out[: staged.numel()].copy_(staged, non_blocking=True)
         views = torch.split(staged, [t.shape[0] for t in host])
         return cls(
             plan=plan,
@@ -472,7 +513,7 @@ class QueryShardInputs:
         if bool((lengths < 0).any()) or int(lengths.sum()) != rows.numel():
             raise ValueError("retained request lengths must cover the retained rows")
         return self._from_layout(
-            plan=None,
+            out=None,
             size=self.size,
             rank=self.rank,
             row_counts=torch.tensor(split.rows_per_rank, dtype=torch.int64),

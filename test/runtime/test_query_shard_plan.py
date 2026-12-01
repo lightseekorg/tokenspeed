@@ -247,5 +247,61 @@ def test_empty_sampled_counts_rejected():
         )
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"size": True},
+        {"rank": torch.tensor(0)},
+        {"row_counts": (torch.tensor(2),)},
+        {"local_rows_per_request": [2]},
+        {"sampled_rows_per_rank": (True,)},
+    ],
+)
+def test_plan_rejects_non_integer_or_mutable_counts(changes):
+    from dataclasses import replace
+
+    plan = QueryShardPlan.from_forward(
+        total_tokens=2, input_lengths=[2], size=1, rank=0
+    )
+    with pytest.raises(TypeError):
+        replace(plan, **changes)
+
+
+def test_sampled_rows_cannot_exceed_owned_rows():
+    with pytest.raises(ValueError, match="sampled rows cannot exceed"):
+        QueryShardPlan(2, 0, (1, 0), (1,), (0, 1))
+
+
+def test_staging_reuses_storage_for_different_zigzag_layouts():
+    out = torch.empty(40, dtype=torch.int64)
+    for lengths in ([8], [3, 2], [1]):
+        inputs = QueryShardInputs.from_forward(
+            total_tokens=sum(lengths),
+            input_lengths=lengths,
+            size=2,
+            rank=1,
+            device="cpu",
+            out=out,
+        )
+        expected = QueryShardInputs.from_plan(
+            plan=QueryShardPlan.from_forward(
+                total_tokens=sum(lengths), input_lengths=lengths, size=2, rank=1
+            ),
+            input_lengths=lengths,
+            device="cpu",
+        )
+        for name in (
+            "local_row_ids",
+            "gather_to_span",
+            "span_to_gather",
+            "local_index_of_row",
+            "local_sampled_index",
+            "sampled_to_request",
+        ):
+            view = getattr(inputs, name)
+            assert view.untyped_storage().data_ptr() == out.data_ptr()
+            assert torch.equal(view, getattr(expected, name))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

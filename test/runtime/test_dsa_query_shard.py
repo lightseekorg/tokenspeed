@@ -191,16 +191,17 @@ def _plan(rank: int) -> QueryShardInputs:
     )
 
 
-def _init(backend: dsa.DSABackend, plan: QueryShardInputs) -> None:
+def _init(backend: dsa.DSABackend, plan: QueryShardInputs, *, lengths=EXTEND) -> None:
     table = _page_table()
     backend.init_forward_metadata(
         3,
         3,
-        torch.tensor(HISTORY, dtype=torch.int32),
+        torch.tensor(PREFIX, dtype=torch.int32)
+        + torch.tensor(lengths, dtype=torch.int32),
         table,
         ForwardMode.EXTEND,
-        extend_seq_lens=torch.tensor(EXTEND, dtype=torch.int32),
-        extend_seq_lens_cpu=torch.tensor(EXTEND, dtype=torch.int32),
+        extend_seq_lens=torch.tensor(lengths, dtype=torch.int32),
+        extend_seq_lens_cpu=torch.tensor(lengths, dtype=torch.int32),
         extend_prefix_lens=torch.tensor(PREFIX, dtype=torch.int32),
         extend_prefix_lens_cpu=torch.tensor(PREFIX, dtype=torch.int32),
         extend_with_prefix=True,
@@ -1257,8 +1258,74 @@ def test_construction_refuses_mxfp4_under_query_context_parallelism():
         backend._probe_history_gather_topk_leaf(SimpleNamespace(index_n_heads=16))
 
 
+def test_dsa_draft_refresh_keeps_shard_and_history_until_pure_decode(monkeypatch):
+    backend = _backend(0, workspace_rows=11, index_k_format="fp8_scaled")
+    inputs = _plan(0)
+    _init(backend, inputs)
+    groups = backend.require_query_shard_metadata().groups
+    assert len(groups) == 2
+    backend._dense_backend.refresh_decode_metadata = lambda *a, **kw: None
+    backend._dense_backend.forward_decode_metadata = SimpleNamespace(
+        _dsa_seq_lens_2d=None, _dsa_kv_seq_lens=None
+    )
+    # Only the GPU top-k planner is unavailable in this CPU metadata test.
+    monkeypatch.setattr(dsa, "dsa_plan", lambda **kw: None)
+    for num_extends in (3, 0):
+        backend.refresh_decode_metadata(
+            3,
+            3,
+            torch.tensor(HISTORY, dtype=torch.int32),
+            _page_table(),
+            num_extends=num_extends,
+        )
+        if num_extends:
+            assert backend.require_query_shard_inputs() is inputs
+            assert backend.require_query_shard_metadata().groups is groups
+        else:
+            with pytest.raises(RuntimeError, match="not a sharded DSA extend"):
+                backend.require_query_shard_inputs()
+
+
+def test_cached_round_invalidates_target_and_draft_shards():
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.input_buffers = InputBuffers(3, sum(EXTEND), 0, device="cpu")
+    executor.attn_backend = _backend(0, workspace_rows=11, index_k_format="fp8_scaled")
+    executor.draft_attn_backend = _backend(
+        0, workspace_rows=11, index_k_format="fp8_scaled"
+    )
+    saver = TorchMemorySaverAdapter.create(False, device="cpu")
+
+    def prepare(lengths):
+        inputs = executor.input_buffers.prepare_query_shard(
+            memory_saver_adapter=saver,
+            total_tokens=sum(lengths),
+            input_lengths=lengths,
+            size=WORLD,
+            rank=0,
+        )
+        for backend in (executor.attn_backend, executor.draft_attn_backend):
+            _init(backend, inputs, lengths=lengths)
+            assert backend.require_query_shard_inputs() is inputs
+        return inputs
+
+    previous = prepare(EXTEND)
+    executor._clear_query_shard_inputs()
+    assert executor.input_buffers.query_shard is None
+    for backend in (executor.attn_backend, executor.draft_attn_backend):
+        with pytest.raises(RuntimeError, match="not a sharded DSA extend"):
+            backend.require_query_shard_inputs()
+    current = prepare((2, 1, 3))
+    assert current.plan != previous.plan
+
+
 @pytest.mark.parametrize("rank", [0, 3])
-def test_query_inputs_stay_out_of_forward_context_and_survive_next_step(rank):
+def test_staged_inputs_keep_tensors_out_of_forward_context(rank):
     from dataclasses import fields, is_dataclass
 
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -1270,11 +1337,12 @@ def test_query_inputs_stay_out_of_forward_context_and_survive_next_step(rank):
 
     saver = TorchMemorySaverAdapter.create(False, device="cpu")
     buffers = InputBuffers(2, 16, 0, device="cpu")
-    plan = QueryShardPlan.from_forward(
-        total_tokens=3, input_lengths=[2, 1], size=4, rank=rank
-    )
     inputs = buffers.prepare_query_shard(
-        memory_saver_adapter=saver, plan=plan, input_lengths=[2, 1]
+        memory_saver_adapter=saver,
+        total_tokens=3,
+        input_lengths=[2, 1],
+        size=4,
+        rank=rank,
     )
     ctx = ForwardContext(
         attn_backend=None,
@@ -1284,7 +1352,7 @@ def test_query_inputs_stay_out_of_forward_context_and_survive_next_step(rank):
         input_num_tokens=3,
         forward_mode=ForwardMode.EXTEND,
         output_layout=ForwardOutputLayout(2, 2, 0, 1),
-        query_shard=plan,
+        query_shard=inputs.plan,
     )
 
     def assert_no_tensor(value):
@@ -1298,21 +1366,3 @@ def test_query_inputs_stay_out_of_forward_context_and_survive_next_step(rank):
 
     assert type(ctx.query_shard) is QueryShardPlan
     assert_no_tensor(ctx)
-    previous = inputs.local_row_ids.clone()
-    next_plan = QueryShardPlan.from_forward(
-        total_tokens=11, input_lengths=[6, 5], size=4, rank=rank
-    )
-    next_inputs = buffers.prepare_query_shard(
-        memory_saver_adapter=saver, plan=next_plan, input_lengths=[6, 5]
-    )
-    assert buffers.query_shard is next_inputs
-    assert torch.equal(inputs.local_row_ids, previous)
-    assert ctx.query_shard is plan
-    assert (
-        buffers.prepare_query_shard(
-            memory_saver_adapter=saver, plan=None, input_lengths=[]
-        )
-        is None
-    )
-    assert buffers.query_shard is None
-    assert torch.equal(inputs.local_row_ids, previous)

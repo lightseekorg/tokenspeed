@@ -93,7 +93,6 @@ from tokenspeed.runtime.execution.forward_step import prepare_draft_extend_metad
 from tokenspeed.runtime.execution.history_embedding import HistoryEmbeddingModel
 from tokenspeed.runtime.execution.memory_delta import MemoryDeltaObserver
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
-from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
     build_managed_cache_metadata,
 )
@@ -1365,19 +1364,17 @@ class PrefillGraph:
             batch_size=bs, num_extends=bs, decode_width=1
         )
 
-        query_shard = None
+        query_shard_inputs = None
         if self.config.query_shard_size > 1:
-            query_shard = QueryShardPlan.from_forward(
+            query_shard_inputs = ib.prepare_query_shard(
                 total_tokens=num_tokens,
                 input_lengths=seq_lens,
                 size=self.config.query_shard_size,
                 rank=self.config.query_shard_rank,
+                memory_saver_adapter=self.memory_saver_adapter,
             )
-        query_shard_inputs = ib.prepare_query_shard(
-            plan=query_shard,
-            input_lengths=seq_lens,
-            memory_saver_adapter=self.memory_saver_adapter,
-        )
+        else:
+            ib.clear_query_shard()
         ctx = ForwardContext(
             attn_backend=self.attn_backend,
             token_to_kv_pool=self.token_to_kv_pool,
@@ -1393,7 +1390,9 @@ class PrefillGraph:
                 else CaptureHiddenMode.NULL
             ),
             gather_ids=torch.cumsum(seq_lens_gpu.to(torch.int64), dim=0) - 1,
-            query_shard=query_shard,
+            query_shard=(
+                query_shard_inputs.plan if query_shard_inputs is not None else None
+            ),
         )
         if self.dp_size > 1:
             ctx.global_num_tokens = [num_tokens] * self.config.world_size

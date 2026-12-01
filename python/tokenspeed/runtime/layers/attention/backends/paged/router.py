@@ -1262,6 +1262,11 @@ class CacheGroupRouter(AttentionBackend):
     # "Query context parallelism").
     # ------------------------------------------------------------------
 
+    def clear_query_shard_inputs(self) -> None:
+        self._query_shard_inputs = None
+        for leaf in self.leaves.values():
+            leaf.clear_query_shard_inputs()
+
     def require_query_shard_inputs(self) -> QueryShardInputs:
         if self._query_shard_inputs is None:
             raise RuntimeError(

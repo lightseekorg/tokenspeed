@@ -511,8 +511,9 @@ def _check_managed_metadata_on_cuda():
                 (batch_size,), batch_size, dtype=torch.int32, device="cuda"
             )
 
+    from unittest.mock import patch as mock_patch
+
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
-    from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 
     saver = arena.memory_saver_adapter
     with saver.named_region("executor_inputs"):
@@ -532,13 +533,28 @@ def _check_managed_metadata_on_cuda():
     rows.publish((5,))
     counts = rows.source_token_counts
     retained = [(table, address, expected), (counts, counts.data_ptr(), counts.cpu())]
+    previous_address = None
     for count, host_tables in ((1, False), (257, True), (3, False)):
-        shard = buffers.prepare_query_shard(
-            plan=QueryShardPlan.from_forward(
-                total_tokens=count, input_lengths=[count], size=2, rank=0
-            ),
-            input_lengths=[count],
-            memory_saver_adapter=saver,
+        with mock_patch.object(
+            saver, "named_region", wraps=saver.named_region
+        ) as regions:
+            shard = buffers.prepare_query_shard(
+                total_tokens=count,
+                input_lengths=[count],
+                size=2,
+                rank=0,
+                memory_saver_adapter=saver,
+            )
+        if count in (1, 257):
+            regions.assert_called_once_with("executor_inputs")
+        else:
+            regions.assert_not_called()
+            assert shard.local_row_ids.data_ptr() == previous_address
+        previous_address = shard.local_row_ids.data_ptr()
+        current_shard = (
+            shard.local_row_ids,
+            previous_address,
+            shard.local_row_ids.cpu(),
         )
         arrays = np.ones((count, 2), dtype=np.int32)
         spans = np.tile(np.array([0, 2], dtype=np.int32), (count, 1))
@@ -576,14 +592,13 @@ def _check_managed_metadata_on_cuda():
             (tensor, tensor.data_ptr(), tensor.cpu())
             for tensor in (
                 packed[group.group_id],
-                shard.local_row_ids,
                 target.tensor,
                 draft.tensor,
                 indices,
                 lengths,
             )
         )
-        _check_weights_release_and_resume(saver, retained)
+        _check_weights_release_and_resume(saver, (*retained, current_shard))
 
     from tokenspeed_kernel.ops.attention.kda import (
         build_kda_prefill_plan,

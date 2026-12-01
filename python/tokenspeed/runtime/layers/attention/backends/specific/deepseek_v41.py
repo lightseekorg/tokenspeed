@@ -1126,6 +1126,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             raise RuntimeError("V4.1 metadata has not been prepared for this forward")
         return self._decoder_view
 
+    def clear_query_shard_inputs(self) -> None:
+        self._prefill_query_shard = None
+
     def require_query_shard_inputs(self) -> QueryShardInputs:
         return self.prefill_query_shard().inputs
 

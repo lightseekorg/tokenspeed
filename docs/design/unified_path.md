@@ -2422,10 +2422,11 @@ memory use and performance in addition to kernel correctness.
 
 ## Query context parallelism
 
-`--query-context-parallel-size N` (`mapping.attn.qcp_*`, `N ==
-attn.tp_size == attn.kvp_size`) shards every extend forward of a PD prefill
-engine over the attention TP group, over the pages `--kv-parallel-size N`
-shards. One forward, one path: the scheduler plans the whole
+`--query-context-parallel-size N` shards each PD prefill extend over the
+attention TP group (`N == attn.tp_size`). DSA also requires `attn.kvp_size == N`.
+[V4.1 model-wide QCP](deepseek-v41-context-parallelism.md#model-wide-qcp)
+also supports replicated KV (`attn.kvp_size == 1`).
+One forward, one path: the scheduler plans the whole
 chunk on every rank, the executor builds a `QueryShardPlan` from the request
 lengths (`execution/query_shard.py`) and puts it on
 `ForwardContext.query_shard`. The shard is zigzag per request: every
@@ -2458,9 +2459,11 @@ Adapters migrating from API 4 must update consumers of tensor-valued shard metad
 `QueryShardPlan.from_forward` computes only Python counts and takes no device.
 `ForwardContext.query_shard` contains that immutable, tensor-free layout; count
 consumers such as communication sizing and vocabulary embeddings read it directly.
-`InputBuffers.prepare_query_shard` stages `QueryShardInputs` once per forward:
-one packed int64 upload in the CPU-backed `executor_inputs` region when memory saving is enabled, pinned when the device supports it, with six device views. Fresh storage
-keeps an earlier forward's asynchronous readers valid while the next is prepared.
+`InputBuffers.prepare_query_shard` derives counts and indices together and uploads
+the packed int64 indices to reusable device storage. Only allocation or growth enters
+the managed `executor_inputs` region. The six device views are borrowed for one
+forward, including its draft. The next upload runs on the execution stream after
+any pending draft has finished using the buffer.
 The CPU permutation tables are `span_to_gather_cpu` and `gather_to_span_cpu`;
 their target-device copies are `span_to_gather` and `gather_to_span`.
 
