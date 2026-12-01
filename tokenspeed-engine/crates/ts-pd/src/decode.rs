@@ -97,6 +97,9 @@ pub struct DecodeConfig {
     /// retirement; a failed receive still unretired after another such wait
     /// revokes the transfer engine (`Shared::revoke`).
     pub waiting_timeout: Duration,
+    /// Optional deadline after a failed receive starts draining. Expiry
+    /// fails the engine; it never authorizes reuse of unfenced destination pages.
+    pub retirement_timeout: Option<Duration>,
     /// How often the Prefill nodes' health is checked.
     pub heartbeat_interval: Duration,
     /// Failed checks in a row after which a Prefill node counts as lost.
@@ -1255,6 +1258,7 @@ pub struct DecodePeer {
     stop: Arc<AtomicBool>,
     _heartbeat_stop: mpsc::Sender<()>,
     waiting_timeout: Duration,
+    retirement_timeout: Option<Duration>,
     /// Tracked requests, in registration order (every replica member
     /// registers the same requests in the same order).
     order: Vec<String>,
@@ -1356,6 +1360,7 @@ impl DecodePeer {
                 stop,
                 _heartbeat_stop: heartbeat_stop,
                 waiting_timeout: config.waiting_timeout,
+                retirement_timeout: config.retirement_timeout,
                 order: Vec::new(),
                 receivers: HashMap::new(),
                 active_rooms: HashMap::new(),
@@ -1601,15 +1606,37 @@ impl TransferPeer for DecodePeer {
                 receiver.concluded = Some(TransferPoll::Failed);
                 self.shared.cancel(receiver.room);
             }
-            retired.push(i64::from(
-                !failed || self.shared.state().cancellation_retired(receiver.room),
-            ));
+            let safe = !failed || self.shared.state().cancellation_retired(receiver.room);
+            // Use the existing replica agreement: one rank timing out must
+            // stop every rank before any scheduler recycles these pages.
+            let expired = !safe
+                && self.retirement_timeout.is_some_and(|timeout| {
+                    receiver
+                        .draining
+                        .as_ref()
+                        .is_some_and(|drain| now - drain.since >= timeout)
+                });
+            retired.push(if expired { -1 } else { i64::from(safe) });
         }
         let retired = if replica.size() > 1 && has_failure {
             mesh.all_reduce(replica, &retired, Reduce::Min)?
         } else {
             retired
         };
+
+        if let Some(index) = retired.iter().position(|&status| status < 0) {
+            let rid = &self.order[index];
+            tracing::error!(
+                rid,
+                room = self.receivers[rid].room,
+                rank = self.shared.engine_rank,
+                "event=ts_decode_retirement_timeout destination pages remain pinned; stopping engine"
+            );
+            return Err(PdError::Peer(format!(
+                "Decode cancellation retirement timed out for request {rid}; \
+                 destination pages remain pinned; the engine must be restarted"
+            )));
+        }
 
         let mut events = Vec::new();
         let mut ended = Vec::new();
