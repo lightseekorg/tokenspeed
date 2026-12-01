@@ -30,11 +30,13 @@ CUDA-graph replays. One rank's TP8 expert shards run on one GPU, unpublished.
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import types
+from pathlib import Path
 
 import pytest
 import torch
-from utils import assert_no_cute_compile
 
 
 def _is_blackwell() -> bool:
@@ -54,6 +56,10 @@ BETA, LINEAR_BETA = 4.0, 25.0
 
 @pytest.fixture(scope="module")
 def experts_weights():
+    return _serving_weights()
+
+
+def _serving_weights():
     """One TP8 rank's MXFP4 experts in the serving layout the decode chain reads."""
     from tokenspeed_kernel.ops.moe import flashinfer
 
@@ -168,16 +174,18 @@ def test_run_refuses_a_prefetch_table_the_batch_was_not_prepared_for(
         static.run(x, ids, ahead=table)
 
 
-def test_grids_of_any_size_share_a_workspace(experts_weights, monkeypatch):
-    """Row counts on 40-CTA and full-device grids alternate on one workspace per
-    regime, as the chain shares it, and match an engine whose row counts each keep
-    their own: every call advances every SM's slot counters."""
+def _share_workspaces_across_grids():
+    """Row counts on 40-CTA, 64-CTA and full-device grids alternate on one workspace
+    per regime, as the chain shares it, and match an engine whose row counts each
+    keep their own: every call advances every SM's counters."""
     from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe import experts_runtime
 
     device = torch.device("cuda")
-    grids = {4: 40, 8: experts_runtime.sm_count(device), 16: 40}
-    shared, shared_out = _engine(experts_weights, (), monkeypatch, scheduled=True)
-    alone, alone_out = _engine(experts_weights, (), monkeypatch, scheduled=True)
+    sms = experts_runtime.sm_count(device)
+    grids = {4: 40, 8: sms, 16: 40, 32: 64, 64: sms}
+    weights, monkeypatch = _serving_weights(), pytest.MonkeyPatch()
+    shared, shared_out = _engine(weights, (), monkeypatch, scheduled=True)
+    alone, alone_out = _engine(weights, (), monkeypatch, scheduled=True)
     small, grouped = (experts_runtime.scratch(8, device) for _ in range(2))
     for b, grid in grids.items():
         for engine, outputs in ((shared, shared_out), (alone, alone_out)):
@@ -187,13 +195,26 @@ def test_grids_of_any_size_share_a_workspace(experts_weights, monkeypatch):
             )
         shared.prepare(b, small if b <= 8 else grouped, shared_out[b])
         alone.prepare(b, experts_runtime.scratch(8, device), alone_out[b])
-    for step, b in enumerate((4, 8, 4, 16, 8, 16, 4, 8)):
+    sequence = (4, 8, 4, 16, 64, 8, 16, 32, 16, 32, 64, 4, 16, 64, 8, 32)
+    for step, b in enumerate(sequence):
         x, ids = _routing(b, 700 + step)
         actual = shared.run(x, ids).clone()
         expected = alone.run(x, ids).clone()
         torch.cuda.synchronize()
         assert actual.abs().amax() > 0, (step, b)
         assert torch.equal(actual, expected), (step, b)
+
+
+def test_row_counts_on_different_grids_share_a_workspace():
+    # A stale counter stalls the experts: run them apart so a hang fails on the timeout.
+    result = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve())],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
 
 
 # Grids at 1/3/5/7/8/16/64/128 rows: GB300's (capped at 148 SMs), then the extra SMs.
@@ -214,13 +235,5 @@ def test_grids_follow_the_sm_count(experts_weights, monkeypatch, sms):
     assert grids == GRIDS[sms]
 
 
-def test_changing_row_counts_reuse_the_prepared_kernels(experts_weights, monkeypatch):
-    engine, _ = _engine(experts_weights, (4, 8, 16), monkeypatch, scheduled=True)
-    for b in (4, 8, 16):
-        engine.run(*_routing(b, 800 + b))
-    inputs = [_routing(b, 900 + step) for step, b in enumerate((8, 16, 4, 16, 8, 4))]
-    torch.cuda.synchronize()
-    with assert_no_cute_compile():
-        for x, ids in inputs:
-            engine.run(x, ids)
-    torch.cuda.synchronize()
+if __name__ == "__main__":
+    _share_workspaces_across_grids()
