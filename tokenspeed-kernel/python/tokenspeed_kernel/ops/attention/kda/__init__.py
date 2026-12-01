@@ -406,8 +406,6 @@ def kda_paged_prefill(
             "KDA cu_seqlens_cpu must be a host int64 tensor with one entry "
             f"per cu_seqlens boundary; got {type(cu_seqlens_cpu).__name__}"
         )
-    if solution == "fla":
-        solution = "triton"
     kernel_kwargs = {}
     if capacity is not None:
         capacity.validate(cu_seqlens_cpu, q.shape[1])
@@ -468,8 +466,6 @@ def kda_prefill_takes_plan(dtype: torch.dtype, *, solution: str | None) -> bool:
     caller that scans one batch in several layers builds the plan once
     (``build_kda_prefill_plan``) and passes each launch its own ``plan_layer``.
     """
-    if solution == "fla":
-        solution = "triton"
     probe = torch.empty(0, dtype=dtype, device="meta")
     try:
         kernel = select_kernel(
@@ -497,8 +493,6 @@ def kda_paged_prefill_fuses_conv(
         True when that kernel applies a ``KdaPrefillConv`` to its inputs, so
         the caller may skip the separate convolution.
     """
-    if solution == "fla":
-        solution = "triton"
     probe = torch.empty(0, dtype=dtype, device="meta")
     try:
         kernel = select_kernel(

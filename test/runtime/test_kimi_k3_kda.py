@@ -34,9 +34,10 @@ from tokenspeed_kernel.numerics.torch.attention.kda import (
 from tokenspeed_kernel.ops.attention.kda import kda_recurrent_layout
 from tokenspeed_kernel.platform import current_platform
 
-# The chunked-prefill KDA path resolves to the flash-linear-attention ("fla")
-# solution, an optional reference dependency not installed in CI. Tests that
-# exercise it skip when it is absent (mirrors the kernel-level KDA tests).
+# The chunked-prefill KDA path resolves to the "triton" solution, which runs
+# flash-linear-attention (fla), an optional reference dependency not installed
+# in CI. Tests that exercise it skip when it is absent (mirrors the
+# kernel-level KDA tests).
 requires_fla = pytest.mark.skipif(
     find_spec("fla") is None,
     reason="flash-linear-attention (fla) required for the KDA prefill kernel",
@@ -181,7 +182,7 @@ def _backend_config(device: str, *, spec_tokens: int = 1):
 
 
 def _backend(device: str, *, contract_pool, spec_tokens: int = 1) -> KdaAttnBackend:
-    kda_backend = "auto" if current_platform().is_amd else "fla"
+    kda_backend = "auto" if current_platform().is_amd else "triton"
     config, spec = _backend_config(device, spec_tokens=spec_tokens)
     backend = KdaAttnBackend(
         config, spec, enable_prefill_graph=False, kda_backend=kda_backend

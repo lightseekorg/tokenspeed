@@ -1380,7 +1380,7 @@ def _same_bytes(torch, actual, expected):
     )
 
 
-@pytest.mark.parametrize("family", ["gdn", "kda-fla", "kda-cutedsl"])
+@pytest.mark.parametrize("family", ["gdn", "kda-triton", "kda-cutedsl"])
 class TestPrefillStateGuardPagesGPUTest:
     """GDN and KDA prefill over state slabs fenced by NaN guard blocks.
 
@@ -1475,7 +1475,7 @@ class TestPrefillStateGuardPagesGPUTest:
 
     def _kda(self, solution):
         """KDA: (heads, make_backend(conv, ssm), per-token inputs, kwargs)."""
-        if solution == "fla":
+        if solution == "triton":
             from importlib.util import find_spec
 
             if find_spec("fla") is None:
@@ -1558,7 +1558,9 @@ class TestPrefillStateGuardPagesGPUTest:
         heads, make, tokens, fixed = (
             self._gdn()
             if family == "gdn"
-            else self._kda({"kda-fla": "fla", "kda-cutedsl": "cutedsl_kda"}[family])
+            else self._kda(
+                {"kda-triton": "triton", "kda-cutedsl": "cutedsl_kda"}[family]
+            )
         )
         channels = 3 * heads * 128
         fixed.update(

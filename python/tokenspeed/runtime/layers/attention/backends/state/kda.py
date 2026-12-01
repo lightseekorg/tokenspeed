@@ -87,7 +87,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 
 
-KDA_PREFILL_BACKENDS = ("auto", "fla", "flashkda", "cutedsl_kda", "cudnn")
+KDA_PREFILL_BACKENDS = ("auto", "triton", "flashkda", "cutedsl_kda", "cudnn")
 
 
 def resolve_kda_backend(kda_backend: str) -> str:
@@ -96,7 +96,7 @@ def resolve_kda_backend(kda_backend: str) -> str:
     On AMD, the backend policy is ignored and compatible kernels are selected
     using registry priority. On NVIDIA, ``auto`` picks ``cutedsl_kda`` when its
     device-specific implementation is available, ``flashkda`` on SM90+, and
-    ``fla`` otherwise. Explicit CuteDSL selection is validated against device
+    ``triton`` otherwise. Explicit CuteDSL selection is validated against device
     support. Decode is unaffected.
 
     Args:
@@ -118,7 +118,7 @@ def resolve_kda_backend(kda_backend: str) -> str:
         elif platform.is_hopper_plus:
             resolved = "flashkda"
         else:
-            resolved = "fla"
+            resolved = "triton"
         logger.info(f"KDA prefill backend auto-resolved to {resolved!s}")
         return resolved
     if kda_backend == "cutedsl_kda" and not cutedsl_kda_supported():
