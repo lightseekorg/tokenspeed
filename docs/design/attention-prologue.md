@@ -550,6 +550,35 @@ Every slot must be a valid cache address, including masked rows, as for other
 silently dropped.
 Native, plain FP8 and per-token-head cache paths are unchanged.
 
+### Packed MXFP8 rows under query context parallelism
+
+DSA prefill QCP can shard either native BF16 latent rows or packed MXFP8
+rows (`uint8` storage with `kv_cache_mxfp8` enabled and no additional cache
+quantization). The prologue writes only rows owned by the local KV shard;
+QCP history exchange transports the full physical row, including group-32
+scale bytes and 16-byte alignment padding. Workspace sizing and receive
+views use that stored width, not the logical latent channel count. For 576
+channels this is 608 bytes. Query/attention geometry continues to use logical
+channels, and the existing QCP/KVP and prefill-role constraints still apply.
+
+`packed_mxfp8_row_bytes` in the kernel prologue package owns this record
+layout. Store validation, MLA/DSA cell budgeting, ordinary cache fields and
+QCP history workspaces share it. Runtime backends call the physical width
+`kv_row_elements`; logical attention geometry keeps `kv_cache_dim`.
+
+The generic MLA/DSA CLI builder does not select packed MXFP8. An enabling
+model integration must explicitly supply `uint8` storage with
+`kv_cache_mxfp8=True` and packed-row read/write operations. The shared recipe
+and capacity planner now handle that configuration; this is not a new
+implicit dtype conversion or a generic packed attention implementation.
+
+Packed MLA/DSA rows carry scale bytes inline, so their cache block span needs
+only the kernel page alignment. The 128-token MXFP8 scale tile applies only
+to MHA-shaped caches with interleaved scale planes, including a draft's planes.
+Built-in latent pool factories reject packed uint8 rows at construction:
+those pools read native channels. An integration must register a packed-aware
+pool factory with the corresponding read/write operations.
+
 ## DeepSeek V4.1 attention
 
 ### V4.1 fused attention

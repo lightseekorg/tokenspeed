@@ -24,15 +24,19 @@ each item's embedding from an encode node.
 The host's embedding receiver (``ts-pd``'s ``epd::receiver``) contacts the
 encode ranks, leases each item a slot of the receive pools, tells the encode
 rank where to write, and agrees with the replica when a request's embeddings
-all landed. Python owns the pools' memory and two data-plane steps:
+all landed. Items are handed over as they land, so a request may carry more
+items than a pool has slots: Python owns the pools' memory and three
+data-plane steps:
 
-* publish, on the forward thread before any forward of the request: copy each
-  landed item's rows out of its slot onto the item (``item.encoded`` and
-  ``item.encoded_deepstack``), which the prefill ``VisionEmbedder`` takes in
-  place of running the vision tower. With row sharding each attention-TP rank
-  received only its share of an image's rows (``shard_rows``); the ranks
-  rebuild the rest with broadcasts, issued from the forward thread in the
-  same order on every rank, like the model's collectives.
+* publish, on the forward thread: copy each landed item's rows out of its
+  slot onto the item (``item.encoded`` and ``item.encoded_deepstack``), which
+  the prefill ``VisionEmbedder`` takes in place of running the vision tower.
+  Items arrive across calls as they land, before any forward of the request.
+* rebuild, on the forward thread once the replica admits a request, before
+  any forward of it: with row sharding each attention-TP rank received only
+  its share of an image's rows (``shard_rows``); the ranks rebuild the rest
+  with broadcasts, issued in item order on every rank, like the model's
+  collectives.
 * release, on the control thread: the slots whose copies finished, which the
   receiver leases again.
 """
@@ -41,6 +45,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -67,9 +72,10 @@ logger = logging.getLogger(__name__)
 
 # One landed item, as the host hands it over: the item's index among the
 # request's multimodal items, the slot holding its rows (None for an empty
-# shard), the first of the image's rows this rank received, how many, the
-# image's rows, and whether the rows are this rank's shard.
-LandedItem = tuple[int, int | None, int, int, int, bool]
+# shard), the first of the image's rows this rank received, how many, and the
+# image's rows. Row sharding is a rank-wide setting, not a per-item one, so
+# the rebuild decides from this publisher's shard group rather than the item.
+LandedItem = tuple[int, int | None, int, int, int]
 
 
 def shard_rows(span: int, shard_rank: int, shard_size: int) -> tuple[int, int]:
@@ -216,20 +222,26 @@ class EmbeddingPublisher:
         # (the event after a publish's copies, their slots), in publish
         # order: appended by the forward thread, read by the control thread.
         self._copies: list[tuple[Any | None, list[int]]] = []
+        # Items whose other ranks' shards were rebuilt: their encoded
+        # tensor's address, with a weak reference so an address reused after
+        # the item died does not inherit the marker. The forward's invariant
+        # checks that the admission-time rebuild ran.
+        self._rebuilt: dict[int, Any] = {}
         self._lock = threading.Lock()
 
     def publish(
         self,
         landed: Sequence[tuple[Sequence[MultimodalDataItem], Sequence[LandedItem]]],
     ) -> None:
-        """Put each landed item's rows onto it: ``landed`` holds one request's
-        multimodal items and its landed items each. Every rank of the
-        replica publishes the same requests in the same order, so with row
-        sharding the ranks' rebuild broadcasts match."""
+        """Copy each landed item's rows out of its slot onto it: ``landed``
+        holds one request's multimodal items and the items that landed since
+        the previous call; it is empty on a rank that landed nothing in a
+        round where another rank did. Each item's slot returns to the
+        receiver once this copy finished. A sharded item holds only this
+        rank's rows until ``rebuild`` fills the rest."""
         slots = []
-        rebuilt = []
         for items, landed_items in landed:
-            for index, slot, row_start, row_count, rows, sharded in landed_items:
+            for index, slot, row_start, row_count, rows in landed_items:
                 item = items[index]
                 item.encoded = self._take(
                     slot, row_start, row_count, rows, self._hidden, deepstack=False
@@ -248,8 +260,6 @@ class EmbeddingPublisher:
                 )
                 if slot is not None:
                     slots.append(slot)
-                if sharded:
-                    rebuilt.append(item)
         if slots:
             event = None
             if self._device.type in ("cuda", "npu"):
@@ -257,10 +267,47 @@ class EmbeddingPublisher:
                 event.record()
             with self._lock:
                 self._copies.append((event, slots))
-        for item in rebuilt:
-            self._shards.rebuild(item.encoded)
-            if item.encoded_deepstack is not None:
-                self._shards.rebuild(item.encoded_deepstack)
+
+    def rebuild(
+        self,
+        requests: Sequence[tuple[Sequence[MultimodalDataItem], Sequence[int]]],
+    ) -> None:
+        """Fill each admitted request's sharded items' other rows from the
+        ranks that received them: ``requests`` holds one request's
+        multimodal items and its received items' indices. The requests come
+        in admission order, their items in index order, and every rank of
+        the replica makes the same calls in the same order, so the rebuild's
+        broadcasts match."""
+        if self._shards is None:
+            return
+        for items, indices in requests:
+            for index in indices:
+                item = items[index]
+                self._shards.rebuild(item.encoded)
+                if item.encoded_deepstack is not None:
+                    self._shards.rebuild(item.encoded_deepstack)
+                self._mark_rebuilt(item.encoded)
+
+    def _mark_rebuilt(self, tensor: torch.Tensor) -> None:
+        key = id(tensor)
+        self._rebuilt[key] = weakref.ref(
+            tensor, lambda _ref, key=key: self._rebuilt.pop(key, None)
+        )
+
+    def rebuilt(self, item: MultimodalDataItem) -> bool:
+        """Whether ``item``'s other ranks' shards were rebuilt; always true
+        when this rank receives no shard. The marker follows the encoded
+        tensor's lifetime, so an item that reuses a freed address is not
+        mistaken for a rebuilt one. It keys that tensor's identity: nothing
+        may replace ``item.encoded`` after ``publish`` installed it, or the
+        forward's invariant reads the item as un-rebuilt and fails loud."""
+        if self._shards is None:
+            return True
+        tensor = item.encoded
+        if tensor is None:
+            return False
+        ref = self._rebuilt.get(id(tensor))
+        return ref is not None and ref() is tensor
 
     def _take(
         self,
@@ -412,13 +459,16 @@ def build_epd_receive(
 def assert_embeddings_received(
     publisher: EmbeddingPublisher | None, multimodal_context
 ) -> None:
-    """EPD invariant: every handshaked item a forward scatters holds its
-    embedding, published before the request was scheduled. One that does not
-    leaked past the receive: fail loud instead of running the tower or
-    publishing shard-only rows. An item whose tokens an earlier chunk
-    prefilled no longer holds its encoding (the embedder drops it once
-    nothing reads it) and is not scattered again, so only items overlapping
-    this chunk count. A no-op off an EPD prefill node's first stage.
+    """EPD invariant: every handshaked item a forward scatters holds the rows
+    published for it (this rank's shard, possibly an empty one), i.e. was
+    handed over before the request was scheduled, and, when this rank
+    receives shards, that the admission-time ``EmbeddingPublisher.rebuild``
+    filled the other ranks' rows. An item that fails either leaked past the
+    receive: fail loud instead of running the tower or scattering shard-only
+    rows. An item whose tokens an earlier chunk prefilled no
+    longer holds its encoding (the embedder drops it once nothing reads it)
+    and is not scattered again, so only items overlapping this chunk count. A
+    no-op off an EPD prefill node's first stage.
     """
     if (
         publisher is None
@@ -431,19 +481,31 @@ def assert_embeddings_received(
             continue
         chunk_start = multimodal_context.extend_prefix_lens[row]
         chunk_end = chunk_start + multimodal_context.extend_seq_lens[row]
-        missing = [
-            i
-            for i, item in enumerate(mm.mm_items)
+        # The handshaked items this chunk scatters, in item order.
+        chunk_items = [
+            (index, item)
+            for index, item in enumerate(mm.mm_items)
             if item.encode_handshake is not None
-            and item.encoded is None
             and any(
                 start < chunk_end and chunk_start <= end
                 for start, end in item.offsets or ()
             )
         ]
+        missing = [index for index, item in chunk_items if item.encoded is None]
         if missing:
             raise RuntimeError(
                 f"EPD: handshaked items {missing} reached the prefill forward "
                 "un-received; their embeddings must land before the request "
                 "is scheduled"
+            )
+        unrebuilt = [
+            index
+            for index, item in chunk_items
+            if item.encoded is not None and not publisher.rebuilt(item)
+        ]
+        if unrebuilt:
+            raise RuntimeError(
+                f"EPD: handshaked items {unrebuilt} reached the prefill forward "
+                "with only this rank's shard; epd_rebuild must run at admission "
+                "before the request's first forward"
             )

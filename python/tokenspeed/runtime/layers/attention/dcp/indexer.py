@@ -50,6 +50,8 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_gather_float_words_single,
     all_gather_single,
     all_to_all_single,
+    gather_owned_topk,
+    supports_gather_owned_topk,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
 
@@ -792,7 +794,9 @@ def select_owned_dsa_topk(
     Only the candidates' scores are gathered: every rank derives the same
     k-th score from all of them and keeps its own candidates through it, so
     positions never leave their rank. ``rider`` bytes of every row ride the
-    same all-gather, saving a later gather of the same rows.
+    same all-gather, saving a later gather of the same rows. Where the group's
+    backend merges the candidates itself (:func:`supports_gather_owned_topk`),
+    the rider rides that exchange, which moves only the scores near the k-th.
 
     Args:
         q: Index queries ``[rows, index_heads, head_dim]``, BF16, or FP8 E4M3
@@ -844,6 +848,25 @@ def select_owned_dsa_topk(
             "multiple of 4"
         )
     group = metadata.placement.group
+    rider_bytes = 0 if rider is None else rider.shape[1]
+    if len(group) > 1 and supports_gather_owned_topk(rows, topk, group, rider_bytes):
+        return _merge_owned_dsa_topk(
+            q,
+            weights,
+            index_k_cache,
+            metadata,
+            page_size=page_size,
+            topk=topk,
+            softmax_scale=softmax_scale,
+            initial_tokens=initial_tokens,
+            local_tokens=local_tokens,
+            rider=rider,
+            rider_ready=rider_ready,
+            q_scales=q_scales,
+            query_group_size=query_group_size,
+            out=out,
+            lens_out=lens_out,
+        )
     score_bytes = rows * topk * 4
     if len(group) > 1:
         # Every rank's chunk is its scores, then its rider rows, written
@@ -901,6 +924,67 @@ def select_owned_dsa_topk(
         out=out,
         lens_out=lens_out,
     )
+    return out, lens_out, gathered_rider
+
+
+def _merge_owned_dsa_topk(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    metadata: DCPIndexMetadata,
+    *,
+    page_size: int,
+    topk: int,
+    softmax_scale: float,
+    initial_tokens: int,
+    local_tokens: int,
+    rider: torch.Tensor | None,
+    rider_ready: Callable[[], None] | None,
+    q_scales: torch.Tensor | None,
+    query_group_size: int,
+    out: torch.Tensor,
+    lens_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """:func:`select_owned_dsa_topk` through the group backend's merge of
+    every rank's local candidates (:func:`gather_owned_topk`)."""
+    group = metadata.placement.group
+    scores = torch.empty((q.shape[0], topk), device=q.device, dtype=torch.float32)
+    positions, _ = _score_owned_rows(
+        q,
+        weights,
+        index_k_cache,
+        metadata,
+        page_size=page_size,
+        topk=topk,
+        softmax_scale=softmax_scale,
+        initial_tokens=initial_tokens,
+        local_tokens=local_tokens,
+        q_scales=q_scales,
+        query_group_size=query_group_size,
+        scores_out=scores,
+    )
+    gathered_rider = None
+    if rider is not None:
+        # The rider's producer may run beside the scoring until here.
+        if rider_ready is not None:
+            rider_ready()
+        gathered_rider = torch.empty(
+            (len(group), *rider.shape), device=q.device, dtype=torch.uint8
+        )
+    gather_owned_topk(
+        scores,
+        positions,
+        metadata.local_page_table,
+        metadata.query_requests,
+        group,
+        page_size=page_size,
+        out=out,
+        lens_out=lens_out,
+        rider=rider,
+        gathered_rider=gathered_rider,
+    )
+    if rider is None and rider_ready is not None:
+        rider_ready()
     return out, lens_out, gathered_rider
 
 

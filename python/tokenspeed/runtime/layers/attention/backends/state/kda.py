@@ -25,6 +25,7 @@ See ``KdaAttnBackend`` for what separates the family from GDN."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -33,6 +34,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS,
     KdaOutputNorm,
     KdaPrefillCapacity,
+    KdaPrefillConv,
     KdaPrefillPlan,
     KdaRetainedHistory,
     KdaRetainedRecords,
@@ -43,6 +45,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     kda_materialize_retained_pages,
     kda_materialize_retained_state,
     kda_paged_prefill,
+    kda_paged_prefill_fuses_conv,
     kda_prefill_takes_plan,
 )
 from tokenspeed_kernel.ops.attention.kda import (
@@ -84,7 +87,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 
 
-KDA_PREFILL_BACKENDS = ("auto", "fla", "flashkda", "cutedsl_kda", "cudnn")
+KDA_PREFILL_BACKENDS = ("auto", "triton", "flashkda", "cutedsl_kda", "cudnn")
 
 
 def resolve_kda_backend(kda_backend: str) -> str:
@@ -93,7 +96,7 @@ def resolve_kda_backend(kda_backend: str) -> str:
     On AMD, the backend policy is ignored and compatible kernels are selected
     using registry priority. On NVIDIA, ``auto`` picks ``cutedsl_kda`` when its
     device-specific implementation is available, ``flashkda`` on SM90+, and
-    ``fla`` otherwise. Explicit CuteDSL selection is validated against device
+    ``triton`` otherwise. Explicit CuteDSL selection is validated against device
     support. Decode is unaffected.
 
     Args:
@@ -115,7 +118,7 @@ def resolve_kda_backend(kda_backend: str) -> str:
         elif platform.is_hopper_plus:
             resolved = "flashkda"
         else:
-            resolved = "fla"
+            resolved = "triton"
         logger.info(f"KDA prefill backend auto-resolved to {resolved!s}")
         return resolved
     if kda_backend == "cutedsl_kda" and not cutedsl_kda_supported():
@@ -130,6 +133,11 @@ def resolve_kda_backend(kda_backend: str) -> str:
                 "--kda-backend cudnn requires an NVIDIA sm_100 or sm_103 device"
             )
     return kda_backend
+
+
+@cache
+def _prefill_scan_fuses_conv(dtype: torch.dtype, solution: str | None) -> bool:
+    return kda_paged_prefill_fuses_conv(dtype, solution=solution)
 
 
 def _slice_kda_prefill_inputs(
@@ -259,6 +267,35 @@ class KdaAttnBackend(CapacityPrefillBackend):
     @override
     def _prefill_scan_normalizes_qk(self) -> bool:
         return False
+
+    def _prefill_solution(self) -> str | None:
+        return None if self.kda_backend == "auto" else self.kda_backend
+
+    @override
+    def _fused_prefill_conv(
+        self,
+        mixed_qkv: torch.Tensor,
+        conv_weights: torch.Tensor,
+        bias: torch.Tensor | None,
+        activation: str | None,
+        *,
+        conv_states: torch.Tensor,
+        blocks: torch.Tensor,
+        has_history: torch.Tensor,
+    ) -> KdaPrefillConv | None:
+        metadata = self.forward_metadata
+        if (
+            bias is not None
+            or activation != "silu"
+            or isinstance(metadata, CapacityPrefillMetadata)
+            or metadata.scan_state_checkpoints is not None
+            or mixed_qkv.stride(-1) != 1
+            or conv_weights.dtype != mixed_qkv.dtype
+            or conv_states.dtype != mixed_qkv.dtype
+            or not _prefill_scan_fuses_conv(mixed_qkv.dtype, self._prefill_solution())
+        ):
+            return None
+        return KdaPrefillConv(conv_weights, conv_states, blocks, has_history)
 
     def _admits_capacity_prefill(self) -> bool:
         return self._prefill_graph_enabled and self.kda_backend in (
@@ -1178,6 +1215,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
         state_checkpoints: GdnStateCheckpoints | None = None,
+        conv: KdaPrefillConv | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run an exact-length or fixed-capacity KDA scan with live boundaries.
 
@@ -1198,6 +1236,9 @@ class KdaAttnBackend(CapacityPrefillBackend):
         kernels store no interior state, so ``_checkpoint_prefix_states``
         computes the plan rows the forward publishes; its other rows stay
         unwritten.
+
+        ``conv`` is the convolution ``_fused_prefill_conv`` left to the
+        kernel, which then reads q, k and v as the raw projection rows.
         """
         _reject_skip_term(D)
         if not qk_l2norm:
@@ -1254,10 +1295,11 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 else None
             ),
             lower_bound=lower_bound,
-            solution=None if self.kda_backend == "auto" else self.kda_backend,
+            solution=self._prefill_solution(),
             recurrent_layout=self.kda_recurrent_layout,
             plan=self.forward_metadata.prefill_scan_plan,
             plan_layer=self._prefill_plan_rows[layer_id],
+            conv=conv,
         )
 
         out = kda_result.out.squeeze(0)

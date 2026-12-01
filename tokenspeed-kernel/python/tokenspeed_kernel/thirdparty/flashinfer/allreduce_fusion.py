@@ -145,6 +145,17 @@ def allreduce_fusion_config(tp_size: int, hidden_size: int, top_k: int):
             collective=bt_collective,
         ),
     )
+    # SM107: 5% faster than bt_finalize at 64 rows, 18-19% at 512-1024, 22-23% at 8192.
+    sm107_bt_finalize = KernelTarget(
+        ProtocolKind.BT,
+        BTFinalizeTuning(
+            elements_per_thread=4,
+            threads=128,
+            prefetch_group=16,
+            load_shared_expert_before_pdl=False,
+            collective=bt_collective,
+        ),
+    )
     ht_finalize = KernelTarget(ProtocolKind.HT, HT_FINALIZE_GB300_H3584_K16)
     ll_all_reduce = KernelTarget(
         ProtocolKind.LL,
@@ -182,7 +193,7 @@ def allreduce_fusion_config(tp_size: int, hidden_size: int, top_k: int):
         profiles=(
             profile(
                 (32, None),
-                (ll_finalize, bt_finalize),
+                (ll_finalize, sm107_bt_finalize),
                 (ll_all_reduce, bt_all_reduce),
                 (10, 7),
             ),

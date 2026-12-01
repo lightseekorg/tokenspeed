@@ -1296,6 +1296,88 @@ def _check_checkpoint_metadata_on_cuda():
                         )
 
 
+def _check_zeroed_kernel_state_on_cuda():
+    """Eager split-K state and a capture arena survive repeated sleep/wake."""
+    from functools import partial
+
+    import tokenspeed_kernel.workspace as workspace
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    # What ModelExecutor registers before warmup and capture.
+    workspace.set_zeroed_state_region(partial(saver.named_region, "workspace"))
+    with saver.named_region("executor_inputs"):
+        out = torch.zeros(64, dtype=torch.int32, device="cuda")
+
+    def launch() -> torch.Tensor:
+        # A split-K launch: count an arrival, then leave the state zeroed.
+        state = workspace.zeroed_state(64, dtype=torch.int32, device=out.device)
+        state.add_(1)
+        out.add_(state)
+        state.sub_(1)
+        return state
+
+    eager_state = launch()
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        with workspace.capture_session(graph), saver.cuda_graph(
+            graph, pool=None, stream=stream, tag="cuda_graph"
+        ):
+            captured_state = launch()
+    torch.cuda.current_stream().wait_stream(stream)
+    retained = [(t, t.data_ptr()) for t in (eager_state, captured_state)]
+    for cycle in range(3):
+        torch.cuda.synchronize()
+        saver.pause(tag="weights")
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        ordinary_bytes = sum(
+            segment["total_size"]
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == torch.cuda.current_device()
+            and tuple(segment["segment_pool_id"]) == (0, 0)
+        )
+        assert ordinary_bytes == 0, ordinary_bytes
+        saver.resume(tag="weights")
+        for tensor, pointer in retained:
+            assert tensor.data_ptr() == pointer
+            assert not tensor.any()
+        out.zero_()
+        launch()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.all(out == 2)
+        # A split-K shape first seen after a release allocates its state
+        # lazily; it joins the region and survives the next cycle.
+        lazy_state = workspace.zeroed_state(
+            128 + cycle, dtype=torch.int32, device=out.device
+        )
+        assert not lazy_state.any()
+        retained.append((lazy_state, lazy_state.data_ptr()))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_zeroed_kernel_state_survives_sleep_with_zero_ordinary_bytes():
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_torch_memory_saver_adapter import "
+                "_check_zeroed_kernel_state_on_cuda; "
+                "_check_zeroed_kernel_state_on_cuda()",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=90,
+        )
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",

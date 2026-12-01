@@ -756,6 +756,7 @@ def test_retained_empty_batch():
         projected=False,
         lower_bound=None,
         lengths=[],
+        output_norm=True,
     )
 
 
@@ -854,6 +855,200 @@ def test_public_retained_verify_preserves_output_norm(width, state_dtype):
         state_dtype=state_dtype,
         output_norm=True,
     )
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 whole-head output norm")
+@pytest.mark.parametrize("projected", [False, True])
+@pytest.mark.parametrize("batch", [16, 24])
+def test_retained_gfx950_whole_head_output_norm(batch, projected):
+    """Verify applies the output norm itself once one program owns each head."""
+    fused = DECODE.kda_retained_verify_fuses_output_norm_gfx950(
+        batch, 6 * batch, 6, not projected
+    )
+    assert fused == projected
+    _case(
+        8,
+        6,
+        2,
+        (1,),
+        cross_page=True,
+        strided=False,
+        projected=projected,
+        lower_bound=-5.0,
+        lengths=[6, 3, 0, 1] + [6] * (batch - 4),
+        output_norm=True,
+    )
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 verify wave selection")
+def test_retained_gfx950_verify_wave_selection():
+    assert DECODE._kda_verify_warps(16, 16, 1, 1, 256) == 8
+    assert DECODE._kda_verify_warps(16, 16, 1, 4, 256) == 8
+    assert DECODE._kda_staged_records(16, 1, 1) == 0
+    assert DECODE._kda_staged_records(16, 1, 4) == 16
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 verify waves")
+@pytest.mark.parametrize("warps", [4, 8])
+@pytest.mark.parametrize("width, batch", [(1, 16), (6, 8)])
+def test_retained_gfx950_verify_waves(width, batch, warps, monkeypatch):
+    """Four- and eight-wave programs verify the same windows."""
+    monkeypatch.setattr(DECODE, "_kda_head_verify", lambda *_: False)
+    monkeypatch.setattr(DECODE, "_kda_verify_warps", lambda *_: warps)
+    _case(
+        8,
+        width,
+        2,
+        (1,),
+        cross_page=True,
+        strided=False,
+        projected=True,
+        lower_bound=-5.0,
+        lengths=[width, (width + 1) // 2, 0, 1] + [width] * (batch - 4),
+        output_norm=True,
+    )
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 head verify")
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            dict(capacity=32, width=6, initial_length=24, accepted_rounds=(3, 2)),
+            id="replay_past_staged",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=5,
+                initial_length=9,
+                accepted_rounds=(2, 5),
+                lengths=[5, 2, 0, 5],
+                lower_bound=None,
+            ),
+            id="partial_windows",
+        ),
+        pytest.param(
+            dict(
+                capacity=8,
+                width=8,
+                initial_length=2,
+                accepted_rounds=(8,),
+                lengths=[8, 3, 1],
+                cross_page=True,
+                null_row=True,
+                output_norm=True,
+            ),
+            id="null_row",
+        ),
+        pytest.param(
+            dict(
+                capacity=8,
+                width=7,
+                initial_length=1,
+                accepted_rounds=(7,),
+                stamped=False,
+                retain_input=False,
+            ),
+            id="unstamped",
+        ),
+        # The eager warmup and the replay each prepare, so an overflowed
+        # count would fold its records into the page twice.
+        pytest.param(
+            dict(
+                capacity=16,
+                width=6,
+                initial_length=2,
+                accepted_rounds=(1, 1),
+                graph=True,
+            ),
+            id="graph",
+        ),
+        pytest.param(
+            dict(
+                capacity=8,
+                width=6,
+                initial_length=2,
+                accepted_rounds=(2, 4),
+                state_dtype=torch.bfloat16,
+                output_norm=True,
+            ),
+            id="bf16_state",
+        ),
+    ],
+)
+def test_retained_gfx950_head_verify(case, monkeypatch):
+    """One program per request head verifies four to eight tokens."""
+    assert not DECODE._kda_head_verify(2, case["width"], False)
+    assert DECODE._kda_head_verify(4, case["width"], False)
+    # Exercise the head kernel directly at the case's minimal geometry; the
+    # dispatch predicate above separately pins its measured batch threshold.
+    monkeypatch.setattr(DECODE, "_kda_head_verify", lambda *_: True)
+    _case(
+        **{
+            "cross_page": False,
+            "strided": True,
+            "projected": True,
+            "lower_bound": -5.0,
+            **case,
+        }
+    )
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 head verify")
+def test_retained_gfx950_head_verify_does_not_recompile():
+    # Batch, page counts, request strides and every retained arena stride change.
+    options = dict(cross_page=True, strided=True, projected=True, lower_bound=None)
+    _case(8, 6, 2, (1,), lengths=[6] * 4, arena_step=2, **options)
+    with assert_no_triton_compile(DECODE.gluon_kda_retained_verify_head_gfx950):
+        _case(8, 6, 2, (1,), lengths=[6] * 5, arena_step=3, **options)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 head verify")
+def test_retained_gfx950_head_verify_reads_past_int32_offsets(monkeypatch):
+    """The last state page starts beyond 2^31 float elements."""
+    monkeypatch.setattr(DECODE, "_kda_head_verify", lambda *_: True)
+    heads, dim, tokens, capacity = 1, 128, 4, 4
+    page_elements = heads * dim * dim
+    pages = (1 << 31) // page_elements + 2
+    far = pages - 1
+    state = torch.empty(pages, heads, dim, dim, device="cuda")
+    conv = torch.empty(pages, 3 * heads * dim, 3, device="cuda", dtype=torch.bfloat16)
+    state[far].zero_()
+    conv[far].zero_()
+    zeros = torch.zeros(tokens, 3 * heads * dim, device="cuda", dtype=torch.bfloat16)
+    correction = torch.zeros(1, heads, capacity, dim, device="cuda")
+    retained_key = torch.zeros_like(correction)
+    retained_decay = torch.ones_like(correction)
+
+    output = DECODE._launch_kda_verify_gfx950(
+        mixed_qkv=zeros,
+        original_qkv=None,
+        conv_weights=torch.zeros(3 * heads * dim, 4, device="cuda"),
+        conv_pool=conv,
+        raw_g=None,
+        f_a_out=torch.zeros(tokens, dim, device="cuda", dtype=torch.bfloat16),
+        f_b_weight=torch.zeros(dim, dim, device="cuda", dtype=torch.bfloat16),
+        beta_logits=torch.zeros(tokens, heads, device="cuda", dtype=torch.bfloat16),
+        A_log=torch.zeros(heads, device="cuda"),
+        dt_bias=torch.zeros(heads, dim, device="cuda"),
+        state_pool=state,
+        read_indices=torch.tensor([far], device="cuda", dtype=torch.int32),
+        correction=correction,
+        record_metadata=None,
+        record_stamps=None,
+        query_start_loc=torch.tensor([0, tokens], device="cuda", dtype=torch.int32),
+        num_heads=heads,
+        head_dim=dim,
+        draft_token_num=tokens,
+        lower_bound=-5.0,
+        retained_key=retained_key,
+        retained_decay=retained_decay,
+        retained_length=torch.zeros(1, 1, device="cuda", dtype=torch.int32),
+        live_indices=torch.tensor([far], device="cuda", dtype=torch.int32),
+        record_slots=torch.zeros(1, device="cuda", dtype=torch.int64),
+    )
+    assert torch.equal(output, torch.zeros_like(output))
 
 
 def test_retained_bf16_materialization_smoke_gfx1250():
