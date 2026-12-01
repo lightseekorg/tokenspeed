@@ -145,8 +145,6 @@ def test_cli_selects_storage_separately_from_execution():
         ["--moe-tp-size", "16"],
         ["--kvstore-storage-backend", "mooncake"],
         ["--enable-eplb"],
-        ["--enable-memory-saver", "--weight-memory-policy", "cpu_backup"],
-        ["--load-format", "dummy"],
         ["--load-format", "extensible"],
     ],
 )
@@ -238,7 +236,7 @@ def test_no_attention_dp_means_no_dp_group():
     )
 
 
-@pytest.mark.parametrize("load_format", ["auto", "safetensors"])
+@pytest.mark.parametrize("load_format", ["auto", "safetensors", "dummy"])
 def test_peer_weights_accept_supported_checkpoint_loaders(load_format):
     assert (
         prepare_server_args(BASE + ["--load-format", load_format]).load_format
@@ -246,19 +244,31 @@ def test_peer_weights_accept_supported_checkpoint_loaders(load_format):
     )
 
 
-def test_peer_weights_accept_npu_dummy_checkpoint_loader():
+@pytest.mark.parametrize(
+    "policy,extra",
+    [
+        ("cpu_backup", []),
+        (
+            "discard",
+            [
+                "--model-update-config",
+                "{}",
+                "--model-update-sdk-module",
+                "test_sdk",
+                "--model-update-engine-type",
+                "fluent_llm",
+                "--model-update-draft-weights",
+                "retain",
+            ],
+        ),
+    ],
+)
+def test_peer_weights_accept_cuda_memory_saver(policy, extra):
     args = prepare_server_args(
-        BASE
-        + [
-            "--device",
-            "npu",
-            "--disable-prefill-graph",
-            "--disable-pdl",
-            "--load-format",
-            "dummy",
-        ]
+        BASE + ["--enable-memory-saver", "--weight-memory-policy", policy, *extra]
     )
-    assert args.load_format == "dummy"
+    assert args.enable_memory_saver
+    assert args.weight_memory_policy == policy
 
 
 @pytest.mark.parametrize("role", ["decode", "null"])
