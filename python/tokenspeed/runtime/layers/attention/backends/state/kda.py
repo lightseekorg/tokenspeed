@@ -25,6 +25,7 @@ See ``KdaAttnBackend`` for what separates the family from GDN."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -33,14 +34,19 @@ from tokenspeed_kernel.ops.attention.kda import (
     KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS,
     KdaOutputNorm,
     KdaPrefillCapacity,
+    KdaPrefillConv,
+    KdaPrefillPlan,
     KdaRetainedHistory,
     KdaRetainedRecords,
+    build_kda_prefill_plan,
     kda_fused_paged_verify,
     kda_fused_paged_verify_fuses_producers,
     kda_fused_paged_verify_uses_split_producers,
     kda_materialize_retained_pages,
     kda_materialize_retained_state,
     kda_paged_prefill,
+    kda_paged_prefill_fuses_conv,
+    kda_prefill_takes_plan,
 )
 from tokenspeed_kernel.ops.attention.kda import (
     kda_recurrent_layout as kda_recurrent_layout_default,
@@ -49,6 +55,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     kda_reset_retained_length,
     kda_retained_supported,
     kda_verify_conv_update,
+    refresh_kda_prefill_plan,
     resolve_kda_batched_retained_commit,
     resolve_kda_batched_retained_prepare,
 )
@@ -80,7 +87,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 
 
-KDA_PREFILL_BACKENDS = ("auto", "fla", "flashkda", "cutedsl_kda", "cudnn")
+KDA_PREFILL_BACKENDS = ("auto", "triton", "flashkda", "cutedsl_kda", "cudnn")
 
 
 def resolve_kda_backend(kda_backend: str) -> str:
@@ -89,7 +96,7 @@ def resolve_kda_backend(kda_backend: str) -> str:
     On AMD, the backend policy is ignored and compatible kernels are selected
     using registry priority. On NVIDIA, ``auto`` picks ``cutedsl_kda`` when its
     device-specific implementation is available, ``flashkda`` on SM90+, and
-    ``fla`` otherwise. Explicit CuteDSL selection is validated against device
+    ``triton`` otherwise. Explicit CuteDSL selection is validated against device
     support. Decode is unaffected.
 
     Args:
@@ -111,12 +118,12 @@ def resolve_kda_backend(kda_backend: str) -> str:
         elif platform.is_hopper_plus:
             resolved = "flashkda"
         else:
-            resolved = "fla"
+            resolved = "triton"
         logger.info(f"KDA prefill backend auto-resolved to {resolved!s}")
         return resolved
     if kda_backend == "cutedsl_kda" and not cutedsl_kda_supported():
         raise ValueError(
-            "--kda-backend cutedsl_kda requires an NVIDIA sm_100 or sm_103 device"
+            "--kda-backend cutedsl_kda requires an NVIDIA sm_100, sm_103 or sm_107 device"
         )
     if kda_backend == "cudnn":
         from tokenspeed_kernel.ops.attention.kda.cudnn import cudnn_kda_supported
@@ -126,6 +133,11 @@ def resolve_kda_backend(kda_backend: str) -> str:
                 "--kda-backend cudnn requires an NVIDIA sm_100 or sm_103 device"
             )
     return kda_backend
+
+
+@cache
+def _prefill_scan_fuses_conv(dtype: torch.dtype, solution: str | None) -> bool:
+    return kda_paged_prefill_fuses_conv(dtype, solution=solution)
 
 
 def _slice_kda_prefill_inputs(
@@ -226,6 +238,12 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # by the executor (bind_request_stop_flags).
         self._request_stopped: torch.Tensor | None = None
         self._request_ends: torch.Tensor | None = None
+        # Whether the prefill kernel reads a forward's shared plan, each
+        # recurrent layer's row in it, and the local heads it schedules; set
+        # when a cache pool is bound.
+        self._prefill_takes_plan = False
+        self._prefill_plan_rows: dict[int, int] = {}
+        self._prefill_plan_heads = 0
         self._reset_replay_state()
         self.kda_backend = kda_backend.strip().lower()
         if self.kda_backend not in KDA_PREFILL_BACKENDS:
@@ -249,6 +267,35 @@ class KdaAttnBackend(CapacityPrefillBackend):
     @override
     def _prefill_scan_normalizes_qk(self) -> bool:
         return False
+
+    def _prefill_solution(self) -> str | None:
+        return None if self.kda_backend == "auto" else self.kda_backend
+
+    @override
+    def _fused_prefill_conv(
+        self,
+        mixed_qkv: torch.Tensor,
+        conv_weights: torch.Tensor,
+        bias: torch.Tensor | None,
+        activation: str | None,
+        *,
+        conv_states: torch.Tensor,
+        blocks: torch.Tensor,
+        has_history: torch.Tensor,
+    ) -> KdaPrefillConv | None:
+        metadata = self.forward_metadata
+        if (
+            bias is not None
+            or activation != "silu"
+            or isinstance(metadata, CapacityPrefillMetadata)
+            or metadata.scan_state_checkpoints is not None
+            or mixed_qkv.stride(-1) != 1
+            or conv_weights.dtype != mixed_qkv.dtype
+            or conv_states.dtype != mixed_qkv.dtype
+            or not _prefill_scan_fuses_conv(mixed_qkv.dtype, self._prefill_solution())
+        ):
+            return None
+        return KdaPrefillConv(conv_weights, conv_states, blocks, has_history)
 
     def _admits_capacity_prefill(self) -> bool:
         return self._prefill_graph_enabled and self.kda_backend in (
@@ -365,6 +412,15 @@ class KdaAttnBackend(CapacityPrefillBackend):
         super()._publish_cache_pool(cache_pool)
         self._reset_replay_state()
         shape = self._replay_shape(cache_pool)
+        self._prefill_plan_rows = {
+            layer_id: row
+            for row, layer_id in enumerate(sorted(cache_pool.state_group_by_layer))
+        }
+        self._prefill_plan_heads = shape["num_heads"]
+        self._prefill_takes_plan = kda_prefill_takes_plan(
+            self.dtype,
+            solution=None if self.kda_backend == "auto" else self.kda_backend,
+        )
         self._batched_replay_kernel = resolve_kda_batched_retained_commit(
             self.dtype, recurrent_layout=self.kda_recurrent_layout, **shape
         )
@@ -1143,6 +1199,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         recurrent_state: torch.Tensor,
         query_start_loc: torch.Tensor,
         *,
+        layer_id: int,
         A_log: torch.Tensor,
         dt_bias: torch.Tensor,
         D: torch.Tensor | None,
@@ -1158,6 +1215,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
         state_checkpoints: GdnStateCheckpoints | None = None,
+        conv: KdaPrefillConv | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run an exact-length or fixed-capacity KDA scan with live boundaries.
 
@@ -1178,6 +1236,9 @@ class KdaAttnBackend(CapacityPrefillBackend):
         kernels store no interior state, so ``_checkpoint_prefix_states``
         computes the plan rows the forward publishes; its other rows stay
         unwritten.
+
+        ``conv`` is the convolution ``_fused_prefill_conv`` left to the
+        kernel, which then reads q, k and v as the raw projection rows.
         """
         _reject_skip_term(D)
         if not qk_l2norm:
@@ -1234,8 +1295,11 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 else None
             ),
             lower_bound=lower_bound,
-            solution=None if self.kda_backend == "auto" else self.kda_backend,
+            solution=self._prefill_solution(),
             recurrent_layout=self.kda_recurrent_layout,
+            plan=self.forward_metadata.prefill_scan_plan,
+            plan_layer=self._prefill_plan_rows[layer_id],
+            conv=conv,
         )
 
         out = kda_result.out.squeeze(0)
@@ -1290,6 +1354,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
             cu_seqlens=prefix_cu_seqlens,
             cu_seqlens_cpu=prefix_cu_seqlens_cpu,
             capacity=None,
+            plan=None,
+            plan_layer=0,
             lower_bound=lower_bound,
             solution=None if self.kda_backend == "auto" else self.kda_backend,
             recurrent_layout=self.kda_recurrent_layout,
@@ -1302,3 +1368,23 @@ class KdaAttnBackend(CapacityPrefillBackend):
     ) -> torch.Tensor:
         """Prepare the reusable int64 boundaries of the prefill scan."""
         return query_start_loc.to(torch.int64)
+
+    @override
+    def _build_prefill_scan_plan(
+        self, scan_query_start_loc: torch.Tensor
+    ) -> KdaPrefillPlan | None:
+        """Schedule every layer's prefill scan once per forward."""
+        if not self._prefill_takes_plan:
+            return None
+        return build_kda_prefill_plan(
+            scan_query_start_loc,
+            heads=self._prefill_plan_heads,
+            layers=len(self._prefill_plan_rows),
+        )
+
+    @override
+    def _refresh_prefill_scan_plan(
+        self, scan_query_start_loc: torch.Tensor, plan: KdaPrefillPlan | None
+    ) -> None:
+        if self._prefill_takes_plan:
+            refresh_kda_prefill_plan(scan_query_start_loc, plan)

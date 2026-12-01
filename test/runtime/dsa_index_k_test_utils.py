@@ -165,6 +165,7 @@ def index_candidate_scores(
         local_tokens=0,
         solution=None,
         q_scales=q_scales,
+        logits_dtype=torch.float32,
     )
     scores = values.new_full((q.shape[0], width + 1), -float("inf"))
     # Invalid candidates (-1, -inf) land in the spare last column.

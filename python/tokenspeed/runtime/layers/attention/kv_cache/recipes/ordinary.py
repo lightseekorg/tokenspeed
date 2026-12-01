@@ -212,7 +212,7 @@ class OrdinaryRecipe(CacheRecipe):
         """The block span, so it holds whole pages of every kernel reading it.
 
         That is the lcm of a fixed-page leaf's page (the registry pins it on
-        the side's config), the MSA sparse page, and the MXFP8 scale tile,
+        the side's config), the MSA sparse page, and the MHA MXFP8 scale tile,
         never below ``_MIN_PREFIX_GRANULARITY``.
         """
         configs = [self.attn_config]
@@ -222,7 +222,11 @@ class OrdinaryRecipe(CacheRecipe):
         pages += [c.kernel_page_size for c in configs if c.kernel_page_size is not None]
         if self.family == "msa":
             pages.append(MSA_PAGE_SIZE)
-        if any(c.kv_cache_mxfp8 for c in configs):
+        # Packed latent rows carry their scales inline, without a page-scale tile.
+        if any(
+            c.kv_cache_mxfp8 and not c.component(SoftmaxAttnConfig).is_latent_kv
+            for c in configs
+        ):
             pages.append(MXFP8_KV_SCALE_TILE_TOKENS)
         return math.lcm(*pages)
 
@@ -383,12 +387,12 @@ def _mla_layer_fields(config, rows: int, layer_id: int, occurrence: int):
     if rows <= 0:
         raise ValueError("MLA full-attention geometry must be positive")
     if config.kv_cache_quant_method != "per_token_head":
-        latent_width = spec.kv_lora_rank + spec.qk_rope_head_dim
+        row_elements = spec.cache_row_elements(config)
         return (
             CacheFieldSpec(
                 f"layer.{layer_id}.latent_kv",
                 f"slot.{occurrence}",
-                (rows, 1, latent_width),
+                (rows, 1, row_elements),
                 scatter_stored_dtype_name(config.kv_cache_dtype),
             ),
         )

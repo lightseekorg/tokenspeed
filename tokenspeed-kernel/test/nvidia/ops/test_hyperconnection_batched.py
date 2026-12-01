@@ -112,17 +112,13 @@ def mix(values, scale, independent):
 
 
 # The boundary graph test below covers bf16 with PDL on, including the Triton rows.
+# Keep one interior point and both sides of the automatic selection limit here.
 @pytest.mark.parametrize(
     ("rows", "expected_kernel"),
     [
         (17, "cute_fused_hyperconnection_mix"),
-        (32, "cute_fused_hyperconnection_mix"),
-        (64, "cute_fused_hyperconnection_mix"),
-        (128, "cute_fused_hyperconnection_mix"),
-        (255, "cute_fused_hyperconnection_mix"),
         (256, "cute_fused_hyperconnection_mix"),
         (257, "triton_hyperconnection_mix"),
-        (1024, "triton_hyperconnection_mix"),
     ],
 )
 @pytest.mark.parametrize(
@@ -368,7 +364,8 @@ def test_sm107_streaming_graph_replays_match_eager_bitwise(
     assert mismatches.item() == 0
 
 
-@pytest.mark.parametrize("rows", [17, 32, 33, 64, 97, 193, 224, 225, 256, 385, 1024])
+# Keep distinct tactics and full/tail tiles; 225 repeats the 193-row tail plan.
+@pytest.mark.parametrize("rows", [17, 32, 33, 64, 97, 193, 224, 256, 385, 1024])
 @pytest.mark.parametrize("enable_pdl", [False, True])
 @pytest.mark.parametrize("has_inject", [False, True])
 def test_fp16_optional_inject_and_pdl(rows, enable_pdl, has_inject):

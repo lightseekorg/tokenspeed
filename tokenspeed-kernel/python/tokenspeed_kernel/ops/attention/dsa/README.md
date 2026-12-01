@@ -26,7 +26,7 @@ without a matching native registration.
 
 ## FlashInfer Prims-TS FP8 D576
 
-The optional `flashinfer_prims` solution consumes native E4M3 queries and KV
+The default `flashinfer_prims` solution consumes native E4M3 queries and KV
 without a BF16 conversion. It supports SM100/SM103, 1–128 local query heads,
 latent dimension 512 with a 64-channel QK-only tail, page size 64, top-k
 512/1024/2048, and decode widths 1–8. Both prefill and decode return BF16;
@@ -34,15 +34,13 @@ optional LSE is FP32 in natural-log units. Empty selections produce zero
 output and negative-infinite LSE. Negative slots inside a visible prefix are
 masked. Omitting lengths inspects the full selected-slot width.
 
-The pinned FlashInfer 0.7.6 provides the Prims-TS sparse MLA wrapper. Select
-`solution="flashinfer_prims"` in the kernel API, or set
-`TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_PREFILL=flashinfer_prims_dsa_prefill`
-and `TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_DECODE=flashinfer_prims_dsa_decode`
-for serving. TRTLLM keeps its higher default priority, and also returns the
-LSE that decode context parallelism merges. The indexer is unchanged.
+The pinned FlashInfer 0.7.6 provides the Prims-TS sparse MLA wrapper. It has
+priority over TRTLLM for supported FP8 prefill and decode, with or without
+KVP. Explicit solution pins and kernel plans are preserved; use
+`solution="flashinfer_trtllm"` to select TRTLLM. The indexer is unchanged.
 
-The upstream plan owns PDL scheduling. This adapter requires PDL enabled and
-rejects an explicit disable request. The caller prepares Q and the selected
+FlashInfer owns internal PDL scheduling; `--disable-pdl` does not alter this
+backend's launches. The caller prepares Q and the selected
 indices. `k_scale` multiplies the logit scale, as in the existing D576 facade;
 native MLA value storage stays at unit scale.
 
@@ -269,6 +267,16 @@ scoring launch and selection, features included; the candidates leaf serves
 KVP decode and prefill. The prefill leaf gathers its workspace rows from the
 plane and takes no rows (`index_k_workspace_rows`), so query-context-parallel
 prefill refuses an mxfp4 plane at construction.
+
+`--indexer-logits-dtype bfloat16` selects BF16 head-weight reduction and
+logits for DeepGEMM's Blackwell FP8 and MXFP4 indexers, in prefill and decode.
+The default is `float32`. Top-k reads BF16 directly, and tiling counts two
+bytes per logit; KVP communicates only the selected scores, still in FP32.
+Explicit BF16 uses separate scoring and top-k because the fused FP8 scorers
+have fixed FP32 numerics.
+Scorers declare supported precisions through the `logits_dtype` trait and
+receive that dtype explicitly. The DSA entry points enforce it even for
+forced kernel overrides.
 
 `dsa_prefill_topk` also takes the index keys as rows already in
 workspace-row order instead of a plane (the query-context-parallel history

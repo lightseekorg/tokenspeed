@@ -87,7 +87,7 @@ def load_peer_copy_module():
     from tokenspeed_kernel.thirdparty.flashinfer.jit import build_cuda_module
 
     return build_cuda_module(
-        "tokenspeed_peer_copy_v3", [Path(__file__).with_name("peer_copy.cu")]
+        "tokenspeed_peer_copy_v4", [Path(__file__).with_name("peer_copy.cu")]
     )
 
 
@@ -159,6 +159,11 @@ class CopyEngineWorker:
     def wait_submitted(self, job: int) -> None:
         """Block, without the GIL, until ``job``'s ready-flag write is enqueued."""
         self._module.wait_submitted(self._handle, job)
+
+    def drain(self) -> None:
+        """Block until all queued fetches have been submitted to the copy stream."""
+        if self._handle is not None:
+            self._module.drain(self._handle)
 
     def close(self) -> None:
         """Submit the queued fetches and stop the worker thread."""

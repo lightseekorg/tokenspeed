@@ -130,6 +130,10 @@ class DFlash2(DFlash):
         )
         self._draft_q = self.runtime_states.future_draft_q
 
+    @override
+    def prepare_communication(self) -> None:
+        """The walk exchanges its own candidates; no distributed argmax runs."""
+
     def wire_target(self, target_model) -> None:
         super().wire_target(target_model)
         # The target's LM-head layout, so a vocab-sharded head under attention

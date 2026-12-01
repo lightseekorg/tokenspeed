@@ -276,7 +276,9 @@ def test_packed_qkv_views_keep_projection_storage_and_stride():
         )
 
 
-def _reference_round(harness, pages, inputs, accepted, *, slots, prefill, layers=None):
+def _reference_round(
+    harness, pages, inputs, accepted, *, slots, prefill, layers=None, fused_conv=False
+):
     """The torch reference of a round for ``layers``, by default every layer
     the harness forwards."""
     from test.runtime.kda_torch_reference import (
@@ -303,6 +305,7 @@ def _reference_round(harness, pages, inputs, accepted, *, slots, prefill, layers
                 if harness.backend.kda_backend == "auto"
                 else harness.backend.kda_backend
             )
+            options["fused_conv"] = fused_conv
         else:
             reference = kda_torch_reference
             options["convolved"] = checked_convolution(
@@ -1475,6 +1478,7 @@ def test_mixed_decode_commit_matches_separate_forwards(
         return outputs
 
     count = max(1, width - 1)
+    # A forward that stores in-forward checkpoints convolves separately.
     prompt_outputs, prompt_states = _reference_round(
         actual,
         {group: [source] for group, source in sources.items()},
@@ -1482,6 +1486,7 @@ def test_mixed_decode_commit_matches_separate_forwards(
         [prompt],
         slots=[1],
         prefill=True,
+        fused_conv=not checkpoint,
     )
     decode_outputs, decode_states = _reference_round(
         actual,

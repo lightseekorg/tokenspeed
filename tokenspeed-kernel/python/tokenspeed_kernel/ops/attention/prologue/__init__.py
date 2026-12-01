@@ -68,6 +68,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     RelativeHeadNorm,
     RopeStyle,
     Rotary,
+    packed_mxfp8_row_bytes,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -476,6 +477,7 @@ __all__ = [
     "MRope",
     "MXFP8Scales",
     "PackedMXFP8Rows",
+    "packed_mxfp8_row_bytes",
     "PerTokenHeadPlanes",
     "RelativeHeadNorm",
     "RopeStyle",

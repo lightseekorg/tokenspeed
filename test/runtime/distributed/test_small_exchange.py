@@ -226,11 +226,20 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         dist.destroy_process_group()
 
 
+def _ll_exchange_supported() -> bool:
+    import tokenspeed_kernel.ops.communication.cute_dsl  # noqa: F401
+    from tokenspeed_kernel.platform import current_platform
+    from tokenspeed_kernel.registry import KernelRegistry
+
+    spec = KernelRegistry.get().get_by_name("cute_dsl_ll_all_gather")
+    return spec is not None and spec.capability.satisfied_by(current_platform())
+
+
 @pytest.mark.parametrize("degree", [2, 4])
 def test_prepared_small_exchange_moves_every_bit(degree, tmp_path):
     if torch.cuda.device_count() < degree:
         pytest.skip(f"needs {degree} GPUs")
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("the one-hop exchange needs SM100 or SM103")
+    if not _ll_exchange_supported():
+        pytest.skip("requires the one-hop LL exchange kernels")
     rendezvous = f"file://{tmp_path / 'rendezvous'}"
     mp.spawn(_worker, args=(degree, rendezvous), nprocs=degree, join=True)

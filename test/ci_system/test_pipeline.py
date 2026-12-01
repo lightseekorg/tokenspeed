@@ -720,7 +720,6 @@ def test_slurm_runner_override_keeps_task_env_and_uses_gb300_hardware(
     [
         ("eval", None, {}, "error"),
         ("perf", None, {}, "error"),
-        ("server_smoke", None, {}, "error"),
         ("eval", None, {"TOKENSPEED_JIT_COMPILE_CHECK": "warn"}, "warn"),
         ("eval", "off", {}, "error"),
         ("perf", "off", {"TOKENSPEED_JIT_COMPILE_CHECK": "warn"}, "warn"),
@@ -791,7 +790,6 @@ def _task_run_env(monkeypatch, tmp_path, task):
     [
         ("eval", None, "error"),
         ("perf", None, "error"),
-        ("server_smoke", None, "error"),
         ("eval", "warn", "error"),
         ("ut", None, None),
         ("ut", "warn", "warn"),
@@ -1623,6 +1621,39 @@ def test_scan_drops_model_tasks_for_other_models_changes(
     assert pipeline.main(argv) == 0
     matrix = json.loads(capsys.readouterr().out)
     assert [entry["name"] for entry in matrix["include"]] == expected
+
+
+@pytest.mark.parametrize(
+    ("task_type", "stage", "valid"),
+    [
+        ("eval", "model-test", True),
+        ("eval", "unit-test", False),
+        ("ut", "model-test", False),
+    ],
+)
+def test_task_type_must_match_its_workflow_stage(tmp_path, task_type, stage, valid):
+    body = _default_body("task", ["amd-mi355-1gpu"]).replace(
+        "type: ut", f"type: {task_type}"
+    )
+    body = body.replace("workflow_stage: unit-test", f"workflow_stage: {stage}")
+    path = _write_task_yaml(tmp_path, "task.yaml", body)
+    if valid:
+        assert pipeline.normalize_task(path, tmp_path)["workflow_stage"] == stage
+    else:
+        with pytest.raises(ValueError, match="incompatible with workflow_stage"):
+            pipeline.normalize_task(path, tmp_path)
+
+
+def test_eval_task_without_a_server_runs_only_its_command():
+    task = {
+        "type": "eval",
+        "install": ["install deps"],
+        "eval": {"command": "check serving"},
+    }
+    assert pipeline.get_stage_commands(task) == [
+        ("install", ["install deps"]),
+        ("eval", ["check serving"]),
+    ]
 
 
 def _model_task_body(name: str, extra: str) -> str:

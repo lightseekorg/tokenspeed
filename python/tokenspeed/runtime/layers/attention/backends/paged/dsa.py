@@ -47,7 +47,7 @@ from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
 )
 from tokenspeed_kernel.ops.attention.mla import mla_project_value
 from tokenspeed_kernel.ops.metadata import expand_k_row_lengths
-from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry, priority_band_name
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -71,6 +71,7 @@ from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.dsa import (
     DSAConfig,
     dsa_history_gather_workspace_rows,
+    dsa_kv_cache_row_elements,
     dsa_kvp_history_prefill,
     index_k_row_bytes,
 )
@@ -86,6 +87,7 @@ from tokenspeed.runtime.layers.attention.dcp.comm import (
     combine_attention_partials,
     combine_attention_records,
     combine_project_attention_partials,
+    combine_project_attention_records,
     gather_query_heads,
     gather_query_heads_padded,
     gather_query_heads_rank_major,
@@ -364,6 +366,7 @@ class DSABackend(PagedAttentionBackend):
             raise ValueError("DSA query context parallelism does not support KPool")
         self.index_head_dim = spec.index_head_dim
         self.index_n_heads = spec.index_n_heads
+        self.indexer_logits_dtype = spec.indexer_logits_dtype
         # The index-K plane's format (configs/dsa.py INDEX_K_FORMATS): the
         # history gather packs rows in it and hands the indexer that form.
         self.index_k_format = spec.index_k_format
@@ -378,7 +381,7 @@ class DSABackend(PagedAttentionBackend):
         self.qk_nope_head_dim = spec.qk_nope_head_dim
         self.qk_rope_head_dim = spec.qk_rope_head_dim
         self.v_head_dim = spec.v_head_dim
-        self.kv_cache_dim = spec.kv_cache_dim
+        self.kv_row_elements = dsa_kv_cache_row_elements(config)
         self.scaling = spec.scaling
         self.data_type = config.kv_cache_dtype
         self.q_data_type = config.dtype
@@ -515,8 +518,6 @@ class DSABackend(PagedAttentionBackend):
         self._dcp_records_core: bool = False
         # Whether that selection runs the trtllm-gen core, which takes a padded query.
         self._dcp_padded_query: bool = False
-        # The head-sharded KVP decode's solution pin, probed with the prefill's.
-        self._kvp_decode_solution: str | None = None
         # Whether every KVP decode selection runs gfx950's dense core on an
         # FP8 cache, whose DCP records form the head-sharded decode runs.
         self._dcp_decode_records_core: bool = False
@@ -591,6 +592,7 @@ class DSABackend(PagedAttentionBackend):
                 page_size=self.kernel_page_size,
                 batch_invariant=self.batch_invariant,
                 solution=self.kernel_solution,
+                logits_dtype=self.indexer_logits_dtype,
             )
         except NoKernelFoundError as e:
             raise NoKernelFoundError(
@@ -619,7 +621,6 @@ class DSABackend(PagedAttentionBackend):
         if not self._uses_builtin_attention:
             return
         # Probed here: a router's solution pin lands after construction.
-        self._kvp_decode_solution = self._probe_kvp_decode_solution()
         self._dcp_records_core = self._probe_dcp_records_core()
         self._dcp_padded_query = self._probe_dcp_padded_query()
         self._dcp_decode_records_core = self._probe_dcp_decode_records_core()
@@ -741,43 +742,6 @@ class DSABackend(PagedAttentionBackend):
             return core.name == "flashinfer_trtllm_dsa_prefill"
         return False
 
-    def _probe_kvp_decode_solution(self) -> str | None:
-        """Return the solution the head-sharded KVP decode pins.
-
-        That is ``flashinfer_prims`` where it serves every decode selection
-        the forward makes (``_sparse_leaf_probes``), else the leaf's own pin.
-        The Prims-TS core attends the gathered heads unpadded and writes the
-        combine's LSE itself, -inf for a row owning no key; the trtllm-gen
-        core pads the heads and needs an LSE launch and a mask after it. Only
-        without a pin or plan of the leaf's own, on an FP8 cache, and with PDL
-        on, as the Prims-TS core launches only with it. Boot configuration
-        only, so every rank of the group agrees.
-        """
-        if (
-            len(self.kvp_group) <= 1
-            or self.kernel_solution is not None
-            or self.decode_kernel_plan is not None
-            or self.data_type != torch.float8_e4m3fn
-            or current_platform().is_npu
-            or not pdl_enabled()
-        ):
-            return self.kernel_solution
-        decodes = [
-            probe for probe in self._sparse_leaf_probes() if probe[1] == "dsa_decode"
-        ]
-        for _, mode, signature, traits, _, _ in decodes:
-            try:
-                select_kernel(
-                    "attention",
-                    mode,
-                    signature,
-                    traits=traits,
-                    solution="flashinfer_prims",
-                )
-            except NoKernelFoundError:
-                return self.kernel_solution
-        return "flashinfer_prims" if decodes else self.kernel_solution
-
     def _probe_dcp_decode_records_core(self) -> bool:
         """Whether the head-sharded KVP decode may run the DCP records core.
 
@@ -866,7 +830,7 @@ class DSABackend(PagedAttentionBackend):
                     "dsa_decode",
                     signature,
                     {**traits, "q_len": q_len, "return_lse": use_dcp},
-                    self._kvp_decode_solution if use_dcp else self.kernel_solution,
+                    self.kernel_solution,
                     self.decode_kernel_plan,
                 )
             )
@@ -884,6 +848,7 @@ class DSABackend(PagedAttentionBackend):
                         weights=dense_tensor_format(self.q_data_type),
                     ),
                     {
+                        "logits_dtype": self.indexer_logits_dtype,
                         "index_heads": self.index_n_heads,
                         "head_dim": self.index_head_dim,
                         "page_size": self.kernel_page_size,
@@ -921,7 +886,11 @@ class DSABackend(PagedAttentionBackend):
                 f"storage, index_k_format is {self.index_k_format!r}"
             )
         kernel = select_kernel(
-            "attention", mode, signature, traits=traits, solution=solution
+            "attention",
+            mode,
+            signature,
+            traits=traits,
+            solution=solution,
         )
         return kernel.name, False
 
@@ -1002,15 +971,15 @@ class DSABackend(PagedAttentionBackend):
         if self._history_prefill:
             # A layer's top-k consumes its gathered index-K rows before the
             # layer gathers its latent rows, on the same stream.
-            kv_bytes = rows * self.kv_cache_dim * self.data_type.itemsize
+            kv_bytes = rows * self.kv_row_elements * self.data_type.itemsize
             buffer = torch.empty(
                 max(kv_bytes, rows * row_bytes), dtype=torch.uint8, device=self.device
             )
-            kv = buffer[:kv_bytes].view(self.data_type).view(rows, self.kv_cache_dim)
+            kv = buffer[:kv_bytes].view(self.data_type).view(rows, self.kv_row_elements)
             index_k = buffer[: rows * row_bytes].view(rows, row_bytes)
         else:
             kv = torch.empty(
-                (rows, self.kv_cache_dim), dtype=self.data_type, device=self.device
+                (rows, self.kv_row_elements), dtype=self.data_type, device=self.device
             )
             index_k = torch.empty(
                 (rows, row_bytes), dtype=torch.uint8, device=self.device
@@ -1032,7 +1001,7 @@ class DSABackend(PagedAttentionBackend):
         """
         row_bytes = index_k_row_bytes(self.index_head_dim, self.index_k_format)
         if (
-            workspace.kv.shape[1] != self.kv_cache_dim
+            workspace.kv.shape[1] != self.kv_row_elements
             or workspace.kv.dtype != self.data_type
             or workspace.index_k_format != self.index_k_format
             or workspace.index_k.shape[1] != row_bytes
@@ -1042,7 +1011,7 @@ class DSABackend(PagedAttentionBackend):
                 "history gather workspace geometry mismatch: "
                 f"kv {tuple(workspace.kv.shape)} {workspace.kv.dtype}, index_k "
                 f"{tuple(workspace.index_k.shape)} {workspace.index_k_format}, "
-                f"rows {workspace.rows}; this leaf gathers [{self.kv_cache_dim}] "
+                f"rows {workspace.rows}; this leaf gathers [{self.kv_row_elements}] "
                 f"{self.data_type} latent, {row_bytes}-byte {self.index_k_format} "
                 f"index-K rows in pages of {self.kernel_page_size}"
             )
@@ -1858,7 +1827,7 @@ class DSABackend(PagedAttentionBackend):
         instead, avoiding a full history copy. The tradeoff is mapping
         ``[local_query_rows, topk]`` indices for the selected rows.
 
-        Returns ``(kv, rows)``: a ``[pages * kernel_page_size, kv_cache_dim]``
+        Returns ``(kv, rows)``: a ``[pages * kernel_page_size, kv_row_elements]``
         view of the gather workspace (valid until the next gather into it) --
         a whole number of kernel pages, so every ``dsa_prefill`` solution's
         view of a flat ``[slots, dim]`` cache holds, paged or not; the padding
@@ -2782,7 +2751,10 @@ class DSABackend(PagedAttentionBackend):
                     topk_lens=topk_lens,
                     q_len_per_req=q_len_per_req,
                     gathered_query=gathered_query,
+                    value_projection=value_projection,
                 )
+                if value_projection is not None:
+                    return out
                 return _projected(
                     out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
                 )
@@ -2811,7 +2783,7 @@ class DSABackend(PagedAttentionBackend):
             logit_cap=layer.logit_cap,
             k_scale=1.0,
             return_lse=use_dcp,
-            solution=self._kvp_decode_solution if use_dcp else self.kernel_solution,
+            solution=self.kernel_solution,
             kernel_plan=self.decode_kernel_plan,
             slot_order=self.slot_order,
         )
@@ -2849,11 +2821,14 @@ class DSABackend(PagedAttentionBackend):
         topk_lens: torch.Tensor,
         q_len_per_req: int,
         gathered_query: torch.Tensor | None,
+        value_projection: ValueProjection | None,
     ) -> torch.Tensor:
         """The head-sharded KVP decode as :meth:`_forward_dcp_records_prefill`
         runs the prefill, bit for bit as ``dsa_decode`` plus
         ``combine_attention_partials``. A ``gathered_query`` stands in for
-        the query gather."""
+        the query gather. With ``value_projection`` it returns
+        ``value_projection.out``, the combine projected through it
+        (``combine_project_attention_records``)."""
         if gathered_query is None:
             q = gather_query_heads_rank_major(q_view, self.kvp_group)
         else:
@@ -2890,6 +2865,13 @@ class DSABackend(PagedAttentionBackend):
         )
         # The core writes BF16 partials for its FP8 query, and the combine
         # keeps their dtype: the BF16 output the other arm casts to.
+        if value_projection is not None:
+            return combine_project_attention_records(
+                records,
+                group=self.kvp_group,
+                head_dim=self.kv_lora_rank,
+                projection=value_projection,
+            )
         return combine_attention_records(
             records,
             group=self.kvp_group,

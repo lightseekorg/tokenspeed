@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import tokenspeed_kernel.ops.moe._triton.routed_norm  # noqa: F401
 import torch
+from tokenspeed_kernel.ops.activation.triton import moe_finalize_add_shared
 from tokenspeed_kernel.ops.moe import _bf16_routes_moe_apply, _bf16_routes_moe_warmup
 from tokenspeed_kernel.ops.moe._triton.bf16 import (
     _check_route_tensors as _check_bf16_route_tensors,
@@ -521,6 +522,32 @@ def triton_decode_sigmoid_bias_topk_mapped(
         normalize_topk_weights=normalize_topk_weights,
         logical_to_physical_map=logical_to_physical_map,
         weights_dtype=weights_dtype,
+    )
+
+
+# ===-----------------------------------------------------------------------===#
+# Deferred finalize: slot-sum of route rows (portable)
+# ===-----------------------------------------------------------------------===#
+
+
+@register_kernel(
+    "moe",
+    "finalize_add_shared",
+    name="triton_moe_finalize_add_shared",
+    solution="triton",
+    signatures=format_signatures("routes", "dense", {torch.bfloat16}),
+    priority=Priority.PORTABLE,
+)
+def triton_moe_finalize_add_shared(
+    route_outputs: torch.Tensor,
+    row_map: torch.Tensor | None,
+    route_weights: torch.Tensor,
+    shared_outputs: torch.Tensor | None,
+    hidden_size: int,
+) -> torch.Tensor:
+    """Triton kernel of :func:`tokenspeed_kernel.ops.moe.moe_finalize_add_shared`."""
+    return moe_finalize_add_shared(
+        route_outputs, row_map, route_weights, shared_outputs, hidden_size
     )
 
 

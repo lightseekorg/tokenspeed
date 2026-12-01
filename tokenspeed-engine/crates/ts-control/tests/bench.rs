@@ -346,7 +346,11 @@ impl DataPlane for InstantDevice {
         unreachable!("no grammar in the benchmark")
     }
 
-    fn epd_publish(&mut self, _: &[ts_pd::LandedRequest]) -> Result<(), DataPlaneError> {
+    fn epd_publish(&mut self, _: &[ts_pd::LandedItems]) -> Result<(), DataPlaneError> {
+        unreachable!("no EPD in the benchmark")
+    }
+
+    fn epd_rebuild(&mut self, _: &[(String, Vec<usize>)]) -> Result<(), DataPlaneError> {
         unreachable!("no EPD in the benchmark")
     }
 
