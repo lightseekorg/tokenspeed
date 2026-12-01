@@ -1080,6 +1080,12 @@ The capture barriers use the default WORLD group, bound eagerly during
 distributed initialization; NVIDIA fabric discovery also exercises its
 all-gather before model construction, outside any managed allocation region.
 
+Zeroed kernel state (split-K and arrival counters from
+`tokenspeed_kernel.workspace.zeroed_state`) uses the workspace region as well:
+each stream's eager buffer and each capture session's arena, which the graph
+replays without zeroing. The executor registers the region before warmup and
+capture; it keeps both their addresses and their zeros across a release.
+
 The default generator's graph seed and offset join the CPU-backed region when
 registered, before CUDA capture begins. They keep their addresses and values
 across weights sleep/wake; the graph's private temporary buffers remain

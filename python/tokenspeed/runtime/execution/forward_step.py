@@ -1038,7 +1038,9 @@ class ForwardStepRunner:
         else:
             # Only the graph's private pool joins the ``cuda_graph`` region:
             # capture_session's pre-zeroed kernel state is allocated before
-            # the capture starts and stays resident across a release.
+            # the capture starts, in the executor's workspace region
+            # (set_zeroed_state_region), so it keeps its zeros and addresses
+            # across a release.
             graph_capture = self.memory_saver_adapter.cuda_graph(
                 graph,
                 pool=global_graph_memory_pool,
