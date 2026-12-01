@@ -101,23 +101,20 @@ operations; capture itself records compute without reading the weights. A
 plain decode graph capture cannot replay these host-side operations, so
 decode and aggregated workers using DWDP require `--enforce-eager`.
 
-The CUDA `PeerWeightStore` remains immutable after finalization: live weight
-replacement, `dummy` loading, and CUDA memory-saver transitions are rejected
-until supported there.
-
-The Ascend `PeerWeightStore` supports RL lifecycles while keeping stable VA
-reservations and full-expert view layouts (`data_ptr`, `shape`, `stride`):
-resident online weight updates (Mooncake SDK and disk), co-located sleep/wake
-through `--enable-memory-saver` (`cpu_backup` and `discard`), and `--load-format
-dummy` startup (skipping re-randomizing finalized composite views over shared
-staging pools). During live updates and wake/sleep transitions, the local reader
-and async peer-copy streams quiesce across the storage group before owned HBM
-buffers or VMM physical handles are rewritten or unmapped, staging slots are
-invalidated, and boundary intervals are refreshed after barrier agreement.
-Teardown drains local readers/copies and establishes peer quiescence before
-unmapping VA reservations and physical handles. A model exposing peer weights
-implements `PeerWeightOwner`; the forward thread performs teardown as its last
-task.
+Both the CUDA and Ascend `PeerWeightStore` implementations support RL lifecycles
+while keeping stable VA reservations and full-expert view layouts (`data_ptr`,
+`shape`, `stride`): resident online weight updates (Mooncake SDK and disk),
+co-located sleep/wake through `--enable-memory-saver` (`cpu_backup` and
+`discard`), and `--load-format dummy` startup (skipping re-randomizing finalized
+composite views over shared staging pools). During live updates and wake/sleep
+transitions, the local reader and async peer-copy streams quiesce across the
+storage group before owned device buffers or VMM physical handles are rewritten
+or unmapped, staging slots are invalidated (and CUDA sequence flags and slot
+counters are reset on resume), and boundary intervals and replicated metadata
+are refreshed after barrier agreement. Teardown drains local readers/copies and
+establishes peer quiescence before unmapping VA reservations and physical
+handles. A model exposing peer weights implements `PeerWeightOwner`; the forward
+thread performs teardown as its last task.
 
 ## Initial and RL supported configurations
 
@@ -135,11 +132,19 @@ Validation includes cross-node reconstruction, page-boundary handling, complete
 expert metadata, idle owners, odd/even queued forwards, bounded staging,
 full-model mapping counts, and numerical comparison against resident weights.
 
-CUDA prefill workers remain limited to `auto` and `safetensors` checkpoint
-loading, eager or breakable prefill graphs, immutable checkpoints, and no
-memory saver. On Ascend NPU, peer weights additionally support `--load-format
-dummy`, eager `decode` and aggregated (`null`) roles (`--enforce-eager`),
-`--enable-memory-saver` (`cpu_backup` and `discard`), and Mooncake/disk online
-weight updates. All owners must remain available for the instance lifetime;
-deployment must terminate the instance on worker failure. Independent
+CUDA prefill workers support `auto`, `safetensors`, and `dummy` checkpoint
+loading and eager or breakable prefill graphs. At the store level, the CUDA
+peer-weight store implements the `cpu_backup`/`discard` VMM lifecycle for
+`--enable-memory-saver` and the Mooncake/disk update protocol.
+
+The online-update declaration is backend-neutral. For any peer-weight owner,
+deploying Mooncake/disk updates requires its reload path to write
+`owned_weights()` and call `MoEPeerWeights.enable_owned_updates()`; `discard`
+additionally requires `supports_weight_discard`. The in-tree K3 path does none
+of these, so it continues to reject Mooncake/disk updates and `discard` at
+startup. An Ascend peer-weight owner outside this tree must make the same
+opt-in in the same release, otherwise its online updates are refused. On Ascend
+NPU, peer weights additionally support eager `decode` and aggregated (`null`)
+roles (`--enforce-eager`). All owners must remain available for the instance
+lifetime; deployment must terminate the instance on worker failure. Independent
 forwarding does not provide owner replacement or recovery after an owner fails.
