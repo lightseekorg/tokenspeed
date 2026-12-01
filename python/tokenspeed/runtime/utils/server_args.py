@@ -2709,6 +2709,21 @@ class ServerArgs:
                 "--enable-draft-forward-batch-invariant applies to --speculative-algorithm "
                 f"DFLASH, not {self.speculative_algorithm!r}"
             )
+        if (
+            self.enable_draft_forward_batch_invariant
+            and self.numerics not in BITWISE_ENVELOPES
+        ):
+            # The flag replaces the draft's decode attention and context K|V
+            # slice. The draft's other GEMMs (fc, the query side of qkv_proj,
+            # o_proj, the MLP, the head projection) plan batch-invariantly only
+            # under a bitwise envelope, and a library GEMM's row bits follow the
+            # batch's row count, so the drafted tokens would still depend on it.
+            raise ValueError(
+                "--enable-draft-forward-batch-invariant needs a bitwise numerics "
+                f"envelope ({', '.join(sorted(BITWISE_ENVELOPES))}), not "
+                f"--numerics {self.numerics}: the draft's other GEMMs are "
+                "batch-invariant only under one"
+            )
         _require_choice(
             "--speculative-draft-lm-head-quantization",
             self.speculative_draft_lm_head_quantization,
@@ -5722,7 +5737,9 @@ class ServerArgs:
             "context K|V write uses a batch-invariant GEMM plan. Supported and "
             "verified only for a DFLASH GQA draft whose layers all use a "
             "sliding window, unquantized; any other draft "
-            "fails at startup. The attention leaf costs time where the batch "
+            "fails at startup. Requires a bitwise --numerics envelope "
+            "(rl-bitwise): the draft's other GEMMs are batch-invariant only "
+            "under one. The attention leaf costs time where the batch "
             "leaves the device underfilled. Off by default, also under "
             "--numerics rl-bitwise.",
         )

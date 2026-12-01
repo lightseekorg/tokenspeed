@@ -469,6 +469,22 @@ operators do, and the flag replaces them. It is off by default, also under
 `rl-bitwise`; with it off the draft keeps the adaptive attention leaf and the
 library GEMM.
 
+**The flag needs a bitwise envelope** (`--numerics rl-bitwise`) and is refused
+under `auto`. It replaces those two operators only. The draft's other GEMMs
+(`fc`, the query side of `qkv_proj`, `o_proj`, the MLP, the head projection)
+plan batch-invariantly under a bitwise envelope alone; under `auto` they use
+the library GEMM, whose row bits follow the batch's row count, so the drafted
+tokens would still depend on the co-batch.
+
+**A batch-invariant `gemm.mm` leaf must exist for the draft's dtype.** The
+per-layer K|V slice is planned at construction with
+`plan_dense_gemm(batch_invariant=True)`, which selects a leaf that
+declares the `batch_invariant` feature for BF16 inputs and outputs. The
+kernel tree registers one only for gfx950, with FP32 output. On NVIDIA the
+provider comes from a plugin; without one the planning fails when the draft
+model is built and the launch stops, as for any other missing provider (see
+[Initialization-time kernel plans](#initialization-time-kernel-plans)).
+
 **Supported and verified: a DFLASH GQA draft whose layers all use a sliding
 window, with unquantized weights** (32 query and 8 KV heads, head dim 128,
 window 1024 with a 16-token sink, verify width 8, on H200). Anything else stops
