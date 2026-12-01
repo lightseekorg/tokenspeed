@@ -115,7 +115,12 @@ def _unified_tail_applicable(
 
 
 def _kept(owner: str, name: str, initial: Any) -> Any:
-    """``initial``, or the live ``owner`` class's value when a forward reload re-executes this module."""
+    """Return ``initial``, or the live ``owner`` class's value on re-execution.
+
+    A forward reload re-executes this module and patches the live classes in
+    place from the new class bodies; keeping their prepared values keeps K3's
+    startup workspaces.
+    """
     live = globals().get(owner)
     return initial if live is None else vars(live).get(name, initial)
 
