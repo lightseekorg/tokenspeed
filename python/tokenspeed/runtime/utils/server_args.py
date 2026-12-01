@@ -2718,6 +2718,17 @@ class ServerArgs:
                 "proposals; enable --enable-speculative-sampling on the role "
                 "that drafts (decode)"
             )
+        if self.enable_draft_forward_batch_invariant and self.enable_mixed_batch:
+            # A round that carries a prefill row writes the same decode row's
+            # context K|V through the per-layer writer instead of the fused
+            # one, and the two store different K bits (the fused scatter keeps
+            # normalized K in FP32 through RoPE). One writer is the flag's
+            # contract, so mixed batching is refused until they agree.
+            raise ValueError(
+                "--enable-draft-forward-batch-invariant needs one draft K|V "
+                "writer per row, but --enable-mixed-batch switches between the "
+                "fused and per-layer writers; drop --enable-mixed-batch"
+            )
         if (
             self.enable_draft_forward_batch_invariant
             and self.numerics not in BITWISE_ENVELOPES
@@ -5649,7 +5660,8 @@ class ServerArgs:
             "batch-invariant --numerics envelope (such as rl-bitwise) and "
             "--enable-speculative-sampling on the role that drafts: the flag "
             "does not cover the draft's other operators, and only sampled "
-            "proposals enter the served trajectory. Supported and "
+            "proposals enter the served trajectory. Mixed prefill/decode "
+            "batching is refused: it switches the draft's K|V writer. Supported and "
             "verified only for a DFLASH GQA draft whose layers all use a "
             "sliding window, unquantized; any other draft "
             "fails at startup. The attention leaf costs time where the batch "

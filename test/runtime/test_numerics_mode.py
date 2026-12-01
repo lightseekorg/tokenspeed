@@ -1145,6 +1145,18 @@ class TestDraftForwardBatchInvariantFlag:
         ServerArgs(**base, disaggregation_mode="prefill")
         ServerArgs(**base, disaggregation_mode="encode")
 
+    def test_mixed_batching_is_refused(self):
+        """A prefill row beside a decode row switches the draft's K|V writer."""
+        with pytest.raises(ValueError, match="needs one draft K"):
+            ServerArgs(
+                model="x",
+                numerics="rl-bitwise",
+                speculative_algorithm="DFLASH",
+                enable_draft_forward_batch_invariant=True,
+                enable_speculative_sampling=True,
+                enable_mixed_batch=True,
+            )
+
     def test_the_bitwise_envelope_is_accepted(self):
         args = ServerArgs(
             model="x",

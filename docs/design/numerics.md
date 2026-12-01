@@ -480,6 +480,14 @@ must resolve to the Triton leaf (`--drafter-attention-backend triton`): the
 `trtllm` draft backend has no batch-invariant decode, and any other solution
 the invariant leaf cannot serve is refused when the backend is built.
 
+Mixed prefill/decode batching (`--enable-mixed-batch`) is refused with the
+flag: a round that carries a prefill row writes the same decode row's context
+K|V through the per-layer writer instead of the fused one, and the two store
+different K bits (the fused scatter keeps normalized K in FP32 through RoPE,
+and a per-layer GEMM adds a projection bias the stacked write omits). One
+writer per row is the flag's contract; the deployment keeps mixed batches off
+until the writers are bitwise equivalent.
+
 **Supported and verified: a DFLASH GQA draft whose layers all use a sliding
 window, with unquantized weights** (32 query and 8 KV heads, head dim 128,
 window 1024 with a 16-token sink, verify width 8, on H200). Anything else stops
