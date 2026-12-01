@@ -297,6 +297,7 @@ def test_shared_block_m_does_not_recompile():
     [
         (48, 5, 8),
         (48, 0, 8),
+        (13, 3, 5),  # Non-integral row ratio exercises the floor boundary.
         (96, 16, 16),
         (1500, 7, 250),
         # tokens * live exceeds int32.

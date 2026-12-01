@@ -174,13 +174,11 @@ def _stage_mxfp4_mega_moe_inputs_kernel(
             # A padded graph replay stages the rank's whole batch, request-major
             # with the filler requests last: route no row past the live
             # requests' share, as MegaMoE skips negative ids in dispatch and
-            # combine. The product of two runtime counts is taken in int64.
-            live_rows = (
-                num_tokens
-                * tl.load(live_requests).to(tl.int64)
-                // tl.load(live_requests + 1)
-            )
-            filler = token_ids >= live_rows
+            # combine. With n = num_tokens * live_count and padded > 0,
+            # row >= n // padded iff (row + 1) * padded > n. Use int64 products.
+            live_count = tl.load(live_requests).to(tl.int64)
+            padded = tl.load(live_requests + 1).to(tl.int64)
+            filler = (token_ids + 1) * padded > num_tokens * live_count
         if replicas is not None:
             # Match tensor indexing for negative logical IDs.
             expert = tl.where(ids < 0, ids + NUM_EXPERTS, ids)
