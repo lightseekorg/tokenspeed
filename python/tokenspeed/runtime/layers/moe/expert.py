@@ -923,8 +923,9 @@ class MoELayer(torch.nn.Module):
                 ``supports_defer_topk_reduce``.
 
         Returns:
-            Finalized ``[tokens, hidden]`` hidden states, or with
-            ``do_finalize=False`` ``(route_outputs, route_weights,
+            Finalized ``[tokens, hidden]`` hidden states, the
+            ``[tokens * top_k, hidden]`` slot rows with ``defer_topk_reduce``,
+            or with ``do_finalize=False`` ``(route_outputs, route_weights,
             expanded_idx)`` for the caller's finalize. Precomputed routes
             always come with their weights. ``expanded_idx`` is None when the
             routes are in token order and every row is defined.
