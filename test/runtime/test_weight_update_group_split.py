@@ -133,7 +133,14 @@ def test_rejected_group_is_destroyed_before_retry(monkeypatch):
     pg = Group()
     store = SimpleNamespace(set_timeout=lambda timeout: None)
     runner = SimpleNamespace(
-        global_rank=0, gpu_id=0, _weight_update_pg=None, _weight_update_device=None
+        global_rank=0,
+        gpu_id=0,
+        # init_weights_update_group dispatches through self.device
+        # (torch.get_device_module(torch.device(self.device))); a real
+        # ModelRunner always carries it, so the fake one must too.
+        device="cuda",
+        _weight_update_pg=None,
+        _weight_update_device=None,
     )
     request = SimpleNamespace(
         rank_offset=1,
