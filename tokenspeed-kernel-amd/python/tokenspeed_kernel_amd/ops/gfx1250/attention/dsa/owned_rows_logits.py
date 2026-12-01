@@ -70,6 +70,7 @@ def _owned_rows_logits_kernel(
     index_k_fp8,
     index_k_scale,
     weights,
+    starts,
     lengths,
     pages,
     logits,
@@ -92,19 +93,23 @@ def _owned_rows_logits_kernel(
     BLOCK_N: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     SEQ_LENS: gl.constexpr,
+    WORKSPACE: gl.constexpr,
 ):
     # Program (i, j): request i's rows over the j-th run of its key span.
     # SEQ_LENS: ``lengths`` holds each request's sequence length, of which
     # verify row j of q_len sees seq_len - (q_len - 1) + j keys, and
-    # ``pages`` one block-table row per request. Otherwise ``lengths`` holds
-    # every row's length and ``pages`` every row's pages.
+    # ``pages`` one block-table row per request. WORKSPACE: rows see the
+    # workspace rows [starts, lengths), ``pages`` holds each workspace row's
+    # cache slot, and the group spans the union of its rows' ranges.
+    # Otherwise ``lengths`` holds every row's length and ``pages`` every
+    # row's pages.
     request = gl.program_id(0)
     split = gl.program_id(1)
     wmma_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS)
     dot_a_layout: gl.constexpr = gl.DotOperandLayout(0, wmma_layout, k_width=16)
     dot_b_layout: gl.constexpr = gl.DotOperandLayout(1, wmma_layout, k_width=16)
     out_layout: gl.constexpr = gl.BlockedLayout(
-        [1, 4], [32 // (BLOCK_N // 4), BLOCK_N // 4], [NUM_WARPS, 1], [1, 0]
+        [1, BLOCK_N // 32], [1, 32], [NUM_WARPS, 1], [1, 0]
     )
     row_layout: gl.constexpr = gl.SliceLayout(1, out_layout)
     col_layout: gl.constexpr = gl.SliceLayout(0, out_layout)
@@ -123,8 +128,16 @@ def _owned_rows_logits_kernel(
         table_row = request * group_size + group_size - 1
     ends = gl.where(row_valid, gl.minimum(gl.maximum(ends, 0), width), 0)
     span_end = gl.max(ends, axis=0)
-    run = tl.cdiv(tl.cdiv(span_end, BLOCK_N), gl.num_programs(1)) * BLOCK_N
-    candidate_start = gl.minimum(split * run, span_end)
+    if WORKSPACE:
+        begins = gl.load(starts + rows, mask=row_valid, other=0)
+        begins = gl.where(row_valid, gl.minimum(gl.maximum(begins, 0), ends), width)
+        span_start = gl.min(begins, axis=0)
+        span_start = gl.minimum(span_start, span_end)
+    else:
+        begins = gl.zeros_like(ends)
+        span_start = 0
+    run = tl.cdiv(tl.cdiv(span_end - span_start, BLOCK_N), gl.num_programs(1)) * BLOCK_N
+    candidate_start = gl.minimum(span_start + split * run, span_end)
     candidate_end = gl.minimum(candidate_start + run, span_end)
     if candidate_start == candidate_end:
         return
@@ -173,15 +186,23 @@ def _owned_rows_logits_kernel(
     for tile_start in range(candidate_start, candidate_end, BLOCK_N):
         key_positions = tile_start + key_columns
         key_valid = key_positions < candidate_end
-        key_pages = gl.amd.cdna5.buffer_load(
-            pages,
-            table_row * pages_stride + key_positions // PAGE_SIZE,
-            mask=key_valid,
-            other=0,
-        )
-        key_offsets = (
-            key_pages * PAGE_STRIDE_BYTES + (key_positions % PAGE_SIZE) * HEAD_DIM
-        )
+        if WORKSPACE:
+            key_slots = gl.amd.cdna5.buffer_load(
+                pages, key_positions, mask=key_valid, other=0
+            ).to(gl.int32)
+            key_offsets = (key_slots // PAGE_SIZE) * PAGE_STRIDE_BYTES + (
+                key_slots % PAGE_SIZE
+            ) * HEAD_DIM
+        else:
+            key_pages = gl.amd.cdna5.buffer_load(
+                pages,
+                table_row * pages_stride + key_positions // PAGE_SIZE,
+                mask=key_valid,
+                other=0,
+            )
+            key_offsets = (
+                key_pages * PAGE_STRIDE_BYTES + (key_positions % PAGE_SIZE) * HEAD_DIM
+            )
         key = gl.amd.cdna5.buffer_load(
             index_k_fp8,
             key_offsets[None, :] + key_dims,
@@ -203,17 +224,25 @@ def _owned_rows_logits_kernel(
 
         positions = tile_start + columns
         valid = positions < candidate_end
-        scale_pages = gl.amd.cdna5.buffer_load(
-            pages,
-            table_row * pages_stride + positions // PAGE_SIZE,
-            mask=valid,
-            other=0,
-        )
+        if WORKSPACE:
+            scale_slots = gl.amd.cdna5.buffer_load(
+                pages, positions, mask=valid, other=0
+            ).to(gl.int32)
+            scale_pages = scale_slots // PAGE_SIZE
+            scale_rows = scale_slots % PAGE_SIZE
+        else:
+            scale_pages = gl.amd.cdna5.buffer_load(
+                pages,
+                table_row * pages_stride + positions // PAGE_SIZE,
+                mask=valid,
+                other=0,
+            )
+            scale_rows = positions % PAGE_SIZE
         key_scales = gl.amd.cdna5.buffer_load(
             index_k_scale,
             scale_pages * (PAGE_STRIDE_BYTES // 4)
             + (PAGE_SIZE * HEAD_DIM) // 4
-            + positions % PAGE_SIZE,
+            + scale_rows,
             mask=valid,
             other=0.0,
         )
@@ -224,7 +253,9 @@ def _owned_rows_logits_kernel(
             scores,
             logits,
             row_offsets[:, None] + positions[None, :],
-            mask=row_valid[:, None] & (positions[None, :] < ends[:, None]),
+            mask=row_valid[:, None]
+            & (positions[None, :] >= begins[:, None])
+            & (positions[None, :] < ends[:, None]),
         )
 
 
@@ -298,6 +329,7 @@ def _launch_rows_logits(
         index_k_cache.view(torch.float32),
         weights,
         lengths,
+        lengths,
         pages,
         logits,
         rows,
@@ -319,6 +351,7 @@ def _launch_rows_logits(
         BLOCK_N=_BLOCK_N,
         NUM_WARPS=num_warps,
         SEQ_LENS=seq_lens,
+        WORKSPACE=False,
         num_warps=num_warps,
     )
     return logits
@@ -393,3 +426,113 @@ def launch_gluon_dsa_decode_rows_logits_gfx1250(
         group_size=q_len_per_req,
         seq_lens=True,
     )
+
+
+# Prefill tile: sixteen rows over four warps (four rows' heads per warp) and
+# 64-key tiles beat wider tiles, which spill, on MI455X.
+_PREFILL_ROWS = 16
+_PREFILL_WARPS = 4
+_PREFILL_BLOCK_N = 64
+_PREFILL_PROGRAMS_PER_CU = 8
+
+
+def prefill_rows_logits_supported(
+    q: torch.Tensor,
+    q_scales: torch.Tensor | None,
+    weights: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    kv_workspace_slots: torch.Tensor,
+    *,
+    page_size: int,
+    logits_rows: int,
+) -> bool:
+    """Whether :func:`launch_gluon_dsa_prefill_rows_logits_gfx1250` scores
+    ``logits_rows``-row chunks of these prefill rows: FP8 queries of 32 heads
+    over a packed FP8 plane, every offset (and every slot) within int32."""
+    if q.dtype != torch.float8_e4m3fn or q_scales is None:
+        return False
+    if q.dim() != 3 or q.shape[1:] != (_HEADS, _HEAD_DIM) or q.stride(-1) != 1:
+        return False
+    if page_size != _PAGE_SIZE or index_k_cache.dim() != 2:
+        return False
+    if index_k_cache.shape[1] != _ROW_BYTES or not index_k_cache.is_contiguous():
+        return False
+    return all(
+        nbytes < 2**31
+        for nbytes in (
+            index_k_cache.nbytes,
+            q.nbytes,
+            weights.nbytes,
+            q_scales.nbytes,
+            logits_rows * kv_workspace_slots.numel() * 4,
+        )
+    )
+
+
+def launch_gluon_dsa_prefill_rows_logits_gfx1250(
+    q: torch.Tensor,
+    q_scales: torch.Tensor,
+    weights: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    kv_workspace_slots: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    *,
+    page_size: int,
+    softmax_scale: float,
+) -> torch.Tensor:
+    """Score prefill rows over workspace rows, ``_PREFILL_ROWS`` consecutive rows per
+    program sharing every key tile of the union of their ``[row_starts,
+    row_ends)`` ranges; ``kv_workspace_slots`` maps workspace rows to cache
+    slots.
+
+    Returns ``[rows, workspace rows]`` FP32 logits of which only each row's
+    range is written, NaN and infinite scores as -inf;
+    :func:`prefill_rows_logits_supported` must hold.
+    """
+    rows = q.shape[0]
+    width = kv_workspace_slots.numel()
+    logits = torch.empty((rows, width), dtype=torch.float32, device=q.device)
+    if rows == 0 or width == 0:
+        return logits
+    groups = triton.cdiv(rows, _PREFILL_ROWS)
+    device_index = q.device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    programs = _PREFILL_PROGRAMS_PER_CU * _device_compute_units(device_index)
+    splits = max(
+        1, min(triton.cdiv(programs, groups), triton.cdiv(width, _PREFILL_BLOCK_N))
+    )
+    _owned_rows_logits_kernel[(groups, splits)](
+        q,
+        q_scales,
+        index_k_cache.view(torch.float8_e4m3fn),
+        index_k_cache.view(torch.float32),
+        weights,
+        row_starts,
+        row_ends,
+        kv_workspace_slots,
+        logits,
+        rows,
+        width,
+        _PREFILL_ROWS,
+        q.stride(0),
+        q.stride(1),
+        weights.stride(0),
+        weights.stride(1),
+        q_scales.stride(0),
+        q_scales.stride(1),
+        0,
+        logits.stride(0),
+        float(softmax_scale),
+        PAGE_SIZE=page_size,
+        PAGE_STRIDE_BYTES=page_size * _ROW_BYTES,
+        HEAD_DIM=_HEAD_DIM,
+        ROWS=_PREFILL_ROWS,
+        BLOCK_N=_PREFILL_BLOCK_N,
+        NUM_WARPS=_PREFILL_WARPS,
+        SEQ_LENS=False,
+        WORKSPACE=True,
+        num_warps=_PREFILL_WARPS,
+    )
+    return logits

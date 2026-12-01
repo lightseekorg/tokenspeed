@@ -315,6 +315,8 @@ def test_standard_cache_decode_matches_weighted_relu_oracle(case: _DecodeCase) -
     (
         (32, torch.bfloat16, torch.float32),
         (64, torch.float8_e4m3fn, torch.bfloat16),
+        (32, torch.float8_e4m3fn, torch.float32),
+        (32, torch.float8_e4m3fn, torch.bfloat16),
     ),
 )
 def test_standard_cache_prefill_uses_workspace_rows_not_global_slots(
@@ -974,3 +976,81 @@ def test_standard_prefill_column_splits_follow_rows_without_recompiling() -> Non
         ends[checked],
     )
     _assert_topk(actual[checked], lens[checked], expected, expected_lens)
+
+
+@pytest.mark.skipif(not is_cdna5(), reason="GFX1250 grouped prefill scorer")
+@pytest.mark.parametrize("rows", (1, 37, 160))
+def test_standard_prefill_grouped_rows_match_oracle_on_ragged_ranges(
+    rows: int,
+) -> None:
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_rows_logits import (
+        prefill_rows_logits_supported,
+    )
+
+    generator = _generator(1400 + rows)
+    num_slots, width = 48 * _PAGE_SIZE, 2600
+    keys = (
+        torch.randn((num_slots, _HEAD_DIM), device=_DEVICE, generator=generator) * 0.15
+    )
+    cache, key_reference, _, _ = _pack_standard_cache(keys)
+    slots = torch.randperm(num_slots, device=_DEVICE, generator=generator)[:width]
+    ends = torch.randint(
+        1, width + 1, (rows,), device=_DEVICE, generator=generator
+    ).int()
+    starts = (
+        torch.rand((rows,), device=_DEVICE, generator=generator) * ends * 0.6
+    ).int()
+    starts[0] = ends[0]
+    query, q_scales, query_reference = _prepared_query(
+        rows, 32, torch.float8_e4m3fn, generator
+    )
+    weights = _noncompact_weights(rows, 32, torch.float32, generator)
+    assert prefill_rows_logits_supported(
+        query,
+        q_scales,
+        weights,
+        cache,
+        slots,
+        page_size=_PAGE_SIZE,
+        logits_rows=rows,
+    )
+
+    actual, actual_lens = _prefill_topk(
+        query,
+        weights,
+        slots,
+        starts,
+        ends,
+        topk=_TOPK,
+        softmax_scale=_SOFTMAX_SCALE,
+        index_k_cache=cache,
+        page_size=_PAGE_SIZE,
+        q_scales=q_scales,
+    )
+    _, expected_lens, candidates = torch_dsa_workspace_index_topk(
+        query_reference,
+        weights,
+        key_reference,
+        slots,
+        starts,
+        ends,
+        topk=_TOPK,
+        softmax_scale=_SOFTMAX_SCALE,
+    )
+    torch.testing.assert_close(actual_lens.cpu(), expected_lens.cpu())
+    # Scores this close to the k-th may swap across it.
+    for row, (ids, scores) in enumerate(candidates):
+        count = int(expected_lens[row])
+        assert (actual[row, count:] == -1).all()
+        if count == 0:
+            continue
+        selected = actual[row, :count].long()
+        assert selected.unique().numel() == count
+        assert ((selected >= ids[0]) & (selected <= ids[-1])).all()
+        chosen = torch.zeros_like(scores, dtype=torch.bool)
+        chosen[selected - ids[0]] = True
+        tolerance = 1.0e-4 * scores.abs().max()
+        if count < scores.numel():
+            kth = scores.sort(descending=True).values[count - 1]
+            assert scores[chosen].min() >= kth - tolerance
+            assert scores[~chosen].max() <= kth + tolerance
