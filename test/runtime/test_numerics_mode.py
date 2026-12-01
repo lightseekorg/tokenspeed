@@ -179,6 +179,21 @@ class TestNumericsMode:
         assert not (args.enable_allreduce_fusion)
         assert (args.comm_fusion_max_num_tokens) == (-1)
 
+    def test_dense_fp8_prefill_is_refused_under_a_bitwise_envelope(self):
+        assert ServerArgs(model="x").dense_fp8_prefill == "none"
+        value = "attn-and-pooling"
+        assert ServerArgs(model="x", dense_fp8_prefill=value).dense_fp8_prefill == (
+            value
+        )
+        with pytest.raises(ValueError, match="--dense-fp8-prefill.*rl-bitwise"):
+            ServerArgs(model="x", numerics="rl-bitwise", dense_fp8_prefill=value)
+        with pytest.raises(ValueError, match="--dense-fp8-prefill"):
+            ServerArgs(model="x", dense_fp8_prefill="qkvg")
+        with pytest.raises(ValueError, match="batch-invariant-collectives"):
+            ServerArgs(
+                model="x", batch_invariant_collectives=True, dense_fp8_prefill=value
+            )
+
     def test_dense_fp8_small_m_is_refused_under_a_bitwise_envelope(self):
         assert ServerArgs(model="x").dense_fp8_small_m == "none"
         assert ServerArgs(model="x", dense_fp8_small_m="qkv").dense_fp8_small_m == (
