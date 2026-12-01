@@ -147,3 +147,4 @@ opt-in in the same release, otherwise its online updates are refused. On Ascend
 NPU, peer weights additionally support eager `decode` and aggregated (`null`)
 roles (`--enforce-eager`). All owners must remain available for the instance
 lifetime; deployment must terminate the instance on worker failure. Independent
+forwarding does not provide owner replacement or recovery after an owner fails.
