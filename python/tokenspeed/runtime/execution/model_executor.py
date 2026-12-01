@@ -147,7 +147,7 @@ from tokenspeed.runtime.sampling.sampling_batch_info import (
     SamplingBatchInfo,
     request_vocab_mask,
 )
-from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch
+from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch, accepted_path_rows
 from tokenspeed.runtime.sampling.utils import top_token_logprobs
 from tokenspeed.runtime.utils import get_colorful_logger, is_pin_memory_available
 from tokenspeed.runtime.utils.common import maybe_inference_mode
@@ -458,6 +458,9 @@ class ModelExecutorConfig:
     # ``[rows, vocab]`` logits; log-softmax is row-local so the value never
     # changes a result.
     input_logprob_chunk_tokens: int
+    # --full-vocab-top-k width and the explicitly selected normalizer solution.
+    full_vocab_top_k: int
+    full_vocab_top_k_solution: str | None
     # Draft-prob rejection sampling: the drafter records its per-step
     # proposal distributions in RuntimeStates.draft_probs and verify accepts
     # with coin * q(x) < p(x) (see --enable-speculative-sampling). Selects
@@ -519,6 +522,7 @@ class ModelExecutorConfig:
     prefill_graph_max_tokens: int = 0
     # Explicit bucket list overriding the ladder (see get_prefill_token_buckets).
     prefill_graph_capture_sizes: list[int] | None = None
+    prefill_graph_decoder_capture_token_sizes: list[int] | None = None
     # The scheduler may give extend rows in-forward State checkpoints
     # (--enable-state-checkpoint-in-forward).
     state_checkpoint_in_forward: bool = False
@@ -558,6 +562,11 @@ class ModelExecutorConfig:
         # the backend classes (cuda_graph_support) and resolved in
         # ModelExecutor.__init__ once the backend instances exist.
         disable_prefill_graph = bool(server_args.disable_prefill_graph)
+        decoder_sizes = server_args.prefill_graph_decoder_capture_token_sizes
+        if decoder_sizes and narrowing_prefill_model(model) is None:
+            raise ValueError(
+                "--prefill-graph-decoder-capture-token-sizes requires a narrowing prefill model"
+            )
 
         return ModelExecutorConfig(
             max_req_pool_size=max_req_pool_size,
@@ -585,10 +594,13 @@ class ModelExecutorConfig:
             disable_prefill_graph=disable_prefill_graph,
             prefill_graph_max_tokens=_resolve_prefill_graph_max_tokens(server_args),
             prefill_graph_capture_sizes=server_args.prefill_graph_capture_sizes,
+            prefill_graph_decoder_capture_token_sizes=decoder_sizes,
             prefill_graph_capture_batch_sizes=server_args.prefill_graph_capture_batch_sizes,
             state_checkpoint_in_forward=server_args.writes_state_checkpoints_in_forward,
             model_is_mrope=model_is_mrope,
             prefill_only=server_args.disaggregation_mode == "prefill",
+            full_vocab_top_k=server_args.full_vocab_top_k,
+            full_vocab_top_k_solution=server_args.full_vocab_top_k_solution,
             input_logprob_chunk_tokens=server_args.input_logprob_chunk_tokens,
             decode_only_attention=server_args.disaggregation_mode == "decode",
             query_shard_size=server_args.mapping.attn.qcp_size,
@@ -651,6 +663,21 @@ class ModelExecutor:
         register_hc_workspace_region(self.memory_saver_adapter)
         self.model_runner = model_runner
         self.sampling_backend = sampling_backend
+        from tokenspeed_kernel.ops.sampling import FullVocabTopK
+
+        from tokenspeed.runtime.configs.numerics import BLOCKWISE_LOGPROB_ORDERS
+
+        self.full_vocab_topk: FullVocabTopK | None = None
+        if config.full_vocab_top_k:
+            vocab_block, form = BLOCKWISE_LOGPROB_ORDERS[
+                sampling_backend.config.logprob_order
+            ]
+            self.full_vocab_topk = FullVocabTopK(
+                k=config.full_vocab_top_k,
+                vocab_block=vocab_block,
+                form=form,
+                solution=config.full_vocab_top_k_solution,
+            )
         self.attn_backend = attn_backend
         self.token_to_kv_pool = token_to_kv_pool
         # Every pool runs on the shared cache arena and publishes a runtime
@@ -788,6 +815,7 @@ class ModelExecutor:
             self.drafter = None
         if (
             self._pp_is_last_stage
+            and self.full_vocab_topk is None
             and self.sampling_backend.reads_only_argmax()
             and config.grammar_backend == "none"
         ):
@@ -797,6 +825,7 @@ class ModelExecutor:
         shard_top_k = self.sampling_backend.vocab_shard_top_k()
         self._samples_from_vocab_shard: bool = (
             self._pp_is_last_stage
+            and self.full_vocab_topk is None
             and shard_top_k is not None
             and self.model_runner.model.logits_processor.keep_sampled_logits_vocab_sharded(
                 self.model_runner.model.lm_head,
@@ -878,6 +907,8 @@ class ModelExecutor:
             prepare_logits_communication(self.model_runner.model)
             if self._draft_model_runner is not None:
                 prepare_logits_communication(self._draft_model_runner.model)
+            if self.drafter is not None:
+                self.drafter.prepare_communication()
         self._build_graph_owners()
 
         # Encoder graphs are installed before KV-cache sizing and retained by
@@ -1094,6 +1125,22 @@ class ModelExecutor:
                 and (rows := runner.model.moe_source_rows) is not None
             ),
         )
+        # Breakable prefill (extend) CUDA graphs, the extend-mode analogue of
+        # the decode wrapper above; borrows the decode capture stream so all
+        # graphs share one mempool-reuse domain. Built before the eager warmup
+        # below: warmup runs _forward_step, which selects prefill buckets
+        # through this owner on every target forward.
+        self.prefill_graph = PrefillGraph(
+            model_runner=self.model_runner,
+            attn_backend=self.attn_backend,
+            token_to_kv_pool=self.token_to_kv_pool,
+            input_buffers=self.input_buffers,
+            config=self.config,
+            memory_saver_adapter=self.memory_saver_adapter,
+            drafter=self.drafter,
+            graph_supported=self._graph_support.prefill_graph,
+        )
+
         # Eager warmup can be DP-asymmetric; prewarm RSAG under uniform dummy inputs.
         # The prefill role never decodes: a DECODE-shaped dummy would need the
         # verify scratch it does not allocate, and its ranks initialize lazy
@@ -1111,20 +1158,6 @@ class ModelExecutor:
         # ingress refuses such requests instead of the data plane finding out.
         self.supports_prompt_logprobs: bool = (
             narrowing_prefill_model(self.model_runner.model) is None
-        )
-
-        # Breakable prefill (extend) CUDA graphs, the extend-mode analogue of
-        # the decode wrapper above; borrows the decode capture stream so all
-        # graphs share one mempool-reuse domain.
-        self.prefill_graph = PrefillGraph(
-            model_runner=self.model_runner,
-            attn_backend=self.attn_backend,
-            token_to_kv_pool=self.token_to_kv_pool,
-            input_buffers=self.input_buffers,
-            config=self.config,
-            memory_saver_adapter=self.memory_saver_adapter,
-            drafter=self.drafter,
-            graph_supported=self._graph_support.prefill_graph,
         )
 
     def capture_graphs(
@@ -1673,11 +1706,10 @@ class ModelExecutor:
         # Prefill-graph replay when captured for this forward (the decode graph
         # replays one level up: it captures the whole _forward_step).
         mode = ctx.forward_mode
-        if (
-            mode is not None
-            and (mode.is_extend() or mode.is_mixed())
-            and self.prefill_graph.can_run(ctx, self._active_multimodal_context)
-        ):
+        buckets = self.prefill_graph.select_buckets(
+            ctx, self._active_multimodal_context
+        )
+        if buckets is not None:
             if ctx.query_shard is not None:
                 raise RuntimeError(
                     "a sharded extend cannot replay a prefill graph; query context "
@@ -1687,7 +1719,8 @@ class ModelExecutor:
                 ctx,
                 input_ids,
                 self._active_multimodal_context,
-                request_token_history=model_kwargs.get("request_token_history"),
+                buckets=buckets,
+                model_kwargs=model_kwargs,
             )
         if (
             mode is not None
@@ -1833,6 +1866,31 @@ class ModelExecutor:
         token limit before anything reads it (the state commit, the accepted
         frontier, the drafter, the reported tokens)."""
         drafter = self.drafter
+        full_scores = None
+        if self.full_vocab_topk is not None:
+            if (
+                logits_output.vocab_shard is not None
+                or logits_output.logits_layout_plan is not None
+            ):
+                raise ValueError(
+                    "full-vocabulary top-k requires gathered target logits"
+                )
+            if (
+                logits_output.next_token_logits.shape[0]
+                != ctx.output_layout.num_output_tokens
+            ):
+                raise ValueError(
+                    "full-vocabulary logits must match the forward output layout"
+                )
+            full_scores = self.full_vocab_topk.begin(
+                logits_output.next_token_logits,
+                defer_head=(
+                    ctx.output_layout.num_decodes > 0
+                    and ctx.output_layout.decode_width > 1
+                ),
+            )
+            if sampling_info.vocab_mask is None:
+                logits_output.logprob_scores = full_scores
         output_tokens, accept_lengths = sample_with_diagnostics(
             logits_output,
             sampling_info,
@@ -1865,6 +1923,28 @@ class ModelExecutor:
             decode_width=ctx.output_layout.decode_width,
             padding_index=ib.state_write_padding_pool_index,
         )
+        if full_scores is not None:
+            prediction_rows = None
+            if self.tree_spec is not None and ctx.num_extends == 0:
+                prediction_rows = accepted_path_rows(
+                    self.sampling_backend.accepted_path(
+                        ctx.bs, self.tree_spec.num_nodes
+                    )
+                )
+            full_scores = full_scores.complete_accepted(
+                accept_lengths,
+                ib.state_write_req_pool_indices_buf[: ctx.bs],
+                num_prefill_outputs=ctx.output_layout.num_prefill_outputs,
+                num_extends=ctx.num_extends,
+                decode_width=ctx.output_layout.decode_width,
+                padding_index=ib.state_write_padding_pool_index,
+                prediction_rows=prediction_rows,
+            )
+            packed, sampled = full_scores.pack(
+                output_tokens, prediction_rows=prediction_rows
+            )
+            logits_output.full_vocab_topk = packed
+            logits_output.full_vocab_logprobs = sampled
         return output_tokens, accept_lengths
 
     def _sample_and_verify(
@@ -1945,6 +2025,11 @@ class ModelExecutor:
                 next_token_logits=None if logits is None else logits[prefill],
                 next_token_ids=None if token_ids is None else token_ids[prefill],
                 vocab_shard=None if shard is None else shard.rows(prefill),
+                logprob_scores=(
+                    None
+                    if logits_output.logprob_scores is None
+                    else logits_output.logprob_scores.rows(prefill)
+                ),
             )
             tokens, lengths = self.sampling_backend.sample(
                 prefill_out,
@@ -1981,6 +2066,11 @@ class ModelExecutor:
                     None if token_ids is None else token_ids[decode_outputs]
                 ),
                 vocab_shard=None if shard is None else shard.rows(decode_outputs),
+                logprob_scores=(
+                    None
+                    if logits_output.logprob_scores is None
+                    else logits_output.logprob_scores.rows(decode_outputs)
+                ),
             )
             tokens, lengths = self.sampling_backend.verify(
                 decode_out,
@@ -2437,16 +2527,45 @@ class ModelExecutor:
                     )
                 return
 
-            # Run model forward with IDLE mode — skips attention but still
-            # participates in MLP NCCL collectives (dense all-gather, MoE).
             ctx.forward_mode = ForwardMode.IDLE
-            empty = torch.zeros(0, dtype=torch.int32, device=self.device)
-            self.model_runner.forward(
-                ctx,
-                input_ids=empty,
-                positions=empty,
-                **self._model_input_kwargs(0, 0, slice(0, 0)),
+            buckets = (
+                None
+                if ctx.all_decode_or_idle
+                else self.prefill_graph.select_buckets(ctx)
             )
+            empty = torch.empty(0, dtype=torch.int32, device=self.device)
+            kwargs = self._model_input_kwargs(0, 0, slice(0, 0))
+            if buckets is not None:
+                ib = self.input_buffers
+                # Use this round's empty view at attention breaks. Reusing the
+                # previous batch's metadata could read or overwrite its cache.
+                encoder, _ = buckets
+                ib.fill_dummy_decode_buffers(batch_size=0, total_tokens=encoder or 0)
+                self.attn_backend.refresh_decode_metadata(
+                    0,
+                    0,
+                    ib.req_pool_indices_buf[:0],
+                    ib.seq_lens_buf[:0],
+                    forward_mode=ForwardMode.IDLE,
+                    block_tables=self.forward_step.placeholder_block_tables(0),
+                    for_graph_replay=True,
+                )
+                # Eager breaks write the handoff tensors allocated at capture.
+                # Match the active target's inference mode on the idle entry.
+                with maybe_inference_mode():
+                    self.prefill_graph.replay(
+                        ctx,
+                        empty,
+                        buckets=buckets,
+                        model_kwargs=kwargs,
+                    )
+            else:
+                self.model_runner.forward(
+                    ctx,
+                    input_ids=empty,
+                    positions=empty,
+                    **kwargs,
+                )
 
             # If a drafter is active, its model also has MoE layers that issue
             # NCCL collectives. Idle ranks must match those collectives: the
@@ -3204,6 +3323,8 @@ class ModelExecutor:
             input_top_logprobs_idx=forward_logprobs.input_top_logprobs_idx,
             output_top_logprobs_val=forward_logprobs.output_top_logprobs_val,
             output_top_logprobs_idx=forward_logprobs.output_top_logprobs_idx,
+            full_vocab_topk=forward_logprobs.full_vocab_topk,
+            full_vocab_logprobs=forward_logprobs.full_vocab_logprobs,
             output_token_cumulative_probs=output_cumulative_probs,
         )
 

@@ -658,7 +658,8 @@ constexpr int kSortingAlgorithmThreshold = 6 * kNumBins;
 
 } // namespace
 
-void invokeIndexerTopKPrefill(float const* logits, int const* rowStarts, int const* rowEnds, int* indices,
+template <typename InputT>
+void invokeIndexerTopKPrefill(InputT const* logits, int const* rowStarts, int const* rowEnds, int* indices,
     int const numRows, int const numColumns, int const stride0, int const stride1, int const topK,
     cudaStream_t const stream)
 {
@@ -705,7 +706,8 @@ void indexer_topk_prefill(
     CHECK_CONTIGUOUS(row_starts);
     CHECK_CONTIGUOUS(row_ends);
     // The Torch op enforces these dtypes through data_ptr<T>().
-    TVM_FFI_ICHECK(logits.dtype() == dl_float32) << "logits must be float32";
+    TVM_FFI_ICHECK(logits.dtype() == dl_float32 || logits.dtype() == dl_bfloat16)
+        << "logits must be float32 or bfloat16";
     TVM_FFI_ICHECK(row_starts.dtype() == dl_int32) << "row_starts must be int32";
     TVM_FFI_ICHECK(row_ends.dtype() == dl_int32) << "row_ends must be int32";
     TVM_FFI_ICHECK(indices.dtype() == dl_int32) << "indices must be int32";
@@ -723,10 +725,20 @@ void indexer_topk_prefill(
     }
 
     cudaStream_t stream = get_stream(logits.device());
-    tokenspeed::indexer_topk::invokeIndexerTopKPrefill(static_cast<float const*>(logits.data_ptr()),
-        static_cast<int32_t const*>(row_starts.data_ptr()), static_cast<int32_t const*>(row_ends.data_ptr()),
-        static_cast<int32_t*>(indices.data_ptr()), num_rows, num_columns, logits_stride_0, logits_stride_1,
-        static_cast<int32_t>(index_topk), stream);
+    auto launch = [&](auto const* values) {
+        tokenspeed::indexer_topk::invokeIndexerTopKPrefill(values,
+            static_cast<int32_t const*>(row_starts.data_ptr()), static_cast<int32_t const*>(row_ends.data_ptr()),
+            static_cast<int32_t*>(indices.data_ptr()), num_rows, num_columns, logits_stride_0, logits_stride_1,
+            static_cast<int32_t>(index_topk), stream);
+    };
+    if (logits.dtype() == dl_float32)
+    {
+        launch(static_cast<float const*>(logits.data_ptr()));
+    }
+    else
+    {
+        launch(static_cast<__nv_bfloat16 const*>(logits.data_ptr()));
+    }
     cudaError_t const status = cudaGetLastError();
     TVM_FFI_ICHECK(status == cudaSuccess) << "indexer_topk_prefill failed: " << cudaGetErrorString(status);
 }

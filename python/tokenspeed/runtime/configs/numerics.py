@@ -174,17 +174,15 @@ def launch_rl_numerics(server_args: ServerArgs) -> RLNumericsPolicy:
             the checkpoint metadata used to select its registered profile.
 
     Returns:
-        The selected model policy after completing any deferred registration.
+        The selected model policy from the complete registration metadata.
         With no registered policy factories this returns STANDARD_RL_NUMERICS
         without checkpoint IO. Otherwise it loads
         checkpoint configuration and follows model-loader architecture order;
         a checkpoint with no registered profile also selects the standard policy.
     """
-    from tokenspeed.runtime.plugins import finish_headless_plugins
+    from tokenspeed.runtime.plugins import ensure_loaded
 
-    # Full registration may introduce policies or replace CLI registrations.
-    # Resolve against that final registry, including when CLI registered none.
-    finish_headless_plugins()
+    ensure_loaded()
     if not _MODEL_RL_POLICIES:
         return STANDARD_RL_NUMERICS
 

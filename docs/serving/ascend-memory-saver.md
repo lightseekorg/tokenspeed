@@ -153,8 +153,7 @@ checkpoint and a model loading contract that can verify complete replacement.
 For Qwen3, the disk loader ignores stored rotary frequencies and a head on a
 rank that does not own it. Every required local tensor must still arrive once.
 File selection and loading follow the existing checkpoint loader; Memory Saver
-does not introduce another format allowlist. The existing InstantTensor reader
-requires CUDA/NCCL and is unavailable on NPU. Do not modify files during reload.
+does not introduce another format allowlist. Do not modify files during reload.
 
 With `cpu_backup`, omit the update when keeping the original weights, or supply
 a partial disk checkpoint or SDK update to replace selected weights. All target weight

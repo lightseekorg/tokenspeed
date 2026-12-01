@@ -3268,7 +3268,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         match self.controls.handle(request, refusal) {
             Effect::DemoteSessions(ids, ended) => {
                 let changed = self.scheduler.demote_sessions(&ids, ended);
-                self.controls.reply(ControlOutput::DemoteSessions(
+                // All mirrored schedulers must apply the metadata mutation before
+                // its owner replies; device retirement remains a separate fence.
+                self.replica_min(vec![1])?;
+                self.frontend.reply(ControlOutput::DemoteSessions(
                     ts_wire::control::DemoteSessionsReqOutput {
                         rid: None,
                         http_worker_ipc: None,
@@ -3279,7 +3282,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             Effect::DemoteCacheGroups(ids, ended) => {
                 let changed = self.scheduler.demote_cache_groups(&ids, ended);
-                self.controls.reply(ControlOutput::DemoteCacheGroups(
+                self.replica_min(vec![1])?;
+                self.frontend.reply(ControlOutput::DemoteCacheGroups(
                     ts_wire::control::DemoteCacheGroupsReqOutput {
                         rid: None,
                         http_worker_ipc: None,
@@ -3811,6 +3815,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             done.bootstrap_token,
                             done.cached_tokens,
                             done.bootstrap_logprob,
+                            done.bootstrap_topk_row,
                             done.kv_ready_at,
                         );
                     }
@@ -3894,6 +3899,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             rid,
                             state.cached_tokens,
                             state.output_logprobs.first().copied(),
+                            (!state.output_full_vocab_topk.is_empty())
+                                .then_some(state.output_full_vocab_topk.as_slice()),
                         );
                     }
                 }

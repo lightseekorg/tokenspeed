@@ -175,6 +175,11 @@ class BaseDrafter:
         inside ``kernel_warmup``. The default has none.
         """
 
+    def prepare_communication(self) -> None:
+        """Resolve communication state on every sampling rank, after the heads
+        and sampling configuration are wired and before any forward. The
+        default has none."""
+
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
         """Take the verifier's per-request sampling pools for sampled drafting.
 

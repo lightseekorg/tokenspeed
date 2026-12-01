@@ -120,6 +120,7 @@ def _backend():
         index_head_dim=128,
         index_n_heads=16,
         index_k_format="bf16",
+        indexer_logits_dtype=torch.float32,
     )
     config = AttnConfig(
         device="cuda",
@@ -211,3 +212,18 @@ def test_unplanned_leaf_takes_the_kvp_prefill_query_layout(registry, monkeypatch
     backend = _backend()
     assert backend.prefill_kernel_plan is None
     assert backend.kvp_prefill_query_layout is True
+
+
+@pytest.mark.parametrize("degree", [1, 4])
+@pytest.mark.parametrize("overflow", [False, True])
+def test_dsa_read_range_checks_virtual_selected_slots(registry, degree, overflow):
+    from test.runtime.cache_pool_test_utils import make_mla_pool_at_read_limit
+
+    _register(registry, True, graph=False)
+    backend = _backend()
+    pool = make_mla_pool_at_read_limit(degree, overflow=overflow)
+    if overflow:
+        with pytest.raises(ValueError, match="DSA selected read slots"):
+            backend.validate_cache_group_read_range(pool, "history")
+    else:
+        backend.validate_cache_group_read_range(pool, "history")

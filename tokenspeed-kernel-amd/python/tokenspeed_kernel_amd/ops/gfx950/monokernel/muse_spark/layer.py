@@ -897,8 +897,8 @@ def launch_gluon_muse_spark_layer_gfx950(
             rows with ``whole_rows``, else ``[rows, 1024]`` owned columns.
         a, a_out: BF16 ``[rows, 8192]`` attention input of this layer and of
             the next one (normed with the next layer's input gain).
-        seq_len, slot: int32 ``[rows]``: each row's length including its
-            token, and the KV cache slot of the token.
+        seq_len: int32 ``[rows]``: each row's length including its token.
+        slot: int32 or int64 ``[rows]``: the token's KV cache slot.
         page_table: int32 ``[requests, pages]`` (or ``[pages]`` for one
             request): each request's page table (64 tokens a page, indexed
             by absolute position).
@@ -972,9 +972,10 @@ def launch_gluon_muse_spark_layer_gfx950(
         raise ValueError(
             f"a: contiguous BF16 [rows, {hidden}] that does not alias a_out"
         )
-    for name, t in (("seq_len", seq_len), ("slot", slot)):
-        if t.dtype != torch.int32 or t.numel() != rows:
-            raise ValueError(f"{name}: int32 [{rows}], one per row")
+    if seq_len.dtype != torch.int32 or seq_len.numel() != rows:
+        raise ValueError(f"seq_len: int32 [{rows}], one per row")
+    if slot.dtype not in (torch.int32, torch.int64) or slot.numel() != rows:
+        raise ValueError(f"slot: int32 or int64 [{rows}], one per row")
     # FP8 caches hold unit-scale e4m3 values (the kernel applies no scale).
     if k_cache.dtype not in KV_DTYPES or v_cache.dtype != k_cache.dtype:
         raise ValueError("k_cache, v_cache: both BF16, or both FP8 e4m3 at unit scale")

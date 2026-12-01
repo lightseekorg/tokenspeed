@@ -219,6 +219,7 @@ class DSAConfig(MLAConfig):
     index_n_heads: int
     # Storage of the index-key plane, one of INDEX_K_FORMATS.
     index_k_format: str
+    indexer_logits_dtype: torch.dtype
     index_kpool: int | None = None
     # The DSA leaf admits breakable prefill graphs (dsa_padded_prefill_replay).
     padded_prefill_replay: bool = False
@@ -242,6 +243,9 @@ class DSAConfig(MLAConfig):
             # keeps the FP8-with-scale rows every in-tree scoring leaf reads; a
             # plugin that scores the checkpoint's bf16 keys names "bf16".
             index_k_format=model_config.index_k_format,
+            indexer_logits_dtype={"float32": torch.float32, "bfloat16": torch.bfloat16}[
+                server_args.indexer_logits_dtype
+            ],
             index_kpool=getattr(model_config, "index_kpool", None),
             padded_prefill_replay=dsa_padded_prefill_replay(
                 server_args, model_config, is_draft
