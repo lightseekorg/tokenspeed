@@ -77,8 +77,9 @@ def _project(hidden, views, override):
 
 # 7 leaves a partial row tile in the small-batch kernel; 16 and 17 straddle
 # the change to the whole-reduction kernel; 33 leaves a partial row tile past
-# its row-tile change; 64 is the top of the registered range.
-@pytest.mark.parametrize("tokens", [1, 7, 16, 17, 32, 33, 64])
+# its row-tile change; 64 and 65 straddle the change to 64-column tiles, and
+# 288 and 511 leave partial row tiles below the large-M kernel's 512.
+@pytest.mark.parametrize("tokens", [1, 7, 16, 17, 32, 33, 64, 65, 288, 511])
 def test_decode_matches_reference(tokens: int) -> None:
     _packed, views = _weights()
     hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
@@ -92,17 +93,17 @@ def test_decode_batch_sizes_share_binaries() -> None:
     """Only the row-tile bucket specializes the decode kernels. Warm each
     bucket and integer class once; every other batch size reuses them."""
     _packed, views = _weights()
-    hidden = torch.randn(64, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    hidden = torch.randn(288, HIDDEN, dtype=torch.bfloat16, device="cuda")
 
     def run(tokens):
         return _project(hidden[:tokens], views, "gluon_latent_input_decode_gfx1250")
 
-    for tokens in (1, 2, 16, 17, 32, 33, 48):
+    for tokens in (1, 2, 16, 17, 32, 33, 48, 65):
         run(tokens)
     with assert_no_triton_compile(
         gluon_latent_input_decode_gfx1250, gluon_latent_input_decode_nosplit_gfx1250
     ):
-        for tokens in (3, 4, 8, 15, 20, 31, 40, 63, 64):
+        for tokens in (3, 4, 8, 15, 20, 31, 40, 63, 64, 72, 96, 288):
             run(tokens)
 
 
@@ -145,7 +146,9 @@ def test_prefill_matches_reference(tokens: int) -> None:
     [
         (1, "gluon_latent_input_decode_gfx1250"),
         (64, "gluon_latent_input_decode_gfx1250"),
-        (129, "gluon_latent_input_largem_gfx1250"),
+        (96, "gluon_latent_input_decode_gfx1250"),
+        (511, "gluon_latent_input_decode_gfx1250"),
+        (512, "gluon_latent_input_largem_gfx1250"),
         (8192, "gluon_latent_input_largem_gfx1250"),
     ],
 )
