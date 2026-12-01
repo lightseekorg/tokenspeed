@@ -115,6 +115,25 @@ A failure blocks the pull request. The benchmark
 writes per-request records under
 `.ci-artifacts/published/gsm8k-single-request`.
 
+An optional server smoke task covers EAGLE-4 speculative decoding of
+Qwen3.8-27B on one MI355 GPU with the MHA attention backend
+(`test/eagle4_serving/eagle4_check.py`). It serves three modes:
+
+- static chain (top-k 1, 7 steps, 8 draft tokens);
+- static tree (top-k 4, 5 steps, 16 draft tokens);
+- EAGLE-Harness (`--speculative-exec-mode 0`, top-k 4, 12 steps, 16 draft
+  tokens).
+
+EAGLE-Harness needs a cost table measured on the serving hardware. The table
+for the full batch range is too large to keep in the repository. The script
+therefore runs `eagle_harness.measure_run --fast` for batch sizes up to the
+server's `--max-num-seqs` (8) first, which takes about six minutes. The
+measurement retries a batch whose timings stay unstable, so it needs a GPU no
+other job is using.
+
+The task sends 16 chat prompts to each mode, eight at a time, and fails when a
+request fails or a mode's mean acceptance length is below 1.5.
+
 The long-context performance report accepts both current EvalScope metrics
 (`Avg TPOT (ms)`, `Avg Decoded Tok/Iter`) and their older names. Missing or
 invalid TPOT fails collection instead of producing a zero-throughput report.
