@@ -21,6 +21,10 @@
 """A failed launch must release only the ranks it owns before replacement."""
 
 import contextlib
+import errno
+import multiprocessing
+import os
+import resource
 import subprocess
 import sys
 from pathlib import Path
@@ -128,3 +132,75 @@ def test_failed_bootstrap_serialization_leaves_no_child(tmp_path):
         )
     assert {p.pid for p in psutil.Process().children()} == children
     assert len(list(Path("/proc/self/fd").iterdir())) == before
+
+
+def _check_bootstrap_peer_exit():
+    args = ServerArgs(model="unused", device="cpu")
+    args.mapping.rank = 0
+    ports = PortArgs.init_new(args)
+    before = len(list(Path("/proc/self/fd").iterdir()))
+    children = {p.pid for p in psutil.Process().children()}
+    with pytest.raises(BrokenPipeError):
+        start_rust_host(
+            "/bin/false",
+            args,
+            ports,
+            contextlib.nullcontext(),
+            "x" * (4 * 1024 * 1024),
+            True,
+        )
+    assert {p.pid for p in psutil.Process().children()} == children
+    assert len(list(Path("/proc/self/fd").iterdir())) == before
+
+
+def _check_sentinel_pipe_exhaustion():
+    args = ServerArgs(model="unused", device="cpu")
+    args.mapping.rank = 0
+    ports = PortArgs.init_new(args)
+    before = len(list(Path("/proc/self/fd").iterdir()))
+    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    limit = max(int(p.name) for p in Path("/proc/self/fd").iterdir()) + 32
+    if limits[1] != resource.RLIM_INFINITY:
+        limit = min(limit, limits[1])
+    held = []
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limits[1]))
+        while True:
+            try:
+                held.append(os.open(os.devnull, os.O_RDONLY))
+            except OSError as error:
+                assert error.errno == errno.EMFILE
+                break
+        # Allow the control socketpair, but not the two sentinel descriptors.
+        os.close(held.pop())
+        os.close(held.pop())
+        with pytest.raises(OSError) as error:
+            start_rust_host(
+                "/bin/false", args, ports, contextlib.nullcontext(), None, True
+            )
+        assert error.value.errno == errno.EMFILE
+        # Retain the exception/traceback until after the descriptor check so GC
+        # cannot disguise missing explicit cleanup of the socketpair.
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+        for descriptor in held:
+            os.close(descriptor)
+    assert len(list(Path("/proc/self/fd").iterdir())) == before
+
+
+@pytest.mark.parametrize(
+    "check", [_check_bootstrap_peer_exit, _check_sentinel_pipe_exhaustion]
+)
+def test_bootstrap_failures_are_bounded_and_release_resources(check):
+    # Isolate the descriptor limit and bound a regression that blocks send().
+    # These checks use only real CPU processes/pipes and never initialize CUDA.
+    child = multiprocessing.get_context("fork").Process(target=check)
+    child.start()
+    try:
+        child.join(timeout=10)
+        assert child.exitcode == 0
+    finally:
+        if child.is_alive():
+            child.kill()
+        child.join(timeout=5)
+        child.close()

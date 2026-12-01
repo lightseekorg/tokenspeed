@@ -2023,6 +2023,10 @@ must not outlive a hard launcher failure. If starting a later rank or sending
 its bootstrap arguments fails, startup releases previously acquired processes,
 pipes and sentinel descriptors before propagating the failure. This includes
 encode ranks and does not terminate another independently launched engine.
+Creating the exit sentinel must also release the control socketpair on failure.
+After spawning a host, the launcher closes its copy of the receiving socket
+before sending bootstrap data, so an early host exit breaks the send instead
+of leaving startup blocked on its own open peer.
 
 A replacement must recreate the complete communication world with fresh
 frontend connections. Attention-DP ranks share per-round collectives and cannot

@@ -325,7 +325,12 @@ def start_rust_host(
         The process and the launcher's end of the pipe.
     """
     parent, child = Pipe(duplex=True)
-    sentinel, held_until_exit = os.pipe()
+    try:
+        sentinel, held_until_exit = os.pipe()
+    except BaseException:
+        parent.close()
+        child.close()
+        raise
     preexec_fn = None
     if parent_death_signal:
         preexec_fn = functools.partial(set_parent_death_signal, os.getpid())
@@ -380,6 +385,9 @@ def start_rust_host(
                 pass_fds=[child.fileno(), held_until_exit],
                 preexec_fn=preexec_fn,
             )
+        # Only the host may hold the receiving end while bootstrap is sent.
+        # Otherwise its early exit cannot break a send larger than the buffer.
+        child.close()
         parent.send((server_args, port_args, metrics_relay_endpoint))
         return HostProcess(popen, sentinel), parent
     except BaseException:
