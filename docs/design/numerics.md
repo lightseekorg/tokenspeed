@@ -474,8 +474,7 @@ window, with unquantized weights** (32 query and 8 KV heads, head dim 128,
 window 1024 with a 16-token sink, verify width 8, on H200). Anything else stops
 the launch when the draft model is built: another speculative algorithm, a
 DFlash2 or DSpark draft, an MLA draft, a draft with a full-attention layer, a
-quantized draft. None of these is verified, and the MLA draft's stacked K|V
-write still multiplies with an unplanned `torch.mm`.
+quantized draft. None of these is verified.
 
 * **Attention.** `mha_decode_with_kvcache` takes a required `batch_invariant`
   argument, which the draft's `MHAAttnBackend` sets from the flag (the target's
@@ -490,10 +489,15 @@ write still multiplies with an unplanned `torch.mm`.
   measurements). It takes no logit cap and no q/k/v scales.
 * **Context K|V write.** The write multiplies the round's context rows, a count
   the accepted lengths and the co-batch decide, by the draft's `qkv_proj`.
-  `DFlashAttention` plans the per-layer slice and `DFlash` plans the stacked
-  write through `plan_dense_gemm(batch_invariant=True)` at construction. The
-  stacked plan is made outside the fused-write `try`, which degrades to the
-  per-layer write on any error: an unmet flag stops the launch.
+  `DFlashAttention` plans the per-layer slice through
+  `plan_dense_gemm(batch_invariant=True)` at construction, so an unmet flag stops
+  the launch. Every round writes through the per-layer path: the stacked fused
+  write is off under the flag. Without the flag a round takes the fused write
+  when no prefill shares it, and that write rounds K once where the per-layer
+  write rounds it after the norm and again after the rotation. Left on, a
+  request's cache rows would follow whether another request prefills in its
+  round. The fused write needs one GEMM and one kernel launch for all layers;
+  the per-layer write needs a GEMM, a norm, a rotation and a scatter per layer.
 
 The flag changes these two operators only. The draft's other operators get
 their batch invariance from the numerics envelope.
