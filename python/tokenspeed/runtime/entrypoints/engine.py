@@ -69,7 +69,6 @@ from tokenspeed.runtime.utils.launcher import (
 )
 from tokenspeed.runtime.utils.network import split_host_port
 from tokenspeed.runtime.utils.process import (
-    kill_process_tree,
     receive_ready_messages,
     register_child_failure_signals,
 )
@@ -259,6 +258,8 @@ def _start_encode_ranks(
 # How long a headless launcher waits for its schedulers to exit after asking
 # them to, before killing them.
 _SCHEDULER_EXIT_GRACE_S = 30.0
+_SCHEDULER_TERM_WAIT_S = 5.0
+_SCHEDULER_KILL_WAIT_S = 5.0
 
 
 def _start_kv_bootstrap_server(server_args: ServerArgs):
@@ -324,6 +325,40 @@ def _supervise_schedulers(
     return failed
 
 
+def _kill_and_wait_for_scheduler_tree(procs, descendants: set[psutil.Process]) -> None:
+    if not procs:
+        return
+
+    rank_pids = {proc.pid for proc in procs}
+    descendants = descendants.union(psutil.Process().children(recursive=True))
+    descendants = {proc for proc in descendants if proc.pid not in rank_pids}
+    for proc in procs:
+        proc.kill()
+    for descendant in descendants:
+        with contextlib.suppress(psutil.NoSuchProcess):
+            descendant.kill()
+
+    deadline = time.monotonic() + _SCHEDULER_KILL_WAIT_S
+    while True:
+        # Poll the original handles so they reap their own direct children.
+        alive = [proc.pid for proc in procs if proc.is_alive()]
+        for descendant in descendants:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                if descendant.is_running() and descendant.status() not in (
+                    psutil.STATUS_ZOMBIE,
+                    psutil.STATUS_DEAD,
+                ):
+                    alive.append(descendant.pid)
+        if not alive:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"Scheduler cleanup timed out after SIGKILL; still running: {sorted(alive)}"
+            )
+        time.sleep(min(0.05, remaining))
+
+
 def launch_scheduler_headless(server_args: ServerArgs) -> None:
     """Launch this node's engine ranks for an external frontend (SMG,
     Dynamo) that drives them over msgpack ZMQ.
@@ -360,7 +395,7 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
     # The processes the schedulers started, listed before they are asked to
     # stop: one whose scheduler exits first is no longer below this node, and
     # is killed by this list at the end.
-    scheduler_descendants: list[psutil.Process] = []
+    scheduler_descendants: set[psutil.Process] = set()
 
     def _terminate_schedulers(signum=None, _frame=None):
         """Forward a shutdown (or child-failure SIGUSR1) to every scheduler."""
@@ -373,7 +408,7 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
         for proc in scheduler_procs:
             if proc.is_alive():
                 with contextlib.suppress(psutil.NoSuchProcess):
-                    scheduler_descendants.extend(
+                    scheduler_descendants.update(
                         psutil.Process(proc.pid).children(recursive=True)
                     )
                 proc.terminate()
@@ -399,9 +434,8 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
 
         metrics_service.start(server_args, port_args)
         kv_bootstrap_server = _start_kv_bootstrap_server(server_args)
-        # Nothing else stops a follower node's ranks, so they must not outlive
-        # it, even when it is SIGKILLed; the first node's frontend notices.
-        parent_death_signal = server_args.node_rank >= 1
+        # Every node owns its ranks, including when its launcher is SIGKILLed.
+        parent_death_signal = True
         if server_args.disaggregation_mode != "encode":
             # Fail before any rank loads the model.
             refusals = rust_host_refusals(server_args)
@@ -445,22 +479,23 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
         # Backstop: never leak GPU-holding scheduler trees, whichever path
         # (signal, dead rank, readiness failure) unwound this launcher.
         _terminate_schedulers()
+        deadline = time.monotonic() + _SCHEDULER_TERM_WAIT_S
         for proc in scheduler_procs:
-            proc.join(timeout=5)
+            proc.join(timeout=max(0, deadline - time.monotonic()))
         # The ranks sent their last events: the relay flushes its sinks
         # before the process tree, which it belongs to, goes down.
         try:
             if metrics_relay is not None:
                 metrics_relay.close(timeout=2.0)
         finally:
-            if scheduler_procs:
-                kill_process_tree(os.getpid(), include_parent=False)
-            for descendant in scheduler_descendants:
-                with contextlib.suppress(psutil.NoSuchProcess):
-                    descendant.kill()
-            if kv_bootstrap_server is not None:
-                kv_bootstrap_server.close()
-            metrics_service.close(timeout=2.0)
+            try:
+                _kill_and_wait_for_scheduler_tree(
+                    scheduler_procs, scheduler_descendants
+                )
+            finally:
+                if kv_bootstrap_server is not None:
+                    kv_bootstrap_server.close()
+                metrics_service.close(timeout=2.0)
 
 
 def run_scheduler_headless_from_cli(argv: list[str] | None = None) -> None:
