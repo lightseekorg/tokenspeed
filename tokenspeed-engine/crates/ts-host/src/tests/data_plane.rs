@@ -361,6 +361,7 @@ fn admission_identity_and_stop_criteria_reach_python_together() {
             tokens: vec![1, 2, 3],
             max_new_tokens: 8,
             max_cached_prefix_tokens: i32::MAX,
+            imported_ready: false,
         },
         state,
         sampling_params: ts_wire::SamplingParams::default(),

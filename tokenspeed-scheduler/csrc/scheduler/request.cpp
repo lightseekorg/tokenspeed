@@ -33,6 +33,7 @@ namespace tokenspeed {
 Request::Request(const RequestSpec& spec, std::int32_t prefix_granularity, Role role)
     : id_{spec.request_id},
       admission_id_{spec.admission_id},
+      imported_ready_{spec.imported_ready},
       session_id_{spec.session_id},
       cache_group_id_{spec.cache_group_id},
       peer_holder_{spec.peer_holder},

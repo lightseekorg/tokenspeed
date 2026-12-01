@@ -30,10 +30,10 @@ use bytes::Bytes;
 use serde_json::Value;
 
 use super::{
+    LayoutError,
     contract::Contract,
     manifest::Manifest,
-    route::{pipeline_plan, validate_owner_filters, Fragment, OwnerFilters, Planner, MAX_TP_SIZE},
-    LayoutError,
+    route::{Fragment, MAX_TP_SIZE, OwnerFilters, Planner, pipeline_plan, validate_owner_filters},
 };
 use crate::{net::parse_uint, wire};
 
@@ -271,13 +271,13 @@ pub fn plan_route(
         None | Some(Value::Null) => {
             return Err(LayoutError::new(
                 "Cache-transfer decode connected to a non-cache-transfer prefill",
-            ))
+            ));
         }
         Some(Value::String(wire)) if wire.is_ascii() => wire,
         Some(_) => {
             return Err(LayoutError::new(
                 "the Prefill layout must be an ASCII string",
-            ))
+            ));
         }
     };
     let tp_size = integer(field("prefill_tp_size")?, "prefill_tp_size")?;

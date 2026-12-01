@@ -202,6 +202,8 @@ pub struct Controller {
     config: EplbConfig,
     chunks: Vec<Vec<usize>>,
     phase: Phase,
+    /// Shutdown stops new snapshots and completes the placement already owned.
+    draining: bool,
     /// Forwards this rank ran (real or idle), rank-identical.
     forwards: u64,
     next_snapshot_at: u64,
@@ -228,6 +230,7 @@ impl Controller {
             config,
             chunks,
             phase: Phase::Idle,
+            draining: false,
             forwards: 0,
             commit_at: None,
             solver: None,
@@ -261,8 +264,8 @@ impl Controller {
             self.forwards += 1;
         }
         match self.phase {
-            Phase::Idle if self.forwards >= self.next_snapshot_at => vec![self.begin_snapshot()],
-            Phase::Computing if self.commit_at.is_some_and(|at| self.forwards >= at) => {
+            Phase::Idle if self.snapshot_due() => vec![self.begin_snapshot()],
+            Phase::Computing if self.commit_due() => {
                 self.commit_at = None;
                 std::iter::once(InternalOp::Commit)
                     .chain(self.chunks.iter().cloned().map(InternalOp::ApplyChunk))
@@ -272,10 +275,26 @@ impl Controller {
         }
     }
 
+    /// Enter at a rank-identical control barrier. Accepted calculations finish
+    /// through the ordinary Commit/ApplyChunk queue without requiring another
+    /// model forward, and the service never starts another periodic snapshot.
+    pub fn begin_drain(&mut self) {
+        self.draining = true;
+    }
+
+    fn snapshot_due(&self) -> bool {
+        !self.draining && self.forwards >= self.next_snapshot_at
+    }
+
+    fn commit_due(&self) -> bool {
+        self.commit_at
+            .is_some_and(|at| self.draining || self.forwards >= at)
+    }
+
     /// A manual trigger: the snapshot step, or `None` while a rebalance is
     /// in progress.
     pub fn request_snapshot(&mut self) -> Option<InternalOp> {
-        (self.phase == Phase::Idle).then(|| self.begin_snapshot())
+        (!self.draining && self.phase == Phase::Idle).then(|| self.begin_snapshot())
     }
 
     fn begin_snapshot(&mut self) -> InternalOp {
@@ -527,6 +546,33 @@ mod tests {
         for ids in [vec![0, 1], vec![2]] {
             controller.chunk_payload(&ids).unwrap();
             controller.on_chunk_applied(&ids).unwrap();
+        }
+    }
+
+    #[test]
+    fn draining_finishes_the_owned_placement_without_another_forward() {
+        for before_snapshot in [false, true] {
+            let mut controller = controller(0);
+            assert_eq!(controller.request_snapshot(), Some(InternalOp::Snapshot));
+            if before_snapshot {
+                controller.begin_drain();
+            }
+            snapshot(&mut controller).unwrap();
+            controller.begin_drain();
+            assert_eq!(
+                controller.note_round(false),
+                [
+                    InternalOp::Commit,
+                    InternalOp::ApplyChunk(vec![0, 1]),
+                    InternalOp::ApplyChunk(vec![2]),
+                ]
+            );
+            let placement = controller.placement_for_commit().unwrap().unwrap();
+            controller.on_commit(placement).unwrap();
+            apply_all(&mut controller);
+            assert_eq!(controller.phase(), Phase::Idle);
+            assert!(rounds(&mut controller, 20, true).is_empty());
+            assert_eq!(controller.request_snapshot(), None);
         }
     }
 

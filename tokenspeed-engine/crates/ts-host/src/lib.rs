@@ -290,6 +290,7 @@ struct TraceConfig {
 
 /// What `rust_host.HostConfig` carries.
 struct HostConfig {
+    decode_ready: Option<ts_control::ready::Settings>,
     handshake_address: String,
     engine_index: u16,
     ready_response: Vec<u8>,
@@ -527,6 +528,31 @@ impl HostConfig {
         let reasoning = reasoning_grammar(&config.getattr("reasoning")?)?;
         let grammar_enabled = !config.getattr("grammar")?.is_none();
         Ok(Self {
+            decode_ready: {
+                let ready = config.getattr("decode_ready")?;
+                if ready.is_none() {
+                    None
+                } else {
+                    Some(ts_control::ready::Settings {
+                        instance_id: ready.getattr("instance_id")?.extract()?,
+                        compatibility_id: ready.getattr("compatibility_id")?.extract()?,
+                        peers: ready.getattr("peers")?.extract()?,
+                        local_peers: ready.getattr("local_peers")?.extract()?,
+                        local_preference_ms: ready.getattr("local_preference_ms")?.extract()?,
+                        execution_slots: ready.getattr("execution_slots")?.extract()?,
+                        resident_slots: ready.getattr("resident_slots")?.extract()?,
+                        idle_timeout_s: ready.getattr("idle_timeout_s")?.extract()?,
+                        max_write_tasks: ready.getattr("max_write_tasks")?.extract()?,
+                        max_transfer_bytes: ready.getattr("max_transfer_bytes")?.extract()?,
+                        max_pending_requests: ready.getattr("max_pending_requests")?.extract()?,
+                        max_pending_bytes: ready.getattr("max_pending_bytes")?.extract()?,
+                        max_admission_sessions: ready.getattr("max_admission_sessions")?.extract()?,
+                        max_admission_session_bytes: ready.getattr("max_admission_session_bytes")?.extract()?,
+                        max_output_messages: ready.getattr("max_output_messages")?.extract()?,
+                        request_timeout_ms: ready.getattr("request_timeout_ms")?.extract()?,
+                    })
+                }
+            },
             handshake_address: config.getattr("handshake_address")?.extract()?,
             engine_index: config.getattr("engine_index")?.extract()?,
             ready_response: config
@@ -770,7 +796,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         return encode::serve(bootstrap, &stop);
     }
 
-    let (bootstrap, mut scheduler, config, data_plane, role, peers, peer_sharing, exporter) =
+    let (bootstrap, mut scheduler, config, data_plane, role, mut peers, peer_sharing, exporter) =
         Python::attach(|py| {
             let built = (|| {
                 let bootstrap = bootstrap.into_bound(py);
@@ -1018,6 +1044,34 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             });
         peer.set_metrics(logical, physical);
     }
+    let ready_output_limit = config
+        .decode_ready
+        .as_ref()
+        .map(|settings| settings.max_output_messages);
+    let decode_ready_enabled = ready_output_limit.is_some();
+    // Rank-identical startup agreement prevents a partially enabled group
+    // from entering different collectives in its very first serving round.
+    let forward_group = ranks.dp.as_ref().unwrap_or(&ranks.replica);
+    let modes = ranks
+        .mesh
+        .all_gather(forward_group, &[u8::from(decode_ready_enabled)])?;
+    if modes.iter().any(|mode| mode != &modes[0]) {
+        return Err(HostError::Interpreter(
+            "Decode Ready policy differs across ranks participating in a forward".into(),
+        ));
+    }
+    let ready = config
+        .decode_ready
+        .map(|settings| {
+            let endpoint = peers
+                .transfer
+                .as_mut()
+                .and_then(|p| p.ready_transport())
+                .map(|p| p.control_address());
+            ts_control::ready::Coordinator::start(settings, &mut ranks, endpoint)
+        })
+        .transpose()
+        .map_err(HostError::Interpreter)?;
     let mut event_loop = EventLoop::new(
         scheduler,
         data_plane,
@@ -1026,6 +1080,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         loop_config,
         ranks,
         Subsystems {
+            ready,
             transfer: peers.transfer,
             embeddings: peers.embeddings,
             metrics,
@@ -1039,6 +1094,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             peer,
         },
     );
+    let (retirement_instance_id, retirement_ranks) = event_loop.retirement_registration()?;
     // The engine registers only once its own requests ran: no client
     // request can reach it before then.
     let registered = (|| -> Result<bool, HostError> {
@@ -1058,11 +1114,34 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         if speaks {
             let mut ready: EngineCoreReadyResponse = ts_wire::decode_bytes(&config.ready_response)?;
             ready.declare_scheduler();
-            *event_loop.frontend_mut() = Some(EngineTransport::connect(
+            ready.request_types.push("request_retirement_v1".to_owned());
+            ready.retirement_version = 1;
+            ready.retirement_instance_id = retirement_instance_id.clone();
+            ready.retirement_ranks = retirement_ranks.clone();
+            if decode_ready_enabled && ready.instance_id != retirement_instance_id {
+                return Err(HostError::Interpreter("Ready and retirement native incarnations differ".into()));
+            }
+            if decode_ready_enabled {
+                ready.request_types.push("request_admission_seal_v1".to_owned());
+                ready.request_types.push(format!("decode_ready_control_v{}", ts_control::ready::CONTROL_VERSION));
+                ready
+                    .request_types
+                    .push(ts_wire::frames::REQUEST_EXECUTOR_ACCEPTED.to_owned());
+                ready.request_types.extend(
+                    [
+                        ts_wire::frames::REQUEST_READY_PAUSE,
+                        ts_wire::frames::REQUEST_READY_CANCEL,
+                        ts_wire::frames::REQUEST_TRY_ADD,
+                    ]
+                    .map(str::to_owned),
+                );
+            }
+            *event_loop.frontend_mut() = Some(EngineTransport::connect_with_ready_output_limit(
                 &config.handshake_address,
                 config.engine_index,
                 ready,
                 HANDSHAKE_TIMEOUT,
+                ready_output_limit,
             )?);
         }
         call("report_ready")?;

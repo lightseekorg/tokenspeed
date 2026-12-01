@@ -12,6 +12,7 @@ readme.workspace = true
 name = "ts_wire"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 bytes.workspace = true
 thiserror.workspace = true
 

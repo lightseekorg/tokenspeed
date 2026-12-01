@@ -33,8 +33,9 @@
 use std::{
     collections::HashMap,
     sync::{
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex, MutexGuard,
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -43,12 +44,12 @@ use std::{
 use bytes::Bytes;
 use serde_json::json;
 
-use super::{is_registration, status_frames, TransferInfo};
+use super::{TransferInfo, is_registration, status_frames};
 use crate::{
+    Copy, PeerConfig, StartError, Transport,
     control::{EmbeddingChunk, EmbeddingSender},
     http,
     status::TransferPoll,
-    Copy, PeerConfig, StartError, Transport,
 };
 
 /// How often the message thread checks for shutdown and expiry.

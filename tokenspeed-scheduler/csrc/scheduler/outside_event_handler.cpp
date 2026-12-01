@@ -64,7 +64,7 @@ void Scheduler::handleEvent(const pd::DestinationReadyEvent& event) {
 
 void Scheduler::handleEvent(const pd::FailedEvent& event) {
     Request* request = findRequest(event.request_id);
-    if (request == nullptr || request->Is<fsm::Finished>()) {
+    if (request == nullptr || request->ImportedReady() || request->ExportingReady() || request->Is<fsm::Finished>()) {
         return;
     }
     abortRequest(*request);
@@ -73,7 +73,7 @@ void Scheduler::handleEvent(const pd::FailedEvent& event) {
 void Scheduler::handleEvent(const pd::TransferStoppedEvent& event) {
     Request* request = findRequest(event.request_id);
     fsm::PdTransferring* transferring = request == nullptr ? nullptr : request->GetIf<fsm::PdTransferring>();
-    if (transferring == nullptr) {
+    if (transferring == nullptr || request->ExportingReady() || request->ImportedReady()) {
         return;
     }
     // Transport retirement does not fence this engine's queued forwards.
@@ -86,7 +86,8 @@ void Scheduler::handleEvent(const pd::TransferStoppedEvent& event) {
 
 void Scheduler::handleEvent(const pd::SucceededEvent& event) {
     Request* request = findRequest(event.request_id);
-    if (request == nullptr || request->IsAnyOf<fsm::Finishing, fsm::Finished>()) {
+    if (request == nullptr || request->ExportingReady() || request->ImportedReady() ||
+        request->IsAnyOf<fsm::Finishing, fsm::Finished>()) {
         return;
     }
     if (request->Is<fsm::PdTransferring>()) {
@@ -106,14 +107,11 @@ void Scheduler::handleEvent(const pd::SucceededEvent& event) {
 
 void Scheduler::handleEvent(const pd::RemotePrefillDoneEvent& event) {
     Request* request = findRequest(event.request_id);
-    if (request == nullptr) {
+    if (request == nullptr || request->ExportingReady() || request->ImportedReady()) {
         return;
     }
     if (request->Is<fsm::RemotePrefilling>()) {
-        if (event.bootstrap_token < 0) {
-            throw std::invalid_argument("PD RemotePrefillDoneEvent requires a non-negative bootstrap token");
-        }
-        request->Apply(fsm::RemotePrefillDoneEvent{event.bootstrap_token});
+        markReady(*request, event.bootstrap_token);
         return;
     }
     if (request->Is<fsm::PdTransferring>()) {

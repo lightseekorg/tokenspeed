@@ -109,6 +109,24 @@ wire_struct! {
         pub peer_holder: Option<String> = None,
         /// Router estimate of additional usable peer tokens beyond the local prefix.
         pub peer_expected_tokens: Option<u64> = None,
+        /// Frontend identity of this attempt and the original deadline, before queuing.
+        pub ready_generation: Option<u64> = None,
+        pub ready_deadline_unix_ms: Option<u64> = None,
+        /// Opaque, single-use registration for the final output stream.
+        pub ready_reply_route: Option<String> = None,
+        /// Optional exact-attempt receipt requested on the ordinary release path.
+        pub retirement_nonce: Option<String> = None,
+    }
+}
+
+wire_struct! {
+    /// One atomic admission attempt, distinct from other uses of the same request id.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TryAddReqInput: array("TryAddReqInput") {
+        /// Fresh client-generated identity echoed by the authoritative reply.
+        pub attempt_nonce: String,
+        /// The ordinary generation payload; ADD itself keeps its existing layout.
+        pub request: TokenizedGenerateReqInput,
     }
 }
 
@@ -145,6 +163,10 @@ impl TokenizedGenerateReqInput {
             shared_prefix_tokens: Vec::new(),
             peer_holder: None,
             peer_expected_tokens: None,
+            ready_generation: None,
+            ready_deadline_unix_ms: None,
+            ready_reply_route: None,
+            retirement_nonce: None,
         }
     }
 }

@@ -33,10 +33,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use ts_mooncake::PageGrid;
 
 use super::{
+    LayoutError,
     contract::Contract,
     manifest::{Manifest, Selection},
-    route::{local_transfer_pages, Fragment, OwnerFilters},
-    LayoutError,
+    route::{Fragment, OwnerFilters, local_transfer_pages},
 };
 use crate::Copy;
 
@@ -176,7 +176,7 @@ impl<'a> Transfer<'a> {
                         return Err(LayoutError::new(format!(
                             "cache group {:?} has no owner-filter decision",
                             spec.group_id
-                        )))
+                        )));
                     }
                     Some(None) => continue,
                     Some(Some(filter)) => filter.owner_rank,

@@ -290,6 +290,7 @@ result=ts.Scheduler(cfg)
         config,
         ranks,
         Subsystems {
+            ready: None,
             kv_events: publisher,
             ..Subsystems::default()
         },

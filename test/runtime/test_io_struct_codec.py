@@ -250,7 +250,7 @@ def test_small_tensor_is_inlined_as_raw_view_ext():
 
     # The tensor slot is (dtype, shape, Ext(CUSTOM_TYPE_RAW_VIEW, bytes)).
     raw = msgspec.msgpack.decode(frames[0], ext_hook=lambda code, data: (code, data))
-    mm = raw[-3]  # multimodal_inputs (then validation_error, data_parallel_rank)
+    mm = raw[22]  # multimodal_inputs keeps its position as optional tails grow.
     feature_slot = mm[0][0][4]
     dtype, shape, data = feature_slot
     assert dtype == "float32"
@@ -266,7 +266,7 @@ def test_large_tensor_rides_out_of_band_aux_frame():
     assert len(frames) == 2  # primary + one aux frame for the 2 KiB tensor
 
     raw = msgspec.msgpack.decode(frames[0], ext_hook=lambda code, data: (code, data))
-    dtype, shape, data = raw[-3][0][0][4]
+    dtype, shape, data = raw[22][0][0][4]
     assert dtype == "bfloat16"
     assert shape == [4, 256]
     assert data == 1  # one-based aux frame index (frame 0 = primary buffer)
@@ -307,7 +307,16 @@ def test_mm_struct_field_order_is_pinned():
     ]
 
 
-def test_shm_handle_rides_typed_and_consumable():
+def test_shm_handle_rides_typed_and_consumable(monkeypatch):
+    # This codec test exercises real SHM attach/copy/unlink on CPU. Substitute
+    # only the GPU-backed pinned allocator; pinning itself is not its contract.
+    empty = torch.empty
+
+    def cpu_empty(*args, **kwargs):
+        assert kwargs.pop("pin_memory") is True
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
     tensor = torch.full((8,), 2.0, dtype=torch.float16)
     handle = ShmTensorHandle.publish(tensor)
     item = MultimodalDataItem(modality=Modality.IMAGE, hash=1, feature_shm=handle)

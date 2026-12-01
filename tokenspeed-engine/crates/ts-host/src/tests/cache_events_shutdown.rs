@@ -110,6 +110,7 @@ class LogprobConfig:
 
 @dataclass(frozen=True)
 class CpuConfig:
+    decode_ready = None
     handshake_address: str
     ready_response: bytes
     logprob_servability: LogprobConfig = LogprobConfig()

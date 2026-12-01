@@ -170,6 +170,16 @@ pub(crate) async fn accept(bound: Bound, config: &ClientConfig) -> Result<Connec
         let (index, payload) = engine_message(message, &expected)?;
         let ready: EngineCoreReadyResponse = decode_bytes(&payload)?;
         check_rank(config, index, &ready)?;
+        if ready.takes_ready_requests()
+            && (ready.instance_id.is_empty()
+                || registered.values().any(|peer| {
+                    peer.takes_ready_requests() && peer.instance_id == ready.instance_id
+                }))
+        {
+            return Err(Error::Handshake(format!(
+                "engine {index} reported an empty or duplicate Ready incarnation"
+            )));
+        }
         if registered.insert(index, ready).is_some() {
             return Err(Error::Handshake(format!("engine {index} registered twice")));
         }

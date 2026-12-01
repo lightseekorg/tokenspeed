@@ -338,7 +338,8 @@ void Scheduler::schedulePeerLandings(AdmissionFeedback& feedback, PlanBuild& bui
         feedback.admission_failed = false;
         FirstChunkOutcome outcome = schedulePrefillFirstChunk(
             build.plan, feedback, request, /*remaining=*/std::numeric_limits<std::int32_t>::max(),
-            config_.decode_input_tokens, kv_token_limit, /*yield_tokens=*/0, /*must_complete=*/false, hit.num_tokens);
+            config_.decode_input_tokens, kv_token_limit, /*yield_tokens=*/0, /*must_complete=*/false, hit.num_tokens,
+            FirstChunkPurpose::kSchedule);
         if (!outcome.event) {
             if (feedback.admission_failed) {
                 // It waits for room, keeping its hit; its soft pin may lapse.

@@ -125,9 +125,11 @@ fn a_rebuilt_decode_can_reuse_an_idle_transport_address() {
     register(&peer, "cache-b", "127.0.0.1:41001", 42002);
     assert_eq!(preallocate(&peer, "cache-b", 2), Ok(()));
     assert_eq!(peer.state().registrations.len(), 1);
-    assert!(preallocate(&peer, "cache-a", 3)
-        .unwrap_err()
-        .contains("unregistered"));
+    assert!(
+        preallocate(&peer, "cache-a", 3)
+            .unwrap_err()
+            .contains("unregistered")
+    );
     // Neither a delayed old registration nor pre-allocation can evict cache-b.
     register(&peer, "cache-a", "127.0.0.1:41001", 42001);
     assert_eq!(preallocate(&peer, "cache-b", 4), Ok(()));
@@ -148,10 +150,11 @@ fn waking_at_a_new_address_retires_the_old_cache_at_the_same_control_socket() {
     assert_eq!(peer.state().registrations.len(), 1);
     assert_eq!(preallocate(&peer, "cache-b", 2), Ok(()));
     // A worker that planned its copies before retirement must not execute them.
-    assert!(peer
-        .write_copies(1, &planned, &[])
-        .unwrap_err()
-        .contains("retired"));
+    assert!(
+        peer.write_copies(1, &planned, &[])
+            .unwrap_err()
+            .contains("retired")
+    );
 }
 
 #[test]
@@ -161,15 +164,18 @@ fn conflicting_metadata_for_the_same_cache_identity_is_still_rejected() {
     register(&peer, "cache-a", "127.0.0.1:41001", 42001);
     assert_eq!(preallocate(&peer, "cache-a", 1), Ok(()));
     register(&peer, "cache-a", "127.0.0.1:41001", 42002);
-    assert!(peer
-        .state()
-        .rooms
-        .failure(1)
-        .unwrap()
-        .contains("conflicting registration"));
-    assert!(preallocate(&peer, "cache-a", 2)
-        .unwrap_err()
-        .contains("unregistered"));
+    assert!(
+        peer.state()
+            .rooms
+            .failure(1)
+            .unwrap()
+            .contains("conflicting registration")
+    );
+    assert!(
+        preallocate(&peer, "cache-a", 2)
+            .unwrap_err()
+            .contains("unregistered")
+    );
 }
 
 #[test]
@@ -302,10 +308,11 @@ fn replacement_waits_for_its_writer_without_blocking_other_registrations() {
         wire::registration_ack(&ack),
         Ok((7, "new-cache".to_owned(), 0))
     );
-    assert!(peer
-        .write_copies(1, &old, &[])
-        .unwrap_err()
-        .contains("retired"));
+    assert!(
+        peer.write_copies(1, &old, &[])
+            .unwrap_err()
+            .contains("retired")
+    );
     assert!(preallocate(&peer, "old-cache", 5).is_err());
     preallocate(&peer, "new-cache", 6).unwrap();
     assert!(!peer.state().destinations.contains_key(&2));
@@ -463,9 +470,11 @@ fn a_request_under_deferred_allocation_is_admitted_by_its_announcement_and_grant
     // The announcement is answered only once the prompt holds its pages,
     // and a manifest before that is refused: the room fails on both sides.
     assert!(next_status(&received, Duration::from_millis(100)).is_none());
-    assert!(preallocate(&peer.shared, "cache-a", 7)
-        .unwrap_err()
-        .contains("does not hold its pages"));
+    assert!(
+        preallocate(&peer.shared, "cache-a", 7)
+            .unwrap_err()
+            .contains("does not hold its pages")
+    );
 
     // The plan carrying the prompt's last chunk goes to the device; a
     // request this rank does not track is skipped.
@@ -734,9 +743,11 @@ fn an_installed_registration_is_acknowledged_to_its_decode_rank() {
     let legacy = registration("cache-b", "127.0.0.1:41002", old_decode.port());
     peer.handle_registration(&legacy[..9]);
     assert_eq!(preallocate(&peer, "cache-b", 2), Ok(()));
-    assert!(unacknowledged
-        .recv_timeout(Duration::from_millis(300))
-        .is_err());
+    assert!(
+        unacknowledged
+            .recv_timeout(Duration::from_millis(300))
+            .is_err()
+    );
 }
 
 #[test]
@@ -760,9 +771,11 @@ fn a_rejected_registration_tells_its_decode_rank_why() {
     let (id, cache_id, rank, reason) = wire::registration_reject(&reply).unwrap();
     assert_eq!((id, cache_id.as_str(), rank), (7, "cache-a", 0));
     assert!(!reason.is_empty());
-    assert!(preallocate(&peer, "cache-a", 1)
-        .unwrap_err()
-        .contains("unregistered"));
+    assert!(
+        preallocate(&peer, "cache-a", 1)
+            .unwrap_err()
+            .contains("unregistered")
+    );
 }
 
 #[test]

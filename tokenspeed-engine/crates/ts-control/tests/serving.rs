@@ -140,6 +140,7 @@ enum Tiers {
 /// counts the tests' numbers rely on.
 fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup) -> Scheduler {
     interpreter();
+    let claims = if setup.decode_ready { "True" } else { "False" };
     let device_pages = setup.device_pages.unwrap_or(513);
     let resident_requests = setup.resident_requests.unwrap_or(8);
     let host_blocks = setup.l3_host_blocks.unwrap_or(1024);
@@ -211,6 +212,8 @@ cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granula
                                         cache_blocks_per_lcm_block={kv_shard_count},
                                         shard_count={kv_shard_count})]
 cfg.role = ts.SchedulerConfig.Role.{role}
+cfg.disable_retraction = {claims}
+cfg.require_ready_claim = {claims}
 if cfg.role == ts.SchedulerConfig.Role.P:
     cfg.decode_allocation_policy = ts.SchedulerConfig.DecodeAllocationPolicy.{policy}
 if cfg.role != ts.SchedulerConfig.Role.Fused:
@@ -312,7 +315,14 @@ struct FakeDevice {
     /// Exported gauges checked against the actual dispatch.
     metrics_dir: Option<PathBuf>,
     /// Every data-plane admission must already have a fresh identity.
-    last_admission: u64,
+    admissions: HashSet<u64>,
+    admission_witness: Option<Arc<AtomicUsize>>,
+    release_delay: usize,
+    release_failure: bool,
+    release_disconnect: bool,
+    release_gate: Option<Arc<Gate>>,
+    release_waiting: Option<Arc<AtomicUsize>>,
+    release_witness: Option<Arc<AtomicUsize>>,
     /// This rank; PD names it as a sender of a request's KV.
     rank: usize,
     /// Tokens generated per request so far.
@@ -430,6 +440,8 @@ type Landing = (Option<(i32, Vec<i32>)>, Option<i32>);
 /// What two PD engines' stand-in transfer peers share, by room.
 #[derive(Default)]
 struct Wire {
+    fail_next_fence: bool,
+    slots: HashMap<String, i32>,
     rooms: HashMap<u64, WireRoom>,
     /// How many attention-TP ranks the prefill engine has; each sends its
     /// part of a request's KV.
@@ -463,6 +475,7 @@ struct WireRoom {
 /// both engines' devices did their part, as every rank of the replica sees
 /// it.
 struct FakePeer {
+    ready: Option<ready_serving::Peer>,
     role: Role,
     rank: usize,
     wire: Arc<Mutex<Wire>>,
@@ -475,6 +488,11 @@ struct FakePeer {
 }
 
 impl TransferPeer for FakePeer {
+    fn ready_transport(&mut self) -> Option<&mut dyn ts_pd::ready::ReadyTransport> {
+        self.ready
+            .as_mut()
+            .map(|p| p as &mut dyn ts_pd::ready::ReadyTransport)
+    }
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError> {
         if self.tracked.iter().any(|(id, ..)| id == rid) {
             return Err(PdError::Peer(format!(
@@ -627,6 +645,10 @@ impl TransferPeer for FakePeer {
         !self.tracked.is_empty()
     }
 
+    fn request_retirement_pending(&self, rid: &str) -> bool {
+        self.tracked.iter().any(|(id, ..)| id == rid)
+    }
+
     fn has_room(&self, room: u64) -> bool {
         self.tracked.iter().any(|(_, tracked, ..)| *tracked == room)
     }
@@ -726,15 +748,28 @@ impl EmbeddingReceiver for FakeReceiver {
     }
 }
 
+impl FakeDevice {
+    fn finish_release(&mut self, rids: &[String]) {
+        let mut released = self.released.lock().unwrap();
+        for rid in rids {
+            let generated = self.generated.remove(rid).expect("released once, after admission");
+            released.push((rid.clone(), generated));
+            if let Some(witness) = &self.release_witness { witness.fetch_add(1, Ordering::SeqCst); }
+        }
+    }
+}
+
 impl DataPlane for FakeDevice {
     type Pending = ForwardResult;
 
     fn admit(&mut self, requests: &[Admission]) -> Result<(), DataPlaneError> {
         for request in requests {
-            assert!(request.state.admission > self.last_admission);
+            // A reserved import can register after a newer local admission.
+            assert!(request.state.admission != 0);
+            assert!(self.admissions.insert(request.state.admission));
             assert_eq!(request.spec.admission_id, request.state.admission);
-            self.last_admission = request.state.admission;
             self.generated.insert(request.rid.clone(), 0);
+            if let Some(witness) = &self.admission_witness { witness.fetch_add(1, Ordering::SeqCst); }
             if let Some(bootstrap) = &request.bootstrap {
                 self.rooms.insert(request.rid.clone(), bootstrap.room);
             }
@@ -807,7 +842,11 @@ impl DataPlane for FakeDevice {
                     .iter()
                     .zip(&admitted.request_pool_indices)
                 {
-                    wire.rooms.entry(self.rooms[rid]).or_default().preallocated = Some(slot);
+                    wire.slots.insert(rid.clone(), slot);
+                    // A Ready import allocates D-to-D KV without another P room.
+                    if let Some(&room) = self.rooms.get(rid) {
+                        wire.rooms.entry(room).or_default().preallocated = Some(slot);
+                    }
                     // The prefill node's token comes first.
                     self.generated.insert(rid.clone(), 1);
                 }
@@ -895,16 +934,40 @@ impl DataPlane for FakeDevice {
         Ok(events)
     }
 
-    fn release(&mut self, rids: &[String]) -> Result<(), DataPlaneError> {
-        let mut released = self.released.lock().unwrap();
-        for rid in rids {
-            let generated = self
-                .generated
-                .remove(rid)
-                .expect("released once, after admission");
-            released.push((rid.clone(), generated));
+    fn release(&mut self, rids: &[String]) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, DataPlaneError> {
+        let (done, completion) = std::sync::mpsc::channel();
+        if self.release_disconnect {
+            // The missing forward-queue reply does not retire admitted owners.
+            drop(done);
+        } else if self.release_failure {
+            // Failed cleanup retains the ordinary admitted owners.
+            done.send(Err("injected request release failure".into())).unwrap();
+        } else if self.release_delay == 0 && self.release_gate.is_none() {
+            self.finish_release(rids);
+            done.send(Ok(())).unwrap();
+        } else {
+            // Like the host's forward queue, this worker owns the release and
+            // progresses independently of whether any cache operation is open.
+            let owners = rids.iter().map(|rid| (rid.clone(), self.generated.remove(rid)
+                .expect("released once, after admission"))).collect::<Vec<_>>();
+            let released = self.released.clone();
+            let witness = self.release_witness.clone();
+            let gate = self.release_gate.clone();
+            let waiting = self.release_waiting.clone();
+            let delay = Duration::from_millis(u64::try_from(self.release_delay).unwrap());
+            thread::spawn(move || {
+                if let Some(gate) = gate {
+                    if let Some(waiting) = waiting { waiting.fetch_add(1, Ordering::SeqCst); }
+                    gate.pass();
+                }
+                thread::sleep(delay);
+                let count = owners.len();
+                released.lock().unwrap().extend(owners);
+                if let Some(witness) = witness { witness.fetch_add(count, Ordering::SeqCst); }
+                let _ = done.send(Ok(()));
+            });
         }
-        Ok(())
+        Ok(completion)
     }
 
     fn land(
@@ -917,6 +980,25 @@ impl DataPlane for FakeDevice {
             .unwrap()
             .push((spec_candidates, cache_slot));
         Ok(())
+    }
+
+    fn land_ready(
+        &mut self,
+        slot: Option<i32>,
+    ) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, DataPlaneError> {
+        self.land(None, slot)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fails = self
+            .wire
+            .as_ref()
+            .is_some_and(|wire| std::mem::take(&mut wire.lock().unwrap().fail_next_fence));
+        tx.send(if fails {
+            Err("device fence disconnected".into())
+        } else {
+            Ok(())
+        })
+        .unwrap();
+        Ok(rx)
     }
 
     fn idle_forward(&mut self, _dp: &DpRound) -> Result<(), DataPlaneError> {
@@ -1462,6 +1544,9 @@ struct ObservedFrontend<F> {
 }
 
 impl<F: Frontend> Frontend for ObservedFrontend<F> {
+    fn retired(&mut self, receipt: ts_wire::RequestRetired) { self.inner.retired(receipt); }
+    fn admission(&mut self, reply: ts_wire::AdmissionReply) { self.inner.admission(reply); }
+    fn ready(&mut self, notice: ts_wire::ReadyNotice) { self.inner.ready(notice); }
     fn receive(&mut self, wait: Option<Duration>) -> Vec<EngineRequest> {
         {
             let mut waits = self.waits.lock().unwrap();
@@ -1608,6 +1693,17 @@ struct Pd {
 /// What an engine runs with beyond its layout, depth and cache tiers.
 #[derive(Default, Clone)]
 struct Setup {
+    decode_ready: bool,
+    admission_witness: Option<Arc<AtomicUsize>>,
+    release_delay: Option<fn(usize) -> usize>,
+    release_failure: bool,
+    release_failure_rank: Option<usize>,
+    release_disconnect_rank: Option<usize>,
+    release_gate_rank: Option<usize>,
+    release_gate: Option<Arc<Gate>>,
+    release_waiting: Option<Arc<AtomicUsize>>,
+    scripted_rank_timeout: Option<Duration>,
+    release_witness: Option<Arc<AtomicUsize>>,
     /// A separate metrics directory for each rank.
     metrics_dir: Option<PathBuf>,
     /// Resident slots; decode can hold more requests than it forwards.
@@ -1779,7 +1875,7 @@ fn run_rank<F: Frontend>(
     spec: RankSpec,
     device: FakeDevice,
     store: Option<ScriptedStore>,
-    frontend: impl FnOnce() -> F,
+    frontend: impl FnOnce((String, Vec<u32>)) -> F,
     stop: &AtomicBool,
 ) -> Result<(), LoopError> {
     let RankSpec {
@@ -1835,6 +1931,7 @@ fn run_rank<F: Frontend>(
     );
     let transfer = pd.map(|pd| {
         Box::new(FakePeer {
+            ready: None,
             role: pd.role,
             rank,
             wire: pd.wire,
@@ -1870,6 +1967,7 @@ fn run_rank<F: Frontend>(
         config,
         ranks,
         Subsystems {
+            ready: None,
             transfer,
             embeddings: epd_receive_enabled.then(|| {
                 Box::new(FakeReceiver {
@@ -1932,7 +2030,8 @@ fn run_rank<F: Frontend>(
     if event_loop.warm_up(startup::requests(&startup, STARTUP_OUTPUT_TOKENS), stop)? {
         return Ok(());
     }
-    *event_loop.frontend_mut() = Some(frontend());
+    let registration = event_loop.retirement_registration()?;
+    *event_loop.frontend_mut() = Some(frontend(registration));
     event_loop.run(stop)
 }
 
@@ -1944,7 +2043,14 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
             .metrics_dir
             .as_ref()
             .map(|dir| dir.join(rank.to_string())),
-        last_admission: 0,
+        admissions: HashSet::new(),
+        admission_witness: setup.admission_witness.clone(),
+        release_delay: setup.release_delay.map_or(0, |delay| delay(rank)),
+        release_failure: setup.release_failure || setup.release_failure_rank == Some(rank),
+        release_disconnect: setup.release_disconnect_rank == Some(rank),
+        release_gate: (setup.release_gate_rank == Some(rank)).then(|| setup.release_gate.clone()).flatten(),
+        release_waiting: setup.release_waiting.clone(),
+        release_witness: setup.release_witness.clone(),
         rank,
         ack_polls: setup.cache_ack_polls.map_or(0, |polls| polls(rank)),
         ack_gate: if setup.held_cache_acks {
@@ -2070,7 +2176,7 @@ async fn start_ranks_with(
             let thread = thread::spawn(move || {
                 // The TP group's first member owns the frontend; each
                 // attention-DP rank is its own engine.
-                let frontend = || ObservedFrontend {
+                let frontend = |(retirement_instance_id, retirement_ranks)| ObservedFrontend {
                     replies: control_replies,
                     waits: frontend_waits,
                     inner: (rank % tp_size == 0).then(|| {
@@ -2083,6 +2189,10 @@ async fn start_ranks_with(
                         };
                         // As `ts-host` registers a scheduler.
                         ready.declare_scheduler();
+                        ready.request_types.push("request_retirement_v1".into());
+                        ready.retirement_version = 1;
+                        ready.retirement_instance_id = retirement_instance_id;
+                        ready.retirement_ranks = retirement_ranks;
                         EngineTransport::connect(
                             &handshake,
                             engine_index,
@@ -2124,9 +2234,21 @@ struct ScriptedFrontend {
     /// The requests that finished, with their reasons.
     finished: Arc<Mutex<Vec<(String, String)>>>,
     outputs: Arc<Mutex<Vec<StreamedOutput>>>,
+    retired: Arc<Mutex<Vec<ts_wire::RequestRetired>>>,
+    release_witness: Option<(Arc<AtomicUsize>, usize)>,
 }
 
 impl Frontend for ScriptedFrontend {
+    fn retired(&mut self, receipt: ts_wire::RequestRetired) {
+        assert!(self.finished.lock().unwrap().iter().any(|(rid, _)| rid == &receipt.rid),
+            "native retirement cannot overtake the terminal publication");
+        if let Some((witness, ranks)) = &self.release_witness {
+            assert_eq!(witness.load(Ordering::SeqCst), *ranks,
+                "the replica certificate preceded a rank's actual data-plane cleanup");
+        }
+        self.retired.lock().unwrap().push(receipt);
+    }
+    fn admission(&mut self, _reply: ts_wire::AdmissionReply) {}
     fn receive(&mut self, _wait: Option<Duration>) -> Vec<EngineRequest> {
         let mut messages = std::mem::take(&mut self.reacted);
         messages.extend(self.script.pop_front().unwrap_or_default());
@@ -2135,6 +2257,7 @@ impl Frontend for ScriptedFrontend {
 
     fn closed(&self) -> bool {
         self.script.is_empty() && self.reacted.is_empty()
+            && self.release_witness.as_ref().is_none_or(|(witness, ranks)| witness.load(Ordering::SeqCst) == *ranks)
     }
 
     fn send(&mut self, outputs: Vec<StreamedOutput>, _load: Load) {
@@ -2157,6 +2280,7 @@ impl Frontend for ScriptedFrontend {
 
 /// What a scripted run reads back from one rank.
 struct ScriptedRank {
+    retired: Vec<ts_wire::RequestRetired>,
     outcome: Result<(), String>,
     /// Its engine's control replies, on the engine's first rank.
     replies: Vec<ControlOutput>,
@@ -2203,6 +2327,7 @@ fn run_scripted(
             let finished = Arc::new(Mutex::new(Vec::new()));
             let outputs = Arc::new(Mutex::new(Vec::new()));
             let released = device.released.clone();
+            let retired = Arc::new(Mutex::new(Vec::new()));
             let store = matches!(tiers, Tiers::L3).then(|| ScriptedStore {
                 landed: setup.l3_landed_keys.map(|landed| landed(rank)),
                 gate: Gate::opened(),
@@ -2221,6 +2346,8 @@ fn run_scripted(
                 replies: replies.clone(),
                 finished: finished.clone(),
                 outputs: outputs.clone(),
+                retired: retired.clone(),
+                release_witness: setup.release_witness.clone().map(|witness| (witness, world)),
             });
             let spec = RankSpec {
                 rank,
@@ -2234,7 +2361,7 @@ fn run_scripted(
             };
             let (stop, done) = (stop.clone(), done.clone());
             let thread = thread::spawn(move || {
-                let outcome = run_rank(spec, device, store, || frontend, &stop)
+                let outcome = run_rank(spec, device, store, |_| frontend, &stop)
                     .map_err(|error| error.to_string());
                 done.send(rank).unwrap();
                 outcome
@@ -2250,13 +2377,16 @@ fn run_scripted(
                 device_ops,
                 weight_load_versions,
                 weight_commits,
+                retired,
             )
         })
         .collect();
+    let deadline = std::time::Instant::now()
+        + setup.scripted_rank_timeout.unwrap_or(Duration::from_secs(60));
     for _ in 0..world {
-        if outcomes.recv_timeout(Duration::from_secs(60)).is_err() {
+        if outcomes.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_err() {
             stop.store(true, Ordering::Relaxed);
-            panic!("the scripted ranks did not stop by themselves");
+            panic!("the scripted ranks did not stop by themselves before their bounded deadline");
         }
     }
     ranks
@@ -2273,10 +2403,12 @@ fn run_scripted(
                 device_ops,
                 weight_load_versions,
                 weight_commits,
+                retired,
             )| {
                 let outcome = thread.join().unwrap();
                 let plans = plans.lock().unwrap();
                 ScriptedRank {
+                    retired: retired.lock().unwrap().clone(),
                     outcome,
                     replies: replies.lock().unwrap().clone(),
                     finished: finished.lock().unwrap().clone(),
@@ -2719,7 +2851,7 @@ async fn idle_load_reports_preserve_resident_cache_capacity() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let snapshots = engine.client.fresh_loads(Duration::from_millis(500));
     assert_eq!(snapshots.len(), 1, "idle reports keep capacity fresh");
-    let load = snapshots[0].1;
+    let load = &snapshots[0].1;
     assert_eq!((load.num_running, load.num_waiting), (0, 0));
     assert_eq!(load.kv_active_pages, 0);
     assert_eq!(load.num_resident_tokens, Some(0));
@@ -5305,6 +5437,7 @@ fn outcome(replies: Vec<ControlOutput>) -> Vec<(&'static str, bool)> {
         .into_iter()
         .map(|reply| {
             let flag = match &reply {
+                ControlOutput::Drain(r) => r.success,
                 ControlOutput::PauseScheduler(r) => r.success,
                 ControlOutput::ResumeScheduler(r) => r.success,
                 ControlOutput::IsSchedulerPaused(r) => r.is_paused,
@@ -5695,7 +5828,7 @@ async fn an_abort_pause_aborts_what_runs_and_a_keep_pause_freezes_it() {
         before += 1;
     }
     assert!(before < 30, "the request kept running while frozen");
-    let load = engine.client.loads()[0];
+    let load = &engine.client.loads()[0];
     assert_eq!(load.num_resident_tokens, Some(3 + before));
     assert_eq!(load.num_waiting_uncached_tokens, Some(0));
     assert_eq!(
@@ -8777,6 +8910,8 @@ fn a_profile_keeps_the_spans_of_rounds_that_did_something() {
         replies: Arc::new(Mutex::new(Vec::new())),
         finished: finished.clone(),
         outputs: Arc::new(Mutex::new(Vec::new())),
+        retired: Arc::new(Mutex::new(Vec::new())),
+        release_witness: None,
     };
     let spec = RankSpec {
         rank: 0,
@@ -8792,7 +8927,7 @@ fn a_profile_keeps_the_spans_of_rounds_that_did_something() {
     let _recording = PROFILE.lock().unwrap_or_else(PoisonError::into_inner);
     profile::start();
     drop(profile::span("marker"));
-    let outcome = run_rank(spec, device, None, || frontend, &AtomicBool::new(false));
+    let outcome = run_rank(spec, device, None, |_| frontend, &AtomicBool::new(false));
     let recording = profile::stop();
     outcome.unwrap();
     assert_eq!(finished.lock().unwrap().len(), 1);
@@ -8930,7 +9065,7 @@ fn a_profile_keeps_the_rounds_that_only_advance_storage() {
         spec,
         device,
         Some(store),
-        || frontend,
+        |_| frontend,
         &AtomicBool::new(false),
     );
     let recording = profile::stop();
@@ -9005,6 +9140,8 @@ fn scheduler_metrics_follow_dispatched_forwards_and_return_to_zero() {
                 std::process::id()
             ));
             let wire = Arc::new(Mutex::new(Wire {
+                fail_next_fence: false,
+                slots: HashMap::new(),
                 prefill_ranks: 1,
                 rooms: (0..12)
                     .map(|room| {
@@ -9073,6 +9210,8 @@ fn scheduler_metrics_count_ready_decode_requests_waiting_for_a_permit() {
     interpreter();
     let directory = std::env::temp_dir().join(format!("ts-metrics-ready-{}", std::process::id()));
     let wire = Arc::new(Mutex::new(Wire {
+        fail_next_fence: false,
+        slots: HashMap::new(),
         prefill_ranks: 1,
         rooms: (0..12)
             .map(|room| {
@@ -9536,4 +9675,497 @@ fn duplicate_bootstrap_room_is_refused_while_epd_staged_and_released_on_epd_fail
     assert_room_conflict_409(&ranks[0].outputs, "dup-same-round");
     assert_room_conflict_409(&ranks[0].outputs, "dup-while-staged");
     assert_scripted_tokens(&ranks[0], "after-epd-fail", 1);
+}
+
+#[path = "support/ready_serving.rs"]
+mod ready_serving;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_drain_finishes_admitted_work_and_refuses_new_work_on_all_ranks() {
+    for layout in [Layout::Single, Layout::Tp(2), Layout::Dp(2)] {
+        let engine = start_ranks(layout, 2, Tiers::DeviceOnly).await;
+        let running = engine
+            .client
+            .generate(request("accepted", 8, budget(40)))
+            .await
+            .unwrap();
+        let drain = ControlRequest::Drain(ts_wire::control::DrainReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        });
+        let (replies, chunks) =
+            tokio::join!(controls_on_every_rank(&engine, drain), collect(running));
+        assert!(replies.iter().all(|reply| reply.outcome().0));
+        assert_eq!(tokens(&chunks), (1000..1040).collect::<Vec<_>>());
+        assert_eq!(
+            chunks.last().unwrap().finish_reason.as_deref(),
+            Some("length")
+        );
+        // Control drain leaves the process and result route alive. Resume of an
+        // ordinary scheduler pause must never reopen service admission.
+        assert!(control(&engine, resume()).await.iter().all(|reply| reply.1));
+        let rejected = run(&engine.client, request("late", 8, budget(2))).await;
+        assert_eq!(
+            rejected.last().unwrap().finish_reason.as_deref(),
+            Some("abort")
+        );
+        assert!(tokens(&rejected).is_empty());
+        let details = &rejected.last().unwrap().finish_details.as_ref().unwrap().0;
+        assert!(
+            details
+                .iter()
+                .any(|(k, v)| k == "status_code" && *v == Value::from(503_i64)),
+            "{details:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_drain_preserves_grammar_preparation() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            grammar: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let mut input = request("preparing", 8, budget(6));
+    input.sampling_params.regex = Some("a(b|x)".to_owned());
+    let stream = engine.client.generate(input).await.unwrap();
+    let drain = ControlRequest::Drain(ts_wire::control::DrainReqInput {
+        rid: None,
+        http_worker_ipc: None,
+    });
+    let (replies, chunks) = tokio::join!(controls_on_every_rank(&engine, drain), collect(stream));
+    assert!(replies.iter().all(|reply| reply.outcome().0));
+    // The toy grammar vocabulary emits 8 as its explicit stop token.
+    assert_eq!(tokens(&chunks), [0, 1, 8]);
+    assert_ne!(
+        chunks.last().unwrap().finish_reason.as_deref(),
+        Some("abort")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_drain_refuses_a_frozen_scheduler_and_can_be_retried_after_resume() {
+    let engine = start_engine(1).await;
+    assert!(control(&engine, pause("keep")).await[0].1);
+    let stream = engine
+        .client
+        .generate(request("withheld", 8, budget(3)))
+        .await
+        .unwrap();
+    let drain = ControlRequest::Drain(ts_wire::control::DrainReqInput {
+        rid: None,
+        http_worker_ipc: None,
+    });
+    assert!(!control(&engine, drain.clone()).await[0].1);
+    assert!(control(&engine, resume()).await[0].1);
+    assert_eq!(tokens(&collect(stream).await), [1000, 1001, 1002]);
+    assert!(control(&engine, drain.clone()).await[0].1);
+    assert!(control(&engine, drain).await[0].1);
+}
+
+#[test]
+fn service_drain_refuses_mutating_controls_until_accepted_work_finishes() {
+    let release = ControlRequest::ReleaseMemoryOccupation(ReleaseMemoryOccupationReqInput {
+        rid: None,
+        http_worker_ipc: None,
+        tags: Some(vec!["weights".to_owned()]),
+    });
+    for operation in [pause("keep"), pause("abort"), release, disk_load()] {
+        for layout in [Layout::Single, Layout::Tp(2), Layout::Dp(2)] {
+            let (_, _, engines) = layout.sizes();
+            let mut scripts = vec![vec![Vec::new(); 80]; engines];
+            for (index, script) in scripts.iter_mut().enumerate() {
+                script[0] = vec![
+                    EngineRequest::Add(Box::new(request(
+                        &format!("before-drain-{index}"),
+                        8,
+                        budget(20),
+                    ))),
+                    EngineRequest::Control(Box::new(ControlRequest::Drain(
+                        ts_wire::control::DrainReqInput {
+                            rid: None,
+                            http_worker_ipc: None,
+                        },
+                    ))),
+                    // Same receive batch: this is definitely before the drain
+                    // barrier, independent of the device or compilation speed.
+                    EngineRequest::Control(Box::new(operation.clone())),
+                ];
+            }
+            let ranks = run_scripted(
+                layout,
+                1,
+                Tiers::DeviceOnly,
+                Setup::default(),
+                scripts,
+                no_reaction,
+            );
+            for rank in ranks.iter().step_by(match layout {
+                Layout::Tp(n) => n,
+                _ => 1,
+            }) {
+                assert_eq!(rank.outcome, Ok(()));
+                let mutation = rank
+                    .replies
+                    .iter()
+                    .find(|reply| reply.tag() == operation.reply_tag())
+                    .expect("the interfering control must receive an explicit refusal");
+                assert!(
+                    !mutation.outcome().0,
+                    "{} interrupted the accepted drain",
+                    operation.tag()
+                );
+                assert!(rank
+                    .replies
+                    .iter()
+                    .any(|reply| matches!(reply, ControlOutput::Drain(r) if r.success)));
+                assert_eq!(rank.finished.len(), 1);
+                assert_eq!(rank.finished[0].1, "length");
+                let tokens: Vec<i32> = rank
+                    .outputs
+                    .iter()
+                    .flat_map(|output| output.output_ids.iter().copied())
+                    .collect();
+                assert_eq!(tokens, (1000..1020).collect::<Vec<_>>());
+                assert!(rank.device_ops.is_empty(), "{:?}", rank.device_ops);
+            }
+        }
+    }
+}
+
+#[test]
+fn service_drain_waits_for_dp_intent_then_allows_memory_release_without_readmission() {
+    let drain = || {
+        EngineRequest::Control(Box::new(ControlRequest::Drain(
+            ts_wire::control::DrainReqInput {
+                rid: None,
+                http_worker_ipc: None,
+            },
+        )))
+    };
+    let release = || {
+        EngineRequest::Control(Box::new(ControlRequest::ReleaseMemoryOccupation(
+            ReleaseMemoryOccupationReqInput {
+                rid: None,
+                http_worker_ipc: None,
+                tags: Some(vec!["weights".to_owned()]),
+            },
+        )))
+    };
+    let wake = || {
+        EngineRequest::Control(Box::new(ControlRequest::ResumeMemoryOccupation(
+            ResumeMemoryOccupationReqInput {
+                rid: None,
+                http_worker_ipc: None,
+                tags: Some(vec!["weights".to_owned()]),
+            },
+        )))
+    };
+    let mut first: Script = vec![Vec::new(); 16];
+    let mut second: Script = vec![Vec::new(); 16];
+    first[0].push(drain());
+    // Locally empty is not globally complete: the other attention-DP engine
+    // has not agreed to close admissions yet.
+    first[1].push(EngineRequest::Control(Box::new(pause("keep"))));
+    second[3].push(drain());
+    for (index, script) in [&mut first, &mut second].into_iter().enumerate() {
+        script[5].push(release());
+        script[7].push(wake());
+        script[9].push(EngineRequest::Control(Box::new(resume())));
+        script[10].push(EngineRequest::Add(Box::new(request(
+            &format!("late-{index}"),
+            8,
+            budget(2),
+        ))));
+    }
+    let ranks = run_scripted(
+        Layout::Dp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup::default(),
+        vec![first, second],
+        no_reaction,
+    );
+    assert_eq!(
+        outcome(ranks[0].replies.clone())[0],
+        ("PauseSchedulerReqOutput", false)
+    );
+    for rank in ranks {
+        assert_eq!(rank.outcome, Ok(()));
+        assert!(rank
+            .replies
+            .iter()
+            .any(|reply| matches!(reply, ControlOutput::Drain(r) if r.success)));
+        assert_eq!(rank.device_ops, ["release weights", "resume weights"]);
+        assert_eq!(rank.finished.len(), 1);
+        assert_eq!(rank.finished[0].1, "abort");
+        assert!(rank
+            .outputs
+            .iter()
+            .all(|output| output.output_ids.is_empty()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_drain_commits_inflight_expert_placement_without_new_forwards() {
+    let engine = start_ranks_with(
+        Layout::Dp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            eplb: Some(eplb_config),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let replies = controls_on_every_rank(
+        &engine,
+        ControlRequest::RebalanceExperts(ts_wire::control::RebalanceExpertsReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        }),
+    )
+    .await;
+    assert!(replies.iter().all(|reply| reply.outcome().0));
+    assert!(engine
+        .ranks
+        .iter()
+        .all(|rank| rank.applied.lock().unwrap().is_empty()));
+    let replies = controls_on_every_rank(
+        &engine,
+        ControlRequest::Drain(ts_wire::control::DrainReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        }),
+    )
+    .await;
+    assert!(replies.iter().all(|reply| reply.outcome().0));
+    for rank in &engine.ranks {
+        assert_eq!(
+            rank.applied.lock().unwrap().len(),
+            2,
+            "Drain acknowledged before both layers of the accepted placement were applied"
+        );
+        assert_eq!(*rank.idle_forwards.lock().unwrap(), 0);
+        assert!(rank
+            .plans
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|plan| plan.1.is_empty()));
+    }
+}
+
+
+#[test]
+fn requested_retirement_follows_the_real_native_release_on_each_replica() {
+    for layout in [Layout::Single, Layout::Tp(2), Layout::Pp(2)] {
+        let mut input = request("retiring-native", 16, budget(3));
+        input.retirement_nonce = Some("retirement-attempt".into());
+        let mut script = vec![Vec::new(); 40];
+        script[0].push(EngineRequest::Add(Box::new(input)));
+        let ranks = run_scripted(layout, 1, Tiers::DeviceOnly, Setup::default(), vec![script], no_reaction);
+        assert_eq!(ranks[0].outcome, Ok(()));
+        assert_eq!(ranks[0].released.len(), 1);
+        assert_eq!(ranks[0].retired.len(), 1, "output completion is not a native retirement receipt");
+        let receipt = &ranks[0].retired[0];
+        assert!(receipt.is_valid());
+        assert_eq!(receipt.rid, "retiring-native");
+        assert_eq!(receipt.retirement_nonce, "retirement-attempt");
+        assert_eq!(receipt.replica_ranks.len(), ranks.len());
+        assert!(ranks.iter().skip(1).all(|rank| rank.retired.is_empty()));
+    }
+}
+
+#[test]
+fn prefill_and_decode_emit_distinct_actual_native_retirement_receipts() {
+    for role in [Role::Prefill, Role::Decode] {
+        let wire = Arc::new(Mutex::new(Wire {
+            prefill_ranks: 2,
+            rooms: [(9, WireRoom {
+                decode_registered: true,
+                preallocated: (role == Role::Prefill).then_some(1),
+                sent: (role == Role::Decode).then_some(1000),
+                sent_by: if role == Role::Decode { vec![0, 1] } else { Vec::new() },
+                ..WireRoom::default()
+            })].into_iter().collect(),
+            ..Wire::default()
+        }));
+        let mut input = disaggregated("retiring-pd", 9, 16, 3);
+        input.retirement_nonce = Some("pd-attempt".into());
+        let mut script = vec![Vec::new(); 50];
+        script[0].push(EngineRequest::Add(Box::new(input)));
+        let ranks = run_scripted(Layout::Tp(2), 1, Tiers::DeviceOnly,
+            Setup { pd: Some(Pd { role, wire }), ..Setup::default() }, vec![script], no_reaction);
+        assert_eq!(ranks[0].outcome, Ok(()));
+        assert_eq!(ranks[0].released.len(), 1);
+        assert_eq!(ranks[0].retired.len(), 1, "P and D need their own physical owner receipt");
+        let receipt = &ranks[0].retired[0];
+        assert!(receipt.is_valid());
+        assert_eq!(receipt.replica_ranks, [0, 1]);
+        assert_eq!(receipt.retirement_nonce, "pd-attempt");
+    }
+}
+
+#[test]
+fn retirement_joins_delayed_data_plane_cleanup_on_every_rank() {
+    let witness = Arc::new(AtomicUsize::new(0));
+    let mut input = request("delayed-native-release", 16, budget(2));
+    input.retirement_nonce = Some("delayed-release-ticket".into());
+    let mut script = vec![Vec::new(); 80];
+    script[0].push(EngineRequest::Add(Box::new(input)));
+    let ranks = run_scripted(Layout::Tp(2), 1, Tiers::DeviceOnly,
+        Setup { release_delay: Some(|rank| if rank == 1 { 12 } else { 1 }),
+            release_witness: Some(witness), ..Setup::default() }, vec![script], no_reaction);
+    assert!(ranks.iter().all(|rank| rank.outcome.is_ok()));
+    assert_eq!(ranks[0].retired.len(), 1);
+    assert!(ranks.iter().all(|rank| rank.released.len() == 1));
+}
+
+#[test]
+fn a_failed_data_plane_release_never_produces_a_success_receipt() {
+    let mut input = request("failed-native-release", 16, budget(2));
+    input.retirement_nonce = Some("failed-release-ticket".into());
+    let mut script = vec![Vec::new(); 50];
+    script[0].push(EngineRequest::Add(Box::new(input)));
+    let ranks = run_scripted(Layout::Single, 1, Tiers::DeviceOnly,
+        Setup { release_failure: true, ..Setup::default() }, vec![script], no_reaction);
+    assert!(ranks[0].outcome.as_ref().is_err_and(|error| error.contains("injected request release failure")));
+    assert!(ranks[0].released.is_empty(), "a failed cleanup still owns the admitted request");
+    assert!(ranks[0].retired.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_retirement_uses_the_actual_output_wire_and_preserves_notice_consumption() {
+    for layout in [Layout::Tp(2), Layout::Pp(2)] {
+        let engine = start_ranks_with(layout, 1, Tiers::DeviceOnly,
+            Setup { release_delay: Some(|rank| if rank == 1 { 8 } else { 0 }), ..Setup::default() }).await;
+        engine.client.enable_request_retirement(2).unwrap();
+        let mut input = request("retired-on-the-wire", 16, budget(3));
+        input.retirement_nonce = Some("preserved-wire-nonce".into());
+        let (stream, ticket) = engine.client.generate_with_retirement(input).await.unwrap();
+        let chunks = collect(stream).await;
+        assert_eq!(tokens(&chunks), [1000, 1001, 1002]);
+        assert!(chunks.last().unwrap().finish_reason.is_some());
+        let proof = ticket.wait(Duration::from_secs(2)).await.unwrap();
+        assert!(proof.is_valid());
+        assert_eq!(proof.retirement_nonce, "preserved-wire-nonce");
+        assert_eq!(proof.replica_ranks, [0, 1]);
+        for rank in 0..2 { assert_eq!(engine.released_on(rank).len(), 1); }
+        // Ticket.wait only observes. The independent drainer consumes the same
+        // verified record and frees its bounded unconsumed-notice slot.
+        let notice = engine.client.next_retired_notice().await.unwrap();
+        assert_eq!(proof, notice);
+        let mut reused = request("retired-on-the-wire", 16, budget(1));
+        reused.retirement_nonce = Some("preserved-wire-nonce".into());
+        let (stream, next) = engine.client.generate_with_retirement(reused).await.unwrap();
+        assert_eq!(tokens(&collect(stream).await), [1000]);
+        let next = next.wait(Duration::from_secs(2)).await.unwrap();
+        assert!(next.admission_id > proof.admission_id);
+        assert_eq!(engine.client.next_retired_notice().await.unwrap(), next);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn epd_receipt_requests_are_refused_before_installation_without_changing_ordinary_epd() {
+    let admissions = Arc::new(AtomicUsize::new(0));
+    let engine = start_ranks_with(Layout::Single, 1, Tiers::DeviceOnly,
+        Setup { epd_receive_enabled: true, admission_witness: Some(admissions.clone()), ..Setup::default() }).await;
+    engine.client.enable_request_retirement(4).unwrap();
+    let (stream, ticket) = engine.client.generate_with_retirement(epd_request("epd-receipt")).await.unwrap();
+    let chunks = collect(stream).await;
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].finish_reason.as_deref(), Some("abort"));
+    assert!(matches!(ticket.wait(Duration::from_secs(2)).await,
+        Err(ts_client::Error::Unavailable(ts_client::StreamError::RetirementRefused(_)))));
+    assert_eq!(admissions.load(Ordering::SeqCst), 0, "receipt refusal must precede any data-plane owner");
+    assert!(engine.released_on(0).is_empty());
+    assert!(engine.ranks[0].epd_admitted.lock().unwrap().is_empty());
+    assert!(tokio::time::timeout(Duration::from_millis(20), engine.client.next_retired_notice()).await.is_err());
+    let ordinary = run(&engine.client, epd_request("epd-ordinary")).await;
+    assert!(ordinary.last().unwrap().finish_reason.is_some());
+    assert_eq!(admissions.load(Ordering::SeqCst), 1);
+    assert_eq!(*engine.ranks[0].epd_admitted.lock().unwrap(), ["epd-ordinary"]);
+}
+
+
+#[test]
+fn one_rank_release_error_is_agreed_before_any_replica_retirement_collective() {
+    let mut input = request("one-rank-release-error", 16, budget(2));
+    input.retirement_nonce = Some("one-rank-release-error-ticket".into());
+    let mut script = vec![Vec::new(); 80];
+    script[0].push(EngineRequest::Add(Box::new(input)));
+    let ranks = run_scripted(Layout::Tp(2), 1, Tiers::DeviceOnly,
+        Setup { release_failure_rank: Some(1), scripted_rank_timeout: Some(Duration::from_secs(5)),
+            ..Setup::default() }, vec![script], no_reaction);
+    assert_eq!(ranks.len(), 2);
+    assert!(ranks.iter().all(|rank| rank.retired.is_empty()), "a failed rank cannot be replaced by another rank's successful release");
+    assert!(ranks[1].released.is_empty(), "failed cleanup retains the real admitted request");
+    assert!(ranks.iter().all(|rank| rank.outcome.as_ref().is_err_and(|error|
+        error.contains("injected request release failure"))),
+        "all native ranks must observe the same cleanup failure, not a later collective connection failure: {:?}",
+        ranks.iter().map(|rank| &rank.outcome).collect::<Vec<_>>());
+}
+
+#[test]
+fn one_rank_missing_release_reply_is_agreed_before_any_replica_retirement_collective() {
+    let mut input = request("one-rank-release-disconnect", 16, budget(2));
+    input.retirement_nonce = Some("one-rank-release-disconnect-ticket".into());
+    let mut script = vec![Vec::new(); 80];
+    script[0].push(EngineRequest::Add(Box::new(input)));
+    let ranks = run_scripted(Layout::Tp(2), 1, Tiers::DeviceOnly,
+        Setup { release_disconnect_rank: Some(1), scripted_rank_timeout: Some(Duration::from_secs(5)),
+            ..Setup::default() }, vec![script], no_reaction);
+    assert_eq!(ranks.len(), 2);
+    assert!(ranks.iter().all(|rank| rank.retired.is_empty()), "an abandoned release channel is not a cleanup completion");
+    assert!(ranks[1].released.is_empty(), "unknown cleanup retains the real admitted request");
+    assert!(ranks.iter().all(|rank| rank.outcome.as_ref().is_err_and(|error|
+        error.contains("data-plane release exited without a resource completion"))),
+        "all native ranks must observe the same missing completion, not a later collective connection failure: {:?}",
+        ranks.iter().map(|rank| &rank.outcome).collect::<Vec<_>>());
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_pause_waits_for_a_nonleader_rank_actual_release_completion() {
+    let gate = Gate::closed();
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let engine = start_ranks_with(Layout::Tp(2), 1, Tiers::DeviceOnly,
+        Setup { release_gate_rank: Some(1), release_gate: Some(gate.clone()),
+            release_waiting: Some(waiting.clone()), ..Setup::default() }).await;
+    // Drop this guard before Engine, including an assertion or timeout unwind.
+    // Only the GPU substitute's real release worker is held, never the mesh.
+    struct OpenReleaseOnDrop(Arc<Gate>);
+    impl Drop for OpenReleaseOnDrop { fn drop(&mut self) { self.0.open(); } }
+    let _open_release = OpenReleaseOnDrop(gate.clone());
+    let mut stream = engine.client.generate(request("pause-rank-release", 16, budget(2000))).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.unwrap().unwrap().unwrap();
+    assert!(first.finish_reason.is_none(), "the request must be running before aborting it");
+    let paused = control(&engine, pause("abort"));
+    tokio::pin!(paused);
+    let entered_release = async {
+        while waiting.load(Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(1)).await; }
+    };
+    let early = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            reply = &mut paused => Some(reply),
+            _ = entered_release => tokio::time::timeout(Duration::from_millis(100), &mut paused).await.ok(),
+        }
+    }).await.expect("the actual rank1 release worker must be entered or an early reply observed");
+    let answered_early = early.is_some();
+    let held_owner = engine.released_on(1).is_empty();
+    gate.open();
+    let reply = match early { Some(reply) => reply, None => paused.await };
+    let chunks = tokio::time::timeout(Duration::from_secs(5), collect(stream)).await.unwrap();
+    engine.settle().await;
+    assert!(held_owner, "the nonleader's real release was held at the observation boundary");
+    assert_eq!(reply, [("PauseSchedulerReqOutput", true)]);
+    assert_eq!(chunks.last().unwrap().finish_reason.as_deref(), Some("abort"));
+    assert!(!answered_early, "leader Pause ACK preceded another replica rank's actual cleanup completion");
 }

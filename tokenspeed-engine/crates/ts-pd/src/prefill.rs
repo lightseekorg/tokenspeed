@@ -35,8 +35,9 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     ops::Range,
     sync::{
+        Arc, Condvar, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Condvar, Mutex, MutexGuard, RwLock,
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -46,20 +47,20 @@ use bytes::Bytes;
 use ts_collective::{Group, Mesh, Reduce};
 
 use crate::{
+    Copy, PeerConfig, StartError, Transport,
     batch::{BatchRows, Staged},
-    control::{stalled_drains, BootstrapInfo, Draining, PdError, PdEvent, TransferPeer},
+    control::{BootstrapInfo, Draining, PdError, PdEvent, TransferPeer, stalled_drains},
     http,
     layout::{
         contract::Contract,
         copies::{Source, Transfer},
-        manifest::{build_manifest, build_selection, validate_manifest, Manifest, Selection},
+        manifest::{Manifest, Selection, build_manifest, build_selection, validate_manifest},
         registration::{
-            plan_registration, PlannedRegistration, Preallocation, PrefillLayout, RegistrationInfo,
+            PlannedRegistration, Preallocation, PrefillLayout, RegistrationInfo, plan_registration,
         },
     },
     status::{RoomTable, TransferPoll},
     wire::{self, StatusMessage},
-    Copy, PeerConfig, StartError, Transport,
 };
 
 /// A request still bootstrapping this long after registration is reported.
@@ -2356,6 +2357,10 @@ impl TransferPeer for PrefillPeer {
 
     fn has_in_flight(&self) -> bool {
         !self.order.is_empty()
+    }
+
+    fn request_retirement_pending(&self, rid: &str) -> bool {
+        self.senders.contains_key(rid)
     }
 
     fn has_room(&self, room: u64) -> bool {

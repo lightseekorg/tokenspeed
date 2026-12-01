@@ -27,8 +27,8 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::Value;
 
 use super::{
-    contract::{load_wire_json, Contract, GroupSpec},
     LayoutError,
+    contract::{Contract, GroupSpec, load_wire_json},
 };
 
 /// The largest manifest the wire carries.
@@ -450,7 +450,7 @@ pub fn build_selection(
                 return Err(LayoutError::new(format!(
                     "group {:?} has no transfer policy",
                     spec.group_id
-                )))
+                )));
             }
         };
         groups.push(GroupSelection {

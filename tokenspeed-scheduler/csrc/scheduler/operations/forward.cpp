@@ -352,7 +352,8 @@ Scheduler::AdmissionMatch Scheduler::matchPrefixAtAdmission(Request* request, st
     ProfileSpan profile_span{"Scheduler::matchPrefixAtAdmission"};
     // Only a first admission probes: a readmission copies the request's own
     // image back and matches nothing.
-    _assert(request->Is<fsm::Submitted>(), "the admission probe is for a Submitted request");
+    _assert(request->IsAnyOf<fsm::Submitted, fsm::Bootstrapping>(),
+            "the admission probe requires a request awaiting its first admission");
     const auto probe = [this, request](const PromptPrefix& prompt) {
         if (config_.role == Role::kD) {
             return coordinator_.Prober().ProbeDecodePrefix(prompt, request->PrefillSize());
@@ -361,7 +362,7 @@ Scheduler::AdmissionMatch Scheduler::matchPrefixAtAdmission(Request* request, st
     };
     AdmissionMatch match;
     // Without prefix caching nothing can match, so the prompt is not hashed.
-    if (config_.disable_prefix_cache) {
+    if (config_.disable_prefix_cache || request->ImportedReady()) {
         match.probe = probe(PromptPrefix{});
         return match;
     }
@@ -385,7 +386,7 @@ Scheduler::AdmissionMatch Scheduler::matchPrefixAtAdmission(Request* request, st
                                                     : std::max((request->PrefillSize() - 1) / prefix_granularity, 0);
     const auto hashes = request->PromptPrefixHashes().first(static_cast<std::size_t>(candidate_prefix_pages));
     match.candidate_prefix_hashes = hashes;
-    auto& prepared_keys = request->GetIf<fsm::Submitted>()->admission.prefix_keys;
+    auto& prepared_keys = request->AdmissionResourcesPtr()->prefix_keys;
     if (!prepared_keys) {
         prepared_keys = coordinator_.Prober().PreparePrefixKeys(hashes);
     }
@@ -398,7 +399,7 @@ Scheduler::AdmissionMatch Scheduler::matchPrefixAtAdmission(Request* request, st
         .prepared_keys = prepared_keys,
     };
     match.probe = probe(prompt);
-    request->GetIf<fsm::Submitted>()->admission.cached_prefix_tokens =
+    request->AdmissionResourcesPtr()->cached_prefix_tokens =
         std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
     if (config_.role != Role::kD && coordinator_.Prober().EvictionStoresExtendPrefix(prompt, match.probe)) {
         match.waits_for_eviction_store = true;
@@ -510,13 +511,20 @@ std::optional<AdmissionResult> Scheduler::admitStep(ExecutionPlan& plan, Admissi
     return admission;
 }
 
-Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                                  Request* request, std::int32_t remaining,
-                                                                  std::int32_t decode_input_tokens,
-                                                                  std::int64_t kv_token_limit,
-                                                                  std::int32_t yield_tokens, bool must_complete,
-                                                                  std::int32_t peer_landing_tokens) {
+Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(
+    ExecutionPlan& plan, AdmissionFeedback& feedback, Request* request, std::int32_t remaining,
+    std::int32_t decode_input_tokens, std::int64_t kv_token_limit, std::int32_t yield_tokens, bool must_complete,
+    std::int32_t peer_landing_tokens, FirstChunkPurpose purpose) {
     ProfileSpan profile_span{"Scheduler::schedulePrefillFirstChunk"};
+    if (auto* admission = request->AdmissionResourcesPtr(); admission && admission->prepared_admission) {
+        auto prepared = std::move(admission->prepared_admission);
+        for (auto& [group, pages] : prepared->plan.pages_to_zero) {
+            auto& destination = plan.pages_to_zero[group];
+            destination.insert(destination.end(), pages.begin(), pages.end());
+        }
+        return FirstChunkOutcome{.state_prefix_cached = prepared->state_prefix_cached,
+                                 .event = std::move(prepared->event)};
+    }
     // No admission is possible while slots are full. L3 preparation runs
     // independently before forward scheduling and needs no request slot.
     if (req_pool_allocator_.AvailableSlots() == 0) {
@@ -604,7 +612,12 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     // one chunk per round, because the chunk size is a forward-pass limit
     // rather than a capacity one. The P role is exempt: it never decodes
     // locally and never retracts, so there is no decode room to prepay.
-    const std::int32_t headroom = config_.role == Role::kP ? 0 : request->AdmissionHeadroom(kRetractionSafeSteps);
+    const std::int32_t headroom =
+        config_.disable_retraction
+            ? CheckedInt32(std::int64_t{request->RemainingNewTokens()} +
+                           (std::int64_t{config_.overlap_schedule_depth} + 1) * decode_input_tokens)
+        : config_.role == Role::kP ? 0
+                                   : request->AdmissionHeadroom(kRetractionSafeSteps);
     std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator_.NumGroups()));
     // Whether another request holds pages. Alone, the request asks for what
     // max_single_request_tokens counts and waits for no release (below).
@@ -622,6 +635,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
             .decode_input_tokens = decode_input_tokens,
             .completes_prefill = tokens == unscheduled,
             .prompt_headroom_tokens = headroom > 0 ? unscheduled - tokens + headroom : 0,
+            .reserve_completion = config_.disable_retraction,
             .swa_hit_tokens = prepays ? hit_tokens : 0,
             .swa_later_chunk_tokens = prepays ? later_chunk_tokens : 0,
             .swa_prompt_after_hit_tokens = unscheduled,
@@ -719,7 +733,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         admission = coordinator_.Admit(PrefixProbe{match.probe}, demands, RequestProgress{},
                                        /*copy_in_blocks=*/{}, copy_in_point, /*request_access_epoch=*/std::nullopt,
                                        request->SessionId(), request->CacheGroupId());
-        if (!admission) {
+        if (!admission && purpose == FirstChunkPurpose::kSchedule) {
             admission = lone_requests_.AdmitFirstChunk(plan, *request, std::move(match.probe), demands, copy_in_point);
         }
     }
@@ -928,6 +942,13 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
 
 std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                                   Request* request) {
+    if (config_.disable_retraction &&
+        (request->RemainingNewTokens() == 0 || request->ResultsInFlight() > config_.overlap_schedule_depth)) {
+        return std::nullopt;
+    }
+    if (config_.require_ready_claim && (!request->Claim() || !request->Claim()->accepted)) {
+        return std::nullopt;
+    }
     DecodeSlotIndex decode_slot;
     fsm::ForwardResources& resources = request->ForwardResourcesRef();
     if (config_.role == Role::kD && !resources.decode_slot.valid()) {
@@ -939,6 +960,10 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
     std::vector<BlockTable>& tables = resources.block_tables;
     const std::int32_t num_computed_tokens = request->NumComputedTokens();
     std::int32_t reserve_tokens = request->ReserveNumTokensInNextScheduleEvent();
+    if (config_.disable_retraction && (reserve_tokens < 0 || reserve_tokens > config_.decode_input_tokens)) {
+        feedback.admission_failed = true;
+        return std::nullopt;
+    }
     if (config_.decode_input_tokens > 1) {
         const std::int32_t decode_width = std::max(config_.decode_input_tokens, reserve_tokens);
         const std::int32_t pending_decode_tokens =
@@ -969,6 +994,14 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
             break;
         }
         reserve_tokens = std::max(decode_end - reserved_end, 0);
+    }
+    if (config_.disable_retraction) {
+        for (std::int32_t group = 0; group < coordinator_.NumGroups(); ++group) {
+            if (coordinator_.GroupBlocksNeededFor(group, tables[static_cast<std::size_t>(group)], reserve_tokens) > 0) {
+                feedback.admission_failed = true;
+                return std::nullopt;
+            }
+        }
     }
     // The first decode on the fused role is the owner's prompt end: the
     // partial page and the state are published and the owner moves to fresh
@@ -1010,13 +1043,16 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
         return fsm::ScheduleDecodeEvent{config_.decode_input_tokens, std::move(decode_slot)};
     }
 
+    // Ready continuation owns its received and generated KV. Equal token
+    // hashes may come from different prefill numerics; publishing the cache
+    // must not replace the active request's pages (cache-concepts.md).
     StagedCacheProgress staged{cache_progress};
     const RequestProgress progress =
         AdvanceRequestProgress(*request, cache_progress, num_computed_tokens, coordinator_.PrefixGranularity(),
                                config_.StreamsDeviceCacheToHost() && first_decode,
                                prompt_end ? PublicationPoint::kOwnerContinues : PublicationPoint::kChunk,
                                /*allow_state_checkpoint=*/coordinator_.CheckpointGranularity() == 1 || prompt_end,
-                               /*preserve_source_blocks=*/config_.role == Role::kP,
+                               /*preserve_source_blocks=*/config_.role == Role::kP || config_.require_ready_claim,
                                /*publish_to_cache=*/config_.PublishesCompletedPages());
 
     std::vector<GroupDemand> demands =
@@ -1058,10 +1094,9 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
 }
 
 LoadBackOperation Scheduler::startPrefixLoad(Request& request, std::vector<BlockTransfer> load_pairs) {
-    LoadBackOperation operation = tier_transfers_.StartPrefixLoad(std::move(load_pairs));
+    LoadBackOperation operation = tier_transfers_.StartPrefixLoad(
+        std::move(load_pairs), TierTransferManager::RequestOwner{request.Id(), request.AdmissionId()});
     const ReqPoolIndex& slot = request.ForwardResourcesRef().req_pool_index;
-    operation.request_id = request.Id();
-    operation.telemetry.admission_id = request.AdmissionId();
     operation.telemetry.request_pool_index = slot.slot_;
     operation.telemetry.slot_generation = slot.generation();
     if (cache_event_sink_) {
@@ -1132,7 +1167,7 @@ std::optional<PrefillOperation> Scheduler::schedulePrefillCandidate(ExecutionPla
     }
     FirstChunkOutcome outcome = schedulePrefillFirstChunk(plan, feedback, request, token_budget, decode_reserve,
                                                           kv_token_limit, yield_tokens, must_complete,
-                                                          /*peer_landing_tokens=*/0);
+                                                          /*peer_landing_tokens=*/0, FirstChunkPurpose::kSchedule);
     if (outcome.event) {
         PrefillOperation operation = applyEventAndBuildOperation(request, std::move(*outcome.event), load_backs);
         operation.state_prefix_cached = outcome.state_prefix_cached;
@@ -1332,9 +1367,9 @@ std::optional<ImageShortfall> Scheduler::retractVictim(Request& victim, PlanBuil
     // the restore that imports from it): an abort before either ACK leaves
     // the slot with the op until the copy is done.
     auto blob_slot = std::make_shared<SnapshotSlotIndex>(snapshot_slots_.Allocate());
-    std::optional<TierTransferManager::RetractionStores> stores =
-        tier_transfers_.StartRetractionStores(victim.Id(), victim.RequestPoolIndex(), blob_slot,
-                                              victim.BlockTablesRef(), num_computed_tokens, std::move(split));
+    std::optional<TierTransferManager::RetractionStores> stores = tier_transfers_.StartRetractionStores(
+        victim.Id(), victim.RequestPoolIndex(), blob_slot, victim.BlockTablesRef(), num_computed_tokens,
+        std::move(split), victim.AdmissionId());
     if (!stores) {
         return ImageShortfall::kSnapshotPool;  // unreachable: the split held the image
     }
@@ -1438,6 +1473,9 @@ void Scheduler::onImageDoesNotFit(Request& victim, ImageShortfall shortfall, Pla
 void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& build,
                                         std::span<Request* const> candidates,
                                         std::vector<WriteBackOperation>& write_back_operations) {
+    if (config_.disable_retraction) {
+        return;
+    }
     Request* blocker = std::exchange(feedback.capacity_blocker, nullptr);
     if (!build.NoPrefillProgress() || blocker == nullptr) {
         return;
@@ -1834,8 +1872,8 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
     restore_slot.BindOwner(request->Id(), request->AdmissionId());
     SnapshotRestoreOperation op = tier_transfers_.StartSnapshotRestore(
         request->Id(), std::move(restore_slot), std::move(decode_slot), retracted->blob_slot,
-        std::move(result->load_pairs), std::move(result->snapshot_pairs), retracted->cache_progress.access_epoch);
-    op.telemetry.admission_id = request->AdmissionId();
+        std::move(result->load_pairs), std::move(result->snapshot_pairs), retracted->cache_progress.access_epoch,
+        request->AdmissionId());
     op.telemetry.previous_slot = retracted->previous_slot;
     op.telemetry.previous_slot_generation = retracted->previous_slot_generation;
     op.telemetry.restore_sequence = request->NextRestoreSequence();
@@ -2269,7 +2307,13 @@ void Scheduler::scheduleDecodeBatch(AdmissionFeedback& feedback, PlanBuild& buil
             pushOperation(build, *request, applyEventAndBuildOperation(request, std::move(*event)));
             request->TrackScheduledForward();
         } else if (feedback.admission_failed) {
-            feedback.NoteCapacityBlocked(request);
+            if (config_.disable_retraction) {
+                build.plan.aborts.push_back({request->Id(), AbortReason::kCompletionBudgetExceeded,
+                                             "decode step exceeded its native completion reservation"});
+                abortRequest(*request);
+            } else {
+                feedback.NoteCapacityBlocked(request);
+            }
         }
     }
 }
@@ -2341,8 +2385,12 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
     // enters is what holds them (pdTransferInFlight). As in
     // scheduleLocalPrefillWork, nothing is admitted after a lone-request
     // compaction in the plan.
+    if (config_.disable_retraction) refreshCompletionPressure();
     if (!new_prompts_sealed) {
         for (Request* request : candidates) {
+            const auto* admission = request->AdmissionResourcesPtr();
+            const bool prepared = admission && admission->prepared_admission;
+            if (!prepared && (bootstrap_paused_ || (ready_import_paused_ && request->ImportedReady()))) continue;
             if (lone_requests_.ActedInPlan()) {
                 break;
             }
@@ -2356,6 +2404,7 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
                                                          /*must_complete=*/false)) {
                 build.scheduled.insert(request);
                 build.remote_prefill.emplace_back(std::move(*admitted));
+                if (config_.disable_retraction) refreshCompletionPressure();
                 break;
             }
             if (feedback.admission_failed) {

@@ -1065,11 +1065,17 @@ through a mutable window the allocator hands out
 (`GroupAllocator::BlocksToPublish`) to `PrefixCacheIndex::RegisterFullBlocks`;
 the window keeps the table's page ids current when it closes.
 The index never sees a `BlockTable`; the allocator remains its only mutator.
-While P holds transfer sources, `CompletedPages::preserve_source_blocks`
-publishes copied references instead: the request keeps the physical pages
-already exported to its transfers. Ordinary fused/D publication deduplicates;
-an owner that will write past a published tail follows the reserved copy-in
-contract below.
+While P holds transfer sources, and while Ready D continues a received
+request, `CompletedPages::preserve_source_blocks` publishes copied references
+instead. The active owner keeps its actual physical KV pages even when the
+index retains another canonical block. Token-hash equality does not imply
+bitwise-equal KV across prefill shapes, so a Ready continuation must not change
+its computation state during cache publication. Ready completion pages were
+already reserved; preserving these owners adds no allocation or capacity
+counter. Terminal publication may deduplicate after forwards and transfers
+retire. Ordinary fused/non-Ready D publication still deduplicates; an owner
+that will write past a published tail follows the reserved copy-in contract
+below.
 
 ## The coordinator layer (`csrc/cache/coordinator/`)
 

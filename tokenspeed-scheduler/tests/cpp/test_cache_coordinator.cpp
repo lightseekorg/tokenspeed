@@ -15379,7 +15379,7 @@ TEST(RetractionImageSplitTest, JointPlanningPlacesTheImageBesidePinnedHistory) {
         ASSERT_FALSE(split.shortfall.has_value());
         const auto stores = transfers.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
-            /*num_tokens=*/2, std::move(split));
+            /*num_tokens=*/2, std::move(split), /*admission_id=*/1);
         ASSERT_TRUE(stores.has_value());
         ASSERT_TRUE(stores->host_store.has_value());
         EXPECT_EQ(stores->host_store->transfers.size(), 2u);
@@ -15436,7 +15436,7 @@ TEST(RetractionImageSplitTest, ACheckpointVictimFreesItsStateSiblingInThePlan) {
     ASSERT_FALSE(split.shortfall.has_value());
     std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
-        /*num_tokens=*/2, std::move(split));
+        /*num_tokens=*/2, std::move(split), /*admission_id=*/1);
     ASSERT_TRUE(stores.has_value());
     EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[0]));
     EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[1]));
@@ -15481,7 +15481,7 @@ TEST(RetractionImageSplitTest, EachStoreTheImageWaitsForLandsWithItsOwnAck) {
     ASSERT_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
-        /*num_tokens=*/4, std::move(split));
+        /*num_tokens=*/4, std::move(split), /*admission_id=*/1);
     ASSERT_TRUE(stores.has_value());
     ASSERT_TRUE(stores->host_store.has_value());
     std::vector<std::uint32_t> waited;
@@ -15547,7 +15547,7 @@ TEST(RetractionImageSplitTest, JointPlacementPreservesTheNewerCheckpoint) {
     ASSERT_FALSE(split.shortfall.has_value());
     std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
-        /*num_tokens=*/4, std::move(split));
+        /*num_tokens=*/4, std::move(split), /*admission_id=*/1);
     ASSERT_TRUE(stores.has_value());
     EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[0]));
     EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(host_keys[1]));
@@ -15720,7 +15720,7 @@ TEST(RetractionImageSplitTest, OneFullHostBucketDecidesTheSplitBeforeAnyEviction
         ASSERT_FALSE(split.shortfall.has_value());
         std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
-            /*num_tokens=*/8, std::move(split));
+            /*num_tokens=*/8, std::move(split), /*admission_id=*/1);
         ASSERT_TRUE(stores.has_value());
         ASSERT_TRUE(stores->host_store.has_value());
         const std::vector<CacheTransfer>& copies = stores->host_store->transfers;
@@ -15851,7 +15851,7 @@ TEST(RetractionImageSplitTest, BoundariesGoShallowestFirstWhateverTheGroupOrder)
         ASSERT_FALSE(split.shortfall.has_value());
         std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
-            /*num_tokens=*/6, std::move(split));
+            /*num_tokens=*/6, std::move(split), /*admission_id=*/1);
         ASSERT_TRUE(stores.has_value());
         ASSERT_TRUE(stores->host_store.has_value());
         ASSERT_EQ(stores->host_store->transfers.size(), 1u);
@@ -16015,7 +16015,7 @@ TEST(RetractionImageSplitTest, ProbeAndCommitAgreeOnEveryImage) {
                 const std::size_t num_pool_rows = split.slots.size() - num_host_rows;
                 std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
                     "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()),
-                    tables, 2 * num_pages, std::move(split));
+                    tables, 2 * num_pages, std::move(split), /*admission_id=*/1);
                 ASSERT_TRUE(stores.has_value());
                 std::vector<CacheTransfer> copies;
                 if (stores->host_store) {
@@ -16103,7 +16103,7 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegTakesAHostLeafNotAMiddlePage)
     ASSERT_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> stores = transfers_.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), image, kP,
-        std::move(split));
+        std::move(split), /*admission_id=*/1);
     ASSERT_TRUE(stores.has_value());
     coordinator_.Free(image);
 
@@ -16155,7 +16155,7 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegDoesNotCutAboveAnInFlightSegm
     ASSERT_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> stores = transfers_.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), image, kP,
-        std::move(split));
+        std::move(split), /*admission_id=*/1);
     ASSERT_TRUE(stores.has_value());
     coordinator_.Free(image);
     EXPECT_EQ(HostEntries(b), 2) << "s0 and s1";
@@ -16202,7 +16202,7 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegFallsBackToSingleBlocksAboveA
     ASSERT_FALSE(split.shortfall.has_value());
     std::optional<TierTransferManager::RetractionStores> stores = transfers_.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), image, kP,
-        std::move(split));
+        std::move(split), /*admission_id=*/1);
     ASSERT_TRUE(stores.has_value());
     coordinator_.Free(image);
     EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(b_hashes_[1], 0))) << "s1";
@@ -16242,7 +16242,7 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegLeavesAnotherImagesEntries) {
     ASSERT_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> first_image = transfers_.StartRetractionStores(
         "first", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), first, kP,
-        std::move(split));
+        std::move(split), /*admission_id=*/1);
     ASSERT_TRUE(first_image.has_value());
     ASSERT_TRUE(first_image->host_store.has_value());
     transfers_.CompleteWriteBack(first_image->host_store->op_id);
@@ -16273,7 +16273,7 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegLeavesAnotherImagesEntries) {
     ASSERT_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> second_image = transfers_.StartRetractionStores(
         "second", /*request_pool_index=*/2, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), second, kP,
-        std::move(split));
+        std::move(split), /*admission_id=*/1);
     ASSERT_TRUE(second_image.has_value());
     ASSERT_TRUE(second_image->host_store.has_value());
     transfers_.CompleteWriteBack(second_image->host_store->op_id);
@@ -16307,7 +16307,7 @@ TEST_F(ImageWriteBackTransactionTest, AnImagesL2LegLeavesAnotherImagesEntries) {
     ASSERT_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> third_image = transfers_.StartRetractionStores(
         "third", /*request_pool_index=*/3, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), third, kP,
-        std::move(split));
+        std::move(split), /*admission_id=*/1);
     ASSERT_TRUE(third_image.has_value());
     coordinator_.Free(third);
     for (const CacheKey& key : z) {
@@ -16334,7 +16334,7 @@ TEST_F(ImageWriteBackTransactionTest, AnEvictionDrainBorrowsAnImagesTicket) {
     ASSERT_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> stores = transfers_.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), image, 18,
-        std::move(split));
+        std::move(split), /*admission_id=*/1);
     ASSERT_TRUE(stores.has_value());
     ASSERT_TRUE(stores->host_store.has_value());
     ASSERT_EQ(stores->host_store->transfers.size(), 8u);
@@ -16380,7 +16380,7 @@ TEST_F(ImageWriteBackTransactionTest, AnImageDoesNotBorrowAnEvictionWriteBacksTi
     ASSERT_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> stores = transfers_.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), image, 18,
-        std::move(split));
+        std::move(split), /*admission_id=*/1);
     ASSERT_TRUE(stores.has_value());
     ASSERT_TRUE(stores->host_store.has_value());
     EXPECT_EQ(stores->host_store->transfers.size(), 8u);
@@ -16451,7 +16451,7 @@ TEST_P(ImageHostPrefixTest, TheSegmentStepPlacesTheBoundariesTheHostCanTake) {
     ASSERT_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
-        /*num_tokens=*/6, std::move(split));
+        /*num_tokens=*/6, std::move(split), /*admission_id=*/1);
     ASSERT_TRUE(stores.has_value());
     std::vector<std::string> copied;
     if (stores->host_store) {
@@ -16519,7 +16519,7 @@ TEST(ImageSegmentsThenBlocksTest, TheFallbackPlansOnTheHostTheSegmentsLeave) {
     ASSERT_FALSE(split.shortfall.has_value());
     const std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
         "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
-        /*num_tokens=*/6, std::move(split));
+        /*num_tokens=*/6, std::move(split), /*admission_id=*/1);
     ASSERT_TRUE(stores.has_value());
     EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(Key(y[0], 0)));
     EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(Key(y[1], 0)));
@@ -16580,7 +16580,7 @@ TEST(ImageSegmentsThenBlocksTest, BothPoliciesPlaceTheWholeImageWithAPinnedCheck
         ASSERT_FALSE(split.shortfall.has_value());
         const std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
-            /*num_tokens=*/8, std::move(split));
+            /*num_tokens=*/8, std::move(split), /*admission_id=*/1);
         ASSERT_TRUE(stores.has_value());
         ASSERT_TRUE(stores->host_store.has_value());
         EXPECT_EQ(stores->host_store->transfers.size(), 6u);
@@ -16643,7 +16643,7 @@ TEST(ImageSegmentsThenBlocksTest, BothPoliciesPlaceABoundaryWithPinnedHistory) {
         ASSERT_FALSE(split.shortfall.has_value());
         const std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
-            /*num_tokens=*/2, std::move(split));
+            /*num_tokens=*/2, std::move(split), /*admission_id=*/1);
         ASSERT_TRUE(stores.has_value());
         ASSERT_TRUE(stores->host_store.has_value());
         EXPECT_EQ(stores->host_store->transfers.size(), 3u);
@@ -16708,7 +16708,7 @@ TEST(ImageSegmentsThenBlocksTest, BothPoliciesPlaceMultipleBoundariesWithPinnedH
         ASSERT_FALSE(split.shortfall.has_value());
         const std::optional<TierTransferManager::RetractionStores> stores = transfers.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), tables,
-            /*num_tokens=*/4, std::move(split));
+            /*num_tokens=*/4, std::move(split), /*admission_id=*/1);
         ASSERT_TRUE(stores.has_value());
         ASSERT_TRUE(stores->host_store.has_value());
         EXPECT_EQ(stores->host_store->transfers.size(), 4u);
@@ -16788,7 +16788,7 @@ TEST_P(ShardedImageWriteBackTest, AnImagesHostBlocksKeepTheirDeviceBlocksBuckets
         ASSERT_FALSE(split.shortfall.has_value());
         const std::optional<TierTransferManager::RetractionStores> stores = transfers_.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), image,
-            shards * kP, std::move(split));
+            shards * kP, std::move(split), /*admission_id=*/1);
         ASSERT_TRUE(stores.has_value());
         ASSERT_TRUE(stores->host_store.has_value());
         const std::vector<CacheTransfer>& copies = stores->host_store->transfers;
@@ -16876,7 +16876,7 @@ TEST_F(ImageWriteBackTransactionTest, AnImageBetweenASegmentsTwoAcksCopiesItsKey
         ASSERT_FALSE(split.shortfall.has_value());
         std::optional<TierTransferManager::RetractionStores> stores = transfers_.StartRetractionStores(
             "image", /*request_pool_index=*/1, std::make_shared<SnapshotSlotIndex>(blob_slots_.Allocate()), image, 18,
-            std::move(split));
+            std::move(split), /*admission_id=*/1);
         ASSERT_TRUE(stores.has_value());
         ASSERT_TRUE(stores->host_store.has_value());
         coordinator_.Free(image);

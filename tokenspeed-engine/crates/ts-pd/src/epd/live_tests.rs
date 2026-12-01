@@ -27,7 +27,7 @@
 
 use std::{
     path::PathBuf,
-    sync::{mpsc, Arc},
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -38,9 +38,9 @@ use super::{
     shard_rows,
 };
 use crate::{
+    PeerConfig, Transport,
     bootstrap::{BootstrapServer, Registry},
     control::{EmbeddingChunk, EmbeddingItem, EmbeddingReceiver, EmbeddingSender, LandedRequest},
-    PeerConfig, Transport,
 };
 
 const HIDDEN: i64 = 8;

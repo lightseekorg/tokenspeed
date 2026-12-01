@@ -40,7 +40,7 @@ use crate::{
     frames::{REQUEST_ABORT, REQUEST_ADD, REQUEST_CONTROL, REQUEST_ENCODE},
     multimodal::{EncodeRequest, MultimodalDataItem, MultimodalInputs},
     output::BatchTokenIDOutSlim,
-    request::{SessionParams, TokenizedGenerateReqInput},
+    request::{SessionParams, TokenizedGenerateReqInput, TryAddReqInput},
     sampling::SamplingParams,
     value::Value,
 };
@@ -173,6 +173,12 @@ wire_struct! {
         pub image_token_id: Option<i64> = None,
         /// The video placeholder token id.
         pub video_token_id: Option<i64> = None,
+        /// Fresh native replica identity for per-request retirement certificates.
+        pub retirement_instance_id: String = String::new(),
+        /// Zero means this optional receipt protocol is unsupported.
+        pub retirement_version: u16 = 0,
+        /// Exact rank roster whose release fences every certificate joins.
+        pub retirement_ranks: Vec<u32> = Vec::new(),
     }
 }
 
@@ -184,6 +190,12 @@ impl EngineCoreReadyResponse {
             return kind == REQUEST_ADD || kind == REQUEST_ABORT;
         }
         self.request_types.iter().any(|listed| listed == kind)
+    }
+
+    /// A Ready executor must accept generation-scoped cancellation as well as the execution grant.
+    pub fn takes_ready_requests(&self) -> bool {
+        self.takes(crate::frames::REQUEST_EXECUTOR_ACCEPTED)
+            && self.takes(crate::frames::REQUEST_READY_CANCEL)
     }
 
     /// Declare a scheduler engine's request types and positional layouts.
@@ -202,6 +214,21 @@ impl EngineCoreReadyResponse {
             ("MultimodalDataItem", MultimodalDataItem::FIELDS),
             ("BatchTokenIDOutSlim", BatchTokenIDOutSlim::FIELDS),
             ("ControlReplySlim", ControlReplySlim::FIELDS),
+            ("DrainReqInput", crate::control::DrainReqInput::FIELDS),
+            ("DrainReqOutput", crate::control::DrainReqOutput::FIELDS),
+            ("RequestAdmissionSession", crate::RequestAdmissionSession::FIELDS),
+            ("RequestNotSubmitted", crate::RequestNotSubmitted::FIELDS),
+            ("AdmissionSealRequest", crate::AdmissionSealRequest::FIELDS),
+            ("AdmissionSealReply", crate::AdmissionSealReply::FIELDS),
+            ("AdmissionReply", crate::output::AdmissionReply::FIELDS),
+            ("TryAddReqInput", TryAddReqInput::FIELDS),
+            ("RequestRetired", crate::RequestRetired::FIELDS),
+            ("RetirementResources", crate::RetirementResources::FIELDS),
+            ("InternalResourceProof", crate::InternalResourceProof::FIELDS),
+            ("PreparationLeaseId", crate::PreparationLeaseId::FIELDS),
+            ("PreparationRetiredProof", crate::PreparationRetiredProof::FIELDS),
+            ("PreparationNoAllocation", crate::PreparationNoAllocation::FIELDS),
+            ("PreparationQuiescent", crate::PreparationQuiescent::FIELDS),
         ]);
     }
 

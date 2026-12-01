@@ -21,7 +21,7 @@
 //! Connect worker retirement through real peers, bootstrap HTTP and control sockets.
 
 use super::*;
-use crate::{net::Sockets, tests_support::NativeLibrary, BootstrapServer, PeerConfig, Registry};
+use crate::{BootstrapServer, PeerConfig, Registry, net::Sockets, tests_support::NativeLibrary};
 use ts_collective::Listener;
 
 fn setup(
@@ -30,6 +30,9 @@ fn setup(
     waiting_timeout: Duration,
 ) -> (DecodePeer, DecodeOutbox, Mesh, Group) {
     let (peer, outbox) = DecodePeer::start(DecodeConfig {
+        ready_control_port: None,
+        ready_write_tasks: 0,
+        ready_control_key: None,
         peer: PeerConfig {
             library: native.path().to_path_buf(),
             local_ip: "127.0.0.1".to_owned(),
@@ -312,9 +315,11 @@ fn an_announced_room_is_admitted_by_its_notice_and_repeats_its_announcement_unti
         PdEvent::Bootstrapped("early".to_owned()),
     );
     thread::sleep(Duration::from_millis(300));
-    assert!(early_received
-        .try_iter()
-        .all(|frames: Vec<bytes::Bytes>| !wire::is_announce(&frames)));
+    assert!(
+        early_received
+            .try_iter()
+            .all(|frames: Vec<bytes::Bytes>| !wire::is_announce(&frames))
+    );
 }
 
 #[test]
@@ -604,6 +609,9 @@ fn revocation_outcomes_are_logged_as_events() {
     let native = NativeLibrary::new();
     let cache = [0u8; 64];
     let (peer, outbox) = DecodePeer::start(DecodeConfig {
+        ready_control_port: None,
+        ready_write_tasks: 0,
+        ready_control_key: None,
         peer: PeerConfig {
             library: native.path().to_path_buf(),
             local_ip: "127.0.0.1".to_owned(),
@@ -622,28 +630,41 @@ fn revocation_outcomes_are_logged_as_events() {
         heartbeat_max_failures: 2,
     })
     .unwrap();
-    // Driven on this thread, where the subscriber below listens.
-    let revoke = |peer: &DecodePeer| {
-        peer.shared.state().revoking = true;
+    fn revoke(shared: &Arc<Shared>) {
+        shared.state().revoking = true;
         let mut revocation = Revocation {
-            shared: peer.shared.clone(),
+            shared: shared.clone(),
             retry_at: Instant::now(),
             ended: false,
         };
-        peer.shared.revoke(&mut revocation);
-    };
+        shared.revoke(&mut revocation);
+    }
     let (writer, mut reader) = UnixStream::pair().unwrap();
     let subscriber = tracing_subscriber::fmt()
         .without_time()
         .with_ansi(false)
         .with_writer(move || writer.try_clone().unwrap())
         .finish();
-    tracing::subscriber::with_default(subscriber, || {
-        revoke(&peer);
+    // Keep two live dispatches: tracing-core's single-dispatch fast path can
+    // cache Interest::never when a parallel thread without this subscriber
+    // first registers a callsite. Multiple dispatches combine their interests
+    // and evaluate the emitting thread's subscriber instead.
+    let _unobserved = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let fenced_session = tracing::subscriber::with_default(subscriber, || {
+        // Another test or a background worker can first reach this callsite
+        // on a thread without this thread-local subscriber.
+        let shared = peer.shared.clone();
+        thread::spawn(move || revoke(&shared)).join().unwrap();
+        let previous_cache = peer.cache_id();
+        revoke(&peer.shared);
+        assert_ne!(peer.cache_id(), previous_cache);
+        assert!(!peer.shared.state().revocation_unfenced);
+        let fenced_session = peer.session_id();
         native.fail_unregistrations();
-        revoke(&peer);
+        revoke(&peer.shared);
         let refused = outbox.release_registration().unwrap_err();
         assert!(refused.contains("kept it registered"), "{refused}");
+        fenced_session
     });
     let mut logs = String::new();
     reader.read_to_string(&mut logs).unwrap();
@@ -653,7 +674,12 @@ fn revocation_outcomes_are_logged_as_events() {
             .unwrap_or_else(|| panic!("{event} missing from:\n{logs}"))
             .to_owned()
     };
-    assert!(line("event=ts_decode_revocation_fenced").contains("rank=3"));
+    let fenced = line("event=ts_decode_revocation_fenced");
+    assert!(fenced.contains("rank=3"));
+    assert!(
+        fenced.contains(&format!("fresh_session={fenced_session:?}")),
+        "{fenced}"
+    );
     let unfenced = line("event=ts_decode_revocation_unfenced");
     assert!(
         unfenced.contains("ERROR") && unfenced.contains("failed to deregister 1"),

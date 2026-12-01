@@ -36,8 +36,9 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex, MutexGuard,
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -45,12 +46,12 @@ use std::{
 
 use bytes::Bytes;
 
-use super::{parse_status, pool::SlotPool, registration_frames, shard_rows, TransferInfo};
+use super::{TransferInfo, parse_status, pool::SlotPool, registration_frames, shard_rows};
 use crate::{
+    PeerConfig, StartError, Transport,
     control::{EmbeddingItem, EmbeddingReceiver, LandedItem, LandedRequest},
     http, net,
     status::TransferPoll,
-    PeerConfig, StartError, Transport,
 };
 
 /// How long a bootstrap-server lookup may take.
@@ -413,15 +414,17 @@ impl Receiver {
             let stop = stop.clone();
             thread::Builder::new()
                 .name("ts-epd-status".to_owned())
-                .spawn(move || loop {
-                    match statuses.recv_timeout(SOCKET_POLL) {
-                        Ok(frames) => shared.apply(&frames),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if stop.load(Ordering::Relaxed) {
-                                return;
+                .spawn(move || {
+                    loop {
+                        match statuses.recv_timeout(SOCKET_POLL) {
+                            Ok(frames) => shared.apply(&frames),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
                             }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
                 })?;
         }

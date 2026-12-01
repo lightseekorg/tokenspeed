@@ -102,7 +102,8 @@ bool PdTransferInFlight(Role role, const Request& request) {
     }
     switch (role) {
         case Role::kD:
-            return request.IsAnyOf<fsm::RemotePrefilling, fsm::PdTransferring>();
+            return request.IsAnyOf<fsm::RemotePrefilling, fsm::PdTransferring>() ||
+                   (request.Is<fsm::PrefillDone>() && request.ExportingReady());
         case Role::kP:
             // Every page-holding state but Finishing, PdTransferring
             // included: SucceededEvent moves a request to Finishing once the

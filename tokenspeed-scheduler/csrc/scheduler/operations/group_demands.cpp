@@ -50,7 +50,7 @@ std::int32_t groupReserveTokens(const CacheGroupConfig& group, const PrefillRese
     if (group.attn_kind == AttnKind::kState) {
         return 0;
     }
-    if (group.attn_kind == AttnKind::kSlidingWindow) {
+    if (group.attn_kind == AttnKind::kSlidingWindow && !reserve.reserve_completion) {
         // Prepay the growth recycling cannot fund, at most the lookback a token
         // reads (window - 1). A replayable group holds no shared hit page, and
         // once the prompt's own tokens after the hit reach the lookback plus

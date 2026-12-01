@@ -223,7 +223,6 @@ class SamplingBackend(ABC):
     token_derived_slot_state: tuple[str, ...] = ("_sampling_offsets_pool",)
 
     def __init__(self, config: SamplingBackendConfig) -> None:
-
         self.config = config
         if (
             config.enable_output_cumulative_probs
@@ -492,6 +491,15 @@ class SamplingBackend(ABC):
             f"{type(self).__name__} reads whole rows only; it has no "
             "vocab-shard sampling to warm"
         )
+
+    def supports_position_keyed_sampling(self) -> bool:
+        """Whether random draws depend on the request seed and token position.
+
+        First-decode Ready imports rebuild untouched sampling slots through
+        prepare_step. A batch-indexed or advancing coin stream cannot preserve
+        the same continuation when the executor's batch or slot changes.
+        """
+        return False
 
     def reads_only_argmax(self) -> bool:
         """Whether ``sample`` and ``verify`` need nothing of the target logits

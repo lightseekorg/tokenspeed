@@ -88,6 +88,23 @@ set to the gateway only while every report is less than three seconds old.
 The gateway converts these allocator counts to capacity ratios; it must not
 interpret an LCM block as a fixed-size token page.
 
+In a Decode Ready pool each report carries the handshake incarnation, a
+per-process increasing report version and the source observation time in UTC
+milliseconds. The engine stamps a report before enqueuing the output. A
+frontend accepts it only from the registered incarnation at that engine index,
+at a higher version. Source clock adjustments do not change report order. Old and
+unstamped reports cannot refresh a Ready replica. Fresh snapshots require both
+the receipt and the source observation to fall within the freshness window,
+so pool hosts need synchronized clocks. Older serving modes use receipt time.
+
+Ready snapshots count running requests in the native Decoding state alongside
+three populations.
+ready_landing_cleanup counts remote claims that still occupy the source.
+ready_import_preparing counts target preparations until acceptance or safe
+cleanup. ready_executor_owned counts requests accepted for execution, including
+accepted requests waiting for a decode slot. Each replica reports its own
+physical KV occupancy throughout the handoff.
+
 ## Request identity and submission failures
 
 The wire identifies a request and its output stream by `rid` alone. A new
@@ -102,9 +119,94 @@ Output completion and scheduler retirement are separate fences. After the
 output processor forgets a request, the scheduler may still hold it while
 forward results drain or until the next plan removes its finished entry.
 An id in that interval receives a 409 refusal before data-plane admission.
-The check uses the scheduler's existing request lookup; it does not reclaim
-an id ahead of its in-flight work. Once both owners have released an id, this
-admission guard allows it again.
+The admission guard also retains an exact retirement registration while the
+request's asynchronous data-plane cleanup, native transfer or request-owned
+cache operation still owns the old admission. It does not reclaim an ID ahead
+of those fences. Reuse becomes possible only after all of them have retired.
+
+
+### Native retirement receipts
+
+A caller can request the optional request_retirement_v1 receipt with a bounded
+retirement_nonce. Omission requests no frontend receipt. The scheduler, forward
+and release paths are shared with ordinary requests. Every installed admission,
+including a P-stage owner and an import cancelled before it entered the data
+plane, retains its exact RID/admission identity independently of token output.
+An admission refusal resolves the ticket as an error; it is not a successful
+retirement certificate. AdmissionReply carries the installed admission identity
+for accepted atomic submissions and ordinary receipt enrollment.
+
+A Ready preparation can reserve native resources and be revoked in the same
+control round, before its Python admission is queued. The retirement registry
+distinguishes this native-only owner from an admitted data-plane request. The
+control loop validates the complete release batch before retiring Ready state,
+then queues Python cleanup only for registered owners, binding each completion
+to its exact request/admission key. Native-only owners remain enrolled until
+their reservation, scheduler, transport and preparation fences really retire.
+Unknown identities and duplicate physical releases fail before a forward
+operation is queued; an absent Python owner for a registered request remains
+an error.
+
+Preparation control diagnostics record the payload landing identity, target
+identity and deadline at enqueue and local-send completion. Envelope sender
+and recipient fields do not replace those payload identities in a retirement
+audit.
+
+The release operation returns an asynchronous completion from the forward
+thread. It completes after Python removed the request and released its grammar
+and shared-memory owners. Failed cleanup propagates its error and retains the
+remaining request owner. Successfully freed subowners are cleared before another
+cleanup can fail, so a diagnostic retry cannot free a matcher twice. The control
+thread never waits for this completion or runs device work.
+
+A rank-local cleanup error joins the mandatory replica report before any rank
+leaves the round. Every rank then fails with the same cleanup reason and no
+resource certificate. The same report returns the replica's physical release
+fence to Pause; its sole frontend ACK cannot precede a nonleader's release.
+
+RequestRetired is published only after that completion, the exact native
+scheduler/resource query, outstanding forwards, P–D transfers, D–D native
+residencies and writer/nonce grants, and coordinator preparation leases have all
+retired on every member of the actual TP/PP replica. The scheduler query includes
+request-owned load-back and snapshot operations after their Request left its
+registry. Shared immutable prefix references and independently owned cache I/O
+remain available to the cache. Other requests' owners do not delay this proof.
+Terminal output and stage notices remain separate; they precede the certificate
+on the same output FIFO and cannot establish it.
+
+A Description can reach a target after its source's output ended. The source
+therefore owns an exact per-target preparation lease before sending it. Source
+retirement waits for positive evidence for every potential target, including an
+exclusive winner that continues normal generation. Target evidence distinguishes
+no allocation, actual all-rank native retirement, and a sealed quiescent query
+epoch. A seal cannot overwrite an active allocation or unknown DMA. The native
+source certificate carries these nonrecursive proofs; an unselected candidate
+does not compete for the frontend's executor callback.
+
+The certificate identifies the native process incarnation, exact admission,
+full Ready claim when present, and complete rank roster. Ready uses the same
+incarnation as its existing handshake; P receives a fresh replica incarnation.
+Native publication time is audit data. A caller measures its two-second budget
+on one local monotonic clock. Expiry reports pending or failure, retains owners,
+and never manufactures a resource fence.
+
+EPD embedding receives are excluded from this receipt capability: their failed
+receive slots currently use a timed quarantine rather than an exact native
+retirement fence. An explicit receipt request containing EPD embeddings is
+refused before installation, with both the ordinary request error and a failed
+receipt ticket. Ordinary EPD serving retains its existing behavior.
+
+The native client bounds pending tickets and unconsumed notices together.
+RequestRetirement.wait observes a cloneable ticket without consuming a notice;
+timeout and dropping a handle preserve its pending registration. An independent
+next_retired_notice consumer must drain verified certificates even after HTTP
+cancellation. A completed import not yet taken by its Ready handler retains one
+bounded ticket even if the notice was drained first; the handler takes that exact
+native enrollment once and retains it for duplicate stage notices. Exhaustion
+rejects new receipt tracking. Atomic submissions use
+begin_try_generate_with_retirement and preserve the existing capacity decision.
+Remote enrollment enters the native output FIFO before its certificate, and
+only a positive exclusive grant upgrades an import to a frontend receipt.
 
 On disaggregated engines, `bootstrap_room` carries the same one-active-request
 rule across distinct request IDs. Peer state is keyed by room, so every new
@@ -143,6 +245,67 @@ loop finishes and releases those unscheduled requests with a client error
 and continues serving; it starts PD transfers only after submission succeeds.
 Already running requests remain intact. Other requests in a rejected batch
 also receive its error and can be retried with fresh ids.
+
+## Atomic Ready D admission
+
+A Ready D engine advertises try_add_v2 only when it implements native atomic
+admission with attempt-bound replies. TryAddReqInput carries the ordinary
+tokenized request and a fresh client-generated UUID nonce. AdmissionReply
+returns that exact nonce on the existing output connection; the client matches
+RID, selected engine and nonce before resolving a waiter. A delayed reply for
+a cancelled attempt cannot accept, reject or discard a later request that reuses
+the RID. The nonce is required on both wire structures. Capability discovery
+and direct submission require v2 and exact positional layouts for both
+structures; an older try_add capability cannot satisfy this contract.
+Ordinary Add retains its original payload. Accepted means that every replica
+member owns the request's actual completion KV budget and
+request-pool row, and the ordinary data-plane and output records are installed.
+Busy means no request or transfer was installed; the frontend may requeue it.
+Rejected is a definite input refusal. Sending bytes is not an admission ACK.
+An absent or lost ACK has an uncertain outcome: cancel the original identity
+at that engine and do not replay it on another worker. Older engines without
+the capability must be rejected before TryAdd is sent.
+Prompt token ids must be nonnegative before capacity is reserved. This check
+does not equate the input vocabulary with the output head's vocabulary:
+input-only rows and multimodal hash pads can legitimately exceed the latter.
+The client separates the ordered send from the acceptance wait. A frontend
+holds its submission lock only through begin_try_generate, then waits through
+PendingAdmission outside it. Lost ACKs therefore cannot block another rank's
+send or an ordered Drain; the pending owner retains original-identity cancellation.
+
+Before either Add or TryAdd admission, the replica agrees on its leader's
+current UTC time in that round. An idle loop's previous clock cannot validate
+a newly arrived deadline. Both paths retain the same absolute deadline and
+configured maximum remaining lifetime; neither refresh extends the deadline.
+Frontends must leave an explicit budget for their clock's possible lead over
+the native clock when choosing that lifetime. Native admission does not add
+clock tolerance to its occupancy limit.
+
+The native reservation is move-only. It owns actual resources while the
+ordinary grammar queue, embedding staging or pause withholding delays submission,
+and then moves into the same scheduler Request. A failed preparation drops it;
+an admitted request releases resources only through its existing retirement
+path. Frontend death, an output terminal or an expired frontend lease cannot
+release pages still held by an unretired transfer. Ready peer preparations use
+the same reservation before issuing Claim; a Busy target leaves the source
+available to local or other execution. Replica votes discard partial local
+reservations if any member cannot make the same commitment.
+
+The Rust reservation retains its native scheduler owner. Dropping the guard on
+another thread only queues retirement: physical destruction runs under the
+scheduler's next exclusive operation, an admission capacity query, or final
+owner teardown. The event loop reaps dropped preparations before publishing
+load; immutable diagnostics otherwise still see the retained physical pages.
+A guard from another scheduler is rejected before it enters native submission.
+
+This contract uses Ready D's existing no-retraction completion reservation:
+the prompt, declared remaining output and configured overlap headroom, using
+each cache group's own geometry. It is not a second logical quota. Ordinary P
+and fused chunked-prefill admission keep their existing queue semantics and do not
+advertise try_add_v2. Frontend capacity snapshots remain useful routing hints,
+but independent frontends cannot turn those hints into a shared reservation.
+The authoritative decision is the native TryAdd result, including for races
+between frontend submissions and incoming Ready transfers.
 
 ## Principle 1: the loop runs no GPU work, and cannot reach any
 
@@ -1229,6 +1392,21 @@ on both paths: the capturable path's host node runs it inside the forward
 and advances the matchers there; the eager path runs it before the forward
 and the commit advances them.
 
+A first-decode Ready import enters this same admission and grammar queue with
+its reserved admission identity. It does not register another P bootstrap.
+Only after all replica ranks install the matcher and submit the request may
+Ready allocate the D-to-D landing and send Claim. A temporary matcher first
+validates the imported bootstrap token; the installed matcher remains fresh
+until transfer completion. Compilation failure, timeout
+or cancellation releases the target's preparation without publishing a client
+result: the source remains its owner until executor acceptance. The target
+reconstructs the matcher from the original schema, regex, EBNF or structural
+tag, then the ordinary remote-prefill completion advances P's one bootstrap
+token exactly once. The source's advanced matcher and process-local handles
+are never transferred. Final release removes the request from all admission
+queues in the same round; a reused client request ID cannot pick up an old
+compiled grammar or withheld submission before the next queue drain.
+
 ## Request-token history seeds
 
 The control plane owns each request's committed token list. `HistoryRows`
@@ -1544,3 +1722,47 @@ disabled metrics and prefill output do not create an observation.
 Admission failures prepare their final output before logging completion, as the
 other terminal paths do. Preparing that output consumes a sampled TTFT trace;
 completion logging therefore emits no second breakdown for the same request.
+
+
+## Service drain
+
+A service drain closes new admission permanently and lets accepted work finish.
+It is separate from scheduler pause: grammar compilation, staged embeddings,
+PD bootstrap, Ready handshakes and resident decoding continue on the ordinary
+path. Paused or released memory must be resumed before requesting service drain;
+the control refuses that state instead of silently cancelling accepted work.
+
+The control ACK requires local preparation queues, request outputs, scheduler
+requests, cache operations and transfer owners to be empty on every rank. It
+also waits for already queued controls, deferred cache clears and expert
+placement work. Once any DP member starts a service drain, the agreed gate
+stops new periodic expert snapshots on every rank. An owned calculation uses
+the existing commit and chunk-application queue immediately, without waiting
+for future model forwards that will never arrive during shutdown. Any
+unknown DMA retirement keeps the drain pending. Its deadline belongs to the
+caller; expiration is failed shutdown, never evidence that registered pages can
+be recycled. All DP ranks participate in drain agreement even if the control
+reaches them in different rounds. The ACK follows final token output and Ready
+notices in the same output FIFO.
+
+Until this global barrier completes, new controls that mutate scheduling,
+memory, weights, caches or profiling receive an explicit refusal. Read-only
+queries and request cancellation remain available. Local idleness is not
+completion while another DP engine has not closed admission. After the ACK,
+explicit memory release and resume are allowed; service admission remains
+permanently closed.
+
+One native frontend owns an engine group. Its client serializes only the send
+phase of mutating broadcasts, so all DP engines receive Drain and later
+mutations in the same order. It releases that turn before waiting for replies;
+queries and later controls can still receive their responses while Drain waits.
+A send failure or cancellation partway through a broadcast closes that client
+because the DP-wide outcome is unknown. Cancelling only the ACK wait does not
+close the route or establish successful drain.
+
+Drain does not stop the host or close result/control sockets. The frontend first
+waits for its migrated callbacks, source streams and final output writes, then
+asks the owned native process to exit. A process stop request remains distinct
+from a control-only drain. ResumeScheduler cannot reopen service admission.
+The control capability is declared in the engine handshake; a mismatched client
+fails explicitly before sending it.

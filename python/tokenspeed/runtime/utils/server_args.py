@@ -685,6 +685,9 @@ class ServerArgs:
     # L2, the tails of ``retraction_snapshot_max_requests`` images with L2
     # (cache/l2/sizing.py). When 0, the request cap derives from rank-local
     # resident capacity, including decode extra slots (resolve_retraction_snapshot_options).
+    decode_consumption: str = "local"
+    decode_retraction_policy: str = "capacity"
+    decode_ready_config: str | None = None
     retraction_snapshot_host_gb: float = 0.0
     retraction_snapshot_ratio: float | None = None
     retraction_snapshot_max_requests: int = 0
@@ -1873,6 +1876,51 @@ class ServerArgs:
         to no pool here with a log, as the KVStore's are off on the encode
         role.
         """
+        if self.decode_consumption not in ("local", "peer"):
+            raise ValueError("--decode-consumption must be local or peer")
+        if self.decode_retraction_policy not in ("capacity", "disabled"):
+            raise ValueError("--decode-retraction-policy must be capacity or disabled")
+        peer = self.decode_consumption == "peer"
+        if peer != (self.decode_ready_config is not None):
+            raise ValueError(
+                "--decode-ready-config is required exactly with peer consumption"
+            )
+        if peer:
+            if self.enable_startup_requests:
+                raise ValueError(
+                    "Decode Ready v1 requires normal post-startup admission"
+                )
+            if self.decode_retraction_policy != "disabled":
+                raise ValueError(
+                    "peer consumption requires --decode-retraction-policy disabled"
+                )
+            if self.stream_interval != 1 or self.pipeline_parallel_size != 1:
+                raise ValueError("Decode Ready v1 requires stream interval 1 and PP=1")
+            if self.speculative_algorithm is not None or self.allow_reload_forward:
+                raise ValueError(
+                    "Decode Ready v1 requires ordinary decode and immutable forward code"
+                )
+        if self.decode_retraction_policy == "disabled":
+            if self.disaggregation_mode != "decode":
+                raise ValueError(
+                    "--decode-retraction-policy disabled requires a decode engine"
+                )
+            if (
+                self.retraction_snapshot_ratio not in (None, 0)
+                or self.retraction_snapshot_host_gb != 0
+                or self.retraction_snapshot_max_requests != 0
+                or self.debug_force_retraction_interval != 0
+                or self.debug_force_retraction_max_per_request is not None
+            ):
+                raise ValueError(
+                    "disabled retraction conflicts with snapshot sizing or forced retraction"
+                )
+            if self.kv_offload_config is not None:
+                raise ValueError(
+                    "disabled retraction requires device-resident KV capacity"
+                )
+            self.retraction_snapshot_ratio = 0.0
+            return
         forced_cap = self.debug_force_retraction_max_per_request
         if forced_cap is not None:
             if type(forced_cap) is not int or not 1 <= forced_cap <= 2**31 - 1:
@@ -3973,6 +4021,22 @@ class ServerArgs:
             "docs/configuration/server.md for the keys and their defaults.",
         )
         # Retraction snapshot pool
+        parser.add_argument(
+            "--decode-consumption",
+            choices=("local", "peer"),
+            default=ServerArgs.decode_consumption,
+            help="Use the decode replica directly, or claim complete requests from a Decode Ready pool.",
+        )
+        parser.add_argument(
+            "--decode-retraction-policy",
+            choices=("capacity", "disabled"),
+            default=ServerArgs.decode_retraction_policy,
+            help="On Decode, disabled reserves each request's full output budget before bootstrap.",
+        )
+        parser.add_argument(
+            "--decode-ready-config",
+            help="Path to this replica's versioned peer pool and intake limits (JSON).",
+        )
         parser.add_argument(
             "--retraction-snapshot-host-gb",
             type=float,

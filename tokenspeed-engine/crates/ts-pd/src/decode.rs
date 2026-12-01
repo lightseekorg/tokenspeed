@@ -33,8 +33,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc, Condvar, Mutex, MutexGuard,
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -43,21 +44,24 @@ use std::{
 use ts_collective::{Group, Mesh, Reduce};
 
 use crate::{
+    PeerConfig, StartError, Transport,
     batch::{BatchRows, Staged},
     control::{
-        stalled_drains, BootstrapInfo, Draining, PdError, PdEvent, RemotePrefill, TransferPeer,
+        BootstrapInfo, Draining, PdError, PdEvent, RemotePrefill, TransferPeer, stalled_drains,
     },
     http,
     layout::{
         contract::Contract,
         manifest::{build_manifest, validate_manifest},
-        registration::{plan_route, PrefillRoute},
+        registration::{PrefillRoute, plan_route},
     },
     sleep_or_stop,
     status::{RoomTable, TransferPoll},
     wire::{self, StatusMessage},
-    PeerConfig, StartError, Transport,
 };
+
+#[path = "ready.rs"]
+pub mod ready;
 
 /// How often an idle socket thread checks for shutdown.
 const SOCKET_POLL: Duration = Duration::from_millis(100);
@@ -80,6 +84,12 @@ const REGISTRATION_RESEND: Duration = Duration::from_secs(1);
 /// A Decode rank's settings.
 #[derive(Debug, Clone)]
 pub struct DecodeConfig {
+    /// Stable control port for configured Decode Ready peers. None selects an ephemeral port.
+    pub ready_control_port: Option<u16>,
+    /// Native D-to-D writer tasks per rank; zero when Ready is disabled.
+    pub ready_write_tasks: usize,
+    /// Pool key for authenticating control messages and native descriptors.
+    pub ready_control_key: Option<ready::ControlKey>,
     /// What both roles share.
     pub peer: PeerConfig,
     /// What this rank registers with a Prefill rank: its cache arena base,
@@ -145,6 +155,7 @@ struct Cancellation {
 
 #[derive(Default)]
 struct State {
+    ready: ready::Residencies,
     /// Changes whenever the cache is restored, even if its address is reused.
     cache_id: String,
     rooms: RoomTable,
@@ -257,18 +268,18 @@ impl State {
                 // -1 is a rank without one.
                 let token = match message.bootstrap_token {
                     -1 => None,
-                    token => {
-                        match i32::try_from(token).ok().filter(|token| *token >= 0) {
-                            Some(token) => Some(token),
-                            None => {
-                                self.fail(
+                    token => match i32::try_from(token).ok().filter(|token| *token >= 0) {
+                        Some(token) => Some(token),
+                        None => {
+                            self.fail(
                                 room,
-                                format!("Received KV completion with an invalid first token {token}"),
+                                format!(
+                                    "Received KV completion with an invalid first token {token}"
+                                ),
                             );
-                                return;
-                            }
+                            return;
                         }
-                    }
+                    },
                 };
                 let pending = self.pending.entry(room).or_default();
                 if let Some(token) = token {
@@ -469,6 +480,7 @@ impl Drop for Revocation {
 }
 
 struct Shared {
+    ready_control_key: Option<ready::ControlKey>,
     transport: Arc<Transport>,
     state: Mutex<State>,
     local_ip: String,
@@ -894,7 +906,10 @@ impl Shared {
         }
         {
             let mut state = self.state();
-            if state.revoking || state.revocation_not_before.is_some_and(|at| now < at) {
+            if state.revoking
+                || state.ready.pins_revocation()
+                || state.revocation_not_before.is_some_and(|at| now < at)
+            {
                 return;
             }
             state.revoking = true;
@@ -1100,6 +1115,9 @@ impl DecodeOutbox {
                     .to_owned(),
             );
         }
+        if state.ready.pins_registration() {
+            return Err("cannot release a cache reserved by a Decode Ready handoff".to_owned());
+        }
         let mut receiving: Vec<u64> = state.tracked.iter().copied().collect();
         if !receiving.is_empty() {
             receiving.sort_unstable();
@@ -1118,6 +1136,9 @@ impl DecodeOutbox {
             .map_err(StartError::CacheIdentity)
             .map_err(|error| error.to_string())?;
         let mut state = self.shared.state();
+        if state.ready.pins_registration() || state.revoking {
+            return Err("cannot replace a cache reserved by a Decode Ready handoff".to_owned());
+        }
         self.shared.transport.restore_regions(true)?;
         state.cache_id = cache_id;
         state.connections.clear();
@@ -1145,6 +1166,9 @@ impl DecodeOutbox {
         let layout = &self.shared.layout;
         let mut pending = Vec::new();
         for (index, rid) in rows.request_ids.iter().enumerate() {
+            if self.shared.capture_ready_row(rid, &rows, index)? {
+                continue;
+            }
             let Some(room) = self.shared.state().rooms_by_rid.get(rid).copied() else {
                 continue;
             };
@@ -1246,6 +1270,7 @@ struct Receiver {
 
 /// A Decode rank's PD transfer peer.
 pub struct DecodePeer {
+    ready_writes: ready::Writes,
     shared: Arc<Shared>,
     connect: HashMap<String, mpsc::Sender<u64>>,
     stop: Arc<AtomicBool>,
@@ -1266,11 +1291,30 @@ impl DecodePeer {
     /// Start the transfer engine, register the cache, open the status
     /// socket and start the threads.
     pub fn start(config: DecodeConfig) -> Result<(Self, DecodeOutbox), StartError> {
+        if config.ready_control_port.is_some() != config.ready_control_key.is_some()
+            || (config.ready_control_port.is_some()
+                && !(1..=4096).contains(&config.ready_write_tasks))
+            || (config.ready_control_port.is_none() && config.ready_write_tasks != 0)
+        {
+            return Err(StartError::ReadyConfig);
+        }
         let layout = Contract::from_wire(&config.layout)?;
+        if config.ready_control_key.is_some() {
+            ready::check_layout(&layout)
+                .map_err(|reason| StartError::Layout(crate::LayoutError(reason)))?;
+        }
         let cache_id = crate::new_instance_id().map_err(StartError::CacheIdentity)?;
         let (incoming, messages) = mpsc::channel::<Vec<bytes::Bytes>>();
-        let transport = Transport::start(&config.peer, incoming)?;
+        let transport = Transport::start_at(
+            &config.peer,
+            incoming,
+            config
+                .ready_control_port
+                .zip(config.ready_control_key.clone())
+                .map(|(port, key)| (port, key, config.ready_write_tasks)),
+        )?;
         let shared = Arc::new(Shared {
+            ready_control_key: config.ready_control_key,
             transport,
             state: Mutex::new(State {
                 cache_id,
@@ -1347,6 +1391,7 @@ impl DecodePeer {
         };
         Ok((
             Self {
+                ready_writes: ready::Writes::default(),
                 shared,
                 connect: HashMap::new(),
                 stop,
@@ -1438,7 +1483,17 @@ fn join_host_port(host: &str, port: u16) -> String {
 }
 
 impl TransferPeer for DecodePeer {
+    fn ready_transport(&mut self) -> Option<&mut dyn ready::ReadyTransport> {
+        self.shared.ready_control_key.as_ref()?;
+        Some(self)
+    }
+
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError> {
+        if self.shared.state().ready.admission_blocked() {
+            return Err(PdError::Peer(
+                "Decode Ready transport retirement is unconfirmed".into(),
+            ));
+        }
         let room = bootstrap.room;
         if self.receivers.contains_key(rid) {
             return Err(PdError::Peer(format!(
@@ -1657,6 +1712,7 @@ impl TransferPeer for DecodePeer {
                 let bootstrap_token = landed.bootstrap_token.ok_or_else(|| {
                     PdError::Peer(format!("{rid}'s KV landed without its first token"))
                 })?;
+                state.ready.landed(rid);
                 drop(state);
                 tracing::info!(
                     rid,
@@ -1703,7 +1759,11 @@ impl TransferPeer for DecodePeer {
     fn record_usage(&mut self, _rid: &str, _cached_tokens: i64, _bootstrap_logprob: Option<f64>) {}
 
     fn has_in_flight(&self) -> bool {
-        !self.order.is_empty()
+        !self.order.is_empty() || self.shared.state().ready.pins_registration()
+    }
+
+    fn request_retirement_pending(&self, rid: &str) -> bool {
+        self.receivers.contains_key(rid)
     }
 
     fn has_room(&self, room: u64) -> bool {

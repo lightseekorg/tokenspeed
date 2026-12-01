@@ -409,6 +409,7 @@ impl Replica {
                 tokens,
                 max_new_tokens: 1,
                 max_cached_prefix_tokens: i32::MAX,
+                imported_ready: false,
             }])
             .unwrap();
     }

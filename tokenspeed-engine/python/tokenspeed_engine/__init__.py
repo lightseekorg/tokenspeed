@@ -44,6 +44,7 @@ from tokenspeed_engine._native import (
     Frontend,
     FrontendListener,
     L3Executor,
+    LoadSnapshot,
     PendingFrontend,
 )
 
@@ -53,6 +54,7 @@ __all__ = [
     "Frontend",
     "FrontendListener",
     "L3Executor",
+    "LoadSnapshot",
     "PendingFrontend",
     "host_binary",
 ]

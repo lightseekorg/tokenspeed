@@ -93,7 +93,7 @@ enum Op {
     Barrier {
         reply: mpsc::SyncSender<Result<(), String>>,
     },
-    Release(Vec<String>),
+    Release { rids: Vec<String>, reply: mpsc::SyncSender<Result<(), String>> },
     Land {
         spec_candidates: Option<(i32, Vec<i32>)>,
         cache_slot: Option<i32>,
@@ -159,7 +159,7 @@ impl Op {
             Op::AttachGrammars(_) => "Op::AttachGrammars",
             Op::Committed(_) => "Op::Committed",
             Op::Barrier { .. } => "Op::Barrier",
-            Op::Release(_) => "Op::Release",
+            Op::Release { .. } => "Op::Release",
             Op::Land { .. } => "Op::Land",
             Op::IdleForward { .. } => "Op::IdleForward",
             Op::CheckWeightUpdate { .. } => "Op::CheckWeightUpdate",
@@ -504,8 +504,10 @@ impl DataPlane for PythonDataPlane {
             .collect()
     }
 
-    fn release(&mut self, rids: &[String]) -> Result<(), DataPlaneError> {
-        self.queue(Op::Release(rids.to_vec()))
+    fn release(&mut self, rids: &[String]) -> Result<mpsc::Receiver<Result<(), String>>, DataPlaneError> {
+        let (reply, completion) = mpsc::sync_channel(1);
+        self.queue(Op::Release { rids: rids.to_vec(), reply })?;
+        Ok(completion)
     }
 
     fn land(
@@ -517,6 +519,16 @@ impl DataPlane for PythonDataPlane {
             spec_candidates,
             cache_slot,
         })
+    }
+
+    fn land_ready(
+        &mut self,
+        slot: Option<i32>,
+    ) -> Result<mpsc::Receiver<Result<(), String>>, DataPlaneError> {
+        self.land(None, slot)?;
+        let (reply, completion) = mpsc::sync_channel(1);
+        self.queue(Op::Barrier { reply })?;
+        Ok(completion)
     }
 
     fn idle_forward(&mut self, dp: &DpRound) -> Result<(), DataPlaneError> {
@@ -692,6 +704,7 @@ fn forward_loop(
             // Nothing runs after a failure; a waiting caller learns of it.
             match op {
                 Op::Barrier { reply }
+                | Op::Release { reply, .. }
                 | Op::IdleForward { reply, .. }
                 | Op::CommitWeightUpdate { reply, .. }
                 | Op::ReleaseMemory { reply, .. }
@@ -712,7 +725,6 @@ fn forward_loop(
                 Op::Admit(_)
                 | Op::Execute(_)
                 | Op::Committed(_)
-                | Op::Release(_)
                 | Op::Land { .. }
                 | Op::EpdPublish(_)
                 | Op::AttachGrammars(_) => {}
@@ -846,8 +858,9 @@ fn run(
         Op::Barrier { reply } => {
             answer(reply, Ok(()))?;
         }
-        Op::Release(rids) => {
-            plane.call_method1("release", (rids,)).map_err(python)?;
+        Op::Release { rids, reply } => {
+            let done = plane.call_method1("release", (rids,)).map(drop).map_err(python);
+            answer(reply, done)?;
         }
         Op::Land {
             spec_candidates,

@@ -30,12 +30,12 @@ use std::{
 };
 
 use bytes::Bytes;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use ts_collective::{Group, Listener, Mesh};
 use ts_pd::{
-    layout::{contract::Contract, manifest::BlockTable},
     BatchRows, BootstrapInfo, BootstrapServer, DecodeConfig, DecodePeer, Layerwise, PdEvent,
     PeerConfig, PrefillConfig, PrefillLayout, PrefillPeer, Registry, TransferPeer,
+    layout::{contract::Contract, manifest::BlockTable},
 };
 
 pub(crate) const BYTES: usize = 4096;
@@ -256,6 +256,7 @@ pub(crate) fn pair_on_port_with_metrics(
         decode_allocation_policy,
         metrics,
         Duration::from_secs(60),
+        None,
     )
 }
 
@@ -278,11 +279,12 @@ pub(crate) fn pair_with_waiting_timeout(
         "early",
         None,
         waiting_timeout,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pair_configured(
+pub(crate) fn pair_configured(
     library: PathBuf,
     source: &[u8],
     destination: &[u8],
@@ -292,6 +294,7 @@ fn pair_configured(
     decode_allocation_policy: &str,
     metrics: Option<std::sync::Arc<ts_metrics::KvTransferMetrics>>,
     waiting_timeout: Duration,
+    ready_control_key: Option<ts_pd::ready::ControlKey>,
 ) -> Pair {
     let server = BootstrapServer::start(port, Registry::CacheLayouts).unwrap();
     let port = server.port();
@@ -336,6 +339,9 @@ fn pair_configured(
     .unwrap();
     let destination_base = destination.as_ptr() as u64;
     let (decode, decode_outbox) = DecodePeer::start(DecodeConfig {
+        ready_control_port: ready_control_key.as_ref().map(|_| 0),
+        ready_write_tasks: if ready_control_key.is_some() { 16 } else { 0 },
+        ready_control_key,
         peer: peer_config(library, destination),
         arena_base: destination_base,
         layout: layout(Some(destination_base)).into_bytes(),

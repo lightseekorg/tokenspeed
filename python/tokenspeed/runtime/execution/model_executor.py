@@ -462,6 +462,9 @@ class ModelExecutorConfig:
     # Sleep/wake (--enable-memory-saver): decode CUDA graphs are captured into
     # the memory saver's ``cuda_graph`` region so a release can free them.
     enable_memory_saver: bool
+    # Execution groups span attention-DP workers. Routing DP alone does not
+    # require gathered token counts or a shared graph/eager decision.
+    requires_forward_coordination: bool
     enable_nan_detection: bool = False
     disable_autotune: bool = False
     enable_cudagraph_gc: bool = False
@@ -584,6 +587,7 @@ class ModelExecutorConfig:
             query_shard_size=server_args.mapping.attn.qcp_size,
             query_shard_rank=server_args.mapping.attn.qcp_rank,
             enable_memory_saver=server_args.enable_memory_saver,
+            requires_forward_coordination=server_args.mapping.requires_forward_coordination,
             data_parallel_size=server_args.mapping.attn.dp_size,
             attention_tp_size=server_args.mapping.attn.tp_size,
             moe_tp_ep_size=server_args.mapping.moe.tp_ep_size,
@@ -2901,7 +2905,7 @@ class ModelExecutor:
                 )
                 ctx.apply_dp_metadata(
                     dp_metadata,
-                    required=self.model_runner.mapping.requires_forward_coordination,
+                    required=self.config.requires_forward_coordination,
                 )
                 with nvtx_range("sampling_prep", color="yellow"):
                     sampling_start = time.perf_counter() if timing_enabled else 0.0

@@ -64,6 +64,7 @@ void Scheduler::handleEvent(const cache::DiskDone& event) {
 }
 
 void Scheduler::prepareDisk(Request& request) {
+    if (request.ImportedReady()) return;
     const DiskConfig& limits = disk_transfers_->Config();
     if (auto* state = request.GetIf<fsm::Prefetching>()) {
         if (!state->lease.IssuedBy(*disk_transfers_)) return;

@@ -62,10 +62,11 @@ pub use control::{
     BootstrapInfo, EmbeddingChunk, EmbeddingItem, EmbeddingReceiver, EmbeddingSender, LandedItem,
     LandedRequest, PdError, PdEvent, RemotePrefill, TransferPeer,
 };
+pub use decode::ready;
 pub use decode::{DecodeConfig, DecodeOutbox, DecodePeer};
 pub use layout::{
-    registration::{PrefillLayout, PrefillRoute},
     LayoutError,
+    registration::{PrefillLayout, PrefillRoute},
 };
 pub use net::{NetError, SendError, Sockets};
 pub use prefill::{Layerwise, PrefillConfig, PrefillOutbox, PrefillPeer};
@@ -123,6 +124,9 @@ const DESCRIPTOR_BATCH: usize = 4096;
 /// A peer that failed to start.
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
+    /// Incomplete Decode Ready endpoint configuration.
+    #[error("Decode Ready requires a control port and a pool key together")]
+    ReadyConfig,
     /// The transfer engine failed.
     #[error(transparent)]
     Engine(#[from] ts_mooncake::Error),
@@ -173,6 +177,9 @@ struct Transport {
     /// advertised to EPD senders that still use the public engine.
     cache_sender: Mutex<CacheSender>,
     sockets: net::Sockets,
+    // Registered host storage must outlive the native engines above.
+    ready_nonces: Option<Arc<ready::NoncePool>>,
+    ready_inbox: Option<Arc<ready::Inbox>>,
 }
 
 struct CacheSender {
@@ -186,14 +193,34 @@ impl Transport {
         config: &PeerConfig,
         incoming: std::sync::mpsc::Sender<Vec<bytes::Bytes>>,
     ) -> Result<Arc<Self>, StartError> {
+        Self::start_at(config, incoming, None)
+    }
+
+    fn start_at(
+        config: &PeerConfig,
+        incoming: std::sync::mpsc::Sender<Vec<bytes::Bytes>>,
+        ready_endpoint: Option<(u16, ready::ControlKey, usize)>,
+    ) -> Result<Arc<Self>, StartError> {
         let library = ts_mooncake::Library::load(&config.library)?;
+        let port = ready_endpoint.as_ref().map_or(0, |(port, _, _)| *port);
+        let ready_nonces = ready_endpoint
+            .as_ref()
+            .map(|(_, _, tasks)| Arc::new(ready::NoncePool::new(*tasks)));
+        let ready_inbox = ready_endpoint.map(|(_, key, _)| Arc::new(ready::Inbox::new(key)));
+        let mut regions = config.regions.clone();
+        if let Some(pool) = &ready_nonces {
+            if !library.reads_spans() {
+                return Err(ts_mooncake::Error::NoReads(config.library.clone()).into());
+            }
+            regions.extend(pool.regions());
+        }
         let engine = Engine::start(
             library.clone(),
             &config.local_ip,
             &config.protocol,
             &config.ib_device,
         )?;
-        for &(addr, length) in &config.regions {
+        for &(addr, length) in &regions {
             engine.register(addr, length)?;
         }
         tracing::info!(
@@ -202,20 +229,32 @@ impl Transport {
             ib_device = config.ib_device,
             "Mooncake transfer engine ready"
         );
-        let sockets = net::Sockets::start(&config.local_ip, incoming)?;
+        let inbox = ready_inbox.clone();
+        let sockets = net::Sockets::dispatch(&config.local_ip, port, move |frames| {
+            if ready::is_control(&frames) {
+                if let Some(inbox) = &inbox {
+                    inbox.receive(&frames);
+                }
+                true
+            } else {
+                incoming.send(frames).is_ok()
+            }
+        })?;
         let engine = Arc::new(engine);
         Ok(Arc::new(Self {
             library,
             local_ip: config.local_ip.clone(),
             protocol: config.protocol.clone(),
             ib_device: config.ib_device.clone(),
-            regions: config.regions.clone(),
+            regions,
             engine: RwLock::new(engine.clone()),
             cache_sender: Mutex::new(CacheSender {
                 engine,
                 sessions: HashMap::new(),
             }),
             sockets,
+            ready_nonces,
+            ready_inbox,
         }))
     }
 
@@ -392,34 +431,40 @@ impl Transport {
         cache_id: &str,
         copies: &[Copy],
     ) -> Result<(), ts_mooncake::Error> {
-        let engine = {
-            let mut sender = self
-                .cache_sender
-                .lock()
-                .expect("the cache sender lock is poisoned");
-            if sender
-                .sessions
-                .get(session)
-                .is_some_and(|previous| previous != cache_id)
-            {
-                let engine = Engine::start(
-                    self.library.clone(),
-                    &self.local_ip,
-                    &self.protocol,
-                    &self.ib_device,
-                )?;
-                for &(addr, length) in &self.regions {
-                    engine.register(addr, length)?;
-                }
-                sender.engine = Arc::new(engine);
-                sender.sessions.clear();
-            }
-            sender
-                .sessions
-                .insert(session.to_owned(), cache_id.to_owned());
-            sender.engine.clone()
-        };
+        let engine = self.cache_engine(session, cache_id)?;
         Self::write_on_engine(&engine, session, copies)
+    }
+
+    fn cache_engine(
+        &self,
+        session: &str,
+        cache_id: &str,
+    ) -> Result<Arc<Engine>, ts_mooncake::Error> {
+        let mut sender = self
+            .cache_sender
+            .lock()
+            .expect("the cache sender lock is poisoned");
+        if sender
+            .sessions
+            .get(session)
+            .is_some_and(|previous| previous != cache_id)
+        {
+            let engine = Engine::start(
+                self.library.clone(),
+                &self.local_ip,
+                &self.protocol,
+                &self.ib_device,
+            )?;
+            for &(addr, length) in &self.regions {
+                engine.register(addr, length)?;
+            }
+            sender.engine = Arc::new(engine);
+            sender.sessions.clear();
+        }
+        sender
+            .sessions
+            .insert(session.to_owned(), cache_id.to_owned());
+        Ok(sender.engine.clone())
     }
 
     fn write_on_engine(
