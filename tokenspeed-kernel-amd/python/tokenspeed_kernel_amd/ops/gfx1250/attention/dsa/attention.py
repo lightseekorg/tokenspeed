@@ -990,10 +990,12 @@ def _dsa_selected_wmma_reduce_kernel(
             (m_max + gl.log2(l_total)) / _INV_LN2,
             -float("inf"),
         )
+        lse_offsets = gl.arange(0, 1, layout=gl.SliceLayout(0, split_head_layout))
         gl.store(
             lse_out
             + token.to(tl.int64) * stride_lse_t
-            + head.to(tl.int64) * stride_lse_h,
+            + head.to(tl.int64) * stride_lse_h
+            + lse_offsets,
             lse,
         )
 
