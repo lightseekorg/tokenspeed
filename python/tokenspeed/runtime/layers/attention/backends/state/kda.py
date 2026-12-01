@@ -279,12 +279,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # it before its first forward. A verify round applies it only within
         # [0, capacity - window]; past that its prepare folds the records.
         self._replay_length: torch.Tensor | None = None
-        # INT64 [max_bs] each: the verify round's decode rows, left-aligned so a
-        # captured graph reads them at fixed addresses. _decode_execution_slots
-        # copies their rows of _execution_slots (the records' index);
-        # _decode_request_slots copies their req_pool_indices (the stop flags'
-        # index), which may be a temporary.
+        # INT64 [max_bs]: the verify round's decode execution slots, left-aligned
+        # so a captured graph reads them at fixed addresses.
         self._decode_execution_slots: torch.Tensor | None = None
+        # Reference to this round's decode req_pool_indices for eager commit stop-flag lookup.
         self._decode_request_slots: torch.Tensor | None = None
         # The recurrent state dtype every layer shares (validate_cache_pool).
         self._retained_state_dtype: torch.dtype | None = None
@@ -619,9 +617,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
             self._decode_execution_slots = torch.zeros(
                 self.max_bs, dtype=torch.int64, device=self.device
             )
-            self._decode_request_slots = torch.zeros(
-                self.max_bs, dtype=torch.int64, device=self.device
-            )
             if self._verify_split_producers and first_conv.is_cuda:
                 self._verify_producer_stream = torch.cuda.Stream(
                     device=first_conv.device, priority=-1
@@ -771,7 +766,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         draft_token_num: int,
         req_pool_indices: torch.Tensor,
     ) -> None:
-        self._decode_request_slots[:bs].copy_(req_pool_indices[:bs])
+        self._decode_request_slots = req_pool_indices[:bs]
         if self._replay_record_metadata is not None and seq_lens.is_cuda:
             from tokenspeed_kernel.ops.attention.kda.vllm_recoverssm import (
                 prepare_recoverssm_metadata,
@@ -946,7 +941,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 self._replay_record_metadata,
                 self._replay_record_stamps,
                 self._decode_execution_slots,
-                self._decode_request_slots,
             )
             if tensor is not None
         )
@@ -1164,6 +1158,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             recurrent_state_dtype=state.dtype,
         )
         self._verify_commit_ctx = None
+        self._decode_request_slots = None
         return
 
     @override

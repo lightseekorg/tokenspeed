@@ -230,6 +230,6 @@ def kda_verify_workspace_bytes(
     metadata_bytes = num_layers * (descriptor_columns * 8 + 4)
     metadata_bytes += group_count * 4 * 8
     metadata_bytes += (2 * group_count + 1) * config.max_bs * 4
-    metadata_bytes += config.max_bs * 5 * 8
+    metadata_bytes += config.max_bs * 4 * 8
     metadata_bytes += num_layers * config.max_bs * draft_token_num * 2 * 8
     return retained_bytes + qkv_bytes + metadata_bytes
