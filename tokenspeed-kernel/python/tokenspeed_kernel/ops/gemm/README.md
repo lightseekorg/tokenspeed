@@ -433,11 +433,15 @@ at 192 rows. At 256 rows the latent alone was faster in situ (10.6 against 7.0
 + 5.9 us) but started the routed experts 5.3 us later beside cuBLASLt's whole-K
 shared gate/up, so it keeps cuBLASLt there. The shared gate/up serves 65 to 128
 rows, 7.5 + 3.1 us against 9.5 us at 128 rows; at 256 rows cuBLASLt already
-runs it whole-K. Other
-rows keep cuBLASLt, and weights wider than 1536 rows were not measured. Once
-serving, a tactic startup did not compile is declined, so no batch shape
-compiles on the forward thread. Each output is the FP32 sum of the same
-products in another order, rounded once to BF16.
+runs it whole-K.
+
+Other rows keep cuBLASLt, and weights wider than 1536 rows were not measured.
+
+Once serving, a tactic startup did not compile is declined, so no batch shape
+compiles on the forward thread.
+
+Each output is the FP32 sum of the same products in another order, rounded once
+to BF16.
 
 The router keeps cuBLASLt: its FP32 logits choose the top-16 experts, and
 another summation order changes the choice on near-ties (7 of 268,800 tokens

@@ -60,6 +60,7 @@ import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.communication.triton import gather_mailbox_blocks
 from tokenspeed_kernel.ops.gemm.cute_dsl import (
+    SPLITK_PROJECTION_CTAS,
     cute_dsl_splitk_projection,
     splitk_projection_tactic,
 )
@@ -305,7 +306,11 @@ class _MulticastVaGemm:
         published = self._block[:tokens]
         if self._publish_gemm is None:
             tactic = splitk_projection_tactic(
-                hidden_states, weight_block, published, rows=_SPLITK_ROWS
+                hidden_states,
+                weight_block,
+                published,
+                rows=_SPLITK_ROWS,
+                max_ctas=SPLITK_PROJECTION_CTAS,
             )
             if tactic is None:
                 torch.mm(hidden_states, weight_block.t(), out=published)

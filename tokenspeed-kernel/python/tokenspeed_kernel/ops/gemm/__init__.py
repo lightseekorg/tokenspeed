@@ -3230,7 +3230,11 @@ def _try_cute_dsl_splitk_sm107(
     """Run K3's shared gate/up on the SM107 cluster split-K into a new BF16
     output, or return None when the call is ineligible."""
     tactic = splitk_projection_tactic(
-        activation, weight, None, rows=_KIMI3_SHARED_SPLITK_ROWS
+        activation,
+        weight,
+        None,
+        rows=_KIMI3_SHARED_SPLITK_ROWS,
+        max_ctas=SPLITK_PROJECTION_CTAS,
     )
     if tactic is None:
         return None
@@ -4670,6 +4674,7 @@ from tokenspeed_kernel.ops.gemm.cute_dsl import (  # noqa: E402
     cute_dsl_ll_bf16_router,
     cute_dsl_splitk_projection,
     ll_bf16_router_supported,
+    SPLITK_PROJECTION_CTAS,
     splitk_projection_tactic,
 )
 from tokenspeed_kernel.ops.gemm.flashinfer import (  # noqa: E402

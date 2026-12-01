@@ -41,6 +41,7 @@ from tokenspeed_kernel.ops.gemm import (
     kimi3_shared_situ_projection,
 )
 from tokenspeed_kernel.ops.gemm.cute_dsl import (
+    SPLITK_PROJECTION_CTAS,
     cute_dsl_splitk_projection,
     splitk_projection_tactic,
 )
@@ -120,7 +121,9 @@ def test_every_served_row_gets_a_fitting_tactic_and_exact_output(
     exact = _exact(x, w)
     for m in rows:
         out = _nan(m, n)
-        tactic = splitk_projection_tactic(x[:m], w, out, rows=rows)
+        tactic = splitk_projection_tactic(
+            x[:m], w, out, rows=rows, max_ctas=SPLITK_PROJECTION_CTAS
+        )
         assert tactic is not None, m
         mma_m, mma_n, split, _ = tactic
         assert n // mma_m * -(-m // mma_n) * split <= _platform.sm_count // 2, m
@@ -174,7 +177,9 @@ def test_graph_replay_reads_the_activations_written_after_capture() -> None:
     w = _integers(LATENT_SHARD, HIDDEN, seed=21)
     mailbox = _nan(m, LATENT)
     block = mailbox[:, BLOCK]
-    tactic = splitk_projection_tactic(x, w, block, rows=_SPLITK_ROWS)
+    tactic = splitk_projection_tactic(
+        x, w, block, rows=_SPLITK_ROWS, max_ctas=SPLITK_PROJECTION_CTAS
+    )
     cute_dsl_splitk_projection(x, w, block, tactic)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -213,12 +218,18 @@ def test_serving_declines_a_tactic_startup_did_not_compile(
     x = _integers(72, HIDDEN, seed=50)
     w = _integers(SHARED_GATE_UP, HIDDEN, seed=51)
     rows = _KIMI3_SHARED_SPLITK_ROWS
-    assert splitk_projection_tactic(x, w, None, rows=rows) is None
+    assert (
+        splitk_projection_tactic(x, w, None, rows=rows, max_ctas=SPLITK_PROJECTION_CTAS)
+        is None
+    )
     assert not _ran_split_k(lambda: _shared(x, w))
     monkeypatch.setattr(compile_monitor, "_serving", False)
     _shared(x, w)
     monkeypatch.setattr(compile_monitor, "_serving", True)
-    assert splitk_projection_tactic(x, w, None, rows=rows) is not None
+    assert (
+        splitk_projection_tactic(x, w, None, rows=rows, max_ctas=SPLITK_PROJECTION_CTAS)
+        is not None
+    )
     with assert_no_cute_compile():
         assert _ran_split_k(lambda: _shared(x, w))
 
@@ -228,7 +239,9 @@ def test_mismatched_operands_raise(case: str) -> None:
     x = _integers(128, HIDDEN, seed=60)
     w = _integers(LATENT_SHARD, HIDDEN, seed=61)
     out = torch.empty(128, LATENT_SHARD, device="cuda", dtype=torch.bfloat16)
-    mma_m, mma_n, _, stages = splitk_projection_tactic(x, w, out, rows=_SPLITK_ROWS)
+    mma_m, mma_n, _, stages = splitk_projection_tactic(
+        x, w, out, rows=_SPLITK_ROWS, max_ctas=SPLITK_PROJECTION_CTAS
+    )
     short = HIDDEN - 128
     x_short, w_short = x[:, :short].contiguous(), w[:, :short].contiguous()
     operands = {
@@ -274,7 +287,9 @@ def test_a_concurrent_word_poller_sees_no_torn_word(m: int) -> None:
     mailbox = torch.empty(m, LATENT, device="cuda", dtype=torch.bfloat16)
     words = mailbox.view(torch.int32)
     block = mailbox[:, BLOCK]
-    tactic = splitk_projection_tactic(x, w, block, rows=_SPLITK_ROWS)
+    tactic = splitk_projection_tactic(
+        x, w, block, rows=_SPLITK_ROWS, max_ctas=SPLITK_PROJECTION_CTAS
+    )
     cute_dsl_splitk_projection(x, w, block, tactic)
     count, row_words = m * LATENT_SHARD // 2, LATENT_SHARD // 2
     seen = torch.empty(count, device="cuda", dtype=torch.int32)

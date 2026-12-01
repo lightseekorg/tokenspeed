@@ -253,7 +253,7 @@ _SM107 = ArchVersion(10, 7)
 _SPLITK_MAX_N = 1536
 _SPLITK_WEIGHT_TILE, _SPLITK_TOKEN_TILES, _SPLITK_K_TILE = 64, 4, 128
 # K3's latent and shared gate/up projections run side by side, each on half the SMs.
-_SPLITK_CTAS = _platform.sm_count // 2
+SPLITK_PROJECTION_CTAS = _platform.sm_count // 2
 _splitk_compiled: set[tuple[int, int, int, int]] = set()
 
 _splitk_project = error_fn
@@ -309,7 +309,7 @@ def splitk_projection_tactic(
     out: torch.Tensor | None,
     *,
     rows: range,
-    max_ctas: int = _SPLITK_CTAS,
+    max_ctas: int,
 ) -> tuple[int, int, int, int] | None:
     """The cluster split-K tactic for ``out = x @ weight.T`` on SM107, or None.
 
@@ -322,7 +322,8 @@ def splitk_projection_tactic(
         out: ``[M, N]`` BF16 destination whose rows may be strided, or None for a
             fresh contiguous one.
         rows: The batch widths at which the caller measured the split-K winning.
-        max_ctas: Grid budget, half the SMs by default.
+        max_ctas: Grid budget in CTAs; K3's latent and shared projections run side
+            by side and pass ``SPLITK_PROJECTION_CTAS``.
 
     Returns:
         ``(mma_m, mma_n, split_k, ab_stages)``, or None when M is outside
