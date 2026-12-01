@@ -155,7 +155,9 @@ def test_host_buffer_keeps_allocator_policy():
     before = torch.cuda.memory._snapshot()["allocator_settings"] if native else None
     aligned = host_register_enabled()
     before_threads = psutil.Process().num_threads()
-    buffer = allocate_host_buffer((2 << 20) + 37, align=aligned)
+    buffer = allocate_host_buffer(
+        (2 << 20) + 37, register_chunk_bytes=0, serialize=False, align=aligned
+    )
     if before is not None and (
         not before["pinned_use_cuda_host_register"]
         or before["pinned_num_register_threads"] == 1
@@ -170,7 +172,9 @@ def test_host_buffer_keeps_allocator_policy():
     del buffer, warmup
     gc.collect()
     assert torch.all(tail.to("cuda", non_blocking=True) == 17).item()
-    snapshot = allocate_host_buffer(1 << 20, align=False)
+    snapshot = allocate_host_buffer(
+        1 << 20, register_chunk_bytes=0, serialize=False, align=False
+    )
     snapshot.fill_(29)
     assert torch.all(snapshot.to("cuda", non_blocking=True) == 29).item()
     torch.cuda.synchronize()
