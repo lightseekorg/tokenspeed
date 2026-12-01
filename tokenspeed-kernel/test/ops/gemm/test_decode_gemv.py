@@ -190,9 +190,11 @@ def test_cdna5_route_declines_unregistered_calls():
     thin_w = torch.randn(8448, 128, device="cuda", dtype=torch.bfloat16)
     assert not _use_mv(thin, thin_w, None)
 
-    # Past the WMMA band nothing is registered: the widest WMMA tile holds
-    # 64 rows, and every further tile would re-read the whole weight.
-    wide = torch.randn(65, 1536, device="cuda", dtype=torch.bfloat16)
+    # The WMMA band ends where the large-M kernel's 512 rows begin.
+    assert _use_mv(
+        torch.randn(511, 1536, device="cuda", dtype=torch.bfloat16), w_bf16, None
+    )
+    wide = torch.randn(512, 1536, device="cuda", dtype=torch.bfloat16)
     assert not _use_mv(wide, w_bf16, None)
 
     # From 17 rows the 64-row tile takes a shape only while its 32-column

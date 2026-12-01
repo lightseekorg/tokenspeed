@@ -42,6 +42,11 @@ _LARGEM_NUM_XCDS = 8
 _DENSE_M64_MIN_M = 17
 _DENSE_MAX_M = 64
 _DENSE_M64_MAX_N = 8192
+# Past the 64-row tile, 128-row tiles take the widest column block that still
+# leaves this many programs; fewer starve the 256 CUs of B bandwidth.
+_DENSE_MID_M_MIN_PROGRAMS = 150
+# Through these many columns the 64-row tile keeps streaming B fastest.
+_DENSE_MID_M_NARROW_N = 2048
 # This package runs on gfx1250, and that part has 256 CUs.
 _NUM_CUS = 256
 _REDUCE_BLOCK_N = 512
@@ -634,20 +639,69 @@ def _use_dense_m64_tile(m: int) -> bool:
     return _DENSE_M64_MIN_M <= m <= _DENSE_MAX_M
 
 
+def _use_dense_mid_m_tiles(m: int) -> bool:
+    return _DENSE_MAX_M < m < _LARGEM_MIN_M
+
+
+def _dense_mid_m_tiles(
+    m: int, k: int, n: int
+) -> tuple[int, int, int, tuple[tuple[int, int], ...], int]:
+    """Return ``(block_m, block_n, block_k, warp_bases, buffers)`` for 65-511 rows.
+
+    Narrow outputs, and 7168-deep outputs through 4096 columns up to 128 rows,
+    keep the 64-row tile. Other shapes take 128-row tiles, widening the
+    column block while the grid keeps ``_DENSE_MID_M_MIN_PROGRAMS`` programs.
+    """
+    if k % 256 == 0 and (
+        (n <= _DENSE_MID_M_NARROW_N and m <= 192)
+        or (k >= 4096 and n <= 4096 and m <= 128)
+    ):
+        return 64, 32, 256, _WARP_BASES_4, _DENSE_BUFFERS
+    row_tiles = triton.cdiv(m, 128)
+    for block_n in (128, 64):
+        if row_tiles * triton.cdiv(n, block_n) >= _DENSE_MID_M_MIN_PROGRAMS:
+            return 128, block_n, 128, _WARP_BASES_8, 4
+    return 128, 32, 128, _WARP_BASES_4, 6
+
+
+def _launch_dense_mid_m(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    out: torch.Tensor,
+    split_k: int | None = None,
+) -> None:
+    block_m, block_n, block_k, warp_bases, num_buffers = _dense_mid_m_tiles(
+        A.shape[0], A.shape[1], B.shape[0]
+    )
+    _launch_wmma_tdm_dense_tiles(
+        A,
+        B,
+        out,
+        block_m=block_m,
+        block_n=block_n,
+        block_k=block_k,
+        warp_bases=warp_bases,
+        split_k=1 if split_k is None else split_k,
+        num_buffers=num_buffers,
+    )
+
+
 def use_gluon_wmma_dense_gfx1250(m: int, k: int, n: int) -> bool:
     """Return whether CDNA5 dense WMMA accepts this K3 projection shape.
 
     Up to 16 rows run as one 16-row tile. Past that, two 16-row tiles would
     each re-read all of B, so 17 to 64 rows run as one 64-row tile that
-    streams B once; past that tile rocBLAS keeps the shape. Through 8192
-    columns the 64-row tile gives each of the 256 CUs one 32-column block;
-    wider outputs need a second round of blocks, so rocBLAS keeps those too.
-    Preferring this over the M == 1 row-CTA GEMV is the registry's choice,
-    not this predicate's.
+    streams B once. From 65 rows until the large-M kernel takes over at 512,
+    ``_dense_mid_m_tiles`` picks 64- or 128-row tiles; rocBLAS measured 1.1x
+    to 5x slower there on the K3 projections. Through 8192 columns the 64-row
+    tile gives each of the 256 CUs one 32-column block; wider outputs need a
+    second round of blocks, and rocBLAS keeps those from 17 rows. Preferring
+    this over the M == 1 row-CTA GEMV is the registry's choice, not this
+    predicate's.
     """
     if k % 128 != 0 or n % 16 != 0:
         return False
-    if _use_dense_m64_tile(m):
+    if _use_dense_m64_tile(m) or _use_dense_mid_m_tiles(m):
         return n <= _DENSE_M64_MAX_N
     return 1 <= m < _DENSE_M64_MIN_M
 
@@ -664,7 +718,7 @@ def gluon_wmma_tdm_dense_gfx1250(
     out: torch.Tensor | None = None,
     split_k: int | None,
 ) -> torch.Tensor:
-    """Compute a small-M dense BF16 projection on CDNA5.
+    """Compute a decode-sized (1-511 row) dense BF16 projection on CDNA5.
 
     Args:
         A: Contiguous BF16 activations shaped ``[M, K]``.
@@ -693,7 +747,7 @@ def gluon_wmma_tdm_dense_gfx1250(
         raise ValueError("split_k must be one of 1, 2, 4, or 8")
     if not use_gluon_wmma_dense_gfx1250(m, k, n):
         raise ValueError(
-            f"dense WMMA needs 1 <= M <= {_DENSE_MAX_M}, K % 128 == 0, "
+            f"dense WMMA needs 1 <= M < {_LARGEM_MIN_M}, K % 128 == 0, "
             f"N % 16 == 0 and, from M={_DENSE_M64_MIN_M}, N <= "
             f"{_DENSE_M64_MAX_N}; got M={m}, K={k}, N={n}"
         )
@@ -712,6 +766,9 @@ def gluon_wmma_tdm_dense_gfx1250(
             f"out must be GPU BF16 ({m}, {n}) with unit row stride colocated with A"
         )
 
+    if _use_dense_mid_m_tiles(m):
+        _launch_dense_mid_m(A, B, out, split_k)
+        return out
     block_k = 256 if k % 256 == 0 else 128
     if _use_dense_m64_tile(m):
         _launch_wmma_tdm_dense_tiles(
