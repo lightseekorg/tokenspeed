@@ -133,9 +133,15 @@ expert metadata, idle owners, odd/even queued forwards, bounded staging,
 full-model mapping counts, and numerical comparison against resident weights.
 
 CUDA prefill workers support `auto`, `safetensors`, and `dummy` checkpoint
-loading, eager or breakable prefill graphs, `--enable-memory-saver`
-(`cpu_backup` and `discard`), and Mooncake/disk online weight updates. On Ascend
-NPU, peer weights additionally support eager `decode` and aggregated (`null`)
-roles (`--enforce-eager`). All owners must remain available for the instance
-lifetime; deployment must terminate the instance on worker failure. Independent
-forwarding does not provide owner replacement or recovery after an owner fails.
+loading and eager or breakable prefill graphs. At the store level, the CUDA
+peer-weight store implements the `cpu_backup`/`discard` VMM lifecycle for
+`--enable-memory-saver` and the Mooncake/disk update protocol. Deploying those
+options for a model additionally requires its reload path to write
+`owned_weights()` and call `MoEPeerWeights.enable_owned_updates()`, and, for
+`discard`, to declare `supports_weight_discard`. The in-tree K3 path does none
+of these, so it continues to reject Mooncake/disk updates and `discard` at
+startup. On Ascend NPU, peer weights additionally support eager `decode` and
+aggregated (`null`) roles (`--enforce-eager`). All owners must remain available
+for the instance lifetime; deployment must terminate the instance on worker
+failure. Independent forwarding does not provide owner replacement or recovery
+after an owner fails.

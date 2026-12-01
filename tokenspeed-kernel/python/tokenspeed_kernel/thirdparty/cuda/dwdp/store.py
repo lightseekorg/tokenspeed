@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Immutable peer weights with composite views and two asynchronous copy slots.
+"""Peer-resident expert weights with composite views and two asynchronous copy slots.
 
 The composite mapping follows TensorRT-LLM DWDP. Peer mappings are grouped by
 owner so the number of access regions does not grow as layers × peers.
@@ -187,7 +187,6 @@ class CudaPeerWeightStore:
         self._peer_addresses: dict[tuple[int, int, str], int] = {}
         self._slot_pages: list[int] = [0, 0]
         self._staging_pools: list[list[int]] = [[], []]
-        self._imported_handles: list[int] = []
         self._cpu_backup: dict[tuple[int, str], torch.Tensor] = {}
         self._mappings: list[tuple[int, int]] = []
         self._reservations: list[tuple[int, int]] = []
@@ -392,7 +391,6 @@ class CudaPeerWeightStore:
                 shared = peer_handles[index, field.name]
                 handle = vmm.import_handle(shared, handle_type=self.handle_type)
                 self._handles.append(handle)
-                self._imported_handles.append(handle)
                 self._map(arena + offset, geometry.source_bytes, handle)
                 addresses[peer, index, field.name] = arena + offset
                 offset += geometry.source_bytes
@@ -769,7 +767,6 @@ class CudaPeerWeightStore:
         for handle in reversed(self._handles):
             vmm.release_handle(handle)
         self._handles.clear()
-        self._imported_handles.clear()
         self._staging_pools = [[], []]
         self._peer_addresses.clear()
         for layer in self._layers.values():
@@ -810,7 +807,7 @@ class CudaPeerWeightStore:
                         torch.uint8,
                         self.device,
                         self._view_owner,
-                    ).copy_(saved.to(self.device))
+                    ).copy_(saved)
         if backup:
             stream.synchronize()
         self._cpu_backup.clear()
