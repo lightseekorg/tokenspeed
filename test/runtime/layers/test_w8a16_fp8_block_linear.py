@@ -114,6 +114,44 @@ def test_checkpoint_interpretation_requires_explicit_weight_only_mode():
         W8A16Fp8BlockConfig.from_config(config | {"weight_block_size": [64, 128]})
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dense_tp_down_projection_loads_full_k_block_weights(monkeypatch):
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.deepseek_v3 import DeepseekV3MLP
+
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    mapping = Mapping(rank=2, world_size=4, attn_tp_size=1, dense_tp_size=4)
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        with torch.device("cuda"):
+            mlp = DeepseekV3MLP(
+                1024,
+                512,
+                "silu",
+                mapping,
+                W8A16Fp8BlockConfig(ignored_layers=[]),
+                "mlp",
+                False,
+                batch_invariant=True,
+            )
+    finally:
+        torch.set_default_dtype(previous)
+    layer = mlp.down_proj
+    codes = torch.randn(1024, 512, device="cuda").to(torch.float8_e4m3fn)
+    scales = torch.rand(8, 4, device="cuda") * 0.1 + 0.01
+    layer.weight.weight_loader(layer.weight, codes)
+    layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, scales)
+    layer.quant_method.process_weights_after_loading(layer)
+    x = torch.randn(7, 512, device="cuda", dtype=torch.bfloat16)
+    weight = (
+        codes.float() * scales.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    ).bfloat16()
+    expected = (x.float() @ weight[512:768].float().T).bfloat16()
+    actual, _ = layer(x)
+    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+
+
 def test_launch_parser_accepts_weight_only_block_mode():
     import argparse
 

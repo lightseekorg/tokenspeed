@@ -1983,7 +1983,8 @@ class ServerArgs:
     ) -> None:
         """``--tp-batch-invariant`` needs an unquantized ``o_proj`` (and
         ``down_proj`` for ``attn+dense``): the column-parallel GEMM's full-K
-        result is the point, and the quantized layouts do not offer it.
+        result is the point. Weight-only block FP8 also preserves that dense
+        reduction with BF16 activations; activation-quantized layouts do not.
 
         ``resolved_quantization`` is the checkpoint's method after
         ``ModelConfig`` has merged ``--quantization`` with the checkpoint's own
@@ -2002,8 +2003,10 @@ class ServerArgs:
                 f"unquantized o_proj, but the {resolved_quantization} checkpoint "
                 "quantizes attention (disable_quant_module lacks 'self_attn')"
             )
-        if self.tp_batch_invariant == "attn+dense" and not (
-            {"dense_mlp", "mlps"} & excluded
+        if (
+            self.tp_batch_invariant == "attn+dense"
+            and resolved_quantization != "w8a16_fp8_block"
+            and not ({"dense_mlp", "mlps"} & excluded)
         ):
             raise ValueError(
                 "--tp-batch-invariant attn+dense needs an unquantized dense "
