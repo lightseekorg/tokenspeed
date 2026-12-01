@@ -28,9 +28,10 @@ payload rows, and pages include padding (0 and -1). Destinations start as
 sentinels, so equality on whole tensors also checks that nothing outside the
 write set changes. Key records, stamps and retained rows must match exactly.
 f_a and f_b hold grid values whose gate projection every FP32 summation order
-computes exactly, so both paths round the same raw gate, BF16 ties included;
-gates, outputs and corrections still differ by the two kernels' arithmetic. The
-fused output norm is checked against the norm kernel on the plain output.
+computes exactly, so both paths round the same raw gate, BF16 ties included,
+and the gates match exactly; outputs and corrections differ by the two kernels'
+arithmetic. The fused output norm is checked against the norm kernel on the
+plain output.
 """
 
 from __future__ import annotations
@@ -235,12 +236,8 @@ def _assert_matches(expected, actual):
         kg[:, key_cols], kg_ref[:, key_cols], atol=1e-7, rtol=2e-6
     )
     assert torch.equal(kg[:, 2 * WIDTH :], kg_ref[:, 2 * WIDTH :])
-    gate_cols = key_cols + DIM
-    gates, gates_ref = kg[:, gate_cols].float(), kg_ref[:, gate_cols].float()
-    # One BF16 step of the larger gate, plus a floor for sums that cancel to near zero.
-    step = torch.maximum(gates.abs(), gates_ref.abs()) * 2.0**-7
-    step = step + gates_ref.abs().max() * 2.0**-16
-    assert ((gates - gates_ref).abs() <= step).all()
+    # Both kernels evaluate the same gate expression on the same raw gate.
+    assert torch.equal(kg[:, key_cols + DIM], kg_ref[:, key_cols + DIM])
     assert torch.equal(corr[:, WIDTH:], corr_ref[:, WIDTH:])
     written = corr_ref != CORRECTION_FILL
     assert torch.equal(written, corr != CORRECTION_FILL)
