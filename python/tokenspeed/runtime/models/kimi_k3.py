@@ -3188,7 +3188,7 @@ class KimiLinearMoE(nn.Module):
                 "FlashInfer TRT-LLM, FlashInfer CuTe DSL, FlashInfer Cake, or "
                 "Marlin SiTU MoE path."
             )
-        out = self.experts(
+        routed = self.experts(
             hidden_states=routed_in,
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
@@ -3198,7 +3198,7 @@ class KimiLinearMoE(nn.Module):
             defer_topk_reduce=defer_topk_reduce,
         )
         # The kernel returns this rank's partial; the caller owns its reduction.
-        return out
+        return routed
 
     def _routing_output_format(self, ctx: ForwardContext | None) -> TopKOutputFormat:
         """Choose between the selected kernel's two routing entry points."""

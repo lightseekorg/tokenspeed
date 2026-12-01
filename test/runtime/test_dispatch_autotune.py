@@ -1438,6 +1438,38 @@ def test_moe_profiling_failure_leaves_model_output_untouched(monkeypatch):
     assert torch.all(out == -1)
 
 
+@requires_situ_apply
+@pytest.mark.parametrize("case", ["out_without_finalize", "defer_without_support"])
+def test_moe_apply_rejects_output_requests_the_plan_cannot_honor(monkeypatch, case):
+    calls = []
+    _situ_backend(monkeypatch, calls, False, False)
+    _pin_situ_selection(monkeypatch)
+    plan = _situ_plan(None)
+    assert plan["supports_out"] and not plan["supports_defer_topk_reduce"]
+    out = torch.full((3, 8), -1, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="selected MoE plan cannot"):
+        moe_module.moe_apply(
+            plan=plan,
+            x=torch.ones(3, 6, dtype=torch.bfloat16),
+            w=_SituWeightsDouble(hidden_size_padded=8, hidden_size_original=6),
+            router_logits=torch.ones(3, 4),
+            topk_weights=None,
+            topk_ids=None,
+            num_tokens_global=3,
+            max_num_tokens_per_gpu=3,
+            do_finalize=case != "out_without_finalize",
+            low_latency=False,
+            overlap_fn=None,
+            shared_input=None,
+            shared_weight=None,
+            shared_out=None,
+            out=out if case == "out_without_finalize" else None,
+            defer_topk_reduce=case == "defer_without_support",
+        )
+    assert calls == []
+    assert torch.all(out == -1)
+
+
 class _RoutedWeightsDouble:
     """The weight-module attributes the shared SiTU launcher reads."""
 
