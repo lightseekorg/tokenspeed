@@ -87,6 +87,7 @@ from tokenspeed.runtime.layers.attention.dcp.comm import (
     combine_attention_partials,
     combine_attention_records,
     combine_project_attention_partials,
+    combine_project_attention_records,
     gather_query_heads,
     gather_query_heads_padded,
     gather_query_heads_rank_major,
@@ -2750,7 +2751,10 @@ class DSABackend(PagedAttentionBackend):
                     topk_lens=topk_lens,
                     q_len_per_req=q_len_per_req,
                     gathered_query=gathered_query,
+                    value_projection=value_projection,
                 )
+                if value_projection is not None:
+                    return out
                 return _projected(
                     out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
                 )
@@ -2817,11 +2821,14 @@ class DSABackend(PagedAttentionBackend):
         topk_lens: torch.Tensor,
         q_len_per_req: int,
         gathered_query: torch.Tensor | None,
+        value_projection: ValueProjection | None,
     ) -> torch.Tensor:
         """The head-sharded KVP decode as :meth:`_forward_dcp_records_prefill`
         runs the prefill, bit for bit as ``dsa_decode`` plus
         ``combine_attention_partials``. A ``gathered_query`` stands in for
-        the query gather."""
+        the query gather. With ``value_projection`` it returns
+        ``value_projection.out``, the combine projected through it
+        (``combine_project_attention_records``)."""
         if gathered_query is None:
             q = gather_query_heads_rank_major(q_view, self.kvp_group)
         else:
@@ -2858,6 +2865,13 @@ class DSABackend(PagedAttentionBackend):
         )
         # The core writes BF16 partials for its FP8 query, and the combine
         # keeps their dtype: the BF16 output the other arm casts to.
+        if value_projection is not None:
+            return combine_project_attention_records(
+                records,
+                group=self.kvp_group,
+                head_dim=self.kv_lora_rank,
+                projection=value_projection,
+            )
         return combine_attention_records(
             records,
             group=self.kvp_group,

@@ -645,8 +645,7 @@ def _check_latent_cache(
             or _overlapping(rows)
         ):
             raise ValueError(
-                "packed MXFP8 needs a positive multiple of 32 channels and "
-                f"uint8 [slots, 1, {record_bytes}] cache rows"
+                f"packed MXFP8 needs uint8 [slots, 1, {record_bytes}] cache rows"
             )
         return
     if cache.format is KVCacheFormat.FP8_PER_TOKEN_HEAD:

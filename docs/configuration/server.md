@@ -1298,6 +1298,29 @@ server fails the request at its waiting timeout; pages it had already
 allocated go back only when the prefill ranks acknowledge the cancellation,
 which a dead prefill process never does, as under `early`.
 
+### Failed Decode receive retirement
+
+After a receive fails or is cancelled, its destination KV pages stay pinned
+until every writer acknowledges cancellation or the transport establishes a
+remote-write fence. A request error alone does not permit reuse. RDMA can
+revoke a registration; TCP cannot currently provide that guarantee when a
+Prefill process dies before acknowledging.
+
+Decode servers may set `--disaggregation-retirement-timeout SECONDS` to fail
+the engine if a cancelled receive remains unfenced for that long. The deadline
+starts at cancellation/failure, not at request arrival. It never releases
+unfenced pages, and every member of the attention replica agrees to fail.
+The existing launcher cleans up the engine's ranks; an external supervisor
+must restart that complete engine. Other requests on that engine can fail
+as well, so configure routing/retry and restart budgets together. If relying
+on RDMA revocation first, allow more time than
+`TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` plus transport cleanup.
+
+Omitting this option preserves the existing wait-for-fence behavior. It does
+not change fused or Prefill serving, normal request timeouts or successful
+cancellation. A `ts_decode_retirement_timeout` error identifies this recovery
+cause; it is not a successful cancellation acknowledgement.
+
 ## Observability
 
 | Parameter | Purpose |

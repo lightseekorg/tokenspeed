@@ -850,6 +850,7 @@ class CuteDSLMLABackend(PagedMLABackend):
                         weight=value_weight,
                         gate=kwargs.get("output_gate"),
                         out=kwargs["projected_output"],
+                        group_weight=None,
                     ),
                 )
             raw_out = combine_attention_partials(

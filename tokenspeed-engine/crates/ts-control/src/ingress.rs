@@ -228,10 +228,11 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
     };
     let view = request_view(&request, limits);
     let bootstrap = bootstrap_info(&request);
+    let prompt_len = view.input_len;
     let embeddings = request
         .multimodal_inputs
         .as_ref()
-        .map_or(Ok(Vec::new()), embedding_items);
+        .map_or(Ok(Vec::new()), |inputs| embedding_items(inputs, prompt_len));
     let multimodal = request.multimodal_inputs.take().map(|inputs| {
         // Only the data plane reads them; it decodes them as the wire does.
         let carrier = TokenizedGenerateReqInput {
@@ -420,9 +421,45 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
 /// EPD: the items naming an encode node's handshake (`bootstrap_room`,
 /// `bootstrap_host`, `bootstrap_port`), with their embeddings' rows: one per
 /// token of the item's ranges (`_item_token_count`).
-fn embedding_items(inputs: &ts_wire::MultimodalInputs) -> Result<Vec<EmbeddingItem>, String> {
+fn embedding_items(
+    inputs: &ts_wire::MultimodalInputs,
+    prompt_len: Option<usize>,
+) -> Result<Vec<EmbeddingItem>, String> {
     let mut items = Vec::new();
     for (index, item) in inputs.mm_items.iter().enumerate() {
+        // Every item's ranges index the prompt through the same pad and
+        // scatter paths, handshake or not; validate them before deciding
+        // whether this item is encoded elsewhere.
+        let (rows, max_end) = item
+            .offsets
+            .iter()
+            .flatten()
+            .try_fold((0i64, None::<i64>), |(total, max_end), &(start, end)| {
+                let count = end.checked_sub(start)?.checked_add(1)?;
+                // A range covers at least one row of the prompt; a reversed
+                // or negative one is malformed, not an empty item (an item
+                // with no rows has an empty offsets list).
+                if start < 0 || count <= 0 {
+                    return None;
+                }
+                let total = total.checked_add(count)?;
+                let max_end = Some(max_end.map_or(end, |seen: i64| seen.max(end)));
+                Some((total, max_end))
+            })
+            .ok_or_else(|| {
+                format!("item {index}'s token ranges are invalid or overflow their row count")
+            })?;
+        // A range must land inside the prompt: the embedder would otherwise
+        // extend the prompt's token list (the pad rewrite assigns past its
+        // end) or scatter only part of the item.
+        if let Some(prompt_len) = prompt_len {
+            let limit = i64::try_from(prompt_len).unwrap_or(i64::MAX);
+            if max_end.is_some_and(|end| end >= limit) {
+                return Err(format!(
+                    "item {index}'s token ranges are outside the prompt"
+                ));
+            }
+        }
         let Some(handshake) = &item.encode_handshake else {
             continue;
         };
@@ -442,12 +479,6 @@ fn embedding_items(inputs: &ts_wire::MultimodalInputs) -> Result<Vec<EmbeddingIt
         let room = integer("bootstrap_room")
             .and_then(|room| room.narrow::<u64>("a room").ok())
             .ok_or_else(malformed)?;
-        let rows = item
-            .offsets
-            .iter()
-            .flatten()
-            .map(|&(start, end)| end - start + 1)
-            .sum();
         items.push(EmbeddingItem {
             index,
             host,
@@ -1441,6 +1472,53 @@ mod tests {
                 room,
                 rows: 5,
             }]
+        );
+        // A token range whose row count overflows (or runs backwards) is
+        // refused instead of wrapping.
+        for offsets in [
+            vec![(0, i64::MAX)],
+            vec![(5, 3)],
+            vec![(5, 4)],
+            vec![(-1, 2)],
+        ] {
+            let request = with_images(vec![image(
+                offsets,
+                Some(vec![
+                    ("bootstrap_host", Value::from("10.0.0.3")),
+                    ("bootstrap_room", Value::from(7)),
+                    ("bootstrap_port", Value::from(8998)),
+                ]),
+            )]);
+            assert_eq!(
+                refused_message(admit(request, &limits).expect("answered")),
+                "Invalid request: item 0's token ranges are invalid or overflow their row count"
+            );
+        }
+        // Items without a handshake take the same pad and scatter paths, so
+        // their ranges are validated the same way.
+        let request = with_images(vec![image(vec![(5, 4)], None)]);
+        assert_eq!(
+            refused_message(admit(request, &limits).expect("answered")),
+            "Invalid request: item 0's token ranges are invalid or overflow their row count"
+        );
+        let request = with_images(vec![image(vec![(0, 16)], None)]);
+        assert_eq!(
+            refused_message(admit(request, &limits).expect("answered")),
+            "Invalid request: item 0's token ranges are outside the prompt"
+        );
+        // A range past the prompt's tokens is refused: the embedder would
+        // otherwise extend the prompt's token list.
+        let request = with_images(vec![image(
+            vec![(0, 16)],
+            Some(vec![
+                ("bootstrap_host", Value::from("10.0.0.3")),
+                ("bootstrap_port", Value::from(8998)),
+                ("bootstrap_room", Value::from(7)),
+            ]),
+        )]);
+        assert_eq!(
+            refused_message(admit(request, &limits).expect("answered")),
+            "Invalid request: item 0's token ranges are outside the prompt"
         );
         // A handshake without its port cannot be received: refused.
         let request = with_images(vec![image(
