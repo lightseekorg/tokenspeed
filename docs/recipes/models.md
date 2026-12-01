@@ -888,11 +888,6 @@ GPU_MAX_HW_QUEUES=2 tokenspeed serve moonshotai/Kimi-K3.1-Pro \
   requests better than a single one. A step count equal to the default of 3
   doesn't override the checkpoint; pass `--speculative-num-draft-tokens 4`
   with it.
-- The multi-turn agentic performance CI additionally sets
-  `--synthetic-acceptance-length 3.81`, the five-draft golden trace average,
-  so output-dependent acceptance does not obscure serving regressions. The
-  AIME accuracy CI and this serving recipe keep real verification; AIME
-  reports its acceptance as an informational metric rather than a gate.
 - `--drafter-attention-backend mha` runs the released draft's sliding-window
   GQA layers, causally within the block and under KVP (see the draft notes
   above).
