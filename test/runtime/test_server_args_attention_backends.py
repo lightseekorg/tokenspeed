@@ -727,12 +727,12 @@ class TestKdaBackendPolicy:
             # AMD keeps kernel-registry selection, including explicit NVIDIA policies.
             (True, False, False, "auto", "auto"),
             (True, False, False, "cutedsl_kda", "auto"),
-            # NVIDIA auto prefers CuteDSL, then FlashKDA, then FLA.
+            # NVIDIA auto prefers CuteDSL, then FlashKDA, then Triton.
             (False, True, True, "auto", "cutedsl_kda"),
             (False, True, False, "auto", "flashkda"),
-            (False, False, False, "auto", "fla"),
+            (False, False, False, "auto", "triton"),
             # Explicit NVIDIA choices remain authoritative.
-            (False, True, True, "fla", "fla"),
+            (False, True, True, "triton", "triton"),
             (False, True, True, "flashkda", "flashkda"),
             (False, True, True, "cutedsl_kda", "cutedsl_kda"),
         )
