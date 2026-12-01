@@ -148,6 +148,7 @@ class CpuConfig:
     grammar: object = None
     eplb: object = None
     epd_receive_enabled: bool = False
+    epd_admission_max_waiting = None
     eager_grammar: bool = False
     prefill_delay: object = None
     metrics_prometheus_dir: object = None

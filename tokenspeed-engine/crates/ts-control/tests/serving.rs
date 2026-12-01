@@ -1937,6 +1937,7 @@ struct Setup {
     eplb: Option<fn(usize, usize) -> EplbConfig>,
     /// An EPD prefill node.
     epd_receive_enabled: bool,
+    epd_admission: Option<(usize, Duration)>,
     /// Real embedding receivers for native transfer lifecycle tests.
     epd_receivers: Option<Arc<Mutex<Vec<Option<ts_pd::epd::receiver::Receiver>>>>>,
     /// EPD (`epd_receive_enabled`): the fake receive pool's slots; eight
@@ -2055,7 +2056,7 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
             max_req_input_len: 4000,
             enable_output_logprobs: setup.logprobs,
             requires_bootstrap: pd.is_some(),
-            multimodal: setup.epd_receive_enabled,
+            multimodal: setup.epd_receive_enabled || setup.epd_admission.is_some(),
             grammar: setup.grammar,
             reasoning: None,
             reasoning_usage: setup.thinking_budget.then(thinking_markers),
@@ -2096,6 +2097,7 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
         },
         kv_events: false,
         epd_receive_enabled: setup.epd_receive_enabled,
+        epd_admission: setup.epd_admission,
         // The fake device fills bitmasks from the committed matcher state,
         // as the eager path does.
         eager_grammar: setup.grammar,
@@ -4941,6 +4943,78 @@ fn disaggregated(
         bootstrap_room: Some(room),
         ..request(rid, prompt_len, budget(max_new_tokens))
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_decode_embeddings_leave_text_capacity_and_do_not_register_a_receiver() {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Default::default()
+    }));
+    let pd = |role| {
+        Some(Pd {
+            role,
+            wire: wire.clone(),
+        })
+    };
+    let prefill = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: pd(Role::Prefill),
+            ..Default::default()
+        },
+    )
+    .await;
+    let decode = start_ranks_with(
+        Layout::Tp(8),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: pd(Role::Decode),
+            epd_admission: Some((1, Duration::from_secs(3))),
+            ..Default::default()
+        },
+    )
+    .await;
+    let missing = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let image = |rid: &str, room| {
+        let mut input = disaggregated(rid, room, 8, 3);
+        input.bootstrap_port = Some(missing.local_addr().unwrap().port().into());
+        let mut mm = epd_request(rid).multimodal_inputs.unwrap();
+        for item in &mut mm.mm_items {
+            item.encode_handshake = None;
+        }
+        input.multimodal_inputs = Some(mm);
+        input
+    };
+    let first = decode.client.generate(image("waiting", 82)).await.unwrap();
+    let snapshot = admission_on_every_rank(&decode).await;
+    assert_eq!(snapshot.len(), 8);
+    assert!(snapshot.iter().all(|r| r.free_slots == r.total_slots));
+    let full = run(&decode.client, image("over-limit", 83)).await;
+    assert_eq!(full.last().unwrap().finish_reason.as_deref(), Some("abort"));
+    let text = disaggregated("text", 84, 16, 3);
+    let (_p, d) = tokio::join!(
+        run(&prefill.client, text.clone()),
+        run(&decode.client, text)
+    );
+    assert_eq!(tokens(&d), [1000, 1001, 1002]);
+    assert!(!wire.lock().unwrap().rooms.contains_key(&82));
+    let expired = tokio::time::timeout(Duration::from_secs(6), collect(first))
+        .await
+        .unwrap();
+    assert_eq!(
+        expired.last().unwrap().finish_reason.as_deref(),
+        Some("abort")
+    );
+    assert!(!wire.lock().unwrap().rooms.contains_key(&82));
+    let cancelled = decode.client.generate(image("cancel", 85)).await.unwrap();
+    let _ = admission_on_every_rank(&decode).await;
+    drop(cancelled);
+    let _ = admission_on_every_rank(&decode).await;
+    assert!(!wire.lock().unwrap().rooms.contains_key(&85));
 }
 
 #[tokio::test(flavor = "multi_thread")]

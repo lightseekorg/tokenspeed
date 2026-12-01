@@ -390,6 +390,7 @@ def _prefill_settings(
         "cache_layout": wire_layout.decode("ascii"),
         # What a Decode rank must do before it allocates a request's
         # destination, and how this rank's peer admits requests.
+        "epd_admission": server_args.epd_admission_max_waiting is not None,
         "decode_allocation_policy": server_args.disaggregation_decode_allocation_policy,
     }
     # Stage-major, so Decode counts pp*tp distinct completions with PP.
