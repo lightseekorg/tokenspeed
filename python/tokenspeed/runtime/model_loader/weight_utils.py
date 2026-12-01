@@ -48,7 +48,6 @@ import torch
 from huggingface_hub import HfFileSystem, hf_hub_download, snapshot_download
 from packaging.version import InvalidVersion, Version
 from safetensors import safe_open
-from tokenspeed_kernel.platform import current_platform
 from tqdm.auto import tqdm
 
 from tokenspeed.runtime.configs.load_config import LoadConfig
@@ -846,43 +845,8 @@ def safetensors_filtered_weights_iterator(
             prefetcher.close()
 
 
-_SUB_BYTE_SAFETENSORS_DTYPES = frozenset({"F4", "F6_E2M3", "F6_E3M2"})
-
 # Bounds a corrupt length prefix; real headers are a few hundred KB.
 _MAX_SAFETENSORS_HEADER_BYTES = 128 * 1024 * 1024
-
-
-def _find_sub_byte_dtype(hf_weights_files: list[str]) -> str | None:
-    """Return the first sub-byte dtype any shard declares, else ``None``.
-
-    InstantTensor 0.1.9 applies a header's logical element count to a torch
-    dtype whose element is a packed pair, so an ``F4`` tensor declared ``[2048]``
-    over 1024 bytes arrives as shape ``(2048,)`` -- twice its own storage --
-    where safetensors correctly reports ``(1024,)``. Nothing raises, so callers
-    must refuse these checkpoints rather than load them wrong.
-
-    Only each shard's length-prefixed JSON header is read, never tensor data.
-    A header that will not parse raises: this decides whether a checkpoint is
-    safe to load, so it must not wave through the shard it cannot inspect.
-    """
-    for path in hf_weights_files:
-        with open(path, "rb") as f:
-            (header_len,) = struct.unpack("<Q", f.read(8))
-            if header_len > _MAX_SAFETENSORS_HEADER_BYTES:
-                raise ValueError(
-                    f"{path}: safetensors header claims {header_len} bytes"
-                )
-            header = json.loads(f.read(header_len))
-
-        if not isinstance(header, dict):
-            raise ValueError(f"{path}: safetensors header is not a JSON object")
-
-        for name, meta in header.items():
-            if name == "__metadata__" or not isinstance(meta, dict):
-                continue
-            if meta.get("dtype") in _SUB_BYTE_SAFETENSORS_DTYPES:
-                return meta["dtype"]
-    return None
 
 
 def safetensors_tensor_shapes(
@@ -918,74 +882,6 @@ def safetensors_tensor_shapes(
         except (OSError, ValueError, LookupError, TypeError, struct.error) as e:
             raise ValueError(f"{path}: unreadable safetensors shard ({e})") from e
     return shapes
-
-
-def instanttensor_weights_iterator(
-    hf_weights_files: list[str],
-    *,
-    process_group: torch.distributed.ProcessGroup | None,
-) -> Generator[tuple[str, torch.Tensor], None, None]:
-    """Iterate over the weights in the model safetensor files using the
-    InstantTensor library.
-
-    InstantTensor accelerates loading safetensors weights on NVIDIA GPUs
-    through distributed loading, pipelined prefetching, and direct I/O. When
-    a process group is supplied, reads are sharded across those ranks. All
-    participants must consume the same checkpoint files and tensor iterator.
-
-    Args:
-        hf_weights_files: Local paths to the ``*.safetensors`` shards to load.
-        process_group: Ranks consuming the same weights, or None for local
-            loading. Pipeline context models use their stage's TP group.
-
-    Yields:
-        ``(name, tensor)`` pairs for every tensor in the checkpoint, with the
-        tensors materialized on the current CUDA device.
-    """
-    if not current_platform().is_nvidia:
-        raise ValueError("InstantTensor requires NVIDIA GPUs")
-
-    try:
-        import instanttensor
-    except ImportError as e:
-        raise ImportError(
-            'Please install instanttensor via `pip install "tokenspeed[instanttensor]"`'
-        ) from e
-
-    sub_byte_dtype = _find_sub_byte_dtype(hf_weights_files)
-    if sub_byte_dtype is not None:
-        raise ValueError(
-            f"This checkpoint declares the sub-byte safetensors dtype "
-            f"{sub_byte_dtype!r}, which InstantTensor loads incorrectly. "
-            "Use --load-format auto instead."
-        )
-
-    return _instanttensor_tensors(instanttensor, hf_weights_files, process_group)
-
-
-def _instanttensor_tensors(
-    instanttensor,
-    hf_weights_files: list[str],
-    process_group: torch.distributed.ProcessGroup | None,
-) -> Generator[tuple[str, torch.Tensor], None, None]:
-    device = torch.cuda.current_device()
-
-    enable_tqdm = (
-        not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
-    )
-
-    with instanttensor.safe_open(
-        hf_weights_files, framework="pt", device=device, process_group=process_group
-    ) as f:
-        # InstantTensor 0.1.9 clones internally, so no extra clone here.
-        yield from tqdm(
-            f.tensors(),
-            desc="Loading safetensors using InstantTensor loader",
-            disable=not enable_tqdm,
-            bar_format=_BAR_FORMAT,
-            total=len(f.keys()),
-            mininterval=1.0,
-        )
 
 
 _MIN_RUNAI_STREAMER_VERSION = "0.16.1"
@@ -1358,6 +1254,7 @@ def sharded_weight_loader(shard_axis: int, tp_rank: int) -> LoaderFunction:
     return loader
 
 
+@torch.no_grad()
 def initialize_dummy_weights(
     model: torch.nn.Module,
     low: float = -1e-3,
@@ -1380,10 +1277,24 @@ def initialize_dummy_weights(
 
     Non-empty parameters whose ``data_ptr()`` values appear in
     ``exclude_data_ptrs`` are skipped without modification (matching by storage
-    pointer rather than ``Parameter`` object identity because ``state_dict()``
-    returns detached tensor views); ``None`` disables exclusions.
+    pointer rather than ``Parameter`` object identity, since managed parameters
+    and their ``.data`` views share storage); ``None`` disables exclusions. The
+    state dict is walked with ``keep_vars=True`` so the live ``Parameter``
+    objects, and their ``dummy_initializer`` attributes, stay visible.
+    Parameters with a ``dummy_initializer`` are left to
+    initialize_dummy_integer_weights, which runs their custom initialization
+    before post-processing.
     """
-    for param in model.state_dict().values():
+    # Custom initializers run once, before post-processing, in
+    # initialize_dummy_integer_weights, which walks parameters only. Preserve
+    # their values and derived copies on both generic fills, including coupled
+    # quantized weights and scales; tagged buffers stay on the generic path.
+    for param in model.state_dict(keep_vars=True).values():
+        if (
+            isinstance(param, torch.nn.Parameter)
+            and getattr(param, "dummy_initializer", None) is not None
+        ):
+            continue
         if (
             exclude_data_ptrs is not None
             and param.numel()

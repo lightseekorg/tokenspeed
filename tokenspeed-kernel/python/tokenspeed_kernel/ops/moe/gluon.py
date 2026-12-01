@@ -258,6 +258,55 @@ if platform.is_amd:
 
 
 # ===-----------------------------------------------------------------------===#
+# Deferred finalize: slot-sum of token-order routes (AMD gfx950)
+# ===-----------------------------------------------------------------------===#
+
+
+if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.moe import (
+        launch_gluon_moe_finalize_add_shared_gfx950,
+    )
+
+    @register_kernel(
+        "moe",
+        "finalize_add_shared",
+        name="gluon_moe_finalize_add_shared_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures("routes", "dense", {torch.bfloat16}),
+        traits={
+            # gluon_moe_finalize_add_shared_supported_gfx950: whole 16-byte
+            # lane pieces, a row's loads all in flight.
+            "hidden": frozenset(range(8, 8193, 8)),
+            "topk": frozenset(range(1, 9)),
+            "token_order": frozenset({True}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_moe_finalize_add_shared_gfx950(
+        route_outputs: torch.Tensor,
+        row_map: torch.Tensor | None,
+        route_weights: torch.Tensor,
+        shared_outputs: torch.Tensor | None,
+        hidden_size: int,
+    ) -> torch.Tensor:
+        """gfx950 kernel of :func:`tokenspeed_kernel.ops.moe.moe_finalize_add_shared`
+        for token-order routes."""
+        if row_map is not None:
+            raise ValueError("the gfx950 finalize takes token-order routes only")
+        return launch_gluon_moe_finalize_add_shared_gfx950(
+            route_outputs,
+            route_weights.to(torch.float32).contiguous(),
+            shared_outputs,
+            hidden_size,
+        )
+
+
+# ===-----------------------------------------------------------------------===#
 # Routing: softmax top-k (AMD gfx950)
 # ===-----------------------------------------------------------------------===#
 

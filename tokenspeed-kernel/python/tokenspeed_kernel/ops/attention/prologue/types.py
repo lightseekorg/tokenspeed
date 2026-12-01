@@ -294,6 +294,19 @@ class PerTokenHeadPlanes:
     rope: torch.Tensor
 
 
+def packed_mxfp8_row_bytes(width: int) -> int:
+    """Return physical bytes for one packed latent row with ``width`` channels.
+
+    The logical channel count must be positive and divisible by 32. Each
+    record holds E4M3 payload bytes, one UE8M0 scale per group of 32, and
+    padding to a 16-byte boundary. Allocation and store validation share this
+    contract with :class:`PackedMXFP8Rows`.
+    """
+    if width <= 0 or width % 32:
+        raise ValueError("packed MXFP8 latent width must be a positive multiple of 32")
+    return ((width + width // 32 + 15) // 16) * 16
+
+
 @dataclass(frozen=True)
 class PackedMXFP8Rows:
     """Packed MLA cache rows, quantized jointly over latent and RoPE channels.

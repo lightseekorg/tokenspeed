@@ -355,6 +355,7 @@ def test_chunked_mla_read_range_checks_planned_virtual_slots(backend_name, monke
     from test.runtime.cache_pool_test_utils import make_mla_pool_at_read_limit
 
     from tokenspeed.runtime.configs.model_config import AttentionArch
+    from tokenspeed.runtime.layers.attention import registry
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     if backend_name == "tokenspeed_mla" and torch.cuda.get_device_capability()[0] != 10:

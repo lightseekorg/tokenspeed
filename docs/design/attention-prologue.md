@@ -480,7 +480,7 @@ decode graph capture. A forward never creates a process group; an idle DP
 rank still participates in startup. The backend retains its shared workspace
 across layers, while the process-group manager retains the communicator.
 
-### V4.1 fused decode attention
+### V4.1 fused attention
 
 On supported Blackwell configurations, V4.1 decode keeps a separate prepared
 copy of the query and grouped output projection weights. The query projection
@@ -492,16 +492,20 @@ DSpark decode uses the same contract over its BF16 window workspace.
 
 The native epilogue requires eight query heads per output group. Unsupported
 head or projection geometry and distributed partial attention retain the regular
-path. Pure prefill uses the same prepared weights and the same fused call, one
-per workspace batch; a mixed batch keeps the regular path, since its extend and
-decode halves must agree on the output format, and so does prefill under the
-operator's query context parallelism, whose head exchange cannot merge grouped
-FP8 rows. Prefill under a model query shard also keeps the regular path: the
-backend receives the shard's query rows while the caller rotates Q from its own
-source rows, so the fused Q RoPE would use other positions. Prepared copies are
+path. Prefill uses one fused call per workspace batch. Mixed prefill and
+decode copy FlashMLA's results into disjoint rows of one buffer. Its allocator
+sets the FP8 layout and each caller supplies one destination row per query.
+The output projection reads the entire batch or graph bucket.
+Skipped prefill rows stay zero. Slices retain the parent stride of the packed
+scales. Operator QCP exchanges BF16 heads, and model query shards rotate Q
+at their source positions. Both use the regular path. Prepared copies are
 nonpersistent buffers, refreshed in place from the canonical checkpoint after
 weight updates so captured graphs retain their addresses. Cache ownership,
 selection and write ordering are unchanged.
+
+In a breakable prefill graph, eager attention fills a bucket-sized FP8 buffer
+and clears its padding, or the entire buffer on an idle rank. The next segment
+replays `wo_a` and `wo_b`. The CED narrowing layer runs eagerly between stages.
 
 Attention-front FP8 projection warmup visits every layer and deduplicates by
 device and weight shape. The initial window-only layers have no indexer, and
@@ -584,3 +588,33 @@ Every slot must be a valid cache address, including masked rows, as for other
 `LatentKVCache` layouts. Only the write mask skips a row; invalid slots are not
 silently dropped.
 Native, plain FP8 and per-token-head cache paths are unchanged.
+
+
+### Packed MXFP8 rows under query context parallelism
+
+DSA prefill QCP can shard either native BF16 latent rows or packed MXFP8
+rows (`uint8` storage with `kv_cache_mxfp8` enabled and no additional cache
+quantization). The prologue writes only rows owned by the local KV shard;
+QCP history exchange transports the full physical row, including group-32
+scale bytes and 16-byte alignment padding. Workspace sizing and receive
+views use that stored width, not the logical latent channel count. For 576
+channels this is 608 bytes. Query/attention geometry continues to use logical
+channels, and the existing QCP/KVP and prefill-role constraints still apply.
+
+`packed_mxfp8_row_bytes` in the kernel prologue package owns this record
+layout. Store validation, MLA/DSA cell budgeting, ordinary cache fields and
+QCP history workspaces share it. Runtime backends call the physical width
+`kv_row_elements`; logical attention geometry keeps `kv_cache_dim`.
+
+The generic MLA/DSA CLI builder does not select packed MXFP8. An enabling
+model integration must explicitly supply `uint8` storage with
+`kv_cache_mxfp8=True` and packed-row read/write operations. The shared recipe
+and capacity planner now handle that configuration; this is not a new
+implicit dtype conversion or a generic packed attention implementation.
+
+Packed MLA/DSA rows carry scale bytes inline, so their cache block span needs
+only the kernel page alignment. The 128-token MXFP8 scale tile applies only
+to MHA-shaped caches with interleaved scale planes, including a draft's planes.
+Built-in latent pool factories reject packed uint8 rows at construction:
+those pools read native channels. An integration must register a packed-aware
+pool factory with the corresponding read/write operations.

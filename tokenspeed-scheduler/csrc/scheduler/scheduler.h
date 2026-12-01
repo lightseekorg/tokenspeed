@@ -1012,6 +1012,8 @@ private:
     std::unique_ptr<DiskTransferManager> disk_transfers_;
     // The rank's proxy of its shared L2 pool; null without one.
     std::unique_ptr<SharedL2Proxy> shared_l2_proxy_;
+    // Pool writes started at a request's finish, for the next plan.
+    std::vector<SharedL2WriteOperation> finish_shared_l2_writes_;
     // Peer prefix sharing, when configured: the holder's leases, the peer
     // clock, the reader's lease counter and what goes out to other replicas.
     std::unique_ptr<PeerExports> peer_exports_;

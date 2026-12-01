@@ -200,6 +200,8 @@ class K3IrisState:
         sharded_max_rows: int,
         pull_exchange_max_bytes: int = 0,
         word_max_rows: int = 0,
+        topk_merge_max_rows: int = 0,
+        topk_merge_rider_bytes: int = 0,
     ):
         from tokenspeed_kernel.ops.communication._iris.all_reduce import ProducerLamport
         from tokenspeed_kernel.ops.communication._iris.kimi_k3.allreduce_sharded import (
@@ -207,6 +209,9 @@ class K3IrisState:
         )
         from tokenspeed_kernel.ops.communication._iris.kimi_k3.attnres import (
             IrisAttnResState,
+        )
+        from tokenspeed_kernel.ops.communication._iris.kimi_k3.topk_merge import (
+            IrisTopkGatherMerge,
         )
         from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
             IrisPullExchange,
@@ -223,6 +228,14 @@ class K3IrisState:
         # The greedy argmax and DSpark walk's packed-key MAX.
         self.word_max = (
             LamportWordMax(all_reduce.peers, word_max_rows) if word_max_rows else None
+        )
+        # The KVP decode's owned top-k, merged from every rank's local scores.
+        self.topk_merge = (
+            IrisTopkGatherMerge(
+                all_reduce.peers, topk_merge_max_rows, topk_merge_rider_bytes
+            )
+            if topk_merge_max_rows
+            else None
         )
         self.enable_lamport = enable_lamport
         self.attnres = (
@@ -1454,6 +1467,8 @@ def prepare_k3_communication(
     all_reduce: "IrisAllReduce | None",
     pull_exchange_max_bytes: int = 0,
     word_max_rows: int = 0,
+    topk_merge_max_rows: int = 0,
+    topk_merge_rider_bytes: int = 0,
 ) -> K3IrisState:
     """Prepare a group's combined K3 buffers before graph capture.
 
@@ -1475,6 +1490,9 @@ def prepare_k3_communication(
     from tokenspeed_kernel.ops.communication._iris.kimi_k3.attnres import (
         IrisAttnResState,
     )
+    from tokenspeed_kernel.ops.communication._iris.kimi_k3.topk_merge import (
+        IrisTopkGatherMerge,
+    )
     from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
         IrisPullExchange,
     )
@@ -1491,6 +1509,8 @@ def prepare_k3_communication(
             sharded_max_rows,
             pull_exchange_max_bytes,
             word_max_rows,
+            topk_merge_max_rows,
+            topk_merge_rider_bytes,
         )
         < 0
     ):
@@ -1552,13 +1572,21 @@ def prepare_k3_communication(
     word_max_bytes = (
         LamportWordMax.heap_bytes(word_max_rows, world_size) if word_max_rows else 0
     )
+    topk_merge_bytes = (
+        IrisTopkGatherMerge.heap_bytes(
+            topk_merge_max_rows, world_size, topk_merge_rider_bytes
+        )
+        if topk_merge_max_rows
+        else 0
+    )
     # Preserve the base heap's headroom for other collective operations.
     ctx = get_or_create_context(
         heap_size=max(MIN_HEAP_BYTES, total_bytes + HEAP_HEADROOM_BYTES)
         + sharded_bytes
         + pull_exchange_bytes
         + attnres_lamport_bytes
-        + word_max_bytes,
+        + word_max_bytes
+        + topk_merge_bytes,
     )
     if all_reduce is None:
         all_reduce = IrisAllReduce(
@@ -1575,6 +1603,8 @@ def prepare_k3_communication(
         sharded_max_rows=sharded_max_rows,
         pull_exchange_max_bytes=pull_exchange_max_bytes,
         word_max_rows=word_max_rows,
+        topk_merge_max_rows=topk_merge_max_rows,
+        topk_merge_rider_bytes=topk_merge_rider_bytes,
     )
     all_reduce.peers.finish_prepare()
     return state

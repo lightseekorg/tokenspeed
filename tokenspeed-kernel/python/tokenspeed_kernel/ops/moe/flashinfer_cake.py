@@ -161,9 +161,10 @@ if platform.is_nvidia:
         name="flashinfer_cake_mxfp4_situ_routed_moe_apply",
         solution="flashinfer_cake",
         weight_preprocessor=flashinfer_cake_mxfp4_situ_moe_weights,
+        # FlashInfer builds the Cake kernels for sm_103a only; SM100 cannot load them.
         capability=CapabilityRequirement(
             vendors=frozenset({"nvidia"}),
-            min_arch_version=ArchVersion(10, 0),
+            min_arch_version=ArchVersion(10, 3),
             max_arch_version=ArchVersion(10, 3),
         ),
         signatures=format_signatures("x", "dense", {torch.bfloat16}),

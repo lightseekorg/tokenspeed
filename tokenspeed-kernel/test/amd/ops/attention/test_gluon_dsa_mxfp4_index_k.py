@@ -166,7 +166,13 @@ def test_decode_scores(captured_logits, heads, q_len):
         slot_order="selection",
     )
     dsa_ops.dsa_decode_topk(
-        q, weights, seq_lens, table, index_k_format="mxfp4", **common
+        q,
+        weights,
+        seq_lens,
+        table,
+        index_k_format="mxfp4",
+        **common,
+        logits_dtype=torch.float32,
     )
     (logits,) = captured_logits
     offsets = torch.arange(_PAGE, device="cuda")
@@ -178,7 +184,9 @@ def test_decode_scores(captured_logits, heads, q_len):
         _assert_scores(logits[row, :visible], want[0])
     # The same bytes read as fp8_scaled select no scorer.
     with pytest.raises(NoKernelFoundError):
-        dsa_ops.dsa_decode_topk(q, weights, seq_lens, table, **common)
+        dsa_ops.dsa_decode_topk(
+            q, weights, seq_lens, table, **common, logits_dtype=torch.float32
+        )
 
 
 @pytest.mark.parametrize("heads", [32, 64])
@@ -252,3 +260,59 @@ def test_owned_page_scores(rows, requests):
     want = _reference(values, weights, keys[slots])
     live = torch.arange(want.shape[1], device="cuda")[None] < lengths[:, None]
     _assert_scores(torch.where(live, logits, 0.0), torch.where(live, want, 0.0))
+
+
+@pytest.mark.parametrize("group,requests", [(6, 3), (6, 24), (4, 40)])
+def test_owned_page_verify_groups_score_alike_over_any_split(
+    group, requests, monkeypatch
+):
+    """Verify groups split each request's live span over a GPU-sized grid,
+    scoring exactly as one program per chunk of the whole list."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import index_candidates
+
+    torch.manual_seed(5 + requests)
+    pages, columns = 512, 384
+    plane, keys = _mxfp4_plane(
+        torch.randn(pages * _PAGE, _DIM, device="cuda", dtype=torch.bfloat16)
+    )
+    rows = requests * group
+    q, q_scales, values = _mxfp4_query(rows, 32)
+    weights = torch.rand(rows, 32, device="cuda")
+    table = torch.stack(
+        [torch.randperm(pages, device="cuda")[:columns] for _ in range(requests)]
+    ).to(torch.int32)
+    table = table.repeat_interleave(group, dim=0).contiguous()
+    firsts = torch.randint(1, columns * _PAGE - group, (requests,), device="cuda")
+    lengths = (
+        (firsts[:, None] + torch.arange(group, device="cuda")[None])
+        .reshape(-1)
+        .to(torch.int32)
+    )
+
+    def score():
+        return launch_gluon_dsa_index_candidates_gfx950(
+            q,
+            q_scales,
+            weights,
+            plane,
+            table,
+            lengths,
+            page_size=_PAGE,
+            softmax_scale=_SCALE,
+            query_group_size=group,
+            query_requests=None,
+            request_count=None,
+            index_k_format="mxfp4",
+        )
+
+    split = score()
+    monkeypatch.setattr(index_candidates, "_MXFP4_GROUP_MIN_SPLITS", 1 << 20)
+    whole = score()
+    live = torch.arange(split.shape[1], device="cuda")[None] < lengths[:, None]
+    torch.testing.assert_close(split[live], whole[live], rtol=0, atol=0, equal_nan=True)
+    offsets = torch.arange(_PAGE, device="cuda")
+    for row in (0, rows - 1):
+        visible = int(lengths[row])
+        slots = (table[row].long()[:, None] * _PAGE + offsets).reshape(-1)[:visible]
+        want = _reference(values[row : row + 1], weights[row : row + 1], keys[slots])
+        _assert_scores(split[row, :visible], want[0])

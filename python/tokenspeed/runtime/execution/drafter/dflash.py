@@ -29,6 +29,9 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     check_mla_latent_geometry,
     mla_latent_norm_rope_scatter,
 )
+from tokenspeed_kernel.ops.sampling.cute_dsl import (
+    DistArgmaxState,
+)
 from tokenspeed_kernel.ops.sampling.cute_dsl import distributed_argmax as _dist_argmax
 from tokenspeed_kernel.ops.sampling.cute_dsl import (
     supports_dist_argmax_shape as _supports_dist_argmax_shape,
@@ -147,8 +150,6 @@ def _resolve_draft_query_width(verify_width: int, sample_from_anchor: bool) -> i
     """Resolve rows consumed by one native draft forward."""
     return verify_width - 1 if sample_from_anchor else verify_width
 
-
-_UNSET = object()
 
 # A short context projection that warmup_extend also compiles: the column
 # all-gather picks its subgroup layout by the rank-local payload size, so a
@@ -394,8 +395,8 @@ class DFlash(BaseDrafter):
         self.draft_block_end_lens_buf = torch.zeros(
             (max_bs,), dtype=torch.int32, device=self.device
         )
-        # None means probed-and-unavailable; unset means not probed yet.
-        self._dist_argmax_state: object = _UNSET
+        # Set by prepare_communication; None gathers the shard maxima.
+        self._dist_argmax_state: DistArgmaxState | None = None
         self.draft_input_lengths_buf = torch.full(
             (max_bs,),
             self.draft_query_width,
@@ -616,9 +617,18 @@ class DFlash(BaseDrafter):
             "whose collectives a single drafting rank cannot complete"
         )
 
-    def _probe_dist_argmax_state(self, dtype: torch.dtype, device: torch.device):
+    @override
+    def prepare_communication(self) -> None:
+        """Prepare the greedy head's distributed argmax; sampling never runs it."""
+        if self.draft_sampler is None:
+            self._dist_argmax_state = self._probe_dist_argmax_state()
+
+    def _probe_dist_argmax_state(self) -> DistArgmaxState | None:
         """Ask for a drafting state, once the head's shard is a fit for one."""
         head = self.lm_head
+        if not isinstance(head, VocabParallelEmbedding):
+            return None  # no vocab shard to reduce over
+        dtype = head.weight.dtype
         shard = int(head.shard_indices.num_org_elements)
         tp_size = int(self.logits_processor.tp_size)
         if (
@@ -637,14 +647,6 @@ class DFlash(BaseDrafter):
             skip_ping_pong=False,
             dtype=dtype,
         )
-
-    def _ensure_dist_argmax_state(self, dtype: torch.dtype, device: torch.device):
-        """Probe once, before capture, and reuse the verdict for the process."""
-        if self._dist_argmax_state is _UNSET:
-            if is_current_stream_capturing(device):
-                return None  # rendezvous is collective; leave it to warmup
-            self._dist_argmax_state = self._probe_dist_argmax_state(dtype, device)
-        return self._dist_argmax_state
 
     def _greedy_gather_capacity(self) -> int:
         """Max element count for the greedy head's tensor-parallel all-gather
@@ -748,9 +750,7 @@ class DFlash(BaseDrafter):
         added_vocab_start = int(shard.added_vocab_start_index)
 
         chunk_len = int(hidden_states.shape[0])
-        # The collective probe must sit outside every rank-local branch: a rank
-        # with an empty org shard skipping it would strand the rest.
-        dist_state = self._ensure_dist_argmax_state(weight.dtype, weight.device)
+        dist_state = self._dist_argmax_state
         if num_org > 0:
             if base_logits is None:
                 base_logits = torch.matmul(hidden_states, weight[:num_org].T)

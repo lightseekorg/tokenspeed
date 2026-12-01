@@ -139,7 +139,7 @@ class ModelRunner:
             gpu_id: Local device index.
             global_rank: This worker's global rank.
             checkpoint_load_group: Global ranks that load this model together,
-                for a distributed loader's collectives; None means every rank.
+                used to coordinate checkpoint reads; None means every rank.
                 A pipeline stage's draft names its stage, since the other
                 stages may not build it (``create_model_runner``).
             is_draft_worker: Whether this is the speculative draft model.
@@ -555,11 +555,6 @@ class ModelRunner:
         Returns:
             ``(ok, message)`` for the control plane.
         """
-        if self.mapping.moe_weight_sharing_size is not None and self.device != "npu":
-            return (
-                False,
-                "Peer expert weights are immutable; restart to change the checkpoint",
-            )
         if self.model_update is None:
             return False, (
                 "update_weights_from_mooncake requires the server to start with "
@@ -618,18 +613,13 @@ class ModelRunner:
         the model holds would fail partway through the load. A failure after
         tensors have reached the model says the weights may be partial.
         """
-        from tokenspeed.runtime.configs.load_config import LoadConfig, LoadFormat
+        from tokenspeed.runtime.configs.load_config import LoadConfig
         from tokenspeed.runtime.model_loader.loader import (
             DefaultModelLoader,
             get_model_loader,
             post_load_transformed_modules,
         )
 
-        if self.mapping.moe_weight_sharing_size is not None and self.device != "npu":
-            return (
-                False,
-                "Peer expert weights are immutable; restart to change the checkpoint",
-            )
         model_path = str(obj.model_path)
         load_format = obj.load_format or self.server_args.load_format
         consumed = 0
@@ -700,15 +690,6 @@ class ModelRunner:
                     if fail_by_raising:
                         raise ValueError(message)
                     return False, message
-                if (
-                    self.device == "npu"
-                    and loader.load_config.load_format == LoadFormat.INSTANTTENSOR
-                ):
-                    raise ValueError(
-                        "InstantTensor checkpoint loading uses CUDA/NCCL and is not "
-                        "implemented for NPU"
-                    )
-
                 shapes, problem = self._check_disk_reload(
                     loader, model_path, ignored_disk_names
                 )
