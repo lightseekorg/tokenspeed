@@ -62,6 +62,14 @@ PUBLISHED_MIN_ROWS = 2 * 8 * _LARGEM_ROW_TILE
 _attn_res_mix_gfx950 = None
 
 
+def k3_kernels_supported() -> bool:
+    """Whether the K3 row-sharded and AttnRes kernels compile for this device.
+
+    They assume wave64 subgroups, so gfx1250 keeps the generic reductions.
+    """
+    return current_platform().is_cdna4
+
+
 @gluon.jit
 def _row_partition_store_completion(
     flags,
