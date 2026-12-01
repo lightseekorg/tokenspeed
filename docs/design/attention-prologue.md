@@ -588,3 +588,15 @@ Every slot must be a valid cache address, including masked rows, as for other
 `LatentKVCache` layouts. Only the write mask skips a row; invalid slots are not
 silently dropped.
 Native, plain FP8 and per-token-head cache paths are unchanged.
+
+
+### Packed MXFP8 rows under query context parallelism
+
+DSA prefill QCP can shard either native BF16 latent rows or packed MXFP8
+rows (`uint8` storage with `kv_cache_mxfp8` enabled and no additional cache
+quantization). The prologue writes only rows owned by the local KV shard;
+QCP history exchange transports the full physical row, including group-32
+scale bytes and 16-byte alignment padding. Workspace sizing and receive
+views use that stored width, not the logical latent channel count. For 576
+channels this is 608 bytes. Query/attention geometry continues to use logical
+channels, and the existing QCP/KVP and prefill-role constraints still apply.

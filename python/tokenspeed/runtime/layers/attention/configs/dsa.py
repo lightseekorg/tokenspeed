@@ -130,6 +130,21 @@ def dsa_history_gather_page_size(config: AttnConfig) -> int:
     return dsa_kernel_page_size(config)
 
 
+def dsa_kv_cache_row_elements(config: AttnConfig) -> int:
+    """Stored elements per latent row, including packed scales and padding."""
+    spec = config.component(DSAConfig)
+    if spec is None:
+        raise ValueError("latent row geometry requires a DSA component")
+    width = spec.kv_cache_dim
+    if config.kv_cache_dtype is torch.uint8 and config.kv_cache_mxfp8:
+        if width <= 0 or width % 32:
+            raise ValueError(
+                "packed MXFP8 latent width must be a positive multiple of 32"
+            )
+        return ((width + width // 32 + 15) // 16) * 16
+    return width
+
+
 def dsa_history_gather_workspace_bytes(
     config: AttnConfig, *, max_model_len: int
 ) -> int:
@@ -153,7 +168,8 @@ def dsa_history_gather_workspace_bytes(
         max_model_len, page_size=dsa_history_gather_page_size(config)
     )
     kv_bytes = (
-        spec.kv_cache_dim * torch.tensor([], dtype=config.kv_cache_dtype).element_size()
+        dsa_kv_cache_row_elements(config)
+        * torch.tensor([], dtype=config.kv_cache_dtype).element_size()
     )
     row_bytes = index_k_row_bytes(spec.index_head_dim, spec.index_k_format)
     if dsa_kvp_history_prefill(config):

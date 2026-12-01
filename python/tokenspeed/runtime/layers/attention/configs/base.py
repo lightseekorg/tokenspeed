@@ -274,15 +274,18 @@ class AttnConfig:
                 )
             if torch.device(self.device).type != "cuda":
                 raise ValueError("GPU query context parallelism requires CUDA")
-            # The sharded KV write gathers the rotated latent and stores it
-            # with latent_store, which writes native (bf16) rows only.
+            # The sharded write gathers BF16 rotated latent rows, then
+            # latent_store writes native rows or packs group-32 MXFP8 rows.
+            native_bf16 = (
+                self.kv_cache_dtype is torch.bfloat16 and not self.kv_cache_mxfp8
+            )
+            packed_mxfp8 = self.kv_cache_dtype is torch.uint8 and self.kv_cache_mxfp8
             if not is_v41 and (
-                self.kv_cache_dtype is not torch.bfloat16
-                or self.kv_cache_mxfp8
+                not (native_bf16 or packed_mxfp8)
                 or self.kv_cache_quant_method != "none"
             ):
                 raise ValueError(
-                    "query context parallelism requires a bf16 KV cache; got "
+                    "query context parallelism requires a bf16 or packed MXFP8 KV cache; got "
                     f"{self.kv_cache_dtype} (mxfp8={self.kv_cache_mxfp8}, quant "
                     f"method {self.kv_cache_quant_method!r})"
                 )

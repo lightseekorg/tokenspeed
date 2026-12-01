@@ -71,6 +71,7 @@ from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.dsa import (
     DSAConfig,
     dsa_history_gather_workspace_rows,
+    dsa_kv_cache_row_elements,
     dsa_kvp_history_prefill,
     index_k_row_bytes,
 )
@@ -379,7 +380,7 @@ class DSABackend(PagedAttentionBackend):
         self.qk_nope_head_dim = spec.qk_nope_head_dim
         self.qk_rope_head_dim = spec.qk_rope_head_dim
         self.v_head_dim = spec.v_head_dim
-        self.kv_cache_dim = spec.kv_cache_dim
+        self.kv_cache_dim = dsa_kv_cache_row_elements(config)
         self.scaling = spec.scaling
         self.data_type = config.kv_cache_dtype
         self.q_data_type = config.dtype

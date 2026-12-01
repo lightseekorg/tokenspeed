@@ -27,6 +27,7 @@ and the pool writes keys in the plane's own dtype without converting.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from test.ci_system.ci_register import register_cuda_ci
 from test.runtime.dsa_index_k_test_utils import index_k_pool
 
@@ -241,6 +242,43 @@ def _qcp_attn_config(spec: DSAConfig) -> AttnConfig:
         qcp_group=(0, 1),
         components=(spec,),
     )
+
+
+@pytest.mark.parametrize("index_k_format", INDEX_K_FORMATS)
+@pytest.mark.parametrize("width, row_bytes", [(576, 608), (512, 528), (640, 672)])
+def test_packed_qcp_history_budget_includes_scales_and_padding(
+    index_k_format, width, row_bytes
+):
+    from tokenspeed.runtime.layers.attention.configs.dsa import (
+        dsa_history_gather_workspace_bytes,
+    )
+
+    spec = replace(_dsa_spec(index_k_format), kv_cache_dim=width)
+    config = replace(
+        _qcp_attn_config(spec), kv_cache_dtype=torch.uint8, kv_cache_mxfp8=True
+    )
+    assert dsa_history_gather_workspace_bytes(config, max_model_len=257) == 320 * (
+        row_bytes + index_k_row_bytes(HEAD_DIM, index_k_format)
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype, packed, method",
+    [
+        (torch.uint8, False, "none"),
+        (torch.bfloat16, True, "none"),
+        (torch.float8_e4m3fn, False, "none"),
+        (torch.uint8, True, "per_tensor"),
+    ],
+)
+def test_qcp_rejects_unsupported_latent_cache_formats(dtype, packed, method):
+    with pytest.raises(ValueError, match="bf16 or packed MXFP8"):
+        replace(
+            _qcp_attn_config(_dsa_spec("bf16")),
+            kv_cache_dtype=dtype,
+            kv_cache_mxfp8=packed,
+            kv_cache_quant_method=method,
+        )
 
 
 def _recipe(target: AttnConfig, draft: AttnConfig | None):
