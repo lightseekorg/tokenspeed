@@ -547,6 +547,10 @@ def test_render_script_contains_cluster_requirements():
     )
     assert "--setup-mode=slurm" in script
     assert "--container-remap-root" in script
+    container_env = next(
+        line for line in script.splitlines() if "--container-env=" in line
+    )
+    assert "TOKENSPEED_KERNEL_TEST_PART," in container_env
     assert 'gpu_ids="${SLURM_JOB_GPUS:-${CUDA_VISIBLE_DEVICES:-}}"' not in script
     assert "libcuda.so.1" in script
     assert "libcudart.so.13" in script
