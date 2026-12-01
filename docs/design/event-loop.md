@@ -1873,6 +1873,11 @@ cleanup runs outside the callback.
 In particular, a signal can interrupt a buffered stderr write. Logging again
 can raise before the callback records a failure or requests shutdown.
 
+The headless readiness wait also stops once the launcher records a shutdown
+request. The launcher then supervises ranks using the grace period measured
+from the first request, including ranks blocked in startup with their ready
+pipe open.
+
 While serving generation, a fatal control-loop or forward-thread error
 signals the owning launcher once from the thread that detects it. The
 signal requires no Python call and precedes the Rust error log and any wait
