@@ -47,7 +47,7 @@ from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
 )
 from tokenspeed_kernel.ops.attention.mla import mla_project_value
 from tokenspeed_kernel.ops.metadata import expand_k_row_lengths
-from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry, priority_band_name
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -364,6 +364,7 @@ class DSABackend(PagedAttentionBackend):
             raise ValueError("DSA query context parallelism does not support KPool")
         self.index_head_dim = spec.index_head_dim
         self.index_n_heads = spec.index_n_heads
+        self.indexer_logits_dtype = spec.indexer_logits_dtype
         # The index-K plane's format (configs/dsa.py INDEX_K_FORMATS): the
         # history gather packs rows in it and hands the indexer that form.
         self.index_k_format = spec.index_k_format
@@ -515,8 +516,6 @@ class DSABackend(PagedAttentionBackend):
         self._dcp_records_core: bool = False
         # Whether that selection runs the trtllm-gen core, which takes a padded query.
         self._dcp_padded_query: bool = False
-        # The head-sharded KVP decode's solution pin, probed with the prefill's.
-        self._kvp_decode_solution: str | None = None
         # Whether every KVP decode selection runs gfx950's dense core on an
         # FP8 cache, whose DCP records form the head-sharded decode runs.
         self._dcp_decode_records_core: bool = False
@@ -591,6 +590,7 @@ class DSABackend(PagedAttentionBackend):
                 page_size=self.kernel_page_size,
                 batch_invariant=self.batch_invariant,
                 solution=self.kernel_solution,
+                logits_dtype=self.indexer_logits_dtype,
             )
         except NoKernelFoundError as e:
             raise NoKernelFoundError(
@@ -619,7 +619,6 @@ class DSABackend(PagedAttentionBackend):
         if not self._uses_builtin_attention:
             return
         # Probed here: a router's solution pin lands after construction.
-        self._kvp_decode_solution = self._probe_kvp_decode_solution()
         self._dcp_records_core = self._probe_dcp_records_core()
         self._dcp_padded_query = self._probe_dcp_padded_query()
         self._dcp_decode_records_core = self._probe_dcp_decode_records_core()
@@ -741,43 +740,6 @@ class DSABackend(PagedAttentionBackend):
             return core.name == "flashinfer_trtllm_dsa_prefill"
         return False
 
-    def _probe_kvp_decode_solution(self) -> str | None:
-        """Return the solution the head-sharded KVP decode pins.
-
-        That is ``flashinfer_prims`` where it serves every decode selection
-        the forward makes (``_sparse_leaf_probes``), else the leaf's own pin.
-        The Prims-TS core attends the gathered heads unpadded and writes the
-        combine's LSE itself, -inf for a row owning no key; the trtllm-gen
-        core pads the heads and needs an LSE launch and a mask after it. Only
-        without a pin or plan of the leaf's own, on an FP8 cache, and with PDL
-        on, as the Prims-TS core launches only with it. Boot configuration
-        only, so every rank of the group agrees.
-        """
-        if (
-            len(self.kvp_group) <= 1
-            or self.kernel_solution is not None
-            or self.decode_kernel_plan is not None
-            or self.data_type != torch.float8_e4m3fn
-            or current_platform().is_npu
-            or not pdl_enabled()
-        ):
-            return self.kernel_solution
-        decodes = [
-            probe for probe in self._sparse_leaf_probes() if probe[1] == "dsa_decode"
-        ]
-        for _, mode, signature, traits, _, _ in decodes:
-            try:
-                select_kernel(
-                    "attention",
-                    mode,
-                    signature,
-                    traits=traits,
-                    solution="flashinfer_prims",
-                )
-            except NoKernelFoundError:
-                return self.kernel_solution
-        return "flashinfer_prims" if decodes else self.kernel_solution
-
     def _probe_dcp_decode_records_core(self) -> bool:
         """Whether the head-sharded KVP decode may run the DCP records core.
 
@@ -866,7 +828,7 @@ class DSABackend(PagedAttentionBackend):
                     "dsa_decode",
                     signature,
                     {**traits, "q_len": q_len, "return_lse": use_dcp},
-                    self._kvp_decode_solution if use_dcp else self.kernel_solution,
+                    self.kernel_solution,
                     self.decode_kernel_plan,
                 )
             )
@@ -884,6 +846,7 @@ class DSABackend(PagedAttentionBackend):
                         weights=dense_tensor_format(self.q_data_type),
                     ),
                     {
+                        "logits_dtype": self.indexer_logits_dtype,
                         "index_heads": self.index_n_heads,
                         "head_dim": self.index_head_dim,
                         "page_size": self.kernel_page_size,
@@ -921,7 +884,11 @@ class DSABackend(PagedAttentionBackend):
                 f"storage, index_k_format is {self.index_k_format!r}"
             )
         kernel = select_kernel(
-            "attention", mode, signature, traits=traits, solution=solution
+            "attention",
+            mode,
+            signature,
+            traits=traits,
+            solution=solution,
         )
         return kernel.name, False
 
@@ -2811,7 +2778,7 @@ class DSABackend(PagedAttentionBackend):
             logit_cap=layer.logit_cap,
             k_scale=1.0,
             return_lse=use_dcp,
-            solution=self._kvp_decode_solution if use_dcp else self.kernel_solution,
+            solution=self.kernel_solution,
             kernel_plan=self.decode_kernel_plan,
             slot_order=self.slot_order,
         )

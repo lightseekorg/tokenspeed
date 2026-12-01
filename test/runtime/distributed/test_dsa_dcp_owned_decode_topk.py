@@ -285,6 +285,7 @@ def _worker(rank, degree, rendezvous, pull_exchange):
                 causal,
                 placement=placement,
                 page_size=_PAGE,
+                logits_dtype=torch.float32,
             )
 
         def merged(q, q_scales, weights, plane, table, seq_lens, placement):
@@ -303,6 +304,7 @@ def _worker(rank, degree, rendezvous, pull_exchange):
                 metadata=metadata,
                 q_scales=q_scales,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             slots, lens = local_topk_to_global_slots(
                 local_topk_offsets=offsets,

@@ -36,7 +36,6 @@ import multiprocessing as mp
 import os
 import signal
 import sys
-import threading
 import time
 from collections.abc import Callable
 
@@ -353,7 +352,7 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
     # SIGUSR1 reports a child's internal failure (a rank's host sends it as
     # it fails), so record the failure here: an exit status alone may not
     # tell the supervisor.
-    child_failed = threading.Event()
+    child_failed = False
     # When the first termination was requested; schedulers still running a
     # grace period later are killed with the rest of the tree.
     terminate_requested_at: list[float] = []
@@ -366,8 +365,9 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
         """Forward a shutdown (or child-failure SIGUSR1) to every scheduler."""
         # A signal can interrupt a buffered log write. Logging here can raise
         # reentrantly before we record the failure or request any shutdown.
+        nonlocal child_failed
         if signum == signal.SIGUSR1:
-            child_failed.set()
+            child_failed = True
         if not terminate_requested_at:
             terminate_requested_at.append(time.monotonic())
         for proc in scheduler_procs:
@@ -439,7 +439,7 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
             terminate_requested_at,
             exit_grace_s=_SCHEDULER_EXIT_GRACE_S,
         )
-        if failed or child_failed.is_set():
+        if failed or child_failed:
             sys.exit(1)
     finally:
         # Backstop: never leak GPU-holding scheduler trees, whichever path

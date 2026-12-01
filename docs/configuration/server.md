@@ -534,7 +534,7 @@ Trainer-side contract:
 
 ## Scheduler and memory
 
-Host L2 allocation honors PyTorch's original allocator environment variables;
+By default, Host L2 allocation honors PyTorch's original allocator environment variables;
 TokenSpeed does not temporarily override the user's registration or thread
 settings. With no registration option set, NVIDIA uses the original serial
 path. On ROCm the launcher instead defaults to parallel registration
@@ -554,7 +554,7 @@ export PYTORCH_ALLOC_CONF="pinned_use_cuda_host_register:True,pinned_num_registe
 The legacy name `PYTORCH_CUDA_ALLOC_CONF` remains supported by PyTorch; older
 builds that ignore `PYTORCH_ALLOC_CONF` require this legacy name. Keep any
 existing allocator options in the same value. `pinned_num_register_threads`
-accepts powers of two from 1 to 128; use 1 for serial registration, or disable
+accepts powers of two from 1 to 128; use 1 for serial page touching, or disable
 registration with `pinned_use_cuda_host_register:False`.
 
 The parallel task count is not the thread-pool size: PyTorch 2.14 creates a
@@ -603,6 +603,7 @@ LCM blocks when possible. Other policies keep their original allocation sizes.
 | `--max-cudagraph-capture-size` | Largest decode batch size to capture as a device graph. |
 | `--cudagraph-capture-sizes` | Explicit decode batch sizes to capture as device graphs. |
 | `--prefill-graph-capture-token-sizes` | Total input-token capacities per forward, summed across the batch. Shorter inputs are padded. |
+| `--prefill-graph-decoder-capture-token-sizes` | CED decoder graph capacities in retained token rows. By default, sizes follow the decoder window. Explicit sizes may exceed the largest encoder bucket within the forward token budget and per-rank request capacity. |
 | `--prefill-graph-capture-batch-sizes` | Request capacities for inline recurrent-layer (KDA, Mamba2, GDN) prefill capture. Replay selects the smallest compatible capacity that fits the batch, padding the missing requests. Unset: `4` (capped by `--max-num-seqs` per data-parallel rank), so a prefill round of up to 4 requests runs its recurrent layers inside the graph; a round of more requests, or one too full for the padding, runs them at eager breaks. Each added count is one more graph per token bucket, with its capture time and memory. |
 | `--retraction-snapshot-host-gb` | Explicit size, in gigabytes, of the per-rank pinned Host pool that holds a retraction image's tail (a retracted request's blocks of groups Host L2 never holds, a state group's unpublished input block, and its slot state; the published blocks, the partial last page and the live state block included, go to Host L2 and stay pinned there until the request is restored; with `--disable-kvstore` the pool holds whole images). Wins over `--retraction-snapshot-ratio` when set; `0` (the default) means not set, like `--kvstore-size` against `--kvstore-ratio`. A request a capacity retraction suspends is imaged here and resumes exactly where it stopped once the image is copied back; nothing is recomputed. When no resident's image fits -- the pool or its rows are exhausted -- the scheduler aborts the newest resident instead (finish `err_type` 524, see "Retraction snapshot pool" below), so the pool bounds how much can be suspended at once, never how long an admission waits. Fused and decode roles only; the prefill and encode roles never retract and ignore it with a log. Allowed under `--kv-parallel-size > 1`. |
 | `--retraction-snapshot-ratio` | Size of the retraction snapshot pool as a multiple of this rank's Device KV capacity (the base `--kvstore-ratio` scales too), used when `--retraction-snapshot-host-gb` is not set. Unset (the default) derives the pool at device build: 0.1 of the Device KV without the Host KVStore (whole images, kept cheap to pin; `1` uses the Device KV pool's usable LCM-block count, with request rows limited separately), else the image tails of `--retraction-snapshot-max-requests` requests (table below). An explicit `0` is the one way to run **without a pool**: nothing can be imaged, so every capacity block aborts its victim (the newest resident). |
@@ -627,6 +628,36 @@ the model context.
 `--chunked-prefill-size` is intentionally separate from
 `--max-num-batched-tokens`: in TokenSpeed it is the scheduler's per-iteration
 issue budget, while `--max-total-tokens` controls the global token pool.
+
+For NVIDIA L2 buffers, `--kvstore-host-register-chunk-size 1` opts into a
+continuous, OS-page-aligned mapping registered in sequential chunks of at most
+1 GiB. Fractional GiB values are accepted if they specify whole OS pages.
+The default `0` retains the PyTorch allocator. This controls registration
+chunk size, not KV cache pages or OS page size. Different ranks register
+concurrently; add `--kvstore-host-register-serialize` to serialize their
+registrations with a node-local, per-user lock. Serialization requires a
+positive chunk size. Workers must share the same `XDG_RUNTIME_DIR`, or the
+same `/tmp` when it is unset. The lock directory must belong to the current
+user with mode `0700`; without `XDG_RUNTIME_DIR`, TokenSpeed creates
+`/tmp/tokenspeed-host-register-<uid>`. Lock files use mode `0600`. Symlinks,
+hard-linked files, and unsafe ownership or permissions are rejected. The
+lock file remains in place after release so workers keep using one inode.
+Use an umask that preserves owner access, such as `0077`. Permission validation
+errors also identify the process umask as a possible cause.
+
+This path bypasses the PyTorch pinned allocator, including its registration
+thread setting and power-of-two reservation buckets. It pins the L2 payload
+rounded up to OS pages. Snapshot and slot-state pools keep the original
+PyTorch allocation policy. Failed registration releases completed chunks;
+Tensor views retain the mapping. Final release waits for the allocating
+worker's CUDA device, unregisters every chunk, then unmaps it. Chunking reduces
+individual registration size, not total pinned memory or host budget checks.
+
+Registration chunks are rounded down to multiples of both the Host LCM block
+and the OS page size; the requested limit must fit at least one such unit.
+CUDA DMA may not span separate registrations. Keeping each LCM block within
+one registration preserves the existing per-field DMA and mapped-host kernel
+transfer paths without splitting their cache geometry.
 
 ## Parallelism
 

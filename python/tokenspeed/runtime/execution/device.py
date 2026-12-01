@@ -1669,7 +1669,7 @@ def probe_arena_floor(
     rather than inlined so a test can assert the number instead of the source.
     A narrowing model's decoder ladder (``decoder_rows_per_request`` is its
     ``max_decoder_rows_per_request``, None for other models) fabricates one
-    request per that many rows of a bucket no wider than the token ladder's,
+    request per decoder window of a bucket within the forward's token budget,
     and never more than ``max_num_seqs``. A chain drafter records its extend
     rounds' decode steps, and a block drafter its block draft, at every request
     count up to ``EXTEND_DECODE_MAX_REQUESTS``, and never more than
@@ -2223,6 +2223,10 @@ def build_device_side(
             l2_tier=server_args.enable_kvstore,
             host_ratio=server_args.kvstore_ratio,
             host_size_gb=server_args.kvstore_size,
+            host_register_chunk_bytes=int(
+                server_args.kvstore_host_register_chunk_size * 1024**3
+            ),
+            host_register_serialize=server_args.kvstore_host_register_serialize,
             host_headroom_bytes=server_args.kvstore_host_headroom_gib * 1024**3,
             snapshot_pool=snapshot_pool,
             slot_state_exporters=executor.slot_state_exporters(),

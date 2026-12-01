@@ -383,6 +383,7 @@ if _fused_indexer is not None:
             }
         ),
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "q_len": frozenset({1, 2, 3, 4, 5, 6, 7, 8}),
             "index_heads": frozenset({_FUSED_HEADS}),
             "head_dim": frozenset({128}),
@@ -401,6 +402,7 @@ if _fused_indexer is not None:
         seq_lens: torch.Tensor,
         block_table: torch.Tensor,
         *,
+        logits_dtype: torch.dtype,
         page_size: int,
         topk: int,
         softmax_scale: float,

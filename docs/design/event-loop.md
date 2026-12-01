@@ -113,6 +113,13 @@ calls every scheduler it drives); the transport turns it into the engine's
 own operation and answers it under its call id once the operation's reply
 comes back, so the loop sees only its own operations.
 
+Session and cache-group demotion acknowledge immediately after the scheduler
+metadata mutation and replica agreement, before planning or waiting for another
+forward. The acknowledgment confirms all mirrored schedulers applied the mutation;
+attention-DP engines acknowledge independently. These replies confirm metadata
+changes, not device work retirement. Pause, flush, memory release and transfer
+retirement retain their existing drain fences.
+
 Scheduler load travels on the same output wire, including an empty batch at
 startup and at most once per second without token outputs. Reports carry
 running and waiting counts and resident, active, and total LCM blocks; the
@@ -1310,11 +1317,12 @@ The special cases, one sentence each, with where the code is:
   (`RankThreads::close` in `shared_l2/client.rs`;
   `SharedL2LoadExecutor.shutdown`).
 * *A frozen round.* Its plan forwards nothing and starts no write, but it
-  still releases the tickets nothing holds any more, such as one whose last
-  holder was a load-back acknowledged at the round's head, so a frozen
-  round hands its plan's shared L2 ops to the client too and the owner does
-  not keep those pages pinned (`Pool::dispatch` in the frozen branch of
-  `round_with`).
+  still carries the writes requests' finishes started, which pin their
+  Device blocks already, and releases the tickets nothing holds any more,
+  such as one whose last holder was a load-back acknowledged at the round's
+  head, so a frozen round hands its plan's shared L2 ops to the client too:
+  those writes complete, and the owner does not keep those tickets' pages
+  pinned (`Pool::dispatch` in the frozen branch of `round_with`).
 * *A cache flush or a stall count while a write is in flight.* A pool write
   the client has not reported is a cache transfer in flight: a flush, which
   clears the rank's Device cache and its proxy Host tier and leaves the pool
@@ -1795,6 +1803,11 @@ Later distinct failures and cleanup errors remain visible without replacing
 the original serving error.
 Failures outside generation serving use the same native notifier when
 they reach the host's final error handler; their cleanup timing is unchanged.
+
+The headless launcher records rank failure in a boolean. A second SIGUSR1
+can re-enter the callback on the main thread, so recording the failure must
+not acquire a lock. The supervisor uses this flag to report failure even if
+the rank's exit status does not reflect the original error.
 
 ### Startup requests
 
