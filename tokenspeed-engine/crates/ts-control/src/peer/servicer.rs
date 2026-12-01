@@ -18,6 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+//! Holder-side Device pin gating and scheduler event construction.
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use ts_scheduler::{PeerEventKind, PeerEventView, PeerLeaseView, PeerPageView, PeerTier};
 

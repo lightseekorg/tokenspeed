@@ -3104,10 +3104,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         ));
                     }
                 }
-            } else if clears_kv {
-                if !self.scheduler.clear_l1_cache() {
-                    return Ok(());
-                }
+            } else if clears_kv && !self.scheduler.clear_l1_cache() {
+                return Ok(());
             }
         }
         match self.controls.take_drain().expect("checked above") {

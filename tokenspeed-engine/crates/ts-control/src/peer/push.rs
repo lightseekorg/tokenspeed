@@ -1022,10 +1022,12 @@ struct Holder {
 }
 
 impl Holder {
+    #[cfg(test)]
     fn new(source: PushSource) -> Result<Self, String> {
         Self::new_with_offer_windows(source, OFFER_PUSH_ACCEPT_WINDOW, OFFER_PUSH_DEADLINE)
     }
 
+    #[cfg(test)]
     fn new_with_offer_windows(
         source: PushSource,
         offer_accept_window: Duration,
