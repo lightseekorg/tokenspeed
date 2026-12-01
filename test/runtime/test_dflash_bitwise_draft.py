@@ -44,6 +44,8 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
+from tokenspeed_kernel.platform import current_platform  # noqa: E402
+
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.execution.drafter import dflash as drafter_module  # noqa: E402
 from tokenspeed.runtime.execution.drafter.dflash import DFlash  # noqa: E402
@@ -77,7 +79,12 @@ from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+# The flag's two replaced operators are verified on NVIDIA (H200, SM90); the
+# AMD registry has no batch-invariant BF16 dense GEMM to plan the K|V write.
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or current_platform().is_amd,
+    reason="the draft batch-invariance path is verified on NVIDIA GPUs",
+)
 
 PROVIDER = "test_row_ordered_mm"
 HEADS = 32
