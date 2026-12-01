@@ -657,6 +657,7 @@ private:
     // Ends a request on an abort or a failed transfer, through PdTransferring
     // while a transfer may still touch its pages.
     void abortRequest(Request& request);
+    void retireStoppedTransfer(Request* request, fsm::PdTransferring::Owner owner);
 
     // A waiting prompt with a peer hint asks its holder, once; one past its
     // wait gives the holder up. With Host landings, a prompt the holder

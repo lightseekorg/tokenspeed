@@ -299,12 +299,11 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
             active->admission.storage_hold = std::move(saved_base);
         }
     }
-    if (request == nullptr) {
+    if (request == nullptr || request->Is<fsm::Finished>()) {
         return;
     }
     if (request->Is<fsm::PdTransferring>()) {
-        // It ended while landing: the reads have stopped, its pages go back.
-        handleEvent(pd::TransferStoppedEvent{event.request_id});
+        retireStoppedTransfer(request, fsm::PdTransferring::Owner::PeerFetch);
         return;
     }
     const auto* landing = request->GetIf<fsm::PeerLanding>();

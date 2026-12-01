@@ -56,7 +56,7 @@ use ts_control::{
         Peer, PeerListener, PeerProgress, PeerSettings, PeerTransfers,
     },
 };
-use ts_pd::LandedRequest;
+use ts_pd::{BootstrapInfo, LandedRequest, PdError, PdEvent, TransferPeer};
 use ts_scheduler::{
     CacheEvent, ExecutionPlan, ForwardEvent, ForwardEventKind, PeerEventKind, PeerEventView,
     PeerLeaseView, RequestSpec, Scheduler,
@@ -98,18 +98,27 @@ fn interpreter() {
 }
 
 fn peer_scheduler(name: &str, soft_pin_us: i64) -> Scheduler {
+    configured_peer_scheduler(name, soft_pin_us, 1, "Fused")
+}
+
+fn configured_peer_scheduler(
+    name: &str,
+    soft_pin_us: i64,
+    incarnation: u64,
+    role: &str,
+) -> Scheduler {
     interpreter();
     Python::attach(|py| {
         let code = format!(
             "import tokenspeed_scheduler as ts\n\
              cfg = ts.SchedulerConfig()\n\
-             cfg.role = ts.SchedulerConfig.Role.Fused\n\
+             cfg.role = ts.SchedulerConfig.Role.{role}\n\
              cfg.prefix_granularity = {PAGE}; cfg.max_scheduled_tokens = 256\n\
              cfg.max_batch_size = 8; cfg.max_resident_requests = 8\n\
              cfg.num_device_pages = {PAGES}; cfg.num_snapshot_pages = 1; cfg.disable_l2_cache = True\n\
              cfg.cache_groups = [ts.CacheGroupConfig(group_id='full_attention', block_granularity={PAGE}, \
                total_pages={PAGES}, attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix)]\n\
-             cfg.peer_config = ts.PeerConfig(name='{name}', incarnation=1, max_leases=16, \
+             cfg.peer_config = ts.PeerConfig(name='{name}', incarnation={incarnation}, max_leases=16, \
                soft_pin_us={soft_pin_us}, hard_pin_us=5_000_000, lookup_timeout_us=2_000_000, \
                min_fetch_tokens={PAGE}, landing_tier=ts.PeerLandingTier.Device, \
                max_host_landing_blocks=0, host_ready_timeout_us=0, versioned_shards=False)\n\
@@ -250,7 +259,7 @@ impl PauseHook {
 #[derive(Default)]
 struct FrontendState {
     inbox: StdMutex<VecDeque<EngineRequest>>,
-    finished: StdMutex<Vec<String>>,
+    finished: StdMutex<HashMap<String, &'static str>>,
     replies: StdMutex<Vec<ControlOutput>>,
     receive_hook: PauseHook,
     receive_count: AtomicUsize,
@@ -269,11 +278,11 @@ impl FrontendState {
         }
         panic!("timed out waiting for frontend receive count > {prev}");
     }
-    fn wait_finished(&self, rid: &str) {
+    fn wait_finished(&self, rid: &str) -> &'static str {
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(5) {
-            if self.finished.lock().unwrap().iter().any(|r| r == rid) {
-                return;
+            if let Some(&reason) = self.finished.lock().unwrap().get(rid) {
+                return reason;
             }
             thread::sleep(Duration::from_millis(2));
         }
@@ -315,8 +324,8 @@ impl Frontend for ChannelFrontend {
     fn send(&mut self, outputs: Vec<StreamedOutput>, _: Load) {
         let mut fin = self.state.finished.lock().unwrap();
         for o in outputs {
-            if o.finish_reason.is_some() {
-                fin.push(o.rid);
+            if let Some(reason) = o.finish_reason {
+                fin.insert(o.rid, reason);
             }
         }
     }
@@ -327,6 +336,7 @@ impl Frontend for ChannelFrontend {
 
 #[derive(Default)]
 struct DeviceHooks {
+    peer_fence: Option<ts_control::peer::PeerFence>,
     idle: PauseHook,
     complete: PauseHook,
     execute: PauseHook,
@@ -351,6 +361,11 @@ impl DataPlane for HookedDevice {
         plan: ExecutionPlan,
         d: &Dispatch<'_>,
     ) -> Result<Option<ForwardResult>, DataPlaneError> {
+        if let Some(fence) = &self.hooks.peer_fence {
+            if !plan.peer_fetches().is_empty() {
+                fence.ready();
+            }
+        }
         if plan.has_pages_to_copy() && d.forward.is_none() {
             self.hooks.copy_only_plans.fetch_add(1, Ordering::SeqCst);
         }
@@ -508,6 +523,7 @@ fn spawn_rank(
     fe: Option<Arc<FrontendState>>,
     hooks: Arc<DeviceHooks>,
     peer: Option<Peer>,
+    transfer: Option<Box<dyn TransferPeer + Send>>,
     depth: usize,
     stop: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
@@ -517,7 +533,11 @@ fn spawn_rank(
             None,
             1,
             None,
-            Role::Plain,
+            if transfer.is_some() {
+                Role::Prefill
+            } else {
+                Role::Plain
+            },
             false,
             FinishLog {
                 enabled: false,
@@ -527,6 +547,8 @@ fn spawn_rank(
             false,
             None,
         );
+        let mut config = loop_config(depth);
+        config.limits.requires_bootstrap = transfer.is_some();
         let mut ev = EventLoop::new(
             sched,
             HookedDevice {
@@ -535,7 +557,7 @@ fn spawn_rank(
             },
             fe.map(|state| ChannelFrontend { state }),
             outputs,
-            loop_config(depth),
+            config,
             Ranks {
                 mesh,
                 replica: Group::new(1, rep_ranks, rank).unwrap(),
@@ -544,7 +566,7 @@ fn spawn_rank(
                 ep: None,
             },
             Subsystems {
-                transfer: None,
+                transfer,
                 embeddings: None,
                 metrics: None,
                 kv_events: None,
@@ -607,6 +629,7 @@ fn unlocked_gate_idle_forward_and_overlap_complete_answer_peer() {
         Some(fe0.clone()),
         h0.clone(),
         Some(p0),
+        None,
         2,
         stop.clone(),
     );
@@ -619,6 +642,7 @@ fn unlocked_gate_idle_forward_and_overlap_complete_answer_peer() {
         s1,
         Some(fe1.clone()),
         h1.clone(),
+        None,
         None,
         2,
         stop.clone(),
@@ -817,6 +841,7 @@ fn sync_peer_holder_changes_preserves_hard_pins_on_tp_and_straddling_pin_blocks_
         Some(fe0.clone()),
         h0.clone(),
         Some(p0),
+        None,
         1,
         stop.clone(),
     );
@@ -830,6 +855,7 @@ fn sync_peer_holder_changes_preserves_hard_pins_on_tp_and_straddling_pin_blocks_
         None,
         h1.clone(),
         Some(p1),
+        None,
         1,
         stop.clone(),
     );
@@ -1105,6 +1131,7 @@ fn copies_confirmed_at_holds_gate_and_idle_forward_locked_until_confirming_forwa
         Some(fe0.clone()),
         h0.clone(),
         Some(p0),
+        None,
         1,
         stop.clone(),
     );
@@ -1117,6 +1144,7 @@ fn copies_confirmed_at_holds_gate_and_idle_forward_locked_until_confirming_forwa
         s1,
         Some(fe1.clone()),
         h1.clone(),
+        None,
         None,
         1,
         stop.clone(),
@@ -1328,4 +1356,168 @@ fn copies_confirmed_at_holds_gate_and_idle_forward_locked_until_confirming_forwa
     stop.store(true, Ordering::Relaxed);
     t0.join().unwrap();
     t1.join().unwrap();
+}
+
+#[test]
+fn cancelling_a_blocked_peer_read_keeps_both_ends_pinned_and_the_engine_serving() {
+    use ts_control::peer::{geometry::Spans, read::PageReader};
+
+    struct BlockedRead {
+        arena: Arena,
+        entered: mpsc::Sender<()>,
+        resume: StdMutex<mpsc::Receiver<()>>,
+    }
+    impl PageReader for BlockedRead {
+        fn read(&self, session: &str, spans: &Spans) -> Result<(), String> {
+            self.entered.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("peer read was not released");
+            self.arena.read(session, spans)
+        }
+    }
+
+    // The Decode side supplies only PD control events; the holder and reader
+    // run real event loops, including the peer worker and its release protocol.
+    struct DecodeRoom {
+        incoming: mpsc::Receiver<Vec<PdEvent>>,
+        pending: Vec<PdEvent>,
+    }
+    impl TransferPeer for DecodeRoom {
+        fn register(&mut self, rid: &str, _: &BootstrapInfo) -> Result<(), PdError> {
+            self.pending.push(PdEvent::Bootstrapped(rid.to_owned()));
+            Ok(())
+        }
+        fn poll(&mut self, _: &mut Mesh, _: &Group) -> Result<Vec<PdEvent>, PdError> {
+            self.pending.extend(self.incoming.try_iter().flatten());
+            Ok(std::mem::take(&mut self.pending))
+        }
+        fn record_usage(&mut self, rid: &str, _: i64, _: Option<f64>, _: Option<&[u8]>) {
+            self.pending.push(PdEvent::Succeeded(rid.to_owned()));
+        }
+        fn cancel(&mut self, _: &str) {}
+        fn abort_room(&mut self, _: &str, _: u64) {}
+        fn has_in_flight(&self) -> bool {
+            !self.pending.is_empty()
+        }
+        fn has_room(&self, _: u64) -> bool {
+            false
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = |incarnation, base, transport: Arc<dyn PageReader>, pd: Option<DecodeRoom>| {
+        let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
+        let name = format!("127.0.0.1:{}", pl.port());
+        let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+            &name,
+            5_000_000,
+            incarnation,
+            if pd.is_some() { "P" } else { "Fused" },
+        )));
+        let peer = Peer::start(
+            PeerSettings {
+                incarnation,
+                ..peer_settings(&name)
+            },
+            PeerProgress::Coordinated,
+            0,
+            vec![rank_geometry(base)],
+            Some(pl),
+            scheduler.clone(),
+            PeerTransfers {
+                reader: transport,
+                pusher: Arc::new(NoPushes),
+            },
+        )
+        .unwrap();
+        let fe = Arc::new(FrontendState::default());
+        let mesh = Listener::bind("127.0.0.1").unwrap();
+        let addr = format!("127.0.0.1:{}", mesh.port().unwrap());
+        let thread = spawn_rank(
+            0,
+            mesh,
+            vec![addr],
+            vec![0],
+            None,
+            scheduler.clone(),
+            Some(fe.clone()),
+            Arc::new(DeviceHooks {
+                peer_fence: Some(peer.fence()),
+                ..Default::default()
+            }),
+            Some(peer),
+            pd.map(|pd| Box::new(pd) as Box<dyn TransferPeer + Send>),
+            1,
+            stop.clone(),
+        );
+        (name, scheduler, fe, thread)
+    };
+    let arena = Arena::new(200_000);
+    let (holder_name, holder, holder_fe, holder_thread) =
+        start(1, 0, Arc::new(arena.clone()), None);
+    let (entered, entered_rx) = mpsc::channel();
+    let (resume, resume_rx) = mpsc::channel();
+    let (remote, incoming) = mpsc::channel();
+    let (_, reader, reader_fe, reader_thread) = start(
+        2,
+        50_000,
+        Arc::new(BlockedRead {
+            arena,
+            entered,
+            resume: StdMutex::new(resume_rx),
+        }),
+        Some(DecodeRoom {
+            incoming,
+            pending: Vec::new(),
+        }),
+    );
+    let mut tokens: Vec<i32> = (1..=4 * PAGE).collect();
+    holder_fe.push(add_req("seed", tokens.clone(), 1));
+    holder_fe.wait_finished("seed");
+    tokens.push(91);
+    let EngineRequest::Add(mut read) = add_req("read", tokens, 1) else {
+        unreachable!()
+    };
+    read.bootstrap_host = Some("127.0.0.1".into());
+    read.bootstrap_port = Some(8998);
+    read.bootstrap_room = Some(1);
+    read.peer_holder = Some(holder_name);
+    read.peer_expected_tokens = Some(4 * PAGE as u64);
+    reader_fe.push(EngineRequest::Add(read));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("peer read never started");
+
+    remote
+        .send(vec![
+            PdEvent::Failed("read".into()),
+            PdEvent::Stopped("read".into()),
+        ])
+        .unwrap();
+    assert_eq!(reader_fe.wait_finished("read"), "abort");
+    assert!(reader.lock().active_lcm_blocks() > 0);
+    assert!(holder.lock().peer_stats().pinned_blocks > 0);
+    resume.send(()).unwrap();
+
+    let until = Instant::now() + Duration::from_secs(5);
+    while reader.lock().active_lcm_blocks() != 0 || holder.lock().peer_stats().pinned_blocks != 0 {
+        assert!(
+            Instant::now() < until,
+            "reader or holder did not retire the read"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let EngineRequest::Add(mut next) = add_req("after-cancel", vec![8, 9], 1) else {
+        unreachable!()
+    };
+    next.bootstrap_host = Some("127.0.0.1".into());
+    next.bootstrap_port = Some(8998);
+    next.bootstrap_room = Some(2);
+    reader_fe.push(EngineRequest::Add(next));
+    assert_eq!(reader_fe.wait_finished("after-cancel"), "length");
+    stop.store(true, Ordering::Relaxed);
+    reader_thread.join().unwrap();
+    holder_thread.join().unwrap();
 }
