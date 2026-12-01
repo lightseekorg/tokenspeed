@@ -415,7 +415,9 @@ fn reasoning_grammar(reasoning: &Bound<'_, PyAny>) -> PyResult<Option<ReasoningG
         bounded,
         budget_slot: reasoning.getattr("budget_slot")?.extract()?,
         markers,
-        implicit_closer: reasoning.getattr("implicit_closer")?.extract()?,
+        implicit_closer: reasoning
+            .getattr("implicit_closer")?
+            .extract::<Vec<i32>>()?,
         boundary: if boundary.is_none() {
             None
         } else {

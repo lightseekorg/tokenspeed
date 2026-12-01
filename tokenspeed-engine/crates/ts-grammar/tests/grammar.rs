@@ -109,13 +109,16 @@ const CLOSER: i32 = 7;
 /// Every token of the vocabulary but the stop token.
 const EVERY_TOKEN: [i32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
-/// The shape of the host's bounded tag: at most `budget` tokens, `CLOSER`,
-/// then a JSON object.
+/// The closer's spelling in the toy vocabulary (the "," token).
+const CLOSER_TEXT: &str = ",";
+
+/// The shape of the host's bounded tag: at most `budget` tokens of free text
+/// that never spell the closer, `CLOSER`, then a JSON object.
 fn bounded_block(budget: u32) -> String {
     format!(
         r#"{{"type":"structural_tag","format":{{"type":"sequence","elements":[
-            {{"type":"tag","begin":"","content":{{"type":"any_tokens",
-              "exclude_tokens":[{CLOSER}],"max_tokens":{budget}}},
+            {{"type":"tag","begin":"","content":{{"type":"any_text",
+              "excludes":["{CLOSER_TEXT}"],"max_tokens":{budget}}},
               "end":{{"type":"token","token":{CLOSER}}}}},
             {{"type":"json_schema","json_schema":{{"type":"object"}},"style":"json",
               "any_order":false,"max_whitespace_cnt":null,"excludes":[]}}]}}}}"#

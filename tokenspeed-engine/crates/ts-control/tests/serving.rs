@@ -471,7 +471,7 @@ fn thinking_markers() -> ReasoningGrammar {
         bounded: None,
         budget_slot: String::new(),
         markers: Some((THINK_OPEN, THINK_CLOSE)),
-        implicit_closer: None,
+        implicit_closer: vec![],
         boundary: None,
     }
 }

@@ -2138,7 +2138,10 @@ impl OutputProcessor {
             prompt_tokens: state.prompt_len,
             completion_tokens: state.output_ids.len() as i64,
             cached_tokens: state.cached_tokens,
-            reasoning_tokens: state.reasoning_tokens.map_or(0, |tokens| tokens.count()),
+            reasoning_tokens: state
+                .reasoning_tokens
+                .as_ref()
+                .map_or(0, |tokens| tokens.count()),
             output_logprobs,
             output_token_cumulative_probs,
             finish_details: state.finished_reason.as_ref().map(FinishReason::details),
@@ -2762,7 +2765,7 @@ mod tests {
             bounded: None,
             budget_slot: String::new(),
             markers: Some((1, 2)),
-            implicit_closer: None,
+            implicit_closer: vec![],
             boundary: None,
         };
         let mut state = RequestState::new(vec![1], 10, BTreeSet::new(), true, None, false);
@@ -3428,7 +3431,7 @@ mod tests {
             bounded: None,
             budget_slot: String::new(),
             markers: Some((0, 2)),
-            implicit_closer: None,
+            implicit_closer: vec![],
             boundary: None,
         };
         let state = p.states.get_mut("a").unwrap();
@@ -3440,7 +3443,7 @@ mod tests {
         let state = p.state("a").expect("still registered");
         assert_eq!(state.first_token_time, 0.0);
         assert_eq!(state.output_ids, vec![7]);
-        assert_eq!(state.reasoning_tokens.unwrap().count(), 1);
+        assert_eq!(state.reasoning_tokens.as_ref().unwrap().count(), 1);
     }
 
     #[test]

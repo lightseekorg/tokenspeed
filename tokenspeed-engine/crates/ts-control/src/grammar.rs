@@ -89,9 +89,10 @@ pub struct ReasoningGrammar {
     /// The block's opener and closer token ids; `None` when they are not
     /// single tokens, and every prompt counts as having opened the block.
     pub markers: Option<(i32, i32)>,
-    /// A tool-block opener that ends reasoning without the closing marker;
-    /// excluded from reasoning usage like the explicit markers.
-    pub implicit_closer: Option<i32>,
+    /// The token ids, in order, of a tool-block opener that ends reasoning
+    /// without the closing marker; empty when there is none. Reasoning usage
+    /// stops at it only when it is a single token.
+    pub implicit_closer: Vec<i32>,
     /// For a model whose generated blocks carry their own message headers
     /// (Inkling2): where a prompt may end, in place of `markers`.
     pub boundary: Option<MessageBoundary>,
@@ -103,7 +104,7 @@ impl ReasoningGrammar {
         self.markers.map(|(open, close)| ThinkingBudgetTokens {
             open,
             close,
-            implicit_close: self.implicit_closer,
+            implicit_close: self.implicit_closer.clone(),
         })
     }
 
@@ -129,9 +130,9 @@ impl ReasoningGrammar {
         }
         let opened = match &self.boundary {
             Some(boundary) => boundary.opens_answer(prompt)?,
-            None => self
-                .markers
-                .is_none_or(|(open, close)| prompt_ends_inside_block(prompt, open, close)),
+            None => self.markers.is_none_or(|(open, close)| {
+                prompt_ends_inside_block(prompt, open, close, &self.implicit_closer)
+            }),
         };
         let bounded = match (opened, budget) {
             (true, Some(limit)) => {
@@ -155,26 +156,39 @@ impl ReasoningGrammar {
     }
 }
 
-/// Whether the last block marker in `prompt` is the opener.
-pub fn prompt_ends_inside_block(prompt: &[i32], open: i32, close: i32) -> bool {
-    prompt.iter().rev().find(|&&id| id == open || id == close) == Some(&open)
+/// Whether `prompt` ends inside the block: after the opener, with neither the
+/// closer nor the implicit closer (a token sequence, or empty) following it.
+pub fn prompt_ends_inside_block(prompt: &[i32], open: i32, close: i32, implicit: &[i32]) -> bool {
+    let Some(opened) = prompt.iter().rposition(|&id| id == open || id == close) else {
+        return false;
+    };
+    prompt[opened] == open && !contains_sequence(&prompt[opened + 1..], implicit)
+}
+
+/// Whether `needle` (non-empty) occurs in `haystack` as consecutive tokens.
+fn contains_sequence(haystack: &[i32], needle: &[i32]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 /// The reasoning block's marker tokens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThinkingBudgetTokens {
     /// Opens the block.
     pub open: i32,
     /// Closes the block.
     pub close: i32,
-    /// Ends the block without the closer (DeepSeek V4.1's tool-block opener).
-    pub implicit_close: Option<i32>,
+    /// Ends the block without the closer (DeepSeek V4.1's tool-block opener);
+    /// empty when there is none.
+    pub implicit_close: Vec<i32>,
 }
 
 impl ThinkingBudgetTokens {
     /// Whether `prompt` ends inside an open block.
     pub fn prompt_opens_block(&self, prompt: &[i32]) -> bool {
-        prompt_ends_inside_block(prompt, self.open, self.close)
+        prompt_ends_inside_block(prompt, self.open, self.close, &self.implicit_close)
     }
 }
 
@@ -641,7 +655,7 @@ impl Grammars {
 
     /// A matcher that holds a request's thinking block to `budget` tokens.
     pub fn thinking_matcher(tokens: &ThinkingBudgetTokens, budget: u64) -> Result<Matcher, String> {
-        Matcher::thinking_budget(tokens.close, tokens.implicit_close, budget)
+        Matcher::thinking_budget(tokens.close, &tokens.implicit_close, budget)
             .map_err(|error| error.to_string())
     }
 }
@@ -655,7 +669,7 @@ mod tests {
         let tokens = ThinkingBudgetTokens {
             open: 36,
             close: 37,
-            implicit_close: None,
+            implicit_close: vec![],
         };
         assert!(tokens.prompt_opens_block(&[1, 2, 36]));
         assert!(tokens.prompt_opens_block(&[36, 5, 37, 6, 36, 7]));

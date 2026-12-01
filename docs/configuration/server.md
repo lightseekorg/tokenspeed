@@ -735,8 +735,12 @@ with the logits output.
 ### Thinking budget
 
 A request's `thinking_budget` bounds how many tokens its reasoning block may
-hold. It needs `--reasoning-parser` with known single-token block markers (for
-example `longcat_xml`) and `--grammar-backend xgrammar`, and applies only when
+hold. The engine reads it from the request's sampling parameters: the Dynamo
+frontend carries it as `thinking_budget` or `nvext.max_thinking_tokens`, and a
+gateway whose request schema has no such field cannot pass it on, the block then
+staying unbounded. It needs `--reasoning-parser` with known single-token block
+markers (for example `longcat_xml`) and `--grammar-backend xgrammar`, and applies
+only when
 the prompt ends inside an open block, that is, when the last marker in the
 prompt is the opening marker (a chat template run with thinking on). Once the
 block holds `thinking_budget` tokens, the only token the next position may take

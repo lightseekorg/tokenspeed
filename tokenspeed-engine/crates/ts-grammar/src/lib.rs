@@ -247,15 +247,12 @@ unsafe impl Send for Matcher {}
 
 impl Matcher {
     /// Holds a thinking block to `limit` tokens, then allows only `close`.
-    /// `implicit_close` also ends the block but is never forced.
-    pub fn thinking_budget(
-        close: i32,
-        implicit_close: Option<i32>,
-        limit: u64,
-    ) -> Result<Self, Error> {
+    /// `implicit_close`, a token sequence, also ends the block but is never
+    /// forced.
+    pub fn thinking_budget(close: i32, implicit_close: &[i32], limit: u64) -> Result<Self, Error> {
         Ok(Self(Kind::Thinking(ThinkingBudget::new(
             close,
-            implicit_close,
+            implicit_close.to_vec(),
             limit,
         )?)))
     }

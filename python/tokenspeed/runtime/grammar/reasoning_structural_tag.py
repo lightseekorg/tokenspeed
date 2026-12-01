@@ -309,8 +309,12 @@ _BUDGET_SLOT = 2_147_483_647
 
 def _bound_reasoning_block(tag: str, closer: str, closer_id: int) -> str:
     """``tag`` with its reasoning block (the tag ending in ``closer``) held to
-    ``_BUDGET_SLOT`` tokens and ended by the single token ``closer_id``: ending
-    it by the closer's text would leave ``<`` and ``</`` open once spent."""
+    ``_BUDGET_SLOT`` tokens and ended by the single token ``closer_id``.
+
+    The block's text version of it, ``any_text``, excludes the closer's
+    spelling: an ``any_tokens`` block would let the model spell the closer out
+    of several tokens, and a reasoning parser reading the text would end the
+    block early. The token end keeps the closer a single sampled token."""
 
     def blocks_ending_in(node):
         if isinstance(node, dict):
@@ -330,8 +334,8 @@ def _bound_reasoning_block(tag: str, closer: str, closer_id: int) -> str:
             "a thinking budget needs exactly one, holding free text"
         )
     blocks[0]["content"] = {
-        "type": "any_tokens",
-        "exclude_tokens": [closer_id],
+        "type": "any_text",
+        "excludes": [closer],
         "max_tokens": _BUDGET_SLOT,
     }
     blocks[0]["end"] = {"type": "token", "token": closer_id}
@@ -358,9 +362,9 @@ class ReasoningGrammar:
             whether a prompt ends inside the block: it does when the last of
             them in the prompt is the opener. None when they are not single
             tokens; every prompt then counts as having opened the block.
-        implicit_closer: A tool-block opener that ends reasoning without a
-            closing marker (DeepSeek V4.1's spaced DSML block), when it is a
-            single token. The engine excludes it from reasoning usage too.
+        implicit_closer: The token ids of a marker that ends reasoning without
+            a closing marker (DeepSeek V4.1's spaced DSML block), in order, or
+            (). The engine ends the block and its budget there too.
         boundary: For a model that writes each block's header itself
             (Inkling2), where a prompt may end, in place of ``markers``:
             ``continues`` then continues an empty answer header and
@@ -373,7 +377,7 @@ class ReasoningGrammar:
     bounded: str | None
     budget_slot: str
     markers: tuple[int, int] | None
-    implicit_closer: int | None
+    implicit_closer: tuple[int, ...]
     boundary: MessageBoundary | None
 
 
@@ -394,11 +398,28 @@ def _reasoning_marker_ids(reasoning_parser: str, tokenizer) -> tuple[int, int] |
     return (ids[0], ids[1]) if ids is not None else None
 
 
-def _reasoning_implicit_closer_id(reasoning_parser: str, tokenizer) -> int | None:
+def _reasoning_implicit_closer(reasoning_parser: str, tokenizer) -> tuple[int, ...]:
+    """The token ids of a marker that ends the block without the closer, or ().
+
+    DeepSeek V4.1 may write a tool block straight after thinking; its opener is
+    spelled as one token on some vocabularies and as several on others.
+    """
     if reasoning_parser != "deepseek_v41":
-        return None
-    ids = _single_token_ids(tokenizer, ("<｜DSML｜ calls>",))
-    return ids[0] if ids is not None else None
+        return ()
+    marker = "<｜DSML｜ calls>"
+    ids = _single_token_ids(tokenizer, (marker,))
+    if ids is not None:
+        return ids
+    ids = tuple(
+        tokenizer.convert_tokens_to_ids(piece) for piece in tokenizer.tokenize(marker)
+    )
+    if not ids or any(not isinstance(i, int) for i in ids):
+        return ()
+    # Decoded, not joined from the token strings: a byte-level vocabulary
+    # spells a space as "Ġ" there.
+    if tokenizer.decode(list(ids)) != marker:
+        return ()
+    return ids
 
 
 def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | None:
@@ -456,6 +477,6 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
         bounded=bounded,
         budget_slot=str(_BUDGET_SLOT),
         markers=markers,
-        implicit_closer=_reasoning_implicit_closer_id(reasoning_parser, tokenizer),
+        implicit_closer=_reasoning_implicit_closer(reasoning_parser, tokenizer),
         boundary=boundary,
     )
