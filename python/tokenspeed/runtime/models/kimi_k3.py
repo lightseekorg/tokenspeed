@@ -3170,7 +3170,8 @@ class KimiLinearMoE(nn.Module):
         max_num_tokens_per_gpu: int,
         do_finalize: bool = True,
         out: torch.Tensor | None = None,
-        defer_topk_reduce: bool = False,
+        *,
+        defer_topk_reduce: bool,
     ) -> torch.Tensor:
         """Run the selected SiTU MoE (kernel-routing or precomputed-TopK)."""
         plan = self.execution_plan
@@ -3876,6 +3877,7 @@ class KimiLinearMoE(nn.Module):
                 num_global_tokens=total_tokens,
                 max_num_tokens_per_gpu=max_tokens,
                 do_finalize=True,
+                defer_topk_reduce=False,
             )
 
             if shared_communication is not None:
@@ -4050,6 +4052,7 @@ class KimiLinearMoE(nn.Module):
                 num_global_tokens,
                 max_num_tokens_per_gpu,
                 do_finalize=not self.comm.defer_finalize,
+                defer_topk_reduce=False,
             )
             routed_latent = self.comm.routed_ar_fusion(routed_partial, num_tokens)
 
