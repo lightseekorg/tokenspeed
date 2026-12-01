@@ -398,6 +398,15 @@ class CudaPeerWeightStore:
             vmm.set_access(arena, size, self.device.index)
         return addresses
 
+    def _barrier(self) -> None:
+        # ProcessGroupGloo inherits bound_device_id when the default NCCL group
+        # was initialized with device_id=..., making dist.barrier() allocate a
+        # 1-byte CUDA tensor that pins an ordinary caching-allocator segment
+        # across sleep. Synchronize with a pure-CPU Gloo all-reduce instead.
+        dist.all_reduce(
+            torch.zeros(1, dtype=torch.int8, device="cpu"), group=self.group
+        )
+
     def _copy_edge_intervals(self, stream: torch.cuda.Stream) -> None:
         for layer in self._layers.values():
             for field in layer.fields:
@@ -521,7 +530,7 @@ class CudaPeerWeightStore:
         stream = torch.cuda.current_stream(self.device)
         self._copy_edge_intervals(stream)
         stream.synchronize()
-        dist.barrier(group=self.group)
+        self._barrier()
         slot_pages = [0, 0]
         for layer in self._layers.values():
             slot_pages[layer.slot] = max(
@@ -694,7 +703,7 @@ class CudaPeerWeightStore:
             )
         self._copy_engine.drain()
         torch.cuda.synchronize(self.device)
-        dist.barrier(group=self.group)
+        self._barrier()
         for slot in self._slots:
             slot.layer = None
 
@@ -706,7 +715,7 @@ class CudaPeerWeightStore:
                 "Release the final weight reader before refreshing weights"
             )
         torch.cuda.synchronize(self.device)
-        dist.barrier(group=self.group)
+        self._barrier()
         stream = torch.cuda.current_stream(self.device)
         self._copy_edge_intervals(stream)
         first = self.partition.first
@@ -730,7 +739,7 @@ class CudaPeerWeightStore:
                     torch.cat([item[key] for item in gathered]).to(self.device)
                 )
         stream.synchronize()
-        dist.barrier(group=self.group)
+        self._barrier()
         for slot in self._slots:
             slot.layer = None
 
@@ -745,7 +754,7 @@ class CudaPeerWeightStore:
             return
         self._copy_engine.drain()
         torch.cuda.synchronize(self.device)
-        dist.barrier(group=self.group)
+        self._barrier()
         if backup:
             self._cpu_backup = {
                 (layer.index, field.name): vmm.tensor_view(
@@ -777,7 +786,7 @@ class CudaPeerWeightStore:
         for slot in self._slots:
             slot.layer = None
         self._released = True
-        dist.barrier(group=self.group)
+        self._barrier()
 
     def resume_storage(self, *, backup: bool) -> None:
         if not self._finalized or self._closed:
@@ -850,7 +859,7 @@ class CudaPeerWeightStore:
             slot.layer = None
             slot.last_reader_stream = None
         self._released = False
-        dist.barrier(group=self.group)
+        self._barrier()
 
     def close(self) -> None:
         if self._closed:
@@ -864,7 +873,7 @@ class CudaPeerWeightStore:
         # Readers release on their own streams through device flags.
         torch.cuda.synchronize(self.device)
         if self._finalized:
-            dist.barrier(group=self.group)
+            self._barrier()
         self._views.clear()
         self._owned_views.clear()
         self._cpu_backup.clear()

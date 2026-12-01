@@ -567,8 +567,12 @@ def test_release_and_resume_storage_preserves_addresses(peers, make_store, backu
             )
             store.release(layer)
         torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        allocated_before_release = torch.cuda.memory_allocated(device)
 
         store.release_storage(backup=backup)
+        torch.cuda.empty_cache()
+        assert torch.cuda.memory_allocated(device) <= allocated_before_release
         assert store.released
         assert store.physical_bytes == 0
         assert store.staging_bytes == 0
