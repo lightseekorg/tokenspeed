@@ -81,8 +81,9 @@ trays), CUDA graph of 10 back-to-back calls, us, deferred / finalized input:
 | 4096 | 103.8 / 97.7       | 78.7 / 60.0 |
 | 8192 | 188.2 / 182.9      | 138.4 / 105.9 |
 
-At decode widths, deferred input, CUDA graph of 40 calls each reading a scaled
-copy of the previous result (the scaling kernel's time subtracted), us:
+The following table shows decode-width latency in microseconds for deferred
+input, measured over a CUDA graph of 40 calls that each read a scaled copy of
+the previous result, with the scaling kernel's time subtracted:
 
 | rows | LL   | BT, two elements, one row | BT, SM107 tuning |
 |-----:|-----:|--------------------------:|-----------------:|
