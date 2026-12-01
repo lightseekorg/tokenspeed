@@ -537,13 +537,17 @@ def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
     A whole-reduction workgroup per 32 columns leaves 188 weight streams,
     which keeps memory busy once each also carries more than 16 rows. One
     16-row tile needs more streams, so small batches give every workgroup a
-    single 16-row weight slice (472 workgroups).
+    single 16-row weight slice (472 workgroups). Past 64 tokens the row tiles
+    multiply the workgroups, so 64-column tiles halve the activation re-reads;
+    up to 511 tokens they beat the large-M kernel by 1.07x to 2.4x.
     """
     if tokens <= 16:
         return _SmallBatchConfig(16, 256, 8, 2)
     if tokens <= 32:
         return _NoSplitConfig(32, 16, 256, 6, ((1, 0),))
-    return _NoSplitConfig(64, 16, 256, 6, ((1, 0), (2, 0)))
+    if tokens <= 64:
+        return _NoSplitConfig(64, 16, 256, 6, ((1, 0), (2, 0)))
+    return _NoSplitConfig(64, 32, 256, 3, ((0, 1), (1, 0)))
 
 
 def _launch_small_batch(
@@ -673,7 +677,7 @@ def launch_gluon_latent_input_decode_gfx1250(
     Args:
         hidden_states: Contiguous BF16 activation shaped ``[tokens, 7168]``.
             Any positive ``tokens`` works; a partial final row tile is
-            masked. Automatic dispatch uses this kernel to 64 tokens.
+            masked. Automatic dispatch uses this kernel to 511 tokens.
         router_weight: Packed weight view shaped ``[896, 7168]``.
         routed_down_weight: Packed weight view shaped ``[3584, 7168]``.
         shared_gate_up_weight: Packed weight view shaped ``[1536, 7168]``.
