@@ -1231,6 +1231,104 @@ step's indices loaded a step ahead and clamped to a zero-filled row past the
 end. The four partial softmaxes merge once, behind a single barrier, through
 the dead KV tile. Q^T stays in LDS so two workgroups fit on a CU.
 
+### gfx950 DCP decode query gather
+
+The KVP8 group's decode query: every rank projects its normalized rows through
+Q_B, pushes the projected blocks and absorbs every rank's heads through W_UK
+in one launch. The sparse decode over each rank's KV shard then reads every
+head's gathered query. Where this launch declines, the existing query rides
+the score gather.
+
+Contract:
+
+- 12 local heads of 128 NoPE and 64 rope columns, `kv_lora_rank` 512, and the
+  group's BF16 W_UK replicated as `[ranks * 12, 512, 128]`, K-major.
+- `launch_gluon_dsa_query_gather_gfx950` takes the normalized BF16 `q_a`
+  `[rows, 1536]` and this rank's `q_b_proj` in its producers' operand order
+  (`pack_q_b`) and projects the rows itself, over eight ranks, rows 1 to 480.
+- It writes the FP8 E4M3 query rank-major, `[ranks, rows, 12, 576]`:
+  `[e4m3(bf16(q_nope @ W_UK)) | e4m3(q_pe)]`, the bytes the absorption `bmm`
+  and the NoPE MLA prologue's FP8 query store make for each rank's own heads.
+- Optionally the same launch writes the rows' latent cache entries into the
+  FP8 paged cache at their slots as that prologue does: masked rows skipped,
+  NaN zeroed and values clamped where it sanitizes.
+- The buffers are built collectively before graph capture. Every rank makes
+  the same calls with the same row count, in the same order on one stream; the
+  call count lives on the device, so a replayed graph advances it.
+- The runtime takes it for every nonempty row count it supports; the documented
+  K3.1 AMD recipe's six-row verify graph ladder ends at 480 rows.
+
+Algorithm:
+
+- Each rank's buffer is uncached device memory that every rank maps: two data
+  areas, used by call parity, then a `ready` word per pushed block of every
+  rank, then a `free` word per rank. Call `e` first stores `e + 1` into its
+  word of every rank's `free`; a producer pushes into area `e % 2` of a rank
+  once that rank's word reaches `e`, so the rank's call `e - 2`, the last
+  reader of the area, has finished.
+- Producers store their blocks to every rank (starting at a different rank per
+  block), wait for the stores to be acknowledged, then store `e + 1` into the
+  block's `ready` word of every rank. No read-modify-write atomics.
+- Consumers hold one head's slice of W_UK in registers, wait for that head's
+  `ready` words and absorb the rows with MFMA. Consumers come last in the
+  grid, so every producer has dispatched before a consumer waits.
+- A producer projects 16-row tiles of `q_a` through a 16- to 64-column
+  block of `q_b_proj` held in registers (the next tile's rows in flight) and
+  pushes each `[16, columns]` block with its own `ready` word as one run of
+  16-byte stores. A consumer copies arrived tiles into shared memory (up to
+  eight slots) and absorbs them as they land. Row tiers pick the block
+  width, row splits and waves; between 97 and 192 rows the producers stagger
+  their first push. Every program advances its own epoch word and those of
+  the programs a smaller grid does not launch, so whichever tier runs next
+  finds the words equal and no program waits for another to finish.
+
+### gfx950 DCP decode value tail
+
+`GluonDcpValueTail` (`launch_gluon_mla_dcp_value_gfx950`) merges an
+eight-rank KVP group's decode attention partials and projects them through
+W_UV in one launch, projecting before it merges, so the exchange carries
+128-wide values instead of 512-wide latents.
+
+Contract:
+
+- Every rank holds BF16 latent partials and natural-log LSEs of all
+  `8 * heads` gathered heads (head `d * heads + j` is local head `j` of rank
+  `d`) over its own KV pages: token-major `[rows, 8 * heads, 512]` with FP32
+  LSEs (`project_partials`), or the records core's int32
+  `[8, rows, heads, 257]` records (`project_records`).
+- It takes every rank's `w_vc` heads, `[8 * heads, 128, 512]` BF16
+  contiguous, and an optional BF16 gate; rank `d` writes its heads' combined,
+  projected values `[rows, heads * 128]` BF16.
+- Rows up to the `max_rows` the group prepared, with the head and row counts
+  bounded by the control block's program flags. Construction is collective
+  over the group's gloo group before graph capture; every rank then makes the
+  same calls in the same order on one stream.
+- The two linear steps run in the other order than the merge-then-project
+  path, so outputs are not bit-identical to it: they agree to cosine above
+  0.9999 and a maximum error within 2^-7 of the output's maximum.
+
+Algorithm:
+
+- Each rank owns one uncached peer buffer that the peers map: a control block,
+  then two slots of `8 * heads * max_rows` projected rows. A call takes
+  `seq = counter + 1` from its control block and slot `seq & 1`.
+- Projection programs (`2 * 8 * heads`, one per owner, local head and value
+  half): four waves split the head's latent and hold their quarter of W_UV in
+  registers, project one 16-row tile at a time (`v = bf16(x @ W_UV)`, FP32
+  accumulation) with the next two tiles in flight, and store the values and
+  LSEs straight into the owner's slot. After its last tile a program waits for
+  its stores and writes `seq` into its flag in the owner's control block.
+- Combine programs (16 output rows each) wait for all the flags of their
+  control block, then weigh the eight sources as
+  `combine_dcp_attention_partials` does (an infinite LSE drops its source, a
+  NaN LSE makes the row NaN), sum them in rank order in FP32, round once and
+  apply the gate as `mla_project_value` does.
+- Every program writes `seq` into its start word after reading the counter;
+  the last program waits for every start word, then advances the counter, so
+  graphs replay with no host state and the row count may change between
+  calls. A slot is rewritten two calls later, after every peer's flags of the
+  call in between. No read-modify-write atomics.
+
 ### gfx950 DSA decode top-k across workgroups
 
 `_dsa_topk_indices` in `dsa/sparse_mla.py` selects the decode top-k of up to
