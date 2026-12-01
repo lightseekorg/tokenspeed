@@ -990,10 +990,12 @@ CUDA graph. Every rank must run the same batches, since each mailbox is shared
 by the group. Other row counts and every non-decode forward keep the TRT-LLM
 MoE.
 
-At 5-8 rows the routing kernel lets the experts launch as it starts, and the
-shared expert runs on a highest-priority side stream that the tail never waits
-for: the tail polls the shared rows from their mailbox. Those tails keep their
-release after the output multicast: a release at entry lets kernels in that can
+The routing kernel lets the experts launch as it starts at 1-2, 5-8, 16 and 64
+rows. At 32 rows the experts also wait for the shared expert's gate/up half, so
+the release stays at the routing kernel's end. At 5-8 rows the shared expert
+runs on a highest-priority side stream that the tail never waits for: the tail
+polls the shared rows from their mailbox. Those tails keep their release after
+the output multicast: a release at entry lets kernels in that can
 hold the SMs the side stream still needs. The forward rejoins that side stream once
 at its end (`KimiK3DecodeMoE.join`), since a CUDA graph capture fails while a
 forked stream is not joined. These only reorder work; the outputs are the same
