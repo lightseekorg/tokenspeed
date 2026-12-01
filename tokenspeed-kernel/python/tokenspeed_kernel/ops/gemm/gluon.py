@@ -2225,7 +2225,7 @@ def _gfx1250_wmma_dense_problem(m: int, n: int, k: int) -> bool:
         }
     ),
     traits={
-        "m": frozenset(range(2, 65)),
+        "m": frozenset(range(2, 512)),
         "mnk_problem_filter": frozenset({_gfx1250_wmma_dense_problem}),
     },
     priority=Priority.SPECIALIZED,
@@ -2233,7 +2233,7 @@ def _gfx1250_wmma_dense_problem(m: int, n: int, k: int) -> bool:
 def gluon_wmma_dense_gemv_gfx1250(
     x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
 ) -> torch.Tensor:
-    """``x @ weight.T`` for small-M decode activations on CDNA5.
+    """``x @ weight.T`` for 2-511 row decode activations on CDNA5.
 
     Args:
         x: ``[M, K]`` contiguous bf16 activation, K a multiple of 128.
