@@ -62,7 +62,6 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     get_quant_config,
     initialize_dummy_integer_weights,
     initialize_dummy_weights,
-    instanttensor_weights_iterator,
     non_unit_kv_scale_message,
     np_cache_weights_iterator,
     pt_weights_iterator,
@@ -366,7 +365,6 @@ class DefaultModelLoader(BaseModelLoader):
             if load_format not in (
                 LoadFormat.AUTO,
                 LoadFormat.SAFETENSORS,
-                LoadFormat.INSTANTTENSOR,
                 LoadFormat.RUNAI_STREAMER,
             ):
                 raise ValueError(
@@ -399,7 +397,6 @@ class DefaultModelLoader(BaseModelLoader):
             allow_patterns = ["*.safetensors", "*.bin"]
         elif load_format in (
             LoadFormat.SAFETENSORS,
-            LoadFormat.INSTANTTENSOR,
             LoadFormat.RUNAI_STREAMER,
         ):
             use_safetensors = True
@@ -475,8 +472,8 @@ class DefaultModelLoader(BaseModelLoader):
         When ``weight_name_filter`` is given, safetensors shards whose index
         entries contain no accepted weight name are skipped entirely (not
         read or prefetched). The predicate sees names as yielded to the
-        consumer, i.e. with ``source.prefix`` applied. Distributed loaders
-        only synchronize ranks in ``checkpoint_load_group`` when one is
+        consumer, i.e. with ``source.prefix`` applied. Prefetch shares reads
+        only among local ranks in ``checkpoint_load_group`` when one is
         declared: pipeline stages can consume different checkpoint subsets.
         """
         hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
@@ -519,24 +516,6 @@ class DefaultModelLoader(BaseModelLoader):
                 self.load_config.download_dir,
                 hf_folder,
                 hf_weights_files,
-            )
-        elif self.load_config.load_format == LoadFormat.INSTANTTENSOR:
-            process_group = None
-            if checkpoint_load_group is not None:
-                from tokenspeed.runtime.distributed.process_group_manager import (
-                    process_group_manager as pg_manager,
-                )
-
-                process_group = pg_manager.get_process_group(
-                    "nccl", checkpoint_load_group
-                )
-            elif (
-                torch.distributed.is_initialized()
-                and torch.distributed.get_world_size() > 1
-            ):
-                process_group = torch.distributed.group.WORLD
-            weights_iterator = instanttensor_weights_iterator(
-                hf_weights_files, process_group=process_group
             )
         elif use_safetensors and weight_name_filter is not None:
             weights_iterator = safetensors_filtered_weights_iterator(
