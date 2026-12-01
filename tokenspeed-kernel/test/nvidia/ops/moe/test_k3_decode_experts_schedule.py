@@ -34,6 +34,7 @@ import types
 
 import pytest
 import torch
+from utils import assert_no_cute_compile
 
 
 def _is_blackwell() -> bool:
@@ -167,13 +168,59 @@ def test_run_refuses_a_prefetch_table_the_batch_was_not_prepared_for(
         static.run(x, ids, ahead=table)
 
 
-def test_grids_too_small_to_rearm_every_counter_are_rejected(
-    experts_weights, monkeypatch
-):
+def test_grids_of_any_size_share_a_workspace(experts_weights, monkeypatch):
+    """Row counts on 40-CTA and full-device grids alternate on one workspace per
+    regime, as the chain shares it, and match an engine whose row counts each keep
+    their own: every call advances every SM's slot counters."""
     from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe import experts_runtime
 
+    device = torch.device("cuda")
+    grids = {4: 40, 8: experts_runtime.sm_count(device), 16: 40}
+    shared, shared_out = _engine(experts_weights, (), monkeypatch, scheduled=True)
+    alone, alone_out = _engine(experts_weights, (), monkeypatch, scheduled=True)
+    small, grouped = (experts_runtime.scratch(8, device) for _ in range(2))
+    for b, grid in grids.items():
+        for engine, outputs in ((shared, shared_out), (alone, alone_out)):
+            engine.grids[b] = grid
+            outputs[b] = torch.empty(
+                b * TOP_K, LATENT, dtype=torch.bfloat16, device=device
+            )
+        shared.prepare(b, small if b <= 8 else grouped, shared_out[b])
+        alone.prepare(b, experts_runtime.scratch(8, device), alone_out[b])
+    for step, b in enumerate((4, 8, 4, 16, 8, 16, 4, 8)):
+        x, ids = _routing(b, 700 + step)
+        actual = shared.run(x, ids).clone()
+        expected = alone.run(x, ids).clone()
+        torch.cuda.synchronize()
+        assert actual.abs().amax() > 0, (step, b)
+        assert torch.equal(actual, expected), (step, b)
+
+
+# Grids at 1/3/5/7/8/16/64/128 rows: GB300's (capped at 148 SMs), then the extra SMs.
+GRIDS = {
+    148: (136, 148, 128, 132, 136, 148, 148, 148),
+    160: (136, 148, 128, 132, 136, 152, 152, 152),
+    212: (188, 200, 180, 184, 188, 204, 204, 204),
+}
+
+
+@pytest.mark.parametrize("sms", sorted(GRIDS))
+def test_grids_follow_the_sm_count(experts_weights, monkeypatch, sms):
+    from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe import experts_runtime
+
+    monkeypatch.setattr(experts_runtime, "sm_count", lambda device: sms)
     engine, _ = _engine(experts_weights, (), monkeypatch, scheduled=True)
-    engine.grids[4] = 79
-    out = torch.empty(4 * TOP_K, LATENT, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(RuntimeError, match="cannot re-arm 160 counters"):
-        engine.prepare(4, experts_runtime.scratch(8, torch.device("cuda")), out)
+    grids = tuple(engine.grid_for(b) for b in (1, 3, 5, 7, 8, 16, 64, 128))
+    assert grids == GRIDS[sms]
+
+
+def test_changing_row_counts_reuse_the_prepared_kernels(experts_weights, monkeypatch):
+    engine, _ = _engine(experts_weights, (4, 8, 16), monkeypatch, scheduled=True)
+    for b in (4, 8, 16):
+        engine.run(*_routing(b, 800 + b))
+    inputs = [_routing(b, 900 + step) for step, b in enumerate((8, 16, 4, 16, 8, 4))]
+    torch.cuda.synchronize()
+    with assert_no_cute_compile():
+        for x, ids in inputs:
+            engine.run(x, ids)
+    torch.cuda.synchronize()
