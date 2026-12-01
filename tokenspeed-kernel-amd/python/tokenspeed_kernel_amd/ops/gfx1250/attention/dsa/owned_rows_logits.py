@@ -91,8 +91,13 @@ def _owned_rows_logits_kernel(
     ROWS: gl.constexpr,
     BLOCK_N: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    SEQ_LENS: gl.constexpr,
 ):
     # Program (i, j): request i's rows over the j-th run of its key span.
+    # SEQ_LENS: ``lengths`` holds each request's sequence length, of which
+    # verify row j of q_len sees seq_len - (q_len - 1) + j keys, and
+    # ``pages`` one block-table row per request. Otherwise ``lengths`` holds
+    # every row's length and ``pages`` every row's pages.
     request = gl.program_id(0)
     split = gl.program_id(1)
     wmma_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS)
@@ -108,8 +113,15 @@ def _owned_rows_logits_kernel(
     local_rows = gl.arange(0, ROWS, layout=row_layout)
     rows = request * group_size + local_rows
     row_valid = (local_rows < group_size) & (rows < num_rows)
-    ends = gl.load(lengths + rows, mask=row_valid, other=0)
-    ends = gl.minimum(gl.maximum(ends, 0), width)
+    if SEQ_LENS:
+        ends = gl.load(lengths + request) - (group_size - 1) + local_rows
+        # The group's rows read their request's block-table row.
+        table_row = request
+    else:
+        ends = gl.load(lengths + rows, mask=row_valid, other=0)
+        # The group's last row holds the union of its rows' pages.
+        table_row = request * group_size + group_size - 1
+    ends = gl.where(row_valid, gl.minimum(gl.maximum(ends, 0), width), 0)
     span_end = gl.max(ends, axis=0)
     run = tl.cdiv(tl.cdiv(span_end, BLOCK_N), gl.num_programs(1)) * BLOCK_N
     candidate_start = gl.minimum(split * run, span_end)
@@ -154,8 +166,6 @@ def _owned_rows_logits_kernel(
         other=0.0,
     )
 
-    # The group's last row holds the union of its rows' pages.
-    table_row = request * group_size + group_size - 1
     key_dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(1, dot_b_layout))[:, None]
     key_columns = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, dot_b_layout))
     columns = gl.arange(0, BLOCK_N, layout=col_layout)
@@ -255,6 +265,65 @@ def owned_rows_logits_supported(
     )
 
 
+def _launch_rows_logits(
+    q,
+    q_scales,
+    weights,
+    index_k_cache,
+    pages,
+    lengths,
+    *,
+    rows,
+    page_size,
+    softmax_scale,
+    group_size,
+    seq_lens,
+):
+    width = pages.shape[1] * page_size
+    logits = torch.empty((rows, width), dtype=torch.float32, device=q.device)
+    if rows == 0 or width == 0:
+        return logits
+    requests = rows // group_size
+    group_rows = triton.next_power_of_2(group_size)
+    num_warps = min(group_rows, 4)
+    device_index = q.device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    programs = _PROGRAMS_PER_CU * _device_compute_units(device_index)
+    splits = max(1, min(triton.cdiv(programs, requests), triton.cdiv(width, _BLOCK_N)))
+    _owned_rows_logits_kernel[(requests, splits)](
+        q,
+        q_scales,
+        index_k_cache.view(torch.float8_e4m3fn),
+        index_k_cache.view(torch.float32),
+        weights,
+        lengths,
+        pages,
+        logits,
+        rows,
+        width,
+        group_size,
+        q.stride(0),
+        q.stride(1),
+        weights.stride(0),
+        weights.stride(1),
+        q_scales.stride(0),
+        q_scales.stride(1),
+        pages.stride(0),
+        logits.stride(0),
+        float(softmax_scale),
+        PAGE_SIZE=page_size,
+        PAGE_STRIDE_BYTES=page_size * _ROW_BYTES,
+        HEAD_DIM=_HEAD_DIM,
+        ROWS=group_rows,
+        BLOCK_N=_BLOCK_N,
+        NUM_WARPS=num_warps,
+        SEQ_LENS=seq_lens,
+        num_warps=num_warps,
+    )
+    return logits
+
+
 def launch_gluon_dsa_owned_rows_logits_gfx1250(
     q: torch.Tensor,
     q_scales: torch.Tensor,
@@ -275,46 +344,52 @@ def launch_gluon_dsa_owned_rows_logits_gfx1250(
     row's first ``lengths`` columns are written, NaN and infinite scores as
     -inf; :func:`owned_rows_logits_supported` must hold.
     """
-    rows, columns = pages.shape
-    width = columns * page_size
-    logits = torch.empty((rows, width), dtype=torch.float32, device=q.device)
-    if rows == 0 or width == 0:
-        return logits
-    requests = rows // query_group_size
-    group_rows = triton.next_power_of_2(query_group_size)
-    num_warps = min(group_rows, 4)
-    device_index = q.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
-    programs = _PROGRAMS_PER_CU * _device_compute_units(device_index)
-    splits = max(1, min(triton.cdiv(programs, requests), triton.cdiv(width, _BLOCK_N)))
-    _owned_rows_logits_kernel[(requests, splits)](
+    return _launch_rows_logits(
         q,
         q_scales,
-        index_k_cache.view(torch.float8_e4m3fn),
-        index_k_cache.view(torch.float32),
         weights,
-        lengths,
+        index_k_cache,
         pages,
-        logits,
-        rows,
-        width,
-        query_group_size,
-        q.stride(0),
-        q.stride(1),
-        weights.stride(0),
-        weights.stride(1),
-        q_scales.stride(0),
-        q_scales.stride(1),
-        pages.stride(0),
-        logits.stride(0),
-        float(softmax_scale),
-        PAGE_SIZE=page_size,
-        PAGE_STRIDE_BYTES=page_size * _ROW_BYTES,
-        HEAD_DIM=_HEAD_DIM,
-        ROWS=group_rows,
-        BLOCK_N=_BLOCK_N,
-        NUM_WARPS=num_warps,
-        num_warps=num_warps,
+        lengths,
+        rows=pages.shape[0],
+        page_size=page_size,
+        softmax_scale=softmax_scale,
+        group_size=query_group_size,
+        seq_lens=False,
     )
-    return logits
+
+
+def launch_gluon_dsa_decode_rows_logits_gfx1250(
+    q: torch.Tensor,
+    q_scales: torch.Tensor,
+    weights: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    page_size: int,
+    softmax_scale: float,
+    q_len_per_req: int,
+) -> torch.Tensor:
+    """Score each request's ``q_len_per_req`` verify rows together over its
+    block-table pages, verify row j seeing ``seq_len - (q_len_per_req - 1) + j``
+    keys.
+
+    Returns ``[rows, block_table columns * page_size]`` FP32 logits of which
+    only each row's visible prefix is written, NaN and infinite scores as
+    -inf; :func:`owned_rows_logits_supported` (``block_table`` as ``pages``)
+    must hold.
+    """
+    return _launch_rows_logits(
+        q,
+        q_scales,
+        weights,
+        index_k_cache,
+        block_table,
+        seq_lens,
+        rows=q.shape[0],
+        page_size=page_size,
+        softmax_scale=softmax_scale,
+        group_size=q_len_per_req,
+        seq_lens=True,
+    )
