@@ -1804,6 +1804,11 @@ the original serving error.
 Failures outside generation serving use the same native notifier when
 they reach the host's final error handler; their cleanup timing is unchanged.
 
+The headless launcher records rank failure in a boolean. A second SIGUSR1
+can re-enter the callback on the main thread, so recording the failure must
+not acquire a lock. The supervisor uses this flag to report failure even if
+the rank's exit status does not reflect the original error.
+
 ### Startup requests
 
 Model warmup runs the model alone on a probe cache. It never reaches the
