@@ -220,7 +220,7 @@ class DSpark(DFlash):
             # A replicated head has no distributed argmax to fuse into.
             self._markov_argmax_resolved = True
             return None
-        state = self._ensure_dist_argmax_state(head.weight.dtype, head.weight.device)
+        state = self._dist_argmax_state
         embedding = self.markov_head.markov_w1.weight
         projection = self.markov_head.markov_w2.weight
         vocab_per_rank = int(block_logits.shape[-1])
@@ -295,18 +295,10 @@ class DSpark(DFlash):
         markov = self.markov_head
         if not block_logits.is_cuda or not isinstance(markov, VanillaMarkov):
             return False
-        # A replicated head (attention DP without LM-head TP) has no vocab
-        # shard to walk. Its layout is the same on every rank, so this test
-        # may precede the collective probe.
+        # A replicated head (attention DP without LM-head TP) has no shard to walk.
         if not hasattr(self.lm_head, "shard_indices"):
             return False
-        # The probe is collective, so no rank-local test may come before it.
-        if (
-            self._ensure_dist_argmax_state(
-                self.lm_head.weight.dtype, block_logits.device
-            )
-            is not None
-        ):
+        if self._dist_argmax_state is not None:
             return False
         head = self.lm_head
         org = int(head.org_vocab_size)
