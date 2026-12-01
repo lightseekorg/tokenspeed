@@ -22,7 +22,7 @@
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.gemm import plan_dense_gemm
+from tokenspeed_kernel.ops.gemm.w8a16 import plan_w8a16_fp8_block_mm
 from tokenspeed_kernel.selection import NoKernelFoundError
 
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
@@ -34,17 +34,12 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 @pytest.mark.parametrize("numerics", ["auto", "rl-bitwise"])
 def test_linear_preserves_storage_across_updates(monkeypatch, numerics):
     monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
-    # A device without a batch-invariant BF16 GEMM must reject this envelope.
+    # A device without an invariant fused or composite plan rejects this envelope.
     requires_unavailable_plan = False
     if numerics == "rl-bitwise":
         try:
-            plan_dense_gemm(
-                mode="mm",
-                input_size=256,
-                output_size=256,
-                dtype=torch.bfloat16,
-                batch_size=None,
-                batch_invariant=True,
+            plan_w8a16_fp8_block_mm(
+                input_size=256, output_size=256, batch_invariant=True
             )
         except NoKernelFoundError:
             requires_unavailable_plan = True
@@ -83,20 +78,15 @@ def test_linear_preserves_storage_across_updates(monkeypatch, numerics):
         ).bfloat16()
         from tokenspeed_kernel.ops.gemm import mm
 
-        expected = mm(
-            x,
-            expected_weight,
-            plan=plan_dense_gemm(
-                mode="mm",
-                input_size=256,
-                output_size=256,
-                dtype=torch.bfloat16,
-                batch_size=None,
-                batch_invariant=numerics == "rl-bitwise",
-            ),
-        )
         actual, _ = layer(x)
-        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        plan = layer.quant_method.kernel_plan
+        if plan.mode == "mm":
+            expected = mm(x, expected_weight, plan=plan)
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        else:
+            # Fused providers may use a different reduction order from dense GEMM.
+            expected = torch.mm(x.float(), expected_weight.float().T).bfloat16()
+            torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
         if numerics == "rl-bitwise":
             single, _ = layer(x[:1])
             assert torch.equal(single.view(torch.int16), actual[:1].view(torch.int16))

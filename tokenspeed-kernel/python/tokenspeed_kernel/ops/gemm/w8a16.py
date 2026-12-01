@@ -93,7 +93,11 @@ def w8a16_fp8_block_mm(
 
     The weight codes and FP32 scales remain canonical and are read every call,
     including after a weight update. Fused leaves must not requantize x or
-    materialize a full BF16 weight matrix.
+    materialize a full BF16 weight matrix. A leaf is called positionally as
+    ``leaf(x_contiguous, codes, scales, out)`` and writes ``out`` in place;
+    its return value is ignored. It is never called for M == 0. Bias is added
+    by this wrapper after the leaf, not passed to it. Fused providers preserve
+    their numerical envelope, not bitwise equality with a different GEMM leaf.
 
     Args:
         x: BF16 input rows [M, K]; strided rows are accepted.

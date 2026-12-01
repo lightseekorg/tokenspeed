@@ -417,7 +417,16 @@ accepts contiguous E4M3 `[N, K]` codes, FP32 `[ceil(N/128), ceil(K/128)]`
 scales and BF16 `[M, K]` input rows, and writes BF16 `[M, N]` output.
 It must compute with weights rounded as `BF16(FP32(code) * scale)` and
 preserve the selected envelope, without quantizing activations or retaining
-a decoded weight copy. Bias is applied after the projection.
+a decoded weight copy. A fused provider may use a different reduction order
+from a dense BF16 GEMM; bitwise equality across providers is not required.
+A provider declaring `batch_invariant` must preserve each row's result when
+the batch changes.
+
+The leaf calling convention is positional: `leaf(x_contiguous, codes, scales,
+out)`. All four tensors are contiguous; `out` is a preallocated BF16 `[M, N]`
+tensor that the leaf must write in place. Its return value is ignored. The
+wrapper skips the leaf for `M == 0` and returns an empty output. Optional bias
+is added by the wrapper after the projection and is never passed to the leaf.
 
 Providers declare hardware, alignment and batch-invariance requirements in
 the registry. When no fused leaf supports the layer, the planner retains
