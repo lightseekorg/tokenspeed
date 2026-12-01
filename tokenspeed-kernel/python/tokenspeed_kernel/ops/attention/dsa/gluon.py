@@ -94,6 +94,12 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.attention import (
         launch_gluon_dsa_prefill_gfx1250 as _dsa_prefill_gfx1250_impl,
     )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_selection import (
+        gathered_owned_selection_supported as gathered_owned_selection_supported_gfx1250,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_selection import (
+        gluon_dsa_select_owned_from_gathered_gfx1250,
+    )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
         launch_gluon_dsa_decode_topk_fp8_gfx1250 as _dsa_decode_topk_gfx1250_impl,
     )
@@ -1233,7 +1239,9 @@ if current_platform().is_amd:
         # share key tiles across a query group.
         del query_group_size
         if not 0 < topk <= 2048:
-            raise ValueError("gfx1250 owned-page top-k supports at most 2048 candidates")
+            raise ValueError(
+                "gfx1250 owned-page top-k supports at most 2048 candidates"
+            )
         if pages is None:
             physical, positions, lengths = compact_index_pages(
                 local_page_table, query_requests, causal_lens, page_size
@@ -1369,6 +1377,36 @@ if current_platform().is_amd:
             out=out,
             lens_out=lens_out,
         )
+
+    register_kernel(
+        "attention",
+        "dsa_select_owned_candidates",
+        name="gluon_dsa_select_owned_candidates_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {format_signature(scores=dense_tensor_format(torch.float32))}
+        ),
+        traits={
+            "topk": frozenset({512, 1024, 2048}),
+            "problem_filter": frozenset(
+                {
+                    traits_problem_filter(
+                        gathered_owned_selection_supported_gfx1250,
+                        "ranks",
+                        "rows",
+                        "topk",
+                        "rank_stride",
+                    )
+                }
+            ),
+        },
+        priority=Priority.SPECIALIZED,
+    )(gluon_dsa_select_owned_from_gathered_gfx1250)
 
     @register_kernel(
         "attention",
