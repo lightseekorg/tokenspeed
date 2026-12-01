@@ -471,14 +471,20 @@ library GEMM. It also requires a batch-invariant `--numerics` envelope (such as
 `rl-bitwise`): the flag covers those two operators only, and the launch is
 refused under any other envelope.
 
-The guarantee is over sampled proposals, so the role that drafts must enable
-`--enable-speculative-sampling`; without it the draft's proposals never enter
-the served trajectory and the launch is refused. The prefill and encode roles
-never draft, so a shared preset may carry the flag for them. The draft's
-attention backend
-must resolve to the Triton leaf (`--drafter-attention-backend triton`): the
-`trtllm` draft backend has no batch-invariant decode, and any other solution
-the invariant leaf cannot serve is refused when the backend is built.
+The guarantee is over sampled proposals, so the role that verifies a chain
+(decode, or a fused engine) must enable `--enable-speculative-sampling`;
+without it the launch is refused there. A prefill worker never verifies a
+chain and refuses that option, but a disaggregated DFLASH launch can still
+propose candidate token ids on prefill, and decode installs them
+(`run_remote_prefill_landing`); only the ids cross the handoff, not their
+proposal distribution. That is why the flag is accepted on prefill, and on
+encode (a vision tower that never drafts): the ids prefill computes are part
+of the same contract.
+
+The draft's attention backend must resolve to the Triton leaf
+(`--drafter-attention-backend triton`): the `trtllm` draft backend has no
+batch-invariant decode, and any other solution the invariant leaf cannot serve
+is refused when the backend is built.
 
 Mixed prefill/decode batching (`--enable-mixed-batch`) is refused with the
 flag: a round that carries a prefill row writes the same decode row's context
@@ -487,6 +493,14 @@ different K bits (the fused scatter keeps normalized K in FP32 through RoPE,
 and a per-layer GEMM adds a projection bias the stacked write omits). One
 writer per row is the flag's contract; the deployment keeps mixed batches off
 until the writers are bitwise equivalent.
+
+Both K|V projections plan through `plan_dense_gemm(batch_invariant=True)` with
+the draft's BF16 weights, and the host registers no dense BF16 MM leaf that
+declares `batch_invariant` (the in-tree one targets gfx950 and returns FP32).
+The configuration therefore needs a provider for both projection shapes — an
+out-of-tree kernel plugin supplies one (for example `aok_mm`) — and without it
+planning fails when the draft is built, so the launch stops instead of falling
+back to the library GEMM.
 
 **Supported and verified: a DFLASH GQA draft whose layers all use a sliding
 window, with unquantized weights** (32 query and 8 KV heads, head dim 128,
