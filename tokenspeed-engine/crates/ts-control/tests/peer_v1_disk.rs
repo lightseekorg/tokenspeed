@@ -661,7 +661,7 @@ impl MultiRankReplica {
 
         let contract_wire = hybrid_contract_wire(width, device_lcm_pages);
         let registered = Arc::new(
-            RegisteredReplica::register(semantic, &contract_wire, &member_blobs)
+            RegisteredReplica::register(semantic, &contract_wire, &member_blobs, versioned_shards)
                 .expect("registered replica"),
         );
         listener.set_registered_layout(registered.clone());
@@ -1039,8 +1039,8 @@ fn verify_landed_bytes(
         if dst.group_id == 0 {
             // KV full_history: reader rank = (dst.block_id - 1) % 8,
             // holder rank = (src.block_id - 1) % holder.width.
-            let reader_rank = ((dst.block_id - 1) as usize) % 8;
-            let local_dst = 1 + ((dst.block_id - 1) as u64) / 8;
+            let reader_rank = ((dst.block_id - 1) as usize) % reader.width;
+            let local_dst = 1 + ((dst.block_id - 1) as u64) / reader.width as u64;
             let holder_rank = ((src.block_id - 1) as usize) % holder.width;
             let expected = &holder.on_disk[&(holder_rank, 0, src.block_id)];
             let dst_addr = reader.ranks[reader_rank].kv_dev_base + local_dst * BLOCK_BYTES as u64;
@@ -1052,16 +1052,17 @@ fn verify_landed_bytes(
             );
         } else if dst.group_id == 1 {
             // State checkpoint: replicated across all 8 reader ranks with TP8 head slicing.
-            for reader_rank in 0..8 {
+            let state_bytes = STATE_GLOBAL_HEADS * STATE_HEAD_BYTES / reader.width;
+            for reader_rank in 0..reader.width {
                 let dst_addr = reader.ranks[reader_rank].st_dev_base
-                    + (dst.block_id as u64) * STATE_HEAD_BYTES as u64;
-                let actual = arena.read_bytes(dst_addr, STATE_HEAD_BYTES);
+                    + (dst.block_id as u64) * state_bytes as u64;
+                let actual = arena.read_bytes(dst_addr, state_bytes);
                 let expected = if holder.width == 1 {
                     let full_state = &holder.on_disk[&(0, 1, src.block_id)];
-                    let lo = reader_rank * STATE_HEAD_BYTES;
-                    full_state[lo..lo + STATE_HEAD_BYTES].to_vec()
+                    let lo = reader_rank * state_bytes;
+                    full_state[lo..lo + state_bytes].to_vec()
                 } else {
-                    holder.on_disk[&(reader_rank, 1, src.block_id)][..STATE_HEAD_BYTES].to_vec()
+                    holder.on_disk[&(reader_rank, 1, src.block_id)][..state_bytes].to_vec()
                 };
                 assert_eq!(
                     actual, expected,
@@ -1140,6 +1141,15 @@ fn tp8_kvp8_holder_disk_to_tp8_kvp8_reader_hybrid() {
 
 #[test]
 fn tp1_kvp1_holder_disk_to_tp8_kvp8_reader_hybrid_cross_layout() {
+    verify_single_holder_landing(8);
+}
+
+#[test]
+fn single_member_reader_reuses_disk_pages_under_the_registered_protocol() {
+    verify_single_holder_landing(1);
+}
+
+fn verify_single_holder_landing(reader_width: usize) {
     let semantic = [0x5A; 32];
     let arena = Arena::new(ARENA_BASE_OFFSET as usize + 10 * 0x80_000);
     // TP1/KVP1 Decode holder: 11 LCM device pages (10 usable KV/State blocks),
@@ -1147,7 +1157,7 @@ fn tp1_kvp1_holder_disk_to_tp8_kvp8_reader_hybrid_cross_layout() {
     let mut holder =
         MultiRankReplica::start(1, 10, 11, true, false, ARENA_BASE_OFFSET, &arena, semantic);
     let mut reader = MultiRankReplica::start(
-        8,
+        reader_width,
         11,
         READER_DEVICE_LCM,
         false,
@@ -1195,7 +1205,7 @@ fn v1_disk_push_write_fault_quarantines_then_unfreezes_and_releases_holder() {
     let arena = Arena::new(ARENA_BASE_OFFSET as usize + 10 * 0x80_000);
     let mut holder =
         MultiRankReplica::start(1, 20, 11, true, false, ARENA_BASE_OFFSET, &arena, semantic);
-    let quarantine_us = 250_000;
+    let quarantine_us = 1_000_000;
     let mut reader = MultiRankReplica::start_with_options(
         8,
         21,
@@ -1215,10 +1225,8 @@ fn v1_disk_push_write_fault_quarantines_then_unfreezes_and_releases_holder() {
     holder.run_to_finish("fault-seed", prefix.clone());
     holder.evict_all_device_and_host(30_000, 4, 6);
 
-    // Inject RDMA write fault on the holder's push writer -> Message::Unknown ->
-    // ReadRetirement::Unknown -> reader emits FetchFrozen and holds both reader
-    // targets and holder pins through `quarantine_us`, then emits TargetRetired
-    // + Release(Abort) so neither side leaks KV blocks.
+    // An unknown write freezes the reader target. Once the push returns,
+    // the holder can close the lease while the target remains quarantined.
     holder.fail_writes.store(true, Ordering::Release);
     let mut prompt = prefix.clone();
     prompt.extend(70_000..70_000 + PAGE);
@@ -1243,12 +1251,16 @@ fn v1_disk_push_write_fault_quarantines_then_unfreezes_and_releases_holder() {
         );
         std::thread::sleep(Duration::from_millis(2));
     }
-    // Immediately after fallback (still inside the 250ms quarantine window),
-    // reader targets stay frozen and holder Disk blocks remain pinned.
-    assert!(
-        holder.ranks[0].scheduler.lock().peer_stats().pinned_blocks > 0,
-        "unknown write retirement must keep holder Disk blocks pinned during quarantine"
-    );
+    let close_deadline = Instant::now() + Duration::from_secs(3);
+    while holder.ranks[0].scheduler.lock().peer_stats().pinned_blocks > 0 {
+        holder.round();
+        reader.round();
+        assert!(
+            Instant::now() < close_deadline,
+            "holder did not close after abort"
+        );
+        std::thread::yield_now();
+    }
     for r in &reader.ranks {
         let stats = r.scheduler.lock().peer_stats();
         assert_eq!(stats.frozen_targets, 1, "rank {} frozen_targets", r.rank);

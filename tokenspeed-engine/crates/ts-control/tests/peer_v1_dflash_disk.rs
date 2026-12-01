@@ -631,7 +631,7 @@ impl DflashReplica {
 
         let contract_wire = dflash_contract_wire(width, device_lcm_pages);
         let registered = Arc::new(
-            RegisteredReplica::register(semantic, &contract_wire, &member_blobs)
+            RegisteredReplica::register(semantic, &contract_wire, &member_blobs, width == 8)
                 .expect("registered replica"),
         );
         listener.set_registered_layout(registered.clone());

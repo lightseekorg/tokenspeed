@@ -326,7 +326,7 @@ impl Replica {
                 disk_bounds: Vec::new(),
                 regions: vec![(base, (DEVICE_PAGES * BLOCK_BYTES) as u64)],
             };
-            let layout = Arc::new(RegisteredReplica::register([7; 32], wire.to_string().as_bytes(), &[member.encode(0)]).unwrap());
+            let layout = Arc::new(RegisteredReplica::register([7; 32], wire.to_string().as_bytes(), &[member.encode(0)], false).unwrap());
             listener.set_registered_layout(layout.clone());
             (layout, listener.versioned_channel())
         });

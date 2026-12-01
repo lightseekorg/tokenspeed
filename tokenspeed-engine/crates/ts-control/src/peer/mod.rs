@@ -1248,9 +1248,7 @@ fn start_endpoint(
         inbox,
         versioned_wake,
     } = listener;
-    let sharded = registered
-        .as_ref()
-        .is_some_and(|layout| layout.members.len() == 8);
+    let versioned_only = registered.is_some();
     let discovery = Arc::new(Mutex::new(registered));
     let generation = v1::Generation {
         name: settings.name.clone(),
@@ -1326,7 +1324,7 @@ fn start_endpoint(
                             }
                             continue;
                         }
-                        if sharded {
+                        if versioned_only {
                             continue;
                         }
                     }

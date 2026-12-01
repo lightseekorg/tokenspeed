@@ -254,7 +254,7 @@ pub fn start(
         && settings.semantic_id.len() == 32
         && matches!(
             (settings.source_role.as_str(), geometries.len()),
-            ("prefill", 8) | ("decode", 1)
+            ("prefill" | "null", 1..=256) | ("decode", 1..=256)
         )
     {
         capability.extend_from_slice(&settings.semantic_id);
@@ -300,21 +300,19 @@ pub fn start(
                 .try_into()
                 .map_err(|_| "invalid peer semantic digest")?;
             Some(Arc::new(
-                Replica::register(digest, &settings.contract, &members)
-                    .ok_or("invalid registered peer layout")?,
+                Replica::register(
+                    digest,
+                    &settings.contract,
+                    &members,
+                    settings.source_role != "decode",
+                )
+                .ok_or("invalid registered peer layout")?,
             ))
         } else {
             None
         };
-    if !settings.contract.is_empty()
-        && settings.source_role == "prefill"
-        && geometries.len() == 8
-        && registered.is_none()
-    {
-        return Err(
-            "TP8/KVP8 peer reader requires a pinned weight identity and a common registered layout"
-                .into(),
-        );
+    if !settings.contract.is_empty() && registered.is_none() {
+        return Err("peer members require a common identity and registered layout".into());
     }
     if let Some((executor, disk_layout, ring, slot_bytes)) = push_source {
         push.serve(PushSource {

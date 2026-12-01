@@ -6,7 +6,7 @@ concepts are *logical* (token-based, storage-agnostic) and which are *physical*
 reference for naming, code placement, and layering decisions in both the C++
 scheduler (`tokenspeed-scheduler`) and the Python runtime.
 
-## Cross-layout peer prefix reads
+## Registered peer prefix reads
 
 A coordinated peer reader matches a digest of the serving model namespace,
 immutable weight generation, and the active recipe's state encoding. An explicit
@@ -15,15 +15,22 @@ Compute precision, fusion and parallelism are local choices. The transfer planne
 checks both descriptors before constructing member reads. Persistent storage has
 its own identity.
 
+The registered descriptor declares whether the replica reads as well as holds.
+A single-member reader uses the same offer, grant and close as a sharded one.
+Reader and holder count their own members. A one-member vote is local.
+Equal-layout whole-page routes resolve individual fields against each tier's
+registered addresses, just like a sliced route. The original same-layout
+namespace scopes replicas without a cross-layout recipe identity.
+
 All source members must pin the proposed checkpoint before the holder grants a
 read. All reader members must report retirement before sending RELEASE.
 Only the original holder's matching CLOSED/COMPLETE reply can publish a hit.
 Unknown retirement freezes the landing. A restarted holder or a conflicting
 close ends the business attempt with zero reused tokens.
 
-Wire revision 3 extends cross-layout peer reads to holder Disk-tier pages while
+Wire revision 4 retains cross-layout peer reads to holder Disk-tier pages while
 preserving revision 2's bounded submission window. When every member of a holder
-replica serves Disk pushes, its versioned descriptor (format version 2) advertises
+replica serves Disk pushes, its versioned descriptor (format version 3) advertises
 per-group exclusive Disk virtual block bounds alongside each member's push
 endpoint. A holder that cannot push Disk—or whose push endpoint has been
 quarantined on any replica member (propagated via the replica collective and
@@ -56,21 +63,18 @@ reader coordinates an early `FetchFrozen` fallback while retrying `Cancel` in
 the background on its push dispatcher for a bounded retry budget (60 seconds);
 a late `Cancelled`/`Done` reply cleanly unfreezes the landing via
 `TargetRetired` and sends `RELEASE(Abort)`, whereas retry-budget expiry, an
-RDMA write error, or a push worker panic reports `Unknown` retirement. On
-`Unknown` retirement, all reader members hold the landing frozen for the agreed
-quarantine interval (`quarantine_us`, shared with legacy peer landings;
-`frozen_targets`, `frozen_blocks`, and `frozen_landings` metrics expose active
-frozen landings) and then emit `TargetRetired` and `RELEASE(Abort)` in lockstep
-so neither a write fault nor a dead/restarted holder permanently leaks device KV
-memory or holder pins. Closing or expiring an offer on the holder revokes its
+RDMA write error, or a push worker panic reports `Unknown` retirement. Once every member has returned and any result is `Unknown`, the reader
+issues RELEASE(Abort) and quarantines its target through `quarantine_us`.
+An early closure reply cannot unfreeze the target. At expiry TargetRetired
+releases the target references. An unacknowledged close is replayed.
+Closing or expiring an offer on the holder revokes its
 push authorization, cancels in-flight pushes, and waits for them to drain before
 releasing Disk block pins. Every reader's local 30-second monotonic submission
 window starts before it votes
 READY; workers check the same deadline at each READ batch and clamp Disk push
 budgets to the remaining window. The holder starts its own 30-second interval at
 GRANT, after all READY votes. A delayed GRANT cannot restart the reader clock.
-Wire revision 3 and descriptor version 2 are incompatible with revision 2 /
-version 1; during a rolling upgrade, mixed-version pairs fall back to local
+Wire revision 4 and descriptor version 3 require a matching peer; during a rolling upgrade, mixed-version pairs fall back to local
 prefill until both sides match.
 
 A deployment with a guaranteed upper bound on the time from the reader's

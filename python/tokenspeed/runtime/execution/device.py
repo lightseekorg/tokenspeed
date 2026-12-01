@@ -2301,35 +2301,45 @@ def build_device_side(
             world_cpu_group=None,
             for_peer=True,
         )
-        transfer_contract = b""
-        mapping = server_args.mapping
-        topology = (
-            server_args.disaggregation_mode,
-            mapping.attn.tp_size,
-            mapping.attn.kvp_size,
+        from tokenspeed.runtime.layers.attention.kv_cache.recipes.transfer import (
+            CacheTransferSchema,
+            build_cache_transfer_schema,
         )
-        state_abi = attention.peer_state_abi
-        draft_supported = (
-            server_args.speculative_algorithm == "DFLASH" and state_abi is not None
-        )
-        if (draft_model_config is None or draft_supported) and topology in (
-            ("prefill", 8, 8),
-            ("decode", 1, 1),
-        ):
-            from tokenspeed.runtime.layers.attention.kv_cache.recipes.transfer import (
-                build_cache_transfer_schema,
-            )
-            from tokenspeed.runtime.pd.cache_protocol import CacheTransferContract
+        from tokenspeed.runtime.pd.cache_protocol import CacheTransferContract
 
-            transfer_contract = CacheTransferContract(
+        state_abi = attention.peer_state_abi
+        semantic_id = peer_semantic_id(
+            server_args.served_model_name,
+            model_config.revision,
+            server_args.weight_version,
+            state_abi,
+            paired_weights=draft_model_config is not None,
+        )
+        if semantic_id and (
+            draft_model_config is None or server_args.speculative_algorithm == "DFLASH"
+        ):
+            schema = build_cache_transfer_schema(
                 arena.plan,
-                tuple(arena.cache_group_specs),
-                build_cache_transfer_schema(
-                    arena.plan,
-                    model_config=model_config,
-                    draft_model_config=draft_model_config,
-                ),
-            ).to_wire_bytes()
+                model_config=model_config,
+                draft_model_config=draft_model_config,
+            )
+        else:
+            # The existing deployment identity includes attention topology and
+            # cache representation. No cross-layout read without a recipe ABI.
+            import hashlib
+
+            identity = [
+                "peer-same-layout-v1",
+                peer_deployment_id,
+                server_args.weight_version,
+                server_args.mapping.attn.tp_size,
+                server_args.mapping.attn.kvp_size,
+            ]
+            semantic_id = hashlib.sha256(json.dumps(identity).encode()).digest()
+            schema = CacheTransferSchema()
+        transfer_contract = CacheTransferContract(
+            arena.plan, tuple(arena.cache_group_specs), schema
+        ).to_wire_bytes()
         peer_geometry = build_peer_geometry(
             scheduler_group_ids=tuple(
                 spec.group_id for spec in arena.runtime_contract.group_specs
@@ -2343,17 +2353,7 @@ def build_device_side(
             device_regions=arena.registration_regions(),
             host_storage=host_cache.storage if host_cache is not None else None,
             transfer_contract=transfer_contract,
-            semantic_id=(
-                peer_semantic_id(
-                    server_args.served_model_name,
-                    model_config.revision,
-                    server_args.weight_version,
-                    state_abi,
-                    paired_weights=draft_model_config is not None,
-                )
-                if transfer_contract
-                else b""
-            ),
+            semantic_id=semantic_id,
             host_virtual_bounds=(
                 host_cache.ownership.host_virtual_counts
                 if host_cache is not None

@@ -294,6 +294,7 @@ pub(super) struct Control {
     fences: VecDeque<Vec<u64>>,
     signaled: mpsc::Receiver<Instant>,
     missing: Vec<PeerEventView>,
+    pub(super) async_host: bool,
     admission: bool,
     replica_can_serve_disk: bool,
     retirement_bound_ms: u32,
@@ -339,6 +340,7 @@ impl Control {
                 fences: VecDeque::new(),
                 signaled,
                 missing: Vec::new(),
+                async_host: false,
                 admission: true,
                 replica_can_serve_disk,
                 retirement_bound_ms,
@@ -351,7 +353,7 @@ impl Control {
         )
     }
     pub fn reader(&self) -> bool {
-        self.layout.members.len() == 8
+        self.layout.accepts_reads
     }
     pub fn wake(&self) -> Option<Arc<super::DriverWake>> {
         self.ch.as_ref().map(|c| c.versioned_wake.clone())
@@ -365,6 +367,15 @@ impl Control {
     }
     pub fn len(&self) -> usize {
         self.attempts.len() + self.offers.active_count()
+    }
+    pub fn cancel_request(&mut self, rid: &str) {
+        for attempt in self
+            .attempts
+            .values_mut()
+            .filter(|a| a.lookup.request_id == rid)
+        {
+            attempt.invalidate();
+        }
     }
     pub fn invalidate(&mut self) {
         if self.admission {
@@ -794,6 +805,11 @@ impl Control {
         }
         let mut outgoing = Vec::new();
         for a in self.attempts.values_mut() {
+            if self.async_host {
+                if let Some(v) = a.reserve_host(s, &self.layout, now, round)? {
+                    self.votes.push(v);
+                }
+            }
             let (v, m) = a.tick(
                 reads,
                 self.meter.as_ref().map(|m| (m, self.rank)),

@@ -61,7 +61,7 @@ enum Phase {
     Pin,
     Renewing,
     Reading,
-    Quarantine,
+    Quarantine { closed: bool },
     Closing(Disposition),
     Finished,
 }
@@ -75,7 +75,7 @@ pub(super) struct Attempt {
     fetch: Option<PeerFetchView>,
     plan: Option<MemberPlan>,
     job: Option<MemberRead>,
-    votes: [Option<u8>; 8],
+    votes: Vec<Option<u8>>,
     fenced: bool,
     voted: bool,
     freeze_voted: bool,
@@ -115,7 +115,7 @@ impl Attempt {
             fetch: None,
             plan: None,
             job: None,
-            votes: [None; 8],
+            votes: Vec::new(),
             fenced: false,
             voted: false,
             freeze_voted: false,
@@ -392,16 +392,24 @@ impl Attempt {
         }
         let src = self.source.as_ref()?;
         let mut plan = None;
+        // A native Host reservation names only missing keys. Its planner
+        // already checked that existing and reserved keys cover the prefix.
+        // Every reserved key must still match the validated source manifest.
+        let host_reservation = !f.destinations.is_empty()
+            && f.destinations
+                .iter()
+                .all(|page| page.tier == PeerTier::Host);
         if f.end_tokens == o.end
             && f.begin_tokens < o.end
             && f.holder == k.holder.name
             && f.lease == self.lookup.lease
-            && super::layout::covers_interval(
-                &local.contract,
-                f.begin_tokens,
-                f.end_tokens,
-                &f.destinations,
-            )
+            && (host_reservation
+                || super::layout::covers_interval(
+                    &local.contract,
+                    f.begin_tokens,
+                    f.end_tokens,
+                    &f.destinations,
+                ))
         {
             let by_slot: HashMap<_, _> = self
                 .pages
@@ -416,8 +424,14 @@ impl Attempt {
             if let Some(pairs) = pairs {
                 let endpoints: Vec<_> = src.members.iter().map(|m| m.endpoint()).collect();
                 let local_member = &local.members[rank];
-                match PeerReadPlan::new(&src.contract, &local.contract, endpoints.len(), 8, rank)
-                    .and_then(|planner| planner.plan(&endpoints, &local_member.endpoint(), &pairs))
+                match PeerReadPlan::new(
+                    &src.contract,
+                    &local.contract,
+                    endpoints.len(),
+                    local.members.len(),
+                    rank,
+                )
+                .and_then(|planner| planner.plan(&endpoints, &local_member.endpoint(), &pairs))
                 {
                     Ok(planned) => {
                         let reads = planned
@@ -461,6 +475,7 @@ impl Attempt {
             Some(_) => 2,
         };
         self.submit_until = std::time::Instant::now() + super::v1::SUBMIT_WINDOW;
+        self.votes = vec![None; local.members.len()];
         self.phase = Phase::Planning;
         self.fetch = Some(f);
         self.plan = plan;
@@ -472,16 +487,50 @@ impl Attempt {
             value,
         })
     }
+    pub fn reserve_host(
+        &mut self,
+        scheduler: &mut ts_scheduler::Scheduler,
+        local: &Replica,
+        now: i64,
+        round: &mut PeerRound,
+    ) -> Result<Option<Vote>, super::PeerError> {
+        if self.phase != Phase::Offered {
+            return Ok(None);
+        }
+        let mut retry = false;
+        let end = self
+            .offer
+            .as_ref()
+            .expect("an offered attempt has an offer")
+            .end;
+        let fetches = scheduler
+            .reserve_peer_host(&self.lookup.lease, end, &mut retry)
+            .map_err(|e| super::PeerError::Worker(e.to_string()))?;
+        if let Some(fetch) = fetches.into_iter().next() {
+            self.fence();
+            return Ok(self.reserve(fetch, local, 0, now));
+        }
+        if !retry || now >= self.deadline {
+            round
+                .events
+                .push(super::autonomous::fallback(self.lookup.lease.clone()));
+            self.phase = Phase::Finished;
+        }
+        Ok(None)
+    }
     pub fn fence(&mut self) {
         self.fenced = true;
     }
     pub fn invalidate(&mut self) {
         self.invalid = true;
+        if let Some(job) = &self.job {
+            job.seal();
+        }
     }
     fn seal(&mut self) {
         if self.phase != Phase::Reading {
             self.phase = Phase::Reading;
-            self.votes = [None; 8];
+            self.votes.fill(None);
         }
         self.retire_wait = true;
         if let Some(job) = &self.job {
@@ -571,7 +620,7 @@ impl Attempt {
             }
             self.phase = Phase::Pin;
             self.pin_started_us = Some(now);
-            self.votes = [None; 8];
+            self.votes.fill(None);
             self.deadline = now.saturating_add(2_000_000);
             return Some(Message::Pin(v.key.clone(), self.offer.clone()?));
         }
@@ -592,9 +641,11 @@ impl Attempt {
             self.pages.clear();
             self.source = None;
             self.plan = None;
-            self.phase = Phase::Quarantine;
+            self.phase = Phase::Quarantine { closed: false };
             self.deadline = now.saturating_add(wait_us);
-            return None;
+            // All member calls have returned. The holder drains its own pushes;
+            // only the reader target needs the remaining quarantine.
+            return Some(Message::Release(v.key.clone(), v.offer, Disposition::Abort));
         }
         if self.frozen {
             if let Some(f) = &self.fetch {
@@ -628,10 +679,16 @@ impl Attempt {
         None
     }
     pub fn ack(&mut self, k: &Key, id: u64, d: Disposition, c: Closure, round: &mut PeerRound) {
-        if self.key.as_ref() != Some(k)
-            || self.offer.as_ref().map(|o| o.id) != Some(id)
-            || self.phase != Phase::Closing(d)
-        {
+        if self.key.as_ref() != Some(k) || self.offer.as_ref().map(|o| o.id) != Some(id) {
+            return;
+        }
+        if let Phase::Quarantine { closed } = &mut self.phase {
+            if d == Disposition::Abort && matches!(c, Closure::Closed | Closure::Gone) {
+                *closed = true;
+            }
+            return;
+        }
+        if self.phase != Phase::Closing(d) {
             return;
         }
         match c {
@@ -696,7 +753,7 @@ impl Attempt {
                                 request_id = %self.lookup.request_id,
                                 holder = %self.lookup.holder,
                                 lease = self.lookup.lease.id,
-                                "peer DMA retirement unknown; keeping landing and source pinned"
+                                "peer DMA retirement unknown; quarantining the destination after all members return"
                             );
                             Some(2)
                         }
@@ -732,13 +789,17 @@ impl Attempt {
             }
             return (vote, None);
         }
-        if self.phase == Phase::Quarantine {
+        if let Phase::Quarantine { closed } = self.phase {
             if now >= self.deadline {
                 if self.frozen {
                     if let Some(f) = &self.fetch {
                         round.events.push(event(PeerEventKind::TargetRetired, f, 0));
                     }
                     self.frozen = false;
+                }
+                if closed {
+                    self.phase = Phase::Finished;
+                    return (None, None);
                 }
                 return (None, Some(self.close(Disposition::Abort, now)));
             }
@@ -815,6 +876,7 @@ mod verification {
             manifest: [0; 32],
         };
         let mut a = Attempt::new(lookup);
+        a.votes = vec![None; 8];
         a.key = Some(key.clone());
         a.offer = Some(offer.clone());
         a.fetch = Some(PeerFetchView {
@@ -869,7 +931,10 @@ mod verification {
                 }
                 assert!(round.landed.is_empty());
                 if values.contains(&2) {
-                    assert!(release.is_none());
+                    assert_eq!(
+                        release,
+                        Some(Message::Release(key.clone(), offer.id, Disposition::Abort))
+                    );
                     assert!(!a.finished());
                     assert!(a.frozen);
                     assert!(a.take_pending_release(i64::MAX).is_none());
@@ -877,6 +942,17 @@ mod verification {
                         .events
                         .iter()
                         .any(|e| e.kind == PeerEventKind::FetchFrozen));
+                    // Deliver the holder acknowledgement before expiry in one
+                    // permutation, and after expiry in the other.
+                    if reverse {
+                        a.ack(
+                            &key,
+                            offer.id,
+                            Disposition::Abort,
+                            Closure::Closed,
+                            &mut round,
+                        );
+                    }
                     // Before quarantine deadline, stay frozen and emit nothing.
                     round.events.clear();
                     let (v_before, m_before) = a.tick(
@@ -889,7 +965,7 @@ mod verification {
                     assert!(v_before.is_none() && m_before.is_none());
                     assert!(round.events.is_empty());
                     assert!(a.frozen && !a.finished());
-                    // Once quarantine elapses, emit TargetRetired and Release(Abort).
+                    // Retire on the deadline. Retry the close only if unacknowledged.
                     let (v_after, m_after) = a.tick(
                         None,
                         None,
@@ -903,7 +979,11 @@ mod verification {
                     assert_eq!(round.events[0].kind, PeerEventKind::TargetRetired);
                     assert_eq!(
                         m_after,
-                        Some(Message::Release(key.clone(), offer.id, Disposition::Abort))
+                        (!reverse).then(|| Message::Release(
+                            key.clone(),
+                            offer.id,
+                            Disposition::Abort
+                        ))
                     );
                     // Ack closes cleanly without emitting a duplicate FetchDone.
                     round.events.clear();
@@ -1042,9 +1122,10 @@ mod verification {
                 stage: DONE,
                 value: if rank == 0 { 2 } else { 0 },
             };
-            assert!(a
-                .vote(rank, &vote, quarantine_us, 100, &mut round)
-                .is_none());
+            assert_eq!(
+                a.vote(rank, &vote, quarantine_us, 100, &mut round),
+                (rank == 7).then(|| Message::Release(key.clone(), offer.id, Disposition::Abort))
+            );
         }
         assert!(a.frozen && !a.finished());
         // Weight invalidation must never shorten destination quarantine.

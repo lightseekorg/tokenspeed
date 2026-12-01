@@ -3991,6 +3991,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 EngineRequest::Abort(rids) => {
                     for rid in rids {
                         self.outputs.mark_abort(&rid, false);
+                        if let Some(peer) = self.peer.as_mut() {
+                            peer.cancel_request(&rid);
+                        }
                         if let Some(transfer) = self.transfer.as_mut() {
                             transfer.cancel(&rid);
                         }

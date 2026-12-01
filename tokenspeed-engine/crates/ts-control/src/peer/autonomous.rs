@@ -65,6 +65,7 @@ enum Driver {
 
 /// The protocol owner and its control-loop handoff.
 pub struct Peer {
+    reads: Arc<Mutex<super::read::Reads>>,
     driver: Driver,
     versioned: Option<Arc<Mutex<super::coordinated::Control>>>,
     window: Option<super::progress::Progress>,
@@ -117,6 +118,7 @@ impl Peer {
             .as_ref()
             .map(|e| e.holder.lock().device_pin_gate.clone())
             .unwrap_or_default();
+        let reads = protocol.reads.clone();
         let worker_scheduler = scheduler.clone();
         let driver = if background {
             let wake = protocol.endpoint.as_ref().unwrap().driver.clone();
@@ -144,6 +146,7 @@ impl Peer {
             Driver::Rounds(Box::new(protocol))
         };
         Ok(Self {
+            reads,
             versioned: None,
             window: None,
             scheduler,
@@ -227,10 +230,14 @@ impl Peer {
         if control.reader() {
             // The registered driver emits a terminal lookup answer on every path.
             // Keep shard admission deterministic across scheduler replicas.
-            if !self.scheduler.lock().enable_async_device_peer(false) {
-                return Err(PeerError::Configuration(
-                    "a registered reader requires peer exports and device landing",
-                ));
+            let mut scheduler = self.scheduler.lock();
+            if !scheduler.enable_async_device_peer(false) && control.layout.members.len() == 1 {
+                if !scheduler.enable_async_host_peer() {
+                    return Err(PeerError::Configuration(
+                        "a registered reader requires peer exports",
+                    ));
+                }
+                control.async_host = true;
             }
             self.fence = fence;
         }
@@ -250,10 +257,7 @@ impl Peer {
                 "register the versioned peer control before starting progress",
             ))?
             .clone();
-        let reads = match &self.driver {
-            Driver::Rounds(p) => Some(p.reads.clone()),
-            _ => None,
-        };
+        let reads = Some(self.reads.clone());
         self.window = Some(super::progress::Progress::start(
             mesh,
             control,
@@ -293,10 +297,7 @@ impl Peer {
             w.drain(&mut round)?;
         }
         let mut control = self.versioned.as_ref().unwrap().lock();
-        let reads = match &self.driver {
-            Driver::Rounds(p) => Some(p.reads.lock()),
-            Driver::Background(_) => None,
-        };
+        let reads = Some(self.reads.lock());
         control.advance(versioned, scheduler, reads.as_deref(), &mut round)?;
         Ok(round)
     }
@@ -434,6 +435,12 @@ impl Peer {
         match &mut self.driver {
             Driver::Rounds(p) => p.set_metrics(logical, physical),
             Driver::Background(w) => w.send(Command::Metrics(logical, physical)),
+        }
+    }
+    /// Seal a cancelled request's transfer while its lease drains independently.
+    pub fn cancel_request(&mut self, rid: &str) {
+        if let Some(control) = &self.versioned {
+            control.lock().cancel_request(rid);
         }
     }
     /// End measurements for a finished request.

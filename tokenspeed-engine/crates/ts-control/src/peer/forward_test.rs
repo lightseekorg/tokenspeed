@@ -132,7 +132,7 @@ fn layout_at(base: u64, disk: bool) -> Arc<Replica> {
             .encode(rank)
         })
         .collect::<Vec<_>>();
-    Arc::new(Replica::register([7; 32], wire.to_string().as_bytes(), &members).unwrap())
+    Arc::new(Replica::register([7; 32], wire.to_string().as_bytes(), &members, true).unwrap())
 }
 
 #[derive(Debug, Clone, Copy)]

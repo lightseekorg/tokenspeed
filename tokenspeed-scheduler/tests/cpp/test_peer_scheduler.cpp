@@ -1165,6 +1165,32 @@ SchedulerConfig HostLandingConfigFor(const std::string& name, bool hybrid) {
     return cfg;
 }
 
+TEST(VersionedPeerLanding, CancelledHostReservationIsHeldUntilMatchingRetirement) {
+    auto cfg = HostLandingConfigFor("reader", /*hybrid=*/false);
+    cfg.peer_config->versioned_shards = true;
+    Scheduler reader{cfg};
+    const auto free = reader.HostPoolFreeBlocks();
+    reader.SubmitRequests(
+        {RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = MakeAlignedTokens(8, kP)}});
+    Plan(reader);
+    const auto lookups = reader.TakePeerLookups();
+    ASSERT_EQ(lookups.size(), 1u);
+    const auto lease = lookups.front().lease;
+    Send(reader, cache::PeerLookupAnswered{.lease = lease, .num_tokens = 4 * kP});
+    ASSERT_EQ(Plan(reader).peer_fetches.size(), 1u);
+    Send(reader, forward::Abort{.request_id = "r"});
+    Send(reader, cache::PeerFetchDone{.request_id = "r", .lease = lease, .frozen = true});
+    auto other = lease;
+    ++other.id;
+    reader.RetirePeerTarget(other);
+    EXPECT_LT(reader.HostPoolFreeBlocks(), free);
+    EXPECT_EQ(reader.GetPeerStats().frozen_targets, 1u);
+    reader.RetirePeerTarget(lease);
+    reader.RetirePeerTarget(lease);
+    EXPECT_EQ(reader.HostPoolFreeBlocks(), free);
+    EXPECT_EQ(reader.GetPeerStats().frozen_targets, 0u);
+}
+
 class PeerHostLandingTest : public ::testing::TestWithParam<PeerCacheScenario>, protected PeerPair {
 protected:
     PeerHostLandingTest()
