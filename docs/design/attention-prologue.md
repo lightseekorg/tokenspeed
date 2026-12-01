@@ -611,3 +611,10 @@ model integration must explicitly supply `uint8` storage with
 `kv_cache_mxfp8=True` and packed-row read/write operations. The shared recipe
 and capacity planner now handle that configuration; this is not a new
 implicit dtype conversion or a generic packed attention implementation.
+
+Packed MLA/DSA rows carry scale bytes inline, so their cache block span needs
+only the kernel page alignment. The 128-token MXFP8 scale tile applies only
+to MHA-shaped caches with interleaved scale planes, including a draft's planes.
+Built-in latent pool factories reject packed uint8 rows at construction:
+those pools read native channels. An integration must register a packed-aware
+pool factory with the corresponding read/write operations.

@@ -245,7 +245,7 @@ def _qcp_attn_config(spec: DSAConfig) -> AttnConfig:
     )
 
 
-@pytest.mark.parametrize("index_k_format", INDEX_K_FORMATS)
+@pytest.mark.parametrize("index_k_format", ["fp8_scaled", "bf16"])
 @pytest.mark.parametrize("width, row_bytes", [(576, 608), (512, 528), (640, 672)])
 def test_packed_qcp_history_budget_includes_scales_and_padding(
     index_k_format, width, row_bytes
@@ -301,8 +301,8 @@ def _recipe(target: AttnConfig, draft: AttnConfig | None):
     )
 
     return OrdinaryRecipe(
-        family="dsa",
-        server_args=SimpleNamespace(max_total_tokens=None),
+        family="dsa" if target.component(DSAConfig) is not None else "mha",
+        server_args=ServerArgs(model="x"),
         model_config=SimpleNamespace(num_attention_layers=2),
         attn_config=target,
         draft_model_config=None if draft is None else SimpleNamespace(),
@@ -312,6 +312,72 @@ def _recipe(target: AttnConfig, draft: AttnConfig | None):
         decode_input_tokens=1,
         overlap_schedule_depth=0,
     )
+
+
+@pytest.mark.parametrize(
+    "target_layout,draft_layout,grain",
+    [
+        ("native", None, 64),
+        ("packed", None, 64),
+        ("packed", "packed", 64),
+        ("mha_scaled", None, 128),
+        ("packed", "mha_scaled", 128),
+        ("mha_scaled", "packed", 128),
+    ],
+)
+def test_prefix_granularity_matches_the_scale_layout(
+    target_layout, draft_layout, grain
+):
+    from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+
+    def config(layout):
+        spec = _dsa_spec("bf16")
+        if layout == "mha_scaled":
+            spec = MHAConfig(
+                backend_name="fa2",
+                num_attention_heads=8,
+                num_kv_heads=8,
+                head_dim=128,
+                attn_tp_size=1,
+            )
+        native = _attn_config(spec)
+        if layout == "native":
+            return native
+        return replace(
+            native,
+            kv_cache_mxfp8=True,
+            kv_cache_dtype=torch.uint8 if layout == "packed" else torch.float8_e4m3fn,
+        )
+
+    target = config(target_layout)
+    draft = None if draft_layout is None else config(draft_layout)
+    assert _recipe(target, draft).prefix_granularity == grain
+
+
+@pytest.mark.parametrize("family", ["mla", "dsa"])
+@pytest.mark.parametrize("packed", [False, True])
+def test_builtin_latent_pool_requires_packed_aware_factory(family, packed):
+    from tokenspeed.runtime.layers.attention.kv_cache.factory import (
+        create_cache_arena,
+        create_cache_pool,
+    )
+
+    config = _attn_config(_dsa_spec("bf16"))
+    if packed:
+        config = replace(config, kv_cache_dtype=torch.uint8, kv_cache_mxfp8=True)
+    recipe = _recipe(config, None)
+    recipe.cache_budget_bytes = 1 << 20
+    setup = recipe.setup()
+    spec = replace(setup.spec, family=family)
+    arena = create_cache_arena(spec, device="cpu", enable_memory_saver=False)
+    if packed:
+        with pytest.raises(ValueError, match="packed MXFP8-aware pool"):
+            create_cache_pool(spec, config, arena, num_layers=2, rank=0)
+    else:
+        pool = create_cache_pool(spec, config, arena, num_layers=2, rank=0)
+        rows = pool.get_key_buffer(0)
+        assert rows.dtype == torch.bfloat16
+        assert rows.shape[-1] == 576
 
 
 def test_the_recipe_refuses_a_draft_of_another_index_k_format():
