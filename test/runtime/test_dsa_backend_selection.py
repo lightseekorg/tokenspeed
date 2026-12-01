@@ -899,3 +899,58 @@ def test_dcp_decode_records_core_on_the_real_k31_selection(monkeypatch, solution
         block_granularity=128, virtual_block_count=17, shard_count=8
     )
     assert backend._dcp_decode_records_core is (solution != "triton")
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not current_platform().is_amd
+    or current_platform().arch_version != ArchVersion(12, 5),
+    reason="the gfx1250 K3.1 DSA leaves register on AMD gfx1250 GPUs",
+)
+@pytest.mark.parametrize("kvp", [1, 8])
+def test_real_gfx1250_k31_sparse_leaf_selection(monkeypatch, kvp):
+    """KVP1 remains native, while KVP8 uses the native LSE decode core and
+    keeps portable candidate scoring/merge rather than claiming gfx950's
+    records or owned-page paths."""
+    from tokenspeed_kernel.selection import select_kernel
+
+    dsa = backends.dsa
+    backend = object.__new__(dsa.DSABackend)
+    values = dict(
+        _K31_SPARSE_LEAF,
+        data_type=torch.float8_e4m3fn,
+        kvp_group=tuple(range(kvp)),
+        spec_num_tokens=4,
+    )
+    for name, value in values.items():
+        setattr(backend, name, value)
+    monkeypatch.setattr(dsa, "_LOGGED_SPARSE_LEAVES", set())
+    backend.configure_runtime(
+        block_granularity=128,
+        virtual_block_count=17,
+        shard_count=kvp,
+    )
+
+    selected = {
+        label: select_kernel(
+            "attention", mode, signature, traits=traits, solution=solution
+        ).name
+        for label, mode, signature, traits, solution, _ in backend._sparse_leaf_probes()
+    }
+    if kvp == 1:
+        assert selected == {
+            "dsa_prefill(q_len=1, return_lse=False)": (
+                "gluon_dsa_prefill_fp8_dense_gfx1250"
+            ),
+            "dsa_decode(q_len=1, return_lse=False)": "gluon_dsa_decode_gfx1250",
+            "dsa_decode(q_len=4, return_lse=False)": "gluon_dsa_decode_gfx1250",
+        }
+    else:
+        assert selected == {
+            "dsa_prefill(q_len=1, return_lse=True)": "triton_dsa_prefill",
+            "dsa_decode(q_len=1, return_lse=True)": ("gluon_dsa_decode_lse_gfx1250"),
+            "dsa_decode(q_len=4, return_lse=True)": ("gluon_dsa_decode_lse_gfx1250"),
+            "dsa_index_candidates": "triton_dsa_sharded_index_candidates",
+        }
+    assert not backend._owned_decode_topk
+    assert not backend._dcp_decode_records_core

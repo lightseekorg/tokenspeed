@@ -161,6 +161,8 @@ def gluon_mha_decode_gfx1250(
     GQA_BLOCK_H: gl.constexpr,
     GQA_GROUPS_PER_K_HEAD: gl.constexpr,
     CHUNK_SIZE: gl.constexpr,
+    SPLIT_FACTOR: gl.constexpr,
+    WINDOW_LEFT: gl.constexpr,
     DECODE_NUM_WARPS: gl.constexpr,
     PAGES_PER_BATCH: gl.constexpr,
     TDM_CACHE_MODIFIER: gl.constexpr,
@@ -221,11 +223,27 @@ def gluon_mha_decode_gfx1250(
     acc = gl.zeros([BLOCK_M, HEAD_DIM], dtype=gl.float32, layout=cfg.pv_layout)
     sm_scale_dot_rcp_ln2: gl.constexpr = SM_SCALE * 1.4426950408889634
 
-    start_k = split_id * CHUNK_SIZE
-    split_end_k = min(start_k + CHUNK_SIZE, SEQLEN_K)
-    end_k = gl.minimum(split_end_k, gl.load(cache_seqlens_ptr + off_z))
+    cache_len = gl.minimum(gl.load(cache_seqlens_ptr + off_z), SEQLEN_K)
+    if WINDOW_LEFT >= 0:
+        # A window can begin partway through its first page. Partition all
+        # pages touched by the live window, then mask that leading partial page.
+        kv_start = gl.maximum(cache_len - (WINDOW_LEFT + 1), 0)
+        first_page = kv_start // BLOCK_N
+        end_page = gl.cdiv(cache_len, BLOCK_N)
+        pages_per_split = gl.cdiv(end_page - first_page, SPLIT_FACTOR)
+        split_start_page = first_page + split_id * pages_per_split
+        split_end_page = gl.minimum(split_start_page + pages_per_split, end_page)
+        start_k = split_start_page * BLOCK_N
+        end_k = gl.minimum(split_end_page * BLOCK_N, cache_len)
+        loop_end_k = end_k
+    else:
+        kv_start = 0
+        start_k = split_id * CHUNK_SIZE
+        split_end_k = min(start_k + CHUNK_SIZE, SEQLEN_K)
+        end_k = gl.minimum(split_end_k, cache_len)
+        loop_end_k = split_end_k
 
-    for current_k in range(start_k, split_end_k, BLOCK_N):
+    for current_k in range(start_k, loop_end_k, BLOCK_N):
         logical_page = current_k // BLOCK_N
         page_offset = current_k - logical_page * BLOCK_N
         physical_page = gl.load(page_table_ptr + off_z * PAGES_PER_BATCH + logical_page)
@@ -250,9 +268,10 @@ def gluon_mha_decode_gfx1250(
 
         qk = gl.zeros([BLOCK_M, BLOCK_N], dtype=gl.float32, layout=cfg.qk_layout)
         qk = gl.amd.cdna5.wmma(q, k, qk)
-        k_mask = (
-            current_k + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, cfg.qk_layout))
-        )[None, :] < end_k
+        k_positions = current_k + gl.arange(
+            0, BLOCK_N, layout=gl.SliceLayout(0, cfg.qk_layout)
+        )
+        k_mask = ((k_positions >= kv_start) & (k_positions < end_k))[None, :]
         qk = gl.where(k_mask, qk, float("-inf"))
         qk = gl.where(tile_active, qk, 0.0)
 
@@ -1035,6 +1054,8 @@ def _launch_mha_decode(
             gqa_block_h,
             gqa_groups_per_k_head,
             chunk_size,
+            split_factor,
+            config.window_left,
             decode_num_warps,
             pages_per_batch,
             decode_tdm_cache_modifier,
@@ -1060,6 +1081,7 @@ class LaunchConfig(NamedTuple):
     cache_modifier: str
     hot_wait_count: int
     skip_final_wait: bool
+    window_left: int
 
 
 def _compute_split_factor(
@@ -1107,6 +1129,7 @@ def get_config(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     max_seqlen_k: int,
+    window_left: int = -1,
 ) -> LaunchConfig:
     batch_size, num_q_heads, head_dim = q.shape
     page_size = k_cache.shape[1]
@@ -1119,8 +1142,24 @@ def get_config(
     num_head_groups = num_kv_heads * groups_per_kv_head
     base_workgroups = batch_size * num_head_groups
 
-    use_direct = base_workgroups >= 512 and max_seqlen_k >= 4 * block_n
-    if use_direct:
+    is_sliding = window_left >= 0
+    effective_seqlen_k = (
+        min(max_seqlen_k, window_left + 1 + block_n - 1)
+        if is_sliding
+        else max_seqlen_k
+    )
+
+    use_direct = (
+        not is_sliding
+        and base_workgroups >= 512
+        and max_seqlen_k >= 4 * block_n
+    )
+    if is_sliding:
+        decode_stage = "sliding-gqa"
+        split_factor = _compute_split_factor(
+            batch_size, num_head_groups, effective_seqlen_k, block_n
+        )
+    elif use_direct:
         decode_stage = "full-gqa-peeled-direct"
         split_factor = 1
     else:
@@ -1153,6 +1192,7 @@ def get_config(
         cache_modifier=".cs",
         hot_wait_count=5 if use_direct else 4,
         skip_final_wait=use_direct,
+        window_left=window_left,
     )
 
 
@@ -1181,8 +1221,8 @@ def launch_gluon_mha_decode_gfx1250(
     """
     if max_seqlen_q != 1:
         raise ValueError("GFX1250 paged GQA decode requires max_seqlen_q == 1")
-    if window_left != -1:
-        raise ValueError("GFX1250 paged GQA decode does not support sliding windows")
+    if window_left < -1:
+        raise ValueError("window_left must be -1 or nonnegative")
     if logit_cap != 0.0:
         raise ValueError("GFX1250 paged GQA decode does not support logit capping")
     if sinks is not None:
@@ -1257,7 +1297,12 @@ def launch_gluon_mha_decode_gfx1250(
     page_table = page_table[:, :pages_per_sequence].contiguous()
     cache_seqlens = cache_seqlens.contiguous()
 
-    config = get_config(q=q, k_cache=k_cache, max_seqlen_k=max_seqlen_k)
+    config = get_config(
+        q=q,
+        k_cache=k_cache,
+        max_seqlen_k=max_seqlen_k,
+        window_left=window_left,
+    )
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
 

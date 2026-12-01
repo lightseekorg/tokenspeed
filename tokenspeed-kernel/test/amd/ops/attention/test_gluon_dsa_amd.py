@@ -75,6 +75,9 @@ if is_cdna4():
     )
 else:
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa import (  # noqa: E402
+        attention as gfx1250_dsa_backend,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa import (  # noqa: E402
         sparse_mla as dsa_topk_backend,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.attention import (  # noqa: E402
@@ -3193,6 +3196,75 @@ def test_dsa_lse_matches_the_reference(
     assert (out[0] == 0).all()
     ref_lse = _reference_lse(
         q, ref_latent, ref_rope, topk_slots, topk_lens, softmax_scale
+    )
+    torch.testing.assert_close(lse[1:], ref_lse[1:], rtol=0, atol=2e-2)
+
+
+@pytest.mark.skipif(not is_cdna5(), reason="the dense LSE output is gfx1250's")
+@pytest.mark.parametrize("num_kv_splits", [1, 4])
+def test_dsa_decode_gfx1250_k31_kvp_lse_matches_the_reference(
+    monkeypatch: pytest.MonkeyPatch,
+    num_kv_splits: int,
+) -> None:
+    device = "cuda"
+    num_tokens = 4
+    num_heads = 96
+    num_slots = 4096
+    topk = 2048
+    kv_lora_rank = 512
+    qk_rope_head_dim = 64
+    qk_nope_head_dim = 128
+    softmax_scale = 1.0 / math.sqrt(qk_nope_head_dim + qk_rope_head_dim)
+    generator = _generator(device, 1250 + num_kv_splits)
+    monkeypatch.setattr(
+        gfx1250_dsa_backend,
+        "_select_num_kv_splits",
+        lambda **_: num_kv_splits,
+    )
+
+    q = _randn_bf16(
+        (num_tokens, num_heads, kv_lora_rank + qk_rope_head_dim),
+        device=device,
+        generator=generator,
+    ).to(torch.float8_e4m3fn)
+    kv_cache = _randn_bf16(
+        (num_slots, kv_lora_rank + qk_rope_head_dim),
+        device=device,
+        generator=generator,
+    ).to(torch.float8_e4m3fn)
+    topk_lens = torch.tensor([0, 7, 700, topk], device=device, dtype=torch.int32)
+    topk_slots = torch.full((num_tokens, topk), -1, device=device, dtype=torch.int32)
+    for token, count in enumerate(topk_lens.tolist()):
+        topk_slots[token, :count] = torch.randperm(
+            num_slots, device=device, generator=generator
+        )[:count]
+
+    out, lse = gluon_dsa_decode(
+        q=q,
+        kv_cache=kv_cache,
+        sparse_kv_cache=None,
+        topk_slots=topk_slots,
+        topk_lens=topk_lens,
+        max_seqlen_k=num_slots,
+        qk_nope_head_dim=qk_nope_head_dim,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        softmax_scale=softmax_scale,
+        page_size=64,
+        return_lse=True,
+    )
+
+    assert out.shape == (num_tokens, num_heads, kv_lora_rank)
+    assert lse.shape == (num_tokens, num_heads) and lse.dtype == torch.float32
+    assert (out[0] == 0).all()
+    assert torch.isneginf(lse[0]).all()
+    ref_lse = _reference_lse(
+        q,
+        kv_cache[:, :kv_lora_rank],
+        kv_cache[:, kv_lora_rank:],
+        topk_slots,
+        topk_lens,
+        softmax_scale,
     )
     torch.testing.assert_close(lse[1:], ref_lse[1:], rtol=0, atol=2e-2)
 
