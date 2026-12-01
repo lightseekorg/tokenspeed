@@ -380,7 +380,7 @@ class DSABackend(PagedAttentionBackend):
         self.qk_nope_head_dim = spec.qk_nope_head_dim
         self.qk_rope_head_dim = spec.qk_rope_head_dim
         self.v_head_dim = spec.v_head_dim
-        self.kv_cache_dim = dsa_kv_cache_row_elements(config)
+        self.kv_row_elements = dsa_kv_cache_row_elements(config)
         self.scaling = spec.scaling
         self.data_type = config.kv_cache_dtype
         self.q_data_type = config.dtype
@@ -970,15 +970,15 @@ class DSABackend(PagedAttentionBackend):
         if self._history_prefill:
             # A layer's top-k consumes its gathered index-K rows before the
             # layer gathers its latent rows, on the same stream.
-            kv_bytes = rows * self.kv_cache_dim * self.data_type.itemsize
+            kv_bytes = rows * self.kv_row_elements * self.data_type.itemsize
             buffer = torch.empty(
                 max(kv_bytes, rows * row_bytes), dtype=torch.uint8, device=self.device
             )
-            kv = buffer[:kv_bytes].view(self.data_type).view(rows, self.kv_cache_dim)
+            kv = buffer[:kv_bytes].view(self.data_type).view(rows, self.kv_row_elements)
             index_k = buffer[: rows * row_bytes].view(rows, row_bytes)
         else:
             kv = torch.empty(
-                (rows, self.kv_cache_dim), dtype=self.data_type, device=self.device
+                (rows, self.kv_row_elements), dtype=self.data_type, device=self.device
             )
             index_k = torch.empty(
                 (rows, row_bytes), dtype=torch.uint8, device=self.device
@@ -1000,7 +1000,7 @@ class DSABackend(PagedAttentionBackend):
         """
         row_bytes = index_k_row_bytes(self.index_head_dim, self.index_k_format)
         if (
-            workspace.kv.shape[1] != self.kv_cache_dim
+            workspace.kv.shape[1] != self.kv_row_elements
             or workspace.kv.dtype != self.data_type
             or workspace.index_k_format != self.index_k_format
             or workspace.index_k.shape[1] != row_bytes
@@ -1010,7 +1010,7 @@ class DSABackend(PagedAttentionBackend):
                 "history gather workspace geometry mismatch: "
                 f"kv {tuple(workspace.kv.shape)} {workspace.kv.dtype}, index_k "
                 f"{tuple(workspace.index_k.shape)} {workspace.index_k_format}, "
-                f"rows {workspace.rows}; this leaf gathers [{self.kv_cache_dim}] "
+                f"rows {workspace.rows}; this leaf gathers [{self.kv_row_elements}] "
                 f"{self.data_type} latent, {row_bytes}-byte {self.index_k_format} "
                 f"index-K rows in pages of {self.kernel_page_size}"
             )
@@ -1826,7 +1826,7 @@ class DSABackend(PagedAttentionBackend):
         instead, avoiding a full history copy. The tradeoff is mapping
         ``[local_query_rows, topk]`` indices for the selected rows.
 
-        Returns ``(kv, rows)``: a ``[pages * kernel_page_size, kv_cache_dim]``
+        Returns ``(kv, rows)``: a ``[pages * kernel_page_size, kv_row_elements]``
         view of the gather workspace (valid until the next gather into it) --
         a whole number of kernel pages, so every ``dsa_prefill`` solution's
         view of a flat ``[slots, dim]`` cache holds, paged or not; the padding

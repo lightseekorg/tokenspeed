@@ -135,14 +135,7 @@ def dsa_kv_cache_row_elements(config: AttnConfig) -> int:
     spec = config.component(DSAConfig)
     if spec is None:
         raise ValueError("latent row geometry requires a DSA component")
-    width = spec.kv_cache_dim
-    if config.kv_cache_dtype is torch.uint8 and config.kv_cache_mxfp8:
-        if width <= 0 or width % 32:
-            raise ValueError(
-                "packed MXFP8 latent width must be a positive multiple of 32"
-            )
-        return ((width + width // 32 + 15) // 16) * 16
-    return width
+    return spec.cache_row_elements(config)
 
 
 def dsa_history_gather_workspace_bytes(

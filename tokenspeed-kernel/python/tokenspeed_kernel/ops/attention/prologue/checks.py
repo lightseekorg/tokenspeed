@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     PackedMXFP8Rows,
     RelativeHeadNorm,
     Rotary,
+    packed_mxfp8_row_bytes,
 )
 
 
@@ -635,11 +636,9 @@ def _check_latent_cache(
     if cache.format is KVCacheFormat.MXFP8_PACKED:
         width = kv_lora_rank + rope_dim
         rows = cache.kv_cache.rows
-        record_bytes = ((width + width // 32 + 15) // 16) * 16
+        record_bytes = packed_mxfp8_row_bytes(width)
         if (
-            width <= 0
-            or width % 32
-            or rows.dtype != torch.uint8
+            rows.dtype != torch.uint8
             or rows.dim() != 3
             or rows.shape[1:] != (1, record_bytes)
             or rows.stride(-1) != 1

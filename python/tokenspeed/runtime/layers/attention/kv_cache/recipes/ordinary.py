@@ -383,12 +383,12 @@ def _mla_layer_fields(config, rows: int, layer_id: int, occurrence: int):
     if rows <= 0:
         raise ValueError("MLA full-attention geometry must be positive")
     if config.kv_cache_quant_method != "per_token_head":
-        latent_width = spec.kv_lora_rank + spec.qk_rope_head_dim
+        row_elements = spec.cache_row_elements(config)
         return (
             CacheFieldSpec(
                 f"layer.{layer_id}.latent_kv",
                 f"slot.{occurrence}",
-                (rows, 1, latent_width),
+                (rows, 1, row_elements),
                 scatter_stored_dtype_name(config.kv_cache_dtype),
             ),
         )

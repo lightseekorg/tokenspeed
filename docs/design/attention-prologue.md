@@ -600,3 +600,14 @@ scale bytes and 16-byte alignment padding. Workspace sizing and receive
 views use that stored width, not the logical latent channel count. For 576
 channels this is 608 bytes. Query/attention geometry continues to use logical
 channels, and the existing QCP/KVP and prefill-role constraints still apply.
+
+`packed_mxfp8_row_bytes` in the kernel prologue package owns this record
+layout. Store validation, MLA/DSA cell budgeting, ordinary cache fields and
+QCP history workspaces share it. Runtime backends call the physical width
+`kv_row_elements`; logical attention geometry keeps `kv_cache_dim`.
+
+The generic MLA/DSA CLI builder does not select packed MXFP8. An enabling
+model integration must explicitly supply `uint8` storage with
+`kv_cache_mxfp8=True` and packed-row read/write operations. The shared recipe
+and capacity planner now handle that configuration; this is not a new
+implicit dtype conversion or a generic packed attention implementation.

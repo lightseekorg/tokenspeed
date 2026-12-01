@@ -44,6 +44,7 @@ from tokenspeed.runtime.layers.attention.configs.dsa import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.dsa import DSATokenToKVPool
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
+    _config_layer_fields,
     index_k_field,
 )
 from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -253,13 +254,24 @@ def test_packed_qcp_history_budget_includes_scales_and_padding(
         dsa_history_gather_workspace_bytes,
     )
 
-    spec = replace(_dsa_spec(index_k_format), kv_cache_dim=width)
+    spec = replace(
+        _dsa_spec(index_k_format), kv_cache_dim=width, kv_lora_rank=width - 64
+    )
     config = replace(
         _qcp_attn_config(spec), kv_cache_dtype=torch.uint8, kv_cache_mxfp8=True
     )
-    assert dsa_history_gather_workspace_bytes(config, max_model_len=257) == 320 * (
-        row_bytes + index_k_row_bytes(HEAD_DIM, index_k_format)
+    cell_bytes = row_bytes + index_k_row_bytes(HEAD_DIM, index_k_format)
+    assert spec.cache_cell_size(config) == cell_bytes
+    assert (
+        dsa_history_gather_workspace_bytes(config, max_model_len=257)
+        == 320 * cell_bytes
     )
+    fields = _config_layer_fields(
+        config, prefix_granularity=PREFIX, layer_id=0, local_layer_id=0, occurrence=0
+    )
+    assert fields[0].shape == (PREFIX, 1, row_bytes)
+    assert fields[0].dtype == "uint8"
+    assert sum(field.payload_bytes for field in fields) == PREFIX * cell_bytes
 
 
 @pytest.mark.parametrize(
