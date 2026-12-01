@@ -56,7 +56,7 @@ use ts_control::{
         Peer, PeerListener, PeerProgress, PeerSettings, PeerTransfers,
     },
 };
-use ts_pd::LandedRequest;
+use ts_pd::LandedItems;
 use ts_scheduler::{
     CacheEvent, ExecutionPlan, ForwardEvent, ForwardEventKind, PeerEventKind, PeerEventView,
     PeerLeaseView, RequestSpec, Scheduler,
@@ -439,7 +439,10 @@ impl DataPlane for HookedDevice {
     fn attach_grammars(&mut self, _: &[(String, u64, Vec<i32>)]) -> Result<(), DataPlaneError> {
         Ok(())
     }
-    fn epd_publish(&mut self, _: &[LandedRequest]) -> Result<(), DataPlaneError> {
+    fn epd_publish(&mut self, _: &[LandedItems]) -> Result<(), DataPlaneError> {
+        Ok(())
+    }
+    fn epd_rebuild(&mut self, _: &[(String, Vec<usize>)]) -> Result<(), DataPlaneError> {
         Ok(())
     }
     fn epd_released(&mut self) -> Result<Vec<usize>, DataPlaneError> {

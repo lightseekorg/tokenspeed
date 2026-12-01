@@ -2229,6 +2229,10 @@ def build_device_side(
             l2_tier=server_args.enable_kvstore,
             host_ratio=server_args.kvstore_ratio,
             host_size_gb=server_args.kvstore_size,
+            host_register_chunk_bytes=int(
+                server_args.kvstore_host_register_chunk_size * 1024**3
+            ),
+            host_register_serialize=server_args.kvstore_host_register_serialize,
             host_headroom_bytes=server_args.kvstore_host_headroom_gib * 1024**3,
             snapshot_pool=snapshot_pool,
             slot_state_exporters=executor.slot_state_exporters(),

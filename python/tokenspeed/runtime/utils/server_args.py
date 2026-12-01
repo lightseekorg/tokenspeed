@@ -698,6 +698,8 @@ class ServerArgs:
     enable_kvstore: bool = False
     kvstore_ratio: float = 2.0
     kvstore_size: int = 0
+    kvstore_host_register_chunk_size: float = 0.0
+    kvstore_host_register_serialize: bool = False
     kvstore_host_headroom_gib: int = 10
     kvstore_release_checkpoint_cache: bool = False
     kvstore_io_backend: str = "kernel"
@@ -1040,6 +1042,8 @@ class ServerArgs:
     disaggregation_mode: str = "null"
     # Prefill role only; None resolves to "early" there (resolve_disaggregation).
     disaggregation_decode_allocation_policy: str | None = None
+    # None keeps waiting for a remote-write fence after cancellation.
+    disaggregation_retirement_timeout: float | None = None
     disaggregation_bootstrap_port: int = 8998
     disaggregation_transfer_backend: str = "mooncake"
     disaggregation_ib_device: str | None = None
@@ -2838,6 +2842,16 @@ class ServerArgs:
             )
 
     def resolve_disaggregation(self):
+        timeout = self.disaggregation_retirement_timeout
+        if timeout is not None:
+            if not 0 < timeout < float("inf"):
+                raise ValueError(
+                    "--disaggregation-retirement-timeout must be finite and positive"
+                )
+            if self.disaggregation_mode != "decode":
+                raise ValueError(
+                    "--disaggregation-retirement-timeout requires --disaggregation-mode decode"
+                )
         # Pipeline parallelism is a prefill-node-only capability: the chunk
         # pipeline needs the P role's structural guarantees (no decode token
         # feedback, no overlap schedule).
@@ -3129,6 +3143,30 @@ class ServerArgs:
         DiskTierTuning.from_json(self.disk_tier_config)
 
     def validate_cache_options(self):
+        import math
+        import mmap
+
+        chunk_gib = self.kvstore_host_register_chunk_size
+        if not math.isfinite(chunk_gib) or chunk_gib < 0:
+            raise ValueError(
+                "--kvstore-host-register-chunk-size must be finite and nonnegative"
+            )
+        if chunk_gib > 0:
+            chunk_bytes = chunk_gib * 1024**3
+            if not self.enable_kvstore:
+                raise ValueError("--kvstore-host-register-chunk-size requires KVStore")
+            if (
+                not math.isfinite(chunk_bytes)
+                or chunk_bytes != int(chunk_bytes)
+                or int(chunk_bytes) % mmap.PAGESIZE
+            ):
+                raise ValueError(
+                    "--kvstore-host-register-chunk-size must specify whole OS pages"
+                )
+        elif self.kvstore_host_register_serialize:
+            raise ValueError(
+                "--kvstore-host-register-serialize requires a positive chunk size"
+            )
         self.validate_peer_prefix_options()
         self.validate_disk_tier_options()
         if self.kvstore_storage_backend is not None and self.pipeline_parallel_size > 1:
@@ -4374,6 +4412,18 @@ class ServerArgs:
             help="The ratio of Host L2 LCM block count to Device LCM block count. "
             "Host blocks use compact payload packing, so this is not a ratio of allocated bytes. "
             "Capped, with a warning, to what fits in this rank's share of the Host memory its node has available.",
+        )
+        parser.add_argument(
+            "--kvstore-host-register-chunk-size",
+            type=float,
+            default=ServerArgs.kvstore_host_register_chunk_size,
+            help="NVIDIA L2 registration chunk size in GiB. Positive values register a "
+            "continuous mapping in sequential chunks; 0 keeps the PyTorch allocator.",
+        )
+        parser.add_argument(
+            "--kvstore-host-register-serialize",
+            action="store_true",
+            help="Serialize chunked L2 registration across this node's worker processes.",
         )
         parser.add_argument(
             "--kvstore-size",
@@ -6430,6 +6480,14 @@ class ServerArgs:
             default="null",
             choices=["null", "prefill", "decode", "encode"],
             help='Used for PD/EPD disaggregation. "prefill" for prefill-only server, "decode" for decode-only server, and "encode" for a vision-tower-only server that ships image embeddings to a prefill server. If not specified, it is not disaggregated',
+        )
+        parser.add_argument(
+            "--disaggregation-retirement-timeout",
+            type=float,
+            default=ServerArgs.disaggregation_retirement_timeout,
+            help="Decode only: seconds to wait for a failed receive's remote-write "
+            "fence before failing the engine. Does not release unfenced KV pages. "
+            "Requires an external restart supervisor. Omitted: keep waiting.",
         )
         parser.add_argument(
             "--disaggregation-decode-allocation-policy",

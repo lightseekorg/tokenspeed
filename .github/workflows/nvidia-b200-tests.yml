@@ -52,6 +52,12 @@ on:
         default: repository
         type: choice
         options: [repository, b200, gb200]
+      ut_2gpu_backend:
+        description: "2-GPU unit tests: repository setting, B200, or packs of up to two on GB200"
+        required: true
+        default: repository
+        type: choice
+        options: [repository, b200, gb200]
 
 permissions:
   contents: read
@@ -150,6 +156,7 @@ jobs:
           TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: h100,b300,${{ vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS }}
           # Fork code retains the existing ARC route; it cannot reach Slurm.
           UT_1GPU_BACKEND: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'workflow_dispatch' && inputs.ut_1gpu_backend != 'repository' && inputs.ut_1gpu_backend || vars.TOKENSPEED_CI_1GPU_UT_BACKEND || 'b200') || 'b200' }}
+          UT_2GPU_BACKEND: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'workflow_dispatch' && inputs.ut_2gpu_backend != 'repository' && inputs.ut_2gpu_backend || vars.TOKENSPEED_CI_2GPU_UT_BACKEND || 'b200') || 'b200' }}
         run: |
           set -euo pipefail
           for stage in \
@@ -166,8 +173,9 @@ jobs:
               --workflow-stage "$workflow_stage")
             if [ "$output" = unit ]; then
               printf '%s' "$matrix" | python3 test/ci_system/ut_gpu_routing.py \
-                --backend "$UT_1GPU_BACKEND" \
-                --b200-runner "${TOKENSPEED_B200_RUNNER_LABEL}-1gpu" >> "$GITHUB_OUTPUT"
+                --backend-1gpu "$UT_1GPU_BACKEND" \
+                --backend-2gpu "$UT_2GPU_BACKEND" \
+                --b200-runner-label "$TOKENSPEED_B200_RUNNER_LABEL" >> "$GITHUB_OUTPUT"
             else
               echo "${output}_matrix=${matrix}" >> "$GITHUB_OUTPUT"
               printf '%s' "$matrix" | python3 -c "import json, sys; print('${output}_has_tasks=' + ('true' if json.load(sys.stdin).get('include') else 'false'))" >> "$GITHUB_OUTPUT"
