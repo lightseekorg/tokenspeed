@@ -32,6 +32,7 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 def _reference_w8a16(x, codes, scales, out):
     # A real reference provider: this tests dispatch without optional libraries.
     assert x.is_contiguous()
+    assert all(tensor.data_ptr() % 16 == 0 for tensor in (x, codes, scales, out))
     assert x.shape[0] > 0
     weight = (
         codes.float() * scales.repeat_interleave(128, 0).repeat_interleave(128, 1)
@@ -43,8 +44,9 @@ def _reference_w8a16(x, codes, scales, out):
 @pytest.mark.usefixtures("fresh_registry")
 @pytest.mark.parametrize("batch_invariant", [False, True])
 @pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.parametrize("offset_input", [None, "x", "codes", "scales", "all"])
 def test_registered_w8a16_projection(
-    batch_invariant, with_bias, h100_platform, monkeypatch
+    batch_invariant, with_bias, offset_input, h100_platform, monkeypatch
 ):
     # Only selection needs device metadata; the reference leaf runs on CPU.
     # Restore any previous singleton after the test, without detecting a GPU.
@@ -56,6 +58,11 @@ def test_registered_w8a16_projection(
             mode="w8a16_fp8_block_mm",
             solution="reference",
             features=frozenset({"batch_invariant"}),
+            traits={
+                "operands_aligned_16": frozenset({True}),
+                "scales_aligned_16": frozenset({True}),
+                "out_aligned_16": frozenset({True}),
+            },
             format_signatures=frozenset(
                 {
                     format_signature(
@@ -77,6 +84,22 @@ def test_registered_w8a16_projection(
     x = (torch.arange(3 * 512).reshape(3, 512) % 5).bfloat16()[:, ::2]
     codes = (torch.arange(256 * 256).reshape(256, 256) % 7 - 3).to(torch.float8_e4m3fn)
     scales = torch.tensor([[0.25, 0.125], [0.5, 0.25]])
+
+    # A contiguous view can still have an unaligned pointer. Exercise each
+    # operand independently so one copied input cannot mask another's offset.
+    def offset_view(tensor):
+        storage = tensor.new_empty(tensor.numel() + 1)
+        view = storage[1:].view(tensor.shape)
+        view.copy_(tensor)
+        assert view.is_contiguous() and view.data_ptr() % 16 != 0
+        return view
+
+    if offset_input in ("x", "all"):
+        x = offset_view(x)
+    if offset_input in ("codes", "all"):
+        codes = offset_view(codes)
+    if offset_input in ("scales", "all"):
+        scales = offset_view(scales)
     bias = torch.arange(256).bfloat16() / 8 if with_bias else None
     for version in range(2):
         codes.copy_((codes.float() + version).to(codes.dtype))

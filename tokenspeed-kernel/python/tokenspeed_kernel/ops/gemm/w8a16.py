@@ -62,7 +62,13 @@ def plan_w8a16_fp8_block_mm(
             "w8a16_fp8_block_mm",
             _signature(),
             features=frozenset({"batch_invariant"}) if batch_invariant else frozenset(),
-            static_traits={"n": output_size, "k": input_size},
+            static_traits={
+                "n": output_size,
+                "k": input_size,
+                "operands_aligned_16": True,
+                "scales_aligned_16": True,
+                "out_aligned_16": True,
+            },
             variable_traits=frozenset({"m"}),
             declared_traits=frozenset(),
             solution=None,
@@ -81,6 +87,13 @@ def plan_w8a16_fp8_block_mm(
         )
 
 
+def _aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
+    # contiguous() alone preserves a contiguous view's unaligned storage offset.
+    if tensor.data_ptr() % 16:
+        return tensor.clone(memory_format=torch.contiguous_format)
+    return tensor.contiguous()
+
+
 def w8a16_fp8_block_mm(
     x: torch.Tensor,
     codes: torch.Tensor,
@@ -92,7 +105,9 @@ def w8a16_fp8_block_mm(
     """Compute x @ BF16(FP32(codes) * block_scale).T using a fixed GEMM plan.
 
     The weight codes and FP32 scales remain canonical and are read every call,
-    including after a weight update. Fused leaves must not requantize x or
+    including after a weight update. The wrapper normalizes the leaf's inputs
+    to contiguous, 16-byte-aligned tensors without retaining copied weights.
+    Fused leaves must not requantize x or
     materialize a full BF16 weight matrix. A leaf is called positionally as
     ``leaf(x_contiguous, codes, scales, out)`` and writes ``out`` in place;
     its return value is ignored. It is never called for M == 0. Bias is added
@@ -137,18 +152,29 @@ def w8a16_fp8_block_mm(
         )
     if plan.mode == "mm":
         return mm(x, dequantize_fp8_block(codes, scales), bias=bias, plan=plan)
+    x = _aligned_contiguous(x)
+    codes = _aligned_contiguous(codes)
+    scales = _aligned_contiguous(scales)
+    output = x.new_empty((x.shape[0], codes.shape[0]))
     plan.validate(
         "gemm",
         "w8a16_fp8_block_mm",
         _signature(),
-        {"m": x.shape[0], "n": codes.shape[0], "k": codes.shape[1]},
+        {
+            "m": x.shape[0],
+            "n": codes.shape[0],
+            "k": codes.shape[1],
+            "operands_aligned_16": x.data_ptr() % 16 == 0
+            and codes.data_ptr() % 16 == 0,
+            "scales_aligned_16": scales.data_ptr() % 16 == 0,
+            "out_aligned_16": output.data_ptr() % 16 == 0,
+        },
         None,
         None,
         None,
     )
-    output = x.new_empty((x.shape[0], codes.shape[0]))
     if x.shape[0]:
-        plan.kernel(x.contiguous(), codes, scales, output)
+        plan.kernel(x, codes, scales, output)
     if bias is not None:
         output.add_(bias)
     return output
