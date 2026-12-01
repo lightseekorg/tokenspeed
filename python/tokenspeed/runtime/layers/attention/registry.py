@@ -441,6 +441,11 @@ def _resolve_attn_side(
     )
 
 
+def resolve_model_linear_attention(model_config: ModelConfig) -> str | None:
+    """Resolve the linear-attention backend name from a profile or architecture."""
+    return _resolve_attn_side(model_config, requested_backend=None).linear_attention
+
+
 def _check_pd_support(
     server_args: ServerArgs,
     target: _AttnSideProfile,

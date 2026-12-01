@@ -25,10 +25,10 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.gdn import GdnPrefillStatePages
 
 
-# Pool block counts change with the pool size and the index vectors are often
-# offset slices of larger buffers, so neither may key a new specialization.
+# Pool sizes and the output index row stride vary at runtime. The input
+# index vectors can be offset slices with different pointer alignment.
 @triton.jit(
-    do_not_specialize=["conv_num_blocks", "ssm_num_blocks"],
+    do_not_specialize=["conv_num_blocks", "ssm_num_blocks", "state_index_row_stride"],
     do_not_specialize_on_alignment=["state_in", "state_out"],
 )
 def _prepare_prefill_state_inputs_kernel(
@@ -39,6 +39,7 @@ def _prepare_prefill_state_inputs_kernel(
     recurrent,
     has_initial_state,
     state_indices,
+    state_index_row_stride,
     conv_num_blocks,
     ssm_num_blocks,
     conv_width: tl.constexpr,
@@ -73,7 +74,7 @@ def _prepare_prefill_state_inputs_kernel(
             valid_ssm_dst = (destination > 0) & (destination < ssm_num_blocks)
             tl.store(state_indices + row, tl.where(valid_ssm_src, source, -1))
             tl.store(
-                state_indices + row + tl.num_programs(0),
+                state_indices + row + state_index_row_stride,
                 tl.where(valid_ssm_dst, destination, -1),
             )
     tile_start = tile * BLOCK
@@ -164,13 +165,14 @@ def prepare_prefill_state_inputs(
 
     Returns:
         Contiguous [requests, heads, key, value] recurrent inputs or indexed
-        state pages, and bool [requests] history flags. Invalid indices in
-        the indexed layout are mapped to ``-1``. Recurrent rows without
-        history are exactly zero; conv
-        windows of rows without a copy are unchanged. The recurrent cache, the
-        null block of each cache, and memory outside both caches are untouched.
-        CUDA, ROCm, and Ascend support arbitrary cache strides without index
-        casts or scratch gathers; CPU retains the PyTorch reference.
+        state pages, and bool [requests] history flags. Indexed state uses
+        contiguous int32 or int64 read and write vectors. The fused device
+        path uses the promoted dtype of the input block vectors for both.
+        Invalid block ids map to ``-1``. Gathered recurrent rows without
+        history are exactly zero. Conv windows of rows without a copy are
+        unchanged. The recurrent cache, both null blocks, and memory outside
+        the caches are untouched. CUDA, ROCm, and Ascend handle strided cache
+        views in the fused kernel. CPU uses the PyTorch reference.
     """
     if conv_states.ndim != 3 or ssm_states.ndim != 4:
         raise ValueError("prefill caches must be 3D conv and 4D recurrent tensors")
@@ -249,6 +251,7 @@ def prepare_prefill_state_inputs(
             recurrent,
             has_initial_state,
             state_indices,
+            state_indices.stride(0) if state_indices is not None else 0,
             conv_states.shape[0],
             ssm_states.shape[0],
             conv_width,

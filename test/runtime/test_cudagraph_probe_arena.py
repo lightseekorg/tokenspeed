@@ -357,7 +357,6 @@ def test_the_boot_floor_reads_both_knobs(
         max_total_tokens=None,
         prefill_graph_capture_batch_sizes=capture_batch_sizes,
         max_num_seqs=max_num_seqs,
-        attention_backend=None,
         speculative_algorithm=algorithm,
     )
     floor = device.probe_arena_floor(

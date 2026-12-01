@@ -128,6 +128,8 @@ class GdnChunkPrefillResult:
 class GdnPrefillStatePages:
     """Recurrent-state pages read and written by a GDN prefill scan.
 
+    The index tensors are contiguous int32 or int64 vectors on the pool
+    device with one entry per sequence.
     Repeated adjacent offsets denote an empty slot. With read and write
     indices of ``-1``, the slot has no scan work and touches no state.
 

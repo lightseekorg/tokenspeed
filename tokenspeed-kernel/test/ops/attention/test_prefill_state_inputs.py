@@ -226,12 +226,15 @@ def test_out_of_range_ids_leave_guard_pages(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @pytest.mark.parametrize("indexed", [False, True])
 def test_no_recompile_across_pool_sizes_and_index_offsets(indexed):
-    def launch(num_blocks, offset, index_dtype, rows):
+    def launch(num_blocks, offset, index_dtype_pair, rows):
+        source_dtype, destination_dtype = index_dtype_pair
         conv = torch.randn(num_blocks, 8, 4, dtype=torch.bfloat16, device="cuda")
         state = torch.randn(num_blocks, 2, 7, 9, dtype=torch.bfloat16, device="cuda")
         # Offset slices of larger index buffers, as the runtime hands them over.
-        src = torch.zeros(8, dtype=index_dtype, device="cuda")[offset : offset + 4]
-        dst = torch.zeros(8, dtype=index_dtype, device="cuda")[offset : offset + 4]
+        src = torch.zeros(8, dtype=source_dtype, device="cuda")[offset : offset + 4]
+        dst = torch.zeros(8, dtype=destination_dtype, device="cuda")[
+            offset : offset + 4
+        ]
         src.copy_(torch.tensor([2, 0, num_blocks - 1, num_blocks]))
         dst.copy_(torch.tensor([3, 1, -1, num_blocks + 1]))
         src, dst = src[:rows], dst[:rows]
@@ -243,6 +246,12 @@ def test_no_recompile_across_pool_sizes_and_index_offsets(indexed):
             conv, state, src, dst, dtype=None if indexed else torch.bfloat16
         )
         if indexed:
+            expected_dtype = torch.promote_types(source_dtype, destination_dtype)
+            assert (
+                actual.read_indices.dtype
+                == actual.write_indices.dtype
+                == expected_dtype
+            )
             assert torch.equal(
                 actual.read_indices, torch.where(expected_history, src, -1)
             )
@@ -255,11 +264,15 @@ def test_no_recompile_across_pool_sizes_and_index_offsets(indexed):
         assert torch.equal(history, expected_history)
         _assert_bitwise(conv, expected_conv)
 
-    index_dtypes = (torch.int32, torch.int64)
+    index_dtype_pairs = (
+        (torch.int32, torch.int32),
+        (torch.int64, torch.int64),
+        (torch.int32, torch.int64),
+    )
 
     def warm():
-        for index_dtype in index_dtypes:
-            launch(8, 0, index_dtype, 4)
+        for index_dtype_pair in index_dtype_pairs:
+            launch(8, 0, index_dtype_pair, 4)
         torch.cuda.synchronize()
 
     assert_warmup_covers(
@@ -267,10 +280,10 @@ def test_no_recompile_across_pool_sizes_and_index_offsets(indexed):
         warm,
         lambda case: launch(*case),
         [
-            (num_blocks, offset, index_dtype, offset if indexed else 4)
+            (num_blocks, offset, index_dtype_pair, offset if indexed else 4)
             for num_blocks in (16, 17, 32, 65)
             for offset in (1, 2, 3)
-            for index_dtype in index_dtypes
+            for index_dtype_pair in index_dtype_pairs
         ],
     )
 

@@ -283,9 +283,9 @@ def _refresh_checkpoint_slots(
     ``length // interval`` states per sequence, none for an unused request
     slot. A live checkpoint takes the scan row of its offset. The slots past
     the live ones keep an in-range token index (the bucket end) and block
-    ``-1``, which the masked writers skip. Captured
-    token, block and scan tensors keep their addresses; one pinned upload
-    carries the scan counts and rows.
+    ``-1``, which the masked writers skip. Captured token, block and scan
+    tensors keep their addresses. One pinned upload carries the scan counts
+    and rows.
 
     Args:
         target: Capacity metadata holding slots from ``_checkpoint_slots``.

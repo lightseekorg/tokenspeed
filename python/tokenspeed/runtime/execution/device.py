@@ -1664,8 +1664,9 @@ def probe_arena_floor(
     """Parent blocks a probe arena needs for the widest row the boot fabricates.
 
     The resolved prefill-graph ceiling and the request capacities determine
-    how many rows a prefill fabricates. GDN may use the scheduler's request
-    limit once the backend binds its state pool, so budget for that candidate.
+    how many rows a prefill fabricates. Budget for the widest indexed GDN
+    capture because the selected scan's indexing support is resolved when
+    the backend binds its state pool.
     A narrowing model's decoder ladder (``decoder_rows_per_request`` is its
     ``max_decoder_rows_per_request``, None for other models) fabricates one
     request per that many rows of a bucket no wider than the token ladder's,
@@ -1683,17 +1684,18 @@ def probe_arena_floor(
         PREFILL_DEFAULT_CAPTURE_REQUESTS,
         prefill_token_bucket_ceiling,
     )
-    from tokenspeed.runtime.layers.attention.registry import _resolve_attn_side
+    from tokenspeed.runtime.layers.attention.registry import (
+        resolve_model_linear_attention,
+    )
     from tokenspeed.runtime.utils.server_args import EXTEND_GRAPH_SPEC_ALGORITHMS
 
     prefill_graph_tokens = _resolve_prefill_graph_max_tokens(server_args)
     tokens = max(max_forward_tokens, prefill_graph_tokens)
     capture_batch_sizes = server_args.prefill_graph_capture_batch_sizes
     if capture_batch_sizes is None:
-        target = _resolve_attn_side(model_config, server_args.attention_backend)
         default_requests = PREFILL_DEFAULT_CAPTURE_REQUESTS
         if (
-            target.linear_attention == "gdn"
+            resolve_model_linear_attention(model_config) == "gdn"
             and prefill_graph_tokens > 0
             and not server_args.disable_prefill_graph
             and decoder_rows_per_request is None

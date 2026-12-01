@@ -32,8 +32,9 @@ from tokenspeed_kernel.ops.attention.gdn import (
 
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("write_checkpoints", [False, True])
-def test_prefill_state_pages_replay(state_dtype, write_checkpoints):
+def test_prefill_state_pages_replay(state_dtype, index_dtype, write_checkpoints):
     heads, value_heads, dim = 2, 6, 128
     if not gdn_chunk_prefill_supports_state_pages(
         torch.bfloat16,
@@ -63,14 +64,14 @@ def test_prefill_state_pages_replay(state_dtype, write_checkpoints):
     pool[0].fill_(float("nan"))
     initial = pool.clone()
 
-    def device_indices(values):
-        return torch.tensor(values, dtype=torch.int32, device="cuda")
+    def device_indices(values, dtype):
+        return torch.tensor(values, dtype=dtype, device="cuda")
 
-    offsets = device_indices([0, tokens, tokens, tokens, tokens])
-    reads = device_indices([-1, -1, -1, -1])
-    writes = device_indices([3, -1, -1, -1])
+    offsets = device_indices([0, tokens, tokens, tokens, tokens], torch.int32)
+    reads = device_indices([-1, -1, -1, -1], index_dtype)
+    writes = device_indices([3, -1, -1, -1], index_dtype)
     checkpoint_offsets = device_indices(
-        [0, tokens // interval] + [tokens // interval] * 3
+        [0, tokens // interval] + [tokens // interval] * 3, torch.int32
     )
     checkpoint_states = pool.new_empty((tokens // interval, value_heads, dim, dim))
     checkpoints = (
@@ -105,11 +106,17 @@ def test_prefill_state_pages_replay(state_dtype, write_checkpoints):
         ((2048, 0, 0, 0), (-1, -1, -1, -1), (3, -1, -1, -1)),
         ((1590, 257, 200, 1), (2, 2, 6, -1), (3, 4, 6, -1)),
     ):
-        offsets.copy_(device_indices(list(accumulate(lengths, initial=0))))
-        reads.copy_(device_indices(read_pages))
-        writes.copy_(device_indices(write_pages))
+        offsets.copy_(
+            device_indices(list(accumulate(lengths, initial=0)), offsets.dtype)
+        )
+        reads.copy_(device_indices(read_pages, reads.dtype))
+        writes.copy_(device_indices(write_pages, writes.dtype))
         counts = [length // interval for length in lengths]
-        checkpoint_offsets.copy_(device_indices(list(accumulate(counts, initial=0))))
+        checkpoint_offsets.copy_(
+            device_indices(
+                list(accumulate(counts, initial=0)), checkpoint_offsets.dtype
+            )
+        )
 
         dense = initial.new_zeros((len(lengths), value_heads, dim, dim)).float()
         for row, page in enumerate(read_pages):
