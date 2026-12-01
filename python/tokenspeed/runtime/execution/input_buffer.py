@@ -31,7 +31,10 @@ from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_
 
 from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_prep
 from tokenspeed.runtime.execution.forward_batch_info import compute_position_triton
-from tokenspeed.runtime.execution.query_shard import QueryShardInputs
+from tokenspeed.runtime.execution.query_shard import (
+    QueryShardInputs,
+    _forward_dimensions,
+)
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.types import NGramInputs
 from tokenspeed.runtime.multimodal.inputs import Modality, substitute_mm_pad_
@@ -161,32 +164,27 @@ class InputBuffers:
         memory_saver_adapter: TorchMemorySaverAdapter,
     ) -> QueryShardInputs:
         """Publish views for this round. Target and draft finish reading before reuse."""
+        dimensions = _forward_dimensions(total_tokens, input_lengths, size, rank)
+        total_tokens, lengths, _, _ = dimensions
         # Three span-sized maps, local row IDs, local sampled IDs and request order.
-        capacity = 4 * total_tokens + 2 * len(input_lengths)
-        if (
-            self._query_shard_buffer is None
-            or self._query_shard_buffer.numel() < capacity
-        ):
-            old = self._query_shard_buffer
-            if old is not None and old.device.type in ("cuda", "npu"):
-                # Warmup can allocate on a different stream. Readers have joined
-                # this stream, but the allocator also needs their completion.
-                old.record_stream(
-                    torch.get_device_module(old.device).current_stream(old.device)
-                )
+        capacity = 4 * total_tokens + 2 * len(lengths)
+        old = self._query_shard_buffer
+        buffer = old
+        if buffer is None or buffer.numel() < capacity:
             with memory_saver_adapter.named_region("executor_inputs"):
-                self._query_shard_buffer = torch.empty(
-                    capacity, dtype=torch.int64, device=self.device
-                )
-        self.query_shard = QueryShardInputs.from_forward(
-            total_tokens=total_tokens,
-            input_lengths=input_lengths,
-            size=size,
-            rank=rank,
-            device=self.device,
-            out=self._query_shard_buffer,
+                buffer = torch.empty(capacity, dtype=torch.int64, device=self.device)
+        inputs = QueryShardInputs._from_forward_dimensions(
+            *dimensions, device=self.device, out=buffer
         )
-        return self.query_shard
+        if old is not None and old is not buffer and old.device.type in ("cuda", "npu"):
+            # Warmup can allocate on a different stream. Readers have joined
+            # this stream, but the allocator also needs their completion.
+            old.record_stream(
+                torch.get_device_module(old.device).current_stream(old.device)
+            )
+        self._query_shard_buffer = buffer
+        self.query_shard = inputs
+        return inputs
 
     def clear_query_shard(self) -> None:
         self.query_shard = None

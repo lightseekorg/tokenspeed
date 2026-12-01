@@ -259,3 +259,22 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     assert ib.execution_slots_buf.tolist() == [pad] * MAX_BS
     assert ib.req_pool_indices_buf.tolist() == [0] * MAX_BS
     assert ib.fresh_execution_slots().numel() == 0
+
+
+def test_invalid_query_shard_preserves_storage_and_published_inputs():
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    buffers = InputBuffers(1, 1, 0, device="cpu")
+    saver = TorchMemorySaverAdapter.create(False, device="cpu")
+    args = {"input_lengths": [1], "size": 2, "rank": 0, "memory_saver_adapter": saver}
+    previous = buffers.prepare_query_shard(total_tokens=1, **args)
+    storage = buffers._query_shard_buffer
+    capacity = storage.numel()
+    with pytest.raises(ValueError, match="input lengths sum"):
+        buffers.prepare_query_shard(total_tokens=10000, **args)
+    assert buffers._query_shard_buffer is storage
+    assert storage.numel() == capacity
+    assert buffers.query_shard is previous
+    assert previous.local_row_ids.tolist() == [0]

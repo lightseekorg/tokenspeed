@@ -388,9 +388,24 @@ class QueryShardInputs:
         out: torch.Tensor | None = None,
     ) -> QueryShardInputs:
         """Build counts and permutations together. Device views borrow out until its next write."""
-        total_tokens, input_lengths, size, rank = _forward_dimensions(
-            total_tokens, input_lengths, size, rank
+        return cls._from_forward_dimensions(
+            *_forward_dimensions(total_tokens, input_lengths, size, rank),
+            device=device,
+            out=out,
         )
+
+    @classmethod
+    def _from_forward_dimensions(
+        cls,
+        total_tokens: int,
+        input_lengths: tuple[int, ...],
+        size: int,
+        rank: int,
+        *,
+        device: torch.device | str,
+        out: torch.Tensor | None,
+    ) -> QueryShardInputs:
+        """Stage indices for dimensions already checked by _forward_dimensions."""
         lengths = torch.tensor(input_lengths, dtype=torch.int64)
         bs = lengths.shape[0]
         segments = 2 * size
@@ -524,7 +539,8 @@ class QueryShardInputs:
             sampled_rows: Host row IDs to sample in the retained span.
 
         Returns:
-            A plan whose local rows retain their original owners and order.
+            Derived QueryShardInputs preserving local row ownership and order.
+            Its tensor-free count layout is available on .plan.
         """
         split = self.split_rows(rows)
         if bool((rows[1:] <= rows[:-1]).any()):
