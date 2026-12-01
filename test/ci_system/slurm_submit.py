@@ -30,7 +30,7 @@ from pipeline import (
 )
 
 GPU_RE = re.compile(r"(?:^|-)([1-9]\d*)gpu(?:-|$)")
-TASK_TYPES = {"ut", "server_smoke", "eval", "perf"}
+TASK_TYPES = {"ut", "eval", "perf"}
 DEFAULT_TASK_TYPES = {"eval", "perf"}
 PR_RE = re.compile(
     r"^(?:https://github\.com/"
@@ -181,7 +181,7 @@ def task_matches(repo: Path, task: Task, patterns: list[str]) -> bool:
     data = normalize_task(repo / task.config, repo)
     commands = [
         str(data.get(stage, {}).get("command", ""))
-        for stage in ("server", "ut", "server_smoke", "eval", "perf")
+        for stage in ("server", "ut", "eval", "perf")
     ]
     haystack = "\n".join([task.config, task.name, *commands]).lower()
     return any(pattern.lower() in haystack for pattern in patterns)

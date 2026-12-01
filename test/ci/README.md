@@ -15,11 +15,10 @@ Current trigger values:
 Supported task types:
 
 - `ut`
-- `server_smoke`
 - `eval`
 - `perf`
 
-Task types that start a server (`server_smoke`, `eval`, `perf`) run with
+Task types that start a server (`eval`, `perf`) run with
 `TOKENSPEED_JIT_COMPILE_CHECK=error` unless the task's `env` sets it: a
 compile-time kernel parameter that keeps taking new values after startup
 (a per-batch `tl.constexpr` or static CuTe DSL dimension), a call site that
@@ -887,7 +886,7 @@ fetches nor merges, and is for callers that already checked out the pull
 request's merge commit.
 
 Repeat `--runner` to select multiple exact labels. Repeat `--type` to select
-from `ut`, `server_smoke`, `eval`, and `perf`. Without `--type`, the
+from `ut`, `eval`, and `perf`. Without `--type`, the
 backward-compatible default is `eval` plus `perf`. Repeat `--match` to select
 tasks whose name, YAML path, server command, or selected task command contains
 any supplied substring (case-insensitive). `--list` prints the final matrix
