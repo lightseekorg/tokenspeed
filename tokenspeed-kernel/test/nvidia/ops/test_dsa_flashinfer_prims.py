@@ -164,8 +164,13 @@ def test_prims_sparse_attention_graph_and_reference(heads, mode, width, with_len
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        output, lse = run()
+    previous_sync_debug_mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        with torch.cuda.stream(stream):
+            output, lse = run()
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_sync_debug_mode)
     stream.synchronize()
     check(output, lse)
     graph = torch.cuda.CUDAGraph()

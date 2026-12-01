@@ -315,6 +315,7 @@ def test_a_peer_hands_its_streams_and_sleeps_to_the_host():
             tp_size=2,
             tp_rank=0,
             waiting_timeout_s=300.0,
+            retirement_timeout_s=None,
             heartbeat_interval_s=5.0,
             heartbeat_max_failures=2,
         ),

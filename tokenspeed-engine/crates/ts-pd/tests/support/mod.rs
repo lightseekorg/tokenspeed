@@ -345,6 +345,7 @@ fn pair_configured(
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout,
+        retirement_timeout: None,
         heartbeat_interval: Duration::from_secs(2),
         heartbeat_max_failures: 2,
     })
