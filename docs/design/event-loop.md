@@ -2032,3 +2032,22 @@ same prefix in the same generation. Only a newer offer with exactly the original
 boundary, prefix and page manifest can be pinned. All holder members revalidate
 their own pages while acquiring references. A partial PIN aborts the group and
 releases acquired references. A live offer takes the original direct PIN path.
+
+## Process replacement boundary
+
+A headless launcher owns every rank it starts, including node zero. A rank
+must not outlive a hard launcher failure. If starting a later rank or sending
+its bootstrap arguments fails, startup releases previously acquired processes,
+pipes and sentinel descriptors before propagating the failure. This includes
+encode ranks and does not terminate another independently launched engine.
+Creating the exit sentinel must also release the control socketpair on failure.
+After spawning a host, the launcher closes its copy of the receiving socket
+before sending bootstrap data, so an early host exit breaks the send instead
+of leaving startup blocked on its own open peer.
+
+A replacement must recreate the complete communication world with fresh
+frontend connections. Attention-DP ranks share per-round collectives and cannot
+be replaced individually while other members of that world continue. Independent
+engine instances use independent launchers, GPU assignments and rendezvous
+ports; restarting one must not require resources assigned to another instance.
+Allocation and multi-node restart coordination remain the caller's responsibility.
