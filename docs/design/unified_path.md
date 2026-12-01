@@ -2123,13 +2123,14 @@ refuses it again at executor construction. The MTP shape is:
   nothing in draft construction is a world collective the skipping stages
   would have to join: the KV-budget all-reduce runs on every stage with or
   without a draft, the DeepEP/MoE communicators a draft layer reuses are the
-  target's and scoped to the stage, and the only world-scoped step -- the
-  InstantTensor weight iterator, which synchronizes over `group.WORLD` when a
-  model declares no `checkpoint_load_group` -- is bounded by the factory,
-  which loads a pipeline draft with the stage's rank set
+  target's and scoped to the stage. The factory loads a pipeline draft with
+  the stage's rank set so checkpoint prefetch assigns reads only to ranks
+  loading that draft
   (`ModelRunner(checkpoint_load_group=...)`, surfaced as
   `LoadConfig.checkpoint_load_group`; a model's own declaration, such as K3
-  DSpark's stage-subset filter group, still wins). With no producer configured
+  DSpark's stage-subset filter group, still wins). Run:ai distributed streaming
+  rejects this rank subset because it requires the full process group.
+  With no producer configured
   the last stage's target forward captures `CaptureHiddenMode.FULL` for its
   drafter.
 * **Cache.** Nothing changes: `CacheLayerOwnership` already places the draft
