@@ -936,7 +936,7 @@ def test_a_k31_decode_step_reads_its_query_and_index_projections(fused, packed) 
     current_platform().is_cdna4, reason="gfx950 merges the KVP top-k through Iris"
 )
 def test_the_kvp_decode_topk_merge_holds_no_rows_off_gfx950() -> None:
-    """Off gfx950 the capacity is zero without importing Iris, packaged for ROCm only."""
+    """Off gfx950, return zero capacity without importing ROCm-only Iris."""
     from tokenspeed.runtime.models import kimi_k31
 
     attention = object.__new__(kimi_k31.KimiK31SparseMLAAttention)
