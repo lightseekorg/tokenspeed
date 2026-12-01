@@ -103,11 +103,14 @@ def _get_plan(
     if rows not in plan.offsets:
         if capturing:
             raise RuntimeError("warm up the Prims-TS DSA row count before capture")
-        plan.offsets[rows] = torch.tensor(
-            [min(i * query_width, rows) for i in range(batch_capacity + 1)],
+        # Build offsets on the device to avoid synchronizing during serving.
+        plan.offsets[rows] = torch.arange(
+            0,
+            (batch_capacity + 1) * query_width,
+            query_width,
             device=q.device,
             dtype=torch.int32,
-        )
+        ).clamp_max_(rows)
         plan.full_lengths[rows] = torch.full(
             (rows,), topk, device=q.device, dtype=torch.int32
         )
