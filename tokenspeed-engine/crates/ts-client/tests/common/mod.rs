@@ -352,6 +352,7 @@ fn step(
 ) -> Vec<Bytes> {
     let token = 1000 * i32::from(index) + k as i32;
     EngineOutput::Batch(Box::new(BatchTokenIDOutSlim {
+        output_full_vocab_topk: Vec::new(),
         rids: Some(vec![rid.to_owned()]),
         output_ids: vec![if finish == Some("abort") {
             vec![]
@@ -361,7 +362,7 @@ fn step(
         finished_reasons: vec![finish.unwrap_or("").to_owned()],
         prompt_tokens: vec![prompt],
         completion_tokens: vec![k],
-        cached_tokens: vec![0],
+        cached_tokens: vec![prompt / 2],
         output_token_logprobs_val: vec![if return_logprob {
             vec![-(k as f64) / 10.0]
         } else {
@@ -382,7 +383,7 @@ fn step(
         num_resident_tokens: Some(if running.is_empty() { 0 } else { prompt + k }),
         num_waiting_uncached_tokens: Some(0),
         finish_reason_details: vec![None],
-        spec_verify_ct: vec![],
+        spec_verify_ct: vec![k - 1],
         accept_draft_tokens: vec![],
         input_token_logprobs_val: vec![],
         input_token_logprobs_idx: vec![],

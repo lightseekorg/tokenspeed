@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #pragma once
+#include "cache/coordinator/eviction_policy.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -36,7 +37,28 @@
 
 namespace tokenspeed {
 
+// Resolved once after startup validation. Legacy binding fields below remain
+// input adapters; production, publication and retention consume these contracts.
+struct CheckpointProductionConfig {
+    bool in_forward;
+};
+struct CheckpointPublicationRules {
+    bool filter_covered_endpoints;
+    bool drop_short_prompt_end;
+};
+struct CheckpointRetentionHints {
+    bool demote_superseded;
+};
+struct CheckpointConfig {
+    CheckpointProductionConfig production;
+    CheckpointPublicationRules publication;
+    CheckpointRetentionHints retention;
+};
+
+enum class PrefillSchedulingPolicyKind : std::uint8_t { kFifo, kShortPrefillFirst };
+
 struct SchedulerConfig {
+    CheckpointConfig ResolveCheckpoints() const;
     std::int32_t prefix_granularity{};
     struct AllocatorConfig {
         // Page 0 is the null placeholder, so usable = total - 1. Validate
@@ -167,6 +189,9 @@ struct SchedulerConfig {
     // cap and the next round decodes (docs/design/scheduler.md §3.3). 0
     // always owes them.
     std::int32_t prefill_interval_min_decoding{0};
+    // Explicit selector. Omission preserves the legacy boolean below.
+    std::optional<PrefillSchedulingPolicyKind> prefill_scheduling_policy;
+    // Legacy selector, used only when prefill_scheduling_policy is absent.
     // P and fused roles: rank new local prefills by work after Device/Host
     // prefix reuse, keeping stable ties and resident chunks first. Only the
     // oldest waiting prompt counts successful later first admissions; after
@@ -243,6 +268,10 @@ struct SchedulerConfig {
     // unused for longer leave first. 0 ranks every entry by its own use. Unset
     // means 16 * max_batch_size; at most kMaxCheckpointRetentionRequests.
     std::optional<std::int64_t> checkpoint_retention_requests;
+    std::string prefix_cache_evict_policy{"lru"};
+    std::optional<std::array<double, 2>> prefix_cache_gds_prefill_cost;
+    std::vector<double> prefix_cache_gds_disk_block_costs;
+    PrefixCacheEvictionConfig ResolveEvictionConfig() const;
     // Checkpoints within this many later requests of the newest on their
     // branch rank as it does: 0 only the newest request's, 1 the previous
     // turn's too. Below CheckpointTree::kMaxDistance.

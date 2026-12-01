@@ -39,6 +39,11 @@ from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
     pack_index_candidates,
 )
 
+# Cache-placement ops are portable Triton with no registry entry to dispatch through.
+from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
+    virtual_pages_to_local_table,
+)
+
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_exchange_input,
     all_gather,
@@ -46,25 +51,31 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_gather_single,
     all_to_all_single,
 )
-from tokenspeed.runtime.layers.attention.dcp.placement import (
-    CachePlacement,
-    resolve_cache_slots,
-)
+from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
 
 # Some leaves offset logits rows in int32: a tile's padded logits stay < 2**31.
 _MAX_TILE_LOGITS = 1 << 31
-_LOGITS_ROW_PADDING = 256
+# DeepGEMM rows align to both 384-token splits and 1024-byte stores.
+_LOGITS_ROW_ALIGNMENT_BYTES = 3072
 
 
 def _tile_rows(
-    rows: int, columns: int, page_size: int, max_logits_bytes: int | None
+    rows: int,
+    columns: int,
+    page_size: int,
+    max_logits_bytes: int | None,
+    *,
+    logits_dtype: torch.dtype,
 ) -> int:
     """Query rows per candidate tile: the logits budget, else every row,
     never more than 32-bit logits offsets allow."""
     width = columns * page_size
-    limit = max(1, _MAX_TILE_LOGITS // (width + _LOGITS_ROW_PADDING))
+    element_bytes = 2 if logits_dtype == torch.bfloat16 else 4
+    alignment = _LOGITS_ROW_ALIGNMENT_BYTES // element_bytes
+    padded_width = (width + alignment - 1) // alignment * alignment
+    limit = max(1, _MAX_TILE_LOGITS // padded_width)
     if max_logits_bytes is not None and max_logits_bytes > 0:
-        limit = min(limit, max(1, max_logits_bytes // (width * 4)))
+        limit = min(limit, max(1, max_logits_bytes // (width * element_bytes)))
     return min(rows, limit)
 
 
@@ -111,6 +122,7 @@ def _owned_tile_rows(
     max_logits_bytes: int | None,
     *,
     row_owner: bool,
+    logits_dtype: torch.dtype,
 ) -> int:
     """Query rows per candidate tile over pages planned ``columns`` wide.
 
@@ -119,7 +131,9 @@ def _owned_tile_rows(
     (``row_owner`` or not, see :func:`_exchange_rows`) fits, or to the
     table-width tile where that is larger: no exchange grows past the
     table-width plan's."""
-    tile_rows = _tile_rows(rows, columns, page_size, max_logits_bytes)
+    tile_rows = _tile_rows(
+        rows, columns, page_size, max_logits_bytes, logits_dtype=logits_dtype
+    )
     exchange_rows = _exchange_rows(
         rows, 1, degree, topk, max_logits_bytes, row_owner=row_owner
     )
@@ -201,9 +215,8 @@ def merge_index_candidates_row_owner(
     every rank's candidates with the kernel the all-gather path uses, and two
     all-gathers (positions, then counts) return every row's selection to
     every rank. A row's merge reads the same rank-major candidates as on the
-    all-gather path, so the selection is the same up to the order of equal
-    scores, which neither path prescribes. Every rank must call with the same
-    ``rows`` and record shape.
+    all-gather path, so the selection is the same. Every rank must call with
+    the same ``rows`` and record shape.
 
     Args:
         records: This rank's packed candidates
@@ -276,6 +289,7 @@ class DCPIndexMetadata:
     causal_lens: torch.Tensor
     pages: DSAIndexCandidatePages | None
     placement: CachePlacement
+    logits_dtype: torch.dtype
     columns: int | None = None
     index_k_format: str | None = None
 
@@ -288,8 +302,15 @@ _PAGES_BYTES_PER_COLUMN = 8
 def _local_index_table(
     page_table: torch.Tensor, placement: CachePlacement, page_size: int
 ) -> torch.Tensor:
-    slots, owned = resolve_cache_slots(page_table.long() * page_size, placement)
-    return torch.where(owned, slots // page_size, -1).to(torch.int32)
+    if placement.block_granularity % page_size:
+        raise ValueError("a KVP index table needs whole pages per cache block")
+    return virtual_pages_to_local_table(
+        page_table,
+        pages_per_block=placement.block_granularity // page_size,
+        virtual_block_count=placement.virtual_block_count,
+        degree=len(placement.group),
+        rank=placement.rank,
+    )
 
 
 def _owned_columns(
@@ -300,6 +321,7 @@ def _owned_columns(
     local_table: torch.Tensor,
     page_size: int,
     index_k_format: str | None,
+    logits_dtype: torch.dtype,
 ) -> int | None:
     """The owned width to tile by, or ``None`` for the table's width.
 
@@ -308,7 +330,12 @@ def _owned_columns(
     its logits by the whole table, so it keeps the table's width.
     """
     if columns is None or not dsa_index_candidates_accepts_pages(
-        q, weights, index_k_cache, page_size=page_size, index_k_format=index_k_format
+        q,
+        weights,
+        index_k_cache,
+        page_size=page_size,
+        index_k_format=index_k_format,
+        logits_dtype=logits_dtype,
     ):
         return None
     if columns <= 0:
@@ -324,6 +351,7 @@ def build_dcp_index_metadata(
     query_requests: torch.Tensor,
     causal_lens: torch.Tensor,
     *,
+    logits_dtype: torch.dtype,
     placement: CachePlacement,
     page_size: int,
     columns: int | None = None,
@@ -345,7 +373,14 @@ def build_dcp_index_metadata(
     query_requests = query_requests.contiguous()
     causal_lens = causal_lens.to(torch.int32).contiguous()
     columns = _owned_columns(
-        columns, q, weights, index_k_cache, local_table, page_size, index_k_format
+        columns,
+        q,
+        weights,
+        index_k_cache,
+        local_table,
+        page_size,
+        index_k_format,
+        logits_dtype,
     )
     pages = None
     if (
@@ -362,6 +397,7 @@ def build_dcp_index_metadata(
             page_size=page_size,
             columns=columns,
             index_k_format=index_k_format,
+            logits_dtype=logits_dtype,
         )
     return DCPIndexMetadata(
         page_table,
@@ -370,6 +406,7 @@ def build_dcp_index_metadata(
         causal_lens,
         pages,
         placement,
+        logits_dtype,
         columns,
         index_k_format,
     )
@@ -383,6 +420,7 @@ def select_dsa_topk(
     query_requests: torch.Tensor,
     causal_lens: torch.Tensor,
     *,
+    logits_dtype: torch.dtype,
     placement: CachePlacement,
     page_size: int,
     topk: int,
@@ -401,7 +439,7 @@ def select_dsa_topk(
 
     Metadata has global positions throughout. Only cache addresses are local;
     global Top-K precedes the attention-side ownership mask and LSE reduction.
-    Query tiling targets logical FP32 logits for both prefill and decode;
+    Query tiling targets logical logits in the requested dtype;
     kernel padding and selection scratch require additional memory.
     A ``max_logits_bytes`` of ``None`` or ``0`` scores all rows in one tile,
     up to the 2**31 logits elements that 32-bit row offsets address, and
@@ -447,6 +485,7 @@ def select_dsa_topk(
             causal_lens,
             None,
             placement,
+            logits_dtype,
             _owned_columns(
                 columns,
                 q,
@@ -455,6 +494,7 @@ def select_dsa_topk(
                 local_table,
                 page_size,
                 index_k_format,
+                logits_dtype,
             ),
             index_k_format,
         )
@@ -465,6 +505,7 @@ def select_dsa_topk(
         or metadata.page_table.shape != page_table.shape
         or metadata.query_requests.shape != (q.shape[0],)
         or metadata.index_k_format != index_k_format
+        or metadata.logits_dtype != logits_dtype
     ):
         raise ValueError(
             "DCP index metadata was built for another placement, table or rows"
@@ -473,7 +514,9 @@ def select_dsa_topk(
     degree = len(placement.group)
     # One rank merges its rows alone either way.
     row_owner = row_owner and degree > 1
-    tile_rows = _tile_rows(rows, table_columns, page_size, max_logits_bytes)
+    tile_rows = _tile_rows(
+        rows, table_columns, page_size, max_logits_bytes, logits_dtype=logits_dtype
+    )
     if metadata.columns is not None:
         tile_rows = _owned_tile_rows(
             rows,
@@ -484,6 +527,7 @@ def select_dsa_topk(
             topk,
             max_logits_bytes,
             row_owner=row_owner,
+            logits_dtype=logits_dtype,
         )
     exchange_rows = _exchange_rows(
         rows, tile_rows, degree, topk, max_logits_bytes, row_owner=row_owner
@@ -568,6 +612,7 @@ def _tile_pages(
         page_size=page_size,
         columns=metadata.columns,
         index_k_format=metadata.index_k_format,
+        logits_dtype=metadata.logits_dtype,
     )
     if pages is None:
         raise RuntimeError(
@@ -616,6 +661,7 @@ def _score_rows(
             else 1
         ),
         index_k_format=metadata.index_k_format,
+        logits_dtype=metadata.logits_dtype,
     )
 
 
@@ -648,6 +694,7 @@ def _score_owned_rows(
     )
     if (
         pages is not None
+        and metadata.logits_dtype == torch.float32
         and q_scales is None
         and q.dtype == torch.bfloat16
         and initial_tokens == 0
@@ -707,7 +754,10 @@ def owned_dsa_topk_fits(
     rank with the scores, serves ``metadata``'s rows in one tile. Host values
     only, the same on every rank."""
     columns = metadata.columns or metadata.local_page_table.shape[1]
-    if _tile_rows(rows, columns, page_size, None) < rows:
+    if (
+        _tile_rows(rows, columns, page_size, None, logits_dtype=metadata.logits_dtype)
+        < rows
+    ):
         return False
     return dsa_select_owned_candidates_supported(
         ranks=len(metadata.placement.group),

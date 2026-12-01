@@ -28,7 +28,6 @@ import torch
 from tokenspeed_engine.scheduler import (
     DiskConfig,
     PeerConfig,
-    SchedulerConfig,
     SharedL2Config,
     StorageConfig,
 )
@@ -49,24 +48,6 @@ from tokenspeed.runtime.utils.server_args import (
 from tokenspeed.runtime.utils.startup_timing import startup_phase
 
 logger = get_colorful_logger(__name__)
-
-
-def _implied_scheduler_policy(on: bool, field: str) -> bool:
-    """Whether to turn on a scheduler policy that ``--enable-state-checkpoint-in-forward``
-    implies, rather than an option of its own.
-
-    A tokenspeed-scheduler wheel released before the policy's
-    ``SchedulerConfig`` field (0.1.49 lacks the superseded-checkpoint demotion
-    and the short prompt-end drop) would raise AttributeError when it is set;
-    such a wheel serves the in-forward checkpoints without the policy instead.
-    """
-    if on and not hasattr(SchedulerConfig(), field):
-        logger.warning(
-            f"the installed tokenspeed-scheduler has no SchedulerConfig.{field}; "
-            "serving the in-forward State checkpoints without that policy"
-        )
-        return False
-    return on
 
 
 def rank_process_title(mapping) -> str:
@@ -164,6 +145,11 @@ def load_model_config(
             bool(server_args.decode_monokernel),
             list(getattr(draft_of.hf_config, "architectures", None) or []),
             list(getattr(config.hf_config, "architectures", None) or []),
+        )
+        # Declared on every draft's config as well; only a draft that
+        # ServerArgs admits for it (DRAFT_QUANTIZATION_ARCHITECTURES) reads it.
+        config.hf_text_config.draft_moe_quantization = (
+            server_args.speculative_draft_moe_quantization
         )
     return config
 
@@ -350,14 +336,20 @@ def scheduler_config_from_args(
         max_consecutive_prefill_rounds=server_args.max_consecutive_prefill_rounds,
         prefill_interval_min_decoding=server_args.prefill_interval_min_decoding,
         enable_short_prefill_first=server_args.enable_short_prefill_first,
+        prefill_scheduling_policy=server_args.prefill_scheduling_policy,
         state_checkpoint_in_forward=server_args.writes_state_checkpoints_in_forward,
-        demote_superseded_state_checkpoints=_implied_scheduler_policy(
-            server_args.writes_state_checkpoints_in_forward,
-            "demote_superseded_state_checkpoints",
-        ),
-        drop_short_prompt_end_checkpoints=_implied_scheduler_policy(
-            server_args.drops_short_prompt_end_checkpoints,
-            "drop_short_prompt_end_checkpoints",
+        demote_superseded_state_checkpoints=server_args.checkpoint_config.retention.demote_superseded,
+        drop_short_prompt_end_checkpoints=server_args.checkpoint_config.publication.drop_short_prompt_end,
+        prefix_cache_evict_policy=server_args.prefix_cache_evict_policy,
+        prefix_cache_gds_prefill_cost=server_args.prefix_cache_gds_prefill_cost,
+        prefix_cache_gds_disk_block_costs=(
+            [
+                server_args.prefix_cache_gds_disk_read_cost[0]
+                + server_args.prefix_cache_gds_disk_read_cost[1] * size
+                for size in specs.host_cache_block_bytes
+            ]
+            if server_args.prefix_cache_gds_disk_read_cost is not None
+            else ()
         ),
         checkpoint_retention_requests=server_args.checkpoint_retention_requests,
         checkpoint_retention_leaf_distance=server_args.checkpoint_retention_leaf_distance,

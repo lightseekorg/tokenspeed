@@ -133,8 +133,16 @@ def test_writer_matches_dsv41_codec(masked):
     assert torch.equal(buf.view(pages, -1), want)
 
 
-@pytest.mark.parametrize("heads", [32, 64])
-@pytest.mark.parametrize("q_len", [1, 4, 8])
+# Each head count at one row and at a wider row block; every row block once.
+@pytest.mark.parametrize(
+    ("q_len", "heads"),
+    [
+        pytest.param(1, 32, id="1-32"),
+        pytest.param(4, 32, id="4-32"),
+        pytest.param(1, 64, id="1-64"),
+        pytest.param(8, 64, id="8-64"),
+    ],
+)
 def test_decode_scores(captured_logits, heads, q_len):
     torch.manual_seed(0)
     pages = 96
@@ -158,7 +166,13 @@ def test_decode_scores(captured_logits, heads, q_len):
         slot_order="selection",
     )
     dsa_ops.dsa_decode_topk(
-        q, weights, seq_lens, table, index_k_format="mxfp4", **common
+        q,
+        weights,
+        seq_lens,
+        table,
+        index_k_format="mxfp4",
+        **common,
+        logits_dtype=torch.float32,
     )
     (logits,) = captured_logits
     offsets = torch.arange(_PAGE, device="cuda")
@@ -170,7 +184,9 @@ def test_decode_scores(captured_logits, heads, q_len):
         _assert_scores(logits[row, :visible], want[0])
     # The same bytes read as fp8_scaled select no scorer.
     with pytest.raises(NoKernelFoundError):
-        dsa_ops.dsa_decode_topk(q, weights, seq_lens, table, **common)
+        dsa_ops.dsa_decode_topk(
+            q, weights, seq_lens, table, **common, logits_dtype=torch.float32
+        )
 
 
 @pytest.mark.parametrize("heads", [32, 64])

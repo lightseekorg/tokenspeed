@@ -175,7 +175,7 @@ def prepare_decode_tables(
     """Fill existing decode buffers; return None.
 
     ``sources`` contains 2-D int32 scheduler tables in group order. ``tables``
-    is the group's stacked int32 destination; ``locations`` stores the trailing
+    is the group's stacked int32 destination; int64 ``locations`` stores the trailing
     ``tokens_per_req`` write slots per request. ``lengths`` defines the padded
     batch. Only ``actual_bs`` source rows are live. ``ratios`` counts logical
     subpages; ``atom_pages_per_block`` gives their physical spacing, including
@@ -185,6 +185,8 @@ def prepare_decode_tables(
     must not alias live sources or each other. Length floors <= 1 preserve the input.
     Non-CUDA tensors use the Torch reference; GPU implementations use the registry.
     """
+    if locations.dtype != torch.int64:
+        raise ValueError("write locations require an int64 destination")
     if not tables.is_cuda:
         from tokenspeed_kernel.numerics.torch.metadata import (
             torch_prepare_decode_tables,

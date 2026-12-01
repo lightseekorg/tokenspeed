@@ -32,11 +32,11 @@ from collections.abc import Iterable, Iterator
 from typing import Any
 
 import torch
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.qwen3_vision_config import Qwen3VLVisionConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
-from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.models.qwen3_audio import Qwen3AudioEncoder
 from tokenspeed.runtime.models.qwen3_moe import Qwen3MoeForCausalLM, Qwen3MoeModel
@@ -325,15 +325,12 @@ class Qwen3OmniMoeForConditionalGeneration(Qwen3MoeForCausalLM):
         )
         return {"image_encoder": shared, "video_encoder": shared}
 
-    @torch.no_grad()
-    def forward(
-        self,
-        ctx: ForwardContext,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        **kwargs,
-    ) -> torch.Tensor:
-        multimodal_context = kwargs.pop("multimodal_context", None)
+    @override
+    def prepare_model_kwargs(
+        self, ctx: ForwardContext, input_ids: torch.Tensor, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        model_kwargs = super().prepare_model_kwargs(ctx, input_ids, kwargs)
+        multimodal_context = kwargs.get("multimodal_context")
         if (
             not self.is_multimodal_active
             and multimodal_context is not None
@@ -347,29 +344,15 @@ class Qwen3OmniMoeForConditionalGeneration(Qwen3MoeForCausalLM):
             or not multimodal_context.has_extend_inputs()
             or ctx.forward_mode.is_decode_or_idle()
         ):
-            return super().forward(ctx, input_ids, positions, **kwargs)
-
-        input_embeds, model_kwargs = self.multimodal_embedder.apply(
+            return model_kwargs
+        input_embeds, embed_kwargs = self.multimodal_embedder.apply(
             input_ids=input_ids,
             text_embedding=self.model.embed_tokens,
             ctx=multimodal_context,
             encoders=self.get_multimodal_encoder_specs(),
             multimodal_model=self,
         )
-        hidden_states, aux_hidden_states = self.model(
-            input_ids,
-            positions,
-            ctx,
-            input_embeds=input_embeds,
-            **model_kwargs,
-        )
-        return self.logits_processor(
-            input_ids,
-            hidden_states,
-            self.lm_head,
-            LogitsMetadata.from_forward_context(ctx),
-            aux_hidden_states,
-        )
+        return {**model_kwargs, **embed_kwargs, "input_embeds": input_embeds}
 
     @staticmethod
     def _map_visual_weight(name: str) -> str:

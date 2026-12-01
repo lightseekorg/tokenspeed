@@ -17,7 +17,6 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.sampling.cute_dsl import MarkovArgmaxWorkspace
 
-from tokenspeed.runtime.execution.drafter import dflash as dflash_module
 from tokenspeed.runtime.execution.drafter import dspark as dspark_module
 from tokenspeed.runtime.execution.drafter.dspark import DSpark
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
@@ -374,8 +373,7 @@ def _replicated_head_drafter(positions: int) -> DSpark:
         dp_lm_head_tp=False,
         attn_tp_size=1,
     )
-    # Not probed yet: a probe would read shard metadata this head lacks.
-    drafter._dist_argmax_state = dflash_module._UNSET
+    drafter._dist_argmax_state = None
     return drafter
 
 

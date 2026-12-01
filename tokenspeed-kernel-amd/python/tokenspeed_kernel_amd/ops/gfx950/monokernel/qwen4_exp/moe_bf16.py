@@ -38,7 +38,8 @@ Routing (M3 and :func:`moe.routing`) and the block output are as in
 ``gate_up_proj`` and ``down_proj``, all row-major.
 
 * expert up (M4), :data:`UP_BLOCKS` tasks: rank ``r`` (0-10, 10 the shared
-  expert) x 16 intermediate columns. A routed task streams one unit per row
+  expert) x 16 intermediate columns; at one row, 220 tasks of two such
+  blocks each, loaded together. A routed task streams one unit per row
   (the row's expert), two in flight; a shared task reads its weights once
   for every row. M4 publishes the intermediates as BF16 pairs (``dnb``).
 * expert down (M5), 160 tasks of 16 hidden columns. A task's chains are the
@@ -61,6 +62,17 @@ RANKS = moe.RANKS
 COLUMNS = gl.constexpr(16)  # intermediate columns of an M4 task
 BLOCKS = gl.constexpr(40)  # INTER / COLUMNS
 UP_BLOCKS = gl.constexpr(440)  # RANKS * BLOCKS
+# Blocks an M4 task streams at one row: two, in flight together (a row's
+# one unit alone left most of a task's load latency exposed, in two rounds).
+ROW_BLOCKS = gl.constexpr(2)
+
+
+def up_tasks(rows: int) -> int:
+    """M4's tasks at ``rows`` rows: one per block, or past one row one per
+    ``ROW_BLOCKS`` blocks of a rank."""
+    return int(UP_BLOCKS) // (int(ROW_BLOCKS) if rows == 1 else 1)
+
+
 ROW_PAIRS = gl.constexpr(3520)  # RANKS * INTER / 2: a row's intermediates
 
 REGIONS = (
@@ -83,7 +95,7 @@ def stages(
             reads=(X + "xbf",),
             writes=("lg", "sg"),
         ),
-        Stage("m4", int(UP_BLOCKS), m4, reads=("lg", X + "xbf"), writes=("dnb",)),
+        Stage("m4", up_tasks(rows), m4, reads=("lg", X + "xbf"), writes=("dnb",)),
         Stage(
             "m5",
             int(moe.DOWN_TASKS),
@@ -146,12 +158,59 @@ def _swiglu(out, ROUND: gl.constexpr):
 def up_stage(mb, task, weights, X: gl.constexpr):
     """M4 task ``task``: rank ``task // 40``, intermediate columns
     ``16 (task % 40) ..`` of every row, published as BF16 pairs of ``dnb``.
+    At one row, a task streams ``ROW_BLOCKS`` blocks of a rank
+    (:func:`_row_up_stage`).
 
     Args:
         weights: The block's :class:`Weights`.
         X: Region prefix of the MLP mixer (its BF16 rows ``xbf``).
     """
     mb.stamp("m4", trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    if R == 1:
+        _row_up_stage(mb, task, weights, X)
+    else:
+        _rows_up_stage(mb, task, weights, X)
+    mb.stamp("m4", trace.COMPUTED)
+    mb.stamp("m4", trace.END)
+
+
+@gluon.jit
+def _row_up_stage(mb, task, weights, X: gl.constexpr):
+    """M4 task ``task`` of a one-row launch: blocks ``q`` and ``q + BLOCKS /
+    ROW_BLOCKS ..`` of rank ``task // (BLOCKS / ROW_BLOCKS)``, their loads in
+    flight together. Each block's GEMV and epilogue are those of a block
+    task (:func:`_rows_up_stage`), so the bits are the same."""
+    gl.static_assert(BLOCKS % ROW_BLOCKS == 0)
+    PER: gl.constexpr = BLOCKS // ROW_BLOCKS
+    rank = task // PER
+    q = task % PER
+    x_smem, _ = bf16.load_rows(mb, X + "xbf", 0, HIDDEN, 1)
+    routes = moe.routing(mb)
+    mb.stamp("m4", trace.READY)
+    if rank < TOP_K:
+        w = _expert_rows(weights, routes, rank, 0, q)
+    else:
+        w = weights.shared_gu + q * (COLUMNS * HIDDEN)
+    loaded = ()
+    for j in gl.static_range(ROW_BLOCKS):
+        loaded += (_up_tiles(w + j * (PER * COLUMNS * HIDDEN)),)
+    gl.amd.hint.sched_barrier()
+    for j in gl.static_range(ROW_BLOCKS):
+        out = bf16.gemv(x_smem, loaded[j], FIRST=0, ROWS=1)
+        pair = (rank * INTER + (q + j * PER) * COLUMNS) // 2
+        # The shared expert rounds gate and up to BF16 first.
+        if rank < TOP_K:
+            values = _swiglu(out, False)
+        else:
+            values = _swiglu(out, True)
+        mx.put_bf16(mb, "dnb", pair, gl.reshape(values, [16]))
+
+
+@gluon.jit
+def _rows_up_stage(mb, task, weights, X: gl.constexpr):
+    """M4 task ``task`` past one row: rank ``task // BLOCKS``, block ``task %
+    BLOCKS`` (see :func:`up_stage`)."""
     R: gl.constexpr = schedule.rows(mb.plan)
     rank = task // BLOCKS
     q = task % BLOCKS
@@ -177,8 +236,6 @@ def up_stage(mb, task, weights, X: gl.constexpr):
         tiles = _up_tiles(weights.shared_gu + q * (COLUMNS * HIDDEN))
         rows = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)
         mx.put_bf16_rows(mb, "dnb", pair, _swiglu(rows, True))
-    mb.stamp("m4", trace.COMPUTED)
-    mb.stamp("m4", trace.END)
 
 
 @gluon.jit
@@ -301,9 +358,29 @@ def down_stage(
     160 registers).
     """
     mb.stamp("m5", trace.START)
+    routes = moe.routing(mb)
+    # The rows run in passes, as moe.py's down stage does.
+    for p in gl.static_range(moe.down_passes(mb.plan)):
+        _down_pass(
+            moe.pass_mailbox(mb, p),
+            task,
+            moe.pass_routes(routes, p, mb.plan),
+            weights,
+            out + p * moe.DOWN_PASS_ROWS * (4 * HIDDEN),
+            M,
+            W,
+            OUT,
+        )
+    mb.stamp("m5", trace.END)
+
+
+@gluon.jit
+def _down_pass(
+    mb, task, routes, weights, out, M: gl.constexpr, W: gl.constexpr, OUT: gl.constexpr
+):
+    """:func:`down_stage` for the rows of ``mb``, a pass's mailbox."""
     R: gl.constexpr = schedule.rows(mb.plan)
     G: gl.constexpr = moe._chain_groups(R)
-    routes = moe.routing(mb)
     tiles = _down_tiles(task, 0, routes[0], weights, R)
     x_lo, x_hi, block = _down_inputs(mb, task, M, W)
     mb.stamp("m5", trace.READY)
@@ -315,12 +392,13 @@ def down_stage(
             tiles = _down_tiles(task, g + 1, routes[0], weights, R)
     mb.stamp("m5", trace.COMPUTED)
     moe.down_epilogue(mb, task, accs, routes, block, out, OUT, False)
-    mb.stamp("m5", trace.END)
 
 
 __all__ = [
     "REGIONS",
+    "ROW_BLOCKS",
     "UP_BLOCKS",
+    "up_tasks",
     "Weights",
     "down_stage",
     "stages",

@@ -78,6 +78,7 @@ def recorded(monkeypatch):
             causal.contiguous(),
             None,
             placement,
+            logits_dtype=torch.float32,
         )
         builds.append(metadata)
         return metadata
@@ -101,6 +102,7 @@ def recorded(monkeypatch):
 
 def _layer():
     layer = object.__new__(glm5.GlmDsaSparseAttentionMixin)
+    layer.indexer_logits_dtype = torch.float32
     layer.attn_mqa = SimpleNamespace(layer_id=3)
     layer.indexer = SimpleNamespace(weights_softmax_scale=0.25)
     layer._decode_topk_indices_buffer = None
@@ -180,6 +182,7 @@ def test_consecutive_indexer_layers_build_once(recorded):
     # Verify row j of a request sees its history up to its own position.
     requests = torch.arange(3 * q_len, dtype=torch.int32) // q_len
     causal = seq_lens[requests.long()] - (q_len - 1) + torch.arange(3 * q_len) % q_len
+    causal = causal.to(torch.int32)
     torch.testing.assert_close(builds[0].query_requests, requests)
     torch.testing.assert_close(builds[0].causal_lens, causal)
     assert builds[0].page_table is page_table

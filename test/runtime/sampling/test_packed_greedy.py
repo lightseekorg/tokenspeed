@@ -77,17 +77,21 @@ def _assert_packed_logprobs(
     """Independently map flat request/column indices through the packed CSR."""
     width = accept_index.shape[1]
     starts = query_start_loc.tolist()
-    rows = []
-    for request, indices in enumerate(accept_index.tolist()):
-        for index in indices:
-            column = index - request * width if index >= 0 else 0
-            rows.append(starts[request] + column)
+    rows = [
+        starts[request] + index - request * width
+        for request, indices in enumerate(accept_index.tolist())
+        for index in indices
+        if index >= 0
+    ]
+    emitted = (accept_index >= 0).flatten()
     row_indices = torch.tensor(rows, dtype=torch.int64, device=logits.device)
     reference = _masked_reference(logits, vocab_mask).index_select(0, row_indices)
     expected = torch.log_softmax(reference, dim=-1, dtype=torch.float32).gather(
-        1, predict.long().unsqueeze(1)
+        1, predict[emitted].long().unsqueeze(1)
     )
-    torch.testing.assert_close(actual, expected.squeeze(1), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(
+        actual[emitted], expected.squeeze(1), atol=1e-6, rtol=1e-6
+    )
 
 
 def test_packed_accepted_path_rows_subtracts_flat_request_base(device):
@@ -113,7 +117,7 @@ def test_packed_greedy_caps_matches_and_preserves_bonus(device):
     # to accept input 11 as well. Second rejects at its second prediction.
     target = torch.tensor([11, 21, 99, 23, 31, 32, 33, 34, -9], device=device)
     starts = torch.tensor([0, 1, 4, 8], device=device)
-    output = torch.empty(12, dtype=torch.int32, device=device)
+    output = torch.full((12,), 71, dtype=torch.int32, device=device)
     indices = torch.empty((3, 4), dtype=torch.int32, device=device)
     lengths = torch.empty(3, dtype=torch.int32, device=device)
     verify_packed_chain_greedy(output, indices, lengths, candidates, target, starts)
@@ -125,6 +129,7 @@ def test_packed_greedy_caps_matches_and_preserves_bonus(device):
             range(row * 4, row * 4 + len(tokens))
         )
         assert (indices[row, len(tokens) :] == -1).all()
+        assert (output.view(3, 4)[row, len(tokens) :] == 0).all()
 
 
 def test_packed_greedy_empty_requests_and_changed_graph_lengths(device):
@@ -304,9 +309,14 @@ def test_packed_greedy_logprobs_match_fullwidth_and_follow_grammar_csr(device):
     fullwidth = run()
     uniform_starts = torch.arange(4, dtype=torch.int64, device=device) * width
     uniform_packed = run(starts=uniform_starts)
-    for got, reference in zip(uniform_packed[:3], fullwidth[:3], strict=True):
+    for got, reference in zip(uniform_packed[1:3], fullwidth[1:3], strict=True):
         torch.testing.assert_close(got, reference, atol=0, rtol=0)
     full_live = torch.arange(width, device=device)[None, :] < fullwidth[1][:, None]
+    torch.testing.assert_close(
+        uniform_packed[0].view(3, width)[full_live],
+        fullwidth[0].view(3, width)[full_live],
+    )
+    assert (uniform_packed[0].view(3, width)[~full_live] == 0).all()
     torch.testing.assert_close(
         uniform_packed[3].view(3, width)[full_live],
         fullwidth[3].view(3, width)[full_live],
@@ -322,8 +332,21 @@ def test_packed_greedy_logprobs_match_fullwidth_and_follow_grammar_csr(device):
     live = torch.arange(width, device=device)[None, :] < lengths[:, None]
     assert predict.view(3, width)[live].tolist() == [11, 21, 99, 31, 32, 33, 34]
     # Request 1 and request 2 have different flat candidate and packed-logit
-    # bases. Score every output slot, including the anchor-scored unused tail.
+    # bases. Compare the scores that will be returned for both requests.
     _assert_packed_logprobs(logprobs, raw, mask, predict, indices, short_starts)
+
+    # No graph-padding row exists at the final inactive request's CSR offset.
+    for selected, starts, expected_lengths in (
+        ([0], [0, 1, 1, 1], [1, 0, 0]),
+        ([], [0, 0, 0, 0], [0, 0, 0]),
+    ):
+        selected = torch.tensor(selected, dtype=torch.long, device=device)
+        starts = torch.tensor(starts, device=device)
+        tokens, lengths, _, scores, _, _ = run(selected, starts)
+        assert lengths.tolist() == expected_lengths
+        assert scores.shape == tokens.shape
+        live = torch.arange(width, device=device)[None, :] < lengths[:, None]
+        assert (tokens.view(3, width)[~live] == 0).all()
 
 
 @pytest.mark.parametrize("length", [2.5, 4.0])

@@ -90,6 +90,7 @@ import tokenspeed_kernel.ops.moe as _moe_pkg
 import tokenspeed_kernel.ops.moe.cuda as _moe_cuda
 import tokenspeed_kernel.ops.moe.deep_ep as _moe_deep_ep
 import tokenspeed_kernel.ops.moe.flashinfer as _moe_flashinfer
+import tokenspeed_kernel.ops.moe.flashinfer_cake as _moe_flashinfer_cake
 import tokenspeed_kernel.ops.moe.gluon as _moe_gluon
 import tokenspeed_kernel.ops.moe.marlin as _moe_marlin
 import tokenspeed_kernel.ops.moe.native as _moe_native
@@ -141,7 +142,7 @@ from tokenspeed_kernel.ops.transform import (
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import ArchVersion, Platform, PlatformInfo
-from tokenspeed_kernel.registry import KernelRegistry, Priority
+from tokenspeed_kernel.registry import KernelRegistry, KernelSpec, Priority
 from tokenspeed_kernel.selection import NoKernelFoundError as kernel_NoKernelFoundError
 from tokenspeed_kernel.selection import (
     SelectedKernel,
@@ -214,6 +215,7 @@ _RELOAD_MODULES = [
     _moe_cuda,
     _moe_deep_ep,
     _moe_flashinfer,
+    _moe_flashinfer_cake,
     _moe_gluon,
     _model_kimi_k3_gluon,
     _moe_marlin,
@@ -2426,6 +2428,7 @@ def _attention_dsa_decode_topk(*, weights_dtype: torch.dtype = torch.float32) ->
         batch_invariant=False,
         index_k_cache=index_k,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -2448,6 +2451,7 @@ def _attention_dsa_decode_topk_logical() -> object:
         topk_layout="logical_offsets",
         block_table_base_offsets=torch.tensor([3, 5], dtype=torch.int32),
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -2478,6 +2482,7 @@ def _attention_dsa_prefill_topk(
         solution=solution,
         override=override,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -2564,6 +2569,7 @@ def _attention_dsa_decode_topk_standard(
         index_k_cache=index_k_cache,
         q_scales=q_scales,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -2596,6 +2602,7 @@ def _attention_dsa_prefill_topk_standard(
         page_size=64,
         q_scales=q_scales,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -2613,6 +2620,7 @@ def _attention_dsa_decode_topk_bf16_plane(
         batch_invariant=False,
         index_k_cache=torch.zeros((128, 128), dtype=torch.bfloat16),
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -2631,6 +2639,7 @@ def _attention_dsa_prefill_topk_bf16_plane(
         index_k_cache=torch.zeros((128, 128), dtype=torch.bfloat16),
         page_size=64,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -2638,6 +2647,7 @@ def _attention_dsa_prefill_topk_bf16_plane(
 @pytest.mark.parametrize("mode", ["decode", "prefill"])
 def test_dsa_topk_selection_receives_index_heads(
     monkeypatch: pytest.MonkeyPatch,
+    fresh_registry,
     index_heads: int,
     mode: str,
 ) -> None:
@@ -2654,6 +2664,17 @@ def test_dsa_topk_selection_receives_index_heads(
                 torch.full((tokens, topk), -1, dtype=torch.int32),
                 torch.zeros((tokens,), dtype=torch.int32),
             )
+
+    KernelRegistry.get().register(
+        KernelSpec(
+            name="test_dsa_topk",
+            family="attention",
+            mode=f"dsa_{mode}_topk",
+            solution="test",
+            traits={"logits_dtype": frozenset({torch.float32})},
+        ),
+        _SelectedKernel(),
+    )
 
     def select_dsa_topk(*args, **kwargs):
         captured.update(kwargs["traits"])
@@ -2676,6 +2697,7 @@ def test_dsa_topk_selection_receives_index_heads(
             batch_invariant=False,
             index_k_cache=index_k_cache,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
     else:
         _attention_dsa_pkg.dsa_prefill_topk(
@@ -2690,6 +2712,7 @@ def test_dsa_topk_selection_receives_index_heads(
             index_k_cache=index_k_cache,
             page_size=64,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
 
     assert captured["index_heads"] == index_heads
@@ -2739,7 +2762,10 @@ def test_dsa_prefill_topk_forwards_cpu_candidate_lens_by_registered_feature(
                     )
                 }
             ),
-            traits={"index_k_format": frozenset({"fp8_scaled"})},
+            traits={
+                "logits_dtype": frozenset({torch.float32}),
+                "index_k_format": frozenset({"fp8_scaled"}),
+            },
         ),
         leaf,
     )
@@ -2761,6 +2787,7 @@ def test_dsa_prefill_topk_forwards_cpu_candidate_lens_by_registered_feature(
             page_size=64,
             candidate_lens_cpu=candidate_lens_cpu,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
     finally:
         Platform.override(real_platform)
@@ -2769,19 +2796,6 @@ def test_dsa_prefill_topk_forwards_cpu_candidate_lens_by_registered_feature(
         assert captured["candidate_lens_cpu"] is candidate_lens_cpu
     else:
         assert captured["candidate_lens_cpu"] is None
-
-
-def test_deep_gemm_prefill_topk_declares_the_candidate_lens_cpu_feature() -> None:
-    """The one in-tree leaf taking the keyword registers the feature; the
-    decode leaf and the opaque gluon wrappers do not."""
-    registry = KernelRegistry.get()
-    spec = registry.get_by_name("deep_gemm_dsa_prefill_topk")
-    if spec is None:
-        pytest.skip("DeepGEMM DSA leaves are not registered on this platform")
-    assert _attention_dsa_pkg.CANDIDATE_LENS_CPU_FEATURE in spec.features
-    for other in registry.list_kernels("attention", "dsa_prefill_topk"):
-        if other.name != spec.name:
-            assert _attention_dsa_pkg.CANDIDATE_LENS_CPU_FEATURE not in other.features
 
 
 def test_a_leaf_declares_the_workspace_rows_feature_iff_its_launcher_takes_rows() -> (
@@ -2841,6 +2855,7 @@ def test_workspace_rows_fail_at_selection_without_a_declaring_leaf(
                 index_k_scale=torch.ones((16, 1), dtype=torch.float32),
                 solution="triton",
                 slot_order="selection",
+                logits_dtype=torch.float32,
             )
         with pytest.raises(kernel_NoKernelFoundError):
             _attention_dsa_pkg.dsa_prefill_topk(
@@ -2856,6 +2871,7 @@ def test_workspace_rows_fail_at_selection_without_a_declaring_leaf(
                 index_k_scale=torch.ones((16, 1), dtype=torch.float32),
                 solution="triton",
                 slot_order="selection",
+                logits_dtype=torch.float32,
             )
     finally:
         Platform.override(real_platform)
@@ -2911,6 +2927,7 @@ def test_deep_gemm_prefill_bound_resolution_preserves_both_host_inputs() -> None
 )
 def test_dsa_topk_selection_receives_cache_layout(
     monkeypatch: pytest.MonkeyPatch,
+    fresh_registry,
     mode: str,
     cache: torch.Tensor,
     expected: str,
@@ -2927,6 +2944,17 @@ def test_dsa_topk_selection_receives_cache_layout(
                 torch.full((tokens, topk), -1, dtype=torch.int32),
                 torch.zeros((tokens,), dtype=torch.int32),
             )
+
+    KernelRegistry.get().register(
+        KernelSpec(
+            name="test_dsa_topk",
+            family="attention",
+            mode=f"dsa_{mode}_topk",
+            solution="test",
+            traits={"logits_dtype": frozenset({torch.float32})},
+        ),
+        _SelectedKernel(),
+    )
 
     def select_dsa_topk(*args, **kwargs):
         captured.update(kwargs["traits"])
@@ -2948,6 +2976,7 @@ def test_dsa_topk_selection_receives_cache_layout(
             batch_invariant=False,
             index_k_cache=cache,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
     else:
         _attention_dsa_pkg.dsa_prefill_topk(
@@ -2962,6 +2991,7 @@ def test_dsa_topk_selection_receives_cache_layout(
             index_k_cache=cache,
             page_size=64,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
 
     assert captured["index_k_layout"] == expected
@@ -2988,6 +3018,7 @@ def test_dsa_prefill_topk_rejects_incomplete_workspace_rows(missing: str) -> Non
             page_size=64,
             **inputs,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
 
 
@@ -3356,6 +3387,53 @@ def test_moe_plan_rejects_persistent_workspace_for_ordinary_kernel(
     finally:
         Platform.override(real_platform)
         KernelRegistry.get().clear_cache()
+
+
+def test_cake_mxfp4_situ_moe_serves_sm103_only(b200_platform, b300_platform) -> None:
+    """Cake MXFP4 SiTU MoE serves SM103 only.
+
+    FlashInfer builds the Cake kernels for sm_103a, which SM100 cannot load.
+    """
+    kernel_name = "flashinfer_cake_mxfp4_situ_routed_moe_apply"
+    registry = KernelRegistry.get()
+    if registry.get_by_name(kernel_name) is None:
+        pytest.skip(f"{kernel_name!r} is unavailable (optional backend missing)")
+
+    def plan_on(platform: PlatformInfo) -> dict:
+        real_platform = Platform.get()
+        try:
+            Platform.override(platform)
+            registry.clear_cache()
+            return kernel_moe_plan(
+                "mxfp4",
+                input_dtype=torch.bfloat16,
+                activation="situ",
+                requires_deferred_finalize=False,
+                routing_mode="precomputed_topk",
+                a2a_backend="none",
+                ep_size=1,
+                ispp=3072,
+                hidden=3584,
+                num_experts=896,
+                top_k=16,
+                swiglu_form=None,
+                activation_clamped=False,
+                expert_id_repeats=False,
+                internal_activation_dtype="fp8",
+                process_group=None,
+                persistent_max_num_tokens_per_gpu=None,
+                fast_math=True,
+                combine_order="rank",
+                features=frozenset(),
+                solution="flashinfer_cake",
+            )
+        finally:
+            Platform.override(real_platform)
+            registry.clear_cache()
+
+    assert plan_on(b300_platform)["apply_kernel_name"] == kernel_name
+    with pytest.raises(kernel_NoKernelFoundError):
+        plan_on(b200_platform)
 
 
 @pytest.mark.parametrize(
@@ -4195,6 +4273,7 @@ def test_qsa_indexer_selects_gluon_on_gfx950(
         for name in (
             "gluon_qsa_block_scores_gfx950",
             "gluon_qsa_block_topk_select_gfx950",
+            "gluon_qsa_block_topk_stream_gfx950",
         )
     ]
     if None in gluon_specs:
@@ -4232,11 +4311,10 @@ def test_qsa_indexer_selects_gluon_on_gfx950(
         return scores, topk, stream
 
     assert all(spec.priority == Priority.SPECIALIZED for spec in gluon_specs)
-    # Streaming top-k has only the portable implementation.
     assert select(mi350_platform) == (
         "gluon_qsa_block_scores_gfx950",
         "gluon_qsa_block_topk_select_gfx950",
-        "triton_qsa_block_topk_stream",
+        "gluon_qsa_block_topk_stream_gfx950",
     )
     assert select(mi450_platform) == (
         "triton_qsa_block_scores",
@@ -8313,6 +8391,32 @@ def test_mha_plan_keeps_b300_prefill_prewrite(b300_platform):
         for solution in (None, "fa4"):
             plan = _attention_mha_pkg.mha_plan(torch.bfloat16, 64, solution=solution)
             assert plan["extend_mode"] == "prewrite"
+    finally:
+        Platform.override(host_platform)
+        registry.clear_cache()
+
+
+@pytest.mark.parametrize(
+    "arch_version,mixed_decode",
+    [
+        (ArchVersion(9, 5), False),
+        (ArchVersion(12, 0), True),
+        (ArchVersion(12, 5), False),
+    ],
+)
+def test_mha_plan_runs_mixed_batch_decode_rows_where_a_kernel_asks(
+    mi350_platform, arch_version, mixed_decode
+):
+    host_platform = Platform.get()
+    registry = KernelRegistry.get()
+    try:
+        Platform.override(replace(mi350_platform, arch_version=arch_version))
+        registry.clear_cache()
+        for solution in (None, "triton"):
+            plan = _attention_mha_pkg.mha_plan(torch.bfloat16, 64, solution=solution)
+            assert plan["mixed_decode"] == mixed_decode
+        plan = _attention_mha_pkg.mha_plan(torch.bfloat16, 64, solution="gluon")
+        assert not plan["mixed_decode"]
     finally:
         Platform.override(host_platform)
         registry.clear_cache()

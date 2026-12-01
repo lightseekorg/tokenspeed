@@ -70,6 +70,39 @@ encode requests.
 The launcher snapshots each rank's environment inside its start context so
 allocator preload hooks reach the child along with the native logging defaults.
 
+Runtime plugins may register `register_post_model_init_hook(name, hook)` through
+`tokenspeed.runtime.plugins.registry`. Each language-model engine rank invokes
+an immutable snapshot of these synchronous callbacks in name order, once during startup,
+after target and local draft loading, multimodal preparation and communication
+preparation, and before the first cache profile or allocation. Cache rebuilds
+do not invoke them again. Encode-only engines do not run these hooks.
+`PostModelInitContext` exposes launch parameters, model configurations, mapping,
+the local device and the world CPU process group; it exposes no device model. The group includes pipeline stages without
+a draft. Hooks own their synchronization, must run in the same order on every
+rank, and propagate failures to startup. Registration joins the plugin loader's
+normal recording and rollback.
+
+The host reads its tokenizer and preserves safetensors shapes from the selected
+files while loading weights, before this boundary. Dummy/config-only startup
+snapshots already-local safetensors headers if present, without downloading a
+checkpoint for this metadata. Unreadable optional dummy headers are warned
+about and leave an empty snapshot, so an incomplete checkpoint cannot prevent
+a weights-free startup. Later disk updates validate against the saved
+shapes rather than reopening the initial source. Rank-local state and custom
+loaders must supply canonical checkpoint shapes to support this comparison;
+their storage layouts need not match a regular checkpoint. Without a snapshot,
+new shards are still validated before loading. Explicit reload requests require
+the new checkpoint they name.
+
+Plugins must prepare their own metadata before retiring a source. The world
+CPU group coordinates one engine only: a source shared by independently
+starting engines (including prefill/decode or external frontends and encode
+services) requires cross-engine coordination owned by the plugin, or a separate
+copy for each engine. A barrier on this group alone cannot protect that source.
+Hooks must not retain GPU allocations after startup except in the memory
+saver's CPU-backed named regions, preserving zero occupancy on weights release
+and restoration on resume.
+
 What an engine registers with tells its frontend what it serves: the
 request types it takes (an encode server takes encode requests only), the
 field order of the positional structs on its wire, its role and, for a
@@ -79,6 +112,13 @@ may name a control operation by method (a control call, as SMG's gateway
 calls every scheduler it drives); the transport turns it into the engine's
 own operation and answers it under its call id once the operation's reply
 comes back, so the loop sees only its own operations.
+
+Session and cache-group demotion acknowledge immediately after the scheduler
+metadata mutation and replica agreement, before planning or waiting for another
+forward. The acknowledgment confirms all mirrored schedulers applied the mutation;
+attention-DP engines acknowledge independently. These replies confirm metadata
+changes, not device work retirement. Pause, flush, memory release and transfer
+retirement retain their existing drain fences.
 
 Scheduler load travels on the same output wire, including an empty batch at
 startup and at most once per second without token outputs. Reports carry
@@ -91,6 +131,29 @@ interpret an LCM block as a fixed-size token page.
 
 EPD encode-mode metric ownership and units are documented in
 [encoder-metrics.md](encoder-metrics.md).
+
+## Binary full-vocabulary outputs
+
+A request may set `return_full_vocab_topk` and select the server's fixed
+`--full-vocab-top-k` width through `top_logprobs_num`. Ingress requires
+sampled logprobs, a blockwise normalizer and the unmodified
+full-vocabulary temperature-one distribution; pipeline parallelism is refused.
+This does not change the semantics of ordinary requests in the same batch.
+
+The forward reports sampled logprobs and a flat binary matrix in output-token
+order, including verification padding. One pinned D2H allocation owns both;
+the existing copy event lands it before Rust copies the exported buffer views. The existing commit loop selects accepted
+positions, validates rows and appends only emitted tokens, stopping at the
+same condition as token output. The request owns the packed bytes, which the
+transport sends as `output_full_vocab_topk` (MessagePack binary). Public
+frontends decide how to consume these bytes; the event loop performs no
+external storage or publication I/O.
+
+P/D completion carries the first token's packed row beside its sampled
+logprob. Decode validates and owns it before appending later decode rows.
+Missing or invalid rows abort the requesting sequence rather than producing
+misaligned output; older peers can omit the frame only for ordinary requests.
+
 
 ## Request identity and submission failures
 
@@ -110,25 +173,24 @@ The check uses the scheduler's existing request lookup; it does not reclaim
 an id ahead of its in-flight work. Once both owners have released an id, this
 admission guard allows it again.
 
-The native frontend's `abort(rid)` only sends the ordinary wire abort. A
-client abort suppresses terminal output in the engine, so callers must not
-wait for a final chunk as its acknowledgment. `EngineClient::cancel` (Python
-`Frontend.cancel`) sends that same abort and then detaches the local stream.
-The stream yields `StreamError::Cancelled`, exposed by `next_outputs` as a
-`(rid, RequestCancelled)` exception value, after any already queued outputs.
-It creates no finish chunk or token/finish metrics. Only that stream and the
-client's in-flight count change; engine-reported load and slot, cache and
-transfer retirement keep their existing owners and fences.
+The native frontend's `abort(rid)` and `cancel(rid)` send the ordinary wire
+abort. After a successful send, the frontend detaches the original local
+stream if it is still attached and releases its in-flight count. After any
+queued outputs, `abort` delivers an empty token chunk with `finish_reason`
+set to `"abort"` and the latest reported token counts and verify rounds.
+Before the first output, it uses the submitted input ID count for prompt
+usage. `cancel` delivers `StreamError::Cancelled`, exposed by Python's
+`next_outputs` as a `(rid, RequestCancelled)` exception value. The engine owns
+its own load reports and releases slots, cache, and transfer resources at
+retirement.
 
-Cancellation returns `true` only when it closes the local stream. If a finish,
-stream error or another cancellation wins, its result is preserved and
-cancellation returns `false`. A failed send or a dropped cancellation future
-does not detach the stream: the caller can retry, even if the engine already
-received the abort. Stream drop and send cleanup compare the original local
-admission's channel before removing an entry. This protects a later local
-owner, but adds no wire identity: new submissions must use fresh request ids
-to avoid delayed output or abort messages reaching a reused id. Local closure
-is never evidence that engine resources are free.
+`abort` returns `true` when it sends the wire abort. `cancel` returns `true`
+when it detaches the local stream. A finish, stream error or another
+cancellation that wins the race keeps its result. A failed send or a dropped
+cancellation future leaves any still-active stream attached for retry, even
+if the engine already received the abort. Stream drop and send cleanup compare
+the original local admission's channel before removing an entry. Fresh request
+ids keep delayed wire output or abort messages from reaching a later request.
 
 On disaggregated engines, `bootstrap_room` carries the same one-active-request
 rule across distinct request IDs. Peer state is keyed by room, so every new
@@ -429,6 +491,25 @@ same issuing thread as the model's collectives, which keeps the cross-rank
 launch order. `epd_released`, a completion query, reports the slots whose
 copies finished, so the receiver leases them again.
 
+A failed embedding receive retains its published slots until the expected encode
+rank confirms that its writes retired. Empty shards hold no receive memory:
+their cancellation retries do not block memory drain. Cancellation retries
+continue without staged requests; elapsed time never releases a slot. Queued and
+executing writes own their retirement through RAII. Fanout destinations retire
+independently; unknown native-write outcomes pin those destinations and the shared
+source, blocking memory release until the transport can be torn down safely.
+Replies must match the receiver incarnation, room, lease generation and encode
+rank; retired generations and failed rooms cannot be revived by delayed messages.
+Empty-lease replay fences use the receiver incarnation and room, independently
+of physical slots. They remain until sender teardown, since messages have no
+bounded lifetime; their metadata grows with the number of distinct empty rooms.
+
+Duplicate rooms and conflicting destinations cannot replace existing ownership.
+Encode completion is consumed before its source admission is reused; successful
+receive slots wait for the data plane's local copy. These rules apply per rank
+under TP and row sharding, with replica-wide agreement on request admission.
+The lease-aware E/P wire requires matching versions.
+
 An EPD encode rank's loop is its own, with the same split. Each round the
 attention-TP group's first rank relays the frontend's requests to the
 others, in one exchange that also agrees on the send-ring slots free on
@@ -473,6 +554,10 @@ collective state. EAGLE-Harness chains a round's captured graphs on the GPU,
 behind the decode graph (`BaseDrafter.replay_decode_graph`), so what the
 forward queues after that graph (the verified-state commit, the outputs) runs
 beside the round too; an eager round polls a pinned flag to launch each depth.
+Draft graph overlap, on by default for eligible Eagle MTP decode graphs
+(`unified_path.md`), does the same within one captured decode graph: after its
+first draft step, the commit, outputs and next target metadata refresh run
+beside the rest of the draft chain.
 
 A JIT compilation on the forward thread is the same kind of stall, only
 longer: the round waits 100 ms to seconds while a kernel compiles for a new
@@ -930,6 +1015,14 @@ The default generator's graph seed and offset join the CPU-backed region when
 registered, before CUDA capture begins. They keep their addresses and values
 across weights sleep/wake; the graph's private temporary buffers remain
 discardable under the separate `cuda_graph` tag.
+
+When deterministic RS/AG is forced and communication fusion is disabled,
+startup does not allocate unused TRTLLM IPC or MNNVL workspaces. These would
+otherwise retain ordinary allocator segments across sleep even though the
+selected collective route never consumes them. Fusion that is enabled, either
+explicitly or by topology-dependent defaults, still prepares its workspace
+before serving. The skip therefore requires fusion to resolve to disabled;
+forcing deterministic RS/AG alone does not guarantee this.
 
 A resume containing NCCL uses the same-round operation gate: it waits until
 every attention-DP engine holds its resume before entering device collectives.
@@ -1404,7 +1497,7 @@ identical cancellation or status occupies at most one queued/in-flight entry.
 Queue refusal fails registration/manifest publication; partial publication
 still uses the cancellation fence. Cancellation polling retries refused or
 undelivered notifications. Network delivery itself remains best effort: a
-locally accepted message is not a remote acknowledgment. A connect or send
+locally accepted message is not a remote acknowledgment. A connect or send I/O
 failure discards that endpoint's queued backlog and retires its task; it does
 not spend another I/O timeout on every queued message. Requests still use
 their failure/timeout and cancellation paths. After 60 seconds with no queued
@@ -1413,6 +1506,30 @@ registry entry. The next send recreates them. Idle retirement and enqueue
 share a lock so a new message cannot be stranded on a closing FIFO; an old
 task's teardown cannot erase its replacement. Socket retirement does not
 retire cache identities, room tombstones or possible remote writes.
+
+Before buffering PD/EPD control frames, the project-owned ZMTP reader validates flags and
+enforces a 64 MiB payload limit per frame and multipart message, plus at most
+1024 frames per message. These sockets carry metadata; KV and embedding data
+use the transfer engine. Before READY, the handshake frame has a separate
+64 KiB limit checked before reading its body. Receive storage grows only with
+bytes actually received, never with an untrusted
+advertised length. A protocol error disconnects that peer while the PULL socket
+continues serving others; it cannot authorize request or page retirement.
+`tokenspeed-engine/crates/ts-pd/src/net/zmtp.rs`
+owns these checks and the TCP ZMTP 3.0 NULL/PUSH/PULL wire, below business-message
+decoding. It shares no receive state across connections. Each peer task owns
+its stream and dies on protocol errors or partial I/O cancellation; a listener
+owns and reaps those tasks. Inbound handshakes share the five-second I/O deadline.
+Accept errors preserve the listener and existing peer tasks: aborted or
+interrupted accepts retry immediately, while other errors log and back off
+asynchronously so resource exhaustion cannot busy-loop. The listener and its
+peers close when their task or runtime is explicitly shut down.
+The send path validates a whole message before writing it. An empty or
+over-budget local message is skipped without closing the connection or
+discarding its backlog; its pending notification reservation is released.
+Outgoing frame writes are buffered until the multipart message is complete,
+and receive errors log
+the remote TCP address. Other engine ZMQ sockets keep the upstream dependency.
 
 A decode cache's registration with a route is therefore acknowledged. Each
 registration carries an id; a prefill rank acknowledges it once the
@@ -1872,3 +1989,40 @@ remaining replay ahead of later plans. The control plane tracks retirement
 fences separately from scheduler cache operations. Peer export, cache clear
 and drain wait for replica completion, including releases queued after the
 last forward's results.
+
+### Sharded peer lookups during a forward
+
+A registered TP8/KVP8 replica has a private CPU mesh for peer progress. While the
+control thread waits in forward execution, completion, or attention-DP agreement,
+it can lend the scheduler to the peer worker when device copies are clear. Each
+member reports its scheduler round, wait site and forward sequence on that mesh.
+Only a matching window on every member permits a protocol step. The ordinary
+replica round also advances the same state machine and delivers its events to
+all eight schedulers. During protocol advancement, both paths take the local
+scheduler, protocol control and read-state locks in that order. A worker round
+forwards request attribution even when it has no scheduler events or landings.
+Device submission still requires the local plan fence.
+The reader publishes a landing only after member retirement and holder closure.
+
+Rank zero timestamps lookup dispatch and receipt on its monotonic clock. The
+receipt must precede the deadline, even if admission happens several rounds
+later. The protocol delivers an explicit miss for unanswered and suppressed
+lookups. This keeps the scheduler from expiring a request while a timely reply
+awaits replica agreement.
+
+For a timely offer, the reader leader prices the source pages needed beyond
+its local prefix. The decision travels with the offer in the replica report
+before HBM reservation. Estimates distinguish holder width, node locality and
+each combination of Device, Host and Disk source tiers. Reservation binds the
+feedback bucket to the source pages paired with the actual destination slots.
+The leader records one sample when the request lands or falls back. The sample
+runs from PIN through group read retirement, or through fallback if retirement
+is still unknown. A late close or retirement cannot charge the request again.
+
+The scheduler retains the original offer with a waiting request. At admission
+the reader can reconstruct an expired attempt from that checkpoint. If the
+holder's unpinned offer has expired, its reply permits one fresh lookup of the
+same prefix in the same generation. Only a newer offer with exactly the original
+boundary, prefix and page manifest can be pinned. All holder members revalidate
+their own pages while acquiring references. A partial PIN aborts the group and
+releases acquired references. A live offer takes the original direct PIN path.

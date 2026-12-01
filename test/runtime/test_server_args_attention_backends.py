@@ -131,7 +131,7 @@ class TestAttentionBackendChoices:
         import tokenspeed.runtime.layers.attention.backends  # noqa: F401
 
         for flag in ("--attention-backend", "--drafter-attention-backend"):
-            registry.validate_attention_backend_name("trtllm_mla", flag=flag)
+            registry.validate_attention_backend_name("mla", flag=flag)
             registry.validate_attention_backend_name(
                 registry.HYBRID_LINEAR_ATTN_BACKEND, flag=flag
             )
@@ -766,7 +766,9 @@ class TestKdaBackendPolicy:
                 "tokenspeed_kernel.ops.attention.kda.cute_dsl.cutedsl_kda_supported",
                 return_value=False,
             ),
-            pytest.raises((ValueError), match=("requires an NVIDIA sm_100 or sm_103")),
+            pytest.raises(
+                (ValueError), match=("requires an NVIDIA sm_100, sm_103 or sm_107")
+            ),
         ):
             kda.resolve_kda_backend("cutedsl_kda")
 
@@ -824,7 +826,8 @@ class TestPagedRouterNameResolution:
 
 
 class TestDecodeHostL2:
-    def test_decode_enables_host_l2_without_prefix_matching(self):
+    @pytest.mark.parametrize("in_forward", [False, True])
+    def test_decode_enables_host_l2_without_prefix_matching(self, in_forward):
         args = object.__new__(ServerArgs)
         args.disaggregation_mode = "decode"
         args.kv_parallel_size = 1
@@ -832,11 +835,24 @@ class TestDecodeHostL2:
         args.enable_kvstore = False
         args.enable_prefix_caching = False
         args.kvstore_io_backend = "kernel"
+        args.enable_state_checkpoint_in_forward = in_forward
 
         args._handle_kvstore()
         args.validate_cache_options()
 
         assert args.enable_kvstore
+
+
+@pytest.mark.parametrize("role", ["null", "prefill", "encode"])
+def test_cache_validation_rejects_in_forward_checkpoints_without_prefix_caching(role):
+    args = object.__new__(ServerArgs)
+    args.disaggregation_mode = role
+    args.enable_kvstore = False
+    args.enable_prefix_caching = False
+    args.enable_state_checkpoint_in_forward = True
+
+    with pytest.raises(ValueError, match="requires prefix caching"):
+        args.validate_cache_options()
 
 
 class TestDisaggregationGraphFlags:

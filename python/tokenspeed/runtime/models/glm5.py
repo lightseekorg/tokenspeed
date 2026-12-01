@@ -46,6 +46,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
 )
 from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
 from tokenspeed_kernel.ops.embedding.triton import mla_rope_set_kv_buffer_args
+from tokenspeed_kernel.ops.metadata import expand_k_row_requests
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from torch import nn
 from transformers import PretrainedConfig
@@ -789,14 +790,13 @@ class GlmDsaSparseAttentionMixin:
                 capturing=capturing,
             )
             if dcp_index is None:
-                requests = (
-                    torch.arange(q.shape[0], device=q.device, dtype=torch.int32)
-                    // q_len_per_req
-                )
-                causal_lens = (
-                    seq_lens[requests.long()]
-                    - (q_len_per_req - 1)
-                    + torch.arange(q.shape[0], device=q.device) % q_len_per_req
+                requests = torch.empty(q.shape[0], device=q.device, dtype=torch.int32)
+                causal_lens = torch.empty_like(requests)
+                expand_k_row_requests(
+                    seq_lens,
+                    k=q_len_per_req,
+                    requests_out=requests,
+                    ends_out=causal_lens,
                 )
                 dcp_index = build_dcp_index_metadata(
                     q,
@@ -808,6 +808,7 @@ class GlmDsaSparseAttentionMixin:
                     placement=placement,
                     page_size=page_size,
                     index_k_format=ctx.token_to_kv_pool.index_k_format,
+                    logits_dtype=self.indexer_logits_dtype,
                 )
             if (
                 self.owned_decode_topk
@@ -857,6 +858,7 @@ class GlmDsaSparseAttentionMixin:
                     q_scales=q_scales,
                     query_group_size=q_len_per_req,
                     index_k_format=ctx.token_to_kv_pool.index_k_format,
+                    logits_dtype=self.indexer_logits_dtype,
                 )
                 local_topk_to_global_slots(
                     local_topk_offsets=offsets,
@@ -888,6 +890,7 @@ class GlmDsaSparseAttentionMixin:
                 slot_order=global_server_args_dict["dsa_slot_order"],
                 index_k_format=ctx.token_to_kv_pool.index_k_format,
                 solution=self.decode_topk_solution,
+                logits_dtype=self.indexer_logits_dtype,
             )
         return GlmDsaDecodeTopK(
             topk_indices=topk_indices,
@@ -1112,6 +1115,7 @@ class GlmDsaSparseAttentionMixin:
                 out=out,
                 lens_out=lens_out,
                 index_k_format=index_k_format,
+                logits_dtype=self.indexer_logits_dtype,
             )
 
         num_rows = q.shape[0]
@@ -1264,6 +1268,7 @@ class GlmDsaSparseAttentionMixin:
                 row_owner=row_owner,
                 q_scales=q_scales,
                 index_k_format=ctx.token_to_kv_pool.index_k_format,
+                logits_dtype=self.indexer_logits_dtype,
             )
             workspace_indices = torch.where(
                 offsets >= 0, offsets + global_starts.unsqueeze(1), -1
@@ -1390,6 +1395,7 @@ class GlmDsaSparseAttentionMixin:
             page_size=ctx.token_to_kv_pool.index_k_page_size,
             columns=columns,
             index_k_format=ctx.token_to_kv_pool.index_k_format,
+            logits_dtype=self.indexer_logits_dtype,
         )
 
     def _index_launch_prologue(
@@ -2069,6 +2075,10 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
             self.kv_a_layernorm,
         )
         self.index_topk = config.index_topk
+        self.indexer_logits_dtype = {
+            "float32": torch.float32,
+            "bfloat16": torch.bfloat16,
+        }[global_server_args_dict["indexer_logits_dtype"]]
         self.is_nextn = is_nextn
         # Every rank selects every prefill row (validated configuration).
         self.prefill_topk_tp_split = False

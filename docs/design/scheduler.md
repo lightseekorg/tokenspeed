@@ -323,7 +323,26 @@ capacity model (§1.4) states the same split.
 
 ### 1.1 Head-of-line: an incomplete prefill holds the queue
 
-`holdsHeadOfLine` breaks the candidate loop after scheduling a chunk of a
+Local prefill scheduling is selected once when Scheduler is constructed.
+The PrefillPolicy factory selects fifo or short-prefill-first through
+`--prefill-scheduling-policy`. The `--enable-short-prefill-first` flag is
+temporarily retained for backward compatibility; use
+`--prefill-scheduling-policy short-prefill-first` for new configurations and
+migrate existing uses to it. Omitting both selectors preserves the existing
+default; supplying both is rejected.
+This controls local engine admission order; gateway routing is configured
+separately.
+These are the two production policies. Their Schedule methods
+run one shared serial template, and PrefillSchedulingContext reuses the
+scheduler's existing admission operations. Policies carry the request pointer
+and its position in the round's stable candidate span together. The context
+checks both in constant time before peer landing or admission, rejecting
+out-of-range positions and mismatched requests without rescanning the queue.
+Peer selection and the prefill
+gate run before carry probes, preserving the bounded probe window. Head-of-line stopping,
+oldest-request protection and P-role carry/fill retain the rules below.
+
+The serial policy stops selecting candidates after scheduling a chunk of a
 prefill that is still incomplete. Nothing behind it is scheduled that round
 (on the P role, whole prompts complete beside it in the budget its chunk
 leaves; see the end of this section). A resident chunk that fails
@@ -346,7 +365,7 @@ inside the same plan build (`SchedulePrefillEvent` picks the successor state
 by whether the window reaches `PrefillSize()`), so a prompt scheduled in full
 never holds the line. A round can therefore carry **several prefills that
 complete this round plus at most one truncated one — and the truncated one is
-necessarily last**, because `holdsHeadOfLine` seals the phase the moment it
+necessarily last**, because the serial policy seals the phase the moment it
 appears; a chunk that carries whole prompts (end of this section) is admitted
 before them, but its row moves behind theirs. The runtime relies on this order
 (`unified_path.md`, "Prefill requests without generated outputs"). With 6K of
@@ -392,8 +411,8 @@ keeps the prompts within N or the budget left, whichever is more: N bounds
 what the chunk gives way to, not what completes beside it. A prompt sharing
 the junction the chunk ends at is not filled — the State there is published
 only when the next chunk is admitted — and resumes there later. With
-`--enable-short-prefill-first` the fill takes the ranked prompts instead of
-the list (see the following paragraphs).
+`--prefill-scheduling-policy short-prefill-first` the fill takes the ranked
+prompts instead of the list (see the following paragraphs).
 No carried or filled prompt holds the head of line, so the round is still
 *completing prefills + at most one truncated prefill*, and the truncated one
 still runs last: `carryWholePrompts` then moves its row behind the carried
@@ -426,9 +445,10 @@ carried prompt could make the chunk's own request that victim.
 
 
 **New prompts retain submission order by default.**
-`--enable-short-prefill-first` opts in to ordering by prompt tokens minus
-currently reusable Device or Host prefixes, plus any tokens replayed to
-regenerate replayable groups; equal work preserves submission order. Resident chunks retain priority. The policy applies to P and fused
+`--prefill-scheduling-policy short-prefill-first` opts in to ordering by prompt
+tokens minus currently reusable Device or Host prefixes, plus any tokens
+replayed to regenerate replayable groups; equal work preserves submission
+order. Resident chunks retain priority. The policy applies to P and fused
 local prefill; D's remote admission and decode ordering are unchanged.
 
 Only the oldest waiting prompt counts successful later first admissions.
@@ -2472,3 +2492,41 @@ completed on the replica, since the source execution stream cannot order an
 incoming RDMA read. The reader can use local compute. PINs for prefixes held
 entirely in Host or Disk and existing leases continue independently. The same
 completion tracking protects cache clear and drain.
+
+## Checkpoint production and retention
+
+Resolve production configuration, publication rules and retention hints once at
+startup. Runtime capability validation still requires every State consumer to
+write an interior output. Scheduler production and finish paths consume the
+resolved contracts; default LRU preserves its filters and hints, while GDS
+suppresses superseded hints on both tiers. Unsupported configurations fail
+before constructing cache pools.
+
+The materialization plan carries each group's extra State output demand and
+history/window/sink requirements. These enter the existing allocation and
+publication-before-reclaim path. A materialized result records the computed
+frontier as well as owning output handles. `CheckpointPublication` describes
+completed views; `CompletedPages` remains its adapter name.
+
+The output's RAII lifecycle distinguishes allocated, materialized, published
+and cancelled outputs. A failed admission can retry its already materialized
+output without registering it or counting it twice. Only publication commit
+marks it published; destruction of an unpublished output records cancellation.
+
+`CheckpointMaterializationPlan` resolves chunk shaping, the existing checkpoint
+target and its in-forward offset together. Its extra State output is an
+allocation demand, not a published recovery point. If that output does not fit,
+`WithoutExtraOutput` keeps the same target and ends the chunk there; a carried
+prompt that must complete still waits instead. Both first and subsequent
+chunks use this contract. Existing runtime checkpoint offsets and output-block
+adapters remain unchanged.
+
+Once the computed frontier reaches a reserved checkpoint,
+`TakeMaterializedCheckpoint` returns its owning `MaterializedCheckpoint` value.
+Publication moves those outputs into the published holder and registers their
+existing canonical identities. Natural prompt/end filtering is unchanged.
+Retention is a later decision under capacity pressure, using the Device
+LRU/GDS policy described in [cache-concepts](cache-concepts.md#hybrid-recovery-eviction).
+Explicit demotion causes distinguish superseded retention hints from a peer
+handoff. A policy choice changes retention without adding another forward path
+or requesting different checkpoint targets.

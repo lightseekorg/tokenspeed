@@ -515,17 +515,11 @@ def poll(scratch, offsets, tag, plan: gl.constexpr):
 
 
 @gluon.jit
-def poll_waves(scratch, offsets, tag, spin, plan: gl.constexpr):
-    """:func:`poll` by the waves whose ``spin`` (one value per thread, in
-    :func:`lane_layout`) is non-zero. The other waves skip the loop, and
-    their payloads are undefined."""
-    return _payload(_poll_n(scratch, (offsets,), tag, spin, "agent", None, plan)[0])
-
-
-@gluon.jit
 def poll_many_waves(scratch, offsets, tag, spin, plan: gl.constexpr):
-    """:func:`poll_waves` of a tuple of at most four index tensors (any
-    layouts) in one round trip. Returns the tuple of their payloads."""
+    """:func:`poll` of a tuple of at most four index tensors (any layouts) in
+    one round trip, by the waves whose ``spin`` (one value per thread, in
+    :func:`lane_layout`) is non-zero. The other waves skip the loop, and
+    their payloads are undefined. Returns the tuple of their payloads."""
     return _poll_many_waves(scratch, offsets, tag, spin, "agent", None, plan)
 
 
@@ -539,13 +533,6 @@ def _poll_many_waves(
     for k in gl.static_range(len(offsets)):
         payloads += (_payload(pairs[k]),)
     return payloads
-
-
-@gluon.jit
-def poll_many(scratch, offsets, tag, plan: gl.constexpr):
-    """:func:`poll` of a tuple of index tensors (any layouts), four per round
-    trip. Returns the tuple of their payloads."""
-    return _poll_many(scratch, offsets, tag, "agent", None, plan)
 
 
 @gluon.jit
@@ -1071,8 +1058,6 @@ __all__ = [
     "lane_layout",
     "launch_tag",
     "poll",
-    "poll_many",
-    "poll_waves",
     "pre_poll",
     "put",
 ]
