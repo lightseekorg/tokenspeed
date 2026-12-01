@@ -156,6 +156,11 @@ FlashInfer TRT-LLM MXFP4 defaults to standard SwiGLU (`silu(gate) * up`)
 when the layer supplies no activation parameters. Explicit SwiGLU and SiTU
 parameters come from the model.
 
+The SiTU kernel (`flashinfer_trtllm_mxfp4_situ_moe_apply`) serves SM100
+through SM107: on SM107 FlashInfer builds `fused_moe_trtllm_sm107`, whose
+MXFP8 x MXFP4 SiTU cubins cover the same tile configurations as SM100's. The
+SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply`) stay on SM100 and SM103.
+
 ### Opt-in SM90 block-FP8 grouped MoE
 
 `prepare_sm90_fp8_moe(mode=...)` prepares a callable before warmup and graph
