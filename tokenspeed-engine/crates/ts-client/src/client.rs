@@ -675,8 +675,10 @@ impl EngineClient {
     /// keep `max_age` above its worst case instead of withdrawing on the
     /// first sample; a rank blocked that way cannot be told from a dead one.
     /// A quiet subset while other engines keep reporting points at those
-    /// engines; the whole group quiet points at a blocked group, not at every
-    /// rank dying at once, so never withdraw on a non-empty set alone.
+    /// engines, and is the case this method exists for. The whole group quiet
+    /// at once is ambiguous: it is more likely a blocked group than every
+    /// rank dying together, so withdraw on an all-stale set only when the
+    /// caller knows it asked for no blocking operation.
     /// The result is advisory and recoverable: a later report clears an
     /// engine, and after the client closes no reports arrive, so every engine
     /// eventually becomes stale. Routing keeps selecting a stale engine
