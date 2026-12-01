@@ -30,7 +30,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile, is_amd
 
 pytestmark = pytest.mark.skipif(not is_amd(), reason="Iris requires AMD ROCm")
@@ -60,9 +60,6 @@ def test_attention_row_vector_codegen(
 ):
     """Preserve vector payload traffic and completion signaling for runtime rows."""
     from tokenspeed_kernel._triton import gluon, triton
-    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
-        iris_arch_policy,
-    )
     from tokenspeed_kernel.ops.communication._iris.kimi_k3.allreduce_sharded import (
         iris_k3attn_pull_scatter,
         iris_k3attn_pull_scatter_published,
@@ -177,16 +174,7 @@ def _attention_worker(rank: int, port: int) -> None:
         world_size=8,
         timeout=timedelta(seconds=180),
     )
-    try:
-        group = dist.new_group(backend="nccl", timeout=timedelta(seconds=180))
-        _check_attention_mix(rank, device, group)
-    finally:
-        dist.destroy_process_group()
-
-
-def _check_attention_mix(
-    rank: int, device: torch.device, group: dist.ProcessGroup
-) -> None:
+    group = dist.new_group(backend="nccl", timeout=timedelta(seconds=180))
     from tokenspeed_kernel.ops.communication._iris.kimi_k3 import (
         prepare_k3_communication,
     )
@@ -194,8 +182,6 @@ def _check_attention_mix(
         iris_k3attn_mix_push_gather,
         iris_k3attn_pull_scatter,
         iris_k3attn_push_gather,
-        k3_fuses_mix,
-        k3_launch_config,
     )
 
     k3_state = prepare_k3_communication(
@@ -290,13 +276,10 @@ def _check_attention_mix(
                     expected, history, score, norm, valid_blocks
                 )
                 partial.copy_(source)
-                variant = (
-                    k3_fuses_mix(m, valid_blocks),
-                    valid_blocks,
-                    prefix is not None,
-                    history.stride(1),
-                    k3_launch_config(m),
+                fused = (m < 1024 or m >= 4096) and (
+                    valid_blocks <= 6 or (m >= 7680 and valid_blocks <= 8)
                 )
+                variant = (fused, valid_blocks, prefix is not None, history.stride(1))
                 with ExitStack() as stack:
                     if variant in warmed_variants:
                         for kernel in (
@@ -661,6 +644,7 @@ def _check_attention_mix(
             )
             torch.testing.assert_close(results[4], expected_moe, atol=0, rtol=0)
     assert pointers == tuple(t.data_ptr() for t in buffers)
+    dist.destroy_process_group()
 
 
 @pytest.mark.skipif(
