@@ -78,8 +78,10 @@ use crate::{
     control::{self, ControlConfig, Controls, Drain, Effect},
     disk::{DiskError, DiskTier},
     eplb::{self, InternalOp, SlotMoves},
-    grammar::{self as grammar_cache, GrammarKey, Grammars, InvalidGrammar, Lookup},
-    ingress::{self, Admission, Admitted, IngressLimits},
+    grammar::{
+        self as grammar_cache, GrammarKey, Grammars, InvalidGrammar, Lookup, ThinkingBudgetTokens,
+    },
+    ingress::{self, Admission, Admitted, Constraint, IngressLimits},
     kv_events::KvEventPublisher,
     l3::{L3Error, Tier},
     output::{
@@ -1862,6 +1864,23 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.data_plane
             .attach_grammars(&[(rid.to_owned(), handle, stop_token_ids)])?;
         Ok(true)
+    }
+
+    /// Attach the matcher that holds a request's thinking block to `budget`
+    /// tokens. It never ends the request, so it has no stop tokens.
+    fn start_thinking_budget(
+        &mut self,
+        rid: &str,
+        tokens: &ThinkingBudgetTokens,
+        budget: u64,
+    ) -> Result<(), LoopError> {
+        let matcher = Grammars::thinking_matcher(tokens, budget).map_err(LoopError::Control)?;
+        let (handle, matcher) = ts_grammar::table::register(matcher);
+        self.outputs
+            .attach_grammar(rid, RequestGrammar { handle, matcher });
+        self.data_plane
+            .attach_grammars(&[(rid.to_owned(), handle, Vec::new())])?;
+        Ok(())
     }
 
     /// Whether each row of `batch` advances its grammar, if any row has
@@ -4264,21 +4283,28 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 embeddings: admission.embeddings,
                 _room_lease: room_lease,
             };
-            if let Some(key) = admission.grammar {
-                // A cache hit admits at once, unless the replica must first
-                // agree it is ready on every rank.
-                let grammars = self
-                    .grammars
-                    .as_mut()
-                    .expect("the ingress admits grammars only with a backend");
-                let (lookup, hit) = grammars.lookup(&key);
-                if !hit || self.ranks.replica.size() > 1 {
-                    self.grammar_queue.push((submission, key, Instant::now()));
-                    continue;
+            match admission.constraint {
+                Some(Constraint::Grammar(key)) => {
+                    // A cache hit admits at once, unless the replica must first
+                    // agree it is ready on every rank.
+                    let grammars = self
+                        .grammars
+                        .as_mut()
+                        .expect("the ingress admits grammars only with a backend");
+                    let (lookup, hit) = grammars.lookup(&key);
+                    if !hit || self.ranks.replica.size() > 1 {
+                        self.grammar_queue.push((submission, key, Instant::now()));
+                        continue;
+                    }
+                    if !self.start_grammar(&submission.rid, &key, lookup, outputs, released)? {
+                        continue;
+                    }
                 }
-                if !self.start_grammar(&submission.rid, &key, lookup, outputs, released)? {
-                    continue;
+                // A budget compiles nothing, so the request goes on at once.
+                Some(Constraint::ThinkingBudget { tokens, budget }) => {
+                    self.start_thinking_budget(&submission.rid, &tokens, budget)?;
                 }
+                None => {}
             }
             submissions.push(submission);
         }

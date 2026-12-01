@@ -286,7 +286,9 @@ impl Guard {
     }
 }
 
-/// [`Matcher::traverse_draft_tree`] for a guarded matcher.
+/// [`Matcher::traverse_draft_tree`] for a matcher whose state xgrammar's walk
+/// cannot consult (a guarded one, or a thinking budget): the walk goes
+/// through the matcher's own methods.
 ///
 /// # Safety
 ///
