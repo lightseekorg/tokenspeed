@@ -547,6 +547,8 @@ class ServerArgs:
     # to decode; below it --max-consecutive-prefill-rounds still ends a run of
     # prefill rounds that hold a decode back. 0 always owes the interval.
     prefill_interval_min_decoding: int = 0
+    # None preserves the legacy short-prefill flag and its default FIFO order.
+    prefill_scheduling_policy: str | None = None
     enable_short_prefill_first: bool = False
     # The fused engine's prefill-delay gate (docs/design/prefill-delay.md):
     # prefill work is held for a window of decode rounds and then batched, so
@@ -811,6 +813,8 @@ class ServerArgs:
     deepseek_v4_indexer_prefill_max_logits_mb: int = 512
     # DeepSeek V4.1 Engram host tables. Off by default (GPU-sharded).
     engram_host_table: bool = False
+    engram_group_size: int | None = None
+    engram_group_store: str | None = None
     engram_host_table_dir: str | None = None
     engram_host_table_layout: str = "auto"
     engram_host_table_alloc: str = "auto"
@@ -985,6 +989,8 @@ class ServerArgs:
     prefill_graph_max_tokens: int | None = None
     # Explicit prefill bucket list; unset = the relative-stride ladder (see get_prefill_token_buckets).
     prefill_graph_capture_sizes: list[int] | None = None
+    # CED decoder token rows. An empty or omitted list uses window-based sizes.
+    prefill_graph_decoder_capture_token_sizes: list[int] | None = None
     # Request capacities for inline attention; unset keeps the minimum per bucket.
     prefill_graph_capture_batch_sizes: list[int] | None = None
     cudagraph_capture_sizes: list[int] | None = None
@@ -1374,6 +1380,14 @@ class ServerArgs:
             download,
             download_dir=self.download_dir,
         )
+        if (
+            self.engram_group_size is not None
+            and architectures is not None
+            and "DeepseekV41ForCausalLM" not in architectures
+        ):
+            raise ValueError(
+                f"Engram group shards require a DeepSeek V4.1 target, got {architectures}"
+            )
         if (
             (
                 self.owned_attention_output != "reduce-scatter"
@@ -2656,6 +2670,9 @@ class ServerArgs:
         from tokenspeed.runtime.plugins.server_args import validate_extra_server_args
 
         validate_extra_server_args(self)
+        from tokenspeed.runtime.sampling.registry import validate_sampling_backend_name
+
+        validate_sampling_backend_name(self.sampling_backend)
         _require_choice("--numerics", self.numerics, NUMERICS_ENVELOPES)
         _require_choice(
             "--owned-attention-output",
@@ -3650,9 +3667,45 @@ class ServerArgs:
                 "--init-expert-location or --expert-distribution-recorder-mode)."
             )
 
+    def validate_engram_group(self) -> None:
+        if self.engram_group_size is None and self.engram_group_store is None:
+            return
+        if (
+            type(self.engram_group_size) is not int
+            or self.engram_group_size < 2
+            or not self.engram_group_store
+        ):
+            raise ValueError(
+                "Engram group shards need --engram-group-size >= 2 and --engram-group-store"
+            )
+        if self.engram_group_size < self.mapping.world_size:
+            raise ValueError(
+                "Engram group size must include all GPUs of the participating engines"
+            )
+        if self.disaggregation_mode == "encode":
+            raise ValueError("An encoder-only engine has no Engram tables to share")
+        if self.enable_memory_saver or self.model_update_config is not None:
+            raise ValueError(
+                "Engram group shards are immutable and stay mapped while peers serve"
+            )
+        if self.load_format not in ("auto", "safetensors", "dummy"):
+            raise ValueError(
+                "Engram group shards require safetensors, auto or dummy loading"
+            )
+        if (
+            self.engram_host_table_layout != "auto"
+            or self.engram_host_table_alloc == "mmap"
+            or self.engram_host_table_dir is not None
+            or self.engram_host_table_numa != "interleave"
+        ):
+            raise ValueError(
+                "Engram group shards use one cuMem slice per GPU; use --engram-host-table to place it in host NUMA memory"
+            )
+
     def validate(self):
         # Disaggregation resolution can disable caching (the encode role).
         self.validate_prefix_cache_eviction()
+        self.validate_engram_group()
         self.validate_decode_extra_slots()
         if (
             type(self.ttft_trace_sampling_percentage) is not int
@@ -3678,6 +3731,17 @@ class ServerArgs:
             raise ValueError("--input-logprob-chunk-tokens must be positive")
         if self.chunk_prefill_kv_size is not None and self.chunk_prefill_kv_size <= 0:
             raise ValueError("--chunk-prefill-kv-size must be positive")
+        if self.prefill_scheduling_policy is not None:
+            _require_choice(
+                "--prefill-scheduling-policy",
+                self.prefill_scheduling_policy,
+                ("fifo", "short-prefill-first"),
+            )
+            if self.enable_short_prefill_first:
+                raise ValueError(
+                    "--prefill-scheduling-policy cannot be combined with "
+                    "--enable-short-prefill-first; choose one prefill policy"
+                )
         if self.prefill_decode_interval < 0:
             raise ValueError("--prefill-decode-interval must be non-negative")
         if self.prefill_decode_interval and self.disaggregation_mode != "null":
@@ -3961,7 +4025,6 @@ class ServerArgs:
                 "auto",
                 "pt",
                 "safetensors",
-                "instanttensor",
                 "runai_streamer",
                 "npcache",
                 "dummy",
@@ -3973,9 +4036,6 @@ class ServerArgs:
             "is not available. "
             '"pt" will load the weights in the pytorch bin format. '
             '"safetensors" will load the weights in the safetensors format. '
-            '"instanttensor" accelerates safetensors loading on NVIDIA GPUs '
-            "via distributed loading, pipelined prefetching, and direct I/O "
-            "(with optional GPUDirect Storage support). "
             '"runai_streamer" streams safetensors weights from local storage '
             "or cloud object stores (gs://, s3://) via Run:ai Model Streamer. "
             '"npcache" will load the weights in pytorch format and store '
@@ -4141,12 +4201,27 @@ class ServerArgs:
             "docs/design/scheduler.md section 1.1.",
         )
         parser.add_argument(
+            "--prefill-scheduling-policy",
+            choices=("fifo", "short-prefill-first"),
+            default=ServerArgs.prefill_scheduling_policy,
+            help="Local prefill scheduling policy: fifo preserves submission "
+            "order; short-prefill-first ranks remaining work after Device/Host "
+            "prefix reuse, including replay, with stable ties. The oldest "
+            "waiting request gains priority after eight successful bypasses; "
+            "resident chunks retain priority. Applies to fused and prefill "
+            "roles. Omitted by default to preserve the legacy selector. "
+            "Cannot be combined with --enable-short-prefill-first.",
+        )
+        parser.add_argument(
             "--enable-short-prefill-first",
             action="store_true",
             default=ServerArgs.enable_short_prefill_first,
-            help="Prefer new local prefill requests with less uncached work, with "
+            help="Legacy flag temporarily retained for backward compatibility. "
+            "Use --prefill-scheduling-policy short-prefill-first instead. "
+            "Prefer new local prefill requests with less uncached work, with "
             "oldest-request starvation protection. Off by default; resident "
-            "chunks retain priority. Applies to fused and prefill roles.",
+            "chunks retain priority. Applies to fused and prefill roles. "
+            "Cannot be combined with --prefill-scheduling-policy.",
         )
         parser.add_argument(
             "--enable-mixed-batch",
@@ -5029,7 +5104,7 @@ class ServerArgs:
             "(cutedsl_kda > flashkda > fla). Named backends are NVIDIA-specific: "
             "'fla' uses the portable FLA scan, 'flashkda' uses the optional "
             "FlashKDA library (source build, SM90+), and 'cutedsl_kda' uses the "
-            "FlashInfer CuTe DSL KDA prefill kernel on SM100/SM103. 'cudnn' uses FlashInfer's "
+            "FlashInfer CuTe DSL KDA prefill kernel on SM100/SM103/SM107. 'cudnn' uses FlashInfer's "
             "cuDNN KDA prefill engine on SM100/SM103. Decode is unaffected.",
         )
         parser.add_argument(
@@ -5087,6 +5162,10 @@ class ServerArgs:
             "holds one maximum-length context plus one --chunked-prefill-size "
             "chunk, with that chunk's remapped slots and attention output, and "
             "is reserved from the KV cache budget before the pool is sized. "
+            "On SM107 with 24 query and 2 KV heads per rank, such calls of up "
+            "to --chunked-prefill-size rows read the FP8 cache directly with "
+            "the CuTe kernel's FP8 prefill tactic instead, without the context "
+            "limits, and only the attention output is reserved. "
             "Startup fails for a model without QSA layers, another KV cache "
             "dtype (mxfp8 included), chunked prefill below 2048 tokens or "
             "disabled, or a GPU without the CuTe QSA kernel. The decode role, "
@@ -5221,6 +5300,18 @@ class ServerArgs:
                 "memory and gather rows through UVA. Frees HBM for KV cache. "
                 "See --engram-host-table-layout. Requires enough host RAM."
             ),
+        )
+        parser.add_argument(
+            "--engram-group-size",
+            type=int,
+            default=ServerArgs.engram_group_size,
+            help="Total GPUs sharing the V4.1 Engram tables in one NVLink domain. "
+            "All workers need access to the same IMEX channel.",
+        )
+        parser.add_argument(
+            "--engram-group-store",
+            default=ServerArgs.engram_group_store,
+            help="Fresh shared directory for the Engram group startup rendezvous.",
         )
         parser.add_argument(
             "--engram-host-table-dir",
@@ -5759,7 +5850,7 @@ class ServerArgs:
             "--prefill-graph-max-tokens",
             type=int,
             default=ServerArgs.prefill_graph_max_tokens,
-            help="Largest token bucket captured by the breakable prefill CUDA "
+            help="Largest encoder or ordinary prefill token bucket captured by the CUDA "
             "graph. Default (unset) = min(8192, chunked-prefill size); "
             "0 disables.",
         )
@@ -5784,6 +5875,16 @@ class ServerArgs:
             nargs="+",
             help="Compatibility alias for --prefill-graph-capture-token-sizes. "
             "Specify only one spelling.",
+        )
+        parser.add_argument(
+            "--prefill-graph-decoder-capture-token-sizes",
+            metavar="ROWS",
+            type=int,
+            nargs="+",
+            help="CED decoder CUDA graph capacities in retained token rows. "
+            "Explicit sizes are independent of the encoder buckets. By default, "
+            "capture powers of two below the decoder window, then window-sized "
+            "steps with coarser spacing for larger batches.",
         )
         parser.add_argument(
             "--prefill-graph-capture-batch-sizes",

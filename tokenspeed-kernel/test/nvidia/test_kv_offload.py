@@ -34,27 +34,28 @@ from tokenspeed_kernel.ops.kvcache import offload  # noqa: E402
 
 
 @pytest.mark.parametrize("rid_dtype", [torch.int32, torch.int64])
-def test_dynamic_rows_do_not_compile(rid_dtype):
+@pytest.mark.parametrize("output_dtype", [torch.int32, torch.int64])
+def test_dynamic_rows_do_not_compile(rid_dtype, output_dtype):
     host = torch.arange(512 * 16, dtype=torch.int16).reshape(512, 1, 16).pin_memory()
     device = torch.zeros((32 * 40, 1, 16), dtype=torch.int16, device="cuda")
     rids = torch.arange(32, dtype=rid_dtype, device="cuda")
     positions = torch.full((32,), 5, dtype=torch.int32, device="cuda")
-    full = rids.to(torch.int32) + 200
-    keys = torch.full((32 * 40,), -1, dtype=torch.int32, device="cuda")
-    slots = torch.empty_like(rids)
+    full = rids.to(torch.int64) + 200
+    keys = torch.full((32 * 40,), -1, dtype=torch.int64, device="cuda")
+    slots = torch.empty_like(full)
     accepted = torch.ones_like(rids)
-    accepted_full = torch.empty_like(rids)
+    accepted_full = torch.empty_like(full)
     seeded = torch.zeros_like(rids)
     lru = torch.empty(32 * 32, device="cuda", dtype=torch.int32)
     order = torch.empty_like(lru)
     free_counts = torch.empty_like(rids)
     miss_counts = torch.empty_like(rids)
-    miss_ids = torch.empty(32 * 8, device="cuda", dtype=torch.int32)
+    miss_ids = torch.empty(32 * 8, device="cuda", dtype=torch.int64)
     miss_dst = torch.empty_like(miss_ids)
-    output = torch.empty_like(miss_ids)
+    output = torch.empty(miss_ids.shape, dtype=output_dtype, device="cuda")
     entry_dest = torch.empty_like(miss_ids)
-    hash_keys = torch.empty(0, device="cuda", dtype=torch.int32)
-    hash_owners = torch.empty_like(hash_keys)
+    hash_keys = torch.empty(0, device="cuda", dtype=torch.int64)
+    hash_owners = torch.empty(0, device="cuda", dtype=torch.int32)
 
     def run(n):
         selected = rids[:n]
@@ -73,12 +74,12 @@ def test_dynamic_rows_do_not_compile(rid_dtype):
         offload.accepted_ids(full[:n], accepted[:n], accepted_full[:n], queries=1)
         seeded.zero_()
         history = (
-            torch.arange(64, 96, dtype=torch.int32, device="cuda")
+            torch.arange(64, 96, dtype=torch.int64, device="cuda")
             .expand(n, -1)
             .contiguous()
         )
-        hot_rows = selected.to(torch.int32)[:, None] * 40 + torch.arange(
-            32, dtype=torch.int32, device="cuda"
+        hot_rows = selected.to(torch.int64)[:, None] * 40 + torch.arange(
+            32, dtype=torch.int64, device="cuda"
         )
         offload.seed_rows(host, device, keys, seeded, selected, history, hot_rows)
         offload.reset_lru(lru, None, hot=32)
@@ -118,27 +119,28 @@ def test_dynamic_rows_do_not_compile(rid_dtype):
 @pytest.mark.parametrize("queries", [1, 4, 8])
 @pytest.mark.parametrize("graph_mode", [False, True])
 def test_hash_large_union_and_replay(queries, graph_mode):
-    """Exercise real Q4 shared size, global tables, duplicate tags and padding."""
+    """Exercise shared/global tables, duplicate tags and padding."""
     h, stride, k, r = 4096, 5124, 2048, 4
     n = queries * k
-    ints = lambda count, fill=0: torch.full(
-        (count,), fill, dtype=torch.int32, device="cuda"
+    ints = lambda count, fill=0, dtype=torch.int32: torch.full(
+        (count,), fill, dtype=dtype, device="cuda"
     )
     host = torch.arange(10000 * 17, dtype=torch.uint8).view(10000, 1, 17).pin_memory()
     device = torch.zeros((r * stride, 1, 17), dtype=torch.uint8, device="cuda")
-    keys = ints(r * stride, -1)
+    keys = ints(r * stride, -1, torch.int64)
     rids = torch.tensor([1, 2, 0], device="cuda", dtype=torch.int64)
     selected = (
         ((torch.arange(n, device="cuda", dtype=torch.int32) * 37) % 2048 + 1)
         .repeat(3)
         .view(3 * queries, k)
     )
-    current = ints(3 * queries)
-    miss, dst, output, dest = [ints(r * n) for _ in range(4)]
+    current = ints(3 * queries, dtype=torch.int64)
+    miss, dst, output, dest = [ints(r * n, dtype=torch.int64) for _ in range(4)]
     lru = torch.arange(h, device="cuda", dtype=torch.int32).repeat(r)
     order, free, count = ints(r * h), ints(r), ints(r)
     table, shared = offload.hash_geometry(queries, k)
-    hk, ho = ints(0 if shared else r * table), ints(0 if shared else r * table)
+    hk = ints(0 if shared else r * table, dtype=torch.int64)
+    ho = ints(0 if shared else r * table)
 
     def step():
         offload.materialize(
@@ -219,22 +221,24 @@ def test_hash_collisions_and_large_positive_ids():
             collide.append(value)
         value += 1
     h, stride, n, r = 128, 132, 128, 3
-    ints = lambda count, fill=0: torch.full(
-        (count,), fill, dtype=torch.int32, device="cuda"
+    ints = lambda count, fill=0, dtype=torch.int32: torch.full(
+        (count,), fill, dtype=dtype, device="cuda"
     )
     host = torch.arange(value * 4, dtype=torch.int32).view(value, 1, 4).pin_memory()
     device = torch.zeros((r * stride, 1, 4), dtype=torch.int32, device="cuda")
-    keys = ints(r * stride, -1)
+    keys = ints(r * stride, -1, torch.int64)
     rids, current = ints(1, 1), ints(1)
-    high = 2147483646
+    high = (1 << 40) + 2147483646
     keys[stride + 4] = high
     keys[stride + 17] = high
     selected = torch.tensor(
-        (collide + [high, 0, -1] + collide[:61]), dtype=torch.int32, device="cuda"
+        (collide + [high, 0, -1] + collide[:61]), dtype=torch.int64, device="cuda"
     ).view(1, n)
-    miss, dst, output, dest = [ints(n) for _ in range(4)]
+    miss, dst, output, dest = [ints(n, dtype=torch.int64) for _ in range(4)]
     lru = torch.arange(h, device="cuda", dtype=torch.int32).repeat(r)
-    order, free, count, empty = ints(r * h), ints(r), ints(r), ints(0)
+    order, free, count = ints(r * h), ints(r), ints(r)
+    empty_keys = ints(0, dtype=torch.int64)
+    empty_owners = ints(0)
     offload.materialize(
         selected,
         rids,
@@ -250,8 +254,8 @@ def test_hash_collisions_and_large_positive_ids():
         free,
         count,
         dest,
-        empty,
-        empty,
+        empty_keys,
+        empty_owners,
         hot=h,
         stride=stride,
         queries=1,
@@ -263,3 +267,52 @@ def test_hash_collisions_and_large_positive_ids():
     assert output[:61].tolist() == output[67:].tolist()
     assert torch.equal(device[output[:64].long()].cpu(), host[collide])
     assert miss[miss > 0].tolist() == collide
+
+
+@pytest.mark.parametrize("cyclic", [0, 8])
+def test_current_and_accepted_keep_int64_history_rows(cyclic):
+    rids = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+    positions = torch.tensor([31, 32, 40, 41], dtype=torch.int32, device="cuda")
+    full = torch.tensor(
+        [(1 << 31) + 5, (1 << 32) + 5, (1 << 40) + 5, (1 << 40) + 6],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    keys = torch.full((3 * 40,), -1, dtype=torch.int64, device="cuda")
+    hot = torch.empty_like(full)
+    offload.current_slots(
+        rids, positions, full, keys, hot, hot=32, stride=40, queries=2, cyclic=cyclic
+    )
+    expected_hot = (
+        [40 + 32 + 31 % 8, 40 + 32, 80 + 32, 80 + 32 + 1]
+        if cyclic
+        else [40 + 31, 40 + 32 + 1, 80 + 32, 80 + 32 + 1]
+    )
+    assert hot.tolist() == expected_hot
+    assert torch.equal(keys[hot], full)
+    accepted = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+    accepted_full = torch.empty_like(full)
+    offload.accepted_ids(full, accepted, accepted_full, queries=2)
+    assert accepted_full.tolist() == [full[0].item(), -1, *full[2:].tolist()]
+
+
+def test_seed_locations_keep_int64_history_and_hot_rows():
+    # Only the metadata is materialized: both address spaces cross int32 without
+    # allocating or touching a multi-billion-row payload.
+    page = 1 << 30
+    stride = (1 << 30) + 16
+    table = torch.tensor([[page]], dtype=torch.int32, device="cuda")
+    positions = torch.tensor([3], dtype=torch.int32, device="cuda")
+    requests = torch.tensor([3], dtype=torch.int32, device="cuda")
+    history, hot = offload.seed_locations(
+        table,
+        positions,
+        requests,
+        page_size=8,
+        hot=8,
+        stride=stride,
+        queries=1,
+        cyclic=0,
+    )
+    assert history.tolist() == [[page * 8 + i for i in range(3)] + [-1] * 5]
+    assert hot.tolist() == [[3 * stride + i for i in range(3)] + [-1] * 5]

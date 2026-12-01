@@ -34,7 +34,6 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
     local_topk_to_global_slots,
     mark_forced_initial_local_logits,
     quantize_index_query_weights,
-    scrub_nonfinite_logits,
 )
 from tokenspeed_kernel.ops.attention.dsv4.deep_gemm import _mxfp4_cache_view
 from tokenspeed_kernel.ops.attention.dsv41.triton import _LAYOUTS
@@ -137,29 +136,6 @@ def _causal_row_lengths(seq_lens: torch.Tensor, q_len_per_req: int) -> torch.Ten
         1 - q_len_per_req, 1, device=seq_lens.device, dtype=torch.int32
     )
     return (seq_lens.unsqueeze(1) + offsets).reshape(-1)
-
-
-def _prepare_logits_for_topk(
-    logits: torch.Tensor, seq_lens: torch.Tensor, *, next_n: int
-) -> torch.Tensor:
-    """Return a top-k-ready view of DeepGEMM logits: compact rows, no NaN/inf.
-
-    The input is widened by ``_widen_logits_rows``. Non-finite scores
-    (NaN/±inf) in each row's causal candidates (``scrub_nonfinite_logits``
-    over the per-request ``seq_lens`` and ``next_n`` rows per request), the
-    candidates any top-k reads, are then scrubbed to ``-inf`` in place: the
-    block table, and so the width, follows ``--max-model-len``, while the
-    rows in use follow the context. Other layouts are scrubbed whole. The
-    returned view aliases the input's storage, so narrow slices held by
-    fallback top-k paths observe the same cleaned values.
-    """
-    if logits.dim() == 2 and logits.stride(-1) == 1:
-        full = _widen_logits_rows(logits)
-        scrub_nonfinite_logits(full, seq_lens, next_n=next_n)
-    else:
-        full = logits
-        full.nan_to_num_(nan=float("-inf"), posinf=float("-inf"), neginf=float("-inf"))
-    return full
 
 
 def _pad_index_heads(
@@ -447,6 +423,63 @@ def _mxfp4_index_pages(index_k_cache: torch.Tensor, page_size: int) -> torch.Ten
     return index_k_cache.view(-1, page_size * _MXFP4_ROW_BYTES)
 
 
+def _fused_scoring_topk(
+    q_values: torch.Tensor,
+    keys: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    dense_rows: int,
+    max_row_keys: int,
+    ranks_every_candidate: bool,
+) -> bool:
+    """Select a prefill chunk's top-k with the fused scoring + top-k kernel
+    where it applies and is the faster path; False leaves ``out`` untouched.
+
+    The kernel ranks every candidate by score alone (no forced tokens) and
+    takes ties at the k-th score in launch order, so it is neither the forced
+    selection nor batch invariant. Its restrictions are the shapes it is built
+    for; the row and key thresholds are measured.
+    """
+    from tokenspeed_kernel.thirdparty.cuda import fused_mqa_topk
+
+    num_keys = keys[0].shape[0]
+    if not (
+        ranks_every_candidate
+        and _MX_SCORING
+        and q_values.dtype == torch.float8_e4m3fn
+        and tuple(q_values.shape[1:]) == (fused_mqa_topk.HEADS, fused_mqa_topk.HEAD_DIM)
+        and out.shape[1] in fused_mqa_topk.TOPKS
+        and out.is_contiguous()
+        and fused_mqa_topk.available(q_values.device)
+    ):
+        return False
+    # Built by the first chunk of any size, so the startup forward compiles it
+    # rather than the first long-context request.
+    fused_mqa_topk.build()
+    if not fused_mqa_topk.beats_dense(
+        q_values.device,
+        rows=q_values.shape[0],
+        dense_rows=dense_rows,
+        keys=num_keys,
+        max_row_keys=max_row_keys,
+        topk=out.shape[1],
+    ):
+        return False
+    fused_mqa_topk.fused_mqa_topk_prefill(
+        q_values,
+        keys[0],
+        fused_mqa_topk.key_scales(keys[1]),
+        weights.contiguous(),
+        row_starts,
+        row_ends,
+        out,
+    )
+    return True
+
+
 if _HAS_DEEP_GEMM:
     prepare_cuda_toolkit_env()
     import deep_gemm
@@ -598,8 +631,7 @@ if _HAS_DEEP_GEMM:
             max_seq_len,
             indices=_request_rows(tokens, device),
         )
-        # Scrubbed compact view; the length-aware CuTe DSL top-k reads it in place.
-        logits_full = _prepare_logits_for_topk(logits, seq_lens, next_n=q_len_per_req)
+        logits_full = _widen_logits_rows(logits)
         use_cute = not batch_invariant and _use_cute_dsl_decode_topk()
         use_ragged = not (batch_invariant or use_cute) and has_ragged_decode_topk()
         # Per-row lengths only where a consumer reads them, built once.
@@ -1058,7 +1090,26 @@ if _HAS_DEEP_GEMM:
         else:
             max_query_rows = max(1, int(max_logits_bytes) // (seq_len_sum * 4))
         local_starts_i32 = torch.zeros_like(row_starts)
-        for start in range(0, tokens, max_query_rows):
+        fused = _fused_scoring_topk(
+            q_values,
+            keys,
+            weights,
+            row_starts,
+            row_ends,
+            out,
+            dense_rows=max_query_rows,
+            max_row_keys=_resolve_prefill_tile_max_seqlen_k(
+                candidate_lens,
+                candidate_lens_cpu,
+                start=0,
+                end=tokens,
+                max_seqlen_k=max_seqlen_k,
+            ),
+            ranks_every_candidate=(
+                not batch_invariant and initial_tokens == 0 and local_tokens == 0
+            ),
+        )
+        for start in () if fused else range(0, tokens, max_query_rows):
             end = min(start + max_query_rows, tokens)
             tile_max_seqlen_k = _resolve_prefill_tile_max_seqlen_k(
                 candidate_lens,
@@ -1085,37 +1136,19 @@ if _HAS_DEEP_GEMM:
                 row_ends[start:end],
                 max_seqlen_k=max(tile_max_seqlen_k, 1),
             )
-            # The padded rows as one contiguous matrix: the scrub stays
-            # vectorized and the TRT-LLM top-k takes it without a copy. The
-            # padding columns hold stale allocation values, finite ones that
-            # nan_to_num_ keeps, and the TRT-LLM top-k reads whole padded
-            # rows for some launch shapes, so every column past a row's
-            # candidate count is masked out of the ranking below; otherwise
-            # a stale score can outrank a real boundary score and the
-            # selection changes with the launch shape.
             logits = _widen_logits_rows(logits)
-            logits.nan_to_num_(
-                nan=float("-inf"), posinf=float("-inf"), neginf=float("-inf")
-            )
+            tile_lens = candidate_lens[start:end]
             mark_forced_initial_local_logits(
                 logits,
-                candidate_lens[start:end],
+                tile_lens,
                 initial_tokens=initial_tokens,
                 local_tokens=local_tokens,
             )
-            tile_lens = candidate_lens[start:end]
             if batch_invariant:
                 tile_out = out[start:end]
                 _row_invariant_topk(logits, tile_lens, tile_out, topk)
                 tile_out.masked_fill_(tile_out >= tile_lens.view(-1, 1), -1)
             else:
-                col_ids = torch.arange(
-                    logits.shape[1], dtype=torch.int32, device=logits.device
-                )
-                logits.masked_fill_(
-                    col_ids.view(1, -1) >= tile_lens.to(torch.int32).view(-1, 1),
-                    float("-inf"),
-                )
                 indexer_topk_prefill(
                     logits,
                     local_starts_i32[start:end],

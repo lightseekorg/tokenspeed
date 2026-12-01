@@ -41,6 +41,7 @@ from tokenspeed_kernel.signature import (
     dense_tensor_format,
     format_signature,
 )
+from tokenspeed_kernel.traits import COMBINE_ORDERS
 
 __all__ = [
     "try_router_gemm_nvfp4",
@@ -338,7 +339,6 @@ def dispatch_topk_ids(topk_ids: torch.Tensor, dispatch: ExpertDispatch) -> torch
 #     complete routed output: the caller must not reduce it again and must
 #     hand the kernel the raw top-k (zero-expert ids intact, weights kept).
 #     Only kernels declaring ``combine_order={"slot", ...}`` are eligible.
-COMBINE_ORDERS = ("rank", "slot")
 
 # ===-----------------------------------------------------------------------===#
 # Latent-MoE input projections

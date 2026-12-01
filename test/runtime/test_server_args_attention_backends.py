@@ -131,7 +131,7 @@ class TestAttentionBackendChoices:
         import tokenspeed.runtime.layers.attention.backends  # noqa: F401
 
         for flag in ("--attention-backend", "--drafter-attention-backend"):
-            registry.validate_attention_backend_name("trtllm_mla", flag=flag)
+            registry.validate_attention_backend_name("mla", flag=flag)
             registry.validate_attention_backend_name(
                 registry.HYBRID_LINEAR_ATTN_BACKEND, flag=flag
             )
@@ -766,7 +766,9 @@ class TestKdaBackendPolicy:
                 "tokenspeed_kernel.ops.attention.kda.cute_dsl.cutedsl_kda_supported",
                 return_value=False,
             ),
-            pytest.raises((ValueError), match=("requires an NVIDIA sm_100 or sm_103")),
+            pytest.raises(
+                (ValueError), match=("requires an NVIDIA sm_100, sm_103 or sm_107")
+            ),
         ):
             kda.resolve_kda_backend("cutedsl_kda")
 

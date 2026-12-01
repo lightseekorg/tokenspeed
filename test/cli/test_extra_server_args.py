@@ -174,16 +174,20 @@ def test_plugin_sampling_backend_registration_rolls_back():
     from tokenspeed.runtime.sampling.registry import get_sampling_backend_class
     from tokenspeed.runtime.utils.server_args import prepare_server_args
 
-    args = prepare_server_args(
-        ["--model", "unused", "--sampling-backend", "fixture_sampler"]
-    )
     with pytest.raises(RuntimeError, match="activation failed"):
         with recording():
             register_sampling_backend("fixture_sampler", GreedySamplingBackend)
+            args = prepare_server_args(
+                ["--model", "unused", "--sampling-backend", "fixture_sampler"]
+            )
             assert get_sampling_backend_class(args) is GreedySamplingBackend
             raise RuntimeError("activation failed")
     with pytest.raises(ValueError, match="Unknown sampling backend"):
         get_sampling_backend_class(args)
+    with pytest.raises(ValueError, match="Unknown sampling backend"):
+        prepare_server_args(
+            ["--model", "unused", "--sampling-backend", "fixture_sampler"]
+        )
 
 
 def test_models_share_immutable_arguments_within_one_launch(parser):
@@ -228,18 +232,22 @@ def test_native_fields_cannot_be_supplied_through_extra_json_or_flags(parser):
     assert error.value.code == 2
 
 
-def test_native_binding_does_not_claim_another_plugins_public_field(parser):
+def test_native_binding_does_not_claim_another_plugins_public_field(parser, tmp_path):
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
     @dataclass(frozen=True)
     class SecondOptions:
         numerics: str = ""
 
+    # Enabled plugins may read checkpoint metadata to choose the numerical policy.
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"]})
+    )
     with recording() as registrations:
         register_extra_server_args("second_fixture", SecondOptions, validate=None)
     try:
         launch = ServerArgs(
-            model="unused",
+            model=str(tmp_path),
             numerics="rl-bitwise",
             extra_server_args={"implementation": "native", "numerics": "public-value"},
         )
