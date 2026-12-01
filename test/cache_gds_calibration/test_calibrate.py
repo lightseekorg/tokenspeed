@@ -213,6 +213,7 @@ class ImportTest(unittest.TestCase):
         source,
         native_queue_ms,
         arrival_timestamp,
+        include_trace,
     ):
         dump(
             root / "requests",
@@ -250,7 +251,9 @@ class ImportTest(unittest.TestCase):
             "phases_ms": {"prefill": 80.0, "admission": 0.1, "transfer_observe": 999},
         }
         (root / "server.log").write_text(
-            arrival + stats + "TTFTBreakdown " + json.dumps(trace) + "\n"
+            arrival
+            + stats
+            + ("TTFTBreakdown " + json.dumps(trace) + "\n" if include_trace else "")
         )
         args = parser().parse_args(
             [
@@ -293,11 +296,12 @@ class ImportTest(unittest.TestCase):
                 source="plain-request-stats",
                 native_queue_ms=None,
                 arrival_timestamp=None,
+                include_trace=False,
             )
             self.assertEqual(row["a"], 8191)
             self.assertEqual(row["seconds"], 0.12)
 
-    def test_pd_transfer_not_in_compute(self):
+    def test_legacy_pd_trace_keeps_compute_and_admission_boundaries(self):
         with tempfile.TemporaryDirectory() as name:
             row = self.run_import(
                 Path(name),
@@ -306,8 +310,36 @@ class ImportTest(unittest.TestCase):
                 source="pd-prefill-trace",
                 native_queue_ms=None,
                 arrival_timestamp=None,
+                include_trace=True,
             )
             self.assertEqual(row["seconds"], 0.08)
+            self.assertEqual(row["queue_ms"], 0.1)
+            self.assertEqual(row["timing_source"], "pd-prefill-trace")
+            self.assertEqual(row["queue_source"], "pd-admission-phase")
+
+    def test_missing_pd_trace_rejects_available_stats_and_acceptance_timing(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            with self.assertRaisesRegex(ValueError, "incomplete/invalid"):
+                self.run_import(
+                    root,
+                    cache=8192,
+                    preempt=0,
+                    source="pd-prefill-trace",
+                    native_queue_ms=3,
+                    arrival_timestamp="1970-01-01T00:01:40.000000Z",
+                    include_trace=False,
+                )
+            self.assertEqual((root / "accepted").read_text(), "")
+            rejection = json.loads((root / "rejected").read_text())
+            self.assertEqual(rejection["rid"], "r1")
+            self.assertIn(
+                "missing historical prefill TTFTBreakdown for request r1",
+                rejection["reason"],
+            )
+            self.assertIn("legacy import mode", rejection["reason"])
+            self.assertIn("Current engines no longer emit", rejection["reason"])
+            self.assertIn("bootstrap-to-dispatch", rejection["reason"])
 
     def test_cache_miss_rejected(self):
         with tempfile.TemporaryDirectory() as name:
@@ -319,6 +351,7 @@ class ImportTest(unittest.TestCase):
                     source="plain-request-stats",
                     native_queue_ms=None,
                     arrival_timestamp=None,
+                    include_trace=False,
                 )
 
     def test_preemption_rejected(self):
@@ -331,6 +364,7 @@ class ImportTest(unittest.TestCase):
                     source="plain-request-stats",
                     native_queue_ms=None,
                     arrival_timestamp=None,
+                    include_trace=False,
                 )
 
     def test_native_queue_measured_from_acceptance(self):
@@ -350,6 +384,7 @@ class ImportTest(unittest.TestCase):
                         source="plain-request-stats",
                         native_queue_ms=3,
                         arrival_timestamp=timestamp,
+                        include_trace=False,
                     )
                     self.assertAlmostEqual(row["queue_ms"], 3)
                     self.assertEqual(row["seconds"], 0.12)
@@ -364,6 +399,7 @@ class ImportTest(unittest.TestCase):
                     source="plain-request-stats",
                     native_queue_ms=25,
                     arrival_timestamp="1970-01-01T00:01:40.000000Z",
+                    include_trace=False,
                 )
 
     def test_arrival_without_timezone_reports_required_event(self):
@@ -377,6 +413,7 @@ class ImportTest(unittest.TestCase):
                     source="plain-request-stats",
                     native_queue_ms=3,
                     arrival_timestamp="1970-01-01T00:01:40.000000",
+                    include_trace=False,
                 )
             rejection = json.loads((root / "rejected").read_text())
             self.assertIn("no ts_request_accepted arrival parsed", rejection["reason"])

@@ -249,6 +249,14 @@ def import_prefill(args):
                         )
                     queue = s["queue_ms"]
             else:
+                if rid not in traces:
+                    raise ValueError(
+                        f"missing historical prefill TTFTBreakdown for request {rid}; "
+                        "pd-prefill-trace/pd-admission is a legacy import mode. "
+                        "Current engines no longer emit these traces; pd-admission "
+                        "requires their bootstrap-to-dispatch phase. Supply matching "
+                        "historical P-side logs or collect a new isolated plain run"
+                    )
                 t = traces[rid]
                 if (
                     t["status"] != "first_output"
