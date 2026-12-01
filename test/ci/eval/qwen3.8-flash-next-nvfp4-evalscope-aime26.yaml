@@ -16,6 +16,7 @@ runner:
     - slurm-gb200-4gpu
 env:
   CI: "true"
+  TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_QSA_SPARSE_ATTENTION: cute_dsl_blackwell_qsa_sparse_attention
 install:
   - bash test/ci_system/install_deps.sh
 server:
@@ -28,6 +29,7 @@ server:
     --attn-tp-size 4
     --ep-size 4
     --kv-cache-dtype fp8_e4m3
+    --enable-qsa-prefill-bf16-scratch
     --mamba-ssm-dtype bfloat16
     --attention-backend trtllm
     --moe-backend flashinfer_trtllm
