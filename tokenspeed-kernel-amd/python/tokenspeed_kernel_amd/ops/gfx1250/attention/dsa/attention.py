@@ -174,6 +174,7 @@ def _dsa_selected_dense_wmma_kernel(
     IS_FP8: gl.constexpr,
     OUTPUT_WITHIN_2GB: gl.constexpr,
     KV_SPLITS: gl.constexpr,
+    RETURN_LSE: gl.constexpr,
 ):
     """Wave32 WMMA attention with a two-stage selected-row TDM pipeline."""
 
@@ -419,7 +420,7 @@ def _dsa_selected_dense_wmma_kernel(
         0, BLOCK_H, layout=gl.SliceLayout(1, q_lora_load_layout)
     )
     d_out = gl.arange(0, KV_LORA_RANK, layout=gl.SliceLayout(0, q_lora_load_layout))
-    if KV_SPLITS > 1:
+    if KV_SPLITS > 1 or RETURN_LSE:
         stats_base = (
             token.to(tl.int64) * stride_pm_t
             + split_id.to(tl.int64) * stride_pm_s
@@ -895,6 +896,7 @@ def _dsa_selected_wmma_reduce_kernel(
     partial_l,
     partial_acc,
     out,
+    lse_out,
     stride_pm_t: tl.int64,
     stride_pm_s: tl.int64,
     stride_pm_h: tl.int64,
@@ -903,9 +905,12 @@ def _dsa_selected_wmma_reduce_kernel(
     stride_pa_h: tl.int64,
     stride_o_t: tl.int64,
     stride_o_h: tl.int64,
+    stride_lse_t: tl.int64,
+    stride_lse_h: tl.int64,
     KV_SPLITS: gl.constexpr,
     BLOCK_D: gl.constexpr,
     OUTPUT_WITHIN_2GB: gl.constexpr,
+    RETURN_LSE: gl.constexpr,
 ):
     """Wave32 reduction of split-K online-softmax partials."""
 
@@ -979,6 +984,18 @@ def _dsa_selected_wmma_reduce_kernel(
         )
     else:
         gl.store(out + output_offsets, result)
+    if RETURN_LSE:
+        lse = gl.where(
+            l_total > 0.0,
+            (m_max + gl.log2(l_total)) / _INV_LN2,
+            -float("inf"),
+        )
+        gl.store(
+            lse_out
+            + token.to(tl.int64) * stride_lse_t
+            + head.to(tl.int64) * stride_lse_h,
+            lse,
+        )
 
 
 def _flatten_query(q: torch.Tensor) -> torch.Tensor:
@@ -1152,7 +1169,8 @@ def _run_dense(
     max_seqlen_k: int,
     split_kv: bool,
     out: torch.Tensor | None = None,
-) -> torch.Tensor:
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     dense = _flatten_dense_cache(kv_cache)
     expected_dim = kv_lora_rank + qk_rope_head_dim
     if (
@@ -1166,6 +1184,12 @@ def _run_dense(
     q = q.contiguous()
     if out is None:
         out = _allocate_output(q, kv_lora_rank)
+    lse = (
+        torch.empty((q.shape[0], q.shape[1]), dtype=torch.float32, device=q.device)
+        if return_lse
+        else None
+    )
+    lse_arg = lse if lse is not None else out
     is_fp8 = q.dtype == dense.dtype and q.dtype in _FP8_DTYPES
     block_k = 64 if is_fp8 else 32
     if split_kv:
@@ -1180,7 +1204,8 @@ def _run_dense(
         )
     else:
         num_kv_splits = 1
-    if num_kv_splits > 1:
+    needs_reduce = num_kv_splits > 1 or return_lse
+    if needs_reduce:
         partial_m = torch.empty(
             (q.shape[0], num_kv_splits, q.shape[1]),
             dtype=torch.float32,
@@ -1211,12 +1236,12 @@ def _run_dense(
         dense.stride(0),
         out.stride(0),
         out.stride(1),
-        partial_m.stride(0) if num_kv_splits > 1 else 0,
-        partial_m.stride(1) if num_kv_splits > 1 else 0,
-        partial_m.stride(2) if num_kv_splits > 1 else 0,
-        partial_acc.stride(0) if num_kv_splits > 1 else 0,
-        partial_acc.stride(1) if num_kv_splits > 1 else 0,
-        partial_acc.stride(2) if num_kv_splits > 1 else 0,
+        partial_m.stride(0) if needs_reduce else 0,
+        partial_m.stride(1) if needs_reduce else 0,
+        partial_m.stride(2) if needs_reduce else 0,
+        partial_acc.stride(0) if needs_reduce else 0,
+        partial_acc.stride(1) if needs_reduce else 0,
+        partial_acc.stride(2) if needs_reduce else 0,
         topk_slots.stride(0),
         dense.shape[0],
         q.shape[1],
@@ -1232,15 +1257,17 @@ def _run_dense(
         IS_FP8=is_fp8,
         OUTPUT_WITHIN_2GB=_output_within_2gb(out),
         KV_SPLITS=num_kv_splits,
+        RETURN_LSE=return_lse,
         num_warps=4,
         waves_per_eu=4 if is_fp8 else 0,
     )
-    if num_kv_splits > 1:
+    if needs_reduce:
         _dsa_selected_wmma_reduce_kernel[(q.shape[0], q.shape[1])](
             partial_m,
             partial_l,
             partial_acc,
             out,
+            lse_arg,
             partial_m.stride(0),
             partial_m.stride(1),
             partial_m.stride(2),
@@ -1249,12 +1276,15 @@ def _run_dense(
             partial_acc.stride(2),
             out.stride(0),
             out.stride(1),
+            lse_arg.stride(0),
+            lse_arg.stride(1),
             num_kv_splits,
             kv_lora_rank,
             OUTPUT_WITHIN_2GB=_output_within_2gb(out),
+            RETURN_LSE=return_lse,
             num_warps=4 if kv_lora_rank == 128 else 8,
         )
-    return out
+    return (out, lse) if lse is not None else out
 
 
 def _run_packed(
@@ -1334,6 +1364,7 @@ def _run_packed(
             partial_l,
             partial_acc,
             out,
+            out,
             partial_m.stride(0),
             partial_m.stride(1),
             partial_m.stride(2),
@@ -1342,9 +1373,12 @@ def _run_packed(
             partial_acc.stride(2),
             out.stride(0),
             out.stride(1),
+            out.stride(0),
+            out.stride(1),
             num_kv_splits,
             kv_lora_rank,
             OUTPUT_WITHIN_2GB=_output_within_2gb(out),
+            RETURN_LSE=False,
             num_warps=4,
         )
     else:
@@ -1425,12 +1459,12 @@ def launch_gluon_dsa_decode_gfx1250(
     k_scale: float = 1.0,
     return_lse: bool = False,
     out: torch.Tensor | None = None,
-) -> torch.Tensor:
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run gfx1250 selected-slot decode attention."""
 
     del q_len_per_req
-    if logit_cap != 0.0 or return_lse:
-        raise ValueError("Gluon DSA does not support logit_cap or return_lse")
+    if logit_cap != 0.0:
+        raise ValueError("Gluon DSA does not support logit_cap")
     q, topk_slots, topk_lens = _prepare(
         q,
         topk_slots,
@@ -1443,6 +1477,8 @@ def launch_gluon_dsa_decode_gfx1250(
     )
     scale = float(softmax_scale) * float(k_scale)
     if sparse_kv_cache is not None:
+        if return_lse:
+            raise ValueError("packed-sparse gfx1250 DSA does not support return_lse")
         result = _run_packed(
             q,
             sparse_kv_cache,
@@ -1487,9 +1523,13 @@ def launch_gluon_dsa_decode_gfx1250(
             max_seqlen_k=max_seqlen_k,
             split_kv=True,
             out=out_view,
+            return_lse=return_lse,
         )
     else:
         raise ValueError("Gluon DSA requires kv_cache or sparse_kv_cache")
+    if return_lse:
+        result, lse = result
+        return _finish(result, out), lse
     return _finish(result, out)
 
 
@@ -1515,7 +1555,7 @@ def launch_gluon_dsa_prefill_gfx1250(
 
     del q_len_per_req
     if logit_cap != 0.0 or return_lse:
-        raise ValueError("Gluon DSA does not support logit_cap or return_lse")
+        raise ValueError("Gluon DSA prefill does not support logit_cap or return_lse")
     q, topk_slots, topk_lens = _prepare(
         q,
         topk_slots,
