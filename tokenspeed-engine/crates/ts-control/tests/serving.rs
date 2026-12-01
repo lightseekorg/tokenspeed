@@ -64,8 +64,8 @@ use ts_l3::{
 };
 use ts_metrics::{EngineLabels, EngineMetrics, Exporter, MetricsConfig};
 use ts_pd::{
-    BootstrapInfo, EmbeddingItem, EmbeddingReceiver, LandedItem, LandedRequest, PdError, PdEvent,
-    RemotePrefill, TransferPeer, TransferPoll,
+    BootstrapInfo, EmbeddingItem, EmbeddingReceiver, LandedItem, LandedItems, PdError, PdEvent,
+    Received, RemotePrefill, TransferPeer, TransferPoll,
 };
 use ts_scheduler::{
     profile, CacheEvent, CacheEventKind, CacheOpKind, CacheOpView, ExecutionPlan, Scheduler,
@@ -86,6 +86,11 @@ use ts_wire::{
     ControlOutput, ControlRequest, EngineCoreReadyResponse, EngineRequest, SamplingParams,
     TokenizedGenerateReqInput, Value,
 };
+
+// The EPD tests' CPU stand-in for the transfer engine, shared so the serving
+// binary compiles it once.
+#[path = "../../ts-pd/src/tests_support.rs"]
+mod native;
 
 fn interpreter() {
     static START: Once = Once::new();
@@ -403,8 +408,10 @@ struct FakeDevice {
     prefixes: Arc<Mutex<Vec<PrefillRow>>>,
     /// EPLB: every chunk applied, with its layers' rows.
     applied: Applied,
-    /// EPD: requests whose landed embeddings were published, in order.
+    /// EPD: requests admitted once their embeddings were received, in order.
     epd_admitted: Arc<Mutex<Vec<String>>>,
+    /// EPD: the data-plane calls in the order they ran.
+    epd_log: Arc<Mutex<Vec<EpdCall>>>,
     /// EPD: receive slots published and not yet reported copied out.
     epd_copying: Vec<usize>,
     /// EPD: slots reported copied out.
@@ -415,6 +422,25 @@ struct FakeDevice {
 
 /// EPLB chunks applied: their layers and those layers' new rows.
 type Applied = Arc<Mutex<Vec<(Vec<usize>, Vec<Vec<i32>>)>>>;
+
+/// EPD: one data-plane call, in the order the fake device ran it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EpdCall {
+    Publish {
+        rid: String,
+        indices: Vec<usize>,
+    },
+    /// A round with nothing landed still publishes, to settle the pending
+    /// draft round at the same point on every rank.
+    PublishNothing,
+    Rebuild {
+        rid: String,
+        indices: Vec<usize>,
+    },
+    Release {
+        slots: Vec<usize>,
+    },
+}
 
 /// The toy vocabulary's grammar settings (`ts-grammar`'s fixture: a, b, {, },
 /// ", x, :, ",", and the stop token 8).
@@ -691,72 +717,142 @@ impl TransferPeer for FakePeer {
     }
 }
 
-/// EPD: a `lost-*` request's receive fails at its second poll. Other
-/// requests land after three polls, one more on each later rank. Each
-/// landed item takes one slot of eight.
+/// EPD: one staged request as the fake receiver tracks it.
+struct FakeStaged {
+    rid: String,
+    items: Vec<EmbeddingItem>,
+    polls: usize,
+    /// Whether each item's rows were already handed to the data plane.
+    handed: Vec<bool>,
+}
+
+impl FakeStaged {
+    fn landed(&self) -> bool {
+        self.handed.iter().all(|&handed| handed)
+    }
+}
+
+/// EPD: a `lost-*` request's receive fails at its second poll; a `flip-*`
+/// request's items land in opposite orders on the two ranks, and the request
+/// completes earlier on the later rank; every other request's items land
+/// after three polls, one more on each later rank. An item is handed over as
+/// it lands, one per free slot, so a request with more items than the pool
+/// has slots recycles them across rounds.
 struct FakeReceiver {
     rank: usize,
-    staged: Vec<(String, Vec<EmbeddingItem>, usize)>,
+    staged: Vec<FakeStaged>,
     free: Vec<usize>,
     awaiting: Vec<usize>,
+    /// No request's polls advance until this many are staged.
+    hold_until_staged: usize,
+    /// Set once enough requests were staged: later polls keep advancing
+    /// after the first of them settles out.
+    started: bool,
+    /// Whether this rank receives only its share of an item's rows.
+    shards: bool,
 }
 
 impl EmbeddingReceiver for FakeReceiver {
     fn stage(&mut self, rid: &str, items: &[EmbeddingItem]) {
         assert!(!items.is_empty());
-        self.staged.push((rid.to_owned(), items.to_vec(), 0));
+        self.staged.push(FakeStaged {
+            rid: rid.to_owned(),
+            items: items.to_vec(),
+            polls: 0,
+            handed: vec![false; items.len()],
+        });
     }
 
-    fn poll(&mut self) -> Vec<i64> {
-        let rank = self.rank;
-        self.staged
-            .iter_mut()
-            .map(|(rid, _, polls)| {
-                *polls += 1;
-                let landed_at = if rid.starts_with("lost") {
-                    return i64::from(*polls < 2);
-                } else {
-                    3 + rank
-                };
-                if *polls >= landed_at {
+    fn poll(&mut self) -> Received {
+        let Self {
+            rank,
+            staged,
+            free,
+            awaiting,
+            hold_until_staged,
+            started,
+            ..
+        } = self;
+        let mut codes = Vec::with_capacity(staged.len());
+        let mut landed = Vec::new();
+        let mut failures = Vec::with_capacity(staged.len());
+        // Sticky: once the batch is staged, requests that settle out must
+        // not freeze the ones still receiving.
+        *started |= staged.len() >= *hold_until_staged;
+        let running = *started;
+        for entry in staged.iter_mut() {
+            if !running {
+                codes.push(1);
+                failures.push(None);
+                continue;
+            }
+            entry.polls += 1;
+            if entry.rid.starts_with("lost") {
+                let lost = entry.polls < 2;
+                codes.push(i64::from(lost));
+                failures.push((!lost).then(|| "the fake receive failed".to_owned()));
+                continue;
+            }
+            // A `flip-*` request's items land on separate polls, in opposite
+            // order on the two ranks, and the request completes earlier on
+            // rank 1: a rank's own completion order differs from its peer's
+            // without depending on when the request was staged.
+            let flipped = entry.rid.starts_with("flip");
+            let item_landed_at = |index: usize| {
+                if !flipped {
+                    3 + *rank
+                } else if *rank == 0 {
+                    if index == 0 {
+                        6
+                    } else {
+                        2
+                    }
+                } else if index == 0 {
                     2
                 } else {
-                    1
+                    3
                 }
-            })
-            .collect()
+            };
+            let mut newly = Vec::new();
+            for (index, item) in entry.items.iter().enumerate() {
+                if entry.handed[index] || free.is_empty() || entry.polls < item_landed_at(index) {
+                    continue;
+                }
+                let slot = free.pop().expect("a free slot");
+                awaiting.push(slot);
+                entry.handed[index] = true;
+                newly.push(LandedItem {
+                    index: item.index,
+                    slot: Some(slot),
+                    row_start: 0,
+                    row_count: item.rows,
+                    rows: item.rows,
+                });
+            }
+            if !newly.is_empty() {
+                landed.push(LandedItems {
+                    rid: entry.rid.clone(),
+                    items: newly,
+                });
+            }
+            codes.push(if entry.landed() { 2 } else { 1 });
+            failures.push(None);
+        }
+        Received {
+            codes,
+            landed,
+            failures,
+        }
     }
 
-    fn settle(&mut self, codes: &[i64]) -> Vec<LandedRequest> {
+    fn settle(&mut self, codes: &[i64]) {
         assert_eq!(codes.len(), self.staged.len());
-        let mut landed = Vec::new();
-        let mut kept = Vec::new();
-        for ((rid, items, polls), &code) in self.staged.drain(..).zip(codes) {
-            match code {
-                2 => landed.push(LandedRequest {
-                    rid,
-                    items: items
-                        .into_iter()
-                        .map(|item| {
-                            let slot = self.free.pop().expect("a free slot");
-                            self.awaiting.push(slot);
-                            LandedItem {
-                                index: item.index,
-                                slot: Some(slot),
-                                row_start: 0,
-                                row_count: item.rows,
-                                rows: item.rows,
-                                sharded: false,
-                            }
-                        })
-                        .collect(),
-                }),
-                1 => kept.push((rid, items, polls)),
-                _ => {}
-            }
-        }
-        self.staged = kept;
-        landed
+        self.staged = std::mem::take(&mut self.staged)
+            .into_iter()
+            .zip(codes)
+            .filter(|(_, &code)| code == 1)
+            .map(|(staged, _)| staged)
+            .collect();
     }
 
     fn release(&mut self, slots: &[usize]) {
@@ -767,6 +863,14 @@ impl EmbeddingReceiver for FakeReceiver {
     }
 
     fn awaiting_release(&self) -> bool {
+        !self.awaiting.is_empty()
+    }
+
+    fn shards(&self) -> bool {
+        self.shards
+    }
+
+    fn copies_pending(&self) -> bool {
         !self.awaiting.is_empty()
     }
 }
@@ -1125,11 +1229,28 @@ impl DataPlane for FakeDevice {
         Ok(())
     }
 
-    fn epd_publish(&mut self, landed: &[LandedRequest]) -> Result<(), DataPlaneError> {
+    fn epd_publish(&mut self, landed: &[LandedItems]) -> Result<(), DataPlaneError> {
+        if landed.is_empty() {
+            self.epd_log.lock().unwrap().push(EpdCall::PublishNothing);
+        }
         for request in landed {
-            self.epd_admitted.lock().unwrap().push(request.rid.clone());
+            self.epd_log.lock().unwrap().push(EpdCall::Publish {
+                rid: request.rid.clone(),
+                indices: request.items.iter().map(|item| item.index).collect(),
+            });
             self.epd_copying
                 .extend(request.items.iter().filter_map(|item| item.slot));
+        }
+        Ok(())
+    }
+
+    fn epd_rebuild(&mut self, requests: &[(String, Vec<usize>)]) -> Result<(), DataPlaneError> {
+        for (rid, indices) in requests {
+            self.epd_log.lock().unwrap().push(EpdCall::Rebuild {
+                rid: rid.clone(),
+                indices: indices.clone(),
+            });
+            self.epd_admitted.lock().unwrap().push(rid.clone());
         }
         Ok(())
     }
@@ -1137,6 +1258,11 @@ impl DataPlane for FakeDevice {
     /// The published rows are copied out by the next query.
     fn epd_released(&mut self) -> Result<Vec<usize>, DataPlaneError> {
         let slots = std::mem::take(&mut self.epd_copying);
+        if !slots.is_empty() {
+            self.epd_log.lock().unwrap().push(EpdCall::Release {
+                slots: slots.clone(),
+            });
+        }
         self.epd_released.lock().unwrap().extend(&slots);
         Ok(slots)
     }
@@ -1553,6 +1679,7 @@ struct Rank {
     frontend_waits: Arc<Mutex<VecDeque<Option<Duration>>>>,
     applied: Applied,
     epd_admitted: Arc<Mutex<Vec<String>>>,
+    epd_log: Arc<Mutex<Vec<EpdCall>>>,
     epd_released: Arc<Mutex<Vec<usize>>>,
 }
 
@@ -1763,6 +1890,17 @@ struct Setup {
     epd_receive_enabled: bool,
     /// Real embedding receivers for native transfer lifecycle tests.
     epd_receivers: Option<Arc<Mutex<Vec<Option<ts_pd::epd::receiver::Receiver>>>>>,
+    /// EPD (`epd_receive_enabled`): the fake receive pool's slots; eight
+    /// when unset.
+    epd_slots: Option<usize>,
+    /// EPD (`epd_receive_enabled`): hold every request's polls until this
+    /// many are staged, so a test's requests start together however the
+    /// frontend batched them; one when unset.
+    epd_hold_until_staged: Option<usize>,
+    /// EPD (`epd_receive_enabled`): whether the fake prefill rank receives
+    /// only its share of an item's rows, so a rebuild is needed; true when
+    /// unset.
+    epd_shards: Option<bool>,
     /// Grammar-constrained decoding over the toy vocabulary.
     grammar: bool,
     /// Grammar (`Setup::grammar`): the compile timeouts each rank recorded
@@ -1975,6 +2113,9 @@ fn run_rank<F: Frontend>(
         grammar_timeouts,
         epd_receive_enabled,
         epd_receivers,
+        epd_slots,
+        epd_hold_until_staged,
+        epd_shards,
         startup,
         pool,
         scheduler: scheduler_handle,
@@ -2040,18 +2181,26 @@ fn run_rank<F: Frontend>(
         ranks,
         Subsystems {
             transfer,
-            embeddings: epd_receive_enabled.then(|| {
-                if let Some(receivers) = &epd_receivers {
-                    return Box::new(receivers.lock().unwrap()[rank].take().unwrap())
-                        as Box<dyn EmbeddingReceiver + Send>;
-                }
-                Box::new(FakeReceiver {
-                    rank,
-                    staged: Vec::new(),
-                    free: (0..8).collect(),
-                    awaiting: Vec::new(),
-                }) as Box<dyn EmbeddingReceiver + Send>
-            }),
+            // Only an EPD prefill node's first pipeline stage receives; a
+            // later stage holds the same requests but agrees with the first's
+            // decision and owns no publisher. A lifecycle test may hand in
+            // real receivers instead of the fake.
+            embeddings: (epd_receive_enabled && (!matches!(layout, Layout::Pp(_)) || rank == 0))
+                .then(|| {
+                    if let Some(receivers) = &epd_receivers {
+                        return Box::new(receivers.lock().unwrap()[rank].take().unwrap())
+                            as Box<dyn EmbeddingReceiver + Send>;
+                    }
+                    Box::new(FakeReceiver {
+                        rank,
+                        staged: Vec::new(),
+                        free: (0..epd_slots.unwrap_or(8)).collect(),
+                        awaiting: Vec::new(),
+                        hold_until_staged: epd_hold_until_staged.unwrap_or(1),
+                        started: false,
+                        shards: epd_shards.unwrap_or(true),
+                    }) as Box<dyn EmbeddingReceiver + Send>
+                }),
             metrics: metrics_dir.map(|directory| {
                 let directory = directory.join(rank.to_string());
                 std::fs::create_dir_all(&directory).unwrap();
@@ -2230,6 +2379,7 @@ async fn start_ranks_with(
                 frontend_waits: Arc::default(),
                 applied: device.applied.clone(),
                 epd_admitted: device.epd_admitted.clone(),
+                epd_log: device.epd_log.clone(),
                 epd_released: device.epd_released.clone(),
             };
             let control_replies = handle.control_replies.clone();
@@ -3950,24 +4100,32 @@ async fn tensor_parallel_ranks_mirror_one_scheduler() {
 
 /// A request whose image an encode worker embeds (EPD).
 fn epd_request(rid: &str) -> TokenizedGenerateReqInput {
+    epd_request_with_items(rid, 1)
+}
+
+/// An EPD request with `items` images, each with its own encode room and two
+/// tokens of the prompt.
+fn epd_request_with_items(rid: &str, items: usize) -> TokenizedGenerateReqInput {
     TokenizedGenerateReqInput {
         multimodal_inputs: Some(MultimodalInputs {
-            mm_items: vec![MultimodalDataItem {
-                modality: Modality::Image,
-                hash: None,
-                pad_value: None,
-                offsets: Some(vec![(0, 2)]),
-                feature: None,
-                feature_shm: None,
-                model_specific_data: Dict::default(),
-                encoded: None,
-                encoded_deepstack: None,
-                encode_handshake: Some(Dict(vec![
-                    (Value::from("bootstrap_room"), Value::from(7)),
-                    (Value::from("bootstrap_host"), Value::from("127.0.0.1")),
-                    (Value::from("bootstrap_port"), Value::from(8998)),
-                ])),
-            }],
+            mm_items: (0..items)
+                .map(|index| MultimodalDataItem {
+                    modality: Modality::Image,
+                    hash: None,
+                    pad_value: None,
+                    offsets: Some(vec![((2 * index) as i64, (2 * index + 1) as i64)]),
+                    feature: None,
+                    feature_shm: None,
+                    model_specific_data: Dict::default(),
+                    encoded: None,
+                    encoded_deepstack: None,
+                    encode_handshake: Some(Dict(vec![
+                        (Value::from("bootstrap_room"), Value::from(7 + index as i64)),
+                        (Value::from("bootstrap_host"), Value::from("127.0.0.1")),
+                        (Value::from("bootstrap_port"), Value::from(8998)),
+                    ])),
+                })
+                .collect(),
             im_token_id: None,
             video_token_id: None,
             mrope_positions: None,
@@ -4080,6 +4238,42 @@ async fn a_grammar_unusable_on_one_rank_fails_alike_on_every_rank() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn waiting_for_an_encoder_does_not_spin_the_control_loop() {
+    // One request, held in receive forever: the only outstanding work is its
+    // embeddings, so rounds must wait like idle ones instead of queueing an
+    // empty publish as fast as the CPU allows.
+    let engine = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            epd_receive_enabled: true,
+            epd_hold_until_staged: Some(2),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let mut output = Box::pin(run(&engine.client, epd_request("waiting")));
+    let _ = tokio::time::timeout(Duration::from_millis(300), &mut output).await;
+    let publishes = engine.ranks[0]
+        .epd_log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| matches!(call, EpdCall::PublishNothing))
+        .count();
+    // No rank landed anything, so no rank publishes: the empty-publish vote
+    // is replica-consistent.
+    assert_eq!(
+        publishes, 0,
+        "an empty publish was queued while nothing landed"
+    );
+    // The round still waits like an idle one instead of spinning through
+    // empty rounds (and their collectives).
+    assert_frontend_can_wait(&engine).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn epd_requests_wait_for_their_embeddings_on_every_rank() {
     let engine = start_ranks_with(
         Layout::Tp(2),
@@ -4103,9 +4297,17 @@ async fn epd_requests_wait_for_their_embeddings_on_every_rank() {
     // The text request runs at once; the embedded one only once both ranks
     // received its image (rank 1 a poll later); the lost one fails.
     assert_eq!(tokens(&outputs[0]), [1000, 1001, 1002]);
-    assert_eq!(
-        outputs[1].last().unwrap().finish_reason.as_deref(),
-        Some("abort")
+    let lost = outputs[1].last().unwrap();
+    assert_eq!(lost.finish_reason.as_deref(), Some("abort"));
+    // The receive's own reason reaches the client, not a generic message.
+    let details = &lost.finish_details.as_ref().unwrap().0;
+    let message = details
+        .iter()
+        .find(|(key, _)| key == "message")
+        .map(|(_, value)| value);
+    assert!(
+        matches!(message, Some(Value::Str(text)) if text.contains("the fake receive failed")),
+        "the receive reason is surfaced: {details:?}"
     );
     assert_eq!(tokens(&outputs[2]), [1000, 1001, 1002]);
     engine.settle().await;
@@ -4121,6 +4323,276 @@ async fn epd_requests_wait_for_their_embeddings_on_every_rank() {
         // The failed one too: the data plane forgets every admitted request.
         assert_eq!(released, ["img-0", "lost-0", "text-0"]);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn epd_rebuilds_follow_the_replica_agreed_admission_order() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            epd_receive_enabled: true,
+            // Both requests start counting once they are both staged, however
+            // the frontend batched them.
+            epd_hold_until_staged: Some(2),
+            ..Setup::default()
+        },
+    )
+    .await;
+    // `flip-0` completes first on rank 1 and last on rank 0 while `img-1`
+    // lands the other way round, and `flip-0`'s items land in opposite order
+    // on the two ranks: the rebuild must follow the replica-agreed admission
+    // order, not either rank's own landing order.
+    let outputs = run_all(
+        &engine.client,
+        vec![
+            epd_request_with_items("flip-0", 2),
+            epd_request_with_items("img-1", 2),
+            epd_request("lost-2"),
+        ],
+    )
+    .await;
+    assert_eq!(tokens(&outputs[0]), [1000, 1001, 1002]);
+    assert_eq!(tokens(&outputs[1]), [1000, 1001, 1002]);
+    assert_eq!(
+        outputs[2].last().unwrap().finish_reason.as_deref(),
+        Some("abort")
+    );
+    engine.settle().await;
+
+    let admitted = |rank: usize| engine.ranks[rank].epd_admitted.lock().unwrap().clone();
+    // Whichever request reaches the replica's agreement first, both ranks
+    // rebuild in the same order: a rebuild never follows a rank's own landing
+    // order.
+    assert_eq!(admitted(0), admitted(1), "both ranks rebuild in one order");
+    let mut agreed = admitted(0);
+    agreed.sort();
+    assert_eq!(agreed, ["flip-0", "img-1"]);
+    // Each rank publishes `flip-0`'s items in its own order (the fake lands
+    // them in opposite orders), and the two ranks complete the requests in
+    // opposite orders, while the agreed rebuild sequence stays the same.
+    let item_order = |rank: usize, rid: &str| -> Vec<usize> {
+        engine.ranks[rank]
+            .epd_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|call| match call {
+                EpdCall::Publish {
+                    rid: published,
+                    indices,
+                } if published == rid => Some(indices.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    assert_eq!(item_order(0, "flip-0"), [1, 0]);
+    assert_eq!(item_order(1, "flip-0"), [0, 1]);
+    for (rank, state) in engine.ranks.iter().enumerate().take(2) {
+        let log = state.epd_log.lock().unwrap().clone();
+        for rid in ["flip-0", "img-1"] {
+            let rebuild = log
+                .iter()
+                .position(|call| {
+                    matches!(call, EpdCall::Rebuild { rid: rebuilt, indices }
+                        if rebuilt == rid && indices == &[0, 1])
+                })
+                .unwrap_or_else(|| panic!("rank {rank}: no rebuild of {rid}: {log:?}"));
+            // Every item's rows were copied out of the pool before the
+            // request's rebuild, whichever round it landed in.
+            let mut published: Vec<usize> = Vec::new();
+            for (position, call) in log.iter().enumerate() {
+                if let EpdCall::Publish {
+                    rid: landed,
+                    indices,
+                } = call
+                {
+                    if landed == rid {
+                        assert!(
+                            position < rebuild,
+                            "rank {rank}: {rid} was rebuilt before its rows were copied"
+                        );
+                        published.extend(indices.iter().copied());
+                    }
+                }
+            }
+            published.sort_unstable();
+            assert_eq!(published, [0, 1], "rank {rank}: {rid}'s items");
+        }
+        assert!(
+            !log.iter()
+                .any(|call| matches!(call, EpdCall::Rebuild { rid, .. } if rid == "lost-2")),
+            "rank {rank}: a failed receive was rebuilt"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn epd_items_recycle_the_receive_pool_across_rounds() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            epd_receive_enabled: true,
+            // One slot for a request of two items.
+            epd_slots: Some(1),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let outputs = run_all(&engine.client, vec![epd_request_with_items("img-0", 2)]).await;
+    assert_eq!(tokens(&outputs[0]), [1000, 1001, 1002]);
+    engine.settle().await;
+
+    for (rank, state) in engine.ranks.iter().enumerate().take(2) {
+        let log = state.epd_log.lock().unwrap().clone();
+        let position = |wanted: EpdCall| log.iter().position(|call| *call == wanted);
+        let first = position(EpdCall::Publish {
+            rid: "img-0".to_owned(),
+            indices: vec![0],
+        })
+        .unwrap_or_else(|| panic!("rank {rank}: the first item never published: {log:?}"));
+        let release = position(EpdCall::Release { slots: vec![0] })
+            .unwrap_or_else(|| panic!("rank {rank}: the first slot never returned: {log:?}"));
+        let second = position(EpdCall::Publish {
+            rid: "img-0".to_owned(),
+            indices: vec![1],
+        })
+        .unwrap_or_else(|| panic!("rank {rank}: the second item never published: {log:?}"));
+        let rebuild = position(EpdCall::Rebuild {
+            rid: "img-0".to_owned(),
+            indices: vec![0, 1],
+        })
+        .unwrap_or_else(|| panic!("rank {rank}: the request never rebuilt: {log:?}"));
+        // The one slot is copied out and released before the second item is
+        // published; the rebuild waits for both items.
+        assert!(first < release, "rank {rank}: {log:?}");
+        assert!(release < second, "rank {rank}: {log:?}");
+        assert!(second < rebuild, "rank {rank}: {log:?}");
+        assert!(
+            state.epd_released.lock().unwrap().contains(&0),
+            "rank {rank}: the slot never returned"
+        );
+    }
+    assert_eq!(*engine.ranks[0].epd_admitted.lock().unwrap(), ["img-0"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_epd_request_that_lands_while_paused_rebuilds_on_resume() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            epd_receive_enabled: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        control(&engine, pause("keep")).await,
+        [("PauseSchedulerReqOutput", true)]
+    );
+    let running = engine.client.generate(epd_request("img-0")).await.unwrap();
+    // The receive settles while paused: the rows are copied out on every
+    // rank (so the replica agrees the request landed), but the request stays
+    // withheld until the resume.
+    let published = |rank: usize| {
+        engine.ranks[rank]
+            .epd_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| matches!(call, EpdCall::Publish { rid, .. } if rid == "img-0"))
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !(published(0) && published(1)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the request never landed on every rank while paused"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for (rank, state) in engine.ranks.iter().enumerate().take(2) {
+        assert!(
+            state.epd_admitted.lock().unwrap().is_empty(),
+            "rank {rank}: a paused request was admitted"
+        );
+        // Every round with a staged request publishes, even with nothing
+        // landed, so the draft settlement stays aligned across the ranks.
+        assert!(
+            state
+                .epd_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| matches!(call, EpdCall::PublishNothing)),
+            "rank {rank}: no empty publish while the request waited"
+        );
+    }
+    assert_eq!(
+        control(&engine, resume()).await,
+        [("ResumeSchedulerReqOutput", true)]
+    );
+    let chunks = collect(running).await;
+    assert_eq!(tokens(&chunks), [1000, 1001, 1002]);
+    engine.settle().await;
+    for state in engine.ranks.iter().take(2) {
+        assert_eq!(*state.epd_admitted.lock().unwrap(), ["img-0"]);
+    }
+}
+
+/// A rank that receives an item whole has nothing to rebuild: its admission
+/// queues no rebuild op, which the data plane would only return from.
+#[tokio::test(flavor = "multi_thread")]
+async fn epd_skips_the_rebuild_when_the_rank_receives_no_shards() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            epd_receive_enabled: true,
+            epd_shards: Some(false),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let outputs = run_all(&engine.client, vec![epd_request("img-0")]).await;
+    assert_eq!(tokens(&outputs[0]), [1000, 1001, 1002]);
+    engine.settle().await;
+    for (rank, state) in engine.ranks.iter().enumerate().take(2) {
+        assert!(
+            state.epd_admitted.lock().unwrap().is_empty(),
+            "rank {rank} queued a rebuild for an unsharded receive"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn epd_rebuild_runs_only_on_the_pipeline_stage_that_receives() {
+    let engine = start_ranks_with(
+        Layout::Pp(2),
+        2,
+        Tiers::DeviceOnly,
+        Setup {
+            epd_receive_enabled: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let outputs = run_all(&engine.client, vec![epd_request("img-0")]).await;
+    assert_eq!(tokens(&outputs[0]), [1000, 1001, 1002]);
+    engine.settle().await;
+    // Only the first stage owns a publisher, so only it rebuilds; a later
+    // stage holding the same request must not queue a rebuild against one.
+    assert_eq!(*engine.ranks[0].epd_admitted.lock().unwrap(), ["img-0"]);
+    assert!(
+        engine.ranks[1].epd_admitted.lock().unwrap().is_empty(),
+        "a later pipeline stage rebuilt without a publisher"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -10531,6 +11003,9 @@ fn with_a_pool_weight_loads_and_forward_reloads_are_refused_as_they_arrive() {
 
 #[path = "serving/test_epd_retirement.rs"]
 mod test_epd_retirement;
+
+#[path = "serving/test_epd_encode_pools.rs"]
+mod test_epd_encode_pools;
 
 #[test]
 fn metadata_demotion_agrees_on_mirrored_schedulers_without_a_forward() {
