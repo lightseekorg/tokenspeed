@@ -689,7 +689,7 @@ if current_platform().is_amd:
         priority=Priority.SPECIALIZED + 1,
         traits={
             "logits_dtype": frozenset({torch.float32}),
-            "q_len": frozenset({1, 2, 3, 4, 5, 6}),
+            "q_len": frozenset(range(1, 9)),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -764,7 +764,7 @@ if current_platform().is_amd:
         priority=Priority.SPECIALIZED,
         traits={
             "logits_dtype": frozenset({torch.float32}),
-            "q_len": frozenset({1, 2, 3, 4, 5, 6}),
+            "q_len": frozenset(range(1, 9)),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
             "topk": _DSA_FULL_TOPK_WIDTHS,
@@ -829,7 +829,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
-            "q_len": frozenset({1, 2, 3, 4, 5, 6}),
+            "q_len": frozenset(range(1, 9)),
             "qk_nope_head_dim": frozenset({128, 192, 256}),
             "kv_lora_rank": frozenset({128, 512}),
             "qk_rope_head_dim": frozenset({0, 64}),
@@ -865,7 +865,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
-            "q_len": frozenset({1, 2, 3, 4, 5, 6}),
+            "q_len": frozenset(range(1, 9)),
             "qk_nope_head_dim": frozenset({128, 192, 256}),
             "kv_lora_rank": frozenset({128, 512}),
             "qk_rope_head_dim": frozenset({0, 64}),

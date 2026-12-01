@@ -1558,9 +1558,9 @@ def launch_gluon_dsa_decode_topk_fp8_gfx1250(
     topk = int(topk)
     q_len_per_req = int(q_len_per_req)
     _check_topk_contract(topk)
-    if q_len_per_req not in (1, 2, 3, 4, 5, 6):
+    if not 1 <= q_len_per_req <= 8:
         raise ValueError(
-            f"DSA Gluon top-k supports q_len_per_req=1..6, got {q_len_per_req}"
+            f"DSA Gluon top-k supports q_len_per_req=1..8, got {q_len_per_req}"
         )
     if index_k_cache is None:
         raise RuntimeError("Gluon DSA paged top-k requires packed FP8 index_k_cache")
@@ -1796,9 +1796,9 @@ def launch_gluon_dsa_decode_topk_standard_gfx1250(
     topk = int(topk)
     q_len_per_req = int(q_len_per_req)
     _check_topk_contract(topk)
-    if q_len_per_req not in (1, 2, 3, 4, 5, 6):
+    if not 1 <= q_len_per_req <= 8:
         raise ValueError(
-            f"DSA Gluon top-k supports q_len_per_req=1..6, got {q_len_per_req}"
+            f"DSA Gluon top-k supports q_len_per_req=1..8, got {q_len_per_req}"
         )
     if index_k_cache is None:
         raise RuntimeError("standard-cache DSA scorer requires index_k_cache")
