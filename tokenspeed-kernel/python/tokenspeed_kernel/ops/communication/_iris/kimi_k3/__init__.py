@@ -293,7 +293,11 @@ class K3MoeRouting:
 
 def allreduce_residual_attnres_max_tokens(world_size: int) -> int:
     """Return K3's measured fused AttnRes window for this group size."""
-    return 16 if current_platform().is_cdna4 and world_size == 8 else 0
+    from tokenspeed_kernel.ops.communication._iris.kimi_k3.allreduce_sharded import (
+        k3_kernels_supported,
+    )
+
+    return 16 if k3_kernels_supported() and world_size == 8 else 0
 
 
 class K3IrisState:
