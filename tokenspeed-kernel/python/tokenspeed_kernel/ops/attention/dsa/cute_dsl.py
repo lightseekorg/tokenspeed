@@ -29,6 +29,12 @@ Cluster-first: falls back to the non-cluster runner when the problem exceeds
 cluster capacity. NVIDIA Blackwell (sm_100+) only; gate on
 :func:`has_cute_dsl_decode_topk`.
 
+``gvr_decode_topk`` wraps TensorRT-LLM's self-sampling GVR exact top-k
+(``thirdparty/cute_dsl/gvr_topk``) under the same row contract on SM 10.0, 10.3
+and 10.7, for FP32 or BF16 logits; the DeepGEMM decode leaves select with it
+there. It keeps one persistent workspace per device, allocated in the zeroed
+state region the runtime registers (``tokenspeed_kernel.workspace``).
+
 ``cute_dsl_dsa_decode_topk`` is the registered fused ``dsa_decode_topk`` leaf
 (README, "Fused decode top-k"): the paged FP32 logits and the exact top-k of a
 decode step in two launches, selected only by ``solution="cute_dsl"``.
@@ -41,6 +47,9 @@ write in one cluster launch.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
+
 import torch
 
 # The package defines SLOT_ORDERS before importing its leaves.
@@ -48,6 +57,7 @@ from tokenspeed_kernel.ops.attention.dsa import SLOT_ORDERS
 from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
     quantize_index_query_weights,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -57,12 +67,15 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.workspace import add_state_region_setter
 
 __all__ = [
     "DECODE_FRONT_MAX_ROWS",
     "cute_dsl_decode_topk",
     "decode_front_rows_supported",
+    "gvr_decode_topk",
     "has_cute_dsl_decode_topk",
+    "has_gvr_topk",
 ]
 
 
@@ -222,6 +235,137 @@ def cute_dsl_decode_topk(
             output_indices=out,
         )
     return indices
+
+
+# TensorRT-LLM's self-sampling GVR exact top-k (thirdparty/cute_dsl/gvr_topk).
+# Its plans also cover Hopper (SM 9.0), where TokenSpeed has not measured them
+# against the leaves' other selectors.
+_GVR_TOPK_ARCHS = frozenset(
+    {ArchVersion(10, 0), ArchVersion(10, 3), ArchVersion(10, 7)}
+)
+_gvr_host = None
+if _ts_supported_arch() and current_platform().arch_version in _GVR_TOPK_ARCHS:
+    from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+        gvr_topk_decode_self_sampling_host as _gvr_host,
+    )
+
+_GVR_WORKSPACE_REGION: Callable[[], AbstractContextManager[object]] = nullcontext
+
+
+def has_gvr_topk() -> bool:
+    """Whether the GVR top-k can run on this platform."""
+    return _gvr_host is not None
+
+
+def _set_gvr_workspace_region(
+    region: Callable[[], AbstractContextManager[object]],
+) -> None:
+    """Allocate the GVR workspace inside ``region()``, the zeroed state region.
+
+    The workspace is process-wide and must keep its zeros across a memory
+    release, like the other kernel state ``tokenspeed_kernel.workspace``
+    places; CUDA graph capture never allocates one.
+    """
+    global _GVR_WORKSPACE_REGION
+    _GVR_WORKSPACE_REGION = region
+
+
+add_state_region_setter(_set_gvr_workspace_region)
+
+
+def _gvr_workspace(device: torch.device) -> torch.Tensor:
+    """GVR's per-device workspace, allocated zero-filled inside the region.
+
+    GVR's multi-CTA rows publish partial counts there and restore the zeros
+    they use, so it is never re-zeroed. It is stored as GVR's own per-device
+    default (``_ws_keep``, the int32 view GVR allocates otherwise), so launches
+    that take the default, such as GVR's prefill warmup, share it.
+    """
+    index = device.index
+    workspace = _gvr_host._ws_keep.get(index)
+    if workspace is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "the GVR top-k workspace is not allocated for CUDA graph "
+                "capture; run a DSA top-k before capture"
+            )
+        # Persistent: calls outside the inference-mode context that allocated
+        # it reuse it too.
+        with torch.inference_mode(False), _GVR_WORKSPACE_REGION():
+            workspace = torch.zeros(
+                _gvr_host.WS_BYTES // 4, dtype=torch.int32, device=device
+            )
+        _gvr_host._ws_keep[index] = workspace
+    return workspace
+
+
+def gvr_decode_topk(
+    logits: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    q_len_per_req: int,
+    max_seq_len: int,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Exact per-row top-k of decode indexer logits with the self-sampling GVR.
+
+    Each row's selected values are exact; among keys tied at the threshold any
+    may be selected. The row count fixes GVR's launch plan, so under kernel
+    warmup the call first runs every smaller multiple of ``q_len_per_req`` rows
+    of ``logits`` that is not compiled yet: a warmup decode at the largest batch
+    compiles every batch. Without one (roles whose warmup runs no decode), a
+    batch compiles on its first eager decode.
+
+    Args:
+        logits: FP32 or BF16 ``[requests * q_len_per_req, columns]`` scores with
+            unit column stride, a row stride divisible by 4 (FP32) or 8 (BF16)
+            and a 16-byte aligned base. Row ``r`` holds verify row
+            ``r % q_len_per_req`` of request ``r // q_len_per_req``, whose
+            candidates are its first ``seq_lens[r // q_len_per_req] -
+            q_len_per_req + 1 + r % q_len_per_req`` columns.
+        seq_lens: int32 ``[requests]`` context lengths.
+        q_len_per_req: Query rows per request.
+        max_seq_len: Upper bound of every row's candidate count, fixed for the
+            server (the block-table capacity); it picks the launch plan.
+        out: int32 ``[rows, topk]`` output with unit column stride.
+
+    Returns:
+        ``out``: each row's selected columns in no particular order; a row of at
+        most ``topk`` candidates gets ``0 .. n - 1`` and then ``-1``.
+    """
+    workspace = _gvr_workspace(logits.device)
+    # GVR's 16-bit kernels take no PDL.
+    pdl = logits.dtype == torch.float32 and pdl_enabled()
+    if is_warming_up():
+        for rows in range(q_len_per_req, logits.shape[0], q_len_per_req):
+            if not _gvr_host.varlen_ready(
+                logits[:rows],
+                out[:rows],
+                q_len_per_req,
+                max_seq_len=max_seq_len,
+                pdl=pdl,
+            ):
+                _gvr_host.run_varlen(
+                    logits[:rows],
+                    seq_lens[: rows // q_len_per_req],
+                    out[:rows],
+                    next_n=q_len_per_req,
+                    compress_ratio=1,
+                    max_seq_len=max_seq_len,
+                    workspace=workspace,
+                    pdl=pdl,
+                )
+    _gvr_host.run_varlen(
+        logits,
+        seq_lens,
+        out,
+        next_n=q_len_per_req,
+        compress_ratio=1,
+        max_seq_len=max_seq_len,
+        workspace=workspace,
+        pdl=pdl,
+    )
+    return out
 
 
 # Fused decode top-k: paged FP32 logits and the exact top-k in two launches.

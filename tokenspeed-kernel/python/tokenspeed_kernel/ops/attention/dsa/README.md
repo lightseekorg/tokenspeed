@@ -215,6 +215,35 @@ distinct under CUDA fast math. Cluster ranks reduce every refinement histogram
 together before collecting candidates. Equal reduced histograms and counts keep
 every rank's refinement rounds and cluster barriers in sync.
 
+## GVR decode top-k
+
+On SM 10.0, 10.3 and 10.7 the DeepGEMM decode leaves (`deep_gemm_dsa_decode_topk`
+and its mxfp4 twin) select each row with `gvr_decode_topk`, TensorRT-LLM's
+self-sampling Guess-Verify-Refine top-k vendored under
+`thirdparty/cute_dsl/gvr_topk` (VENDOR.md has the revision). It reads FP32 or
+BF16 logits in place, with the causal row lengths of the other length-aware
+selectors, and writes unordered local offsets that `local_topk_to_global_slots`
+maps to slots. The selected values are exact; equal scores at the threshold may
+select any of the tied keys, so batch-invariant selection keeps its own leaf.
+Elsewhere the leaves keep `persistent_topk`.
+
+GVR samples each row to place a threshold bracket, counts the whole row into
+256 bins in one pass and refines only the bin that crosses rank K, so most rows
+take one or two reads. Its launch plan is fixed by the row count, the row
+stride, K and the envelope (`max_seq_len`, the block-table capacity, which stays
+fixed while the server runs), and a new row count compiles a new plan (about a
+second each). A warmup decode forward at the largest batch therefore first runs
+every smaller multiple of `q_len_per_req` rows. Roles whose warmup runs no decode
+(an aggregated server without a drafter) compile each batch size on its first
+eager decode: CUDA graph capture's eager runs cover the capture sizes, and a
+mixed or larger batch outside them stalls once.
+
+Rows of a multi-CTA plan publish partial counts in a 20 MB per-device workspace
+and restore its zeros afterwards. The workspace is allocated once, zero-filled,
+inside the zeroed state region of `tokenspeed_kernel.workspace`: the runtime
+registers its memory saver's `workspace` region there, which keeps the contents
+across a release.
+
 ## Index-K plane formats
 
 `dsa_prefill_topk` and `dsa_decode_topk` read the storage of the index-key

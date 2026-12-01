@@ -24,7 +24,9 @@ from tokenspeed_kernel.ops.attention.dsa.cuda import (
 )
 from tokenspeed_kernel.ops.attention.dsa.cute_dsl import (
     cute_dsl_decode_topk,
+    gvr_decode_topk,
     has_cute_dsl_decode_topk,
+    has_gvr_topk,
 )
 from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     deterministic_decode_topk,
@@ -61,8 +63,9 @@ if platform.is_hopper:
     except ImportError:
         pass
 
-# Default the DSA decode top-k to the CuTe DSL cluster kernel; set
-# ``TS_DSA_DECODE_TOPK_CUTEDSL=0`` to fall back to the ragged/persistent path.
+# Default the DSA DCP candidate top-k of BF16 scores to the CuTe DSL cluster
+# kernel; set ``TS_DSA_DECODE_TOPK_CUTEDSL=0`` to fall back to the
+# ragged/persistent path. (The decode leaves select with GVR where it runs.)
 _CUTE_DSL_DECODE_TOPK_ENABLED = os.environ.get("TS_DSA_DECODE_TOPK_CUTEDSL", "1") == "1"
 
 
@@ -643,16 +646,16 @@ if _HAS_DEEP_GEMM:
             indices=_request_rows(tokens, device),
         )
         logits_full = _widen_logits_rows(logits)
-        use_cute = not batch_invariant and _use_cute_dsl_decode_topk()
+        use_gvr = not batch_invariant and has_gvr_topk()
         use_ragged = (
-            not (batch_invariant or use_cute)
+            not (batch_invariant or use_gvr)
             and logits.dtype == torch.float32
             and has_ragged_decode_topk()
         )
         # Per-row lengths only where a consumer reads them, built once.
         row_lengths = (
             _causal_row_lengths(seq_lens, q_len_per_req)
-            if initial_tokens + local_tokens > 0 or not (use_cute or use_ragged)
+            if initial_tokens + local_tokens > 0 or not (use_gvr or use_ragged)
             else None
         )
         if initial_tokens + local_tokens > 0:
@@ -663,17 +666,14 @@ if _HAS_DEEP_GEMM:
                 local_tokens=local_tokens,
             )
         local_topk_offsets = torch.empty_like(out)
-        if use_cute:
-            # CuTe DSL cluster radix top-k: length-aware via seq_lens/q_len_per_req,
-            # so no pre-masking needed; same local offsets as the ragged path.
-            # The widened view is safe: rows never read past their seq_len bound.
-            cute_dsl_decode_topk(
-                logits_full,
+        if use_gvr:
+            # Length-aware like the ragged path below: no pre-masking needed.
+            gvr_decode_topk(
+                logits,
                 seq_lens,
-                topk,
-                next_n=q_len_per_req,
+                q_len_per_req=q_len_per_req,
+                max_seq_len=max_seq_len,
                 out=local_topk_offsets,
-                scan_cols=max_seq_len,
             )
         elif use_ragged:
             ragged_decode_topk(
