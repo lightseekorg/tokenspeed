@@ -65,7 +65,7 @@ Runtime contract (slot RAII lifetimes and in-flight guards are unchanged):
   current `ForwardResources` (after admission, peer landing, or restore),
   telling the runtime to clear that slot's workspace before the forward.
 - **Fold, then clear.** Retraction captures the victim's execution slot in
-  `state_folds` (column 2 of `state_folds_arrays()`) before releasing it, so a
+  `state_folds` (column 1 of `state_folds_arrays()`) before releasing it, so a
   later row in the same plan may take it fresh; the runtime runs folds ahead of
   stores, copies, zeroing, fresh clears, and forward on the same stream.
 - **Only forwarded slots fold.** `liveDeferredStatePages` requires
@@ -1359,7 +1359,7 @@ A State group may defer its decode state
 (`CacheGroupConfig::deferred_decode_state`: the runtime commits a decoding
 request's state to slot 1 only at its end or at this retraction, first thing
 in the plan). The retraction lists a decoded victim's slot-1 block in each
-such group in the plan's `state_folds`, as (request pool index, page id),
+such group in the plan's `state_folds`, as (page id, execution slot),
 once its publication is done and before the split: a victim whose image the
 split then refuses is aborted, but the publication stands and still needs
 the fold. A block the publication swapped for another request's equal entry

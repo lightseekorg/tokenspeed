@@ -5932,9 +5932,8 @@ protected:
         scheduler_ = std::make_unique<Scheduler>(config_);
     }
 
-    // Per deferred group, `id`'s request pool index, live block (slot 1) and
-    // execution slot in `plan`'s batch: what its retraction lists for the
-    // fold.
+    // Per deferred group, `id`'s live block (slot 1) and execution slot in
+    // `plan`'s batch: what its retraction lists for the fold.
     Folds LiveBlocks(const ExecutionPlan& plan, const std::string& id) const {
         const ForwardBatch* batch = FindForwardBatch(plan);
         ASSERT_TRUE_OR_RETURN(batch != nullptr, {});
@@ -5946,7 +5945,6 @@ protected:
         for (const CacheGroupConfig& group : config_.cache_groups) {
             if (group.deferred_decode_state) {
                 folds[group.group_id].push_back(StateFold{
-                    .request_slot = batch->request_pool_indices.at(row),
                     .page = tables.at(group.group_id).at(row).at(1),
                     .execution_slot = batch->execution_slots.at(row),
                 });

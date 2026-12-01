@@ -471,7 +471,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         """Fold each victim's accepted records into its listed State block.
 
         The scheduler lists a retraction victim's live block per group, the
-        block its decode commits wrote in place, using column 2 (execution
+        block its decode commits wrote in place, using column 1 (execution
         slot). Every layer reads the shared counts, then one launch clears
         them ahead of any fresh-slot reset or forward in this plan. A group
         the plan does not list for a victim
@@ -481,12 +481,12 @@ class KdaAttnBackend(CapacityPrefillBackend):
         if self._retained_records is None or not state_folds:
             return
         with stream_scope(stream):
-            # Every group's (request slot, page, execution slot) rows in one
-            # upload; per group, unit-stride views of the page and slot vectors
-            # the kernels take.
+            # Every group's (page, execution slot) rows in one upload; per
+            # group, unit-stride views of the page and slot vectors the
+            # kernels take.
             rows = torch.cat(tuple(state_folds.values()))
             rows = rows.pin_memory().to(self.device, non_blocking=True)
-            pages, slots = rows[:, 1].contiguous(), rows[:, 2].to(torch.int64)
+            pages, slots = rows[:, 0].contiguous(), rows[:, 1].to(torch.int64)
             folds, begin = {}, 0
             for group_id, group_rows in state_folds.items():
                 end = begin + group_rows.shape[0]

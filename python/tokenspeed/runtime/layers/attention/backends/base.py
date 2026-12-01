@@ -379,8 +379,8 @@ class CachePoolBinding:
         """Fold retraction victims' deferred decode state into their live blocks.
 
         ``state_folds`` maps each State group id in
-        ``deferred_decode_state_groups`` to an ``(n, 3)`` int32 CPU tensor of
-        (request slot, page id, execution slot). The data plane calls this on
+        ``deferred_decode_state_groups`` to an ``(n, 2)`` int32 CPU tensor of
+        (page id, execution slot). The data plane calls this on
         ``stream`` ahead of the plan's stores, device copies, zeroing and
         forward. Broadcast to child backends; a node whose pages always hold
         complete state does nothing.

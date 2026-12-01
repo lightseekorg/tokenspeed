@@ -613,7 +613,7 @@ class DeviceHandle:
             if len(page_ids)
         }
         # A retraction victim's live blocks in groups that defer their decode
-        # state, as (n, 3) rows of (request_slot, page, execution_slot),
+        # state, as (n, 2) rows of (page, execution_slot),
         # ordered ahead of any fresh-slot reset on the execution stream.
         folds = {
             group_id: torch.from_numpy(rows.copy())

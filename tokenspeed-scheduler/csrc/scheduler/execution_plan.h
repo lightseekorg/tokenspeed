@@ -62,16 +62,15 @@ struct SchedulerAbort {
 };
 
 // Retraction fold entry for one deferred-decode-state group; viewed by Python
-// bindings as an (n, 3) int32 array [request_slot, page, execution_slot].
+// bindings as an (n, 2) int32 array [page, execution_slot].
 struct StateFold {
-    std::int32_t request_slot{-1};
     std::int32_t page{0};             // live block (slot 1)
     std::int32_t execution_slot{-1};  // captured before retraction releases the slot
 
     bool operator==(const StateFold&) const = default;
 };
-static_assert(std::is_standard_layout_v<StateFold> && sizeof(StateFold) == 3 * sizeof(std::int32_t),
-              "StateFold is viewed as three int32 columns");
+static_assert(std::is_standard_layout_v<StateFold> && sizeof(StateFold) == 2 * sizeof(std::int32_t),
+              "StateFold is viewed as two int32 columns");
 
 class ExecutionPlan {
 public:

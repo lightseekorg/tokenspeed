@@ -388,8 +388,8 @@ def _plan(
     the real plan's shape: every cache group listed, empty or not, with the
     given pages under ``"kv"``. ``pages_to_copy`` and ``state_folds`` are the
     ``*_arrays()`` views: int32 arrays per group id, read-only as the
-    binding's are, ``[n, 2]`` (source, destination) copies and ``[n, 3]``
-    (request slot, page, execution slot) folds."""
+    binding's are, ``[n, 2]`` (source, destination) copies and ``[n, 2]``
+    (page, execution slot) folds."""
 
     def arrays(rows_by_group, width):
         out = {}
@@ -400,7 +400,7 @@ def _plan(
         return out
 
     copies = arrays(pages_to_copy, 2)
-    folds = arrays(state_folds, 3)
+    folds = arrays(state_folds, 2)
     return SimpleNamespace(
         pages_to_zero={"kv": list(pages_to_zero), "state": []},
         pages_to_copy_arrays=lambda: copies,
@@ -895,7 +895,7 @@ def test_snapshot_stores_fence_before_zeroing_and_restores_follow_it(wire_ops):
             _SnapshotBatch([(7, 3, 0), (8, 5, 1)]),
             _RestoreBatch([(9, 4, 2)]),
         ],
-        state_folds={"state": [(3, 30, 1), (5, 50, 2)]},
+        state_folds={"state": [(30, 1), (50, 2)]},
     )
 
     def submit_write_backs(ops, *, prerequisite_stream, fence_stream):
@@ -928,7 +928,7 @@ def test_snapshot_stores_fence_before_zeroing_and_restores_follow_it(wire_ops):
     # The victims' live pages, before anything of the plan reads them.
     assert trace[0] == (
         "fold",
-        {"state": [[3, 30, 1], [5, 50, 2]]},
+        {"state": [[30, 1], [50, 2]]},
         "execution-stream",
     )
     # Stores precede the zeroing, and the fence they record lands on the
@@ -976,7 +976,7 @@ def test_a_peer_pins_the_retracted_endpoints_only_behind_their_commit(wire_ops):
     plan = _plan(
         cache=[_SnapshotBatch([(7, 3, 0)])],
         state_commit_fence=11,
-        state_folds={"state": [(3, 30, 1)]},
+        state_folds={"state": [(30, 1)]},
     )
     handle = _handle(
         trace,
@@ -995,7 +995,7 @@ def test_a_peer_pins_the_retracted_endpoints_only_behind_their_commit(wire_ops):
     _execute(handle, plan, None)
 
     assert trace[:3] == [
-        ("fold", {"state": [[3, 30, 1]]}, "execution-stream"),
+        ("fold", {"state": [[30, 1]]}, "execution-stream"),
         ("commit recorded", "execution-stream"),
         "stores",
     ]
@@ -1021,7 +1021,7 @@ def test_a_victims_slot_regranted_in_the_same_plan_is_read_behind_the_fence(
     plan = _plan(
         pages_to_zero=[2],
         cache=[_SnapshotBatch([(1, 6, 0)])],
-        state_folds={"state": [(6, 60, 1)]},
+        state_folds={"state": [(60, 1)]},
     )
     handle = _handle(
         trace,
@@ -1044,7 +1044,7 @@ def test_a_victims_slot_regranted_in_the_same_plan_is_read_behind_the_fence(
     _execute(handle, plan, planned)
 
     assert trace == [
-        ("fold", {"state": [[6, 60, 1]]}, "execution-stream"),
+        ("fold", {"state": [[60, 1]]}, "execution-stream"),
         ("store", [6]),
         "zero",
         ("default waits", "execution-stream"),
@@ -1065,7 +1065,7 @@ def test_a_refused_images_folds_run_with_no_cache_op():
 
     _execute(
         handle,
-        _plan(state_folds={"state": [(6, 60, 1)], "state2": [(6, 61, 1)]}),
+        _plan(state_folds={"state": [(60, 1)], "state2": [(61, 1)]}),
         None,
     )
 
@@ -1073,7 +1073,7 @@ def test_a_refused_images_folds_run_with_no_cache_op():
         "settle",
         (
             "fold",
-            {"state": [[6, 60, 1]], "state2": [[6, 61, 1]]},
+            {"state": [[60, 1]], "state2": [[61, 1]]},
             "execution-stream",
         ),
     ]

@@ -942,7 +942,6 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_ro("detail", &tokenspeed::SchedulerAbort::detail);
 
     nb::class_<tokenspeed::StateFold>(m, "StateFold")
-        .def_ro("request_slot", &tokenspeed::StateFold::request_slot)
         .def_ro("page", &tokenspeed::StateFold::page)
         .def_ro("execution_slot", &tokenspeed::StateFold::execution_slot);
 
@@ -1017,15 +1016,14 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         // plan's stores, copies, zeroing and forward. No ACK.
         .def_ro("state_folds", &tokenspeed::ExecutionPlan::state_folds)
         .def("state_folds_arrays", [](nb::handle self) {
-            // Zero-copy (n, 3) int32 views of state_folds, one per listed
-            // group: column 0 the request pool index, column 1 the page id,
-            // column 2 the execution slot.
+            // Zero-copy (n, 2) int32 views of state_folds, one per listed
+            // group: column 0 the page id, column 1 the execution slot.
             auto& plan = nb::cast<tokenspeed::ExecutionPlan&>(self);
             nb::dict out;
             for (auto& [gid, folds] : plan.state_folds) {
                 const auto* data = folds.empty() ? nullptr : reinterpret_cast<const std::int32_t*>(folds.data());
                 out[nb::str(gid.c_str())] =
-                    nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<2>>(data, {folds.size(), 3}, self);
+                    nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<2>>(data, {folds.size(), 2}, self);
             }
             return out;
         });

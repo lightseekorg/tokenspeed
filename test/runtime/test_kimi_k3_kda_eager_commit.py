@@ -1702,20 +1702,18 @@ def _seed_retained_history(harness, *, slot, length):
 
 def test_a_fold_completes_the_listed_pages_and_leaves_the_rest():
     """``fold_deferred_state`` folds the accepted records of each listed
-    victim's execution slot (its rows' third column; the request row in the
-    first is not a record row) into the page a retraction's plan lists for
-    it in that layer's group, and clears the count. A listed slot without
-    records, restored and not yet decoding, keeps its page; no page any
-    group lists changes otherwise. (The State groups share page memory,
-    each page id held by one group at a time, so a layer's view shows
-    another group's listed page change.)"""
+    victim's execution slot (its rows' second column) into the page a
+    retraction's plan lists for it in that layer's group, and clears the
+    count. A listed slot without records, restored and not yet decoding,
+    keeps its page; no page any group lists changes otherwise. (The State
+    groups share page memory, each page id held by one group at a time, so a
+    layer's view shows another group's listed page change.)"""
     harness = _Harness(draft_tokens=T, seed=1501)
     pool = harness.pool
     _seed_retained_history(harness, slot=3, length=5)
-    # (request row, page, execution slot): request rows past max_bs, as on a
-    # decode node with extra resident slots.
+    # (page, execution slot)
     folds = {
-        group_id: [(9, 2 + 2 * group, 3), (11, 3 + 2 * group, 1)]
+        group_id: [(2 + 2 * group, 3), (3 + 2 * group, 1)]
         for group, group_id in enumerate(_STATE_GROUPS)
     }
     expected, before = {}, {}
@@ -1724,8 +1722,8 @@ def test_a_fold_completes_the_listed_pages_and_leaves_the_rest():
         expected[layer] = _logical_state(
             harness,
             layer,
-            [page for _, page, _ in listed],
-            [slot for _, _, slot in listed],
+            [page for page, _ in listed],
+            [slot for _, slot in listed],
         )
         before[layer] = pool.get_component(layer, "recurrent_state").clone()
 
@@ -1737,9 +1735,9 @@ def test_a_fold_completes_the_listed_pages_and_leaves_the_rest():
         stream=torch.cuda.current_stream(),
     )
 
-    listed = {page for rows in folds.values() for _, page, _ in rows}
+    listed = {page for rows in folds.values() for page, _ in rows}
     for layer in harness.layer_ids:
-        pages = [page for _, page, _ in folds[pool.state_group_by_layer[layer]]]
+        pages = [page for page, _ in folds[pool.state_group_by_layer[layer]]]
         dense = pool.get_component(layer, "recurrent_state")
         torch.testing.assert_close(
             dense[pages].float(), expected[layer], atol=2e-6, rtol=2e-5
@@ -1786,7 +1784,7 @@ def test_a_fresh_execution_slot_folds_nothing_its_previous_owner_left():
     assert counts[[3, 2]].flatten().tolist() == [0, 4]
     harness.backend.fold_deferred_state(
         {
-            group_id: torch.tensor([[12, 2 + group, 3]], dtype=torch.int32)
+            group_id: torch.tensor([[2 + group, 3]], dtype=torch.int32)
             for group, group_id in enumerate(_STATE_GROUPS)
         },
         stream=stream,
@@ -2139,10 +2137,7 @@ def test_permuted_execution_slots_commit_like_request_row_slots():
     stream = torch.cuda.current_stream()
     page_9 = {g: [pages[9][g]] for g in _STATE_GROUPS}
     permuted.backend.fold_deferred_state(
-        {
-            g: torch.tensor([[9, pages[9][g], 7]], dtype=torch.int32)
-            for g in _STATE_GROUPS
-        },
+        {g: torch.tensor([[pages[9][g], 7]], dtype=torch.int32) for g in _STATE_GROUPS},
         stream=stream,
     )
     permuted.backend.reset_execution_workspace(

@@ -1293,7 +1293,6 @@ void Scheduler::planStateFolds(const Request& victim, const StateCommitPages& li
     for (const auto& [group, page] : live_state) {
         if (tables[group].PageIds()[kLiveStateSlot] == page) {
             plan.state_folds[cache_group_ids_[group]].push_back(StateFold{
-                .request_slot = victim.RequestPoolIndex(),
                 .page = page,
                 .execution_slot = victim.ExecutionSlot(config_.role),
             });
