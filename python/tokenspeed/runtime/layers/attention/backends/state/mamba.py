@@ -2640,7 +2640,7 @@ class MambaAttnBackend(AttentionBackend):
         qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
         state_checkpoints: GdnStateCheckpoints | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Chunked scan of an extend/prefill batch, from the gathered state.
 
         The caller owns the state plumbing on both sides (it gathers
