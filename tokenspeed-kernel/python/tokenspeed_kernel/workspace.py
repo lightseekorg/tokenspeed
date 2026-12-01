@@ -191,8 +191,8 @@ def add_state_region_setter(
     buffers (such as split-K partials) are placed like this module's.
 
     Args:
-        setter: The package's region setter, e.g.
-            ``tokenspeed_kernel_amd._scratch.set_scratch_region``.
+        setter: The package's function that places its cached buffers in
+            the given region.
     """
     _REGION_SETTERS.append(setter)
     setter(_STATE_REGION)

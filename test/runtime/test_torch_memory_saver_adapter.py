@@ -1237,7 +1237,7 @@ def _check_zeroed_kernel_state_on_cuda():
             captured_state = launch()
     torch.cuda.current_stream().wait_stream(stream)
     retained = [(t, t.data_ptr()) for t in (eager_state, captured_state)]
-    for _ in range(3):
+    for cycle in range(3):
         torch.cuda.synchronize()
         saver.pause(tag="weights")
         torch.cuda.synchronize()
@@ -1258,6 +1258,13 @@ def _check_zeroed_kernel_state_on_cuda():
         graph.replay()
         torch.cuda.synchronize()
         assert torch.all(out == 2)
+        # A split-K shape first seen after a release allocates its state
+        # lazily; it joins the region and survives the next cycle.
+        lazy_state = workspace.zeroed_state(
+            128 + cycle, dtype=torch.int32, device=out.device
+        )
+        assert not lazy_state.any()
+        retained.append((lazy_state, lazy_state.data_ptr()))
 
 
 @pytest.mark.skipif(

@@ -198,6 +198,8 @@ def test_eager_buffers_and_arenas_are_allocated_in_the_state_region(
     # A runtime that releases memory registers a region keeping their storage.
     pool = torch.cuda.MemPool()
     monkeypatch.setattr(workspace, "_STATE_REGION", workspace._STATE_REGION)
+    # Registered vendor setters would keep this test's pool after teardown.
+    monkeypatch.setattr(workspace, "_REGION_SETTERS", [])
     workspace.set_zeroed_state_region(lambda: torch.cuda.use_mem_pool(pool))
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
