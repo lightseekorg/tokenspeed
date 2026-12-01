@@ -1060,6 +1060,7 @@ def _k31_dsa_layer(records: list):
             self.attn_mqa = _AttentionLayer(layer_id=3)
             self.indexer = Indexer()
             self.index_topk = _TOPK
+            self.indexer_logits_dtype = torch.float32
             self.skip_indexer_topk = False
             self.is_nextn = False
             self.num_local_heads = 1

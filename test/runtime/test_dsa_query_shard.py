@@ -102,6 +102,7 @@ def _backend(
     backend.kv_cache_dim = KV_DIM
     backend.index_head_dim = INDEX_HEAD_DIM
     backend.index_k_format = index_k_format
+    backend.indexer_logits_dtype = torch.float32
     backend.index_topk = 4
     backend.max_context_len = 64
     # Two heads in the model, one per attention-TP slice: a query of two
