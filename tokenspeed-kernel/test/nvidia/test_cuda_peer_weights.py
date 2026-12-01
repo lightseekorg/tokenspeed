@@ -50,7 +50,7 @@ def peers():
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     torch.set_num_threads(2)
-    dist.init_process_group("gloo", timeout=timedelta(minutes=5))
+    dist.init_process_group("gloo", timeout=timedelta(minutes=5), device_id=device)
     partition = ExpertPartition(
         dist.get_world_size() * 2, dist.get_rank(), dist.get_world_size()
     )
@@ -551,6 +551,12 @@ def test_release_and_resume_storage_preserves_addresses(peers, make_store, backu
                 ),
                 layout="sleep-wake-test",
             )
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        # The first barrier runs in finalize(). With a device-bound Gloo group,
+        # a plain dist.barrier() allocates its CUDA dummy tensor there, so a
+        # baseline taken after finalize() would hide that allocation.
+        allocated_before_finalize = torch.cuda.memory_allocated(device)
         store.finalize()
         ptrs = [store.weights(l)["weight"].data_ptr() for l in range(2)]
         assert not store.released
@@ -567,12 +573,10 @@ def test_release_and_resume_storage_preserves_addresses(peers, make_store, backu
             )
             store.release(layer)
         torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        allocated_before_release = torch.cuda.memory_allocated(device)
 
         store.release_storage(backup=backup)
         torch.cuda.empty_cache()
-        assert torch.cuda.memory_allocated(device) <= allocated_before_release
+        assert torch.cuda.memory_allocated(device) <= allocated_before_finalize
         assert store.released
         assert store.physical_bytes == 0
         assert store.staging_bytes == 0
