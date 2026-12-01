@@ -157,6 +157,7 @@ def test_prefill_topk_takes_the_fused_kernel_and_matches_the_dense_path() -> Non
             local_tokens=0,
             slot_order="selection",
             solution="deep_gemm",
+            logits_dtype=torch.float32,
         )
         return selected
 

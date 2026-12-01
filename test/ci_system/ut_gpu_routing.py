@@ -25,35 +25,48 @@ import json
 import sys
 
 
-def route_unit_tests(matrix: dict, backend: str, b200_runner: str) -> tuple[dict, dict]:
-    if backend not in {"b200", "gb200"}:
-        raise ValueError(f"unsupported 1-GPU UT backend: {backend!r}")
-    local, packed = [], []
+def route_unit_tests(
+    matrix: dict, backend_1gpu: str, backend_2gpu: str, b200_runner_label: str
+) -> tuple[dict, dict]:
+    backends = {1: backend_1gpu, 2: backend_2gpu}
+    for gpus, backend in backends.items():
+        if backend not in {"b200", "gb200"}:
+            raise ValueError(f"unsupported {gpus}-GPU UT backend: {backend!r}")
+    runners = {f"{b200_runner_label.rstrip('-')}-{gpus}gpu": gpus for gpus in backends}
+    local, packed = [], {1: [], 2: []}
     for entry in matrix["include"]:
+        gpus = runners.get(entry["runner"])
         if (
-            backend == "gb200"
+            backends.get(gpus) == "gb200"
             and entry["type"] == "ut"
             and entry.get("workflow_stage") == "unit-test"
-            and entry["runner"] == b200_runner
         ):
             # Slurm executes the declared label, without the ARC family alias.
-            packed.append({**entry, "runner": "b200-1gpu"})
+            packed[gpus].append({**entry, "runner": f"b200-{gpus}gpu"})
         else:
             local.append(entry)
     groups = [
-        {"name": f"ut-1gpu-pack-{index // 4 + 1}", "tasks": packed[index : index + 4]}
-        for index in range(0, len(packed), 4)
+        {
+            "name": f"ut-{gpus}gpu-pack-{index // (4 // gpus) + 1}",
+            "tasks": tasks[index : index + 4 // gpus],
+        }
+        for gpus, tasks in packed.items()
+        for index in range(0, len(tasks), 4 // gpus)
     ]
     return {"include": local}, {"include": groups}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", required=True, choices=("b200", "gb200"))
-    parser.add_argument("--b200-runner", required=True)
+    parser.add_argument("--backend-1gpu", required=True, choices=("b200", "gb200"))
+    parser.add_argument("--backend-2gpu", required=True, choices=("b200", "gb200"))
+    parser.add_argument("--b200-runner-label", required=True)
     args = parser.parse_args()
     local, packed = route_unit_tests(
-        json.load(sys.stdin), args.backend, args.b200_runner
+        json.load(sys.stdin),
+        args.backend_1gpu,
+        args.backend_2gpu,
+        args.b200_runner_label,
     )
     for name, matrix in (("unit", local), ("gb200_unit", packed)):
         print(f"{name}_matrix={json.dumps(matrix, separators=(',', ':'))}")

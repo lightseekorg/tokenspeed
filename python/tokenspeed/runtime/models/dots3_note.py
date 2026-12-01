@@ -358,6 +358,7 @@ class Dots3NoteAttention(nn.Module):
             * 1024,
             candidate_lens_cpu=candidates,
             slot_order=global_server_args_dict["dsa_slot_order"],
+            logits_dtype=leaf.indexer_logits_dtype,
         )
         return leaf.forward_sparse_prefill(
             q=query,
@@ -391,6 +392,7 @@ class Dots3NoteAttention(nn.Module):
             seq_lens_2d=meta._dsa_seq_lens_2d[num_extends * q_len :],
             plan=meta._dsa_plan,
             slot_order=global_server_args_dict["dsa_slot_order"],
+            logits_dtype=leaf.indexer_logits_dtype,
         )
 
     @break_point
