@@ -932,6 +932,19 @@ def test_a_k31_decode_step_reads_its_query_and_index_projections(fused, packed) 
     assert attention.decode_weights() == (*head, "w_kc", "w_vc", "o_proj")
 
 
+@pytest.mark.skipif(
+    current_platform().is_cdna4, reason="gfx950 merges the KVP top-k through Iris"
+)
+def test_the_kvp_decode_topk_merge_holds_no_rows_off_gfx950() -> None:
+    """Off gfx950 the capacity is zero without importing Iris, packaged for ROCm only."""
+    from tokenspeed.runtime.models import kimi_k31
+
+    attention = object.__new__(kimi_k31.KimiK31SparseMLAAttention)
+    torch.nn.Module.__init__(attention)
+    attention.owned_decode_topk = True
+    assert attention.kvp_decode_topk_merge_capacity(64) == (0, 0)
+
+
 def test_k31_layers_take_the_attention_iris_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -538,6 +538,9 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         that the K3 state's gather-merge holds, and the bytes of the query
         heads riding each (at most two bytes a value); zeros where it serves
         none."""
+        # Only gfx950 merges through Iris, which is packaged for ROCm only.
+        if not current_platform().is_cdna4:
+            return 0, 0
         from tokenspeed_kernel.ops.communication._iris.kimi_k3.topk_merge import (
             IrisTopkGatherMerge,
         )
