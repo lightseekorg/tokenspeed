@@ -49,6 +49,8 @@ so under KVP each rank copies exactly the blocks it owns.
 
 from __future__ import annotations
 
+import math
+import mmap
 import os
 import threading
 from collections.abc import Iterable, Sequence
@@ -69,6 +71,7 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed.runtime.cache.host_allocation import (
     HOST_BUFFER_ALIGNMENT_BYTES,
     host_register_enabled,
+    registered_host_bytes,
 )
 from tokenspeed.runtime.cache.host_storage import (
     HostCacheStorage,
@@ -213,6 +216,8 @@ class HostCacheExecutor:
         l2_tier: bool,
         host_ratio: float,
         host_size_gb: float,
+        host_register_chunk_bytes: int,
+        host_register_serialize: bool,
         host_headroom_bytes: int | None = None,
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
@@ -239,6 +244,8 @@ class HostCacheExecutor:
             host_size_gb: L2 size in decimal gigabytes; overrides the ratio
                 when positive. Alignment may reduce whole blocks to avoid a
                 larger pinned bucket; one that exceeds Host memory is refused.
+            host_register_chunk_bytes: L2 registration chunk bytes; zero uses PyTorch.
+            host_register_serialize: Whether to serialize L2 registration across workers.
             snapshot_pool: The retraction snapshot pool's knobs as
                 ``ServerArgs`` resolved them, sized here against this
                 rank's layout (``resolve_retraction_pool``); a disabled
@@ -344,11 +351,23 @@ class HostCacheExecutor:
         share_bytes, share_source = host_memory_share(
             nprocs_per_node=nprocs_per_node, headroom_bytes=host_headroom_bytes
         )
+        chunked_registration = host_register_chunk_bytes > 0
+        if host_register_chunk_bytes < 0:
+            raise ValueError("Host registration chunk size must be nonnegative")
+        if chunked_registration and (not l2_tier or not current_platform().is_nvidia):
+            raise ValueError("Chunked Host registration requires NVIDIA CUDA L2")
+        if host_register_serialize and not chunked_registration:
+            raise ValueError("Serialized registration requires a positive chunk size")
         align_host_buffer = l2_tier and (
-            block_alignment > 1
+            chunked_registration
+            or block_alignment > 1
             or (current_platform().is_nvidia and host_register_enabled())
         )
-        alignment_padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align_host_buffer else 0
+        alignment_padding = (
+            HOST_BUFFER_ALIGNMENT_BYTES - 1
+            if align_host_buffer and not chunked_registration
+            else 0
+        )
         # Size each buffer using the effective pinned allocator configuration.
         pool_pinned_bytes = pinned_host_bytes(snapshot_bytes) + pinned_host_bytes(
             arena_bytes
@@ -382,14 +401,20 @@ class HostCacheExecutor:
                         host_lcm_blocks = aligned_blocks
         # The L2 blocks every rank's share holds beside the pool. Agreeing on
         # it is also a barrier: no rank pins before every rank read its share.
-        fitting_l2_blocks = (
-            largest_pinned_fit(
-                share_bytes - pool_pinned_bytes,
-                block_bytes=host_lcm_block_bytes,
-                padding_bytes=alignment_padding,
+        if chunked_registration:
+            room = max(0, share_bytes - pool_pinned_bytes)
+            fitting_l2_blocks = (
+                room // mmap.PAGESIZE * mmap.PAGESIZE
+            ) // host_lcm_block_bytes
+        else:
+            fitting_l2_blocks = (
+                largest_pinned_fit(
+                    share_bytes - pool_pinned_bytes,
+                    block_bytes=host_lcm_block_bytes,
+                    padding_bytes=alignment_padding,
+                )
+                // host_lcm_block_bytes
             )
-            // host_lcm_block_bytes
-        )
         if host_size_gb <= 0:
             # PP stages can cross different buckets; agree on the ratio's count.
             fitting_l2_blocks = min(fitting_l2_blocks, aligned_l2_blocks)
@@ -438,6 +463,19 @@ class HostCacheExecutor:
                     "--retraction-snapshot-ratio rather than "
                     "--retraction-snapshot-host-gb"
                 )
+        if chunked_registration:
+            unit = math.lcm(host_lcm_block_bytes, mmap.PAGESIZE)
+            effective_chunk_bytes = host_register_chunk_bytes // unit * unit
+            # PP stages can need different units. All ranks must reject a
+            # too-small limit before any peer allocates or joins later collectives.
+            if _min_over_ranks(effective_chunk_bytes, world_cpu_group) == 0:
+                raise ValueError(
+                    "Host registration chunk must fit a page-aligned group of "
+                    "LCM blocks on every rank: "
+                    f"limit={host_register_chunk_bytes} bytes, "
+                    f"this rank requires at least {unit} bytes"
+                )
+            host_register_chunk_bytes = effective_chunk_bytes
         validate_host_group_packing(
             self.host_group_packing,
             cpu_group=world_cpu_group,
@@ -445,7 +483,11 @@ class HostCacheExecutor:
         l2_bytes = host_lcm_blocks * host_lcm_block_bytes
         # Both tiers count against the one check, at the sizes they pin.
         l2_allocation_bytes = l2_bytes + alignment_padding
-        l2_pinned_bytes = pinned_host_bytes(l2_allocation_bytes)
+        l2_pinned_bytes = (
+            registered_host_bytes(l2_bytes)
+            if chunked_registration
+            else pinned_host_bytes(l2_allocation_bytes)
+        )
         check_host_memory(
             l2_pinned_bytes + pool_pinned_bytes,
             share_bytes=share_bytes,
@@ -469,6 +511,8 @@ class HostCacheExecutor:
                 num_host_lcm_blocks=host_lcm_blocks,
                 block_alignment=block_alignment,
                 align_host_buffer=align_host_buffer,
+                register_chunk_bytes=host_register_chunk_bytes,
+                register_serialize=host_register_serialize,
             )
             # Scheduler block ids on both ends of every L2 copy to this rank's
             # local ids.
@@ -495,6 +539,8 @@ class HostCacheExecutor:
                 num_host_lcm_blocks=snapshot_lcm_blocks,
                 block_alignment=block_alignment,
                 align_host_buffer=False,
+                register_chunk_bytes=0,
+                register_serialize=False,
             )
             self.snapshot_block_owners = BlockOwnerTranslation.for_host_pool(
                 self.layout,
