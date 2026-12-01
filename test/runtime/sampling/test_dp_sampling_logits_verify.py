@@ -100,6 +100,7 @@ class _StubLMHead(torch.nn.Module):
     def __init__(self, weight: torch.Tensor) -> None:
         super().__init__()
         self.weight = weight
+        self.num_embeddings_per_partition = weight.shape[0]
 
 
 @dataclass
@@ -144,13 +145,15 @@ def _seed_coins(backend, *, bs: int, n: int, seed: int):
     backend._final_coins_buf[:bs].uniform_(1e-6, 1.0, generator=g)
 
 
-def _build_backend(*, max_bs: int, max_n: int, vocab: int, device, group):
+def _build_backend(
+    *, max_bs: int, max_n: int, vocab: int, device, group, output_logprobs: bool
+):
     cfg = SamplingBackendConfig(
         synthetic_acceptance_length=None,
         enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
-        enable_output_logprobs=False,
+        enable_output_logprobs=output_logprobs,
         max_bs=max_bs,
         max_draft_tokens_per_req=max_n,
         max_req_pool_size=max(max_bs, 4),
@@ -237,6 +240,7 @@ def _test_dp_chain_matches_legacy(
     backend = _build_backend(
         max_bs=max(bs, pad_bs),
         max_n=max(n, 1),
+        output_logprobs=greedy,
         vocab=vocab,
         device=device,
         group=group,
@@ -277,7 +281,7 @@ def _test_dp_chain_matches_legacy(
     assert legacy_logits.shape == (
         bs * n,
         vocab,
-    ), f"legacy logits {legacy_logits.shape}, expected {(bs*n, vocab)}"
+    ), f"legacy logits {legacy_logits.shape}, expected {(bs * n, vocab)}"
 
     legacy_info = SamplingBatchInfo(
         vocab_size=vocab,
@@ -306,7 +310,7 @@ def _test_dp_chain_matches_legacy(
     assert dp_logits.shape == (
         reqs_per_rank * n,
         vocab,
-    ), f"dp logits {dp_logits.shape}, expected {(reqs_per_rank*n, vocab)}"
+    ), f"dp logits {dp_logits.shape}, expected {(reqs_per_rank * n, vocab)}"
 
     dp_info = SamplingBatchInfo(
         vocab_size=vocab,
@@ -321,6 +325,11 @@ def _test_dp_chain_matches_legacy(
     dp_predict, dp_accept_length = backend.verify(
         dp_out, dp_info, candidates, tree=None
     )
+
+    if greedy:
+        torch.testing.assert_close(
+            dp_out.next_token_logprobs, legacy_out.next_token_logprobs
+        )
 
     # Phantom rows consume neutral pool values and are not part of the result.
     torch.testing.assert_close(

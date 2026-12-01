@@ -84,6 +84,7 @@ def test_prefill_hands_the_stored_state_to_the_op_untouched(
     backend.kda_recurrent_layout = "v_major"
     backend.kda_backend = "auto"
     backend._kda_gate = lambda g_raw, *_args: g_raw
+    backend._prefill_plan_rows = {7: 0, 9: 1}
     # KDA keeps its own q/k handling; the convolution never normalizes for it.
     assert not backend._prefill_scan_normalizes_qk()
     # Prepare boundaries once; repeated preparation must preserve their identity.
@@ -99,10 +100,12 @@ def test_prefill_hands_the_stored_state_to_the_op_untouched(
     # ones, even when those have the same row count.
     full_boundaries = torch.tensor([0, 5, 8], dtype=torch.int32)
     full_scan_boundaries = full_boundaries.to(torch.int64)
+    plan = object()
     backend.forward_metadata = mamba.MambaForwardMetadata(
         query_start_loc=full_boundaries,
         scan_query_start_loc=full_scan_boundaries,
         query_start_loc_int64=full_scan_boundaries,
+        prefill_scan_plan=plan,
     )
     num_tokens = sum(lengths)
     stored = torch.arange(len(lengths) * 24, dtype=torch.float32).view(
@@ -124,6 +127,7 @@ def test_prefill_hands_the_stored_state_to_the_op_untouched(
         value,
         stored,
         scan_boundaries,
+        layer_id=9,
         A_log=torch.empty(2),
         dt_bias=torch.empty(2, 3),
         D=None,
@@ -142,6 +146,10 @@ def test_prefill_hands_the_stored_state_to_the_op_untouched(
     assert captured["initial_state"] is stored
     assert captured["cu_seqlens"] is scan_boundaries
     assert captured["recurrent_layout"] == "v_major"
+    # Layers share the forward's plan, each through its own handoff-flag row:
+    # one row reused across layers would hand a layer stale handoff flags.
+    assert captured["plan"] is plan
+    assert captured["plan_layer"] == 1
     assert final_state is final
     assert "out" not in captured
 
@@ -1104,10 +1112,13 @@ def test_kda_prefill_fused_staging_matches_pytorch(
     prefix, backend_name, state_dtype, monkeypatch
 ):
     """Native KDA outputs and persistent state match the old staging ops."""
+    from tokenspeed_kernel.ops.attention.kda.cudnn import cudnn_kda_supported
     from tokenspeed_kernel.ops.attention.kda.cute_dsl import cutedsl_kda_supported
 
     if not cutedsl_kda_supported():
         pytest.skip("requires the native CuteDSL KDA prefill package")
+    if backend_name == "cudnn" and not cudnn_kda_supported():
+        pytest.skip("requires the cuDNN KDA prefill")
 
     contract = _stub_contract(prefix_granularity=1024, usable_pages=8)
     pools = [

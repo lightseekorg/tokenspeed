@@ -2678,7 +2678,7 @@ class KimiLinearMoE(nn.Module):
             if not (plan.use_trtllm or plan.use_cutedsl or plan.use_cake):
                 raise RuntimeError(
                     "Kimi-K3 SiTU MoE requires the native, FlashInfer TRT-LLM, "
-                    "FlashInfer CuTe DSL (NVFP4), FlashInfer Cake (MXFP4), or "
+                    "CuTe DSL (NVFP4/MXFP4), FlashInfer Cake (MXFP4), or "
                     "Marlin (Hopper W4A16) backend; no portable SiTU Triton fallback "
                     f"exists (selected MoE backend: {moe_backend.value!r})."
                 )
@@ -2719,18 +2719,17 @@ class KimiLinearMoE(nn.Module):
             # FlashInfer TRT-LLM SiTU depends on the expert weight dtype:
             # MXFP4 cubins are w4a8 (MXFP8 activations -> "fp8"), NVFP4 SiTU
             # runs w4a4 with the kernel wrapper quantizing the bf16 input
-            # itself, which the registry models as "input". CuTe DSL NVFP4
-            # SiTU quantizes its bf16 input the same way. MegaMoE follows the
-            # same split by weight dtype.
+            # itself, which the registry models as "input". CuTe DSL SiTU
+            # uses the same activation trait for each weight dtype, as does
+            # MegaMoE.
             internal_activation_dtype_override=(
                 "input"
-                if self.execution_plan.use_native
-                or self.execution_plan.use_marlin
-                or self.execution_plan.use_cutedsl
+                if self.execution_plan.use_native or self.execution_plan.use_marlin
                 else (
                     _k3_trtllm_situ_internal_activation_dtype(quant_config, prefix)
                     if self.execution_plan.use_trtllm
                     or self.execution_plan.use_mega_moe
+                    or self.execution_plan.use_cutedsl
                     or self.execution_plan.use_cake
                     else None
                 )

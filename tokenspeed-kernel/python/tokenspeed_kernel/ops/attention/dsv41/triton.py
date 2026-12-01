@@ -4925,7 +4925,7 @@ def pack_index_inputs(values, weights, weights_dtype):
 
     Both inputs may be strided, including broadcast read views. Returns packed
     uint8 [T,H,64] codes/int32 [T,H] scales and contiguous [T,H] weights with
-    explicit weights_dtype (FP32 for full scoring, BF16 for native sparse).
+    explicit weights_dtype (FP32 or BF16 for full scoring, BF16 for native sparse).
     Contiguous matching weights are borrowed read-only; other weights are
     converted in the packing launch. No additional scaling is applied.
     """

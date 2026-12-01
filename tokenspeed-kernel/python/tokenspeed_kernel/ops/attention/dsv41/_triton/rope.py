@@ -493,8 +493,8 @@ def triton_dsv41_index_query_rope_quant(
 ):
     """Fuse index-Q RoPE, MXFP4 packing and BF16-rounded head-weight scaling.
 
-    Args and returns match dsv41.index_query_rope_quant. Both FP32 Full and
-    BF16 sparse head weights are produced directly in this same launch.
+    Args and returns match dsv41.index_query_rope_quant. Head weights are
+    written directly in the requested output dtype.
     """
     _validate_index_query_inputs(query, head_weights, positions, cos_sin_cache)
     if output_dtype not in (torch.bfloat16, torch.float32):
