@@ -297,6 +297,8 @@ The NVIDIA PR workflow routes `b200-<Ngpu>` task labels to
 variable in GitHub Actions (`Settings` -> `Secrets and variables` -> `Actions`
 -> `Variables`) to a non-empty runner family, such as `b200`, to override the
 default without editing task YAML.
+Slurm submissions clear this ARC-only mapping and use the declared task labels,
+including when the NVIDIA workflow routes single-GPU tests to GB200.
 
 To move only B200 1-GPU unit tests to GB200, set the Actions repository
 variable `TOKENSPEED_CI_1GPU_UT_BACKEND` to `gb200`. Set it to `b200`, or
