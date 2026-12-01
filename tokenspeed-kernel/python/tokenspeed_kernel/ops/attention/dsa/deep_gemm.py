@@ -25,6 +25,7 @@ from tokenspeed_kernel.ops.attention.dsa.cuda import (
 from tokenspeed_kernel.ops.attention.dsa.cute_dsl import (
     cute_dsl_decode_topk,
     gvr_decode_topk,
+    gvr_prefill_topk,
     has_cute_dsl_decode_topk,
     has_gvr_topk,
 )
@@ -1193,6 +1194,14 @@ if _HAS_DEEP_GEMM:
                 tile_out = out[start:end]
                 _row_invariant_topk(logits, tile_lens, tile_out, topk)
                 tile_out.masked_fill_(tile_out >= tile_lens.view(-1, 1), -1)
+            elif has_gvr_topk():
+                gvr_prefill_topk(
+                    logits,
+                    local_starts_i32[start:end],
+                    tile_lens.to(torch.int32).contiguous(),
+                    max_row_keys=tile_max_seqlen_k,
+                    out=out[start:end],
+                )
             else:
                 indexer_topk_prefill(
                     logits,

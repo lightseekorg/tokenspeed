@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GPU release/resume checks for the DSA decode top-k's persistent workspace."""
+"""GPU release/resume checks for the DSA top-k's persistent workspace."""
 
 import subprocess
 import sys
@@ -29,7 +29,7 @@ from test.ci_system.ci_register import register_cuda_ci
 import pytest
 import torch
 
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
+register_cuda_ci(est_time=120, suite="runtime-1gpu")
 
 
 def _ordinary_bytes() -> int:
@@ -46,6 +46,7 @@ def _check_workspace_survives_release() -> None:
     """Release and resume the GVR workspace the runtime's region allocates."""
     import tokenspeed_kernel.workspace as workspace
     from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
 
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
@@ -63,17 +64,27 @@ def _check_workspace_survives_release() -> None:
         seq_lens = torch.tensor(lengths, dtype=torch.int32, device="cuda")
         logits = torch.randn(len(lengths), width, device="cuda", generator=generator)
         out = torch.empty(len(lengths), topk, dtype=torch.int32, device="cuda")
+        row_starts = torch.zeros_like(seq_lens)
+        prefill_out = torch.empty_like(out)
 
     def select() -> torch.Tensor:
+        # Rows [0, length) select the same keys as the decode rows.
+        cute_dsl.gvr_prefill_topk(
+            logits, row_starts, seq_lens, max_row_keys=width, out=prefill_out
+        )
         cute_dsl.gvr_decode_topk(
             logits, seq_lens, q_len_per_req=q_len_per_req, max_seq_len=width, out=out
         )
-        return out.sort(dim=1).values.cpu()
+        return torch.stack((prefill_out, out)).sort(dim=2).values.cpu()
 
-    expected = select()
+    # The first call allocates the workspace; the prefill warmup's own launches
+    # then take it as GVR's default instead of allocating another.
+    with kernel_warmup(enabled=True):
+        expected = select()
     for row, length in enumerate(lengths):
         want = logits[row, :length].topk(topk).indices.sort().values.cpu()
-        assert torch.equal(expected[row], want.to(torch.int32)), row
+        assert torch.equal(expected[0, row], want.to(torch.int32)), row
+        assert torch.equal(expected[1, row], want.to(torch.int32)), row
     for _ in range(3):
         torch.cuda.synchronize()
         torch.cuda.empty_cache()

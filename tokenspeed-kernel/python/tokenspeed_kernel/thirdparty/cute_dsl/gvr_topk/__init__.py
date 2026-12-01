@@ -18,8 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""TensorRT-LLM's self-sampling GVR exact top-k for DSA decode (CuTe DSL).
+"""TensorRT-LLM's self-sampling GVR exact top-k (CuTe DSL).
 
 See VENDOR.md for the source revision and the local changes; the TokenSpeed entry
-point is ``tokenspeed_kernel.ops.attention.dsa.cute_dsl.gvr_decode_topk``.
+points are ``gvr_decode_topk`` and ``gvr_prefill_topk`` in
+``tokenspeed_kernel.ops.attention.dsa.cute_dsl``.
 """

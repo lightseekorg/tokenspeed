@@ -29,10 +29,10 @@ Cluster-first: falls back to the non-cluster runner when the problem exceeds
 cluster capacity. NVIDIA Blackwell (sm_100+) only; gate on
 :func:`has_cute_dsl_decode_topk`.
 
-``gvr_decode_topk`` wraps TensorRT-LLM's self-sampling GVR exact top-k
-(``thirdparty/cute_dsl/gvr_topk``) under the same row contract on SM 10.0, 10.3
-and 10.7, for FP32 or BF16 logits; the DeepGEMM decode leaves select with it
-there. It keeps one persistent workspace per device, allocated in the zeroed
+``gvr_decode_topk`` and ``gvr_prefill_topk`` wrap TensorRT-LLM's self-sampling
+GVR exact top-k (``thirdparty/cute_dsl/gvr_topk``) on SM 10.0, 10.3 and 10.7,
+for FP32 or BF16 logits; the DeepGEMM decode and prefill leaves select with them
+there. They share one persistent workspace per device, allocated in the zeroed
 state region the runtime registers (``tokenspeed_kernel.workspace``).
 
 ``cute_dsl_dsa_decode_topk`` is the registered fused ``dsa_decode_topk`` leaf
@@ -74,6 +74,7 @@ __all__ = [
     "cute_dsl_decode_topk",
     "decode_front_rows_supported",
     "gvr_decode_topk",
+    "gvr_prefill_topk",
     "has_cute_dsl_decode_topk",
     "has_gvr_topk",
 ]
@@ -364,6 +365,57 @@ def gvr_decode_topk(
         max_seq_len=max_seq_len,
         workspace=workspace,
         pdl=pdl,
+    )
+    return out
+
+
+# A width past every plan GVR's prefill picks by row length: its power-of-two
+# buckets stop at 32K, and BF16 rows strided past 64K take a 32-bit staging plan.
+_GVR_PREFILL_WARMUP_COLUMNS = 1 << 20
+
+
+def gvr_prefill_topk(
+    logits: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    *,
+    max_row_keys: int,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Exact top-k of each prefill row's candidate range with the self-sampling GVR.
+
+    Each row's selected values are exact; among keys tied at the threshold any
+    may be selected. Under kernel warmup the call first compiles every prefill
+    plan GVR can pick: the plan follows the row count's tier and a power-of-two
+    bucket of ``max_row_keys``, so later prefills do not compile.
+
+    Args:
+        logits: FP32 or BF16 ``[rows, columns]`` scores with unit column
+            stride, a row stride divisible by 4 (FP32) or 8 (BF16) and a
+            16-byte aligned base.
+        row_starts: Contiguous int32 ``[rows]`` first candidate column.
+        row_ends: Contiguous int32 ``[rows]`` end (exclusive) of the
+            candidates, at most ``logits``' row stride.
+        max_row_keys: The most candidates of any row; it picks the launch plan.
+        out: Contiguous, 16-byte aligned int32 ``[rows, topk]`` output.
+
+    Returns:
+        ``out``: each row's selected columns relative to its ``row_starts`` in no
+        particular order; a row of at most ``topk`` candidates gets
+        ``0 .. n - 1`` and then ``-1``.
+    """
+    workspace = _gvr_workspace(logits.device)
+    if is_warming_up():
+        _gvr_host.warmup_prefill(
+            out.shape[1], _GVR_PREFILL_WARMUP_COLUMNS, dtype=logits.dtype
+        )
+    _gvr_host.run_prefill(
+        logits,
+        row_starts,
+        row_ends,
+        out,
+        max_row_len=max_row_keys,
+        workspace=workspace,
     )
     return out
 

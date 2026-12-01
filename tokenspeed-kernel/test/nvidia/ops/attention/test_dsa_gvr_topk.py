@@ -18,13 +18,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The GVR decode top-k (``gvr_decode_topk``) against ``torch.topk``.
+"""The GVR top-k (``gvr_decode_topk``, ``gvr_prefill_topk``) against ``torch.topk``.
 
-Each row's selected values must equal the top of its causal window (equal
-scores may pick any of the tied keys); a row of at most K candidates takes its
-window in order and then ``-1``. Columns past a window hold +inf, so a read
-past it would be selected. A warmup call compiles every smaller batch, and
-CUDA graph replay follows new lengths and scores.
+Each row's selected values must equal the top of its candidates (equal scores
+may pick any of the tied keys): a decode row's causal window, a prefill row's
+``[start, end)`` range, whose offsets are relative to its start. A row of at
+most K candidates takes them in order and then ``-1``. Columns outside the
+candidates hold +inf, so a read outside them would be selected. A warmup call
+compiles every later decode batch and every prefill plan, and decode CUDA graph
+replay follows new lengths and scores.
 """
 
 from __future__ import annotations
@@ -140,3 +142,71 @@ def test_decode_graph_replay_follows_new_lengths_and_scores(dtype) -> None:
         _fill(logits, row_lengths, seed)
         graph.replay()
         _check(logits, row_lengths, out)
+
+
+def _prefill_case(starts, lengths, dtype: torch.dtype, seed: int):
+    """Logits rows of ``WIDTH`` columns with scores in ``[start, start + length)``."""
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    logits = torch.full((len(starts), WIDTH), float("inf"), device="cuda")
+    for row, (start, length) in enumerate(zip(starts, lengths)):
+        scores = torch.randn(length, generator=generator, device="cuda")
+        logits[row, start : start + length] = scores
+    row_starts = torch.tensor(starts, dtype=torch.int32, device="cuda")
+    row_ends = row_starts + torch.tensor(lengths, dtype=torch.int32, device="cuda")
+    return logits.to(dtype), row_starts, row_ends
+
+
+def _prefill_select(logits, row_starts, row_ends, topk: int) -> torch.Tensor:
+    out = torch.full(
+        (logits.shape[0], topk), 0x5A5A5A5A, dtype=torch.int32, device="cuda"
+    )
+    return cute_dsl.gvr_prefill_topk(
+        logits,
+        row_starts,
+        row_ends,
+        max_row_keys=int((row_ends - row_starts).max()),
+        out=out,
+    )
+
+
+def _prefill_check(logits, row_starts, row_ends, out) -> None:
+    starts = row_starts.tolist()
+    lengths = (row_ends - row_starts).tolist()
+    for row, (start, length) in enumerate(zip(starts, lengths)):
+        _check(
+            logits[row : row + 1, start:], torch.tensor([length]), out[row : row + 1]
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("topk", [512, 2048])
+def test_prefill_selects_the_top_of_each_range(dtype, topk) -> None:
+    starts = [0, 7, 1000, 4096, 50_000, 3]
+    lengths = [5, topk, topk + 1, 40_000, WIDTH - 50_000, WIDTH - 3]
+    logits, row_starts, row_ends = _prefill_case(starts, lengths, dtype, seed=topk)
+    out = _prefill_select(logits, row_starts, row_ends, topk)
+    _prefill_check(logits, row_starts, row_ends, out)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_prefill_warmup_compiles_every_plan(dtype) -> None:
+    logits, row_starts, row_ends = _prefill_case([0, 0], [2100, 3000], dtype, seed=3)
+    with kernel_warmup(enabled=True):
+        _prefill_select(logits, row_starts, row_ends, 2048)
+    with assert_no_cute_compile():
+        # Row counts within a wave, within two waves and past them; longest
+        # rows in each width bucket, and BF16 rows strided past 64K.
+        for rows, length in ((3, 2500), (200, 9000), (400, 30_000), (40, WIDTH)):
+            starts = [row % 7 for row in range(rows)]
+            lengths = [length - row % 7 - row for row in range(rows)]
+            logits, row_starts, row_ends = _prefill_case(
+                starts, lengths, dtype, seed=rows
+            )
+            out = _prefill_select(logits, row_starts, row_ends, 2048)
+            for row in (0, rows // 2, rows - 1):
+                _prefill_check(
+                    logits[row : row + 1],
+                    row_starts[row : row + 1],
+                    row_ends[row : row + 1],
+                    out[row : row + 1],
+                )

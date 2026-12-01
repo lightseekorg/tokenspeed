@@ -215,34 +215,47 @@ distinct under CUDA fast math. Cluster ranks reduce every refinement histogram
 together before collecting candidates. Equal reduced histograms and counts keep
 every rank's refinement rounds and cluster barriers in sync.
 
-## GVR decode top-k
+## GVR top-k
 
 On SM 10.0, 10.3 and 10.7 the DeepGEMM decode leaves (`deep_gemm_dsa_decode_topk`
-and its mxfp4 twin) select each row with `gvr_decode_topk`, TensorRT-LLM's
+and its mxfp4 twin) select each row with `gvr_decode_topk`, and the DeepGEMM
+prefill leaves select each logits tile with `gvr_prefill_topk`: TensorRT-LLM's
 self-sampling Guess-Verify-Refine top-k vendored under
-`thirdparty/cute_dsl/gvr_topk` (VENDOR.md has the revision). It reads FP32 or
-BF16 logits in place, with the causal row lengths of the other length-aware
-selectors, and writes unordered local offsets that `local_topk_to_global_slots`
-maps to slots. The selected values are exact; equal scores at the threshold may
-select any of the tied keys, so batch-invariant selection keeps its own leaf.
-Elsewhere the leaves keep `persistent_topk`.
+`thirdparty/cute_dsl/gvr_topk` (VENDOR.md has the revision). Both read FP32 or
+BF16 logits in place. Decode rows take the causal row lengths of the other
+length-aware selectors and get unordered local offsets that
+`local_topk_to_global_slots` maps to slots; prefill rows take their
+`[row_start, row_end)` candidate range and get offsets relative to its start,
+as `indexer_topk_prefill` gives. The selected values are exact; equal scores at
+the threshold may select any of the tied keys, so batch-invariant selection
+keeps its own path. Elsewhere the leaves keep `persistent_topk` (decode) and
+`indexer_topk_prefill` (prefill). The FP8 fused prefill scorer, which never
+materializes logits, is unchanged.
 
 GVR samples each row to place a threshold bracket, counts the whole row into
 256 bins in one pass and refines only the bin that crosses rank K, so most rows
-take one or two reads. Its launch plan is fixed by the row count, the row
-stride, K and the envelope (`max_seq_len`, the block-table capacity, which stays
-fixed while the server runs), and a new row count compiles a new plan (about a
-second each). A warmup decode forward at the largest batch therefore first runs
-every smaller multiple of `q_len_per_req` rows. Roles whose warmup runs no decode
-(an aggregated server without a drafter) compile each batch size on its first
-eager decode: CUDA graph capture's eager runs cover the capture sizes, and a
-mixed or larger batch outside them stalls once.
+take one or two reads. A launch plan compiles in about a second, and kernel
+warmup compiles every plan the server can later pick:
+
+- A decode plan is fixed by the row count, the row stride, K and the envelope
+  (`max_seq_len`, the block-table capacity, which stays fixed while the server
+  runs). A warmup decode forward at the largest batch therefore first runs
+  every smaller multiple of `q_len_per_req` rows. Roles whose warmup runs no
+  decode (an aggregated server without a drafter) compile each batch size on
+  its first eager decode: CUDA graph capture's eager runs cover the capture
+  sizes, and a mixed or larger batch outside them stalls once.
+- A prefill plan is fixed by the row count's tier (up to one wave of CTAs,
+  148 on Blackwell, up to two waves, more), K and a power-of-two bucket of the
+  longest row, which
+  stops at 32K; BF16 rows strided past 64K take a 32-bit staging plan. The first
+  prefill top-k under warmup compiles all of them, whatever the context length.
 
 Rows of a multi-CTA plan publish partial counts in a 20 MB per-device workspace
 and restore its zeros afterwards. The workspace is allocated once, zero-filled,
-inside the zeroed state region of `tokenspeed_kernel.workspace`: the runtime
+inside the zeroed state region of `tokenspeed_kernel.workspace` (the runtime
 registers its memory saver's `workspace` region there, which keeps the contents
-across a release.
+across a release), and stored as GVR's own per-device default so that its
+warmup launches share it.
 
 ## Index-K plane formats
 
