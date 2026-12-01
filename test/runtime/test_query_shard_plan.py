@@ -353,22 +353,6 @@ def test_indexed_cpu_output_uses_the_same_device_as_its_allocation():
         QueryShardInputs.from_forward(**args, out=torch.empty_like(out, device="meta"))
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
-def test_unindexed_cuda_rejects_an_output_on_another_device():
-    with torch.cuda.device(0):
-        out = torch.empty(6, dtype=torch.int64, device="cuda:1")
-        for device in ("cuda", "cuda:0"):
-            with pytest.raises(ValueError, match="wrong device"):
-                QueryShardInputs.from_forward(
-                    total_tokens=1,
-                    input_lengths=[1],
-                    size=1,
-                    rank=0,
-                    device=device,
-                    out=out,
-                )
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA streams")
 def test_growing_packed_indices_preserves_outstanding_reads_on_another_stream():
     from tokenspeed.runtime.execution.input_buffer import InputBuffers

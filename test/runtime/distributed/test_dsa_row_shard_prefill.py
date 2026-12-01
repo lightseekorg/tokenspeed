@@ -191,3 +191,21 @@ def test_row_shard_prefill_matches_the_plain_prefill(tmp_path):
         pytest.skip("needs 2 GPUs")
     rendezvous = f"file://{tmp_path / 'rendezvous'}"
     mp.spawn(_worker, args=(rendezvous,), nprocs=2, join=True)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
+def test_unindexed_cuda_rejects_an_output_on_another_device():
+    from tokenspeed.runtime.execution.query_shard import QueryShardInputs
+
+    with torch.cuda.device(0):
+        out = torch.empty(6, dtype=torch.int64, device="cuda:1")
+        for device in ("cuda", "cuda:0"):
+            with pytest.raises(ValueError, match="wrong device"):
+                QueryShardInputs.from_forward(
+                    total_tokens=1,
+                    input_lengths=[1],
+                    size=1,
+                    rank=0,
+                    device=device,
+                    out=out,
+                )
