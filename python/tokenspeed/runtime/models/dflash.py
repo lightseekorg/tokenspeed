@@ -20,7 +20,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -55,8 +54,8 @@ from tokenspeed.runtime.layers.paged_attention import (
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.rotary_embedding import (
     Phi3LongRoPEScaledRotaryEmbedding,
-    RopeScaling,
     RotaryEmbedding,
+    deepseek_yarn_native_positions,
     get_rope,
 )
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
@@ -80,19 +79,19 @@ if TYPE_CHECKING:
 _FUSED_REDUCE_NORM_MAX_ROWS = 128
 
 
-def _draft_rope_cache_positions(rope_scaling: dict[str, Any] | None) -> int | None:
-    if (
-        rope_scaling is None
-        or RopeScaling.type_from_dict(rope_scaling) != "deepseek_yarn"
-    ):
-        return None
-    context = global_server_args_dict.get("max_model_len")
+def _draft_rope_cache_positions(
+    rope_scaling: dict[str, Any] | None, target_context_len: int | None = None
+) -> int | None:
+    context = (
+        target_context_len
+        if target_context_len is not None
+        else global_server_args_dict.get("max_model_len")
+    )
     verify_width = global_server_args_dict.get("speculative_num_draft_tokens")
     if context is None or context <= 0 or verify_width is None or verify_width <= 0:
         return None
-    scaling = RopeScaling.from_dict(rope_scaling)
-    native_rows = math.ceil(scaling.original_max_position_embeddings * scaling.factor)
-    if native_rows < context:
+    native_rows = deepseek_yarn_native_positions(rope_scaling)
+    if native_rows is None or native_rows < context:
         return None
     # Raw draft positions can extend past the last admitted token.
     positions = spec_rope_positions(context, verify_width)
@@ -170,7 +169,9 @@ class DFlashAttention(nn.Module):
             max_position=int(getattr(config, "max_position_embeddings", 32768)),
             base=rope_theta,
             rope_scaling=rope_scaling,
-            cache_position_count=_draft_rope_cache_positions(rope_scaling),
+            cache_position_count=_draft_rope_cache_positions(
+                rope_scaling, getattr(config, "dflash_target_context_len", None)
+            ),
         )
 
         sliding_window_size = _get_dflash_layer_sliding_window(config, layer_id)
