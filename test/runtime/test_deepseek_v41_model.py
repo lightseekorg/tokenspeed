@@ -2440,7 +2440,7 @@ def test_decoder_narrowing_projects_global_from_all_rows_then_runs_the_tail(
 def test_published_ced_source_narrows_and_lands_decoder_rows(monkeypatch):
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     model = DeepseekV41Model(
-        _config(), _mapping(0, 1, 1), None, "model", False, "gpu", None
+        _config(), _mapping(0, 1, 1), None, "model", host_table=False
     )
     model.dspark_capture_layers = (19, 20)
     # Exercise the published-source branch on CPU without fused CUDA weights.
