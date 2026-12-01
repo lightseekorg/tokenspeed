@@ -41,6 +41,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.standard_cache_logits impor
 __all__ = [
     "launch_gluon_dsa_decode_topk_fp8_gfx1250",
     "launch_gluon_dsa_decode_topk_standard_gfx1250",
+    "launch_gluon_dsa_owned_page_logits_gfx1250",
     "gluon_dsa_kpool_prefill_logits_gfx1250",
     "gluon_dsa_kpool_prefill_plan_logits_gfx1250",
     "gluon_dsa_logical_topk_gfx1250",
@@ -1901,6 +1902,93 @@ def launch_gluon_dsa_decode_topk_standard_gfx1250(
         out=out,
         lens_out=lens_out,
     )
+
+
+def launch_gluon_dsa_owned_page_logits_gfx1250(
+    q: torch.Tensor,
+    q_scales: torch.Tensor | None,
+    weights: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    pages: torch.Tensor,
+    lengths: torch.Tensor,
+    *,
+    page_size: int,
+    softmax_scale: float,
+) -> torch.Tensor:
+    """Score each query row against its own compact list of owned pages.
+
+    ``pages`` is ``[rows, columns]`` int32 physical pages and ``lengths`` the
+    ``[rows]`` int32 count of owned tokens they hold. Only each row's first
+    ``lengths`` columns of the returned ``[rows, columns * page_size]`` FP32
+    logits are written; the tail is uninitialized.
+    """
+    _, page_stride_bytes, q_is_fp8 = _check_standard_scorer_inputs(
+        q,
+        q_scales,
+        weights,
+        index_k_cache,
+        int(page_size),
+    )
+    rows = q.shape[0]
+    if pages.dim() != 2 or pages.shape[0] != rows:
+        raise ValueError(
+            f"owned pages must be [rows={rows}, columns], got {tuple(pages.shape)}"
+        )
+    if lengths.shape != (rows,):
+        raise ValueError(
+            f"owned lengths must be [rows={rows}], got {tuple(lengths.shape)}"
+        )
+    if pages.dtype != torch.int32 or lengths.dtype != torch.int32:
+        raise TypeError("owned pages and lengths must be int32")
+    if not pages.is_contiguous() or not lengths.is_contiguous():
+        raise ValueError("owned pages and lengths must be contiguous")
+    width = int(pages.shape[1]) * int(page_size)
+    logits = torch.empty((rows, width), dtype=torch.float32, device=q.device)
+    if rows == 0 or width == 0:
+        return logits
+    q_scale_arg = q_scales if q_scales is not None else weights
+    cache_span = (
+        0
+        if index_k_cache.shape[0] == 0
+        else (index_k_cache.shape[0] - 1) * index_k_cache.stride(0)
+        + index_k_cache.shape[1]
+    )
+    chunk_n = _STANDARD_DECODE_CHUNK_N
+    gluon_dsa_decode_topk_standard_gfx1250[(rows, triton.cdiv(width, chunk_n))](
+        q,
+        q_scale_arg,
+        index_k_cache.view(torch.float8_e4m3fn),
+        index_k_cache.view(torch.float32),
+        weights,
+        lengths,
+        pages,
+        logits,
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        q_scale_arg.stride(0),
+        q_scale_arg.stride(1),
+        weights.stride(0),
+        weights.stride(1),
+        pages.stride(0),
+        logits.stride(0),
+        float(softmax_scale),
+        width,
+        1,
+        PAGE_SIZE=int(page_size),
+        PAGE_STRIDE_BYTES=page_stride_bytes,
+        NUM_HEADS=q.shape[1],
+        HEAD_DIM=q.shape[2],
+        BLOCK_N=_STANDARD_DECODE_BLOCK_N,
+        CHUNK_N=chunk_n,
+        NUM_WARPS=_STANDARD_DECODE_NUM_WARPS,
+        Q_IS_FP8=q_is_fp8,
+        USE_BUFFER_LOAD=cache_span < 2**31,
+        USE_BUFFER_STORE=logits.nbytes < 2**31,
+        num_warps=_STANDARD_DECODE_NUM_WARPS,
+        waves_per_eu=_STANDARD_DECODE_WAVES_PER_EU,
+    )
+    return logits
 
 
 def launch_gluon_dsa_prefill_topk_standard_gfx1250(
