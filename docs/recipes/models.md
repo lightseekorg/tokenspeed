@@ -936,6 +936,8 @@ tokenspeed serve zai-org/GLM-5.2-FP8 \
 GLM-5.3 follows the GLM-5.2 DSA serving path. Its base checkpoint includes the
 NextN draft layer, so MTP does not require a separate draft checkpoint.
 
+### NVIDIA
+
 ```bash
 ts serve zai-org/GLM-5.3 \
   --served-model-name glm-5.3 \
@@ -951,11 +953,31 @@ ts serve zai-org/GLM-5.3 \
   --speculative-num-steps 3
 ```
 
-On AMD MI350X/MI355X (gfx950), the
+### AMD
+
+On MI350X/MI355X (gfx950), serve the
 [AMD Quark MXFP4](https://huggingface.co/amd/GLM-5.3-Quark-MXFP4-AttnFP8)
-checkpoint stores the MLPs and experts in MXFP4 and the attention projections
-in block FP8. Serve it with `--quantization mxfp4` and `--ep-size 1`, without
-`--enable-expert-parallel` and `--moe-backend flashinfer_trtllm`.
+checkpoint. It stores the MLPs and experts in MXFP4 and the attention
+projections in block FP8. Pass `--quantization mxfp4` and disable expert
+parallelism with `--ep-size 1`. Pass `--sampling-backend triton`: without it
+AMD defaults to greedy sampling, which ignores per-request `temperature`,
+`top_p`, and `top_k`.
+
+```bash
+ts serve amd/GLM-5.3-Quark-MXFP4-AttnFP8 \
+  --served-model-name glm-5.3 \
+  --trust-remote-code \
+  --quantization mxfp4 \
+  --tensor-parallel-size 8 \
+  --ep-size 1 \
+  --kv-cache-dtype fp8 \
+  --max-model-len 262144 \
+  --max-num-seqs 128 \
+  --sampling-backend triton \
+  --draft-model-path-use-base \
+  --speculative-algorithm MTP \
+  --speculative-num-steps 3
+```
 
 ## GLM 5.3 Flash
 
@@ -988,17 +1010,19 @@ ts serve zai-org/GLM-5.3-Flash \
 
 ### AMD
 
-On MI350X/MI355X (gfx950), use tensor parallel size 4 with expert parallelism
-disabled for the BF16 or block-FP8 checkpoints. The block-FP8 path retains
-compact expert weights for its decode-specialized Gluon kernel and
-materializes BF16 expert copies once at load time for prefill. Pass
+On MI350X/MI355X (gfx950), serve the
+[AMD Quark MXFP4](https://huggingface.co/amd/GLM-5.3-Flash-Quark-MXFP4)
+checkpoint with `--quantization mxfp4`, tensor parallel size 4, and expert
+parallelism disabled. The checkpoint mixes MXFP4 and block-FP8 layers; its
+MXFP4 routed experts run the clamped SwiGLU on the gfx950 Gluon kernel. Pass
 `--sampling-backend triton`: without it AMD defaults to greedy sampling, which
 ignores per-request `temperature`, `top_p`, and `top_k`.
 
 ```bash
 ts serve \
-  --model zai-org/GLM-5.3-Flash \
+  --model amd/GLM-5.3-Flash-Quark-MXFP4 \
   --trust-remote-code \
+  --quantization mxfp4 \
   --attn-tp-size 4 \
   --ep-size 1 \
   --kv-cache-dtype fp8 \
@@ -1018,10 +1042,6 @@ ts serve \
 
 `--max-total-tokens 1048576` holds sixteen concurrent 50K-token requests in the
 KV cache on four GPUs; a 524288-token budget queues some of them.
-
-The [AMD Quark MXFP4](https://huggingface.co/amd/GLM-5.3-Flash-Quark-MXFP4)
-checkpoint mixes MXFP4 and block-FP8 layers. Add `--quantization mxfp4`; its
-MXFP4 routed experts run the clamped SwiGLU on the gfx950 Gluon kernel.
 
 ## Qwen3 dense / Qwen3 30B-A3B
 
