@@ -15,7 +15,6 @@ model_sources:
 runner:
   labels:
     - slurm-gb200-4gpu
-# Non-blocking until initial GB200 runs establish perf_reference thresholds.
 optional: true
 env:
   CI: "true"
@@ -41,4 +40,11 @@ perf:
     "$SWEEP_DIR"
 report:
   github_step_summary: true
-# perf_reference / perf_threshold intentionally omitted until GB200 TP4EP4 FP8-KV baselines are measured.
+# Mean of GB200 runs 46408625635, 46559147370, and 46559152844:
+# [decode tok/s/user, output tok/min/GPU].
+perf_threshold: 0.9
+perf_reference:
+  1: [737.22, 9845.40]
+  8: [387.12, 34776.42]
+  16: [263.87, 46692.41]
+  32: [175.77, 60057.03]
