@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
-from tokenspeed_kernel.ops.gemm import plan_dense_gemm
 from tokenspeed_kernel.ops.kvcache.triton import (
     LatentPlanes,
     check_mla_latent_geometry,
@@ -37,7 +36,6 @@ from tokenspeed_kernel.ops.sampling.cute_dsl import distributed_argmax as _dist_
 from tokenspeed_kernel.ops.sampling.cute_dsl import (
     supports_dist_argmax_shape as _supports_dist_argmax_shape,
 )
-from tokenspeed_kernel.selection import KernelPlan
 from typing_extensions import override
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather, all_gather_single
@@ -1066,13 +1064,24 @@ class DFlash(BaseDrafter):
         self._fused_kv_workspace_capacity = 0
         self._fused_kv_workspace_dtype = None
         self._fused_kv_proj_workspace = None
-        # The stacked K|V GEMM's plan under --enable-draft-forward-batch-invariant.
-        self._fused_kv_plan: KernelPlan | None = None
         self._fused_kv_latent_planes: LatentPlanes | None = None
         # The projection writes into a workspace pre-allocated at warmup.
         self._fused_kv_k_buffers = []
         self._fused_kv_v_buffers = []
         if not self.uses_shared_context_projection:
+            return
+        if global_server_args_dict["enable_draft_forward_batch_invariant"]:
+            # A round takes the stacked write only when no prefill shares it
+            # (decode_only), and that write rounds K once where the per-layer write
+            # rounds it after the norm and again after the rotation. Left on, a
+            # request's cache rows would follow whether another request prefills in
+            # its round. Every round takes the per-layer write instead, whose K|V
+            # projection DFlashAttention planned at construction.
+            logger.info(
+                "DFLASH fused KV materialization disabled: "
+                "--enable-draft-forward-batch-invariant writes every round's context "
+                "through the per-layer path."
+            )
             return
         if self._draft_cache_page_sharded():
             # The fused scatter takes physical slots and has no ownership
@@ -1189,28 +1198,6 @@ class DFlash(BaseDrafter):
             )
             self._fused_kv_enabled = False
             self._fused_kv_is_mla = False
-            return
-        if self._fused_kv_enabled and not self._fused_kv_is_mla:
-            self._fused_kv_plan = self._plan_fused_kv_gemm()
-
-    def _plan_fused_kv_gemm(self) -> KernelPlan | None:
-        """Plan the stacked K|V GEMM under ``--enable-draft-forward-batch-invariant``.
-
-        Runs outside the ``try`` of ``_init_fused_kv_helper``, which falls back to
-        the per-layer write on any error: a flag that cannot be honored must stop
-        the launch.
-        """
-        if not global_server_args_dict["enable_draft_forward_batch_invariant"]:
-            return None
-        weight = self._fused_kv_flat_weight
-        return plan_dense_gemm(
-            mode="mm",
-            input_size=int(weight.shape[1]),
-            output_size=int(weight.shape[0]),
-            dtype=weight.dtype,
-            batch_size=None,
-            batch_invariant=True,
-        )
 
     def _init_fused_kv_helper_mla(self, layers) -> None:
         """Stack the MLA draft's latent KV projection and cache planes.
@@ -1487,12 +1474,7 @@ class DFlash(BaseDrafter):
         self._ensure_fused_workspace(total_ctx, ctx_hidden.dtype)
 
         proj_out_2d = self._fused_kv_proj_workspace[:total_ctx]
-        kernel_mm(
-            ctx_hidden,
-            self._fused_kv_flat_weight,
-            out=proj_out_2d,
-            plan=self._fused_kv_plan,
-        )
+        kernel_mm(ctx_hidden, self._fused_kv_flat_weight, out=proj_out_2d)
 
         proj_out = proj_out_2d.view(
             total_ctx, self._fused_kv_n_layers, self._fused_kv_layer_out_dim

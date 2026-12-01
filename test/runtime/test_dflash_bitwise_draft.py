@@ -45,7 +45,6 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
-from tokenspeed.runtime.execution.drafter import dflash as drafter_module  # noqa: E402
 from tokenspeed.runtime.execution.drafter.dflash import DFlash  # noqa: E402
 from tokenspeed.runtime.execution.drafter.speculative_sampling import (  # noqa: E402
     DraftProposalSampler,
@@ -234,74 +233,114 @@ def test_the_per_layer_write_projects_with_the_planned_leaf(flag, count) -> None
     assert torch.equal(torch.cat([k, v], dim=-1), expected)
 
 
-def _stacked_projections(drafter: DFlash, monkeypatch) -> list[torch.Tensor]:
-    """What ``_write_native_cache_fused`` hands its scatter for each row count.
+class _WritePool:
+    """Per-layer ``[pages, page, heads, dim]`` K and V planes that the stacked
+    scatter and the per-layer ``set_kv_buffer`` both write, as the paged pool does."""
 
-    The scatter needs a real paged pool, so it is replaced; the projection it
-    receives is the object under test.
-    """
-    seen = []
-    monkeypatch.setattr(
-        drafter_module,
-        "_fused_norm_rope_stacked_scatter",
-        lambda proj, *args, **kwargs: seen.append(proj.clone()),
-    )
-    rows = _rows()
-    positions = torch.zeros(max(ROWS), dtype=torch.int64, device="cuda")
-    locs = torch.zeros(max(ROWS), dtype=torch.int32, device="cuda")
-    for count in ROWS:
-        drafter._write_native_cache_fused(
-            rows[:count].contiguous(), positions[:count], locs[:count]
+    PAGES = 4
+
+    def __init__(self, layers: int):
+        shape = (self.PAGES, 128, KV_HEADS, HEAD_DIM)
+        self.k = [
+            torch.zeros(shape, device="cuda", dtype=torch.bfloat16)
+            for _ in range(layers)
+        ]
+        self.v = [torch.zeros_like(plane) for plane in self.k]
+
+    def get_key_buffer(self, layer_id):
+        return self.k[layer_id]
+
+    def get_value_buffer(self, layer_id):
+        return self.v[layer_id]
+
+    def set_kv_buffer(self, layer, loc, cache_k, cache_v):
+        from tokenspeed_kernel.ops.kvcache.triton import store_kv_cache
+
+        store_kv_cache(
+            cache_k, cache_v, self.k[layer.layer_id], self.v[layer.layer_id], loc
         )
-    return seen
 
 
-def test_the_fused_write_projects_with_the_planned_leaf(flag, monkeypatch) -> None:
+def _written_rows(drafter: DFlash, count: int, *, decode_only: bool):
+    """The K and V rows ``_write_native_cache`` leaves for ``count`` context rows
+    when the round is ``decode_only`` (no prefill shares it) or not."""
+    layers = drafter.draft_model_runner.model.layers
+    pool = _WritePool(len(layers))
+    drafter.token_to_kv_pool = pool
+    # The GQA per-layer write takes no attention backend; it is only passed along.
+    drafter.attn_backend = None
+    drafter._init_fused_kv_helper()
+    rows = _rows()[:count]
+    taps = torch.zeros(
+        count,
+        drafter.draft_model_runner.model.context_in_features,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    # Positions inside one page of the pool and distinct, so every row is its own slot.
+    positions = torch.arange(count, device="cuda", dtype=torch.int64) + 5
+    slots = torch.arange(count, device="cuda", dtype=torch.int64)
+    model = drafter.draft_model_runner.model
+    # Hand both writes the same projected context rows: only the K|V write differs.
+    model.project_target_hidden = lambda _taps: rows
+    drafter._write_native_cache(taps, positions, slots, decode_only=decode_only)
+    # [layers, pages * page rows, heads, dim]: every row written, not only page 0.
+    flat = (
+        lambda planes: torch.stack(planes).flatten(1, 2)[:, :count].clone()
+    )  # noqa: E731
+    return flat(pool.k), flat(pool.v)
+
+
+def test_the_flag_writes_every_round_through_the_per_layer_path(flag) -> None:
+    """The stacked write rounds K once and the per-layer write rounds it after the
+    norm and again after the rotation, and a round takes the stacked one only when no
+    prefill shares it. With the flag on the fused write stays off."""
     drafter = _drafter()
     drafter._init_fused_kv_helper()
-    assert drafter._fused_kv_enabled
-    assert drafter._fused_kv_plan.kernel.name == PROVIDER
-    stacked = drafter._fused_kv_flat_weight
-    rows = _rows()
-    for count, seen in zip(
-        ROWS, _stacked_projections(drafter, monkeypatch), strict=True
-    ):
-        expected = row_ordered_mm(
-            rows[:count],
-            stacked,
-            None,
-            None,
-            torch.bfloat16,
-            alpha=None,
-            block_size=None,
-        )
-        assert torch.equal(seen.reshape(count, -1), expected), count
+    assert not drafter._fused_kv_enabled
 
 
-def test_the_fused_write_is_unplanned_without_the_flag(flag) -> None:
+def test_the_fused_write_stays_on_without_the_flag(flag) -> None:
     flag(False)
     drafter = _drafter()
     drafter._init_fused_kv_helper()
     assert drafter._fused_kv_enabled
-    assert drafter._fused_kv_plan is None
+
+
+@pytest.mark.parametrize("count", (1, 3, 8, 64, 512))
+def test_a_context_row_is_written_the_same_in_a_decode_round_and_a_mixed_round(
+    flag, count
+) -> None:
+    """``decode_only`` is ``num_extends == 0``: whether a prefill shares the round
+    must not change the bits a decode request's context rows leave in the cache."""
+    drafter = _drafter()
+    decode_k, decode_v = _written_rows(drafter, count, decode_only=True)
+    mixed_k, mixed_v = _written_rows(drafter, count, decode_only=False)
+    assert torch.equal(decode_v, mixed_v)
+    assert torch.equal(decode_k, mixed_k)
+
+
+def test_a_context_row_is_written_the_same_whatever_rows_ride_with_it(flag) -> None:
+    drafter = _drafter()
+    alone_k, alone_v = _written_rows(drafter, 1, decode_only=True)
+    for count in (2, 8, 64, 512):
+        k, v = _written_rows(drafter, count, decode_only=True)
+        assert torch.equal(k[:, :1], alone_k), count
+        assert torch.equal(v[:, :1], alone_v), count
 
 
 def test_no_batch_invariant_leaf_stops_the_launch_instead_of_slowing_it(
     flag, monkeypatch
 ) -> None:
-    """``_init_fused_kv_helper`` degrades to the per-layer write on any error
-    inside it, which is right for a pool or a layout the fusion cannot serve.
-    A flag whose GEMM has no batch-invariant leaf is not that: serving on
-    would break what the flag promises, so the planning error must reach the
-    launch."""
+    """A flag whose GEMM has no batch-invariant leaf must stop the launch when the
+    draft is built, not serve on with a library GEMM."""
 
     def no_leaf(**kwargs):
         raise NoKernelFoundError("no batch-invariant leaf")
 
-    drafter = _drafter()
-    monkeypatch.setattr(drafter_module, "plan_dense_gemm", no_leaf)
+    monkeypatch.setattr(model_module, "plan_dense_gemm", no_leaf)
     with pytest.raises(NoKernelFoundError):
-        drafter._init_fused_kv_helper()
+        _model()
 
 
 def test_the_draft_stays_reloadable_in_place(flag) -> None:
