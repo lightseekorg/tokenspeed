@@ -54,17 +54,27 @@ concurrently with unit tests. Matrix entries within
 each stage run in parallel. The workflow treats a stage with no matching tasks
 as satisfied.
 
-On NVIDIA runners, `ut-tokenspeed-kernel-part-i` runs tests outside
-`tokenspeed-kernel/test/ops/` and `tokenspeed-kernel/test/nvidia/thirdparty/`,
-keeping the numerics suite in a separate process. `ut-tokenspeed-kernel-part-ii`
-runs those two directories, keeping the TRT-LLM communication and CUDA suites in
-separate processes. `ut-tokenspeed-kernel-post-submit` runs the slow files that
-`ut-tokenspeed-kernel-part-i` ignores (the non-FP8 GEMM autotune capacity test)
-on pushes to `main` only. Together the three tasks cover the kernel suite once.
-On AMD runners, `ut-tokenspeed-kernel-part-amd-gfx950` runs
-`tokenspeed-kernel/test/amd/gfx950/` and `ut-tokenspeed-kernel-part-amd-ops`
-runs `tokenspeed-kernel/test/ops/`; `ut-tokenspeed-kernel` runs the rest, with
-the numerics, TRT-LLM communication, and CUDA suites in separate processes.
+NVIDIA kernel unit tests are split by path to keep individual jobs around
+30 minutes including setup; compilation caches and hardware affect actual time:
+
+| Task suffix | Coverage |
+| --- | --- |
+| `part-i` | Core tests, NVIDIA third-party tests, and portable DSV4.1 attention |
+| `part-ii` | Remaining portable `test/ops/` tests |
+| `part-iii` | NVIDIA `ops/attention/` and `ops/moe/` |
+| `part-iv` | NVIDIA `ops/test_qsa*.py` and `ops/test_gdn*.py` |
+| `part-v` | Remaining NVIDIA `ops/` tests |
+
+Numerics, TRT-LLM communication, and CUDA suites keep separate processes.
+`ut-tokenspeed-kernel-post-submit` retains the non-FP8 GEMM autotune capacity
+test on pushes to `main` only. The five partitions plus post-submit cover the
+kernel suite once. New files enter the corresponding remainder partition.
+
+On AMD runners, `ut-tokenspeed-kernel-part-amd-monokernel` runs
+`test/amd/gfx950/ops/monokernel/`; `ut-tokenspeed-kernel-part-amd-gfx950` runs
+the rest of `test/amd/gfx950/`. `ut-tokenspeed-kernel-part-amd-ops` runs
+`test/ops/`, and `ut-tokenspeed-kernel` runs the rest, preserving its separate
+numerics, TRT-LLM communication, and CUDA processes.
 
 All runners split the `runtime-1gpu` suite across `ut-runtime-1gpu-part-i` and
 `ut-runtime-1gpu-part-ii`, which balance test files by their registered
