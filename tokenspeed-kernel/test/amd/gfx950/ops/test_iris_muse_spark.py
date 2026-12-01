@@ -667,7 +667,7 @@ def _muse_collective_policy_worker(rank, world_size, device):
 def _muse_twoshot_boundary_worker(rank, world_size, device):
     """The fused TP4 two-shot boundary equals the unfused path bit for bit.
 
-    At 27-172 rows, the unfused path being reduce_outputs (the Lamport
+    At 27-172 rows, the unfused path is reduce_outputs (the Lamport
     two-shot) and then the Triton boundary.
 
     Checks the row window, eager calls over a mixed row-count sequence with the
