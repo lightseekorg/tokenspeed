@@ -66,7 +66,18 @@ def _actual(inputs, state, bounds, cpu, layout):
 @pytest.fixture
 def native_cuda():
     if not torch.cuda.is_available() or not cutedsl_op.cutedsl_kda_supported():
-        pytest.skip("requires FlashInfer CuTe KDA on SM100/SM103")
+        pytest.skip("requires FlashInfer CuTe KDA")
+
+
+def _require_backend(backend_name):
+    from tokenspeed_kernel.ops.attention.kda.cudnn import cudnn_kda_supported
+
+    supported = {
+        "cutedsl_kda": cutedsl_op.cutedsl_kda_supported,
+        "cudnn": cudnn_kda_supported,
+    }[backend_name]
+    if not torch.cuda.is_available() or not supported():
+        pytest.skip(f"requires the {backend_name} KDA prefill")
 
 
 def _dense_scan(inputs, state, bounds, cpu):
@@ -148,10 +159,8 @@ def test_bf16_initial_state_is_widened_before_the_native_scan(native_cuda, lengt
 @pytest.mark.parametrize("backend_name", ["cutedsl_kda", "cudnn"])
 def test_strided_prefill_matches_recurrence(lengths, heads, state_dtype, backend_name):
     from tokenspeed_kernel.numerics.torch.attention.kda import torch_kda_recurrent
-    from tokenspeed_kernel.ops.attention.kda.cudnn import cudnn_kda_supported
 
-    if not torch.cuda.is_available() or not cudnn_kda_supported():
-        pytest.skip("requires cuDNN KDA on SM100/SM103")
+    _require_backend(backend_name)
     inputs, state, bounds, cpu = _inputs("cuda", lengths, heads=heads)
     state = state.to(state_dtype)
     seed = state.clone()
@@ -211,6 +220,7 @@ def test_capacity_preparation_dynamic_replay(
     The captured call does not rerun Python admission against its CPU mirror.
     Production runtime must refresh both mirrors before replay.
     """
+    _require_backend(backend_name)
     lengths = [capacity // sequences] * sequences
     inputs, state, bounds, cpu = _inputs("cuda", lengths, heads=heads)
     state_before = state.clone()

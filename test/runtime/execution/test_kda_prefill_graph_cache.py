@@ -378,14 +378,16 @@ def test_eager_and_capture_use_the_same_metadata_contract_without_retaining_eage
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("batch_size", [1, 2, 4])
+# 128 heads: one request takes the persistent scan below 256 SMs, as the capture does.
 @pytest.mark.parametrize(
-    ("backend_name", "heads"), [("cutedsl_kda", 8), ("cutedsl_kda", 96), ("cudnn", 8)]
+    ("backend_name", "heads"), [("cutedsl_kda", 8), ("cutedsl_kda", 128), ("cudnn", 8)]
 )
 def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, heads):
     from tokenspeed_kernel.ops.attention.gdn.triton import (
         CAUSAL_CONV1D_BLOCK_M,
         build_causal_conv1d_prefill_metadata,
     )
+    from tokenspeed_kernel.ops.attention.kda.cudnn import cudnn_kda_supported
     from tokenspeed_kernel.ops.attention.kda.cute_dsl import cutedsl_kda_supported
 
     from tokenspeed.runtime.execution.forward_batch_info import (
@@ -399,7 +401,9 @@ def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, 
     from tokenspeed.runtime.layers.attention.backends.state.kda import KdaAttnBackend
 
     if not cutedsl_kda_supported():
-        pytest.skip("native CuteDSL KDA requires NVIDIA SM100 or SM103")
+        pytest.skip("requires the native CuteDSL KDA prefill")
+    if backend_name == "cudnn" and not cudnn_kda_supported():
+        pytest.skip("requires the cuDNN KDA prefill")
     torch.manual_seed(42)
     bucket, dim = 2048, 128
     channels = heads * dim

@@ -150,12 +150,12 @@ ranks; callers need not establish an inference context.
 
 ### Whole-graph draft overlap
 
-`TOKENSPEED_DRAFT_GRAPH_OVERLAP=1` opts into an external event inside the
-complete decode graph. The graph stays intact on a round stream. After the
-first draft step has saved the accepted frontier and candidate write indices,
-the event releases the execution stream for the verified-state commit, output
-copies and the next target metadata refresh. The next draft metadata refresh
-and model forward still wait for the entire previous round.
+Decode graphs of an eligible configuration (below) carry an external event
+inside the complete decode graph. The graph stays intact on a round stream.
+After the first draft step has saved the accepted frontier and candidate write
+indices, the event releases the execution stream for the verified-state commit,
+output copies and the next target metadata refresh. The next draft metadata
+refresh and model forward still wait for the entire previous round.
 
 The result fence covers both the graph tail and output copies, retaining the
 graph and its events until result retirement. The control plane cannot reclaim
@@ -164,14 +164,23 @@ extend or history reset joins before modifying request state; other device
 tasks use the existing `DeviceHandle.settle` boundary. Graph release drains
 the round before dropping captured resources.
 
-The opt-in requires NVIDIA decode graphs, an MTP greedy chain with at least
-two draft steps, DP1/PP1, disjoint target/draft cache layers and separate metadata
-owners. The draft model must declare `supports_draft_overlap`: after step one,
-its tail cannot depend on buffers changed by verified-state commit or next-target
-preparation. Model implementations, including subclasses, own this contract.
-Grammar, draft token history, expert-load recording and MegaMoE's shared row
-mask are rejected at startup. Eager, extend and idle execution retain their
-normal stream ordering.
+Eligibility is one predicate, `draft_overlap_ineligibility`: NVIDIA decode
+graphs, the `Eagle` drafter itself (not a subclass) running an MTP greedy chain
+with at least two draft steps, DP1/PP1, disjoint target/draft cache layers and
+separate metadata owners, and no grammar, draft token history, expert-load
+recording or MegaMoE shared row mask. The draft model must declare
+`supports_draft_overlap`: after step one, its tail cannot depend on buffers
+changed by verified-state commit or next-target preparation. Model
+implementations, including subclasses, own this contract; today only the
+Qwen4-Exp MTP head (`qwen4_exp_nextn`) declares it. Eager, extend and idle
+execution retain their normal stream ordering.
+
+`TOKENSPEED_DRAFT_GRAPH_OVERLAP` selects the behavior at startup
+(`resolve_draft_overlap`): unset, the overlap is on wherever the configuration
+is eligible, and an ineligible one runs without it; `1` requires it, so an
+ineligible configuration fails at startup with the first unmet condition; `0`
+turns it off. Any other value is a startup error. Global rank 0 logs the
+decision, with the unmet condition when the overlap is off.
 
 ### Buffer sizing: the ladder is a performance subset, never a capacity limit
 
@@ -2123,13 +2132,14 @@ refuses it again at executor construction. The MTP shape is:
   nothing in draft construction is a world collective the skipping stages
   would have to join: the KV-budget all-reduce runs on every stage with or
   without a draft, the DeepEP/MoE communicators a draft layer reuses are the
-  target's and scoped to the stage, and the only world-scoped step -- the
-  InstantTensor weight iterator, which synchronizes over `group.WORLD` when a
-  model declares no `checkpoint_load_group` -- is bounded by the factory,
-  which loads a pipeline draft with the stage's rank set
+  target's and scoped to the stage. The factory loads a pipeline draft with
+  the stage's rank set so checkpoint prefetch assigns reads only to ranks
+  loading that draft
   (`ModelRunner(checkpoint_load_group=...)`, surfaced as
   `LoadConfig.checkpoint_load_group`; a model's own declaration, such as K3
-  DSpark's stage-subset filter group, still wins). With no producer configured
+  DSpark's stage-subset filter group, still wins). Run:ai distributed streaming
+  rejects this rank subset because it requires the full process group.
+  With no producer configured
   the last stage's target forward captures `CaptureHiddenMode.FULL` for its
   drafter.
 * **Cache.** Nothing changes: `CacheLayerOwnership` already places the draft
@@ -2783,8 +2793,9 @@ Principle 5).
 * `test/runtime/execution/test_kda_prefill_graph_cache.py` is registered in
   `runtime-1gpu`; its direct-script entry point runs pytest. It covers request
   padding, capacity selection, metadata refresh, and state isolation.
-  Native CuTeDSL replay tests run on NVIDIA SM100/SM103 and skip other devices;
-  missing native dependencies on a supported device are errors, not skips.
+  Native CuTeDSL replay tests run on NVIDIA SM100, SM103 and SM107 and skip
+  other devices; missing native dependencies on a supported device are errors,
+  not skips.
 * `test/runtime/test_unified_decode_path.py` — eager refresh and padded
   replay refresh produce identical live-request contents over the same
   buffers; lazy above-ladder views are pointer-stable; the graph_ptr_guard

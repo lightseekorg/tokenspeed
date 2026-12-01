@@ -117,6 +117,7 @@ def _sparse_inputs(tokens, count, strided):
 
 @pytest.mark.parametrize("broadcast", [False, True])
 @pytest.mark.parametrize("candidate_pool", [False, True])
+@pytest.mark.usefixtures("full_mqa_dtype")
 def test_deferred_query_preprocessing_matches_explicit_rope(broadcast, candidate_pool):
     from tokenspeed_kernel.ops.attention.dsv41.triton import rope_inplace
 
@@ -424,11 +425,26 @@ def _check_selection(scores, ends, selected):
     assert not ((selected >= ends[:, None]) & (selected >= 0)).any()
 
 
+@pytest.fixture(
+    params=[torch.float32, torch.bfloat16], ids=["fp32_reduce", "bf16_reduce"]
+)
+def full_mqa_dtype(request, monkeypatch):
+    if request.param == torch.bfloat16:
+        monkeypatch.setenv("TOKENSPEED_DSV41_MQA_REDUCE_DTYPE", "bfloat16")
+    else:
+        monkeypatch.delenv("TOKENSPEED_DSV41_MQA_REDUCE_DTYPE", raising=False)
+    deep_gemm._full_mqa_weights_dtype.cache_clear()
+    yield request.param
+    deep_gemm._full_mqa_weights_dtype.cache_clear()
+
+
 @pytest.mark.parametrize("paged", [False, True])
 @pytest.mark.parametrize("prepare_blocks", [False, True])
-def test_full_score_bf16_producer_masking_and_selection(paged, prepare_blocks):
+def test_full_score_bf16_producer_masking_and_selection(
+    paged, prepare_blocks, full_mqa_dtype
+):
     queries, weights, cache, table, lengths, _, api = _sparse_inputs(4, 128, True)
-    weights = weights.float().contiguous()
+    weights = weights.to(full_mqa_dtype).contiguous()
     capacity = table.shape[1] * 64
     ends = lengths.clamp(0, capacity).to(torch.int32)
     if paged:
@@ -449,7 +465,7 @@ def test_full_score_bf16_producer_masking_and_selection(paged, prepare_blocks):
             block_table=safe_table,
             schedule_meta=schedule,
             max_context_len=capacity,
-            logits_dtype=torch.float32,
+            logits_dtype=full_mqa_dtype,
             indices=rows,
         )
         scores, actual_ends, blocks = deep_gemm._paged_scores(
@@ -476,7 +492,7 @@ def test_full_score_bf16_producer_masking_and_selection(paged, prepare_blocks):
             cu_seq_len_k_start=torch.zeros_like(ends),
             cu_seq_len_k_end=ends,
             max_seqlen_k=capacity,
-            logits_dtype=torch.float32,
+            logits_dtype=full_mqa_dtype,
         )
         # Dense scoring masks the MQA logits in place whether or not block
         # candidates follow; select_candidates then reads the same view.
@@ -714,6 +730,7 @@ def test_mask_invalid_table_pages_graph_replay_matches_the_reference(strided):
 
 
 @pytest.mark.parametrize("history_rows", [(5,), (2, 3), (1, 1, 3)])
+@pytest.mark.usefixtures("full_mqa_dtype")
 def test_packed_dense_histories_match_paged_scoring(history_rows):
     _, _, cache, pool_table, _, _, _ = _sparse_inputs(len(history_rows), 8, False)
     paged = cache.as_strided((cache.shape[0], 64, 68), (cache.stride(0), 68, 1))
@@ -850,7 +867,9 @@ def test_packed_dense_batch_beyond_int32_logit_offsets(candidate_topk):
 
 
 @pytest.mark.parametrize("tokens", [33, 2049])
-def test_full_paged_query_tiles_match_with_large_capacity_in_graph(tokens):
+def test_full_paged_query_tiles_match_with_large_capacity_in_graph(
+    tokens, full_mqa_dtype
+):
     # With 2049 rows the final BF16 row starts beyond 2**31 elements. Keep
     # physical storage and live histories small while exercising that address.
     # Paged scores are masked in place in DeepGEMM's own rows.
@@ -908,7 +927,7 @@ def test_full_paged_query_tiles_match_with_large_capacity_in_graph(tokens):
         if invalid_first_page:
             table[::3, 0] = -1
             table[1::3, 1] = cache.shape[0]
-        packed_q, packed_weights = pack_index_inputs(q, weights, torch.float32)
+        packed_q, packed_weights = pack_index_inputs(q, weights, full_mqa_dtype)
         api = deep_gemm._api(packed_q)
         reference_ends = lengths.clamp(0, 128).to(torch.int32)
         context_lens = reference_ends[:, None]
@@ -930,7 +949,7 @@ def test_full_paged_query_tiles_match_with_large_capacity_in_graph(tokens):
             block_table=safe_table,
             schedule_meta=schedule,
             max_context_len=128,
-            logits_dtype=torch.float32,
+            logits_dtype=full_mqa_dtype,
             indices=rows,
         )
         positions = torch.arange(128, device="cuda")[None, :]

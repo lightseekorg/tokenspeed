@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import is_nvidia
+from utils import is_nvidia, kernel_supported
 
 if not is_nvidia():
     pytest.skip("requires an NVIDIA GPU", allow_module_level=True)
@@ -113,14 +113,8 @@ def test_retained_history_keeps_accepted_prefix_and_publishes_only_length(
     history_type = kda_ops.KdaRetainedHistory
     verify_kernel = vllm_triton_kda_recoverssm_verify
     if implementation == "cute_dsl":
-        from tokenspeed_kernel.platform import ArchVersion, current_platform
-
-        if (
-            not ArchVersion(10, 0)
-            <= current_platform().arch_version
-            <= ArchVersion(10, 3)
-        ):
-            pytest.skip("SM100/103 required")
+        if not kernel_supported("cute_dsl_kda_recoverssm_verify"):
+            pytest.skip("requires the CuTe DSL KDA recoverssm verify")
         pytest.importorskip("cutlass")
         pytest.importorskip("quack")
         from tokenspeed_kernel.ops.attention.kda.cute_dsl import (

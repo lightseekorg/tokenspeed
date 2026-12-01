@@ -116,7 +116,7 @@ def resolve_kda_backend(kda_backend: str) -> str:
         return resolved
     if kda_backend == "cutedsl_kda" and not cutedsl_kda_supported():
         raise ValueError(
-            "--kda-backend cutedsl_kda requires an NVIDIA sm_100 or sm_103 device"
+            "--kda-backend cutedsl_kda requires an NVIDIA sm_100, sm_103 or sm_107 device"
         )
     if kda_backend == "cudnn":
         from tokenspeed_kernel.ops.attention.kda.cudnn import cudnn_kda_supported
