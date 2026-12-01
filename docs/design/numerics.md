@@ -497,10 +497,10 @@ until the writers are bitwise equivalent.
 Both K|V projections plan through `plan_dense_gemm(batch_invariant=True)` with
 the draft's BF16 weights, and the host registers no dense BF16 MM leaf that
 declares `batch_invariant` (the in-tree one targets gfx950 and returns FP32).
-The configuration therefore needs a provider for both projection shapes — an
-out-of-tree kernel plugin supplies one (for example `aok_mm`) — and without it
-planning fails when the draft is built, so the launch stops instead of falling
-back to the library GEMM.
+The configuration therefore needs an out-of-tree kernel plugin that supplies a
+batch-invariant BF16 MM for both projection shapes; without one planning fails
+when the draft is built, so the launch stops instead of falling back to the
+library GEMM.
 
 **Supported and verified: a DFLASH GQA draft whose layers all use a sliding
 window, with unquantized weights** (32 query and 8 KV heads, head dim 128,

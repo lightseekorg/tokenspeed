@@ -1140,8 +1140,8 @@ class TestDraftForwardBatchInvariantFlag:
         ServerArgs(
             **base, disaggregation_mode="decode", enable_speculative_sampling=True
         )
-        # The prefill and encode roles never draft (encode is a vision tower),
-        # so a shared preset may carry the flag for them.
+        # Prefill proposes candidate ids but never verifies a chain, and encode
+        # never runs the draft, so a shared preset may carry the flag for both.
         ServerArgs(**base, disaggregation_mode="prefill")
         ServerArgs(**base, disaggregation_mode="encode")
 

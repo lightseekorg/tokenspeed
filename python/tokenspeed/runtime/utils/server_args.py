@@ -2711,12 +2711,13 @@ class ServerArgs:
             # The guarantee is over sampled proposals: without speculation the
             # draft's tokens never enter the served trajectory, and the greedy
             # proposal reads the head through a path the flag does not cover.
-            # The prefill and encode roles never draft, so a shared preset may
-            # carry the flag for them.
+            # A prefill worker refuses this option (it never verifies a chain)
+            # but may still propose candidate ids that decode installs; encode
+            # never runs the draft. A shared preset may carry the flag for both.
             raise ValueError(
                 "--enable-draft-forward-batch-invariant covers sampled draft "
                 "proposals; enable --enable-speculative-sampling on the role "
-                "that drafts (decode)"
+                "that verifies a chain (decode, or a fused engine)"
             )
         if self.enable_draft_forward_batch_invariant and self.enable_mixed_batch:
             # A round that carries a prefill row writes the same decode row's
