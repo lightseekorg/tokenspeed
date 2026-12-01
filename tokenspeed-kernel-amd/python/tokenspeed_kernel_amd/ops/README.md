@@ -2796,6 +2796,15 @@ input into E4M3 groups and use public scaled matrix multiplication. Both paths
 perform gate/up projection, clamped activation, and down projection. The matrix
 path reuses existing route sorting and shared activation quantization.
 
+### gfx950 block-FP8 expert dequantization
+
+`gluon_fp8_block_dequantize` expands E4M3 experts `[E, N, K]` with one FP32
+scale per 128-by-128 block to BF16 once at load, for the prefill copies of
+block-FP8 experts. Each program dequantizes one 256-element tile of one
+expert. Offsets inside an expert stay int32, which the launcher asserts, and
+the expert base is added in int64, so the tensor may hold more than 2^31
+elements (GLM-5.3-Flash MTP experts at tensor parallel 2).
+
 ### gfx950 latent input projection
 
 The Kimi K3 prefill path projects one packed BF16 input weight into router,
@@ -3102,8 +3111,8 @@ takes E2M1 activations only.
 
 `gluon_mxfp4_a4w4_moe_apply_gfx950` serves MXFP4 checkpoints whose experts
 quantize activations to MXFP4 at runtime (`internal_activation_dtype="mxfp4"`,
-for example Quark MXFP4) with precomputed top-k and SiLU (or unclamped
-standard SwiGLU) on gfx950. It replaces the portable Triton path there.
+for example Quark MXFP4) with precomputed top-k and SiLU (or standard SwiGLU,
+optionally clamped) on gfx950. It replaces the portable Triton path there.
 
 #### Contract
 
@@ -3122,6 +3131,10 @@ standard SwiGLU) on gfx950. It replaces the portable Triton path there.
   gate/up/SiLU/product rounded to BF16 before requantizing the intermediate,
   BF16 per-route outputs summed in FP32 slot order. Expert ids outside
   `[0, E)` contribute zero.
+- A clamped SwiGLU layer (GLM-5.3-Flash, limit 10) caps the BF16 gate at
+  the limit and clamps the BF16 up value to `[-limit, limit]` before SiLU.
+  The limit is fixed per model and compiled into the gate/up kernels of
+  the decode and block stages; 0 means no clamp.
 
 #### Algorithm
 
