@@ -363,8 +363,10 @@ class ReasoningGrammar:
             them in the prompt is the opener. None when they are not single
             tokens; every prompt then counts as having opened the block.
         implicit_closer: The token ids of a marker that ends reasoning without
-            a closing marker (DeepSeek V4.1's spaced DSML block), in order, or
-            (). The engine ends the block and its budget there too.
+            a closing marker (DeepSeek V4.1's tool block opener, from its
+            "｜DSML｜ calls" text: the "<" and ">" around it merge with the
+            neighbouring text and are not matched), in order, or (). The
+            engine ends the block and its budget there too.
         boundary: For a model that writes each block's header itself
             (Inkling2), where a prompt may end, in place of ``markers``:
             ``continues`` then continues an empty answer header and
@@ -398,26 +400,37 @@ def _reasoning_marker_ids(reasoning_parser: str, tokenizer) -> tuple[int, int] |
     return (ids[0], ids[1]) if ids is not None else None
 
 
+# DeepSeek V4.1's tool block opener. Where the model writes it, its "<" and ">"
+# merge with the text next to them (">" and the newline after it are one token,
+# "<" joins a preceding "." or space), so the opener is not the token sequence
+# its own text gives in isolation. The text between them is the part no
+# neighbour changes.
+_DSML_OPENER = "<｜DSML｜ calls>"
+_DSML_OPENER_CORE = "｜DSML｜ calls"
+
+
 def _reasoning_implicit_closer(reasoning_parser: str, tokenizer) -> tuple[int, ...]:
     """The token ids of a marker that ends the block without the closer, or ().
 
-    DeepSeek V4.1 may write a tool block straight after thinking; its opener is
-    spelled as one token on some vocabularies and as several on others.
+    DeepSeek V4.1 may write a tool block straight after thinking. Its opener
+    is one token on some vocabularies; on others only the text between its
+    "<" and ">" has tokens that do not depend on the neighbours, and that text
+    is what is matched.
     """
     if reasoning_parser != "deepseek_v41":
         return ()
-    marker = "<｜DSML｜ calls>"
-    ids = _single_token_ids(tokenizer, (marker,))
+    ids = _single_token_ids(tokenizer, (_DSML_OPENER,))
     if ids is not None:
         return ids
     ids = tuple(
-        tokenizer.convert_tokens_to_ids(piece) for piece in tokenizer.tokenize(marker)
+        tokenizer.convert_tokens_to_ids(piece)
+        for piece in tokenizer.tokenize(_DSML_OPENER_CORE)
     )
     if not ids or any(not isinstance(i, int) for i in ids):
         return ()
     # Decoded, not joined from the token strings: a byte-level vocabulary
     # spells a space as "Ġ" there.
-    if tokenizer.decode(list(ids)) != marker:
+    if tokenizer.decode(list(ids)) != _DSML_OPENER_CORE:
         return ()
     return ids
 

@@ -124,41 +124,104 @@ def test_deepseek_v41_marks_the_tool_block_as_an_implicit_reasoning_closer():
     assert reasoning_grammar("deepseek_v31", _MarkerTokenizer()).implicit_closer == ()
 
 
-class _SplitMarkerTokenizer(_MarkerTokenizer):
-    """A byte-level vocabulary that spells the tool-block opener with several
-    tokens, as DeepSeek V4.1's does: a space is "Ġ" in the token strings."""
+class _GreedyTokenizer:
+    """A byte-level tokenizer over a small vocabulary. Text is matched greedily,
+    longest token first, as BPE merges do, so a token at the edge of a word
+    absorbs the text next to it. A space is spelled "Ġ", a newline "Ċ"."""
 
-    _PIECES = ["<", "｜DSML｜", "Ġcalls", ">"]
-    _IDS = {
-        "<think>": 1,
-        "</think>": 2,
-        "<": 30,
-        "｜DSML｜": 128825,
-        "Ġcalls": 10699,
-        ">": 32,
-    }
-
-    def convert_tokens_to_ids(self, token):
-        return self._IDS.get(token)
-
-    def convert_ids_to_tokens(self, ids):
-        names = {token_id: token for token, token_id in self._IDS.items()}
-        return [names.get(token_id) for token_id in ids]
+    def __init__(self, tokens: list[str]):
+        self._tokens = tokens
+        self._ids = {token: index for index, token in enumerate(tokens)}
+        self._longest = max(map(len, tokens))
 
     def tokenize(self, text):
-        assert text == "<｜DSML｜ calls>"
-        return self._PIECES
+        text = text.replace(" ", "Ġ").replace("\n", "Ċ")
+        pieces, start = [], 0
+        while start < len(text):
+            for end in range(min(len(text), start + self._longest), start, -1):
+                if text[start:end] in self._ids:
+                    pieces.append(text[start:end])
+                    start = end
+                    break
+            else:
+                raise ValueError(f"no token spells {text[start]!r}")
+        return pieces
+
+    def encode(self, text):
+        return [self._ids[piece] for piece in self.tokenize(text)]
+
+    def convert_tokens_to_ids(self, token):
+        return self._ids.get(token)
+
+    def convert_ids_to_tokens(self, ids):
+        return [self._tokens[token_id] for token_id in ids]
 
     def decode(self, ids):
         text = "".join(self.convert_ids_to_tokens(ids))
-        return text.replace("Ġ", " ")
+        return text.replace("Ġ", " ").replace("Ċ", "\n")
 
 
-def test_deepseek_v41_implicit_closer_may_be_several_tokens():
-    grammar = reasoning_grammar("deepseek_v41", _SplitMarkerTokenizer())
+def _contains(ids: list[int], sequence: tuple[int, ...]) -> bool:
+    width = len(sequence)
+    return any(tuple(ids[i : i + width]) == sequence for i in range(len(ids)))
 
-    assert grammar.markers == (1, 2)
-    assert grammar.implicit_closer == (30, 128825, 10699, 32)
+
+# Where DeepSeek V4.1 writes its tool block opener, "<" merges with the text
+# before it (".<", "Ġ<") and ">" with the newline after it (">Ċ"): the opener
+# is not the token sequence its text gives alone.
+_OPENER_CONTEXTS = [
+    'need the tool</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">',
+    "need the tool.<｜DSML｜ calls>\n<｜DSML｜ invoke",
+    "need the tool <｜DSML｜ calls>\n<｜DSML｜ invoke",
+]
+_DSML_TOKENS = [
+    "<think>",
+    "</think>",
+    "<",
+    "｜DSML｜",
+    "Ġcalls",
+    ">",
+    ">Ċ",
+    "Ġ<",
+    ".<",
+    "ĊĊ",
+    "Ċ",
+    "Ġinvoke",
+    "Ġname",
+    '="',
+    "get",
+    "_",
+    "weather",
+    '">',
+    "need",
+    "Ġthe",
+    "Ġtool",
+    ".",
+]
+
+
+def test_deepseek_v41_implicit_closer_is_found_where_the_model_writes_the_opener():
+    tokenizer = _GreedyTokenizer(_DSML_TOKENS)
+    closer = reasoning_grammar("deepseek_v41", tokenizer).implicit_closer
+
+    assert closer == tuple(tokenizer.encode("｜DSML｜ calls"))
+    for text in _OPENER_CONTEXTS:
+        assert _contains(tokenizer.encode(text), closer), text
+    # The bare marker is not what the model writes, which is why it is not matched.
+    bare = tuple(tokenizer.encode("<｜DSML｜ calls>"))
+    assert not _contains(tokenizer.encode(_OPENER_CONTEXTS[0]), bare)
+    # Reasoning that never opens a tool block does not match.
+    assert not _contains(tokenizer.encode("need the tool"), closer)
+
+
+def test_deepseek_v41_implicit_closer_is_found_in_the_real_tokenizers_encoding():
+    tokenizer = AutoTokenizer.from_pretrained("deepseek-ai/DeepSeek-V4.1-Flash")
+    closer = reasoning_grammar("deepseek_v41", tokenizer).implicit_closer
+
+    assert closer
+    for text in _OPENER_CONTEXTS:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        assert _contains(ids, closer), (text, tokenizer.convert_ids_to_tokens(ids))
 
 
 def test_qwen3_reasoning_parser_uses_xgrammar_0_2_builtin_name():
@@ -543,40 +606,16 @@ def test_the_bounded_block_cannot_spell_the_closer_out_of_other_tokens():
     assert close in allowed()
 
 
-class _OpenerTokenizer(_BlockTokenizer):
-    """A vocabulary that spells DeepSeek V4.1's tool-block opener with several
-    tokens (ids 3 to 6)."""
-
-    _OPENER = ["<", "｜DSML｜", " calls", ">"]
-
-    def __init__(self, vocab: list[str]):
-        super().__init__(vocab[1], vocab[2])
-        self._vocab = vocab
-
-    def convert_tokens_to_ids(self, token):
-        return self._vocab.index(token) if token in self._vocab else None
-
-    def convert_ids_to_tokens(self, ids):
-        return [self._vocab[token_id] for token_id in ids]
-
-    def tokenize(self, text):
-        assert text == "<｜DSML｜ calls>"
-        return self._OPENER
-
-    def decode(self, ids):
-        return "".join(self.convert_ids_to_tokens(ids))
-
-
 def test_a_schema_request_treats_the_tool_opener_as_the_unbounded_tag_does():
     """With a ``json_schema`` the budget lives in the structural tag, which does
     not end the block at the tool opener: the schema's answer follows the
     closer. The bounded tag must read the opener exactly as the unbounded tag
     of the same request does, and still leave only the closer once spent."""
     pytest.importorskip("torch")
-    vocab = ["[UNK]", "<think>", "</think>", *_OpenerTokenizer._OPENER, "a", "</s>"]
-    grammar = reasoning_grammar("deepseek_v41", _OpenerTokenizer(vocab))
+    vocab = ["[UNK]", "<think>", "</think>", "｜DSML｜", "Ġcalls", "a", "</s>"]
+    grammar = reasoning_grammar("deepseek_v41", _GreedyTokenizer(vocab))
     assert grammar is not None and grammar.bounded is not None
-    assert grammar.implicit_closer == (3, 4, 5, 6)
+    assert grammar.implicit_closer == (3, 4)
     info = xgrammar.TokenizerInfo(
         vocab, vocab_type=xgrammar.VocabType.RAW, stop_token_ids=[len(vocab) - 1]
     )
@@ -607,7 +646,7 @@ def test_a_schema_request_treats_the_tool_opener_as_the_unbounded_tag_does():
         for name, matcher in matchers.items():
             assert token in allowed(matcher), (name, token)
             assert matcher.accept_token(token), (name, token)
-    # Two tokens of the budget are left: the closer is not forced yet.
+    # Four tokens of the budget are left: the closer is not forced yet.
     assert allowed(matchers["bounded"]) > {2}
     for _ in range(budget - len(grammar.implicit_closer)):
         assert matchers["bounded"].accept_token(vocab.index("a"))

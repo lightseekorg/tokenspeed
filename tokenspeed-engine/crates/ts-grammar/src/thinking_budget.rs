@@ -272,6 +272,34 @@ mod tests {
     }
 
     #[test]
+    fn what_the_model_writes_around_the_opener_does_not_matter() {
+        // The opener's "<" and ">" merge with their neighbours, so only the
+        // inner tokens (here 40, 41) are matched. Whatever the model writes
+        // after them (">", ">\n", ...) is the tool block's.
+        const INNER: [i32; 2] = [40, 41];
+        const EDGES: [i32; 3] = [30, 31, 32];
+        for before in EDGES {
+            for after in EDGES {
+                let mut matcher = Matcher::thinking_budget(CLOSE, &INNER, 3).unwrap();
+                assert!(matcher.accept_token(before));
+                assert!(matcher.accept_token(INNER[0]));
+                assert!(matcher.accept_token(INNER[1]));
+                // Three tokens in, so the budget is spent, yet the block ended
+                // at the inner pair: the closer is not forced onto the tool block.
+                assert_eq!(allowed(&mut matcher), everything());
+                assert!(matcher.accept_token(after));
+                assert_eq!(allowed(&mut matcher), everything());
+            }
+        }
+        // Spent right after the first inner token: the second is allowed next to
+        // the closer, so the opener is not cut in half, and nothing else is.
+        let mut cut = Matcher::thinking_budget(CLOSE, &INNER, 2).unwrap();
+        assert!(cut.accept_token(30));
+        assert!(cut.accept_token(INNER[0]));
+        assert_eq!(allowed(&mut cut), [CLOSE, INNER[1]]);
+    }
+
+    #[test]
     fn a_single_token_implicit_closer_is_never_forced_once_the_budget_is_spent() {
         let mut spent = Matcher::thinking_budget(CLOSE, &[40], 1).unwrap();
         assert!(spent.accept_token(5));

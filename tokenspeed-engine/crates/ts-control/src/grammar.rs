@@ -89,9 +89,10 @@ pub struct ReasoningGrammar {
     /// The block's opener and closer token ids; `None` when they are not
     /// single tokens, and every prompt counts as having opened the block.
     pub markers: Option<(i32, i32)>,
-    /// The token ids, in order, of a tool-block opener that ends reasoning
-    /// without the closing marker; empty when there is none. Reasoning usage
-    /// stops at it only when it is a single token.
+    /// The token ids, in order, of the text that opens a tool block and so ends
+    /// reasoning without the closing marker; empty when there is none. Only the
+    /// opener's inner tokens: the ones at its edges merge with the text beside
+    /// them, so they differ from one context to the next.
     pub implicit_closer: Vec<i32>,
     /// For a model whose generated blocks carry their own message headers
     /// (Inkling2): where a prompt may end, in place of `markers`.
