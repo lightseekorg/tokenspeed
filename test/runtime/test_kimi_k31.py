@@ -1059,7 +1059,9 @@ def test_prefill_topk_split_scores_each_ranks_own_index_queries(monkeypatch) -> 
 
     # Whole 16-row groups per rank: 560 rows, then the remaining 540.
     assert len(calls) == 2
-    fp8_queries = _scorers_take_quantized_index_queries(indexer)
+    fp8_queries = _scorers_take_quantized_index_queries(
+        indexer, logits_dtype=torch.float32, index_k_format="fp8_scaled"
+    )
     for (q, q_scales), rows in zip(calls, (slice(0, 560), slice(560, num_rows))):
         reference = indexer._project_query(q_lora[rows])
         if fp8_queries:
@@ -1397,8 +1399,11 @@ def _assert_fp8_index_query(q, q_scales, reference) -> None:
 
 
 @requires_gpu
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
-def test_configured_index_k_quantization_and_topk(tmp_path, phase) -> None:
+def test_configured_index_k_quantization_and_topk(
+    tmp_path, phase, logits_dtype
+) -> None:
     from tokenspeed_kernel.ops.attention.dsa import (
         dsa_decode_topk,
         dsa_plan,
@@ -1413,6 +1418,8 @@ def test_configured_index_k_quantization_and_topk(tmp_path, phase) -> None:
     from tokenspeed.runtime.layers.attention.kv_cache.dsa import split_index_k_rows
     from tokenspeed.runtime.layers.layernorm import LayerNorm
 
+    if logits_dtype == torch.bfloat16 and not current_platform().is_blackwell:
+        pytest.skip("BF16 DeepGEMM head reduction requires Blackwell")
     torch.manual_seed(4)
     model_config = _load_k31_model_config(tmp_path)
     pool, _ = _k31_pool(
@@ -1469,6 +1476,7 @@ def test_configured_index_k_quantization_and_topk(tmp_path, phase) -> None:
             kv_workspace_slots=slots,
             row_starts=torch.zeros_like(ends),
             row_ends=ends,
+            logits_dtype=logits_dtype,
         )
         selected = slots[selected.long()]
     else:
@@ -1479,6 +1487,7 @@ def test_configured_index_k_quantization_and_topk(tmp_path, phase) -> None:
             block_table=_kernel_page_table(block_ids, "cuda"),
             seq_lens_2d=seq_lens_2d,
             plan=dsa_plan(seq_lens_2d=seq_lens_2d, page_size=pool.index_k_page_size),
+            logits_dtype=logits_dtype,
         )
     good = torch.ones(seq_len, device="cuda", dtype=torch.bool)
     good[bad] = False
@@ -1501,7 +1510,9 @@ def test_k31_scores_an_fp8_scaled_plane_with_fp8_index_queries() -> None:
 
     q_out, q_scales = attention._scorer_index_query(q, plane)
 
-    if _scorers_take_quantized_index_queries(attention.indexer):
+    if _scorers_take_quantized_index_queries(
+        attention.indexer, logits_dtype=torch.float32, index_k_format="fp8_scaled"
+    ):
         _assert_fp8_index_query(q_out, q_scales, q)
     else:
         assert q_out is q and q_scales is None
@@ -1588,7 +1599,7 @@ def test_decode_topk_selects_every_visible_key_below_topk(
 
     [(q, q_scales)] = calls
     if index_k_format == "fp8_scaled" and _scorers_take_quantized_index_queries(
-        attention.indexer
+        attention.indexer, logits_dtype=torch.float32, index_k_format="fp8_scaled"
     ):
         _assert_fp8_index_query(q, q_scales, indexer_output.query)
     else:
@@ -1934,6 +1945,7 @@ def test_prefill_rows_within_topk_select_every_candidate_unscored(
         max_logits_bytes=1 << 30,
         candidate_lens_cpu=lens_cpu,
         slot_order=global_server_args_dict["dsa_slot_order"],
+        logits_dtype=torch.float32,
     )
 
     scorer, scored_calls = glm5.dsa_prefill_topk, []
@@ -2136,6 +2148,7 @@ def _dsa_leaf(pool, *, q_len: int, heads: int, padded_prefill_replay: bool = Fal
         index_n_heads=32,
         index_k_format="fp8_scaled",
         padded_prefill_replay=padded_prefill_replay,
+        indexer_logits_dtype=torch.float32,
     )
     config = AttnConfig(
         device="cuda",

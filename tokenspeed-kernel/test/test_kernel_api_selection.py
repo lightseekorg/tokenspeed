@@ -142,7 +142,7 @@ from tokenspeed_kernel.ops.transform import (
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import ArchVersion, Platform, PlatformInfo
-from tokenspeed_kernel.registry import KernelRegistry, Priority
+from tokenspeed_kernel.registry import KernelRegistry, KernelSpec, Priority
 from tokenspeed_kernel.selection import NoKernelFoundError as kernel_NoKernelFoundError
 from tokenspeed_kernel.selection import (
     SelectedKernel,
@@ -2428,6 +2428,7 @@ def _attention_dsa_decode_topk(*, weights_dtype: torch.dtype = torch.float32) ->
         batch_invariant=False,
         index_k_cache=index_k,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -2450,6 +2451,7 @@ def _attention_dsa_decode_topk_logical() -> object:
         topk_layout="logical_offsets",
         block_table_base_offsets=torch.tensor([3, 5], dtype=torch.int32),
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -2480,6 +2482,7 @@ def _attention_dsa_prefill_topk(
         solution=solution,
         override=override,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -2566,6 +2569,7 @@ def _attention_dsa_decode_topk_standard(
         index_k_cache=index_k_cache,
         q_scales=q_scales,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -2598,6 +2602,7 @@ def _attention_dsa_prefill_topk_standard(
         page_size=64,
         q_scales=q_scales,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -2615,6 +2620,7 @@ def _attention_dsa_decode_topk_bf16_plane(
         batch_invariant=False,
         index_k_cache=torch.zeros((128, 128), dtype=torch.bfloat16),
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -2633,6 +2639,7 @@ def _attention_dsa_prefill_topk_bf16_plane(
         index_k_cache=torch.zeros((128, 128), dtype=torch.bfloat16),
         page_size=64,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -2640,6 +2647,7 @@ def _attention_dsa_prefill_topk_bf16_plane(
 @pytest.mark.parametrize("mode", ["decode", "prefill"])
 def test_dsa_topk_selection_receives_index_heads(
     monkeypatch: pytest.MonkeyPatch,
+    fresh_registry,
     index_heads: int,
     mode: str,
 ) -> None:
@@ -2656,6 +2664,17 @@ def test_dsa_topk_selection_receives_index_heads(
                 torch.full((tokens, topk), -1, dtype=torch.int32),
                 torch.zeros((tokens,), dtype=torch.int32),
             )
+
+    KernelRegistry.get().register(
+        KernelSpec(
+            name="test_dsa_topk",
+            family="attention",
+            mode=f"dsa_{mode}_topk",
+            solution="test",
+            traits={"logits_dtype": frozenset({torch.float32})},
+        ),
+        _SelectedKernel(),
+    )
 
     def select_dsa_topk(*args, **kwargs):
         captured.update(kwargs["traits"])
@@ -2678,6 +2697,7 @@ def test_dsa_topk_selection_receives_index_heads(
             batch_invariant=False,
             index_k_cache=index_k_cache,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
     else:
         _attention_dsa_pkg.dsa_prefill_topk(
@@ -2692,6 +2712,7 @@ def test_dsa_topk_selection_receives_index_heads(
             index_k_cache=index_k_cache,
             page_size=64,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
 
     assert captured["index_heads"] == index_heads
@@ -2741,7 +2762,10 @@ def test_dsa_prefill_topk_forwards_cpu_candidate_lens_by_registered_feature(
                     )
                 }
             ),
-            traits={"index_k_format": frozenset({"fp8_scaled"})},
+            traits={
+                "logits_dtype": frozenset({torch.float32}),
+                "index_k_format": frozenset({"fp8_scaled"}),
+            },
         ),
         leaf,
     )
@@ -2763,6 +2787,7 @@ def test_dsa_prefill_topk_forwards_cpu_candidate_lens_by_registered_feature(
             page_size=64,
             candidate_lens_cpu=candidate_lens_cpu,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
     finally:
         Platform.override(real_platform)
@@ -2830,6 +2855,7 @@ def test_workspace_rows_fail_at_selection_without_a_declaring_leaf(
                 index_k_scale=torch.ones((16, 1), dtype=torch.float32),
                 solution="triton",
                 slot_order="selection",
+                logits_dtype=torch.float32,
             )
         with pytest.raises(kernel_NoKernelFoundError):
             _attention_dsa_pkg.dsa_prefill_topk(
@@ -2845,6 +2871,7 @@ def test_workspace_rows_fail_at_selection_without_a_declaring_leaf(
                 index_k_scale=torch.ones((16, 1), dtype=torch.float32),
                 solution="triton",
                 slot_order="selection",
+                logits_dtype=torch.float32,
             )
     finally:
         Platform.override(real_platform)
@@ -2900,6 +2927,7 @@ def test_deep_gemm_prefill_bound_resolution_preserves_both_host_inputs() -> None
 )
 def test_dsa_topk_selection_receives_cache_layout(
     monkeypatch: pytest.MonkeyPatch,
+    fresh_registry,
     mode: str,
     cache: torch.Tensor,
     expected: str,
@@ -2916,6 +2944,17 @@ def test_dsa_topk_selection_receives_cache_layout(
                 torch.full((tokens, topk), -1, dtype=torch.int32),
                 torch.zeros((tokens,), dtype=torch.int32),
             )
+
+    KernelRegistry.get().register(
+        KernelSpec(
+            name="test_dsa_topk",
+            family="attention",
+            mode=f"dsa_{mode}_topk",
+            solution="test",
+            traits={"logits_dtype": frozenset({torch.float32})},
+        ),
+        _SelectedKernel(),
+    )
 
     def select_dsa_topk(*args, **kwargs):
         captured.update(kwargs["traits"])
@@ -2937,6 +2976,7 @@ def test_dsa_topk_selection_receives_cache_layout(
             batch_invariant=False,
             index_k_cache=cache,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
     else:
         _attention_dsa_pkg.dsa_prefill_topk(
@@ -2951,6 +2991,7 @@ def test_dsa_topk_selection_receives_cache_layout(
             index_k_cache=cache,
             page_size=64,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
 
     assert captured["index_k_layout"] == expected
@@ -2977,6 +3018,7 @@ def test_dsa_prefill_topk_rejects_incomplete_workspace_rows(missing: str) -> Non
             page_size=64,
             **inputs,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
 
 

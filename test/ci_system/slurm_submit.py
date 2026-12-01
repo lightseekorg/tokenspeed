@@ -90,12 +90,14 @@ def load_task_pack(repo: Path, manifest: Path) -> list[PackedTask]:
         task = load_task(repo, entry["config"], entry["runner"])
         data = normalize_task(repo / task.config, repo)
         if (
-            task.runner != "b200-1gpu"
+            task.runner not in {"b200-1gpu", "b200-2gpu"}
             or task.task_type != "ut"
             or task.nodes != 1
             or data.get("workflow_stage") != "unit-test"
         ):
-            raise ValueError("only single-node b200-1gpu unit tests can be packed")
+            raise ValueError(
+                "only single-node B200 1-GPU or 2-GPU unit tests can be packed"
+            )
         changed_paths = entry.get("changed_paths")
         if changed_paths is not None and not isinstance(changed_paths, str):
             raise ValueError("changed_paths must be a string")
@@ -106,6 +108,10 @@ def load_task_pack(repo: Path, manifest: Path) -> list[PackedTask]:
                 changed_paths,
             )
         )
+    if len({item.task.gpus for item in packed}) != 1:
+        raise ValueError("a task pack must use the same GPU count for every task")
+    if sum(item.task.gpus for item in packed) > 4:
+        raise ValueError("a task pack must not exceed four GPUs")
     if len({item.task.config for item in packed}) != len(packed):
         raise ValueError("a task pack must not repeat a task")
     return packed
@@ -463,7 +469,7 @@ def render_script(
         "--container-writable",
         "--container-remap-root",
         "--container-env=SLURM_JOB_ID,RUNNER_NAME,HF_TOKEN,"
-        "HUGGING_FACE_HUB_TOKEN,HF_HOME,XDG_CACHE_HOME,"
+        "HUGGING_FACE_HUB_TOKEN,HF_HOME,XDG_CACHE_HOME,FLASHINFER_WORKSPACE_BASE,"
         "INSTALL_TOKENSPEED_MLA_FROM_SOURCE,TOKENSPEED_CI_SOURCE_SHA,"
         "TOKENSPEED_KERNEL_TEST_PART,"
         "TOKENSPEED_CI_CHANGED_PATHS,MAX_JOBS,CMAKE_BUILD_PARALLEL_LEVEL,CARGO_BUILD_JOBS,"
@@ -526,6 +532,8 @@ export RUNNER_NAME="slurm-${{SLURM_JOB_ID}}{suffix}"
 export TOKENSPEED_CI_SOURCE_SHA={shlex.quote(source.stem)}
 export HF_HOME=/home/runner/.cache/huggingface
 export XDG_CACHE_HOME=/home/runner/.cache
+# FlashInfer appends .cache/flashinfer to this base, ignoring XDG_CACHE_HOME.
+export FLASHINFER_WORKSPACE_BASE=/home/runner
 # Slurm uses declared task labels, not the ARC runner family alias.
 unset TOKENSPEED_B200_RUNNER_LABEL
 unset GITHUB_STEP_SUMMARY GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STATE \
@@ -766,15 +774,16 @@ def render_pack_script(
     cache: Path,
     image: str,
 ) -> str:
-    # Each step owns a quarter of the allocation, including CPU build capacity.
+    # CPU and memory shares follow the GPU count, even for an incomplete pack.
+    slots_per_node = 4 // packed[0].task.gpus
     script = f"""#!/usr/bin/env bash
 set -euo pipefail
 run={shlex.quote(str(run_root))}/"$SLURM_JOB_ID"
 mkdir -p "$run"
-export pack_cpus_per_task=$((SLURM_CPUS_ON_NODE / 4))
+export pack_cpus_per_task=$((SLURM_CPUS_ON_NODE / {slots_per_node}))
 node_memory=$(scontrol show node "$SLURMD_NODENAME" -o | awk '
   {{ for (i=1; i<=NF; i++) if ($i ~ /^RealMemory=/) {{ split($i, a, "="); print a[2] }} }}')
-export pack_mem_per_task=$((node_memory / 4))
+export pack_mem_per_task=$((node_memory / {slots_per_node}))
 ((pack_cpus_per_task > 0 && pack_mem_per_task > 0))
 pids=()
 """
@@ -1215,7 +1224,7 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     source.add_argument(
         "--task-pack",
         type=Path,
-        help="JSON list of 1..4 B200 1-GPU unit tests to share one GB200 node.",
+        help="JSON list of up to four B200 1-GPU or two B200 2-GPU unit tests per GB200 node.",
     )
     parser.add_argument("--runner", action="append")
     parser.add_argument(
@@ -1367,7 +1376,10 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
         raise ValueError("--task-pack cannot be combined with task selection filters")
     packed = load_task_pack(repo, args.task_pack) if args.task_pack else None
     tasks = [item.task for item in packed] if packed else select_tasks(args, repo)
-    allocation = Task("task-pack", "ut-1gpu-pack", "ut", "gb200-4gpu", 4)
+    if packed:
+        allocation = Task(
+            "task-pack", f"ut-{packed[0].task.gpus}gpu-pack", "ut", "gb200-4gpu", 4
+        )
     if args.list:
         print_tasks(tasks)
         return 0
