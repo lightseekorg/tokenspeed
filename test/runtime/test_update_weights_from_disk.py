@@ -1227,7 +1227,11 @@ def test_ascend_disk_refresh_draft_guard_applies_only_to_discard(
         torch.testing.assert_close(parameter, previous)
 
 
-def test_cuda_dwdp_allows_online_weight_updates(tmp_path, monkeypatch):
+def test_non_peer_model_is_not_gated_by_weight_sharing_size(tmp_path, monkeypatch):
+    # `_TinyModel` has no peer controller, so `moe_weight_sharing_size` alone
+    # must not block the runner. A real peer owner is covered by
+    # test_peer_owner_without_owned_updates_is_refused_at_admission; startup
+    # rejects this non-owner configuration, so this only pins the runner path.
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *_args, **_kwargs: None)
     path = tmp_path / "step-1"
     expected = _write_checkpoint(path, scale=7.0)
