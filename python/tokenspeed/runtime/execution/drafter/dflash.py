@@ -626,8 +626,8 @@ class DFlash(BaseDrafter):
     def _probe_dist_argmax_state(self) -> DistArgmaxState | None:
         """Ask for a drafting state, once the head's shard is a fit for one."""
         head = self.lm_head
-        if not hasattr(head, "shard_indices"):
-            return None  # replicated draft rows: no shard to reduce over
+        if not isinstance(head, VocabParallelEmbedding):
+            return None  # no vocab shard to reduce over
         dtype = head.weight.dtype
         shard = int(head.shard_indices.num_org_elements)
         tp_size = int(self.logits_processor.tp_size)
