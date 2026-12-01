@@ -246,17 +246,22 @@ def test_flashinfer_situ_kernel_routing_deferred_matches_finalized() -> None:
 
     idx = expanded_idx.view(num_tokens, TOP_K).long()
     acc = torch.zeros(num_tokens, HIDDEN, dtype=torch.float32, device="cuda")
+    magnitude = torch.zeros_like(acc)
     for k in range(TOP_K):
         valid = idx[:, k] >= 0
         rows = gemm2_out[idx[:, k].clamp(min=0)].float()
-        acc += torch.where(
+        term = torch.where(
             valid[:, None],
             expert_weights[:, k].float()[:, None] * rows,
             torch.zeros_like(rows),
         )
+        acc += term
+        magnitude += term.abs()
     manual = acc.to(torch.bfloat16)
-    # One BF16 step: the two FP32 weighted sums may round differently.
-    torch.testing.assert_close(manual, finalized, atol=0, rtol=2**-7)
+    # One BF16 step, plus the FP32 summation-order error that dominates where the terms cancel.
+    torch.testing.assert_close(
+        manual, finalized, atol=2**-16 * float(magnitude.max()), rtol=2**-7
+    )
     _assert_matches_reference(
         finalized, _situ_reference(raw, hidden_states, topk_ids, topk_weights)
     )
