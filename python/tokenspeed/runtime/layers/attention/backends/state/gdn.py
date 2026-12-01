@@ -94,6 +94,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
             "value_head_dim": linear_attn.head_v_dim,
             "num_q_heads": linear_attn.num_k_heads // linear_attn.tp_size,
             "num_v_heads": linear_attn.num_v_heads // linear_attn.tp_size,
+            # Both chunk-prefill kernels admit either norm setting, which the fold decides per call.
             "qk_l2norm": True,
         }
         # A captured scan of a server writing in-forward checkpoints stores

@@ -3009,7 +3009,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         {
             return false;
         }
-        if !self.in_flight.is_empty() || self.replay_retirements_pending() {
+        if !self.in_flight.is_empty()
+            || self.replay_retirements_pending()
+            || self
+                .embeddings
+                .as_ref()
+                .is_some_and(|receiver| receiver.awaiting_release())
+        {
             return false;
         }
         // EPD: a request the drain cancelled (or its client aborted) ends
@@ -3787,6 +3793,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             done.bootstrap_token,
                             done.cached_tokens,
                             done.bootstrap_logprob,
+                            done.bootstrap_topk_row,
                             done.kv_ready_at,
                         );
                     }
@@ -3870,6 +3877,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             rid,
                             state.cached_tokens,
                             state.output_logprobs.first().copied(),
+                            (!state.output_full_vocab_topk.is_empty())
+                                .then_some(state.output_full_vocab_topk.as_slice()),
                         );
                     }
                 }

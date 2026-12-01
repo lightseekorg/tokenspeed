@@ -150,12 +150,12 @@ ranks; callers need not establish an inference context.
 
 ### Whole-graph draft overlap
 
-`TOKENSPEED_DRAFT_GRAPH_OVERLAP=1` opts into an external event inside the
-complete decode graph. The graph stays intact on a round stream. After the
-first draft step has saved the accepted frontier and candidate write indices,
-the event releases the execution stream for the verified-state commit, output
-copies and the next target metadata refresh. The next draft metadata refresh
-and model forward still wait for the entire previous round.
+Decode graphs of an eligible configuration (below) carry an external event
+inside the complete decode graph. The graph stays intact on a round stream.
+After the first draft step has saved the accepted frontier and candidate write
+indices, the event releases the execution stream for the verified-state commit,
+output copies and the next target metadata refresh. The next draft metadata
+refresh and model forward still wait for the entire previous round.
 
 The result fence covers both the graph tail and output copies, retaining the
 graph and its events until result retirement. The control plane cannot reclaim
@@ -164,14 +164,23 @@ extend or history reset joins before modifying request state; other device
 tasks use the existing `DeviceHandle.settle` boundary. Graph release drains
 the round before dropping captured resources.
 
-The opt-in requires NVIDIA decode graphs, an MTP greedy chain with at least
-two draft steps, DP1/PP1, disjoint target/draft cache layers and separate metadata
-owners. The draft model must declare `supports_draft_overlap`: after step one,
-its tail cannot depend on buffers changed by verified-state commit or next-target
-preparation. Model implementations, including subclasses, own this contract.
-Grammar, draft token history, expert-load recording and MegaMoE's shared row
-mask are rejected at startup. Eager, extend and idle execution retain their
-normal stream ordering.
+Eligibility is one predicate, `draft_overlap_ineligibility`: NVIDIA decode
+graphs, the `Eagle` drafter itself (not a subclass) running an MTP greedy chain
+with at least two draft steps, DP1/PP1, disjoint target/draft cache layers and
+separate metadata owners, and no grammar, draft token history, expert-load
+recording or MegaMoE shared row mask. The draft model must declare
+`supports_draft_overlap`: after step one, its tail cannot depend on buffers
+changed by verified-state commit or next-target preparation. Model
+implementations, including subclasses, own this contract; today only the
+Qwen4-Exp MTP head (`qwen4_exp_nextn`) declares it. Eager, extend and idle
+execution retain their normal stream ordering.
+
+`TOKENSPEED_DRAFT_GRAPH_OVERLAP` selects the behavior at startup
+(`resolve_draft_overlap`): unset, the overlap is on wherever the configuration
+is eligible, and an ineligible one runs without it; `1` requires it, so an
+ineligible configuration fails at startup with the first unmet condition; `0`
+turns it off. Any other value is a startup error. Global rank 0 logs the
+decision, with the unmet condition when the overlap is off.
 
 ### Buffer sizing: the ladder is a performance subset, never a capacity limit
 
@@ -608,10 +617,10 @@ never captured (above-ladder decode, enforce-eager) builds its views lazily
 on first refresh — no new storage, one-time cost. Views must be
 pointer-stable: a captured graph holds their addresses forever.
 
-Kernel page tables and router write-slot buffers retain int32. Cache binding
-bounds local and virtual token slots to the int32 range, including sharded
-groups. Ascend adapters accept int32 router slots and prepare
-int64 buffers only for native consumers that require them.
+Kernel page tables store int32 page IDs. Token write slots are computed in
+int64 before multiplying a page by its size. Eager, captured and draft
+windows all publish int64 slots, including after ownership translation.
+Cache binding checks the translated page and slot ranges before allocation.
 
 Helpers that memoize tensors created inside capture must not return those
 tensors to eager callers. Keeping a Python reference preserves the allocation,
@@ -687,6 +696,17 @@ dependency. A stream join adds the branch's last node to the next kernel's
 dependencies, and with two it waits for both to finish. `StreamFork` therefore
 waits once per branch: a join with no unjoined branch work, including a scope's
 closing join after an explicit one, adds nothing.
+
+AMD GPUs have no hardware graph scheduler. The HIP runtime submits a linear
+graph as one batch of the dispatch packets it captured at instantiation, but
+replays a graph with concurrent branches segment by segment across several
+in-order hardware queues, with a completion signal and a barrier packet for
+every edge between queues. It folds such a graph back onto one queue only when
+its dependency depth is small, and a fork in every MoE layer is far deeper. The
+cross-queue synchronization then costs more host and device time per launch
+than the branch overlap saves, so under a HIP graph capture `StreamFork` keeps
+its branches on the capturing stream; eager forwards and CUDA graphs keep the
+overlap.
 
 `fused_gate_sigmoid_mul_add`, `sigmoid_mul`, `silu_and_mul`, `swiglu_oai`,
 `situ_and_mul`, `add3`, and split AttnRes launchers read `pdl_enabled()`
@@ -992,7 +1012,10 @@ zeroed). The decoder graphs depend only on their row count, so one ladder
 serves every token bucket; it is the token ladder clipped to
 `max_decoder_rows_per_request × max_num_seqs` (a request contributes at most
 its window). A replay is encoder graph → eager narrowing → decoder graph,
-all under the bucket-pinned ambient context. The narrowing and decoder
+all under the bucket-pinned ambient context. V4.1 narrowing reads encoder
+activations and DSpark taps directly after replay, before another graph reuses
+their storage. Each decoder bucket receives its selected rows in a leading view
+of persistent buffers sized for the widest bucket. The narrowing and decoder
 stages size their own collectives from their row counts
 (`report_collective_sizing`). The decoder graph replays with the narrowed
 row count as its valid rows, so its breaks scrub the static tail. A forward
@@ -1395,6 +1418,13 @@ where the clamp is the identity). What legitimately remains conditional on
 the drafter is the *draft model's existence* — draft backend refresh and the
 drafter loop itself — not the sampling or metadata shape of the target.
 
+### DFlash RoPE table extent
+
+DFlash draft forwards can index a full block beyond the accepted prefix,
+including when Prefill produces the initial candidates. For DeepSeek YaRN,
+`spec_rope_positions` sets the cache extent when the checkpoint covers the
+served context. The checkpoint still supplies the YaRN frequency parameters.
+
 ### Sampling positions are independent of the KV frontier
 
 `SamplingBatchInfo` borrows the accepted frontier (`valid_cache_lengths`)
@@ -1470,6 +1500,15 @@ DP-local buffers): one emitted token per row and its identity output index. The 
 accepted-draft count before the common communication/logprob epilogue. Both paths
 therefore hand that epilogue emitted-token lengths. Full sampling reuses `sample()`
 for penalties and count updates exactly once, then packs its result.
+In full-backend chain verification, penalty counts for row `j` include the committed
+output history and draft columns 1 through `j`. Column zero anchors the window.
+In mixed batches the prefill token count determines the candidate window's starting
+address. The Triton penalty and shared chain verification kernels reuse their compiled specializations across those offsets.
+Only emitted tokens, including the bonus token, update the committed counts.
+Only the emitted prefix has a token and logprob contract. Its length includes the
+bonus token, and each score uses the agreed ID and its corresponding target row.
+Packed chain verification fills unused token slots with zero so fixed-width
+consumers can index them safely. Scores for those placeholders are unspecified.
 
 This fixes the previous coupling to the number of `prepare_step` calls, including
 open prefill chunks that emitted nothing. Batch order, pool-slot reuse, prefix
@@ -1491,6 +1530,11 @@ phases, batch/slot permutations, and graph replay; it fails if CUDA is absent.
 These are sampler tests with constructed logits, not full-model acceptance tests.
 
 ### Outputs are persistent-buffer slices on both paths
+
+The forward's fifth output slot may carry fixed-width binary full-vocabulary
+rows and their sampled logprobs. Eager and graph decode use the same live-row
+slice; prompt and JSON Top-K lists remain eager-only. See
+[full-vocabulary-output.md](full-vocabulary-output.md) for the row contract and cost.
 
 Optional sampled-token cumulative probabilities (`--enable-output-cumulative-probs`)
 follow the sampled logprobs' rows and lifetime: the forward returns them beside
@@ -2088,13 +2132,14 @@ refuses it again at executor construction. The MTP shape is:
   nothing in draft construction is a world collective the skipping stages
   would have to join: the KV-budget all-reduce runs on every stage with or
   without a draft, the DeepEP/MoE communicators a draft layer reuses are the
-  target's and scoped to the stage, and the only world-scoped step -- the
-  InstantTensor weight iterator, which synchronizes over `group.WORLD` when a
-  model declares no `checkpoint_load_group` -- is bounded by the factory,
-  which loads a pipeline draft with the stage's rank set
+  target's and scoped to the stage. The factory loads a pipeline draft with
+  the stage's rank set so checkpoint prefetch assigns reads only to ranks
+  loading that draft
   (`ModelRunner(checkpoint_load_group=...)`, surfaced as
   `LoadConfig.checkpoint_load_group`; a model's own declaration, such as K3
-  DSpark's stage-subset filter group, still wins). With no producer configured
+  DSpark's stage-subset filter group, still wins). Run:ai distributed streaming
+  rejects this rank subset because it requires the full process group.
+  With no producer configured
   the last stage's target forward captures `CaptureHiddenMode.FULL` for its
   drafter.
 * **Cache.** Nothing changes: `CacheLayerOwnership` already places the draft
@@ -2184,8 +2229,11 @@ D2H. Decode refresh/capture does not allocate this prefill-only mirror.
 
 CuTe KDA may select an ordinary or persistent scan internally. Both consume
 the live device boundaries and zero-padded inputs supplied by the runtime;
-the persistent scan may load whole tail tiles. Scheduling scratch belongs to
-the invocation or captured graph, and replay rebuilds it from the live bounds.
+the persistent scan may load whole tail tiles. The extend metadata owns one
+scan plan per forward (`prefill_scan_plan`), built from the scan boundaries
+in one launch; every layer reads it with its own handoff-flag row instead of
+rescanning the boundaries. Capacity metadata refreshes its retained plan in
+place before replay, after the boundaries.
 
 Each metadata build allocates fresh index storage, including when two
 forwards have the same total token count but different request partitions.
@@ -2748,8 +2796,9 @@ Principle 5).
 * `test/runtime/execution/test_kda_prefill_graph_cache.py` is registered in
   `runtime-1gpu`; its direct-script entry point runs pytest. It covers request
   padding, capacity selection, metadata refresh, and state isolation.
-  Native CuTeDSL replay tests run on NVIDIA SM100/SM103 and skip other devices;
-  missing native dependencies on a supported device are errors, not skips.
+  Native CuTeDSL replay tests run on NVIDIA SM100, SM103 and SM107 and skip
+  other devices; missing native dependencies on a supported device are errors,
+  not skips.
 * `test/runtime/test_unified_decode_path.py` — eager refresh and padded
   replay refresh produce identical live-request contents over the same
   buffers; lazy above-ladder views are pointer-stable; the graph_ptr_guard
@@ -2942,7 +2991,10 @@ cumulative output probabilities remain rejected at startup. Chain
 logprob scoring subtracts the request base before adding the packed CSR start.
 A `-1` tail entry uses the request anchor and remains excluded by the accepted
 length. This mapping is required for requests after the first whenever the
-packed and fixed-width bases differ.
+packed and fixed-width bases differ. Trailing empty requests use the last
+available row for unused slots. An entirely empty batch yields zero scores.
+FlashInfer uses the same bounded row indices when reusing a compatible
+full-vocabulary normalizer.
 After target forward, borrowed input storage and collective counts are restored.
 The context's input_num_tokens keeps the packed target extent until sampling and
 NaN checks consume the target outputs.

@@ -227,7 +227,7 @@ Inkling 2 serves the original Thinking Machines checkpoint,
 (`mtp.safetensors`) ships in the same directory, so
 `--speculative-algorithm DSPARK` needs no draft path, and its widths (seven
 proposals per round) come from the checkpoint. `ts serve` selects the
-`inkling2` reasoning parser.
+`inkling2` reasoning and tool-call parsers.
 
 The commands set only what Inkling 2 needs:
 
@@ -810,6 +810,8 @@ Notes:
 
 Install `flash-linear-attention` for the KDA layers, as for
 [Kimi K3](#kimi-k3), then serve with the DSpark draft on 8 Blackwell GPUs.
+On 2 nodes of 4 Vera Rubin (SM107) GPUs it serves with
+`--kv-parallel-size 8 --decode-context-parallel-size 8` added.
 For a deployment on 2 nodes with 4 GPUs each, start each node with the command
 below plus
 `--nnodes 2 --node-rank <rank> --dist-init-addr <first-node>:<port>`, where
@@ -1655,6 +1657,28 @@ The next step's kernel (or the final resolve) reduces them to the
 token ID. A five-token block is therefore six kernels and five all-gathers
 instead of a per-step chain of masked embedding lookups, GEMMs, reductions, and
 two all-gathers.
+
+V4.1 instances in one NVLink domain can share the two immutable Engram tables
+through CUDA FABRIC handles. All workers need access to the same IMEX channel.
+Start every instance with the same checkpoint, revision and Engram table layout,
+`--engram-group-size` (the total number of participating GPUs), and
+`--engram-group-store` (a fresh directory on a filesystem they all see).
+For example, two separately launched two-GPU instances both take
+`--engram-group-size 4 --engram-group-store /shared/run-42/engram`.
+The workers split the table into whole rows at CUDA allocation boundaries.
+Each GPU maps one contiguous view of all rows and loads only its own range
+from the checkpoint. A small table can have owners with empty ranges.
+By default the rows occupy HBM.
+Add `--engram-host-table` on every instance to place each slice in its GPU's
+host NUMA memory. Both placements use the same packed-row lookup as a shared
+host table and read the rank's local query IDs directly.
+
+The store exchanges raw CUDA FABRIC handles at startup. Exporters keep their
+allocations alive through a single model-wide wait for all mappings and
+checkpoint writes.
+Each instance then reads the rows it needs independently. Restart
+the whole group with a fresh store to replace a worker or reload weights. This
+placement requires PP1 and resident weights throughout the group's lifetime.
 
 Before each forward, one pinned upload carries every request's Engram history
 snapshot. `prepare_ngram_inputs` resolves the previous-three tokens and validity

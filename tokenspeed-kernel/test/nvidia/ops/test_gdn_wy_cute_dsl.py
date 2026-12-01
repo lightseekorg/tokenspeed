@@ -24,6 +24,11 @@ import json
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.attention.gdn import (
+    gdn_gate,
+    gdn_l2norm,
+    torch_gdn_recurrence,
+)
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, shape_capture
 
@@ -84,45 +89,40 @@ def make_case(*, batch, tokens, dtype, state_dtype, tree, strided, heads, vheads
     )
 
 
-def reference(case):
+def recurrence(case):
+    """FP64 token-recurrence outputs and per-node K-last states of ``case``;
+    a negative state index starts from zeros."""
     q, k, v = (case[name].double() for name in ("q", "k", "v"))
     if case["use_qk_l2norm"]:
-        q = q / (q.square().sum(-1, keepdim=True) + 1e-6).sqrt()
-        k = k / (k.square().sum(-1, keepdim=True) + 1e-6).sqrt()
-    group = v.shape[2] // q.shape[2]
-    q, k = (x.repeat_interleave(group, 2) for x in (q, k))
-    gate = -case["A_log"].double().exp() * torch.nn.functional.softplus(
-        case["a"].double() + case["dt_bias"].double()
+        q, k = gdn_l2norm(q, 1e-6), gdn_l2norm(k, 1e-6)
+    gate = gdn_gate(
+        case["a"].double(), case["dt_bias"].double(), case["A_log"].double()
     )
-    decay = gate.exp()
-    beta = case["b"].double().sigmoid()
     indices = case["initial_state_indices"].long()
     initial = case["initial_state"][indices.clamp_min(0)].double()
     initial = torch.where((indices >= 0)[:, None, None, None], initial, 0)
-    tokens = q.shape[1]
-    if case["tree_ancestors"] is None:
-        masks = [
-            [(1 << (node + 1)) - 1 for node in range(tokens)] for _ in range(q.shape[0])
+    parents = None
+    if case["tree_ancestors"] is not None:
+        # A node's parent is its deepest ancestor other than itself.
+        parents = [
+            [(mask ^ (1 << node)).bit_length() - 1 for node, mask in enumerate(row)]
+            for row in case["tree_ancestors"].cpu().tolist()
         ]
-    else:
-        masks = case["tree_ancestors"].cpu().tolist()
-    outputs = []
-    for request in range(q.shape[0]):
-        states = []
-        result = []
-        for node in range(tokens):
-            parent = (masks[request][node] ^ (1 << node)).bit_length() - 1
-            h = initial[request] if parent < 0 else states[parent]
-            h = h * decay[request, node, :, None, None]
-            delta = (
-                v[request, node] - (h * k[request, node, :, None, :]).sum(-1)
-            ) * beta[request, node, :, None]
-            h = h + delta[..., None] * k[request, node, :, None, :]
-            scale = 128**-0.5 if case["scale"] is None else case["scale"]
-            result.append((h * q[request, node, :, None, :]).sum(-1) * scale)
-            states.append(h)
-        outputs.append(torch.stack(result))
-    return torch.stack(outputs)
+    return torch_gdn_recurrence(
+        q,
+        k,
+        v,
+        gate,
+        case["b"].double().sigmoid(),
+        initial,
+        scale=128**-0.5 if case["scale"] is None else case["scale"],
+        parents=parents,
+        compute_dtype=torch.float64,
+    )
+
+
+def reference(case):
+    return recurrence(case)[0]
 
 
 @pytest.mark.parametrize(
@@ -261,6 +261,113 @@ def test_wy_graph_refreshes_inputs_and_runtime_geometry(tree, tokens, warm_token
     assert not torch.equal(output, before)
     assert torch.equal(case["initial_state"], pool)
     torch.testing.assert_close(output, run_wy(**case), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tokens", [5, 8, 9, 16])
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_wy_pipeline_chunk_boundaries_and_graph_refresh(tokens, state_dtype):
+    from utils import assert_no_cute_compile
+
+    heads, vheads = 8, 32
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    batch = max(256, 2 * sm_count) // vheads + 1
+    case = make_case(
+        batch=batch,
+        tokens=tokens,
+        dtype=torch.bfloat16,
+        state_dtype=state_dtype,
+        tree=False,
+        strided=False,
+        heads=heads,
+        vheads=vheads,
+    )
+    chunk = 4 if tokens <= 8 else 8
+    case["initial_state_indices"][0] = -1
+    case["k"][:, chunk:].mul_(-0.5)
+    case["v"][:, chunk:].mul_(2.0)
+    case["a"][:, chunk - 1] = -4.0
+    case["b"][:, chunk - 1] = 4.0
+    payload_width = (heads + vheads) * 128 + 2 * vheads
+    replay = case["q"].new_full((batch * tokens, payload_width), float("nan"))
+    case["replay_payload"] = replay
+    warm = dict(case)
+    for name in ("q", "k", "v", "a", "b", "initial_state_indices"):
+        warm[name] = case[name][:1]
+    warm["replay_payload"] = replay[:tokens]
+    with kernel_warmup(enabled=True):
+        run_wy(**warm)
+    state_before = case["initial_state"].clone()
+
+    with assert_no_cute_compile():
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = run_wy(**case)
+        for _ in range(2):
+            for name in ("q", "k", "v", "a", "b"):
+                case[name].mul_(-0.75)
+            case["initial_state_indices"].copy_(case["initial_state_indices"].roll(1))
+            replay.fill_(float("nan"))
+            graph.replay()
+            torch.testing.assert_close(
+                output.double(), reference(case), atol=1e-4, rtol=2**-7
+            )
+            expected = torch.cat(
+                [case[name].flatten(2) for name in ("k", "v", "a", "b")], dim=-1
+            )
+            torch.testing.assert_close(replay, expected.flatten(0, 1), atol=0, rtol=0)
+    assert torch.equal(case["initial_state"], state_before)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_wy_t16_warmup_covers_wide_state_tiles(state_dtype):
+    from utils import assert_no_cute_compile
+
+    heads, vheads = 4, 12
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+
+    def inputs(batch, tokens, *, strided):
+        return make_case(
+            batch=batch,
+            tokens=tokens,
+            dtype=torch.bfloat16,
+            state_dtype=state_dtype,
+            tree=True,
+            strided=strided,
+            heads=heads,
+            vheads=vheads,
+        )
+
+    wy._COMPILED.clear()
+    with kernel_warmup(enabled=True):
+        run_wy(**inputs(1, 16, strided=True))
+
+    wide_batch = 2 * sm_count // vheads + 1
+    with assert_no_cute_compile():
+        for batch, tokens, unaligned_state in (
+            (1, 9, False),
+            ((sm_count + vheads - 1) // vheads, 13, False),
+            (wide_batch, 16, False),
+            (wide_batch, 9, True),
+        ):
+            case = inputs(batch, tokens, strided=False)
+            names = ("q", "k", "v")
+            widths = (heads * 128, heads * 128, vheads * 128)
+            projection = torch.cat([case[name].flatten(2) for name in names], dim=-1)
+            for name, part in zip(names, projection.split(widths, dim=-1), strict=True):
+                case[name] = part.view(batch, tokens, -1, 128)
+            if unaligned_state:
+                pool = case["initial_state"]
+                shifted = pool.new_empty((pool.numel() + 1,))[1:].view_as(pool)
+                shifted.copy_(pool)
+                case["initial_state"] = shifted
+            case["initial_state_indices"][0] = -1
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = run_wy(**case)
+            graph.replay()
+            torch.testing.assert_close(
+                output.double(), reference(case), atol=1e-4, rtol=2**-7
+            )
 
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float16, torch.float32])

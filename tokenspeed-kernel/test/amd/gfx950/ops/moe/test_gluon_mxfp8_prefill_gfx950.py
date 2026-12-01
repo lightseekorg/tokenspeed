@@ -24,8 +24,12 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.activation import torch_situ_and_mul
 from tokenspeed_kernel.numerics.torch.moe import mxfp4_situ_moe_experts
-from tokenspeed_kernel.numerics.torch.quantization import dequantize_mxfp4
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_fp8_groups,
+    dequantize_mxfp4,
+)
 from utils import is_cdna4
 
 if not is_cdna4():
@@ -142,26 +146,14 @@ def _q32(x):
     return q.reshape_as(x), exponent.to(torch.uint8)
 
 
-def _dequant_q(q, scale):
-    return (
-        q.float().reshape(q.shape[0], -1, 32)
-        * torch.exp2(scale.float() - 127).unsqueeze(-1)
-    ).reshape(q.shape)
-
-
 def _situ_math(g, u):
     # Independent FP32 math; hardware exp2/rcp can differ at a BF16 boundary.
-    return (
-        4
-        * torch.tanh(g.float() / 4)
-        * torch.sigmoid(g.float())
-        * (25 * torch.tanh(u.float() / 25))
-    ).bfloat16()
+    return torch_situ_and_mul(torch.cat((g, u), -1), 4.0, 25.0).bfloat16()
 
 
 def _expert_math(x, raw, ids, weights, start):
     xq, xs = _q32(x)
-    a = _dequant_q(xq, xs)
+    a = dequantize_fp8_groups(xq, xs, 32)
     result = torch.zeros_like(x, dtype=torch.float32)
     for expert in range(raw["w13_weight"].shape[0]):
         token, slot = (ids == expert + start).nonzero(as_tuple=True)
@@ -172,7 +164,7 @@ def _expert_math(x, raw, ids, weights, start):
         g, u = gu.chunk(2, -1)
         zq, zs = _q32(_situ_math(g, u))
         w2 = dequantize_mxfp4(raw["w2_weight"][expert], raw["w2_scale"][expert])
-        projected = _dequant_q(zq, zs) @ w2.T
+        projected = dequantize_fp8_groups(zq, zs, 32) @ w2.T
         contribution = (projected * weights[token, slot].float()[:, None]).bfloat16()
         result.index_add_(0, token, contribution.float())
     return result.bfloat16()

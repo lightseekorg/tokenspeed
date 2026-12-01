@@ -320,6 +320,7 @@ def _launch_causal_conv1d_prefill(
     solution="triton",
     signatures=format_signatures("x", "dense", _CONV_DTYPES),
     priority=Priority.PORTABLE,
+    traits={"l2norm_head_dim": frozenset({None})},
 )
 def triton_causal_conv1d_prefill_qkv(
     x: torch.Tensor,
@@ -334,6 +335,7 @@ def triton_causal_conv1d_prefill_qkv(
     *,
     prefill_metadata: CausalConv1dPrefillMetadata,
     key_dim: int,
+    l2norm_head_dim: int | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``triton_causal_conv1d_prefill`` written straight to contiguous q, k, v rows.
 
@@ -341,8 +343,15 @@ def triton_causal_conv1d_prefill_qkv(
     last) leave as ``[cu_seqlen, key_dim]``, ``[cu_seqlen, key_dim]`` and
     ``[cu_seqlen, dim - 2 * key_dim]`` tensors with the values the packed
     output followed by a q/k/v split would hold. ``key_dim`` and the value
-    width must be multiples of ``PREFILL_QKV_CHANNEL_MULTIPLE``.
+    width must be multiples of ``PREFILL_QKV_CHANNEL_MULTIPLE``. Its trait
+    admits only ``l2norm_head_dim=None``: q and k leave unnormalized, and a
+    head width passed through a kernel override raises.
     """
+    if l2norm_head_dim is not None:
+        raise ValueError(
+            "the Triton q/k/v convolution has no q/k L2 norm "
+            f"(l2norm_head_dim={l2norm_head_dim})"
+        )
     dim, cu_seqlen = x.shape
     value_dim = dim - 2 * key_dim
     if (

@@ -20,16 +20,18 @@
 
 """CuTe DSL one-token verify with fused producers against the split producers.
 
-The reference projects the gate with ``F.linear``, convolves with the Triton
-verify producer and runs the registered record verify, as serving's split
-producers do. Inputs are serving-shaped: q|k|v,
+The reference projects the gate exactly and rounds it to BF16 once, convolves
+with the Triton verify producer and runs the registered record verify, as
+serving's split producers do. Inputs are serving-shaped: q|k|v,
 f_a and beta are column views of one packed projection row, records view padded
 payload rows, and pages include padding (0 and -1). Destinations start as
 sentinels, so equality on whole tensors also checks that nothing outside the
-write set changes. Key records, stamps and retained rows must match exactly;
-the gate projection sums in a different order, so a raw gate may differ by one
-BF16 step and outputs and corrections by what that step propagates. The fused
-output norm is checked against the norm kernel on the plain output.
+write set changes. Key records, stamps and retained rows must match exactly.
+f_a and f_b hold grid values whose gate projection every FP32 summation order
+computes exactly, so both paths round the same raw gate, BF16 ties included,
+and the gates match exactly; outputs and corrections differ by the two kernels'
+arithmetic. The fused output norm is checked against the norm kernel on the
+plain output.
 """
 
 from __future__ import annotations
@@ -39,16 +41,16 @@ import dataclasses
 import pytest
 import torch
 import torch.nn.functional as F
-from utils import assert_no_cute_compile, is_nvidia
+from utils import assert_no_cute_compile, is_nvidia, kernel_supported
 
 if not is_nvidia():
     pytest.skip("requires an NVIDIA GPU", allow_module_level=True)
 pytest.importorskip("cutlass")
 pytest.importorskip("quack")
-from tokenspeed_kernel.platform import ArchVersion, current_platform
+import tokenspeed_kernel.ops.attention.kda  # noqa: F401
 
-if not ArchVersion(10, 0) <= current_platform().arch_version <= ArchVersion(10, 3):
-    pytest.skip("requires SM100 or SM103", allow_module_level=True)
+if not kernel_supported("cute_dsl_kda_fused_paged_verify_step"):
+    pytest.skip("requires the CuTe DSL KDA verify step", allow_module_level=True)
 from kda_retained_reference import prepare_history  # noqa: E402
 from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
     rmsnorm_gated_sigmoid,
@@ -72,6 +74,11 @@ CORRECTION_FILL, KEY_GATE_FILL, STAMP_FILL, ORIGINAL_FILL = 13.0, 5.0, -7, 3.0
 CORRECTION_ROW_PAD, KEY_GATE_ROW_PAD = 16, 32
 
 
+def _grid(values, bits):
+    """BF16 multiples of ``2**-bits`` with at most eight significant bits."""
+    return (values * 2**bits).round().clamp(-255, 255).div(2**bits).bfloat16()
+
+
 def _inputs(batch, *, seed, lower_bound=-5.0, metadata=True, f_a_pitch=0):
     """Request 1 has padding page 0 and request 2 page -1 (zero history)."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
@@ -80,6 +87,9 @@ def _inputs(batch, *, seed, lower_bound=-5.0, metadata=True, f_a_pitch=0):
         return torch.randn(*shape, device="cuda", generator=gen) * scale
 
     projection = randn(batch, PROJECTION + f_a_pitch).bfloat16()
+    f_a = slice(4 * WIDTH + f_a_pitch, 4 * WIDTH + f_a_pitch + RANK)
+    # Products are multiples of 2**-15 below 2, so 128-term sums stay exact in FP32.
+    projection[:, f_a] = _grid(projection[:, f_a].float(), 6)
     pages = batch + 6
     state_indices = torch.randperm(pages - 1, device="cuda")[:batch].to(torch.int32) + 1
     if batch > 2:
@@ -99,12 +109,12 @@ def _inputs(batch, *, seed, lower_bound=-5.0, metadata=True, f_a_pitch=0):
     return dict(
         mixed_qkv=projection[:, : 3 * WIDTH],
         out_gate=projection[:, 3 * WIDTH : 4 * WIDTH],
-        f_a_out=projection[:, 4 * WIDTH + f_a_pitch : 4 * WIDTH + f_a_pitch + RANK],
+        f_a_out=projection[:, f_a],
         beta_logits=projection[:, 4 * WIDTH + f_a_pitch + RANK :][:, :HEADS],
         conv_weights=randn(3 * WIDTH, 4, scale=0.5).bfloat16(),
         # Pages carry more channels than q|k|v, as serving pools may.
         conv_states=randn(pages, 3 * WIDTH + 64, 3).bfloat16(),
-        f_b_weight=randn(WIDTH, RANK, scale=0.1).bfloat16(),
+        f_b_weight=_grid(randn(WIDTH, RANK, scale=0.1), 9),
         A_log=randn(HEADS, scale=0.5),
         dt_bias=randn(HEADS * DIM, scale=0.5),
         state_pool=randn(pages, HEADS, DIM, DIM, scale=0.02),
@@ -205,7 +215,7 @@ def _split(x, prepared=None):
         original_qkv=buffers[3][:, : 3 * WIDTH],
         query_start_loc=x["query_start_loc"],
     )
-    g_raw = F.linear(x["f_a_out"], x["f_b_weight"])
+    g_raw = F.linear(x["f_a_out"].double(), x["f_b_weight"].double()).bfloat16()
     return _verify(x, records, None, g_raw=g_raw, conv_qkv=conv_qkv), buffers
 
 
@@ -226,12 +236,8 @@ def _assert_matches(expected, actual):
         kg[:, key_cols], kg_ref[:, key_cols], atol=1e-7, rtol=2e-6
     )
     assert torch.equal(kg[:, 2 * WIDTH :], kg_ref[:, 2 * WIDTH :])
-    gate_cols = key_cols + DIM
-    gates, gates_ref = kg[:, gate_cols].float(), kg_ref[:, gate_cols].float()
-    # One BF16 step of the larger gate, plus a floor for sums that cancel to near zero.
-    step = torch.maximum(gates.abs(), gates_ref.abs()) * 2.0**-7
-    step = step + gates_ref.abs().max() * 2.0**-16
-    assert ((gates - gates_ref).abs() <= step).all()
+    # Both kernels evaluate the same gate expression on the same raw gate.
+    assert torch.equal(kg[:, key_cols + DIM], kg_ref[:, key_cols + DIM])
     assert torch.equal(corr[:, WIDTH:], corr_ref[:, WIDTH:])
     written = corr_ref != CORRECTION_FILL
     assert torch.equal(written, corr != CORRECTION_FILL)

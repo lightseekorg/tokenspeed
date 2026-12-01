@@ -317,6 +317,21 @@ distinct from block scaling. Native FP8 matrix arithmetic uses FP32
 accumulators but need not match sequential FP32 arithmetic.
 The small-row Triton and PyTorch rowwise GEMMs support NVIDIA SM100 and newer.
 
+`mm(x, w.t(), B_scales=s, quant="fp8")` with 16-bit `x` quantizes the rows
+per token (`quantize_fp8(granularity="token")`) and then runs the selected
+FP8 GEMM, which receives the `a_online_fp8` trait. A kernel with the
+`a16_activations` feature takes the 16-bit rows instead and multiplies them
+as they are. On gfx950 that is the FP8-weight decode GEMV
+(`gluon_mm_fp8_channel_gemv_gfx950`) at the decode rows where it measured
+faster: there the weight read sets the time, so quantizing the activations
+would only add a launch and a rounding. The result is the weight-only FP8
+product (more precise than the W8A8 one, not bit-identical to it); a decode
+row and a prefill row of the same token can therefore differ in the last
+bits, as they already can between any two GEMMs. Past those rows, the skinny
+FP8 GEMM, the Triton row-wise GEMM or, for prefill rows of the measured
+shapes, the Gluon per-channel GEMM (`gluon_mm_fp8_channel_gfx950`) run on the
+quantized rows. The AMD ops README documents these kernels and their shapes.
+
 ## Startup tuning coverage
 
 During `ops.tuning.autotune`, FlashInfer MXFP8, per-tensor FP8, CUTLASS NVFP4,

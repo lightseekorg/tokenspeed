@@ -45,7 +45,6 @@ from tokenspeed_kernel.ops.attention.mla.tokenspeed_mla import (
 )
 from tokenspeed_kernel.ops.metadata import broadcast_block_lengths
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.execution.workspace import workspace_pool
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
     PagedMLABackend,
@@ -81,7 +80,6 @@ from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     TOKENSPEED_MLA_DEFAULT_PAGE_SIZE,
     TOKENSPEED_MLA_SUPPORTED_PAGE_SIZES,
 )
-from tokenspeed.runtime.layers.attention.registry import register_backend
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
@@ -1027,6 +1025,3 @@ class CuteDSLMLABackend(PagedMLABackend):
             out = out.to(self.q_data_type)
 
         return out, lse
-
-
-register_backend("tokenspeed_mla", {AttentionArch.MLA}, CuteDSLMLABackend)

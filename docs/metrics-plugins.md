@@ -179,3 +179,32 @@ These are cooperative contracts for trusted Python plugins. Catching exceptions
 cannot prevent a plugin from blocking inside `emit` or ignoring its `close` timeout.
 Delivery is best-effort unless a particular plugin documents stronger guarantees;
 the runtime does not provide durable queues or exactly-once reporting.
+
+
+## Transfer retirement errors
+
+`tokenspeed:transfer_retirement_errors_total` emits one `inc(1)` per failed
+memory deregistration attempt, or per throttled stalled-retirement diagnostic.
+Labels are `model_name`, `app_key`, `protocol`, `stage` and physical `rank`.
+Every affected rank reports; this is not a count of unique failed requests.
+
+| Stage | Trigger |
+| --- | --- |
+| `memory_release` | Deregistration fails before cache memory release. |
+| `revocation` | Deregistration of a replaced transfer engine fails. |
+| `pd_send` | PD source pages still await transfer retirement. |
+| `pd_receive` | PD destination pages still await cancellation acknowledgments. |
+| `epd_receive` | EPD receive slots still await a matching retirement fence. |
+
+The last three stages report after 30 seconds and at most once per 30 seconds
+per owner. Host ERROR diagnostics remain available with metrics disabled.
+Deregistration failures log `event=ts_transfer_deregistration_failed`, including
+protocol, rank, stage, failed-region count and up to eight native errors with
+sessions. Stalls log `event=ts_transfer_retirement_stalled` with the affected
+rooms. Reporters can treat these as error observations without parsing logs.
+
+These events do not release memory or change cancellation deadlines.
+`ascend_direct` does not support automatic write revocation through deregistration:
+missing acknowledgments generate stall events, not fictitious deregistration
+failures. Explicit memory-release deregistration can still fail and emits
+`memory_release`. Automatic PD revocation currently requires `rdma`.

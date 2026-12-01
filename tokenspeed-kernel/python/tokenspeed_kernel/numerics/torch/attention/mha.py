@@ -113,6 +113,55 @@ def torch_dense_attention(
     return out, lse.transpose(0, 1)
 
 
+def torch_paged_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    seq_lens: list[int],
+    query_lens: list[int],
+    *,
+    scale: float,
+    window_left: int | None,
+    sinks: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Grouped-query attention of packed query rows over paged caches.
+
+    Request ``r`` owns the next ``query_lens[r]`` rows of ``q``, the last
+    positions of its ``seq_lens[r]``-key sequence: its row ``t`` sees the
+    first ``seq_lens[r] - (query_lens[r] - 1 - t)`` keys, and with
+    ``window_left`` only the last ``window_left + 1`` of them. See
+    :func:`torch_dense_attention` for the sinks, empty rows and the LSE.
+
+    Args:
+        q: ``[sum(query_lens), Hq, D]``.
+        k_cache: ``[num_pages, page_size, Hkv, D]``.
+        v_cache: ``[num_pages, page_size, Hkv, Dv]``.
+        page_table: ``[requests, max_pages]`` page ids.
+        seq_lens: Keys of each request, its new rows included.
+        query_lens: Query rows of each request.
+
+    Returns:
+        ``(out [rows, Hq, Dv], lse [rows, Hq])`` in FP32.
+    """
+    outs, lses = [], []
+    start = 0
+    for request, (length, rows) in enumerate(zip(seq_lens, query_lens, strict=True)):
+        out, lse = torch_dense_attention(
+            q[start : start + rows],
+            gather_pages(k_cache, page_table[request], length),
+            gather_pages(v_cache, page_table[request], length),
+            scale=scale,
+            causal_offset=length - rows,
+            window_left=window_left,
+            sinks=sinks,
+        )
+        outs.append(out)
+        lses.append(lse)
+        start += rows
+    return torch.cat(outs), torch.cat(lses)
+
+
 def torch_causal_attention(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
 ) -> torch.Tensor:
