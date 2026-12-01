@@ -26,7 +26,7 @@ without a matching native registration.
 
 ## FlashInfer Prims-TS FP8 D576
 
-The optional `flashinfer_prims` solution consumes native E4M3 queries and KV
+The default `flashinfer_prims` solution consumes native E4M3 queries and KV
 without a BF16 conversion. It supports SM100/SM103, 1–128 local query heads,
 latent dimension 512 with a 64-channel QK-only tail, page size 64, top-k
 512/1024/2048, and decode widths 1–8. Both prefill and decode return BF16;
@@ -34,15 +34,13 @@ optional LSE is FP32 in natural-log units. Empty selections produce zero
 output and negative-infinite LSE. Negative slots inside a visible prefix are
 masked. Omitting lengths inspects the full selected-slot width.
 
-The pinned FlashInfer 0.7.6 provides the Prims-TS sparse MLA wrapper. Select
-`solution="flashinfer_prims"` in the kernel API, or set
-`TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_PREFILL=flashinfer_prims_dsa_prefill`
-and `TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_DECODE=flashinfer_prims_dsa_decode`
-for serving. TRTLLM keeps its higher default priority, and also returns the
-LSE that decode context parallelism merges. The indexer is unchanged.
+The pinned FlashInfer 0.7.6 provides the Prims-TS sparse MLA wrapper. It has
+priority over TRTLLM for supported FP8 prefill and decode, with or without
+KVP. Explicit solution pins and kernel plans are preserved; use
+`solution="flashinfer_trtllm"` to select TRTLLM. The indexer is unchanged.
 
-The upstream plan owns PDL scheduling. This adapter requires PDL enabled and
-rejects an explicit disable request. The caller prepares Q and the selected
+FlashInfer owns internal PDL scheduling; `--disable-pdl` does not alter this
+backend's launches. The caller prepares Q and the selected
 indices. `k_scale` multiplies the logit scale, as in the existing D576 facade;
 native MLA value storage stays at unit scale.
 
@@ -132,8 +130,7 @@ in int32, but past 2048 rows of a 1M-wide table their products do not. The
 runtime also keeps one tile below 2^31 logits elements, because the
 persistent top-k and the portable scorer offset rows in 32-bit arithmetic.
 The mask preserves mandatory
-global windows as `+inf`; do not apply the ordinary decode non-finite cleanup
-after those markings. Gathering bounds every selected offset before reading
+global windows as `+inf`. Gathering bounds every selected offset before reading
 positions or logits, then emits interleaved int32 position/FP32-score-bit views
 that runtime can exchange without repacking. Tie order remains unspecified,
 and gathering drops candidates scoring `-inf`. Attention-core selection and
@@ -293,6 +290,20 @@ rows probes that selection at construction with
 `dsa.select_dsa_prefill_topk_for_rows(index_k_format=, ...)`, which makes a
 platform without a declaring leaf a startup error.
 
+On the SM100 family the DeepGEMM `dsa_prefill_topk` leaf hands a chunk to the
+fused scoring + top-k kernel (`thirdparty/cuda/fused_mqa_topk.py`, vendored
+from vLLM, JIT-built against the installed DeepGEMM headers by the first
+chunk), which selects each row's top-k without materializing the
+`[rows, keys]` scores. It takes the chunks it is built for and measured
+faster on: FP8 queries of 32 heads by 128, top-k 512, 1024 or 2048, at most
+2^20 gathered keys, a longest row of at least 32K keys (64K for top-2048), and
+a last wave of 8-row blocks on at least half the SMs unless the separate path
+needs several scoring launches. It ranks every candidate by score (no forced
+initial or local tokens) and breaks ties at the k-th score in launch order, so
+`batch_invariant` selections and forced selections stay on the separate
+scoring and top-k. The selection is exact up to ties at the k-th score to the
+24 bits of score the kernel ranks.
+
 A `dsa_decode_topk` leaf bounds every query row itself: row `j` of a request
 scored with `q_len_per_req` rows (spec verify, a multi-depth draft's k-row
 window) selects over the first `seq_lens[req] - (q_len_per_req - 1) + j`
@@ -366,13 +377,13 @@ On SM100-SM103 the `cute_dsl` leaf runs a decode step's indexer tail in two
 PDL-chained launches (`thirdparty/cute_dsl/k3_decode/dsa/indexer.py`) after the
 shared query quantization: a persistent tcgen05 scorer and a one-CTA-per-row
 select. It replaces the DeepGEMM leaf's block-table expansion, paged MQA logits,
-non-finite scrub, radix top-k and slot mapping, and ignores the `dsa_plan`.
+radix top-k and slot mapping, and ignores the `dsa_plan`.
 
 - Logits are bit-identical to `deep_gemm.fp8_paged_mqa_logits` on the same FP8
   query and FP32 weights: the same FP8 MMA (K 128 in four K 32 steps, FP32
   accumulator, keys as operand A) and DeepGEMM's FP32 head sum (`x + |x|`, two
   FMA chains over the head pairs, their sum halved, times the key's scale), with
-  NaN and `+inf` stored as `-inf` as the scrub would. They live in a
+  NaN and `+inf` stored as `-inf`. They live in a
   request-compact FP32 scratch no larger than DeepGEMM's `[tokens, block-table
   capacity]` output.
 - Selection is exact over FP32 order keys (`-0` ranks as `+0`): a row's top-k is
@@ -551,9 +562,10 @@ DeepGEMM's FP8 logits kernels take no query scale, so
 `quantize_index_query_weights` quantizes each (token, head) query to E4M3
 with the 1x128 token-group quantizer's arithmetic and folds that scale and
 `softmax_scale` into the head weights in one launch, bit-exact with NVIDIA's
-`quantize_fp8` followed by `combine_topk_weights`. Before the decode top-k,
-`scrub_nonfinite_logits` reads the per-request lengths and derives each
-verify row's causal candidate count itself.
+`quantize_fp8` followed by `combine_topk_weights`. DeepGEMM scores pass directly
+to top-k: ordinary prefill and decode selectors use each row's candidate
+length, including the causal window of each verify row. Batch-invariant
+selection masks the unused columns before its full-row top-k.
 
 FlashMLA sparse prefill (regular BF16 KV) and sparse decode (packed FP8 KV)
 also support `return_lse=True`. Both return natural-log LSE `[tokens, heads]`

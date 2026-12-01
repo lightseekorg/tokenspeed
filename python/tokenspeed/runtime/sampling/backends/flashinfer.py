@@ -67,13 +67,12 @@ from tokenspeed.runtime.sampling.dp_sampling_config import (
     DpSamplingRuntimeConfig,
     slice_dp_vocab_mask,
 )
-from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.tree_verify import (
     accepted_path_rows,
-    packed_accepted_path_rows,
 )
 from tokenspeed.runtime.sampling.utils import (
     coin_eps,
+    gather_packed_token_logprobs,
     gather_token_logprobs,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -679,7 +678,10 @@ class FlashInferSamplingBackend(SamplingBackend):
             self.maybe_broadcast(sampled)
             if self.config.enable_output_logprobs:
                 logits_output.next_token_logprobs = gather_token_logprobs(
-                    logits, sampled, logprob_order=self.config.logprob_order
+                    logits,
+                    sampled,
+                    logprob_order=self.config.logprob_order,
+                    scores=logits_output.logprob_scores,
                 )
             return sampled, lengths
 
@@ -739,7 +741,10 @@ class FlashInferSamplingBackend(SamplingBackend):
 
         if self.config.enable_output_logprobs:
             logits_output.next_token_logprobs = gather_token_logprobs(
-                logits, sampled, logprob_order=self.config.logprob_order
+                logits,
+                sampled,
+                logprob_order=self.config.logprob_order,
+                scores=logits_output.logprob_scores,
             )
 
         return sampled, lengths
@@ -927,6 +932,9 @@ class FlashInferSamplingBackend(SamplingBackend):
                 )
             target_probs = target_probs.reshape(bs, n, -1)
 
+            if self.config.enable_output_logprobs and n > 1:
+                # The verifier writes the prefix and bonus; seed the unscored tail.
+                predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
             # Draft-prob rule when the drafter recorded its distributions (the
             # DP shard gathers its own rows); target-only otherwise.
             use_draft_prob = sampling_info.draft_probs is not None
@@ -1010,7 +1018,10 @@ class FlashInferSamplingBackend(SamplingBackend):
             # predictions to full-batch shape; the non-DP writer requires
             # matching logits/token row counts.
             logprobs_local = gather_token_logprobs(
-                logits, predict, logprob_order=self.config.logprob_order
+                logits,
+                predict,
+                logprob_order=self.config.logprob_order,
+                scores=logits_output.logprob_scores,
             ).view(bs, num_tokens_per_req)
 
         if dp_sampling:
@@ -1044,13 +1055,19 @@ class FlashInferSamplingBackend(SamplingBackend):
 
         if self.config.enable_output_logprobs and not dp_sampling:
             logits_output.next_token_logprobs = gather_token_logprobs(
-                logits, predict, logprob_order=self.config.logprob_order
+                logits,
+                predict,
+                logprob_order=self.config.logprob_order,
+                scores=logits_output.logprob_scores,
             )
 
         return predict, accept_length
 
     def _dspark_probabilities(self, logits, pool_indices):
         """Normalize the target and proposal with the same request filters."""
+        if logits.shape[0] == 0:
+            # FlashInfer softmax cannot launch with an empty grid.
+            return logits.to(torch.float32).contiguous()
         temperatures, top_ks, top_ps, _, _, _ = gather_and_expand_scalars(
             pool_indices,
             temperature=self._temperature_pool,
@@ -1169,11 +1186,13 @@ class FlashInferSamplingBackend(SamplingBackend):
         )
         self.broadcast_verify_outputs()
         if self.config.enable_output_logprobs:
-            path_logits = logits.index_select(
-                0, packed_accepted_path_rows(indices, query_start_loc)
-            )
-            logits_output.next_token_logprobs = gather_token_logprobs(
-                path_logits, predict, logprob_order=self.config.logprob_order
+            logits_output.next_token_logprobs = gather_packed_token_logprobs(
+                logits,
+                predict,
+                indices,
+                query_start_loc,
+                logprob_order=self.config.logprob_order,
+                scores=logits_output.logprob_scores,
             )
         return predict, lengths
 
@@ -1208,11 +1227,12 @@ class FlashInferSamplingBackend(SamplingBackend):
         self.broadcast_verify_outputs()
         if self.config.enable_output_logprobs:
             # predict is packed along the path; score it against the path's own rows.
-            path_logits = logits.index_select(0, accepted_path_rows(path))
+            prediction_rows = accepted_path_rows(path)
             logits_output.next_token_logprobs = gather_token_logprobs(
-                path_logits, predict, logprob_order=self.config.logprob_order
+                logits,
+                predict,
+                logprob_order=self.config.logprob_order,
+                scores=logits_output.logprob_scores,
+                prediction_rows=prediction_rows,
             )
         return predict, accept_length
-
-
-register_backend("flashinfer", FlashInferSamplingBackend)

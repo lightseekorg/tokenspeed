@@ -35,7 +35,6 @@ from tokenspeed_kernel.ops.attention.mla.cuda import (
     get_mla_metadata,
 )
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
     PagedMLABackend,
@@ -58,7 +57,6 @@ from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     FLASH_MLA_PAGE_SIZE as PAGE_SIZE,
 )
-from tokenspeed.runtime.layers.attention.registry import register_backend
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.flashinfer_config import get_flashinfer_workspace_size
 
@@ -925,6 +923,3 @@ class _PrefillIndicesUpdater:
                 self.q_data_type,
                 self.data_type,
             )
-
-
-register_backend("flashmla", {AttentionArch.MLA}, FlashMLABackend)

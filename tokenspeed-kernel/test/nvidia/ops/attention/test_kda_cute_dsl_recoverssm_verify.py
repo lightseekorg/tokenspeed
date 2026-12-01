@@ -33,7 +33,7 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.kda import kda_delta_rule_steps
-from utils import assert_no_cute_compile, is_nvidia
+from utils import assert_no_cute_compile, is_nvidia, kernel_supported
 
 if not is_nvidia():
     pytest.skip("requires an NVIDIA GPU", allow_module_level=True)
@@ -43,12 +43,11 @@ from tokenspeed_kernel.ops.attention.kda import KdaRetainedHistory
 from tokenspeed_kernel.ops.attention.kda.vllm_recoverssm import (
     vllm_triton_kda_recoverssm_verify,
 )
-from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
-if not ArchVersion(10, 0) <= current_platform().arch_version <= ArchVersion(10, 3):
-    pytest.skip("requires SM100 or SM103", allow_module_level=True)
+if not kernel_supported("cute_dsl_kda_recoverssm_verify"):
+    pytest.skip("requires the CuTe DSL KDA recoverssm verify", allow_module_level=True)
 import tokenspeed_kernel.ops.attention.kda.cute_dsl as cute_dsl_module  # noqa: E402
 from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (  # noqa: E402
     recoverssm_verify_supported,

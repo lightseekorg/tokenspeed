@@ -578,8 +578,8 @@ def test_outer_graph_stores_in_forward_checkpoints_like_eager(batch_size, state_
             forward_mode=ForwardMode.EXTEND,
             output_layout=ForwardOutputLayout(bs, bs, 0, 1),
         )
-        replay_bucket = owner._replay_bucket(ctx)
-        assert replay_bucket == bucket
+        replay_bucket, decoder = owner.select_buckets(ctx)
+        assert (replay_bucket, decoder) == (bucket, None)
         assert owner._merged_capture_bs(replay_bucket, ctx) == batch_size
         _scheduler_metadata(backend, rows)
         source = backend.forward_metadata

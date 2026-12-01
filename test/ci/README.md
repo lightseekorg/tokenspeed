@@ -54,17 +54,27 @@ concurrently with unit tests. Matrix entries within
 each stage run in parallel. The workflow treats a stage with no matching tasks
 as satisfied.
 
-On NVIDIA runners, `ut-tokenspeed-kernel-part-i` runs tests outside
-`tokenspeed-kernel/test/ops/` and `tokenspeed-kernel/test/nvidia/thirdparty/`,
-keeping the numerics suite in a separate process. `ut-tokenspeed-kernel-part-ii`
-runs those two directories, keeping the TRT-LLM communication and CUDA suites in
-separate processes. `ut-tokenspeed-kernel-post-submit` runs the slow files that
-`ut-tokenspeed-kernel-part-i` ignores (the non-FP8 GEMM autotune capacity test)
-on pushes to `main` only. Together the three tasks cover the kernel suite once.
-On AMD runners, `ut-tokenspeed-kernel-part-amd-gfx950` runs
-`tokenspeed-kernel/test/amd/gfx950/` and `ut-tokenspeed-kernel-part-amd-ops`
-runs `tokenspeed-kernel/test/ops/`; `ut-tokenspeed-kernel` runs the rest, with
-the numerics, TRT-LLM communication, and CUDA suites in separate processes.
+NVIDIA kernel unit tests are split by path to keep individual jobs around
+30 minutes including setup; compilation caches and hardware affect actual time:
+
+| Task suffix | Coverage |
+| --- | --- |
+| `part-i` | Core tests, NVIDIA third-party tests, and portable DSV4.1 attention |
+| `part-ii` | Remaining portable `test/ops/` tests |
+| `part-iii` | NVIDIA `ops/attention/` and `ops/moe/` |
+| `part-iv` | NVIDIA `ops/test_qsa*.py` and `ops/test_gdn*.py` |
+| `part-v` | Remaining NVIDIA `ops/` tests |
+
+Numerics, TRT-LLM communication, and CUDA suites keep separate processes.
+`ut-tokenspeed-kernel-post-submit` retains the non-FP8 GEMM autotune capacity
+test on pushes to `main` only. The five partitions plus post-submit cover the
+kernel suite once. New files enter the corresponding remainder partition.
+
+On AMD runners, `ut-tokenspeed-kernel-part-amd-monokernel` runs
+`test/amd/gfx950/ops/monokernel/`; `ut-tokenspeed-kernel-part-amd-gfx950` runs
+the rest of `test/amd/gfx950/`. `ut-tokenspeed-kernel-part-amd-ops` runs
+`test/ops/`, and `ut-tokenspeed-kernel` runs the rest, preserving its separate
+numerics, TRT-LLM communication, and CUDA processes.
 
 All runners split the `runtime-1gpu` suite across `ut-runtime-1gpu-part-i` and
 `ut-runtime-1gpu-part-ii`, which balance test files by their registered
@@ -104,6 +114,25 @@ that runner and sits just below the latest of them, with a threshold of 0.95.
 A failure blocks the pull request. The benchmark
 writes per-request records under
 `.ci-artifacts/published/gsm8k-single-request`.
+
+An optional server smoke task covers EAGLE-4 speculative decoding of
+Qwen3.8-27B on one MI355 GPU with the MHA attention backend
+(`test/eagle4_serving/eagle4_check.py`). It serves three modes:
+
+- static chain (top-k 1, 7 steps, 8 draft tokens);
+- static tree (top-k 4, 5 steps, 16 draft tokens);
+- EAGLE-Harness (`--speculative-exec-mode 0`, top-k 4, 12 steps, 16 draft
+  tokens).
+
+EAGLE-Harness needs a cost table measured on the serving hardware. The table
+for the full batch range is too large to keep in the repository. The script
+therefore runs `eagle_harness.measure_run --fast` for batch sizes up to the
+server's `--max-num-seqs` (8) first, which takes about six minutes. The
+measurement retries a batch whose timings stay unstable, so it needs a GPU no
+other job is using.
+
+The task sends 16 chat prompts to each mode, eight at a time, and fails when a
+request fails or a mode's mean acceptance length is below 1.5.
 
 The long-context performance report accepts both current EvalScope metrics
 (`Avg TPOT (ms)`, `Avg Decoded Tok/Iter`) and their older names. Missing or
@@ -268,6 +297,27 @@ The NVIDIA PR workflow routes `b200-<Ngpu>` task labels to
 variable in GitHub Actions (`Settings` -> `Secrets and variables` -> `Actions`
 -> `Variables`) to a non-empty runner family, such as `b200`, to override the
 default without editing task YAML.
+Slurm submissions clear this ARC-only mapping and use the declared task labels,
+including when the NVIDIA workflow routes single-GPU tests to GB200.
+
+To move only B200 1-GPU unit tests to GB200, set the Actions repository
+variable `TOKENSPEED_CI_1GPU_UT_BACKEND` to `gb200`. Set it to `b200`, or
+remove it, to restore B200. New workflow runs read this setting; changing it
+does not move jobs already queued or running. The NVIDIA B200 Tests manual
+workflow also accepts a `ut_1gpu_backend` override for that run.
+
+The GB200 route packs up to four selected unit tests into one four-GPU Slurm
+allocation. Each test runs concurrently in its own container and exclusive
+one-GPU step, with separate CPU/memory shares, scratch space, logs, results,
+and a task timeout. Each container sees one logical `cuda:0`; the four steps
+use different physical GPUs. A final pack with one to three tasks runs without
+waiting for more work. A required failure fails the pack after the other tasks
+finish. Missing results fail the task. The workflow retains changed-path
+selection and waits for both unit-test routes before model tests.
+
+Multi-GPU tests, model tests, and other vendors retain their existing routes.
+Fork pull requests retain the B200 route. The GB200 route uses the existing
+Slurm dispatcher, independently of exclusions for legacy GB200 GitHub runners.
 
 Only `b200v2-*` jobs enable a persistent, node-local package cache. They reuse
 pip downloads from `/raid/cache/pip` and explicitly downloaded release wheels
@@ -523,6 +573,23 @@ Harness, suite, correctness, timing, and local reproduction details are in the
 [kernel benchmark documentation](../../tokenspeed-kernel/benchmarks/README.md).
 
 ## Slurm with Pyxis/Enroot
+
+`NVIDIA Kernel Library Tests` runs parts i and ii in parallel by default,
+each with its own four-GPU allocation. Part i runs the DeepGEMM and MLA checks;
+part ii runs the remaining kernel and distributed runtime tests. Both parts
+use the same resolved commit and share the existing installation recipe, but
+each allocation performs its own setup. Scheduled and manual runs remain
+serialized. Same-repository PRs whose titles contain `sm107` (case-insensitive)
+also run both parts, including draft PRs. Opening, updating, reopening, editing,
+or marking a PR ready for review rechecks the title. PR runs test the event's
+merge commit, with independent concurrency per PR; newer runs supersede that
+PR's previous run, and closing the PR cancels it. Fork PRs remain manual-only
+after review, matching the other Slurm workflows.
+Turn off `split_tests` in the Actions UI to run the original combined suite in
+one allocation, or pass `-f split_tests=false` to `gh workflow run`. Scheduled
+runs and matching PRs use the split mode. Each part uploads its own report artifact.
+Direct dispatch of `ut-tokenspeed-kernel-nvidia-arm.yaml` keeps the combined
+suite unless `TOKENSPEED_KERNEL_TEST_PART` is explicitly set to `i` or `ii`.
 
 `slurm_submit.py` submits an existing task YAML without copying its server,
 evaluation, performance, or threshold configuration into a second format. It
