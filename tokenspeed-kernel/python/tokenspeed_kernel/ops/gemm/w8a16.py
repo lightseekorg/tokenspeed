@@ -106,9 +106,11 @@ def w8a16_fp8_block_mm(
 
     The weight codes and FP32 scales remain canonical and are read every call,
     including after a weight update. The wrapper normalizes the leaf's inputs
-    to contiguous, 16-byte-aligned tensors without retaining copied weights.
-    Fused leaves must not requantize x or
-    materialize a full BF16 weight matrix. A leaf is called positionally as
+    to contiguous tensors with 16-byte-aligned base pointers without retaining
+    copied weights. Per-row alignment is not guaranteed: providers requiring
+    it must constrain the static n/k traits, including the scale-row byte width.
+    Fused leaves must not requantize x or materialize a full BF16 weight matrix.
+    A leaf is called positionally as
     ``leaf(x_contiguous, codes, scales, out)`` and writes ``out`` in place;
     its return value is ignored. It is never called for M == 0. Bias is added
     in place by this wrapper after the leaf, not passed to it. Fused providers

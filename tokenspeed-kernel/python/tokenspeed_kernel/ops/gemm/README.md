@@ -423,14 +423,19 @@ A provider declaring `batch_invariant` must preserve each row's result when
 the batch changes.
 
 The leaf calling convention is positional: `leaf(x_contiguous, codes, scales,
-out)`. All four tensors are contiguous and 16-byte aligned; `out` is a
-preallocated BF16 `[M, N]` tensor that the leaf must write in place. Its return
-value is ignored. The
-wrapper skips the leaf for `M == 0` and returns an empty output. Optional bias
+out)`. All four tensors are contiguous with 16-byte-aligned base pointers;
+`out` is a preallocated BF16 `[M, N]` tensor that the leaf must write in place.
+Its return value is ignored. The wrapper skips the leaf for `M == 0` and
+returns an empty output. Optional bias
 is added in place by the wrapper after the projection and is never passed to
 the leaf; the wrapper returns the same output storage.
 
-The fixed plan includes operand, scale and output pointer alignment. The wrapper
+The `operands_aligned_16`, `scales_aligned_16` and `out_aligned_16` traits
+guarantee base-pointer alignment only. A provider requiring aligned row starts
+must constrain the static `n`/`k` traits so its row byte widths, including
+`4 * ceil(K / 128)` for scales, satisfy that requirement.
+
+The fixed plan includes operand, scale and output base-pointer alignment. The wrapper
 copies unaligned offset views into aligned storage and validates the actual
 pointers before dispatch. Already aligned contiguous inputs pass through without
 a copy; copied codes/scales are never cached across forwards or weight updates.
