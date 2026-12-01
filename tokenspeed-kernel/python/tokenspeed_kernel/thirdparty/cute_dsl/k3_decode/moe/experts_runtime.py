@@ -35,7 +35,7 @@ def tensor(value, align=16):
 
 
 def sm_count(device: torch.device | int) -> int:
-    """SMs of ``device``: the workspace's per-CTA slots and the largest grid."""
+    """SMs of ``device``: CTAs the workspace keeps counters for, the largest grid."""
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
@@ -134,8 +134,8 @@ def compile_group(tp, experts, batch, grid, device, early=False):
     """The pregrouped experts' unit-table kernel: (ids, workspace, batch); ``early``:
     it releases the experts at entry."""
     capacity = 1 << (batch - 1).bit_length()
-    slots = sm_count(device)
-    kernel = ExpertsGroupKernel(tp, capacity, experts, grid, slots, early=early)
+    sms = sm_count(device)
+    kernel = ExpertsGroupKernel(tp, capacity, experts, grid, sms, early=early)
     flat = lambda n, dtype=c.Uint8: fake((n,), (1,), dtype, 16)
     args = (flat(batch * 16, c.Int32), flat(kernel.workspace_bytes), c.Int32(batch))
     with torch.accelerator.device_index(device):
@@ -174,7 +174,7 @@ class PersistentExperts:
         # SMs each batch leaves to the kernels beside it (GB300 sweeps; B5-8: the tail).
         spares = "3-4:12,5-6:32,7:28,9-64:8" if self.tp == 8 else ""
         spares += f",65-{WIDE_ROWS}:8"
-        # One CTA on each other SM: the whole grid must be co-resident.
+        # Cap at the SM count (148 on B200): the whole grid must be co-resident.
         sms = sm_count(self.device)
         self.grid = experts_grid(sms, spare)
         self.grids = {b: experts_grid(sms, n) for b, n in batch_table(spares).items()}
