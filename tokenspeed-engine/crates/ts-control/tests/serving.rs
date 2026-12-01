@@ -4563,9 +4563,9 @@ async fn epd_skips_the_rebuild_when_the_rank_receives_no_shards() {
     let outputs = run_all(&engine.client, vec![epd_request("img-0")]).await;
     assert_eq!(tokens(&outputs[0]), [1000, 1001, 1002]);
     engine.settle().await;
-    for rank in 0..2 {
+    for (rank, state) in engine.ranks.iter().enumerate().take(2) {
         assert!(
-            engine.ranks[rank].epd_admitted.lock().unwrap().is_empty(),
+            state.epd_admitted.lock().unwrap().is_empty(),
             "rank {rank} queued a rebuild for an unsharded receive"
         );
     }
