@@ -28,10 +28,12 @@ if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
 
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+    _dense_mid_m_tiles,
     _dense_num_buffers,
     _wmma_tdm_dense_kernel,
     gluon_wmma_tdm_dense_gfx1250,
     gluon_wmma_tdm_kda_qkvfab_gfx1250,
+    use_gluon_wmma_dense_gfx1250,
 )
 
 
@@ -144,4 +146,45 @@ def test_dense_batch_sizes_reuse_compilation(kda):
     with assert_no_triton_compile(_wmma_tdm_dense_kernel):
         for rows in (1, 4, 8, 16, 32, 64):
             actual = project(rows)
+            torch.testing.assert_close(actual, a[:rows] @ b.T, atol=1e-2, rtol=1e-2)
+
+
+# K3.1 TP8 decode projections (N, K) past the 64-row tile: ragged 16-column
+# tails (6288), the narrow shared gate/up, and the 768-deep shared down.
+@pytest.mark.parametrize("n,k", [(6288, 7168), (3808, 7168), (1536, 7168), (7168, 768)])
+@pytest.mark.parametrize("m", [65, 96, 144, 288, 511])
+def test_dense_mid_m_rows_match_torch(m, n, k):
+    assert use_gluon_wmma_dense_gfx1250(m, k, n)
+    torch.manual_seed(m + n)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    storage = torch.full((m, n + 16), float("nan"), device="cuda", dtype=a.dtype)
+    out = storage[:, :n]
+    gluon_wmma_tdm_dense_gfx1250(a, b, out=out, split_k=None)
+    torch.testing.assert_close(out, a @ b.T, atol=1e-2, rtol=1e-2)
+    assert torch.isnan(storage[:, n:]).all()
+
+
+def test_dense_mid_m_tiles_and_band():
+    # 128-row tiles widen columns only while 150 programs remain.
+    assert _dense_mid_m_tiles(96, 7168, 6288)[:2] == (128, 32)
+    assert _dense_mid_m_tiles(192, 7168, 6288)[:2] == (128, 64)
+    assert _dense_mid_m_tiles(384, 7168, 6288)[:2] == (128, 128)
+    assert _dense_mid_m_tiles(96, 7168, 3808)[:3] == (64, 32, 256)
+    assert _dense_mid_m_tiles(192, 7168, 1536)[:3] == (64, 32, 256)
+    assert _dense_mid_m_tiles(256, 7168, 1536)[:2] == (128, 32)
+    # The large-M kernel owns 512 rows; wide vocab shards stay on rocBLAS.
+    assert not use_gluon_wmma_dense_gfx1250(512, 7168, 6288)
+    assert not use_gluon_wmma_dense_gfx1250(96, 7168, 20480)
+
+
+def test_dense_mid_m_batch_sizes_reuse_compilation():
+    k, n = 7168, 6288
+    torch.manual_seed(1250)
+    a = torch.randn(128, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    gluon_wmma_tdm_dense_gfx1250(a[:65], b, split_k=None)
+    with assert_no_triton_compile(_wmma_tdm_dense_kernel):
+        for rows in (72, 96, 128):
+            actual = gluon_wmma_tdm_dense_gfx1250(a[:rows], b, split_k=None)
             torch.testing.assert_close(actual, a[:rows] @ b.T, atol=1e-2, rtol=1e-2)
