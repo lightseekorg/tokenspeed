@@ -85,6 +85,7 @@ def _register_topk_leaf(
         solution=name,
         format_signatures=_topk_signature(),
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "head_dim": frozenset({HEAD_DIM}),
             "page_size": frozenset({64}),
             "index_k_format": frozenset({index_k_format}),
@@ -140,6 +141,7 @@ def _decode_topk(index_k_cache: torch.Tensor, slot_order: str = "selection", **e
         index_k_cache=index_k_cache,
         slot_order=slot_order,
         **extra,
+        logits_dtype=torch.float32,
     )
 
 
@@ -157,6 +159,7 @@ def _prefill_topk(index_k_cache: torch.Tensor, slot_order: str = "selection", **
         page_size=64,
         slot_order=slot_order,
         **extra,
+        logits_dtype=torch.float32,
     )
 
 
@@ -245,7 +248,10 @@ def test_candidate_lens_cpu_reaches_only_leaves_declaring_the_feature(
                     mode="dsa_prefill_topk",
                     solution=name,
                     format_signatures=_topk_signature(),
-                    traits={"index_k_format": frozenset({"fp8_scaled"})},
+                    traits={
+                        "logits_dtype": frozenset({torch.float32}),
+                        "index_k_format": frozenset({"fp8_scaled"}),
+                    },
                     features=frozenset(features),
                     priority=Priority.PORTABLE,
                 ),
@@ -359,6 +365,7 @@ def _prefill_topk_rows(**rows):
         page_size=64,
         **rows,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
 
 
@@ -559,6 +566,7 @@ def _probe(index_k_format: str, solution: str | None = None) -> str:
         page_size=64,
         batch_invariant=True,
         solution=solution,
+        logits_dtype=torch.float32,
     )
 
 
@@ -770,6 +778,7 @@ def test_planned_index_candidate_pages_reach_only_declaring_leaves(
                     {dsa_pkg.INDEX_CANDIDATE_PAGES_FEATURE} if declares else ()
                 ),
                 priority=Priority.PORTABLE,
+                traits={"logits_dtype": frozenset({torch.float32})},
             ),
             leaf,
         )
@@ -792,26 +801,45 @@ def test_planned_index_candidate_pages_reach_only_declaring_leaves(
             page_size=64, topk=4, softmax_scale=1.0, initial_tokens=0, local_tokens=0
         )
         plan = dsa_pkg.plan_dsa_index_candidates
-        assert plan(*inputs, page_size=64, solution="silent") is None
+        assert (
+            plan(*inputs, page_size=64, solution="silent", logits_dtype=torch.float32)
+            is None
+        )
         assert not compactions
-        pages = plan(*inputs, page_size=64, solution="declaring")
+        pages = plan(
+            *inputs, page_size=64, solution="declaring", logits_dtype=torch.float32
+        )
         assert pages.kernel == "declaring" and compactions == [inputs[3]]
 
         tile = [x[1:] if x.shape[0] == rows else x for x in inputs]
         dsa_pkg.dsa_index_candidates(
-            *tile, solution="declaring", pages=pages.rows(1, rows), **kwargs
+            *tile,
+            solution="declaring",
+            pages=pages.rows(1, rows),
+            **kwargs,
+            logits_dtype=torch.float32,
         )
         [call] = seen["declaring"]
         assert call["pages"].pages.shape == (rows - 1, 4)
-        dsa_pkg.dsa_index_candidates(*inputs, solution="silent", **kwargs)
+        dsa_pkg.dsa_index_candidates(
+            *inputs, solution="silent", **kwargs, logits_dtype=torch.float32
+        )
         assert "pages" not in seen["silent"][0]
         with pytest.raises(ValueError, match="planned for 'declaring'"):
             dsa_pkg.dsa_index_candidates(
-                *inputs, solution="silent", pages=pages, **kwargs
+                *inputs,
+                solution="silent",
+                pages=pages,
+                **kwargs,
+                logits_dtype=torch.float32,
             )
         with pytest.raises(ValueError, match="rows x columns"):
             dsa_pkg.dsa_index_candidates(
-                *inputs, solution="declaring", pages=pages.rows(0, 2), **kwargs
+                *inputs,
+                solution="declaring",
+                pages=pages.rows(0, 2),
+                **kwargs,
+                logits_dtype=torch.float32,
             )
         assert len(compactions) == 1 and len(seen["silent"]) == 1
     finally:
@@ -872,7 +900,10 @@ def row_mirror_leaves(fresh_registry, h100_platform):
                 mode="dsa_prefill_topk",
                 solution=name,
                 format_signatures=_topk_signature(),
-                traits={"index_k_format": frozenset({"bf16"})},
+                traits={
+                    "logits_dtype": frozenset({torch.float32}),
+                    "index_k_format": frozenset({"bf16"}),
+                },
                 features=frozenset(features),
                 # Auto-selection must bypass the preferred unsupported leaf.
                 priority=Priority.REFERENCE if features else Priority.PORTABLE,
@@ -915,6 +946,7 @@ def _run_row_mirror(*, empty=False, **extra):
         .contiguous(),
         slot_order="selection",
         **extra,
+        logits_dtype=torch.float32,
     )
 
 
@@ -999,6 +1031,7 @@ def test_row_mirror_with_gathered_keys_and_candidate_lengths(
         candidate_lens_cpu=lengths,
         slot_order="selection",
         kernel_plan=_row_mirror_plan("mirror") if planned else None,
+        logits_dtype=torch.float32,
     )
     assert row_mirror_leaves[-1][0] is starts
     assert row_mirror_leaves[-1][1] is lengths

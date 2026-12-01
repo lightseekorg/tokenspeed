@@ -364,6 +364,7 @@ class DSABackend(PagedAttentionBackend):
             raise ValueError("DSA query context parallelism does not support KPool")
         self.index_head_dim = spec.index_head_dim
         self.index_n_heads = spec.index_n_heads
+        self.indexer_logits_dtype = spec.indexer_logits_dtype
         # The index-K plane's format (configs/dsa.py INDEX_K_FORMATS): the
         # history gather packs rows in it and hands the indexer that form.
         self.index_k_format = spec.index_k_format
@@ -589,6 +590,7 @@ class DSABackend(PagedAttentionBackend):
                 page_size=self.kernel_page_size,
                 batch_invariant=self.batch_invariant,
                 solution=self.kernel_solution,
+                logits_dtype=self.indexer_logits_dtype,
             )
         except NoKernelFoundError as e:
             raise NoKernelFoundError(
@@ -844,6 +846,7 @@ class DSABackend(PagedAttentionBackend):
                         weights=dense_tensor_format(self.q_data_type),
                     ),
                     {
+                        "logits_dtype": self.indexer_logits_dtype,
                         "index_heads": self.index_n_heads,
                         "head_dim": self.index_head_dim,
                         "page_size": self.kernel_page_size,
@@ -881,7 +884,11 @@ class DSABackend(PagedAttentionBackend):
                 f"storage, index_k_format is {self.index_k_format!r}"
             )
         kernel = select_kernel(
-            "attention", mode, signature, traits=traits, solution=solution
+            "attention",
+            mode,
+            signature,
+            traits=traits,
+            solution=solution,
         )
         return kernel.name, False
 

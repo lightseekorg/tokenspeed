@@ -250,7 +250,7 @@ class KimiK31Indexer(nn.Module):
 
 
 def _scorers_take_quantized_index_queries(
-    indexer: KimiK31Indexer, index_k_format: str = "fp8_scaled"
+    indexer: KimiK31Indexer, index_k_format: str, logits_dtype: torch.dtype
 ) -> bool:
     """Whether both paged top-k scorers (prefill and decode) of an
     ``index_k_format`` plane are registered for this indexer's quantized
@@ -263,6 +263,7 @@ def _scorers_take_quantized_index_queries(
         q=q_format, weights=dense_tensor_format(torch.bfloat16)
     )
     traits = {
+        "logits_dtype": logits_dtype,
         "index_heads": indexer.index_n_heads,
         "head_dim": indexer.index_head_dim,
         "topk": indexer.index_topk,
@@ -270,13 +271,20 @@ def _scorers_take_quantized_index_queries(
     }
     try:
         for mode in ("dsa_prefill_topk", "dsa_decode_topk"):
-            select_kernel("attention", mode, signature, traits=traits)
+            select_kernel(
+                "attention",
+                mode,
+                signature,
+                traits=traits,
+            )
     except NoKernelFoundError:
         return False
     return True
 
 
-def _fused_decode_topk_solution(indexer: KimiK31Indexer) -> str | None:
+def _fused_decode_topk_solution(
+    indexer: KimiK31Indexer, logits_dtype: torch.dtype
+) -> str | None:
     """``"cute_dsl"`` where the fused decode top-k serves this indexer, else None.
 
     It serves BF16 queries, and the E4M3 ones the index-K write quantizes, over
@@ -296,6 +304,7 @@ def _fused_decode_topk_solution(indexer: KimiK31Indexer) -> str | None:
         ),
     )
     traits = {
+        "logits_dtype": logits_dtype,
         "q_len": frozenset(range(1, 9)),
         "index_heads": indexer.index_n_heads,
         "head_dim": indexer.index_head_dim,
@@ -416,6 +425,10 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             output_parallel=output_parallel,
         )
         self.index_topk = config.index_topk
+        self.indexer_logits_dtype = {
+            "float32": torch.float32,
+            "bfloat16": torch.bfloat16,
+        }[global_server_args_dict["indexer_logits_dtype"]]
         # Every K3.1 DSA layer computes its own top-k (index_topk_freq=1).
         self.is_nextn = False
         self.skip_indexer_topk = False
@@ -430,7 +443,9 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         # Quantized index queries where the platform registers the plane's
         # scorers: mxfp4 over an mxfp4 plane (its only scorers), else FP8.
         index_k_format = global_server_args_dict["dsa_index_k_format"] or "fp8_scaled"
-        quantized = _scorers_take_quantized_index_queries(self.indexer, index_k_format)
+        quantized = _scorers_take_quantized_index_queries(
+            self.indexer, index_k_format, self.indexer_logits_dtype
+        )
         self.index_query_mxfp4 = index_k_format == "mxfp4"
         self.index_query_fp8 = quantized and not self.index_query_mxfp4
         if self.index_query_mxfp4 and not quantized:
@@ -439,7 +454,9 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             )
         # The fused decode top-k takes BF16 or unit-scale E4M3 index queries.
         self.decode_topk_solution = (
-            None if quantized else _fused_decode_topk_solution(self.indexer)
+            None
+            if quantized
+            else _fused_decode_topk_solution(self.indexer, self.indexer_logits_dtype)
         )
         # A decode round quantizes its index query in the index-K write's launch.
         self.index_k_write_quantizes_query = self.decode_topk_solution is not None

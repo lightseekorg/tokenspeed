@@ -102,6 +102,7 @@ def _backend(
     backend.kv_cache_dim = KV_DIM
     backend.index_head_dim = INDEX_HEAD_DIM
     backend.index_k_format = index_k_format
+    backend.indexer_logits_dtype = torch.float32
     backend.index_topk = 4
     backend.max_context_len = 64
     # Two heads in the model, one per attention-TP slice: a query of two
@@ -1062,6 +1063,7 @@ def test_the_registry_allocates_the_workspace_once_and_the_draft_shares_it():
         index_head_dim=INDEX_HEAD_DIM,
         index_n_heads=2,
         index_k_format="fp8_scaled",
+        indexer_logits_dtype=torch.float32,
     )
     config = AttnConfig(
         device="cuda",
@@ -1211,6 +1213,7 @@ def _register_rows_leaf(name: str, *, index_k_format: str, takes_rows: bool):
             }
         ),
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "index_k_format": frozenset({index_k_format}),
             "index_k_layout": frozenset({"packed"}),
             "page_size": frozenset({PAGE}),

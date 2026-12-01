@@ -76,6 +76,7 @@ def _config(monkeypatch, device, backend_name, **overrides):
         index_head_dim=128,
         index_n_heads=16,
         index_k_format="bf16",
+        indexer_logits_dtype=torch.float32,
     )
     fields = dict(
         device=device,
@@ -215,6 +216,7 @@ _K31_SPARSE_LEAF = dict(
     index_n_heads=32,
     index_head_dim=128,
     index_k_format="fp8_scaled",
+    indexer_logits_dtype=torch.float32,
     slot_order="selection",
     spec_num_tokens=8,
     kernel_solution=None,
@@ -240,7 +242,7 @@ def _sparse_leaf_backend(monkeypatch, **fields):
         setattr(backend, name, value)
     calls = []
 
-    def select(family, mode, signature, *, traits, solution):
+    def select(family, mode, signature, *, traits, solution, features=None):
         assert family == "attention"
         calls.append((mode, signature, traits, solution))
         if mode == "dsa_decode" and traits["q_len"] > 1:
@@ -348,6 +350,7 @@ def test_dsa_sparse_leaf_log_follows_fp8_kv_and_dcp(
             weights=dense_tensor_format(torch.bfloat16),
         )
         assert traits == {
+            "logits_dtype": torch.float32,
             "index_heads": 32,
             "head_dim": 128,
             "page_size": 64,
@@ -589,6 +592,7 @@ def test_dsa_sparse_leaf_probes_match_the_facade_selections(monkeypatch, kv_dtyp
                 initial_tokens=0,
                 local_tokens=0,
                 max_logits_bytes=None,
+                logits_dtype=torch.float32,
             )
     probes = [
         (mode, signature, traits, solution)
