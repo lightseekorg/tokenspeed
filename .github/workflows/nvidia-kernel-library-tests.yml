@@ -11,26 +11,54 @@ on:
         description: Branch, tag, or commit to test
         default: main
         type: string
+      split_tests:
+        description: Run parts i and ii in parallel
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
-# Serialize single-node runs to preserve capacity for development.
+# Serialize workflow runs; a split run uses two four-GPU allocations.
 concurrency:
   group: nvidia-gpu-library-tests
   cancel-in-progress: false
 
 jobs:
-  native-libraries:
+  resolve-ref:
     if: github.repository == 'lightseekorg/tokenspeed'
     runs-on:
       group: Four-GPU Slurm Dispatchers
       labels: slurm-dispatch-4gpu
-    timeout-minutes: 150
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || 'main' }}
+          persist-credentials: false
+      - id: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  native-libraries:
+    needs: resolve-ref
+    if: github.repository == 'lightseekorg/tokenspeed'
+    name: ${{ matrix.part == 'all' && 'native-libraries' || format('native-libraries / part-{0}', matrix.part) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON((github.event_name != 'workflow_dispatch' || inputs.split_tests) && '["i","ii"]' || '["all"]') }}
+    runs-on:
+      group: Four-GPU Slurm Dispatchers
+      labels: slurm-dispatch-4gpu
+    timeout-minutes: 150
+    env:
+      TOKENSPEED_KERNEL_TEST_PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-ref.outputs.commit }}
           persist-credentials: false
 
       - name: Run native library unit tests
@@ -56,6 +84,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: nvidia-kernel-library-tests
+          name: ${{ matrix.part == 'all' && 'nvidia-kernel-library-tests' || format('nvidia-kernel-library-tests-{0}', matrix.part) }}
           path: ${{ runner.temp }}/native-library-report
           if-no-files-found: ignore

@@ -1205,14 +1205,17 @@ def log_gpu_memory_summary(
     kv_pool=None,
     draft_kv_pool=None,
     device: str = "cuda",
+    *,
+    host_backed_parameter_ids: set[int],
 ) -> None:
     """Log a per-rank accelerator memory breakdown after cache allocation.
 
     Weight groups are summed from the model's parameters and buffers (deduped
-    by storage pointer). A draft model (speculative decoding) is summed
-    separately into its own row. KV cache, graph allocations, and non-torch
-    allocations are derived from the selected device's allocator and driver
-    views. Best-effort: never raises into startup.
+    by storage pointer). host_backed_parameter_ids identifies parameters
+    backed by host memory, including CUDA views into mapped host-NUMA tables.
+    The draft model is summed separately. KV cache, graph allocations, and
+    non-torch allocations are derived from the selected device's allocator
+    and driver views. Best-effort: never raises into startup.
     """
     try:
         GB = 1024**3
@@ -1227,14 +1230,24 @@ def log_gpu_memory_summary(
         }
         seen: set[int] = set()
 
+        vmm_bytes = 0
+
         def _accumulate(name, tensor, sink):
+            nonlocal vmm_bytes
             if tensor is None or tensor.device.type != device_type:
+                return
+            if id(tensor) in host_backed_parameter_ids:
                 return
             ptr = tensor.data_ptr()
             if ptr in seen:
                 return
             seen.add(ptr)
-            sink[_classify_param(name)] += tensor.numel() * tensor.element_size()
+            physical_bytes = getattr(tensor, "engram_vmm_bytes", None)
+            if physical_bytes is None:
+                sink[_classify_param(name)] += tensor.numel() * tensor.element_size()
+            else:
+                sink[_classify_param(name)] += physical_bytes
+                vmm_bytes += physical_bytes
 
         for n, p in model.named_parameters():
             _accumulate(n, p, groups)
@@ -1268,10 +1281,10 @@ def log_gpu_memory_summary(
         # Allocated beyond the classified target+draft weights and the KV pool is
         # activations + captured-graph private pools; non-torch is
         # context/NCCL/DeepEP.
-        activations_and_graphs = max(
-            0.0, allocated - weights_total - draft_gb - kv_cache_gb
-        )
-        non_torch = max(0.0, device_used - reserved)
+        vmm_gb = vmm_bytes / GB
+        torch_weights = weights_total + draft_gb - vmm_gb
+        activations_and_graphs = max(0.0, allocated - torch_weights - kv_cache_gb)
+        non_torch = max(0.0, device_used - reserved - vmm_gb)
 
         rows = [
             ("Attention weights", groups["attention_weights"] / GB),
