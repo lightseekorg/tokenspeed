@@ -646,7 +646,8 @@ def test_published_embedding_alias_keeps_credit_after_request_retirement():
     item = _item(2)
     assert publisher.reserve(1, [2])
     publisher.publish([([item], [(0, None, 0, 0, 2)])], admissions=[1])
-    alias = item.encoded
+    # detach owns the same allocation through an independent tensor object.
+    alias = item.encoded.detach()
     item.encoded = None
     publisher.retire(1)
     assert not publisher.reserve(2, [2])

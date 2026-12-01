@@ -103,8 +103,9 @@ partial reservations, record the attempt's overload outcome and leave text
 ingress available. Reserve bytes for the entire request, then let individual
 items use and return transfer slots as they land. This supports more items
 than receive slots. Keep the full request charge through publication and request release. Reclaim
-it on a subsequent reservation once all published tensor references, copy-out
-and model-read fences have retired, including on cancellation. Returning its receive slot or receiving
+it on a subsequent reservation once the published storage and both copy-out
+and model-read fences have retired, including on cancellation. A detached
+tensor may still hold the same storage after the original tensor is gone. Returning its receive slot or receiving
 a PD manifest does not release that charge.
 [Receive pool geometry](../../python/tokenspeed/runtime/epd/recv_pool.py) · [Publication, shard rebuild and slot release](../../python/tokenspeed/runtime/epd/prefill_receive.py)
 

@@ -52,6 +52,7 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from tokenspeed.runtime.epd.recv_pool import (
     is_epd_receive_node,
@@ -202,7 +203,8 @@ class ShardGroup:
 @dataclass
 class EmbeddingReservation:
     size: int
-    tensors: list[weakref.ReferenceType]
+    # A detached tensor can retain the allocation after the published tensor dies.
+    storages: list[StorageWeakRef]
 
 
 class EmbeddingPublisher:
@@ -253,7 +255,7 @@ class EmbeddingPublisher:
             remaining = []
             for charge, fences in self._retired:
                 if all(fence.query() for fence in fences) and all(
-                    ref() is None for ref in charge.tensors
+                    storage.expired() for storage in charge.storages
                 ):
                     self._charged_bytes -= charge.size
                 else:
@@ -272,7 +274,7 @@ class EmbeddingPublisher:
         """Return credit for a replica veto before the first write is advertised."""
         with self._lock:
             charge = self._reserved.pop(admission)
-            assert not charge.tensors
+            assert not charge.storages
             self._charged_bytes -= charge.size
 
     def retire(
@@ -284,7 +286,7 @@ class EmbeddingPublisher:
             if charge is None:
                 return
             fences = []
-            if charge.tensors and self._device.type in ("cuda", "npu"):
+            if charge.storages and self._device.type in ("cuda", "npu"):
                 copied = torch.get_device_module(self._device.type).Event()
                 copied.record()
                 if read_fence is None:
@@ -333,9 +335,13 @@ class EmbeddingPublisher:
                     else None
                 )
                 if charge is not None:
-                    charge.tensors.append(weakref.ref(item.encoded))
+                    charge.storages.append(
+                        StorageWeakRef(item.encoded.untyped_storage())
+                    )
                     if item.encoded_deepstack is not None:
-                        charge.tensors.append(weakref.ref(item.encoded_deepstack))
+                        charge.storages.append(
+                            StorageWeakRef(item.encoded_deepstack.untyped_storage())
+                        )
                 if slot is not None:
                     slots.append(slot)
         if slots:
