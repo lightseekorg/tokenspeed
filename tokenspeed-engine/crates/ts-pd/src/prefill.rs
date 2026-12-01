@@ -563,6 +563,10 @@ impl Default for IncastConfig {
 }
 
 impl IncastConfig {
+    fn is_enabled(&self) -> bool {
+        self.pace_gbytes_per_sec > 0.0
+    }
+
     fn parse_values(
         pace_gbytes_per_sec_raw: Option<&str>,
         min_stagger_us_raw: Option<&str>,
@@ -1681,7 +1685,32 @@ impl Shared {
         Ok(TransferOutcome::Done)
     }
 
-    fn run_worker(&self, queue: &TransferQueue<QueuedChunk>) {
+    fn run_worker(&self, queue: &mpsc::Receiver<QueuedChunk>) {
+        while let Ok(queued) = queue.recv() {
+            let QueuedChunk { chunk, .. } = queued;
+            let room = chunk.room();
+            if !self.state().ended(room) {
+                tracing::debug!(room, "PD transfer worker received chunk");
+                match self.transfer(chunk) {
+                    Ok(TransferOutcome::Done) => {
+                        tracing::debug!(room, "PD transfer worker finished chunk");
+                    }
+                    Ok(TransferOutcome::Deferred { .. }) => {
+                        debug_assert!(false, "unpaced worker should never defer a chunk");
+                    }
+                    Err(reason) => {
+                        if !self.state().ended(room) {
+                            tracing::error!(room, reason, "CachePD transfer failed");
+                            self.abort_room(room, &format!("CachePD transfer failed: {reason}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_paced_worker(&self, queue: &TransferQueue<QueuedChunk>) {
+        let _exit = WorkerExitGuard(queue);
         while let Some(queued) = queue.recv() {
             let QueuedChunk { chunk, retirement } = queued;
             let room = chunk.room();
@@ -1709,6 +1738,16 @@ impl Shared {
                 }
             }
         }
+    }
+}
+
+/// Ensures a paced worker's queue rejects further pushes and drops any queued
+/// items if the worker exits or panics, matching `mpsc::Receiver` drop behavior.
+struct WorkerExitGuard<'a, T>(&'a TransferQueue<T>);
+
+impl<T> Drop for WorkerExitGuard<'_, T> {
+    fn drop(&mut self) {
+        self.0.mark_worker_stopped();
     }
 }
 
@@ -1747,10 +1786,11 @@ struct TransferQueueState<T> {
     delayed: BinaryHeap<DelayedItem<T>>,
     next_seq: u64,
     closed: bool,
+    worker_stopped: bool,
 }
 
 /// Per-worker transfer queue with a non-blocking min-heap delay queue for
-/// incast-paced full transfers.
+/// opt-in incast-paced full transfers.
 ///
 /// When a transfer defers until its stagger deadline, the worker keeps serving
 /// ready items immediately instead of sleeping; once a delayed item's deadline
@@ -1768,6 +1808,7 @@ impl<T> TransferQueue<T> {
                 delayed: BinaryHeap::new(),
                 next_seq: 0,
                 closed: false,
+                worker_stopped: false,
             }),
             wake: Condvar::new(),
         }
@@ -1775,7 +1816,7 @@ impl<T> TransferQueue<T> {
 
     fn push(&self, item: T) -> Result<(), T> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed {
+        if state.closed || state.worker_stopped {
             return Err(item);
         }
         state.ready.push_back(item);
@@ -1840,6 +1881,21 @@ impl<T> TransferQueue<T> {
         self.wake.notify_all();
     }
 
+    /// Called on worker exit or panic unwind so future `push` calls fail fast
+    /// and any remaining queued items retire outside the queue lock.
+    fn mark_worker_stopped(&self) {
+        let drained = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.worker_stopped = true;
+            let mut drained = Vec::with_capacity(state.ready.len() + state.delayed.len());
+            drained.extend(state.ready.drain(..));
+            drained.extend(state.delayed.drain().map(|entry| entry.item));
+            self.wake.notify_all();
+            drained
+        };
+        drop(drained);
+    }
+
     #[cfg(test)]
     fn delayed_len(&self) -> usize {
         self.state
@@ -1880,14 +1936,38 @@ impl<T> TransferQueue<T> {
     }
 }
 
-/// Owns the transfer workers' queues and closes them once the last
-/// `PrefillOutbox` clone drops.
-struct WorkerQueues(Vec<Arc<TransferQueue<QueuedChunk>>>);
+/// Owns the transfer workers' queues.
+///
+/// When pacing is disabled (the default), workers stay on plain `mpsc` channels
+/// with zero behavioral change. When opt-in incast pacing is enabled, workers
+/// use non-blocking `TransferQueue`s closed when the last `PrefillOutbox` drops.
+enum WorkerQueues {
+    Unpaced(Vec<mpsc::Sender<QueuedChunk>>),
+    Paced(Vec<Arc<TransferQueue<QueuedChunk>>>),
+}
+
+impl WorkerQueues {
+    fn len(&self) -> usize {
+        match self {
+            Self::Unpaced(queues) => queues.len(),
+            Self::Paced(queues) => queues.len(),
+        }
+    }
+
+    fn push(&self, shard: usize, queued: QueuedChunk) -> Result<(), QueuedChunk> {
+        match self {
+            Self::Unpaced(queues) => queues[shard].send(queued).map_err(|error| error.0),
+            Self::Paced(queues) => queues[shard].push(queued),
+        }
+    }
+}
 
 impl Drop for WorkerQueues {
     fn drop(&mut self) {
-        for queue in &self.0 {
-            queue.close();
+        if let Self::Paced(queues) = self {
+            for queue in queues {
+                queue.close();
+            }
         }
     }
 }
@@ -2212,10 +2292,10 @@ impl PrefillOutbox {
                     room,
                 },
             };
-            ((ports % self.queues.0.len() as u64) as usize, queued)
+            ((ports % self.queues.len() as u64) as usize, queued)
         };
         let final_transfer = queued.chunk.final_transfer();
-        if self.queues.0[shard].push(queued).is_err() {
+        if self.queues.push(shard, queued).is_err() {
             self.shared
                 .abort_room(room, "the PD transfer workers stopped");
         } else if let Some((window, pages)) = final_transfer {
@@ -2394,11 +2474,17 @@ impl PrefillPeer {
             .as_ref()
             .map(Layerwise::interval_fields)
             .unwrap_or_default();
-        let queues: Vec<Arc<TransferQueue<QueuedChunk>>> = (0..config.transfer_workers.max(1))
-            .map(|_| Arc::new(TransferQueue::new()))
-            .collect();
-        let transfer_queues: Vec<Weak<TransferQueue<QueuedChunk>>> =
-            queues.iter().map(Arc::downgrade).collect();
+        let worker_count = config.transfer_workers.max(1);
+        let paced_queues: Option<Vec<Arc<TransferQueue<QueuedChunk>>>> =
+            incast.is_enabled().then(|| {
+                (0..worker_count)
+                    .map(|_| Arc::new(TransferQueue::new()))
+                    .collect()
+            });
+        let transfer_queues: Vec<Weak<TransferQueue<QueuedChunk>>> = paced_queues
+            .as_ref()
+            .map(|queues| queues.iter().map(Arc::downgrade).collect())
+            .unwrap_or_default();
         let shared = Arc::new(Shared {
             transport,
             layout: config.layout,
@@ -2441,14 +2527,30 @@ impl PrefillPeer {
                     }
                 })?;
         }
-        let worker_queues = Arc::new(WorkerQueues(queues));
-        for (index, queue) in worker_queues.0.iter().enumerate() {
-            let queue = queue.clone();
-            let shared = shared.clone();
-            thread::Builder::new()
-                .name(format!("ts-pd-transfer-{index}"))
-                .spawn(move || shared.run_worker(&queue))?;
-        }
+        let worker_queues = if let Some(queues) = paced_queues {
+            let worker_queues = Arc::new(WorkerQueues::Paced(queues));
+            if let WorkerQueues::Paced(queues) = worker_queues.as_ref() {
+                for (index, queue) in queues.iter().enumerate() {
+                    let queue = queue.clone();
+                    let shared = shared.clone();
+                    thread::Builder::new()
+                        .name(format!("ts-pd-transfer-{index}"))
+                        .spawn(move || shared.run_paced_worker(&queue))?;
+                }
+            }
+            worker_queues
+        } else {
+            let mut senders = Vec::with_capacity(worker_count);
+            for index in 0..worker_count {
+                let (sender, receiver) = mpsc::channel();
+                let shared = shared.clone();
+                thread::Builder::new()
+                    .name(format!("ts-pd-transfer-{index}"))
+                    .spawn(move || shared.run_worker(&receiver))?;
+                senders.push(sender);
+            }
+            Arc::new(WorkerQueues::Unpaced(senders))
+        };
 
         let mut payload = config.bootstrap_payload.clone();
         payload["rank_port"] = port.into();
@@ -3464,21 +3566,21 @@ mod tests {
     fn transfer_queue_does_not_head_of_line_block_ready_work() {
         let queue = Arc::new(TransferQueue::new());
         let now = Instant::now();
-        // Room 1 is deferred for 120ms; Room 2 arrives ready immediately.
-        queue.delay(now + Duration::from_millis(120), 1u64);
+        // Room 1 is deferred for 300ms; Room 2 arrives ready immediately.
+        queue.delay(now + Duration::from_millis(300), 1u64);
         queue.push(2u64).unwrap();
 
         let started = Instant::now();
         assert_eq!(queue.recv(), Some(2));
         assert!(
-            started.elapsed() < Duration::from_millis(60),
+            started.elapsed() < Duration::from_millis(200),
             "ready item must not wait behind a delayed item"
         );
 
         queue.close();
         assert_eq!(queue.recv(), Some(1));
         assert!(
-            started.elapsed() >= Duration::from_millis(100),
+            started.elapsed() >= Duration::from_millis(250),
             "delayed item should still wait until its deadline"
         );
         assert_eq!(queue.recv(), None);
@@ -3504,7 +3606,7 @@ mod tests {
         let later_flag = Arc::new(AtomicBool::new(false));
         let ready_flag = Arc::new(AtomicBool::new(false));
 
-        // Room 10 is already due; Room 20 is due in 30ms; Room 30 is due in 300ms (cancelled);
+        // Room 10 is already due; Room 20 is due in 250ms; Room 30 is due in 5s (cancelled);
         // Room 40 is freshly ready.
         queue.delay(
             now.checked_sub(Duration::from_millis(5)).unwrap_or(now),
@@ -3514,14 +3616,14 @@ mod tests {
             },
         );
         queue.delay(
-            now + Duration::from_millis(30),
+            now + Duration::from_millis(250),
             DropFlag {
                 room: 20,
                 dropped: later_flag.clone(),
             },
         );
         queue.delay(
-            now + Duration::from_millis(300),
+            now + Duration::from_secs(5),
             DropFlag {
                 room: 30,
                 dropped: cancelled_flag.clone(),
@@ -3534,7 +3636,7 @@ mod tests {
             })
             .unwrap();
 
-        // Cancelling Room 30 drops its retirement handle immediately without waiting 300ms.
+        // Cancelling Room 30 drops its retirement handle immediately without waiting 5s.
         queue.cancel_where(|item| item.room == 30);
         assert!(cancelled_flag.load(Ordering::SeqCst));
 
@@ -3544,13 +3646,13 @@ mod tests {
         drop(first);
         assert!(due_flag.load(Ordering::SeqCst));
 
-        // Ready Room 40 runs immediately without waiting for Room 20's 30ms deadline.
+        // Ready Room 40 runs immediately without waiting for Room 20's 250ms deadline.
         let second = queue.recv().unwrap();
         assert_eq!(second.room, 40);
         drop(second);
         assert!(ready_flag.load(Ordering::SeqCst));
 
-        // Room 20 runs once its 30ms deadline arrives, then closed queue exits cleanly.
+        // Room 20 runs once its 250ms deadline arrives, then closed queue exits cleanly.
         queue.close();
         let third = queue.recv().unwrap();
         assert_eq!(third.room, 20);
@@ -3562,6 +3664,40 @@ mod tests {
                 room: 50,
                 dropped: Arc::new(AtomicBool::new(false)),
             })
+            .is_err());
+    }
+
+    #[test]
+    fn transfer_queue_marks_stopped_on_worker_panic_and_rejects_pushes() {
+        #[derive(Debug)]
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let queue = Arc::new(TransferQueue::new());
+        let ready_dropped = Arc::new(AtomicBool::new(false));
+        let delayed_dropped = Arc::new(AtomicBool::new(false));
+        queue.push(DropFlag(ready_dropped.clone())).unwrap();
+        queue.delay(
+            Instant::now() + Duration::from_secs(5),
+            DropFlag(delayed_dropped.clone()),
+        );
+
+        let worker_queue = queue.clone();
+        let handle = thread::spawn(move || {
+            let _exit = WorkerExitGuard(&worker_queue);
+            panic!("simulated transfer worker panic");
+        });
+        assert!(handle.join().is_err());
+
+        // Unwind guard drains queued items and makes future pushes fail fast like `mpsc`.
+        assert!(ready_dropped.load(Ordering::SeqCst));
+        assert!(delayed_dropped.load(Ordering::SeqCst));
+        assert!(queue
+            .push(DropFlag(Arc::new(AtomicBool::new(false))))
             .is_err());
     }
 }

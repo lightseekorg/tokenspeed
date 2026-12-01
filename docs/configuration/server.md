@@ -1173,17 +1173,19 @@ at once can trigger multi-second QP retry timeouts. Prefill ranks expose an
 opt-in, bandwidth-aware full-KV stagger to spread concurrent senders in time.
 
 Pacing is **disabled by default** (`TOKENSPEED_PD_INCAST_PACE_GBYTES_PER_SEC=0`
-or unset), so lossless InfiniBand, tuned lossless RoCE, and supernode
-interconnects incur zero default overhead. When enabled (`> 0`), pacing applies
-only to full-KV transfers (`transfer_full`) whose planned route has multiple
-concurrent Prefill senders writing to a Decode rank (`sender_count > 1` across
-attention TP and pipeline stages). Single-sender routes (replicated-KV models
-such as MLA with `shard_count == 1`, equal-TP, and fan-out layouts), tiny
-transfers (`< 256 KiB` and `< 256` spans), and layerwise transfers incur zero
-stagger. Deadlines are anchored to when each room is enqueued by the forward
-thread (`enqueued_at + stagger`) and handled via a non-blocking per-worker
-delay heap (`TransferQueue`), so waiting rooms do not head-of-line block ready
-rooms on the same worker and are evicted immediately on cancellation or failure.
+or unset), keeping the original `mpsc` transfer worker channels completely
+unchanged so lossless InfiniBand, tuned lossless RoCE, and supernode
+interconnects incur zero default overhead. When enabled (`> 0`), transfer
+workers switch to per-worker non-blocking delay queues (`TransferQueue`), and
+pacing applies only to full-KV transfers (`transfer_full`) whose planned route
+has multiple concurrent Prefill senders writing to a Decode rank
+(`sender_count > 1` across attention TP and pipeline stages). Single-sender
+routes (replicated-KV models such as MLA with `shard_count == 1`, equal-TP, and
+fan-out layouts), tiny transfers (`< 256 KiB` and `< 256` spans), and layerwise
+transfers incur zero stagger. Deadlines are anchored to when each room is
+enqueued by the forward thread (`enqueued_at + stagger`) so waiting rooms do
+not head-of-line block ready rooms on the same worker and are evicted
+immediately on cancellation or failure.
 For multi-destination rooms (such as non-divisible TP ratios like
 `TP8 -> TP3`), destinations are ordered by their per-destination stagger from
 `enqueued_at` for best-effort slot separation. At startup, rank 0
