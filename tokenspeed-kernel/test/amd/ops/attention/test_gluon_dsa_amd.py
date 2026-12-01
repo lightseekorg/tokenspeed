@@ -212,6 +212,15 @@ _GLM52_TOPK_DECODE_CASES = (
         seed=106,
         reverse_pages=True,
     ),
+    # Seven draft tokens verify as eight rows per request.
+    _TopKDecodeCase(
+        "decode_q8_boundary_1024",
+        seq_lens=(1024, 1030, 1031, 2048, 4096),
+        index_heads=4,
+        topk=1024,
+        q_len_per_req=8,
+        seed=107,
+    ),
 )
 
 
@@ -284,6 +293,16 @@ _GLM52_DSA_CASES = (
         visible_lens=(512, 513, 514, 1024, 1025, 1026),
         topk_lens=(128, 256, 512, 300, 511, 64),
         seed=302,
+    ),
+    _DSACase(
+        "decode_dense_q8_512",
+        mode="decode",
+        kv_layout="dense",
+        topk=512,
+        q_len_per_req=8,
+        visible_lens=tuple(range(505, 513)) + tuple(range(1019, 1027)),
+        topk_lens=(1, 64, 128, 256, 300, 448, 511, 512) * 2,
+        seed=307,
     ),
     _DSACase(
         "decode_sparse_long_1024",

@@ -87,6 +87,8 @@ _DECODE_CASES = (
     _DecodeCase(4, 64, torch.float8_e4m3fn, torch.float32),
     _DecodeCase(5, 32, torch.bfloat16, torch.float32),
     _DecodeCase(6, 64, torch.float8_e4m3fn, torch.bfloat16),
+    _DecodeCase(7, 32, torch.bfloat16, torch.bfloat16),
+    _DecodeCase(8, 64, torch.float8_e4m3fn, torch.float32),
 )
 
 
