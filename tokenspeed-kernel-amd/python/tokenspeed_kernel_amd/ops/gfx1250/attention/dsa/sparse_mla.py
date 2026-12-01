@@ -25,7 +25,7 @@ from __future__ import annotations
 from functools import cache
 
 import torch
-from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.indexing import (
     _check_packed_fp8_inputs,
     gluon_dsa_decode_topk_fp8_gfx1250,
@@ -641,7 +641,7 @@ def _dsa_wave32_radix_topk_kernel(
     row_ends,
     out,
     lens_out,
-    logits_stride: gl.constexpr,
+    logits_stride: tl.int64,
     out_stride: gl.constexpr,
     block_table_cols: gl.constexpr,
     page_size: gl.constexpr,
