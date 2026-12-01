@@ -51,8 +51,34 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from numbers import Integral
 
 import torch
+
+
+def _forward_dimensions(
+    total_tokens: int, input_lengths: Sequence[int], size: int, rank: int
+) -> tuple[int, tuple[int, ...], int, int]:
+    """Normalize scheduler integer scalars before computing either layout."""
+
+    def integer(value: int) -> int:
+        if type(value) is int:
+            return value
+        if isinstance(value, bool) or not isinstance(value, Integral):
+            raise TypeError("query shard dimensions and input lengths must be integers")
+        return int(value)
+
+    total_tokens, size, rank = map(integer, (total_tokens, size, rank))
+    lengths = tuple(map(integer, input_lengths))
+    if size < 1 or not 0 <= rank < size:
+        raise ValueError(f"query shard rank {rank} is outside a group of {size}")
+    if min(lengths, default=1) <= 0:
+        raise ValueError("query shard input lengths must be positive")
+    if sum(lengths) != total_tokens:
+        raise ValueError(
+            f"query shard: input lengths sum to {sum(lengths)}, not {total_tokens} rows"
+        )
+    return total_tokens, lengths, size, rank
 
 
 def scatter_count(num_tokens: int, size: int) -> list[int]:
@@ -158,6 +184,8 @@ class QueryShardPlan:
             for sampled, rows in zip(self.sampled_rows_per_rank, self.row_counts)
         ):
             raise ValueError("sampled rows cannot exceed the rows owned by a rank")
+        if not self.local_rows_per_request and self.total_rows:
+            raise ValueError("a nonempty query span requires per-request row counts")
         if sum(self.local_rows_per_request) != self.local_rows:
             raise ValueError(
                 "query shard local_rows_per_request must sum to this rank's rows"
@@ -183,15 +211,9 @@ class QueryShardPlan:
         Returns:
             The immutable layout; device indices are staged by InputBuffers.
         """
-        if size < 1 or not 0 <= rank < size:
-            raise ValueError(f"query shard rank {rank} is outside a group of {size}")
-        lengths = tuple(int(length) for length in input_lengths)
-        if any(length <= 0 for length in lengths):
-            raise ValueError("query shard input lengths must be positive")
-        if sum(lengths) != total_tokens:
-            raise ValueError(
-                f"query shard: input lengths sum to {sum(lengths)}, not {total_tokens} rows"
-            )
+        _, lengths, size, rank = _forward_dimensions(
+            total_tokens, input_lengths, size, rank
+        )
         counts = [0] * size
         sampled = [0] * size
         local_counts = []
@@ -366,16 +388,10 @@ class QueryShardInputs:
         out: torch.Tensor | None = None,
     ) -> QueryShardInputs:
         """Build counts and permutations together. Device views borrow out until its next write."""
-        if min(input_lengths, default=1) <= 0:
-            raise ValueError("query shard input lengths must be positive")
+        total_tokens, input_lengths, size, rank = _forward_dimensions(
+            total_tokens, input_lengths, size, rank
+        )
         lengths = torch.tensor(input_lengths, dtype=torch.int64)
-        if int(lengths.sum()) != total_tokens:
-            raise ValueError(
-                f"query shard: input lengths sum to {int(lengths.sum())}, not "
-                f"{total_tokens} rows"
-            )
-        if size < 1 or not 0 <= rank < size:
-            raise ValueError(f"query shard rank {rank} is outside a group of {size}")
         bs = lengths.shape[0]
         segments = 2 * size
         seg_lens = _segment_lengths(lengths, segments)  # [bs, 2N]
@@ -462,9 +478,13 @@ class QueryShardInputs:
         if out is None:
             staged = staged.to(device, non_blocking=True)
         else:
-            if out.device.type != device.type or (
-                device.index is not None and out.device.index != device.index
-            ):
+            if device.type == "cpu":
+                device = torch.device("cpu")
+            elif device.index is None and device.type in ("cuda", "npu"):
+                device = torch.device(
+                    device.type, torch.get_device_module(device).current_device()
+                )
+            if out.device != device:
                 raise ValueError("query shard output is on the wrong device")
             if (
                 out.dtype != torch.int64

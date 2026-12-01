@@ -303,5 +303,71 @@ def test_staging_reuses_storage_for_different_zigzag_layouts():
             assert torch.equal(view, getattr(expected, name))
 
 
+@pytest.mark.parametrize("factory", [QueryShardPlan, QueryShardInputs])
+@pytest.mark.parametrize("field", ["total_tokens", "input_lengths", "size", "rank"])
+@pytest.mark.parametrize("invalid", [1.9, True, 1.0, torch.tensor(1)])
+def test_forward_factories_require_integer_dimensions(factory, field, invalid):
+    kwargs = {"total_tokens": 1, "input_lengths": [1], "size": 2, "rank": 1}
+    kwargs[field] = [invalid] if field == "input_lengths" else invalid
+    if factory is QueryShardInputs:
+        kwargs["device"] = "cpu"
+    with pytest.raises(TypeError, match="must be integers"):
+        factory.from_forward(**kwargs)
+
+
+@pytest.mark.parametrize("factory", [QueryShardPlan, QueryShardInputs])
+def test_forward_factories_accept_integer_scalars(factory):
+    import numpy as np
+
+    kwargs = {
+        "total_tokens": np.int32(1),
+        "input_lengths": [np.int64(1)],
+        "size": np.int64(2),
+        "rank": np.int32(0),
+    }
+    if factory is QueryShardInputs:
+        kwargs["device"] = "cpu"
+    result = factory.from_forward(**kwargs)
+    assert result.row_counts == (1, 0)
+
+
+def test_nonempty_span_requires_a_request_even_on_an_empty_rank():
+    with pytest.raises(ValueError, match="per-request row counts"):
+        QueryShardPlan(2, 1, (7, 0), (), (0, 0))
+    assert QueryShardPlan(2, 1, (0, 0), (), (0, 0)).total_rows == 0
+    assert QueryShardPlan(2, 1, (0, 0), (0,), (0, 0)).total_rows == 0
+
+
+def test_indexed_cpu_output_uses_the_same_device_as_its_allocation():
+    out = torch.empty(6, dtype=torch.int64, device="cpu:0")
+    args = {
+        "total_tokens": 1,
+        "input_lengths": [1],
+        "size": 1,
+        "rank": 0,
+        "device": "cpu:0",
+    }
+    shard = QueryShardInputs.from_forward(**args, out=out)
+    assert shard.local_row_ids.data_ptr() == out.data_ptr()
+    with pytest.raises(ValueError, match="wrong device"):
+        QueryShardInputs.from_forward(**args, out=torch.empty_like(out, device="meta"))
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
+def test_unindexed_cuda_rejects_an_output_on_another_device():
+    with torch.cuda.device(0):
+        out = torch.empty(6, dtype=torch.int64, device="cuda:1")
+        for device in ("cuda", "cuda:0"):
+            with pytest.raises(ValueError, match="wrong device"):
+                QueryShardInputs.from_forward(
+                    total_tokens=1,
+                    input_lengths=[1],
+                    size=1,
+                    rank=0,
+                    device=device,
+                    out=out,
+                )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
