@@ -1042,6 +1042,8 @@ class ServerArgs:
     disaggregation_mode: str = "null"
     # Prefill role only; None resolves to "early" there (resolve_disaggregation).
     disaggregation_decode_allocation_policy: str | None = None
+    # None keeps waiting for a remote-write fence after cancellation.
+    disaggregation_retirement_timeout: float | None = None
     disaggregation_bootstrap_port: int = 8998
     disaggregation_transfer_backend: str = "mooncake"
     disaggregation_ib_device: str | None = None
@@ -1806,20 +1808,9 @@ class ServerArgs:
         )
 
         if self.moe_weight_sharing_size is not None:
-            allowed_load_formats = (
-                ("auto", "safetensors", "dummy")
-                if self.device == "npu"
-                else ("auto", "safetensors")
-            )
-            if self.load_format not in allowed_load_formats:
+            if self.load_format not in ("auto", "safetensors", "dummy"):
                 raise ValueError(
-                    "Peer expert weights require auto, safetensors, or dummy loading on NPU"
-                    if self.device == "npu"
-                    else "Peer expert weights require auto or safetensors checkpoint loading"
-                )
-            if self.enable_memory_saver and self.device != "npu":
-                raise ValueError(
-                    "Peer expert weights memory saver is currently supported on NPU only"
+                    "Peer expert weights require auto, safetensors, or dummy checkpoint loading"
                 )
             if self.device == "npu":
                 if self.disaggregation_mode not in ("prefill", "decode", "null"):
@@ -2851,6 +2842,16 @@ class ServerArgs:
             )
 
     def resolve_disaggregation(self):
+        timeout = self.disaggregation_retirement_timeout
+        if timeout is not None:
+            if not 0 < timeout < float("inf"):
+                raise ValueError(
+                    "--disaggregation-retirement-timeout must be finite and positive"
+                )
+            if self.disaggregation_mode != "decode":
+                raise ValueError(
+                    "--disaggregation-retirement-timeout requires --disaggregation-mode decode"
+                )
         # Pipeline parallelism is a prefill-node-only capability: the chunk
         # pipeline needs the P role's structural guarantees (no decode token
         # feedback, no overlap schedule).
@@ -6479,6 +6480,14 @@ class ServerArgs:
             default="null",
             choices=["null", "prefill", "decode", "encode"],
             help='Used for PD/EPD disaggregation. "prefill" for prefill-only server, "decode" for decode-only server, and "encode" for a vision-tower-only server that ships image embeddings to a prefill server. If not specified, it is not disaggregated',
+        )
+        parser.add_argument(
+            "--disaggregation-retirement-timeout",
+            type=float,
+            default=ServerArgs.disaggregation_retirement_timeout,
+            help="Decode only: seconds to wait for a failed receive's remote-write "
+            "fence before failing the engine. Does not release unfenced KV pages. "
+            "Requires an external restart supervisor. Omitted: keep waiting.",
         )
         parser.add_argument(
             "--disaggregation-decode-allocation-policy",

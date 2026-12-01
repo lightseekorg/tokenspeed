@@ -2299,12 +2299,17 @@ def prepare_k3_all_reduce_buffers(
     states: dict[tuple[int, ...], "K3IrisState"],
     pull_exchange_max_bytes: int = 0,
     word_max_rows: int = 0,
+    topk_merge_max_rows: int = 0,
+    topk_merge_rider_bytes: int = 0,
 ) -> bool:
     """Prepare and retain each node-local group's Iris buffers before capture.
 
     ``pull_exchange_max_bytes`` sizes the attention group's pull exchange for
-    the KVP decode's gathers and records exchange, and ``word_max_rows`` its
-    word MAX for the greedy argmax and DSpark walk (zero omits either)."""
+    the KVP decode's gathers and records exchange, ``word_max_rows`` its
+    word MAX for the greedy argmax and DSpark walk, and
+    ``topk_merge_max_rows`` its gather-merge of the KVP decode's owned top-k,
+    with ``topk_merge_rider_bytes`` of query riding each row (zero omits
+    any)."""
     if not current_platform().is_cdna4:
         return False
 
@@ -2339,6 +2344,8 @@ def prepare_k3_all_reduce_buffers(
         moe_tail_max_rows,
         pull_exchange_max_bytes=0,
         word_max_rows=0,
+        topk_merge_max_rows=0,
+        topk_merge_rider_bytes=0,
     ):
         if not backend.can_prepare_all_reduce_buffers(group, torch.bfloat16):
             return False
@@ -2347,39 +2354,41 @@ def prepare_k3_all_reduce_buffers(
         )
         state = states.get(group)
         if state is not None:
-            if (
+            all_reduce_too_small = (
                 state.all_reduce.staged_max_numel < staged_max_numel
                 or state.all_reduce.producer_direct_max_numel
                 < producer_direct_max_numel
-                or state.enable_lamport != enable_lamport
-                or (
-                    pull_exchange_max_bytes
-                    and (
-                        state.pull_exchange is None
-                        or state.pull_exchange.max_bytes < pull_exchange_max_bytes
-                    )
-                )
-                or (
-                    attnres_max_rows
-                    and (
-                        state.attnres is None
-                        or state.attnres.max_rows < attnres_max_rows
-                        or state.attnres.max_numel < attnres_max_numel
-                    )
-                )
-                or (
-                    moe_tail_max_rows
-                    and (
-                        state.sharded is None
-                        or state.sharded.output.shape[0] < moe_tail_max_rows
-                    )
-                )
-                or (
-                    word_max_rows
-                    and (
-                        state.word_max is None
-                        or state.word_max.max_rows < word_max_rows
-                    )
+            )
+            pull_exchange_too_small = pull_exchange_max_bytes > 0 and (
+                state.pull_exchange is None
+                or state.pull_exchange.max_bytes < pull_exchange_max_bytes
+            )
+            attnres_too_small = attnres_max_rows > 0 and (
+                state.attnres is None
+                or state.attnres.max_rows < attnres_max_rows
+                or state.attnres.max_numel < attnres_max_numel
+            )
+            moe_tail_too_small = moe_tail_max_rows > 0 and (
+                state.sharded is None
+                or state.sharded.output.shape[0] < moe_tail_max_rows
+            )
+            word_max_too_small = word_max_rows > 0 and (
+                state.word_max is None or state.word_max.max_rows < word_max_rows
+            )
+            topk_merge_too_small = topk_merge_max_rows > 0 and (
+                state.topk_merge is None
+                or state.topk_merge.max_rows < topk_merge_max_rows
+                or state.topk_merge.rider_bytes < topk_merge_rider_bytes
+            )
+            if any(
+                (
+                    all_reduce_too_small,
+                    state.enable_lamport != enable_lamport,
+                    pull_exchange_too_small,
+                    attnres_too_small,
+                    moe_tail_too_small,
+                    word_max_too_small,
+                    topk_merge_too_small,
                 )
             ):
                 raise RuntimeError("Cannot grow a prepared K3 Iris state")
@@ -2398,12 +2407,16 @@ def prepare_k3_all_reduce_buffers(
             all_reduce=backend.iris.state(group, torch.bfloat16),
             pull_exchange_max_bytes=pull_exchange_max_bytes,
             word_max_rows=word_max_rows,
+            topk_merge_max_rows=topk_merge_max_rows,
+            topk_merge_rider_bytes=topk_merge_rider_bytes,
         )
         backend.iris.install(group, state.all_reduce)
         if state.pull_exchange is not None:
             backend.iris.install_pull_exchange(group, state.pull_exchange)
         if state.word_max is not None:
             backend.iris.install_word_max(group, state.word_max)
+        if state.topk_merge is not None:
+            backend.iris.install_topk_merge(group, state.topk_merge)
         states[group] = state
         return True
 
@@ -2461,6 +2474,8 @@ def prepare_k3_all_reduce_buffers(
                 if iris_lamport_word_max_supported(mapping.attn.tp_size)
                 else 0
             ),
+            topk_merge_max_rows=topk_merge_max_rows,
+            topk_merge_rider_bytes=topk_merge_rider_bytes,
         )
     if mapping.moe.tp_ep_size > 1 and not groups_are_equal:
         prepared = (
@@ -5726,6 +5741,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
             if self.config.routed_expert_hidden_size is not None
             else self.config.hidden_size
         )
+        topk_merge_rows, topk_merge_rider_bytes = self._kvp_decode_topk_merge()
         prepared = prepare_k3_all_reduce_buffers(
             mapping=self.mapping,
             hidden_size=self.config.hidden_size,
@@ -5738,6 +5754,8 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 if self.mapping.lm_head.tp_group == self.mapping.attn.tp_group
                 else 0
             ),
+            topk_merge_max_rows=topk_merge_rows,
+            topk_merge_rider_bytes=topk_merge_rider_bytes,
         )
         attn_state = self.model.iris_states.get(self.mapping.attn.tp_group)
         moe_state = self.model.iris_states.get(self.mapping.moe.tp_ep_group)
@@ -5891,6 +5909,28 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 )
             ),
             default=0,
+        )
+
+    def _kvp_decode_topk_merge(self) -> tuple[int, int]:
+        """Decode rows, and query bytes riding each, that the gather-merge of
+        any attention layer's owned top-k holds, where the KVP group is the
+        attention TP group whose K3 state holds it; zeros where no layer
+        takes it."""
+        from tokenspeed.runtime.models.kimi_k31 import KimiK31SparseMLAAttention
+
+        attn = self.mapping.attn
+        if attn.kvp_size == 1 or attn.kvp_group != attn.tp_group:
+            return 0, 0
+        max_rows = max(_decode_graph_rows(), default=0)
+        capacities = [
+            layer.self_attn.kvp_decode_topk_merge_capacity(max_rows)
+            for layer in self.model.layers
+            # PPMissingLayer slots, owned by another pipeline stage, have none.
+            if isinstance(getattr(layer, "self_attn", None), KimiK31SparseMLAAttention)
+        ]
+        return (
+            max((rows for rows, _ in capacities), default=0),
+            max((rider for _, rider in capacities), default=0),
         )
 
     def _prepare_decode_chain(self) -> bool:

@@ -48,6 +48,7 @@ __all__ = [
     "bf16_moe_routes",
     "bf16_moe_routes_warmup",
     "gather_moe_routes",
+    "moe_finalize_add_shared",
     "COMBINE_ORDERS",
     "ExpertDispatch",
     "dispatch_topk_ids",
@@ -1144,6 +1145,7 @@ from tokenspeed_kernel.ops.moe.flashinfer import (  # noqa: E402
 )
 from tokenspeed_kernel.ops.moe.routed_norm import (  # noqa: E402
     gather_moe_routes,
+    moe_finalize_add_shared,
     routed_input_scale_rmsnorm_sum,
     routed_input_scale_rmsnorm_sum_gathered,
     routed_sum_reduces_mailbox,
