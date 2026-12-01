@@ -108,6 +108,7 @@ def _rank(rank, rendezvous):
 
         ctx.global_num_tokens = [300, 6, 0, 64]
         ctx.input_num_tokens = ctx.global_num_tokens[rank]
+        graph._narrowing = DecoderRows(ctx.input_num_tokens if mode.is_decode() else 0)
         assert graph.select_buckets(ctx) == (None, 16)
         del graph._decoders[16]
         assert graph.select_buckets(ctx) == (None, 64)
