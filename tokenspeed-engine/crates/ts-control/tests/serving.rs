@@ -328,6 +328,8 @@ struct FakeDevice {
     metrics_dir: Option<PathBuf>,
     /// Every data-plane admission must already have a fresh identity.
     last_admission: u64,
+    /// Requests registered with the data plane, including those later released.
+    admitted: Arc<Mutex<Vec<String>>>,
     /// This rank; PD names it as a sender of a request's KV.
     rank: usize,
     /// Tokens generated per request so far.
@@ -497,6 +499,7 @@ struct WireRoom {
 /// both engines' devices did their part, as every rank of the replica sees
 /// it.
 struct FakePeer {
+    health_failure: Option<Arc<AtomicBool>>,
     role: Role,
     rank: usize,
     wire: Arc<Mutex<Wire>>,
@@ -507,6 +510,17 @@ struct FakePeer {
 }
 
 impl TransferPeer for FakePeer {
+    fn check_health(&self) -> Result<(), PdError> {
+        if self
+            .health_failure
+            .as_ref()
+            .is_some_and(|failed| failed.load(Ordering::SeqCst))
+        {
+            return Err(PdError::Peer("PD intake failure".to_owned()));
+        }
+        Ok(())
+    }
+
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError> {
         if self.tracked.iter().any(|(id, ..)| id == rid) {
             return Err(PdError::Peer(format!(
@@ -685,6 +699,7 @@ impl TransferPeer for FakePeer {
 /// requests land after three polls, one more on each later rank. Each
 /// landed item takes one slot of eight.
 struct FakeReceiver {
+    health_failure: Option<Arc<AtomicBool>>,
     rank: usize,
     staged: Vec<(String, Vec<EmbeddingItem>, usize)>,
     free: Vec<usize>,
@@ -692,6 +707,17 @@ struct FakeReceiver {
 }
 
 impl EmbeddingReceiver for FakeReceiver {
+    fn check_health(&self) -> Result<(), PdError> {
+        if self
+            .health_failure
+            .as_ref()
+            .is_some_and(|failed| failed.load(Ordering::SeqCst))
+        {
+            return Err(PdError::Peer("EPD intake failure".to_owned()));
+        }
+        Ok(())
+    }
+
     fn stage(&mut self, rid: &str, items: &[EmbeddingItem]) {
         assert!(!items.is_empty());
         self.staged.push((rid.to_owned(), items.to_vec(), 0));
@@ -769,6 +795,7 @@ impl DataPlane for FakeDevice {
             assert!(request.state.admission > self.last_admission);
             assert_eq!(request.spec.admission_id, request.state.admission);
             self.last_admission = request.state.admission;
+            self.admitted.lock().unwrap().push(request.rid.clone());
             self.generated.insert(request.rid.clone(), 0);
             if let Some(bootstrap) = &request.bootstrap {
                 self.rooms.insert(request.rid.clone(), bootstrap.room);
@@ -1983,6 +2010,7 @@ fn run_rank<F: Frontend>(
     );
     let transfer = pd.map(|pd| {
         Box::new(FakePeer {
+            health_failure: None,
             role: pd.role,
             rank,
             wire: pd.wire,
@@ -2025,6 +2053,7 @@ fn run_rank<F: Frontend>(
                         as Box<dyn EmbeddingReceiver + Send>;
                 }
                 Box::new(FakeReceiver {
+                    health_failure: None,
                     rank,
                     staged: Vec::new(),
                     free: (0..8).collect(),
@@ -10456,3 +10485,6 @@ fn with_a_pool_weight_loads_and_forward_reloads_are_refused_as_they_arrive() {
 
 #[path = "serving/test_epd_retirement.rs"]
 mod test_epd_retirement;
+
+#[path = "serving/test_checked_intake.rs"]
+mod test_checked_intake;

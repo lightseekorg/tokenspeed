@@ -1471,9 +1471,13 @@ exit guards: an unexpected return, panic unwind or task cancellation publishes
 a sticky failure. A disconnected business channel is fatal too. The host
 installs a native notifier (replaying a failure during construction), so these
 threads notify the launcher without waiting for Python, a transfer timeout or
-a scheduling round. The generation and encode loops check health before
-intake and before the next collective; PD registration and polling also refuse
-work after failure, even with no tracked rooms. The guard does not recover
+a scheduling round. The generation and encode loops each own one checked
+receive function: it checks health before intake and again before returning
+requests to the round, including on ranks without a frontend. An explicit
+`Result` propagates either failure without entering relay or admission; a
+destructor cannot propagate that error. PD registration and polling also
+refuse work after failure, even with no tracked rooms. The task exit guard
+does not recover
 rooms or release possibly-written pages. Owners mark intentional receive
 shutdown before stopping their business thread, so orderly teardown and late
 peer messages do not report failure. A per-connection task, which owns no

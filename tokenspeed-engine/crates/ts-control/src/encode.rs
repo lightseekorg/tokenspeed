@@ -249,12 +249,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
     /// Serve until `stop` is set on the group's first rank.
     pub fn run(&mut self, stop: &AtomicBool) -> Result<(), EncodeError> {
         loop {
-            self.sender.check_health()?;
-            let received = match self.intake.as_mut() {
-                Some(intake) => intake.receive(self.wait),
-                None => Vec::new(),
-            };
-            self.sender.check_health()?;
+            let received = self.receive_checked()?;
             let round = self.exchange(stop.load(Ordering::Relaxed), received)?;
             if round.stop {
                 return Ok(());
@@ -273,6 +268,18 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                 BUSY_WAIT
             };
         }
+    }
+
+    /// Return intake only if the sender stayed healthy across the receive.
+    /// Check even ranks without intake, before they enter the collective.
+    fn receive_checked(&mut self) -> Result<Vec<Vec<Bytes>>, EncodeError> {
+        self.sender.check_health()?;
+        let received = match self.intake.as_mut() {
+            Some(intake) => intake.receive(self.wait),
+            None => Vec::new(),
+        };
+        self.sender.check_health()?;
+        Ok(received)
     }
 
     fn record_snapshot(&mut self) {
@@ -873,10 +880,8 @@ mod tests {
                     for round in 0..rounds {
                         // The first rank asks to stop in the last round.
                         stop.store(round + 1 == rounds, Ordering::Relaxed);
-                        let received = match rank.encode.intake.as_mut() {
-                            Some(intake) => intake.receive(Duration::ZERO),
-                            None => Vec::new(),
-                        };
+                        rank.encode.wait = Duration::ZERO;
+                        let received = rank.encode.receive_checked().unwrap();
                         let round = rank
                             .encode
                             .exchange(stop.load(Ordering::Relaxed), received)
@@ -898,14 +903,14 @@ mod tests {
     #[test]
     fn control_failure_during_intake_rejects_the_queued_request_before_admission() {
         struct FailingIntake {
-            requests: Option<Vec<Vec<Bytes>>>,
+            requests: Arc<Mutex<VecDeque<Vec<Vec<Bytes>>>>>,
             sends: Arc<Mutex<Sends>>,
             stop: Arc<AtomicBool>,
         }
         impl Intake for FailingIntake {
             fn receive(&mut self, _wait: Duration) -> Vec<Vec<Bytes>> {
                 self.sends.lock().unwrap().control_failed = true;
-                match self.requests.take() {
+                match self.requests.lock().unwrap().pop_front() {
                     Some(requests) => requests,
                     None => {
                         // Keep a broken implementation from spinning forever.
@@ -920,8 +925,13 @@ mod tests {
             let rank = &mut ranks[0];
             rank.sends.lock().unwrap().control_failed = already_failed;
             let stop = Arc::new(AtomicBool::new(false));
+            let requests = Arc::new(Mutex::new(VecDeque::from([vec![request(
+                "after-failure",
+                42,
+                vec![vec![(0, 4)]],
+            )]])));
             rank.encode.intake = Some(Box::new(FailingIntake {
-                requests: Some(vec![request("after-failure", 42, vec![vec![(0, 4)]])]),
+                requests: requests.clone(),
                 sends: rank.sends.clone(),
                 stop: stop.clone(),
             }));
@@ -929,11 +939,30 @@ mod tests {
                 rank.encode.run(&stop),
                 Err(EncodeError::Transfer(_))
             ));
+            // An existing failure must leave intake untouched; a failure
+            // during receive consumes the message but must not admit it.
+            assert_eq!(requests.lock().unwrap().len(), usize::from(already_failed));
             assert!(rank.log.lock().unwrap().admitted.is_empty());
             assert!(rank.log.lock().unwrap().batches.is_empty());
             assert!(rank.sends.lock().unwrap().begun.is_empty());
             assert!(rank.encode.requests.is_empty());
         }
+    }
+
+    #[test]
+    fn control_failure_without_intake_still_ends_the_encode_loop() {
+        let mut ranks = ranks(1, &[0], Vec::new());
+        let rank = &mut ranks[0];
+        rank.encode.intake = None;
+        assert!(rank.encode.receive_checked().unwrap().is_empty());
+        rank.sends.lock().unwrap().control_failed = true;
+        // A stop request bounds a broken implementation without masking the
+        // transfer error that must take precedence over collective exchange.
+        assert!(matches!(
+            rank.encode.run(&AtomicBool::new(true)),
+            Err(EncodeError::Transfer(_))
+        ));
+        assert!(rank.log.lock().unwrap().admitted.is_empty());
     }
 
     #[test]

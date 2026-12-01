@@ -1012,31 +1012,17 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(())
     }
 
-    /// One round, with this rank's stop request. Returns whether the ranks
-    /// agreed to stop after it.
-    pub fn round(&mut self, stop_requested: bool) -> Result<bool, LoopError> {
-        self.round_with(stop_requested, Vec::new())
-    }
-
-    /// A round whose replica-first member also receives `submitted`, the
-    /// engine's own requests, ahead of the frontend's.
-    fn round_with(
+    /// Return intake only if PD and EPD stayed healthy across the receive.
+    /// Check every rank, including those without a frontend, before relay.
+    fn receive_checked(
         &mut self,
-        stop_requested: bool,
         submitted: Vec<EngineRequest>,
-    ) -> Result<bool, LoopError> {
+    ) -> Result<Vec<EngineRequest>, LoopError> {
         self.check_transfer_health()?;
         // Hand off to a waiting peer servicer even in rounds with no device,
         // transfer, collective, or frontend wait. With no waiter this costs
         // one atomic read.
         ArcMutexGuard::bump(&mut self.scheduler);
-        // A profile keeps the spans of a round that did something: a loop
-        // waiting on a transfer spins through empty rounds.
-        let held_spans = profile::hold();
-        let round_span = profile::span("EventLoop::round");
-        let mut outputs: Vec<StreamedOutput> = Vec::new();
-        let mut released: Vec<String> = Vec::new();
-
         let received = if self.owns_frontend() {
             let wait = (submitted.is_empty() && self.idle() && self.dp_idle).then_some(IDLE_WAIT);
             let _span = profile::span("Frontend::receive");
@@ -1051,6 +1037,30 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             Vec::new()
         };
         self.check_transfer_health()?;
+        Ok(received)
+    }
+
+    /// One round, with this rank's stop request. Returns whether the ranks
+    /// agreed to stop after it.
+    pub fn round(&mut self, stop_requested: bool) -> Result<bool, LoopError> {
+        self.round_with(stop_requested, Vec::new())
+    }
+
+    /// A round whose replica-first member also receives `submitted`, the
+    /// engine's own requests, ahead of the frontend's.
+    fn round_with(
+        &mut self,
+        stop_requested: bool,
+        submitted: Vec<EngineRequest>,
+    ) -> Result<bool, LoopError> {
+        // A profile keeps the spans of a round that did something: a loop
+        // waiting on a transfer spins through empty rounds.
+        let held_spans = profile::hold();
+        let round_span = profile::span("EventLoop::round");
+        let mut outputs: Vec<StreamedOutput> = Vec::new();
+        let mut released: Vec<String> = Vec::new();
+
+        let received = self.receive_checked(submitted)?;
         // Nothing reaches a rank whose frontend is gone: it stops as on a
         // stop request, so every rank stops after this round.
         let stop_requested = stop_requested || self.frontend.closed();
