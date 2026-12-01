@@ -30,7 +30,9 @@ core's (``_dsa_dense_mfma_kv_kernel``) for a few query rows:
 
 - one launch for the attention: each CTA quantizes its 16 heads' query to
   MXFP8 in registers (the Triton kernel's in-kernel quantization), so no
-  separate query kernel runs ahead of it;
+  separate query kernel runs ahead of it -- or reads the packed MXFP8 query
+  the MLA prologue already quantized (``quantize_store_mla_latent_mxfp4``
+  with ``query_mxfp8``), so the key splits do not each quantize it again;
 - the selected 400-byte rows of the next 64-key tile are copied
   asynchronously into a second LDS stage while the current tile computes;
 - the top-k range is split across CTAs so a batch of a few rows fills the
@@ -73,6 +75,9 @@ _ROW_BYTES = _CODE_BYTES + _GROUPS + 2 * _ROPE_DIM
 _BLOCK_H = 16
 _TILE_K = 64
 _MAX_SPLITS = 64
+# A packed MXFP8 decode query row: 512 E4M3 codes, 16 UE8M0 exponents, then
+# the 64 BF16 RoPE channels (``mla_mxfp8_query_bytes``).
+_Q_PACKED_BYTES = _KV_LORA_RANK + _GROUPS + 2 * _ROPE_DIM
 
 
 @gluon.jit
@@ -160,7 +165,8 @@ def _issue_tile(
     )
 )
 def _mxfp4_sparse_decode_kernel(
-    q,  # bf16 [tokens, heads, 576]
+    q,  # bf16 [tokens, heads, 576], or uint8 packed MXFP8 rows (Q_PACKED)
+    q_bf16,  # bf16 view of q (its RoPE channels)
     kv,  # uint8 rows
     kv_rope,  # bf16 view of the same bytes
     topk_indices,
@@ -169,6 +175,8 @@ def _mxfp4_sparse_decode_kernel(
     partial_lse,
     stride_q_t: tl.int64,
     stride_q_h: tl.int64,
+    stride_qr_t: tl.int64,
+    stride_qr_h: tl.int64,
     stride_o_t: tl.int64,
     stride_o_h: tl.int64,
     stride_o_s: tl.int64,
@@ -187,6 +195,7 @@ def _mxfp4_sparse_decode_kernel(
     TILE_K: gl.constexpr,
     SPLIT_KV: gl.constexpr,
     STORE_LSE: gl.constexpr,
+    Q_PACKED: gl.constexpr,
 ):
     D_V: gl.constexpr = 512
     D_ROPE: gl.constexpr = 64
@@ -320,24 +329,38 @@ def _mxfp4_sparse_decode_kernel(
     q_row = gl.arange(0, BLOCK_H * GROUPS, layout=gl.SliceLayout(1, blk_q))
     offs_e_q = gl.arange(0, 32, layout=gl.SliceLayout(0, blk_q))
     offs_h_q = hg_offset + q_row // GROUPS
-    q_offs = (
-        q_base
-        + offs_h_q[:, None].to(tl.int64) * stride_q_h
-        + ((q_row % GROUPS)[:, None] * 32 + offs_e_q[None, :]).to(tl.int64)
-    )
-    q_groups = gl.amd.cdna4.buffer_load(
-        ptr=q,
-        offsets=q_offs.to(tl.int32),
-        mask=(offs_h_q < num_heads)[:, None],
-        other=0.0,
-    ).to(gl.float32)
-    amax = gl.max(gl.abs(q_groups), axis=1)
-    scaled_max = gl.div_rn(gl.maximum(amax, 448.0 * 1.1754943508222875e-38), 448.0)
-    bits = scaled_max.to(gl.int32, bitcast=True)
-    q_exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
-    q_exponent = gl.minimum(q_exponent, 254)
-    q_group_scale = (q_exponent << 23).to(gl.float32, bitcast=True)
-    q_codes = gl.div_rn(q_groups, q_group_scale[:, None]).to(gl.float8e4nv)
+    q_head_base = q_base + offs_h_q.to(tl.int64) * stride_q_h
+    q_offs = q_head_base[:, None] + (
+        (q_row % GROUPS)[:, None] * 32 + offs_e_q[None, :]
+    ).to(tl.int64)
+    if Q_PACKED:
+        # Quantized by the prologue to these codes and exponents already.
+        q_codes = gl.amd.cdna4.buffer_load(
+            ptr=q,
+            offsets=q_offs.to(tl.int32),
+            mask=(offs_h_q < num_heads)[:, None],
+            other=0,
+        ).to(gl.float8e4nv, bitcast=True)
+        q_exponent = gl.amd.cdna4.buffer_load(
+            ptr=q,
+            offsets=(q_head_base + D_V + (q_row % GROUPS)).to(tl.int32),
+            mask=offs_h_q < num_heads,
+            other=127,
+        ).to(gl.int32)
+    else:
+        q_groups = gl.amd.cdna4.buffer_load(
+            ptr=q,
+            offsets=q_offs.to(tl.int32),
+            mask=(offs_h_q < num_heads)[:, None],
+            other=0.0,
+        ).to(gl.float32)
+        amax = gl.max(gl.abs(q_groups), axis=1)
+        scaled_max = gl.div_rn(gl.maximum(amax, 448.0 * 1.1754943508222875e-38), 448.0)
+        bits = scaled_max.to(gl.int32, bitcast=True)
+        q_exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+        q_exponent = gl.minimum(q_exponent, 254)
+        q_group_scale = (q_exponent << 23).to(gl.float32, bitcast=True)
+        q_codes = gl.div_rn(q_groups, q_group_scale[:, None]).to(gl.float8e4nv)
     q_lat = gl.convert_layout(gl.reshape(q_codes, [BLOCK_H, D_V]), dot_q_a)
     q_exp = gl.convert_layout(
         gl.reshape(q_exponent.to(gl.uint8), [BLOCK_H, GROUPS]), q_scale_layout
@@ -345,12 +368,15 @@ def _mxfp4_sparse_decode_kernel(
 
     offs_h_qr = hg_offset + gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, blk_qrope))
     offs_r_qr = gl.arange(0, D_ROPE, layout=gl.SliceLayout(0, blk_qrope))
+    # BF16 channels: after the latent (576-channel query) or after the codes
+    # and exponents (packed rows).
+    Q_ROPE_START: gl.constexpr = (D_V + GROUPS) // 2 if Q_PACKED else D_V
     q_rope = gl.amd.cdna4.buffer_load(
-        ptr=q,
+        ptr=q_bf16,
         offsets=(
-            q_base
-            + offs_h_qr[:, None].to(tl.int64) * stride_q_h
-            + (D_V + offs_r_qr[None, :]).to(tl.int64)
+            token_idx.to(tl.int64) * stride_qr_t
+            + offs_h_qr[:, None].to(tl.int64) * stride_qr_h
+            + (Q_ROPE_START + offs_r_qr[None, :]).to(tl.int64)
         ).to(tl.int32),
         mask=(offs_h_qr < num_heads)[:, None],
         other=0.0,
@@ -524,9 +550,13 @@ def _check_decode_inputs(
     """Validate a decode launch's query, cache view and top-k rows; returns
     ``(tokens, heads)``."""
     tokens, heads, head_dim = q.shape
-    if q.dtype != torch.bfloat16 or head_dim != _KV_LORA_RANK + _ROPE_DIM:
+    if (q.dtype, head_dim) not in (
+        (torch.bfloat16, _KV_LORA_RANK + _ROPE_DIM),
+        (torch.uint8, _Q_PACKED_BYTES),
+    ):
         raise ValueError(
-            f"q must be BF16 [tokens, heads, {_KV_LORA_RANK + _ROPE_DIM}], got "
+            f"q must be BF16 [tokens, heads, {_KV_LORA_RANK + _ROPE_DIM}] or packed "
+            f"MXFP8 uint8 [tokens, heads, {_Q_PACKED_BYTES}], got "
             f"{tuple(q.shape)} {q.dtype}"
         )
     if q.stride(-1) != 1:
@@ -556,7 +586,7 @@ def _check_decode_inputs(
         )
     if topk_lens.dtype != torch.int32 or topk_lens.shape != (tokens,):
         raise ValueError(f"topk_lens must be int32 [{tokens}]")
-    if tokens * heads * (_KV_LORA_RANK + _ROPE_DIM) >= 2**31:
+    if tokens * heads * head_dim >= 2**31:
         raise ValueError("the query exceeds the kernel's 32-bit buffer offsets")
     return tokens, heads
 
@@ -580,8 +610,10 @@ def _launch_decode_core(
 ) -> None:
     tokens, heads = q.shape[:2]
     topk = topk_slots.shape[1]
+    q_bf16 = q.view(torch.bfloat16)
     _mxfp4_sparse_decode_kernel[(tokens, triton.cdiv(heads, _BLOCK_H), num_kv_splits)](
         q,
+        q_bf16,
         kv_cache,
         kv_cache.view(torch.bfloat16),
         topk_slots,
@@ -590,6 +622,8 @@ def _launch_decode_core(
         partial_lse,
         q.stride(0),
         q.stride(1),
+        q_bf16.stride(0),
+        q_bf16.stride(1),
         *stage_strides,
         *lse_strides,
         topk_slots.stride(0),
@@ -604,6 +638,7 @@ def _launch_decode_core(
         TILE_K=_TILE_K,
         SPLIT_KV=num_kv_splits > 1,
         STORE_LSE=store_lse,
+        Q_PACKED=q.dtype == torch.uint8,
         num_warps=4,
         waves_per_eu=waves_per_eu,
     )
@@ -672,15 +707,18 @@ def launch_gluon_mxfp4_sparse_mla_decode_gfx950(
 
     Args:
         q: ``[tokens, heads, 576]`` BF16 absorbed query (512 latent + 64 RoPE
-            channels), unit channel stride.
+            channels), or the MLA prologue's packed MXFP8 decode query, uint8
+            ``[tokens, heads, 656]`` (512 E4M3 codes, 16 UE8M0 exponents, 64
+            BF16 RoPE channels; ``quantize_store_mla_latent_mxfp4``'s
+            ``query_mxfp8``), which the kernel reads as quantized; unit
+            channel stride.
         kv_cache: the uint8 cache view, ``(page_size, page_stride,
             row_stride)`` its ``mla_latent_mxfp4_geometry``; a page's rows
             must be dense (``row_stride == 400``).
         topk_slots: ``[tokens, topk]`` int32 cache slots; -1 is no key.
         topk_lens: ``[tokens]`` int32 live leading entries per row.
         softmax_scale: scale of ``q . k`` before the softmax.
-        out: ``[tokens, heads, 512]`` output in ``q``'s dtype, unit channel
-            stride.
+        out: ``[tokens, heads, 512]`` BF16 output, unit channel stride.
         lse: optional ``[tokens, heads]`` FP32 natural-log LSE output.
         num_kv_splits: key splits per row; default
             ``mxfp4_sparse_mla_decode_num_kv_splits``.
@@ -700,12 +738,12 @@ def launch_gluon_mxfp4_sparse_mla_decode_gfx950(
     )
     if (
         out.shape != (tokens, heads, _KV_LORA_RANK)
-        or out.dtype != q.dtype
+        or out.dtype != torch.bfloat16
         or out.stride(-1) != 1
     ):
         raise ValueError(
             f"out {tuple(out.shape)} {out.dtype} is not [{tokens}, {heads}, "
-            f"{_KV_LORA_RANK}] {q.dtype} with dense channels"
+            f"{_KV_LORA_RANK}] BF16 with dense channels"
         )
     if lse is not None and (lse.shape != (tokens, heads) or lse.dtype != torch.float32):
         raise ValueError(f"lse must be FP32 [{tokens}, {heads}]")
