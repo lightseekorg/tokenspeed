@@ -1792,6 +1792,11 @@ def launch_gluon_dsa_decode_topk_standard_gfx1250(
     lens_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score standard FP8 index keys with Wave32 WMMA and return global slots."""
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_rows_logits import (
+        launch_gluon_dsa_decode_rows_logits_gfx1250,
+        owned_rows_logits_supported,
+    )
+
     del plan, seq_lens_2d
     topk = int(topk)
     q_len_per_req = int(q_len_per_req)
@@ -1841,6 +1846,38 @@ def launch_gluon_dsa_decode_topk_standard_gfx1250(
         out.fill_(-1)
         lens_out.zero_()
         return out, lens_out
+    if owned_rows_logits_supported(
+        q,
+        q_scales,
+        weights,
+        index_k_cache,
+        block_table,
+        page_size=int(page_size),
+        query_group_size=q_len_per_req,
+    ):
+        # A request's verify rows share every key tile.
+        logits = launch_gluon_dsa_decode_rows_logits_gfx1250(
+            q,
+            q_scales,
+            weights,
+            index_k_cache,
+            block_table,
+            seq_lens,
+            page_size=int(page_size),
+            softmax_scale=softmax_scale,
+            q_len_per_req=q_len_per_req,
+        )
+        return _dsa_topk_indices(
+            logits,
+            seq_lens,
+            seq_lens,
+            block_table=block_table,
+            page_size=int(page_size),
+            topk=topk,
+            q_len_per_req=q_len_per_req,
+            out=out,
+            lens_out=lens_out,
+        )
     logits = torch.empty(
         (q.shape[0], max_candidates),
         dtype=torch.float32,
