@@ -30,6 +30,7 @@ from slurm_submit import (
     PackedTask,
     Submission,
     Task,
+    load_task_pack,
     render_pack_script,
     render_script,
     write_report,
@@ -56,11 +57,11 @@ def test_switch_preserves_selection_and_packs_four_with_remainder():
         {**entries[0], "runner": "amd-mi355-1gpu"},
     ]
     original = {"include": entries + other}
-    local, packs = route_unit_tests(original, "b200", "b200v2-1gpu")
+    local, packs = route_unit_tests(original, "b200", "b200", "b200v2")
     assert local == original
     assert packs == {"include": []}
 
-    local, packs = route_unit_tests(original, "gb200", "b200v2-1gpu")
+    local, packs = route_unit_tests(original, "gb200", "b200", "b200v2")
     assert local["include"] == other
     assert [len(group["tasks"]) for group in packs["include"]] == [4, 1]
     assert [task for group in packs["include"] for task in group["tasks"]] == [
@@ -68,7 +69,70 @@ def test_switch_preserves_selection_and_packs_four_with_remainder():
     ]
     assert original["include"] == entries + other
     with pytest.raises(ValueError, match="backend"):
-        route_unit_tests(original, "gb200-typo", "b200v2-1gpu")
+        route_unit_tests(original, "gb200-typo", "b200", "b200v2")
+
+
+def test_two_gpu_switch_is_independent_and_packs_pairs_with_remainder():
+    entries = [
+        dict(
+            name=f"ut-{index}",
+            type="ut",
+            workflow_stage="unit-test",
+            runner="b200v2-2gpu",
+        )
+        for index in range(3)
+    ]
+    single = {**entries[0], "name": "single", "runner": "b200v2-1gpu"}
+    other = [
+        {**entries[0], "runner": "b200v2-4gpu"},
+        {**entries[0], "type": "eval", "workflow_stage": "model-test"},
+    ]
+    original = {"include": [single, *entries, *other]}
+    local, packs = route_unit_tests(original, "b200", "gb200", "b200v2")
+    assert local["include"] == [single, *other]
+    assert [group["name"] for group in packs["include"]] == [
+        "ut-2gpu-pack-1",
+        "ut-2gpu-pack-2",
+    ]
+    assert [len(group["tasks"]) for group in packs["include"]] == [2, 1]
+    assert [task for group in packs["include"] for task in group["tasks"]] == [
+        {**entry, "runner": "b200-2gpu"} for entry in entries
+    ]
+    local, both = route_unit_tests(original, "gb200", "gb200", "b200v2")
+    assert local["include"] == other
+    assert both["include"][0] == {
+        "name": "ut-1gpu-pack-1",
+        "tasks": [{**single, "runner": "b200-1gpu"}],
+    }
+    assert both["include"][1:] == packs["include"]
+    with pytest.raises(ValueError, match="2-GPU UT backend"):
+        route_unit_tests(original, "b200", "typo", "b200v2")
+
+
+def test_two_gpu_pack_respects_node_capacity(tmp_path):
+    entries = []
+    for index in range(3):
+        config = f"ut-{index}.yaml"
+        (tmp_path / config).write_text(
+            yaml.safe_dump(
+                {
+                    "api_version": "ci.tokenspeed.io/v1",
+                    "name": f"ut-{index}",
+                    "type": "ut",
+                    "workflow_stage": "unit-test",
+                    "triggers": ["manual"],
+                    "runner": {"labels": ["b200-2gpu"]},
+                    "ut": {"command": "true"},
+                }
+            )
+        )
+        entries.append({"config": config, "runner": "b200-2gpu"})
+    manifest = tmp_path / "pack.json"
+    manifest.write_text(json.dumps(entries[:2]))
+    assert [item.task.gpus for item in load_task_pack(tmp_path, manifest)] == [2, 2]
+    manifest.write_text(json.dumps(entries))
+    with pytest.raises(ValueError, match="four GPUs"):
+        load_task_pack(tmp_path, manifest)
 
 
 def test_finish_requires_the_selected_unit_branch(tmp_path):
@@ -166,6 +230,11 @@ slot = int(directory.name)
 print(f"task {slot}", flush=True)
 assert os.environ["RUNNER_NAME"].endswith(f"-{slot}")
 assert os.environ["TOKENSPEED_CI_CHANGED_PATHS"] == f"test-{slot}.py"
+gpus = int(os.environ["PACK_GPU_COUNT"])
+assert f"--gres=gpu:{gpus}" in sys.argv
+assert f"--cpus-per-task={2 * gpus}" in sys.argv
+assert f"--mem={256 * gpus}" in sys.argv
+assert os.environ["MAX_JOBS"] == str(2 * gpus)
 if slot == 1:
     time.sleep(0.1)
 if slot == 0 and os.environ["FAILURE"] == "missing":
@@ -178,9 +247,10 @@ sys.exit(1 if slot == 0 else 0)
     source = tmp_path / "source.tar"
     with tarfile.open(source, "w"):
         pass
+    gpus = 2 if failure == "exit" else 1
     packed = [
         PackedTask(
-            Task(f"ut-{slot}.yaml", f"ut-{slot}", "ut", "b200-1gpu", 1),
+            Task(f"ut-{slot}.yaml", f"ut-{slot}", "ut", f"b200-{gpus}gpu", gpus),
             failure == "optional" and slot == 0,
             f"test-{slot}.py",
         )
@@ -196,6 +266,7 @@ sys.exit(1 if slot == 0 else 0)
             **os.environ,
             "PATH": f"{commands}:{os.environ['PATH']}",
             "FAILURE": failure,
+            "PACK_GPU_COUNT": str(gpus),
             "SLURM_JOB_ID": "123",
             "SLURM_CPUS_ON_NODE": "8",
             "SLURMD_NODENAME": "node",
