@@ -526,6 +526,8 @@ export RUNNER_NAME="slurm-${{SLURM_JOB_ID}}{suffix}"
 export TOKENSPEED_CI_SOURCE_SHA={shlex.quote(source.stem)}
 export HF_HOME=/home/runner/.cache/huggingface
 export XDG_CACHE_HOME=/home/runner/.cache
+# Slurm uses declared task labels, not the ARC runner family alias.
+unset TOKENSPEED_B200_RUNNER_LABEL
 unset GITHUB_STEP_SUMMARY GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STATE \
   GITHUB_EVENT_PATH
 
