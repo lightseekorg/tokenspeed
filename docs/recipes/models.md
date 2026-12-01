@@ -810,7 +810,8 @@ Notes:
 
 Install `flash-linear-attention` for the KDA layers, as for
 [Kimi K3](#kimi-k3), then serve with the DSpark draft on 8 Blackwell GPUs.
-The same command serves on 2 nodes of 4 Vera Rubin (SM107) GPUs.
+On 2 nodes of 4 Vera Rubin (SM107) GPUs it serves with
+`--kv-parallel-size 8 --decode-context-parallel-size 8` added.
 For a deployment on 2 nodes with 4 GPUs each, start each node with the command
 below plus
 `--nnodes 2 --node-rank <rank> --dist-init-addr <first-node>:<port>`, where
