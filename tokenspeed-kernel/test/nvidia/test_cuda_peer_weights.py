@@ -574,7 +574,17 @@ def test_release_and_resume_storage_preserves_addresses(peers, make_store, backu
             store.release(layer)
         torch.cuda.synchronize()
 
+        # ProcessGroup::barrier reuses a process-wide dummy tensor, so active
+        # bytes are order-dependent. The cumulative counter catches every
+        # fresh allocation even when the static already holds a block.
+        allocations_before = torch.cuda.memory_stats(device)[
+            "allocated_bytes.all.allocated"
+        ]
         store.release_storage(backup=backup)
+        assert (
+            torch.cuda.memory_stats(device)["allocated_bytes.all.allocated"]
+            == allocations_before
+        )
         torch.cuda.empty_cache()
         assert torch.cuda.memory_allocated(device) <= allocated_before_finalize
         assert store.released
