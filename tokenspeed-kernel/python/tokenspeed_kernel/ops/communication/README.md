@@ -67,10 +67,11 @@ its kernels when it is armed, before graph capture.
 `flashinfer_allreduce_fusion` (`allreduce_fusion.py`, SM100 to SM107) sums
 Kimi-K3's BF16 routed latent (width 3584, top-k 16) over 4, 8 or 16 ranks,
 optionally finalizing deferred expert rows first, and applies the latent
-RMSNorm. It routes up to 32 rows to FlashInfer LL, up to 1024 to BT, and more
-to the GB300 H3584 HT presets, except on SM107, where BT serves every M above
-32. Measured on 2 nodes of 4 SM107 GPUs (TP8 across two NVLink trays), CUDA
-graph of 10 back-to-back calls, us, deferred / finalized input:
+RMSNorm. `allreduce_fusion_config` routes up to 32 rows to FlashInfer LL, up
+to 1024 to BT, and more to the GB300 H3584 HT presets, except on SM107, where
+BT serves every M above 32. Measured on 2 nodes of 4 SM107 GPUs (TP8 across two
+NVLink trays), CUDA graph of 10 back-to-back calls, us, deferred / finalized
+input:
 
 | rows | HT (GB300 presets) | BT |
 |-----:|-------------------:|---:|
@@ -79,9 +80,11 @@ graph of 10 back-to-back calls, us, deferred / finalized input:
 | 4096 | 103.8 / 97.7       | 98.2 / 60.0 |
 | 8192 | 188.2 / 182.9      | 179.5 / 105.9 |
 
-BT keeps three Lamport generations of a publish and a result mailbox, so at
-8192 rows the SM107 workspace holds 352 MB of symmetric memory per rank,
-against 117 MB for HT plus 44 MB for BT's 1024 rows elsewhere.
+TP4 on one tray orders the protocols the same way. TP16 and more than 8192
+rows are unmeasured. BT keeps three Lamport generations of a publish and a
+result mailbox, about 43 KB of symmetric memory per row of capacity against
+14 KB for HT: at 8192 rows the SM107 workspace holds 352 MB per rank, against
+117 MB for HT plus 44 MB for BT's 1024 rows elsewhere.
 
 ## Paged-row all-gather
 
@@ -291,7 +294,11 @@ calls as described earlier, and its workspace holds
 gather of 256 KiB per rank or more runs on every SM, a smaller one on 64 CTAs.
 `AutoBackend.all_gather_float_words_single` takes it where it serves the size;
 the owned decode top-k gathers its scores and query rider through it, so the
-KVP decode prepares it only for DSA models. On 8 GB300s over two nodes a
+KVP decode prepares it only for DSA models. That owned selection
+(`dsa_select_owned_candidates`) runs on SM100 and SM103 only, so on SM107 a
+DSA model under KVP reserves this workspace without using it: 128 MiB per rank
+at KVP 8 (`2 * 8 * 8 MiB`), beside the 32 MiB byte workspace
+(`4 * 8 * 1 MiB`) its exchanges use. On 8 GB300s over two nodes a
 per-rank gather of 120 KiB takes 6.7 us (NCCL 23.6 us), 944 KiB 18.1 us
 (46.3 us), 1.84 MiB 31.5 us (47.7 us), 3.69 MiB 59.4 us (72.2 us), and
 7.38 MiB 124 us (137 us).

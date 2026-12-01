@@ -115,7 +115,7 @@ def create_allreduce_fusion_workspace(
     max_num_tokens: int,
     rms_eps: float,
 ) -> AllReduceFusionWorkspace:
-    """Collectively prepare FlashInfer LL/BT/HT before graph capture.
+    """Collectively prepare the routed FlashInfer protocols before graph capture.
 
     Args:
         group: TP4, TP8, or TP16 group; all ranks must supply identical configuration
