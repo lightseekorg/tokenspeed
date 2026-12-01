@@ -72,6 +72,9 @@ _STANDARD_DECODE_WAVES_PER_EU = 4
 _STANDARD_PREFILL_BLOCK_N = 256
 _STANDARD_PREFILL_NUM_WARPS = 8
 _STANDARD_PREFILL_WAVES_PER_EU = 1
+# Score groups of consecutive prefill rows per program over the union of their
+# workspace ranges when the inputs allow it.
+_GROUPED_PREFILL_SCORER = True
 _KPOOL_SCORE_BLOCK_N = 128
 _KPOOL_SCORE_NUM_WARPS = 4
 _KPOOL_SCORE_WAVES_PER_EU = 4
@@ -2111,9 +2114,44 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
         else (index_k_cache.shape[0] - 1) * index_k_cache.stride(0)
         + index_k_cache.shape[1]
     )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_rows_logits import (
+        launch_gluon_dsa_prefill_rows_logits_gfx1250,
+        prefill_rows_logits_supported,
+    )
+
+    grouped = _GROUPED_PREFILL_SCORER and prefill_rows_logits_supported(
+        q,
+        q_scales,
+        weights,
+        index_k_cache,
+        kv_workspace_slots,
+        page_size=int(page_size),
+        logits_rows=min(max_query_rows, q.shape[0]),
+    )
     dummy_table = row_starts
     for start in range(0, q.shape[0], max_query_rows):
         end = min(start + max_query_rows, q.shape[0])
+        if grouped:
+            logits = launch_gluon_dsa_prefill_rows_logits_gfx1250(
+                q[start:end],
+                q_scales[start:end],
+                weights[start:end],
+                index_k_cache,
+                kv_workspace_slots,
+                row_starts[start:end],
+                row_ends[start:end],
+                page_size=int(page_size),
+                softmax_scale=softmax_scale,
+            )
+            _dsa_topk_indices(
+                logits,
+                row_starts[start:end],
+                row_ends[start:end],
+                topk=topk,
+                out=out[start:end],
+                lens_out=lens_out[start:end],
+            )
+            continue
         logits = torch.empty(
             (end - start, workspace_rows),
             dtype=torch.float32,
