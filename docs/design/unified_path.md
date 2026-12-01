@@ -1007,7 +1007,10 @@ both the forward token budget and `max_local_requests × min(window, context_len
 Each stage replays the smallest captured bucket covering its rows, or runs
 eagerly if none fits. DP1 uses local input and retained row counts and runs
 an empty decoder eagerly. Both encoder paths read positions from `InputBuffers`,
-including M-RoPE positions prepared in place. The narrowing and decoder
+including M-RoPE positions prepared in place. V4.1 narrowing reads encoder
+activations and DSpark taps directly after replay, before another graph reuses
+their storage. Each decoder bucket receives its selected rows in a leading view
+of persistent buffers sized for the widest bucket. The narrowing and decoder
 stages size their own collectives from their row counts
 (`report_collective_sizing`). The decoder graph replays with the narrowed
 row count as its valid rows, so its breaks scrub the static tail. Layers

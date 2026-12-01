@@ -1857,6 +1857,7 @@ def build_device_side(
     from tokenspeed.runtime.layers.attention.registry import (
         create_attn_components,
     )
+    from tokenspeed.runtime.models.deepseek_v41_engram import RowShardedEngramEmbedding
     from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin
 
     target, draft = create_model_runner(
@@ -2244,15 +2245,26 @@ def build_device_side(
 
     # Per-rank GPU memory breakdown (weights by group, KV/graph/non-torch).
     if attn_tp_rank == 0:
+        draft_model = draft.model if draft is not None else None
+        host_backed_parameter_ids: set[int] = set()
+        for model in (target.model, draft_model):
+            if model is None:
+                continue
+            for module in model.modules():
+                if isinstance(module, RowShardedEngramEmbedding) and module.host_backed:
+                    host_backed_parameter_ids.update(
+                        (id(module.weight), id(module.scale))
+                    )
         log_gpu_memory_summary(
             target.model,
             gpu_id,
             global_rank,
             logger,
             device=server_args.device,
-            draft_model=draft.model if draft is not None else None,
+            draft_model=draft_model,
             kv_pool=views.token_to_kv_pool,
             draft_kv_pool=views.draft_token_to_kv_pool,
+            host_backed_parameter_ids=host_backed_parameter_ids,
         )
 
     if host_cache_executor is not None and host_cache_executor.host_storage is not None:
