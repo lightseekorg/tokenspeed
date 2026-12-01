@@ -1231,6 +1231,104 @@ step's indices loaded a step ahead and clamped to a zero-filled row past the
 end. The four partial softmaxes merge once, behind a single barrier, through
 the dead KV tile. Q^T stays in LDS so two workgroups fit on a CU.
 
+### gfx950 DCP decode query gather
+
+The KVP8 group's decode query: every rank projects its normalized rows through
+Q_B, pushes the projected blocks and absorbs every rank's heads through W_UK
+in one launch. The sparse decode over each rank's KV shard then reads every
+head's gathered query. Where this launch declines, the existing query rides
+the score gather.
+
+Contract:
+
+- 12 local heads of 128 NoPE and 64 rope columns, `kv_lora_rank` 512, and the
+  group's BF16 W_UK replicated as `[ranks * 12, 512, 128]`, K-major.
+- `launch_gluon_dsa_query_gather_gfx950` takes the normalized BF16 `q_a`
+  `[rows, 1536]` and this rank's `q_b_proj` in its producers' operand order
+  (`pack_q_b`) and projects the rows itself, over eight ranks, rows 1 to 480.
+- It writes the FP8 E4M3 query rank-major, `[ranks, rows, 12, 576]`:
+  `[e4m3(bf16(q_nope @ W_UK)) | e4m3(q_pe)]`, the bytes the absorption `bmm`
+  and the NoPE MLA prologue's FP8 query store make for each rank's own heads.
+- Optionally the same launch writes the rows' latent cache entries into the
+  FP8 paged cache at their slots as that prologue does: masked rows skipped,
+  NaN zeroed and values clamped where it sanitizes.
+- The buffers are built collectively before graph capture. Every rank makes
+  the same calls with the same row count, in the same order on one stream; the
+  call count lives on the device, so a replayed graph advances it.
+- The runtime takes it for every nonempty row count it supports; the documented
+  K3.1 AMD recipe's six-row verify graph ladder ends at 480 rows.
+
+Algorithm:
+
+- Each rank's buffer is uncached device memory that every rank maps: two data
+  areas, used by call parity, then a `ready` word per pushed block of every
+  rank, then a `free` word per rank. Call `e` first stores `e + 1` into its
+  word of every rank's `free`; a producer pushes into area `e % 2` of a rank
+  once that rank's word reaches `e`, so the rank's call `e - 2`, the last
+  reader of the area, has finished.
+- Producers store their blocks to every rank (starting at a different rank per
+  block), wait for the stores to be acknowledged, then store `e + 1` into the
+  block's `ready` word of every rank. No read-modify-write atomics.
+- Consumers hold one head's slice of W_UK in registers, wait for that head's
+  `ready` words and absorb the rows with MFMA. Consumers come last in the
+  grid, so every producer has dispatched before a consumer waits.
+- A producer projects 16-row tiles of `q_a` through a 16- to 64-column
+  block of `q_b_proj` held in registers (the next tile's rows in flight) and
+  pushes each `[16, columns]` block with its own `ready` word as one run of
+  16-byte stores. A consumer copies arrived tiles into shared memory (up to
+  eight slots) and absorbs them as they land. Row tiers pick the block
+  width, row splits and waves; between 97 and 192 rows the producers stagger
+  their first push. Every program advances its own epoch word and those of
+  the programs a smaller grid does not launch, so whichever tier runs next
+  finds the words equal and no program waits for another to finish.
+
+### gfx950 DCP decode value tail
+
+`GluonDcpValueTail` (`launch_gluon_mla_dcp_value_gfx950`) merges an
+eight-rank KVP group's decode attention partials and projects them through
+W_UV in one launch, projecting before it merges, so the exchange carries
+128-wide values instead of 512-wide latents.
+
+Contract:
+
+- Every rank holds BF16 latent partials and natural-log LSEs of all
+  `8 * heads` gathered heads (head `d * heads + j` is local head `j` of rank
+  `d`) over its own KV pages: token-major `[rows, 8 * heads, 512]` with FP32
+  LSEs (`project_partials`), or the records core's int32
+  `[8, rows, heads, 257]` records (`project_records`).
+- It takes every rank's `w_vc` heads, `[8 * heads, 128, 512]` BF16
+  contiguous, and an optional BF16 gate; rank `d` writes its heads' combined,
+  projected values `[rows, heads * 128]` BF16.
+- Rows up to the `max_rows` the group prepared, with the head and row counts
+  bounded by the control block's program flags. Construction is collective
+  over the group's gloo group before graph capture; every rank then makes the
+  same calls in the same order on one stream.
+- The two linear steps run in the other order than the merge-then-project
+  path, so outputs are not bit-identical to it: they agree to cosine above
+  0.9999 and a maximum error within 2^-7 of the output's maximum.
+
+Algorithm:
+
+- Each rank owns one uncached peer buffer that the peers map: a control block,
+  then two slots of `8 * heads * max_rows` projected rows. A call takes
+  `seq = counter + 1` from its control block and slot `seq & 1`.
+- Projection programs (`2 * 8 * heads`, one per owner, local head and value
+  half): four waves split the head's latent and hold their quarter of W_UV in
+  registers, project one 16-row tile at a time (`v = bf16(x @ W_UV)`, FP32
+  accumulation) with the next two tiles in flight, and store the values and
+  LSEs straight into the owner's slot. After its last tile a program waits for
+  its stores and writes `seq` into its flag in the owner's control block.
+- Combine programs (16 output rows each) wait for all the flags of their
+  control block, then weigh the eight sources as
+  `combine_dcp_attention_partials` does (an infinite LSE drops its source, a
+  NaN LSE makes the row NaN), sum them in rank order in FP32, round once and
+  apply the gate as `mla_project_value` does.
+- Every program writes `seq` into its start word after reading the counter;
+  the last program waits for every start word, then advances the counter, so
+  graphs replay with no host state and the row count may change between
+  calls. A slot is rewritten two calls later, after every peer's flags of the
+  call in between. No read-modify-write atomics.
+
 ### gfx950 DSA decode top-k across workgroups
 
 `_dsa_topk_indices` in `dsa/sparse_mla.py` selects the decode top-k of up to
@@ -1318,6 +1416,100 @@ kept candidate in candidate order.
   zeroed once.
 - Registers: 118 VGPRs for 32 candidates per lane, two 8-warp programs per
   CU. 64 per lane on 8 warps took 217 VGPRs and ran up to 14% slower.
+
+### gfx950 KVP decode top-k gather-merge
+
+`gluon_dsa_topk_gather_merge_gfx950` in `dsa/topk_gather_merge.py` gives
+every KVP rank its owned share of a decode row's global top-2048 from every
+rank's local candidate scores in one launch, instead of all-gathering every
+rank's score plane and selecting from it with
+`gluon_dsa_select_owned_from_gathered_gfx950`. Ranks exchange only the
+scores near the cut through mailboxes in the Iris symmetric heap, which
+`IrisTopkGatherMerge` in `tokenspeed-kernel` owns. K3.1's KVP decode takes it
+from 48 rows.
+
+#### Contract
+
+- Every rank of a 2-, 4- or 8-rank group calls with the same rows (1 to
+  512) and rider width, in one stream order. Each passes its FP32
+  `[rows, 2048]` candidate scores (contiguous rows; NaN and `-inf` dead),
+  their int32 logical positions, its int32 local page table (`-1` where it
+  does not own the page) and every row's request.
+- The output is bit for bit what `gluon_dsa_select_owned_from_gathered_gfx950`
+  selects from the gathered scores: int32 `[rows, 2048]` local cache slots,
+  the kept ones first in candidate order and `-1` after, and `[rows]` counts.
+  Both zeros tie; ties at the k-th score go to the ranks in order and within
+  a rank in candidate order.
+- An optional rider (contiguous uint8 `[rows, width]`, `width` a multiple of
+  4, such as the decode query) lands as every rank's in
+  `[ranks, rows, width]`, as an all-gather lands it.
+- The mailbox (`mailbox_words` int32 words) and the int32 `[2]` call counter
+  are zeroed once; receivers restore every key word they read, so graph
+  replays reuse them. Mailbox offsets are int32 words, so a mailbox must be
+  smaller than 2 GiB. Rows are a runtime value, and row offsets into the
+  scores, positions, slots and riders are 64-bit.
+
+#### Algorithm
+
+One 8-warp program per row. A rank's cut is the smallest key it does not
+push, chosen by one histogram pass over log-spaced distances past its best
+key so that at most a block of keys (24 lines of 16 words, less a 4-word
+header) lies ahead of it. It pushes one packet of one word per lane to every
+rank: the header (cut, live count plus one, best key and an arrival word),
+then its keys ahead of the cut in candidate order. A mailbox word carries
+data as its own ready signal (no key is zero), so receivers poll the data
+itself.
+
+Below the lowest cut every rank's keys have arrived. When at least 2048 keys
+lie there, every rank finds the k-th key, the count above it and the ties
+before its own from the packets alone; otherwise every rank pushes and reads
+whole rows. All ranks decide from the same pushed words, so they take the
+same path. The k-th key comes from its log-spaced bucket, then its offset
+inside that bucket in up to two passes (a full radix select when the bucket
+spans more than 22 bits), each pass counting into its own zeroed LDS
+histogram.
+
+A rider has no empty value, so a rank pushes it first and its packet after
+every subgroup's stores complete; a receiver that sees the packet reads the
+rider. Calls alternate between two mailbox stages by a per-rank call count,
+which the last program to finish advances. A rank finishes a call only after
+every peer pushed it, which follows that peer's previous call, so the stage
+a call pushes into was restored one call earlier. Past 64 rows, row `r`
+waits `2r` ticks of the 100 MHz realtime clock before pushing, so the rows'
+packets do not land at once.
+
+### gfx950 DSA decode records row kernel
+
+`gluon_dsa_decode_dcp_records_row_gfx950` in `dsa/attention.py` serves
+`launch_gluon_dsa_decode_dcp_records_gfx950` from 64 rows with FP8 queries
+and cache, a 512-wide latent and a 64-wide rope, where the dense matrix core
+would spend most of its time on split partials and their reduction.
+
+#### Contract
+
+- Inputs and outputs are the records launcher's: the KVP gather's rank-major
+  query `[ranks, tokens, local_heads, 576]`, the dense FP8 cache and each
+  row's top-k slots and length; the output is the int32
+  `[ranks, tokens, local_heads, 257]` records (the head's BF16 output, then
+  its LSE word).
+- Head counts that do not divide by the program's (32 or 48) keep the dense
+  core. Rows are a runtime value; each of the three tile configurations
+  compiles once.
+- The records launcher keeps the query and the records workspace under
+  2 GiB, so their offsets stay int32. Cache keys load at uint32 offsets
+  through a 2**32-byte buffer descriptor, and a cache spanning more takes
+  64-bit pointers.
+
+#### Algorithm
+
+A program takes one row's 32 or 48 heads (padded to 32 or 64), with Q in
+registers. It streams 32-key tiles through a two-deep LDS ring of async
+copies, each tile's copy carrying the indices of the next tile, runs QK and
+PV on FP8 MFMA with the waves over heads so that the online softmax stays
+inside a wave, and writes the row's record and LSE directly, with no key
+split and no reduction. Tiles follow rows of 96 heads on 256 CUs: three
+32-head programs per row through 85 rows, two 48-head programs through 128,
+three 32-head programs through 170, then 32-head programs of two waves.
 
 ### DeepSeek V4.1 CSA2 index selection
 

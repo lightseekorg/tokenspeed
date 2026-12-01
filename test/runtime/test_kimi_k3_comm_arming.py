@@ -86,6 +86,7 @@ def _capture_iris_preparation(monkeypatch):
                 if kwargs["word_max_rows"]
                 else None
             ),
+            topk_merge=None,
         )
 
     prepare = Mock(side_effect=allocate)
@@ -210,6 +211,8 @@ def test_iris_preparation_caps_attnres_for_equal_tp8_groups(
         rank_in_group=0,
         pull_exchange_max_bytes=0,
         word_max_rows=1024 if iris_lamport_word_max_supported(8) else 0,
+        topk_merge_max_rows=0,
+        topk_merge_rider_bytes=0,
     )
 
 
@@ -253,6 +256,8 @@ def test_iris_preparation_handles_distinct_groups(monkeypatch):
             rank_in_group=0,
             pull_exchange_max_bytes=0,
             word_max_rows=0,
+            topk_merge_max_rows=0,
+            topk_merge_rider_bytes=0,
         ),
         call(
             group=moe_group,
@@ -268,6 +273,8 @@ def test_iris_preparation_handles_distinct_groups(monkeypatch):
             rank_in_group=0,
             pull_exchange_max_bytes=0,
             word_max_rows=0,
+            topk_merge_max_rows=0,
+            topk_merge_rider_bytes=0,
         ),
     ]
 
@@ -311,6 +318,8 @@ def test_iris_preparation_handles_moe_only_group(monkeypatch):
         rank_in_group=0,
         pull_exchange_max_bytes=0,
         word_max_rows=0,
+        topk_merge_max_rows=0,
+        topk_merge_rider_bytes=0,
     )
 
 
@@ -352,6 +361,8 @@ def test_iris_preparation_keeps_baseline_window_for_equal_tp4(monkeypatch):
         rank_in_group=0,
         pull_exchange_max_bytes=0,
         word_max_rows=0,
+        topk_merge_max_rows=0,
+        topk_merge_rider_bytes=0,
     )
 
 

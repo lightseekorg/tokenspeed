@@ -1859,7 +1859,11 @@ def build_device_side(
     from tokenspeed.runtime.layers.attention.dcp.cache import (
         prepare_prefix_history_transport,
     )
-    from tokenspeed.runtime.layers.attention.dcp.comm import prepare_decode_exchange
+    from tokenspeed.runtime.layers.attention.dcp.comm import (
+        gather_group_value_weight,
+        prepare_decode_exchange,
+        takes_group_value_weight,
+    )
     from tokenspeed.runtime.layers.attention.registry import (
         create_attn_components,
     )
@@ -1899,21 +1903,24 @@ def build_device_side(
             torch.device(server_args.device, gpu_id),
         )
         if server_args.mapping.attn.has_kvp:
-            # A fused decode value tail for the attentions that project as they merge.
-            value_heads = set()
-            # The DSA attentions' owned decode top-k gathers float words.
-            float_words = False
-            for runner in (target, draft):
-                if runner is None:
-                    continue
-                for module in runner.model.modules():
-                    if not isinstance(module, GlmDsaSparseAttentionMixin):
-                        continue
-                    float_words = True
-                    if module.owned_decode_value_weight() is not None:
-                        value_heads.add(module.num_local_heads)
+            dsa_attentions = [
+                module
+                for runner in (target, draft)
+                if runner is not None
+                for module in runner.model.modules()
+                if isinstance(module, GlmDsaSparseAttentionMixin)
+            ]
+            value_attentions = []
+            for attention in dsa_attentions:
+                weight = attention.owned_decode_value_weight()
+                if weight is not None:
+                    value_attentions.append((attention, weight))
+            value_heads = {
+                attention.num_local_heads for attention, _ in value_attentions
+            }
+            kvp_group = tuple(server_args.mapping.attn.kvp_group)
             prepare_decode_exchange(
-                tuple(server_args.mapping.attn.kvp_group),
+                kvp_group,
                 (
                     server_args.distributed_timeout_seconds
                     if server_args.distributed_timeout_seconds is not None
@@ -1921,8 +1928,14 @@ def build_device_side(
                 ),
                 value_heads=value_heads.pop() if len(value_heads) == 1 else None,
                 decode_rows=max_batch_size * decode_input_tokens,
-                float_words=float_words,
+                # The DSA attentions' owned decode top-k gathers float words.
+                float_words=bool(dsa_attentions),
             )
+            if takes_group_value_weight(kvp_group):
+                for attention, weight in value_attentions:
+                    attention.group_value_weight = gather_group_value_weight(
+                        weight, kvp_group, None
+                    )
         # Large startup batches can select RCCL while a later prefix hit selects
         # Iris. Prepare that small-batch route before the serving sync guard.
         groups = server_args.mapping.all_reduce_groups
