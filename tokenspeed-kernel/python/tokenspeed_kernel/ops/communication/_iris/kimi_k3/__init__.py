@@ -179,7 +179,8 @@ class K3MoeRouting:
 
 def allreduce_residual_attnres_max_tokens(world_size: int) -> int:
     """Return K3's measured fused AttnRes window for this group size."""
-    return 16 if current_platform().is_cdna4 and world_size == 8 else 0
+    platform = current_platform()
+    return 16 if (platform.is_cdna4 or platform.is_cdna5) and world_size == 8 else 0
 
 
 class K3IrisState:
@@ -250,7 +251,7 @@ class K3IrisState:
         )
         self.lamport = (
             ProducerLamport(
-                all_reduce.producer,
+                all_reduce.peers,
                 max_numel=_k3_lamport_numel(all_reduce.producer_direct_max_numel),
             )
             if self.lamport_max_rows
@@ -419,7 +420,7 @@ class K3IrisState:
                 device=self.all_reduce.device,
             )
             if routed_partials is None:
-                self.lamport.run(output)
+                self.lamport.run(self.all_reduce.producer.data, output)
             else:
                 self._run_lamport_topk(output, routed_partials, rows, width)
             return self.all_reduce.producer.views(output, shapes)
@@ -528,13 +529,13 @@ class K3IrisState:
             )
         iris_k3moe_lamport_allreduce_topk[(output.numel() // lamport.BLOCK_ELEMENTS,)](
             partials,
-            lamport.producer.data,
+            self.all_reduce.producer.data,
             lamport.mailbox,
             output,
             lamport.epochs,
             lamport.peer_mailboxes,
-            RANK=lamport.producer.peers.rank,
-            WORLD_SIZE=lamport.producer.peers.world_size,
+            RANK=lamport.peers.rank,
+            WORLD_SIZE=lamport.peers.world_size,
             TOTAL_ELEMENTS=output.numel(),
             ROUTED_ELEMENTS=rows * width,
             ROUTED_WIDTH=width,
@@ -1428,8 +1429,8 @@ class K3IrisState:
             output,
             lamport.epochs,
             *lamport.peer_mailboxes,
-            RANK=lamport.producer.peers.rank,
-            WORLD_SIZE=lamport.producer.peers.world_size,
+            RANK=lamport.peers.rank,
+            WORLD_SIZE=lamport.peers.world_size,
             TOTAL_ELEMENTS=numel,
             MAX_ELEMENTS=lamport.max_numel,
             NUM_STAGES=lamport.NUM_STAGES,
@@ -1536,7 +1537,7 @@ def prepare_k3_communication(
     if enable_lamport and ProducerLamport.supported(world_size, dtype):
         lamport_numel = _k3_lamport_numel(producer_direct_max_numel)
         if lamport_numel:
-            total_bytes += ProducerLamport.heap_bytes(lamport_numel)
+            total_bytes += ProducerLamport.heap_bytes(lamport_numel, world_size)
             if world_size == 8:
                 total_bytes += _k3_two_shot_heap_bytes(producer_direct_max_numel)
     sharded_bytes = (

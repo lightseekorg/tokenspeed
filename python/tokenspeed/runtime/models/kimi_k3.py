@@ -2300,12 +2300,15 @@ def prepare_k3_all_reduce_buffers(
     pull_exchange_max_bytes: int = 0,
     word_max_rows: int = 0,
 ) -> bool:
-    """Prepare and retain each node-local group's Iris buffers before capture.
+    """Prepare and retain each Iris-reachable group's buffers before capture.
 
+    A group is reachable when it is node-local, or when it spans gfx1250 nodes
+    whose Iris heap maps each other in one fabric domain.
     ``pull_exchange_max_bytes`` sizes the attention group's pull exchange for
     the KVP decode's gathers and records exchange, and ``word_max_rows`` its
     word MAX for the greedy argmax and DSpark walk (zero omits either)."""
-    if not current_platform().is_cdna4:
+    platform = current_platform()
+    if not (platform.is_cdna4 or platform.is_cdna5):
         return False
 
     max_num_tokens = min(max_num_tokens, _IRIS_MAX_TOKENS)
@@ -2433,9 +2436,11 @@ def prepare_k3_all_reduce_buffers(
     )
     # The tail currently implements the measured TP8 Kimi-K3 dimensions.
     # Other widths retain the ordinary reduction and projection contract.
+    # Its row-sharded kernels assume wave64 subgroups.
     moe_tail_max_rows = (
         max_num_tokens // 8 * 8
         if tp8_moe
+        and platform.is_cdna4
         and mapping.pp_size == 1
         and (hidden_size, routed_hidden_size) == (7168, 3584)
         and max_num_tokens >= _IRIS_MOE_ROW_SHARD_MIN_TOKENS
@@ -3399,7 +3404,7 @@ class KimiLinearMoE(nn.Module):
             and lane is None
             and not gather_tail
             and not slot_rows
-            and current_platform().is_cdna4
+            and (current_platform().is_cdna4 or current_platform().is_cdna5)
             and self.mapping.pp_size == 1
             and _IRIS_MOE_ROW_SHARD_MIN_TOKENS <= num_tokens <= _IRIS_MAX_TOKENS
             and self.mapping.attn.tp_size == 8
