@@ -474,6 +474,7 @@ def cute_dsl_mxfp4_situ_moe_weights(plan: dict, w: torch.nn.Module):
         "supports_ep": frozenset({False}),
         "supports_all_to_all_ep": frozenset({False}),
         "ispp_alignment": frozenset({128}),
+        "hidden_alignment": frozenset({128}),
         "internal_activation_dtype": frozenset({"fp8"}),
         "supports_bias": frozenset({False}),
         "supports_peer_weights": frozenset({True}),
@@ -501,7 +502,7 @@ def cute_dsl_mxfp4_situ_routed_moe_apply(
         w: Expert module prepared by ``cute_dsl_mxfp4_situ_moe_weights``.
         router_logits: Unused with precomputed routing.
         topk_weights: Contiguous [tokens, top_k] route weights.
-        topk_ids: Contiguous [tokens, top_k] global expert ids.
+        topk_ids: [tokens, top_k] global expert ids, with -1 for masked slots.
         num_tokens_global: Distributed token count; local execution needs no bound.
         max_num_tokens_per_gpu: Distributed capacity; scratch is sized from x.
         do_finalize: Must be True; routes are summed in FP32.

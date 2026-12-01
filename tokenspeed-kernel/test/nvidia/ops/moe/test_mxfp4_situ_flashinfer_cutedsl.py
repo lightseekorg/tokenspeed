@@ -23,6 +23,7 @@
 import pytest
 import torch
 from tokenspeed_kernel.ops.moe import moe_apply, moe_plan, moe_process_weights
+from tokenspeed_kernel.selection import NoKernelFoundError
 from utils import (
     assert_no_cute_compile,
     assert_no_triton_compile,
@@ -64,6 +65,25 @@ class Experts(torch.nn.Module):
         )
 
 
+def _plan(solution, hidden, intermediate):
+    return moe_plan(
+        hidden=hidden,
+        swiglu_form="standard",
+        activation_clamped=False,
+        expert_id_repeats=False,
+        fast_math=True,
+        combine_order="rank",
+        features=frozenset(),
+        ep_size=1,
+        ispp=intermediate,
+        weight_dtype="mxfp4",
+        activation="situ",
+        routing_mode="precomputed_topk",
+        internal_activation_dtype="fp8",
+        solution=solution,
+    )
+
+
 def make_case(*, hidden=256, intermediate=128, experts=8, top_k=2):
     generator = torch.Generator().manual_seed(20261127)
     raw = {
@@ -82,22 +102,7 @@ def make_case(*, hidden=256, intermediate=128, experts=8, top_k=2):
         bank = Experts(
             raw, hidden=hidden, intermediate=intermediate, experts=experts, top_k=top_k
         )
-        plan = moe_plan(
-            hidden=hidden,
-            swiglu_form="standard",
-            activation_clamped=False,
-            expert_id_repeats=False,
-            fast_math=True,
-            combine_order="rank",
-            features=frozenset(),
-            ep_size=1,
-            ispp=intermediate,
-            weight_dtype="mxfp4",
-            activation="situ",
-            routing_mode="precomputed_topk",
-            internal_activation_dtype="fp8",
-            solution=solution,
-        )
+        plan = _plan(solution, hidden, intermediate)
         moe_process_weights(plan, bank)
         plans.append(plan)
         banks.append(bank)
@@ -193,6 +198,34 @@ def test_cubin_equivalence(small_case, tokens, routing):
     actual = run(plans[0], banks[0], x, ids, weights)
     expected = cubin(banks[1], x, ids, weights)
     assert_equivalent(actual, expected)
+
+
+def test_hidden_alignment_at_plan_selection():
+    plan = _plan("flashinfer_cutedsl", hidden=384, intermediate=128)
+    assert plan["apply_kernel_name"] == "cute_dsl_mxfp4_situ_routed_moe_apply"
+    with pytest.raises(NoKernelFoundError):
+        _plan("flashinfer_cutedsl", hidden=320, intermediate=128)
+
+
+@pytest.mark.parametrize("tokens", [17, 2048])
+def test_masked_routes(small_case, tokens):
+    plans, banks = small_case
+    x, ids, weights = inputs(tokens)
+    masked = torch.zeros_like(ids, dtype=torch.bool)
+    masked[::4] = True
+    masked[1::4, 0] = True
+    masked[2::4, 1] = True
+    expected = cubin(banks[1], x, ids, weights.masked_fill(masked, 0))
+    actual = run(
+        plans[0],
+        banks[0],
+        x,
+        ids.masked_fill(masked, -1),
+        weights.masked_fill(masked, float("nan")),
+    )
+    assert_equivalent(actual, expected)
+    actual = run(plans[0], banks[0], x, torch.full_like(ids, -1), weights)
+    assert_equivalent(actual, torch.zeros_like(x))
 
 
 @pytest.mark.parametrize("tokens", [1, 33])
@@ -458,13 +491,15 @@ def test_input_quantization_matches_flashinfer():
     actual = torch.empty_like(x, dtype=torch.float8_e4m3fn)
     linear_scales = torch.empty((128, 8), dtype=torch.uint8, device="cuda")
     _, ids, _ = inputs(128)
+    ids[::3, 0] = -1
+    ids[1::3] = -1
     counts = torch.zeros((8, 8), dtype=torch.int32, device="cuda")
     _quantize_and_count_routes[(128,)](
         x, actual, linear_scales, ids, counts, 128, 256, 2, 8, 8
     )
     torch.testing.assert_close(
         counts.sum(0).int(),
-        torch.bincount(ids.flatten().long(), minlength=8).int(),
+        torch.bincount(ids[ids >= 0].long(), minlength=8).int(),
         atol=0,
         rtol=0,
     )

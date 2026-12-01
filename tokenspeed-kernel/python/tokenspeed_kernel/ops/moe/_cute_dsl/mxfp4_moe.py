@@ -114,21 +114,26 @@ def _route_scatter(
     BLOCK: tl.constexpr,
 ):
     route = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    expert = tl.load(Ids + route, route < routes, other=0)
+    expert = tl.load(Ids + route, route < routes, other=-1)
+    live = (expert >= 0) & (expert < EXPERTS)
     shard = (route // TOP_K) % SHARDS
     shard_row = tl.atomic_add(
-        Cursors + shard * EXPERTS + expert, 1, route < routes, sem="relaxed"
+        Cursors + shard * EXPERTS + expert, 1, live, sem="relaxed"
     )
-    expert_start = tl.load(Offsets + expert).to(tl.int64)
-    shard_start = tl.load(Offsets + shard * EXPERTS + expert).to(tl.int64)
+    expert_start = tl.load(Offsets + expert, live, other=0).to(tl.int64)
+    shard_start = tl.load(Offsets + shard * EXPERTS + expert, live, other=0).to(
+        tl.int64
+    )
     expert_row = shard_start - expert_start + shard_row
     tl.store(
         Gather + expert_start + expert_row,
         (route // TOP_K).to(tl.int32),
-        route < routes,
+        live,
     )
-    out_start = tl.load(Fc2Offsets + expert).to(tl.int64)
-    tl.store(Inverse + route, (out_start + expert_row).to(tl.int32), route < routes)
+    out_start = tl.load(Fc2Offsets + expert, live, other=0).to(tl.int64)
+    # Finalization reads one inverse index for every top-k slot, including padding.
+    output_row = tl.where(live, out_start + expert_row, -1)
+    tl.store(Inverse + route, output_row.to(tl.int32), route < routes)
 
 
 @triton.jit(do_not_specialize=["routes", "rows"])
@@ -304,9 +309,12 @@ def _quantize_and_count_routes(
     row = tl.program_id(0).to(tl.int64)
     # Issue route atomics before quantization to overlap their completion.
     slot = tl.arange(0, triton.next_power_of_2(TOP_K))
-    expert = tl.load(Ids + row * TOP_K + slot, slot < TOP_K, other=0)
+    expert = tl.load(Ids + row * TOP_K + slot, slot < TOP_K, other=-1)
     tl.atomic_add(
-        Counts + (row % SHARDS) * EXPERTS + expert, 1, slot < TOP_K, sem="relaxed"
+        Counts + (row % SHARDS) * EXPERTS + expert,
+        1,
+        (expert >= 0) & (expert < EXPERTS),
+        sem="relaxed",
     )
     group = tl.arange(0, triton.next_power_of_2(H // 32))
     cols = group[:, None] * 32 + tl.arange(0, 32)[None, :]
@@ -427,8 +435,9 @@ def _finalize(
     for k in tl.range(TOP_K, loop_unroll_factor=4):
         route = row * TOP_K + k
         sorted_row = tl.load(Inverse + route).to(tl.int64)
-        weight = tl.load(Weights + route).to(tl.float32)
-        values = tl.load(Routes + sorted_row * H + cols, cols < H, other=0)
+        live = sorted_row >= 0
+        weight = tl.load(Weights + route, live, other=0).to(tl.float32)
+        values = tl.load(Routes + sorted_row * H + cols, live & (cols < H), other=0)
         values = values.to(tl.bfloat16).to(tl.float32)
         result = result + weight * values
     tl.store(Out + row * H + cols, result, cols < H)

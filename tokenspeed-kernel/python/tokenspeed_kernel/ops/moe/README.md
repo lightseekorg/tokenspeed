@@ -555,9 +555,11 @@ compilation; token, padded-row and expert counts stay runtime arguments, so
 changing counts inside a density bucket reuses the compiled functions.
 Compilation caches retain no tensors.
 
-The implementation requires precomputed top-k (BF16 route weights, as in the
-TRT-LLM wrapper), 128-aligned hidden/intermediate sizes and all experts local
-(expert TP is supported). It always finalizes.
+The plan requires 128-aligned hidden and per-rank intermediate sizes, all
+experts local (expert TP is supported), and precomputed top-k with BF16 route
+weights. An expert ID of `-1` masks the slot. Only live slots enter the grouped
+GEMMs. The kernel always finalizes the weighted sum, returning a zero BF16
+row for a fully masked token.
 
 GPU regressions compare BF16 outputs bit for bit with the TRT-LLM-Gen cubins:
 random and skewed routing, every tile geometry, repeated expert ids, CUDA
