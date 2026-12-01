@@ -1277,17 +1277,23 @@ def initialize_dummy_weights(
 
     Non-empty parameters whose ``data_ptr()`` values appear in
     ``exclude_data_ptrs`` are skipped without modification (matching by storage
-    pointer rather than ``Parameter`` object identity because ``state_dict()``
-    returns detached tensor views); ``None`` disables exclusions. Parameters
-    with a ``dummy_initializer`` are left to
+    pointer rather than ``Parameter`` object identity, since managed parameters
+    and their ``.data`` views share storage); ``None`` disables exclusions. The
+    state dict is walked with ``keep_vars=True`` so the live ``Parameter``
+    objects, and their ``dummy_initializer`` attributes, stay visible.
+    Parameters with a ``dummy_initializer`` are left to
     initialize_dummy_integer_weights, which runs their custom initialization
     before post-processing.
     """
     # Custom initializers run once, before post-processing, in
-    # initialize_dummy_integer_weights. Preserve their values and derived copies
-    # on both generic fills, including coupled quantized weights and scales.
+    # initialize_dummy_integer_weights, which walks parameters only. Preserve
+    # their values and derived copies on both generic fills, including coupled
+    # quantized weights and scales; tagged buffers stay on the generic path.
     for param in model.state_dict(keep_vars=True).values():
-        if getattr(param, "dummy_initializer", None) is not None:
+        if (
+            isinstance(param, torch.nn.Parameter)
+            and getattr(param, "dummy_initializer", None) is not None
+        ):
             continue
         if (
             exclude_data_ptrs is not None

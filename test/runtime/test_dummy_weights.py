@@ -225,3 +225,24 @@ def test_custom_dummy_operands_are_initialized_once_and_preserved(monkeypatch):
     assert model.initializations == 1
     assert torch.all(model.weight.float() == 2)
     assert torch.all(model.scale == 0.5)
+
+
+def test_tagged_buffers_keep_the_generic_dummy_fill():
+    from tokenspeed.runtime.model_loader.weight_utils import initialize_dummy_weights
+
+    class _TaggedBuffer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.empty(4, 4))
+            # A buffer is not visited by initialize_dummy_integer_weights, so it
+            # must not be skipped by the generic fill just because it carries
+            # the attribute.
+            self.register_buffer("scale", torch.full((4,), float("nan")))
+            self.scale.dummy_initializer = lambda param, generator: None
+
+    model = _TaggedBuffer()
+    initialize_dummy_integer_weights(model)
+    assert torch.isnan(model.scale).all()
+    initialize_dummy_weights(model)
+    assert torch.isfinite(model.scale).all()
+    assert torch.all(model.scale.abs() <= 1e-3)
