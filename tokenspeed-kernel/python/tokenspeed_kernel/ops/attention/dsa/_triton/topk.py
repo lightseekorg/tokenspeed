@@ -114,73 +114,6 @@ def mark_forced_initial_local_logits(
 
 
 @triton.jit
-def _scrub_nonfinite_logits_kernel(
-    logits_ptr,
-    logits_row_stride,
-    seq_lens_ptr,
-    # Width follows the block table; runtime so every width shares one binary.
-    num_cols,
-    NEXT_N: tl.constexpr,
-    SPLITS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    # Verify row j of a request sees its seq_len - (NEXT_N - 1 - j) causal candidates.
-    seq_len = tl.load(seq_lens_ptr + row // NEXT_N).to(tl.int32)
-    length = seq_len - (NEXT_N - 1) + (row % NEXT_N).to(tl.int32)
-    length = tl.minimum(tl.maximum(length, 0), num_cols)
-    for start in range(tl.program_id(1) * BLOCK, length, SPLITS * BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        ptrs = logits_ptr + row * logits_row_stride + cols
-        score = tl.load(ptrs, mask=cols < length, other=0.0)
-        bad = (score != score) | (score == float("inf"))
-        tl.store(ptrs, float("-inf"), mask=(cols < length) & bad)
-
-
-def scrub_nonfinite_logits(
-    logits: torch.Tensor, seq_lens: torch.Tensor, *, next_n: int
-) -> None:
-    """Set NaN and +inf scores to -inf in each row's causal candidates.
-
-    Row ``r`` holds verify row ``r % next_n`` of request ``r // next_n``,
-    whose candidates are the first ``seq_lens[r // next_n] - next_n + 1 +
-    r % next_n`` columns (clamped to the width). Columns past them are left as
-    they are: the length-aware top-k kernels never read them, so the work
-    follows the context, not the width.
-
-    Args:
-        logits: ``[requests * next_n, candidates]`` FP32 scores, unit column
-            stride; mutated.
-        seq_lens: ``[requests]`` context length per request.
-        next_n: Query rows per request (1 for plain decode).
-    """
-    if logits.dim() != 2 or logits.stride(1) != 1:
-        raise ValueError("logits must be a 2-D tensor with unit column stride")
-    if next_n < 1 or seq_lens.shape != (logits.shape[0] // next_n,):
-        raise ValueError(
-            f"seq_lens must have shape ({logits.shape[0]} // next_n,) for "
-            f"next_n={next_n}, got {tuple(seq_lens.shape)}"
-        )
-    if logits.shape[0] % next_n:
-        raise ValueError(f"{logits.shape[0]} rows are not whole requests of {next_n}")
-    if logits.numel() == 0:
-        return
-    seq_lens = seq_lens.to(device=logits.device, dtype=torch.int32).contiguous()
-    splits = 16
-    _scrub_nonfinite_logits_kernel[(logits.shape[0], splits)](
-        logits,
-        logits.stride(0),
-        seq_lens,
-        num_cols=logits.shape[1],
-        NEXT_N=next_n,
-        SPLITS=splits,
-        BLOCK=1024,
-        num_warps=4,
-        num_stages=1,
-    )
-
-
-@triton.jit
 def _local_topk_to_global_slots_kernel(
     global_topk_slots_ptr,
     global_topk_slots_stride,
@@ -552,7 +485,10 @@ def _quantize_index_query_weights_kernel(
 
 
 def _quantize_index_query_weights_args(
-    q: torch.Tensor, weights: torch.Tensor, softmax_scale: float
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    softmax_scale: float,
+    weights_out: torch.Tensor | None = None,
 ) -> tuple[tuple, torch.Tensor, torch.Tensor]:
     """Validate :func:`quantize_index_query_weights`' inputs (same arguments).
 
@@ -567,7 +503,11 @@ def _quantize_index_query_weights_args(
     q_fp8 = torch.empty(
         (tokens, heads, dim), dtype=torch.float8_e4m3fn, device=q.device
     )
-    folded = torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
+    folded = (
+        torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
+        if weights_out is None
+        else weights_out
+    )
     args = (
         q,
         weights,
@@ -585,7 +525,11 @@ def _quantize_index_query_weights_args(
 
 
 def quantize_index_query_weights(
-    q: torch.Tensor, weights: torch.Tensor, softmax_scale: float
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    softmax_scale: float,
+    *,
+    weights_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize index queries to E4M3 with one scale per (token, head) and fold
     that scale and ``softmax_scale`` into the head weights, in one launch.
@@ -597,12 +541,15 @@ def quantize_index_query_weights(
         q: ``[tokens, heads, 128]`` BF16 index queries, unit stride on the last dim.
         weights: ``[tokens, heads]`` head weights, unit stride on the last dim.
         softmax_scale: Constant score scale folded into the weights.
+        weights_out: Optional contiguous combined-weight output; otherwise FP32.
 
     Returns:
         ``[tokens, heads, 128]`` contiguous E4M3 queries and ``[tokens, heads]``
-        contiguous FP32 combined weights.
+        contiguous combined weights in ``weights_out``'s dtype, or FP32.
     """
-    args, q_fp8, folded = _quantize_index_query_weights_args(q, weights, softmax_scale)
+    args, q_fp8, folded = _quantize_index_query_weights_args(
+        q, weights, softmax_scale, weights_out
+    )
     tokens, heads = q.shape[:2]
     if tokens:
         # One head per program while the grid is small, eight once rows fill the GPU.
@@ -796,19 +743,23 @@ def _combine_topk_weights_kernel(
     numel,
     BLOCK: tl.constexpr,
 ):
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < numel
     t = offs // heads
     h = offs % heads
     w = tl.load(weights_ptr + t * weights_row_stride + h, mask=mask).to(tl.float32)
-    q_scale = tl.load(q_scale_ptr + offs, mask=mask)
+    q_scale = 1.0
+    if q_scale_ptr is not None:
+        q_scale = tl.load(q_scale_ptr + offs, mask=mask)
     tl.store(out_ptr + offs, w * q_scale * softmax_scale, mask=mask)
 
 
 def combine_topk_weights(
     weights: torch.Tensor,
-    q_scale: torch.Tensor,
+    q_scale: torch.Tensor | None,
     softmax_scale: float,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Build the combined per-(token, head) weights for DSA logits scoring.
 
@@ -823,27 +774,31 @@ def combine_topk_weights(
             is required.
         q_scale: fp32 per-``(token, head)`` dequant scales with
             ``tokens * heads`` elements in row-major order (any unit-trailing
-            shape such as ``[tokens * heads, 1]`` or ``[tokens, heads, 1]``).
+            shape such as ``[tokens * heads, 1]`` or ``[tokens, heads, 1]``),
+            or None for unit query scales.
         softmax_scale: Constant score scale folded into the weights.
+        out: Optional contiguous combined-weight output; otherwise FP32.
 
     Returns:
-        ``[tokens, heads]`` contiguous fp32 combined weights.
+        ``[tokens, heads]`` contiguous combined weights in ``out``'s dtype, or FP32.
     """
     tokens, heads = weights.shape
     if weights.stride(-1) != 1:
         raise ValueError("combine_topk_weights expects unit-stride weights rows")
-    if q_scale.dtype != torch.float32:
+    if q_scale is not None and q_scale.dtype != torch.float32:
         raise TypeError(f"q_scale must be fp32, got {q_scale.dtype}")
     # The quantizer may pad the per-row scale vector (an alignment multiple of
     # its launch width); real rows lead, padding trails. 16-head indexers hit
     # this on every odd token count.
-    q_scale = q_scale.reshape(-1)
-    if q_scale.numel() < tokens * heads:
-        raise ValueError(
-            f"q_scale has {q_scale.numel()} entries for {tokens * heads} rows"
-        )
-    q_scale = q_scale[: tokens * heads]
-    out = torch.empty(tokens, heads, dtype=torch.float32, device=weights.device)
+    if q_scale is not None:
+        q_scale = q_scale.reshape(-1)
+        if q_scale.numel() < tokens * heads:
+            raise ValueError(
+                f"q_scale has {q_scale.numel()} entries for {tokens * heads} rows"
+            )
+        q_scale = q_scale[: tokens * heads]
+    if out is None:
+        out = torch.empty(tokens, heads, dtype=torch.float32, device=weights.device)
     numel = tokens * heads
     if numel == 0:
         return out
@@ -1942,6 +1897,5 @@ __all__ = [
     "local_topk_to_global_slots",
     "mark_forced_initial_local_logits",
     "quantize_index_query_weights",
-    "scrub_nonfinite_logits",
     "workspace_topk_to_global_slots",
 ]

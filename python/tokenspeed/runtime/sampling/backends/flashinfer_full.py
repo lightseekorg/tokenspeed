@@ -54,7 +54,7 @@ from tokenspeed.runtime.sampling.backends.flashinfer import (
     canonical_greedy_tokens,
     canonical_greedy_verify,
 )
-from tokenspeed.runtime.sampling.registry import register_backend
+from tokenspeed.runtime.sampling.backends.full_base import counts_for_sampling_rows
 from tokenspeed.runtime.sampling.utils import gather_token_logprobs
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
@@ -218,21 +218,12 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         self,
         logits: torch.Tensor,
         sampling_info: SamplingBatchInfo,
-        num_tokens_per_req: int = 1,
+        candidates: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """logits is [bs * num_tokens_per_req, V]. Penalty scalars are gathered
-        from the pool-indexed buffers. num_tokens_per_req > 1 is the spec-decode
-        verify() path where per-request scalars are repeat_interleave'd to
-        align with flat logits.
-        """
-
         pool_idx = sampling_info.req_pool_indices
-
-        if num_tokens_per_req > 1:
-
-            pool_idx = torch.repeat_interleave(pool_idx, num_tokens_per_req, dim=0)
-
-        counts = self._counts.index_select(0, pool_idx)  # [bs*N, V]
+        if candidates is not None and candidates.shape[1] > 1:
+            pool_idx = torch.repeat_interleave(pool_idx, candidates.shape[1], dim=0)
+        counts = counts_for_sampling_rows(self._counts, pool_idx, candidates)
         active = counts > 0
         counts_f = counts.to(logits.dtype)
         active_f = active.to(logits.dtype)
@@ -436,7 +427,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         logits = self._apply_penalties_and_bias(
             logits,
             sampling_info,
-            num_tokens_per_req=num_tokens_per_req,
+            candidates=candidates,
         )
 
         temperatures, top_ks, top_ps, min_ps, _, _ = gather_and_expand_scalars(
@@ -488,6 +479,9 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
             if use_draft_prob
             else None
         )
+        if raw_logits is not None and num_tokens_per_req > 1:
+            # The verifier writes the prefix and bonus; seed the unscored tail.
+            predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
         chain_speculative_sampling_target_only(
             predicts=predict,
             accept_index=accept_index,
@@ -546,6 +540,3 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
             )
 
         return predict, accept_length
-
-
-register_backend("flashinfer_full", FlashInferFullSamplingBackend)

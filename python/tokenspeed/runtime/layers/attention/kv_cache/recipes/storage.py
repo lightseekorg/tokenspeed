@@ -28,7 +28,10 @@ from dataclasses import dataclass, replace
 from math import lcm, prod
 from typing import Literal
 
-from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadConfig
+from tokenspeed.runtime.layers.attention.kv_cache.offload_config import (
+    KVOffloadConfig,
+    metadata_element_size,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     CacheLayout,
     CacheMemoryPlan,
@@ -63,7 +66,9 @@ class OffloadFieldWorkspace:
 
     @property
     def persistent_bytes(self) -> int:
-        return self.device_rows * self.row_bytes + sum(n * 4 for _, n in self.metadata)
+        return self.device_rows * self.row_bytes + sum(
+            n * metadata_element_size(name) for name, n in self.metadata
+        )
 
 
 @dataclass(frozen=True)
@@ -154,13 +159,14 @@ def compute_offload_capacity(
     )
     row_bytes = sum(w.row_bytes for w in unit.workspaces)
     overhead = unit.temporary_workspace_bytes + sum(
-        sum(n * 4 for _, n in w.metadata) for w in unit.workspaces
+        sum(n * metadata_element_size(name) for name, n in w.metadata)
+        for w in unit.workspaces
     )
     device_parent = unit.device_history_bytes // 2
     host_parent = unit.host_bytes // 2
     rows = ((offload.minimum_device_rows + alignment - 1) // alignment) * alignment
-    if rows >= 2**31:
-        raise ValueError("KV offload fixed hot row IDs must fit int32")
+    if rows > 2**63:
+        raise ValueError("KV offload fixed hot row IDs must fit int64")
     history_budget = device_budget_bytes - overhead - rows * row_bytes
     if probe_lcm_blocks is None:
         limits = [max_lcm_blocks, offload.host_budget_bytes // host_parent - 1]
@@ -264,8 +270,8 @@ def plan_cache_storage(
                     offload.temporary_bytes(),
                 )
             )
-            if plan.group(f.group_id).page_count * spec.rows_per_page >= 2**31:
-                raise ValueError("KV offload history row IDs must fit int32")
+            if plan.group(f.group_id).page_count * spec.rows_per_page > 2**63:
+                raise ValueError("KV offload history row IDs must fit int64")
     result = CacheStoragePlan(
         tuple(regions), tuple(bindings), tuple(workspaces), offload
     )

@@ -166,7 +166,13 @@ def test_decode_scores(captured_logits, heads, q_len):
         slot_order="selection",
     )
     dsa_ops.dsa_decode_topk(
-        q, weights, seq_lens, table, index_k_format="mxfp4", **common
+        q,
+        weights,
+        seq_lens,
+        table,
+        index_k_format="mxfp4",
+        **common,
+        logits_dtype=torch.float32,
     )
     (logits,) = captured_logits
     offsets = torch.arange(_PAGE, device="cuda")
@@ -178,7 +184,9 @@ def test_decode_scores(captured_logits, heads, q_len):
         _assert_scores(logits[row, :visible], want[0])
     # The same bytes read as fp8_scaled select no scorer.
     with pytest.raises(NoKernelFoundError):
-        dsa_ops.dsa_decode_topk(q, weights, seq_lens, table, **common)
+        dsa_ops.dsa_decode_topk(
+            q, weights, seq_lens, table, **common, logits_dtype=torch.float32
+        )
 
 
 @pytest.mark.parametrize("heads", [32, 64])

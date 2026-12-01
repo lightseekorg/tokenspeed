@@ -1,0 +1,476 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""sm100 DeepGEMM DSA scoring of mxfp4 queries over mxfp4 index-K pages.
+
+Each page holds 64 rows of 64 nibble-packed E2M1 code bytes, then each row's
+four UE8M0 scales as one 4-byte word: DSV4.1's 68-byte index rows, as a
+packed ``[slots, 68]`` plane that starts inside a larger buffer, as an arena
+plane does. The decode, prefill and KVP candidate leaves must score as FP32 over
+the ``cache_unpack`` queries and keys (E2M1 times a power of two is exact, so
+only the summation order differs), the candidate leaf must keep a KVP rank's
+top-scoring owned positions, and the decode facade must reach the leaves only
+when the caller names the format.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from tokenspeed_kernel.platform import current_platform
+
+platform = current_platform()
+if not (
+    torch.cuda.is_available()
+    and platform.is_nvidia
+    and platform.is_blackwell
+    and platform.arch_version.minor <= 3
+):
+    pytest.skip("the mxfp4 DSA leaves serve sm100-sm103", allow_module_level=True)
+
+from tokenspeed_kernel._optional import has_optional_package  # noqa: E402
+
+if not has_optional_package("deep_gemm"):
+    pytest.skip("the mxfp4 DSA leaves need deep_gemm", allow_module_level=True)
+
+from tokenspeed_kernel.ops.attention import dsa as dsa_ops  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa import deep_gemm as dsa_deep_gemm  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsv41.triton import (  # noqa: E402
+    cache_pack,
+    cache_unpack,
+)
+from tokenspeed_kernel.selection import NoKernelFoundError  # noqa: E402
+
+_PAGE, _DIM, _SCALE = 64, 128, 0.0123
+
+
+def _mxfp4_plane(keys: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``[slots, 128]`` keys as a packed ``[slots, 68]`` mxfp4 plane one page
+    into a larger buffer, and the keys it dequantizes to."""
+    packed = cache_pack(keys, "index", None).view(-1, _PAGE, 68)
+    pages = torch.cat(
+        (
+            packed[:, :, :64].reshape(-1, _PAGE * 64),
+            packed[:, :, 64:].reshape(-1, _PAGE * 4),
+        ),
+        dim=1,
+    )
+    buffer = torch.zeros(
+        (pages.shape[0] + 1) * _PAGE * 68, device="cuda", dtype=torch.uint8
+    )
+    plane = buffer[_PAGE * 68 :].view(-1, 68)
+    plane.copy_(pages.view(-1, 68))
+    return plane, cache_unpack(packed.view(-1, 68), "index", None).float()
+
+
+def _mxfp4_query(
+    tokens: int, heads: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """mxfp4 query codes and scale words, and the queries they dequantize to."""
+    q = torch.randn(tokens, heads, _DIM, device="cuda", dtype=torch.bfloat16) * 3
+    codes, scales = dsa_ops.dsa_quantize_index_query_mxfp4(q)
+    packed = cache_pack(q.reshape(-1, _DIM), "index", None)
+    values = cache_unpack(packed, "index", None).float().view(tokens, heads, _DIM)
+    return codes, scales, values
+
+
+def _reference(values, weights, keys):
+    dots = torch.einsum("thd,nd->thn", values, keys)
+    return _SCALE * (torch.relu(dots) * weights[:, :, None]).sum(1)
+
+
+def _assert_scores(got: torch.Tensor, want: torch.Tensor) -> None:
+    assert (got - want).abs().max().item() <= 1e-5 * want.abs().max().item() + 1e-6
+
+
+@pytest.fixture
+def captured_logits(monkeypatch):
+    """DeepGEMM's logits as both leaves hand them to the top-k."""
+    logits = []
+    widen = dsa_deep_gemm._widen_logits_rows
+
+    def spy(scores):
+        logits.append(scores.clone())
+        return widen(scores)
+
+    monkeypatch.setattr(dsa_deep_gemm, "_widen_logits_rows", spy)
+    return logits
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+@pytest.mark.parametrize("q_len", [1, 4])
+def test_decode_scores(captured_logits, heads, q_len):
+    torch.manual_seed(0)
+    pages = 96
+    plane, keys = _mxfp4_plane(
+        torch.randn(pages * _PAGE, _DIM, device="cuda", dtype=torch.bfloat16),
+    )
+    seq_lens = torch.tensor([3000, 777, 4100, 64], device="cuda", dtype=torch.int32)
+    table = torch.stack(
+        [torch.randperm(pages, device="cuda")[:66] for _ in range(4)]
+    ).to(torch.int32)
+    q, q_scales, values = _mxfp4_query(4 * q_len, heads)
+    weights = torch.rand(4 * q_len, heads, device="cuda")
+    seq_lens_2d = seq_lens.repeat_interleave(q_len)[:, None].contiguous()
+    common = dict(
+        page_size=_PAGE,
+        topk=2048,
+        softmax_scale=_SCALE,
+        batch_invariant=False,
+        q_len_per_req=q_len,
+        index_k_cache=plane,
+        q_scales=q_scales,
+        seq_lens_2d=seq_lens_2d,
+        plan=dsa_ops.dsa_plan(page_size=_PAGE, seq_lens_2d=seq_lens_2d),
+        slot_order="selection",
+    )
+    topk, counts = dsa_ops.dsa_decode_topk(
+        q,
+        weights,
+        seq_lens,
+        table,
+        index_k_format="mxfp4",
+        **common,
+        logits_dtype=torch.float32,
+    )
+    (logits,) = captured_logits
+    offsets = torch.arange(_PAGE, device="cuda")
+    for row in range(4 * q_len):
+        req = row // q_len
+        visible = int(seq_lens[req]) - (q_len - 1) + row % q_len
+        slots = (table[req].long()[:, None] * _PAGE + offsets).reshape(-1)[:visible]
+        want = _reference(values[row : row + 1], weights[row : row + 1], keys[slots])
+        _assert_scores(logits[row, :visible], want[0])
+        # Every selected slot is one of the row's visible slots.
+        assert int(counts[row]) == min(2048, visible)
+        chosen = topk[row, : int(counts[row])].long()
+        assert torch.isin(chosen, slots).all()
+    # The same bytes read as fp8_scaled select no scorer.
+    with pytest.raises(NoKernelFoundError):
+        dsa_ops.dsa_decode_topk(
+            q, weights, seq_lens, table, **common, logits_dtype=torch.float32
+        )
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+def test_prefill_scores(captured_logits, heads):
+    torch.manual_seed(1)
+    pages, rows, tokens = 80, 3000, 300
+    plane, keys = _mxfp4_plane(
+        torch.randn(pages * _PAGE, _DIM, device="cuda", dtype=torch.bfloat16),
+    )
+    workspace = torch.randperm(pages * _PAGE, device="cuda")[:rows]
+    q, q_scales, values = _mxfp4_query(tokens, heads)
+    weights = torch.rand(tokens, heads, device="cuda")
+    ends = torch.randint(1, rows + 1, (tokens,), device="cuda", dtype=torch.int32)
+    starts = (ends // 3).to(torch.int32)
+    dsa_ops.dsa_prefill_topk(
+        q,
+        weights,
+        workspace,
+        starts,
+        ends,
+        topk=2048,
+        softmax_scale=_SCALE,
+        batch_invariant=False,
+        index_k_cache=plane,
+        page_size=_PAGE,
+        q_scales=q_scales,
+        max_logits_bytes=None,
+        candidate_lens_cpu=(ends - starts).cpu(),
+        slot_order="selection",
+        index_k_format="mxfp4",
+        logits_dtype=torch.float32,
+    )
+    (logits,) = captured_logits
+    # DeepGEMM's column j of a row scores workspace row starts[row] + j.
+    columns = torch.arange(logits.shape[1], device="cuda")[None]
+    live = columns < (ends - starts)[:, None]
+    every_row = _reference(values, weights, keys[workspace])
+    want = every_row.gather(1, (starts.long()[:, None] + columns).clamp(max=rows - 1))
+    _assert_scores(torch.where(live, logits, 0.0), torch.where(live, want, 0.0))
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+@pytest.mark.parametrize("group", [1, 4])
+def test_index_candidates_select_owned_top_scores(heads, group):
+    torch.manual_seed(2)
+    pages, columns, topk = 96, 66, 1024
+    plane, keys = _mxfp4_plane(
+        torch.randn(pages * _PAGE, _DIM, device="cuda", dtype=torch.bfloat16),
+    )
+    # This KVP rank owns every other page of each request; -1 marks the pages
+    # other ranks own, and page 0 is the null page.
+    table = torch.stack(
+        [torch.randperm(pages - 1, device="cuda")[:columns] + 1 for _ in range(4)]
+    ).to(torch.int32)
+    table[:, 1::2] = -1
+    # ``group`` verify rows per request, each with its own causal length.
+    requests = torch.arange(4, device="cuda", dtype=torch.int32).repeat_interleave(
+        group
+    )
+    causal_lens = torch.tensor(
+        [n - (group - 1) + i for n in (3000, 777, 4100, 64) for i in range(group)],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    q, q_scales, values = _mxfp4_query(4 * group, heads)
+    weights = torch.rand(4 * group, heads, device="cuda")
+    inputs = (q, weights, plane, table, requests, causal_lens)
+    planned = dsa_ops.plan_dsa_index_candidates(
+        *inputs, page_size=_PAGE, index_k_format="mxfp4", logits_dtype=torch.float32
+    )
+    assert planned.kernel == "deep_gemm_dsa_index_candidates_mxfp4"
+    offsets, scores = dsa_ops.dsa_index_candidates(
+        *inputs,
+        page_size=_PAGE,
+        topk=topk,
+        softmax_scale=_SCALE,
+        initial_tokens=0,
+        local_tokens=0,
+        solution=None,
+        pages=planned,
+        q_scales=q_scales,
+        query_group_size=group,
+        index_k_format="mxfp4",
+        logits_dtype=torch.float32,
+    )
+    for row in range(4 * group):
+        visible = torch.arange(int(causal_lens[row]), device="cuda")
+        page = table[int(requests[row])].long()[visible // _PAGE]
+        owned = visible[page >= 0]
+        slots = page[page >= 0] * _PAGE + owned % _PAGE
+        want = _reference(values[row : row + 1], weights[row : row + 1], keys[slots])[0]
+        chosen = offsets[row].long()
+        valid = chosen >= 0
+        assert int(valid.sum()) == min(topk, owned.numel())
+        assert torch.isneginf(scores[row][~valid]).all()
+        # Every candidate is an owned, visible position carrying its score...
+        where = torch.searchsorted(owned, chosen[valid])
+        assert torch.equal(owned[where.clamp(max=owned.numel() - 1)], chosen[valid])
+        _assert_scores(scores[row][valid], want[where])
+        # ...and no position left out scores above the candidates.
+        left_out = torch.ones_like(want, dtype=torch.bool)
+        left_out[where] = False
+        if left_out.any():
+            tol = 1e-5 * want.abs().max().item() + 1e-6
+            assert want[left_out].max() <= scores[row][valid].min() + tol
+
+
+@pytest.mark.parametrize("index_k_format", ["fp8_scaled", "mxfp4"])
+@pytest.mark.parametrize("mode", ["prefill", "decode", "candidates"])
+def test_bf16_topk_reads_deep_gemm_logits(index_k_format, mode):
+    import deep_gemm
+    from tokenspeed_kernel.ops.attention.dsa.triton import quantize_index_query_weights
+    from tokenspeed_kernel.ops.kvcache.index_k_scale import UNIT_UE8M0_X4
+
+    torch.manual_seed(13)
+    tokens, heads, slots, topk = 5, 32, 4096, 512
+    q = torch.randn(tokens, heads, _DIM, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(slots, _DIM, device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(tokens, heads, device="cuda", dtype=torch.bfloat16)
+    if index_k_format == "mxfp4":
+        plane, _ = _mxfp4_plane(k)
+        query, q_scales = dsa_ops.dsa_quantize_index_query_mxfp4(q)
+        packed_k = cache_pack(k, "index", None)
+        keys = (
+            packed_k[:, :64].contiguous().view(torch.int8),
+            packed_k[:, 64:].contiguous().view(torch.int32).flatten(),
+        )
+        query_values = query.view(torch.int8)
+        query_scales = q_scales
+        folded = (weights.float() * _SCALE).to(torch.bfloat16)
+    else:
+        query, q_scales = q, None
+        query_values, folded = quantize_index_query_weights(q, weights, _SCALE)
+        folded = folded.to(torch.bfloat16)
+        query_scales = torch.full(
+            (tokens, heads), UNIT_UE8M0_X4, device="cuda", dtype=torch.int32
+        )
+        keys = (
+            k.to(torch.float8_e4m3fn),
+            torch.full((slots,), UNIT_UE8M0_X4, device="cuda", dtype=torch.int32),
+        )
+        plane = torch.cat(
+            (
+                keys[0].view(torch.uint8).view(-1, _PAGE * _DIM),
+                keys[1].view(torch.uint8).view(-1, _PAGE * 4),
+            ),
+            1,
+        ).view(slots, -1)
+    table = torch.arange(slots // _PAGE, device="cuda", dtype=torch.int32)[None]
+    ends = torch.arange(slots - tokens + 1, slots + 1, device="cuda", dtype=torch.int32)
+    starts = torch.zeros_like(ends)
+    common = dict(
+        page_size=_PAGE,
+        topk=topk,
+        softmax_scale=_SCALE,
+        index_k_format=index_k_format,
+        logits_dtype=torch.bfloat16,
+    )
+    if mode == "prefill":
+        reference = deep_gemm.fp8_fp4_mqa_logits(
+            (query_values, query_scales),
+            keys,
+            folded,
+            starts,
+            ends,
+            max_seqlen_k=slots,
+        )
+        selected, counts = dsa_ops.dsa_prefill_topk(
+            query,
+            weights,
+            torch.arange(slots, device="cuda"),
+            starts,
+            ends,
+            index_k_cache=plane,
+            q_scales=q_scales,
+            candidate_lens_cpu=ends.cpu(),
+            max_logits_bytes=slots * 2 * 2,
+            batch_invariant=False,
+            slot_order="selection",
+            solution="deep_gemm",
+            **common,
+        )
+    else:
+        row_ids = torch.arange(tokens, device="cuda", dtype=torch.int32)
+        lengths = ends[:, None].contiguous()
+        plan = deep_gemm.get_paged_mqa_logits_metadata(
+            lengths,
+            _PAGE,
+            deep_gemm.get_num_sms(),
+            indices=row_ids,
+        )
+        reference = deep_gemm.fp8_fp4_paged_mqa_logits(
+            (query_values[:, None], query_scales[:, None]),
+            plane.view(-1, _PAGE, 1, plane.shape[-1]),
+            folded,
+            lengths,
+            table.expand(tokens, -1).contiguous(),
+            plan,
+            slots,
+            indices=row_ids,
+        )
+        if mode == "decode":
+            selected, counts = dsa_ops.dsa_decode_topk(
+                query,
+                weights,
+                ends[-1:],
+                table,
+                q_len_per_req=tokens,
+                index_k_cache=plane,
+                q_scales=q_scales,
+                seq_lens_2d=lengths,
+                plan=plan,
+                batch_invariant=False,
+                slot_order="selection",
+                solution="deep_gemm",
+                **common,
+            )
+        else:
+            selected, scores = dsa_ops.dsa_index_candidates(
+                query,
+                weights,
+                plane,
+                table,
+                torch.zeros_like(ends),
+                ends,
+                initial_tokens=0,
+                local_tokens=0,
+                solution="deep_gemm",
+                q_scales=q_scales,
+                **common,
+            )
+            counts = (selected >= 0).sum(1)
+            torch.testing.assert_close(
+                scores, reference.gather(1, selected.long()).float(), rtol=0, atol=0
+            )
+    assert reference.dtype == torch.bfloat16
+    assert torch.all(counts == topk)
+    assert torch.all((selected >= 0) & (selected < ends[:, None]))
+    ordered = selected.sort(1).values
+    assert torch.all(ordered[:, 1:] != ordered[:, :-1])
+    reference = reference.masked_fill(
+        torch.arange(reference.shape[1], device="cuda")[None] >= ends[:, None],
+        -float("inf"),
+    )
+    if mode == "candidates":
+        reference[:, :_PAGE] = -float("inf")  # Page zero is the reserved null page.
+    got = reference.gather(1, selected.long()).sort(1).values
+    want = reference.topk(topk, dim=1).values.sort(1).values
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode", "candidates"])
+def test_bf16_logits_cannot_override_an_fp32_only_scorer(mode):
+    q = torch.empty(1, 32, _DIM, device="cuda", dtype=torch.bfloat16)
+    weights = torch.empty(1, 32, device="cuda")
+    cache = torch.empty(_PAGE, 132, device="cuda", dtype=torch.uint8)
+    lengths = torch.ones(1, device="cuda", dtype=torch.int32)
+    table = torch.ones(1, 1, device="cuda", dtype=torch.int32)
+    common = dict(
+        logits_dtype=torch.bfloat16, topk=512, softmax_scale=1.0, page_size=_PAGE
+    )
+    with pytest.raises(NoKernelFoundError, match="logits_dtype"):
+        if mode == "prefill":
+            dsa_ops.dsa_prefill_topk(
+                q,
+                weights,
+                table.flatten().long(),
+                lengths - 1,
+                lengths,
+                index_k_cache=cache,
+                batch_invariant=False,
+                slot_order="selection",
+                override="triton_dsa_prefill_topk_fp8",
+                **common,
+            )
+        elif mode == "decode":
+            dsa_ops.dsa_decode_topk(
+                q,
+                weights,
+                lengths,
+                table,
+                index_k_cache=cache,
+                batch_invariant=False,
+                slot_order="selection",
+                override="triton_dsa_decode_topk_fp8",
+                **common,
+            )
+        else:
+            from tokenspeed_kernel.selection import kernel_override
+
+            with kernel_override(
+                "attention",
+                "dsa_index_candidates",
+                "triton_dsa_sharded_index_candidates",
+            ):
+                dsa_ops.dsa_index_candidates(
+                    q,
+                    weights,
+                    cache,
+                    table,
+                    lengths - 1,
+                    lengths,
+                    initial_tokens=0,
+                    local_tokens=0,
+                    solution=None,
+                    **common,
+                )

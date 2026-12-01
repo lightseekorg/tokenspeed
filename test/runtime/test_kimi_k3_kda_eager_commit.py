@@ -748,46 +748,21 @@ def test_reordered_state_groups_are_the_same_geometry():
 
 def test_a_rejected_hybrid_rebind_moves_no_child():
     """The router accepts a pool the state backend rejects; two-phase binding must move nothing."""
-    from tokenspeed.runtime.layers.attention.backends.paged.router import (
-        CacheGroupRouter,
-    )
+    from dataclasses import replace
+
+    from tokenspeed.runtime.configs.model_config import AttentionArch
+    from tokenspeed.runtime.layers.attention.registry import create_paged_router
 
     harness = _Harness(draft_tokens=T)
-    leaves = []
-
-    def leaf_factory(group_id, granularity):
-        leaf = SimpleNamespace(group_id=group_id, cache_pool=None)
-        leaf.validate_cache_pool = lambda pool: None
-        leaf.set_cache_pool = leaf._bind = lambda pool: setattr(
-            leaf, "cache_pool", pool
-        )
-        leaves.append(leaf)
-        return leaf
-
-    router = CacheGroupRouter(
-        leaf_factory,
-        is_draft=False,
-        spec_num_tokens=T,
-        device=DEV,
-        consumed_group_ids=None,
-    )
+    config = replace(harness.config, components=_kimi_recipe().attn_config.components)
+    router = create_paged_router(config, AttentionArch.MLA)
     hybrid = HybridLinearAttnBackend(router, harness.backend, [])
     hybrid.set_cache_pool(harness.pool)
+    leaves = tuple(router.leaves.values())
     assert leaves and all(leaf.cache_pool is harness.pool for leaf in leaves)
 
-    def retyped(layer, name):
-        component = harness.pool.get_component(layer, name)
-        if name == "conv_state":
-            return component.to(
-                torch.float32 if component.dtype != torch.float32 else torch.float16
-            )
-        return component
-
-    retyped_pool = SimpleNamespace(
-        arena=harness.pool.arena,
-        paged_group_ids=harness.pool.paged_group_ids,
-        state_group_by_layer=harness.pool.state_group_by_layer,
-        get_component=retyped,
+    retyped_pool = _make_kimi_pool(
+        DEV, usable_pages=harness.contract.num_lcm_blocks, mamba_ssm_dtype="bfloat16"
     )
     router.validate_cache_pool(retyped_pool)
     with pytest.raises(RuntimeError, match="different state geometry"):

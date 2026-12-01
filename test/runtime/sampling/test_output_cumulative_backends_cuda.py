@@ -71,7 +71,7 @@ def backend_pair(request):
     }
     implementation = implementations[request.param]
 
-    def create(*, logprob_order):
+    def create(*, logprob_order, width=1):
         config = SamplingBackendConfig(
             synthetic_acceptance_length=None,
             enable_speculative_sampling=False,
@@ -79,7 +79,7 @@ def backend_pair(request):
             logprob_order=logprob_order,
             enable_output_logprobs=True,
             max_bs=4,
-            max_draft_tokens_per_req=1,
+            max_draft_tokens_per_req=width,
             max_req_pool_size=POOL,
             vocab_size=VOCAB,
             device="cuda",
@@ -255,3 +255,40 @@ def test_shared_metadata_preserves_tokens_and_logprobs(
             global_server_args_dict.pop("numerics", None)
         else:
             global_server_args_dict["numerics"] = previous
+
+
+def test_chain_scores_rejected_tail_with_valid_targets(backend_pair, monkeypatch):
+    from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    width = 8
+    _, create = backend_pair
+    backend, _ = create(logprob_order="torch", width=width)
+    info = SamplingBatchInfo(
+        req_pool_indices=torch.tensor([1], device="cuda"),
+        valid_cache_lengths=torch.zeros(POOL + 1, dtype=torch.int32, device="cuda"),
+    )
+    # Fill the reusable prediction buffer with a different, fully accepted chain.
+    for step, expected_length in enumerate((width, 1)):
+        backend.prepare_step(
+            [step + 1],
+            [1],
+            [SamplingParams(temperature=0.0, top_k=1, seed=0)],
+            num_tokens_per_req=width,
+        )
+        targets = torch.arange(width, device="cuda") + step * width
+        logits = torch.zeros((width, VOCAB), device="cuda")
+        logits.scatter_(1, targets[:, None], 12.0)
+        candidates = torch.zeros((1, width), device="cuda", dtype=torch.int32)
+        candidates[0, 1:] = targets[:-1]
+        if step:
+            candidates[0, 1] = VOCAB - 1
+        out = LogitsProcessorOutput(next_token_logits=logits.clone())
+        tokens, lengths = backend.verify(out, info, candidates, tree=None)
+        assert lengths.item() == expected_length
+        assert torch.equal(tokens[:expected_length], targets[:expected_length])
+        expected = logits.log_softmax(-1).gather(1, targets[:, None]).flatten()
+        torch.testing.assert_close(out.next_token_logprobs, expected)

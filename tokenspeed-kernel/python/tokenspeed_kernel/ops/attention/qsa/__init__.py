@@ -26,6 +26,7 @@ from collections.abc import Iterable
 import torch
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
 from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import resolve_kernel_override, select_kernel
 from tokenspeed_kernel.signature import (
@@ -311,6 +312,30 @@ def qsa_sparse_attention(
 # ===-----------------------------------------------------------------------===#
 # QSA BF16 KV Scratch
 # ===-----------------------------------------------------------------------===#
+
+
+def qsa_prefill_reads_fp8_cache(q_heads: int, kv_heads: int) -> bool:
+    """Whether large QSA prefill calls attend an FP8 E4M3 cache directly.
+
+    On SM107 the direct-slot CuTe kernel's FP8 prefill tactic, which serves
+    twelve query heads per KV head over two KV heads, beats copying the call's
+    pages into the BF16 scratch. Other GPUs and head geometries keep the
+    scratch.
+
+    Args:
+        q_heads: Query heads per rank.
+        kv_heads: KV heads per rank.
+
+    Returns:
+        True when prefill calls should read the FP8 cache directly.
+    """
+    platform = current_platform()
+    return (
+        platform.is_nvidia
+        and platform.arch_version == ArchVersion(10, 7)
+        and kv_heads == 2
+        and q_heads == 12 * kv_heads
+    )
 
 
 def qsa_bf16_scratch_pages(seq_lens: Iterable[int], page_size: int) -> int:
@@ -838,6 +863,7 @@ __all__ = [
     "qsa_block_scores",
     "qsa_block_topk_select",
     "qsa_block_topk_stream",
+    "qsa_prefill_reads_fp8_cache",
     "qsa_sparse_attention",
     "QSASparseMetadata",
     "QSAWorkspace",

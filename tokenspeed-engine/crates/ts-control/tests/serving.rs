@@ -324,6 +324,8 @@ type PrefillRow = (usize, String, i32);
 /// `ack_polls` polls later, and never while `ack_gate` is closed.
 #[derive(Default)]
 struct FakeDevice {
+    /// Metadata replies must precede the next device dispatch.
+    required_demote_ack: Option<Arc<Mutex<Vec<ControlOutput>>>>,
     /// Exported gauges checked against the actual dispatch.
     metrics_dir: Option<PathBuf>,
     /// Every data-plane admission must already have a fresh identity.
@@ -634,6 +636,7 @@ impl TransferPeer for FakePeer {
                         events.push(match role {
                             Role::Prefill => PdEvent::Succeeded(rid.clone()),
                             _ => PdEvent::RemotePrefillDone(RemotePrefill {
+                                bootstrap_topk_row: None,
                                 rid: rid.clone(),
                                 bootstrap_token: room.sent.expect("sent with the KV"),
                                 kv_ready_at: (
@@ -656,7 +659,14 @@ impl TransferPeer for FakePeer {
         Ok(events)
     }
 
-    fn record_usage(&mut self, _rid: &str, _cached_tokens: i64, _bootstrap_logprob: Option<f64>) {}
+    fn record_usage(
+        &mut self,
+        _rid: &str,
+        _cached_tokens: i64,
+        _bootstrap_logprob: Option<f64>,
+        _bootstrap_topk_row: Option<&[u8]>,
+    ) {
+    }
 
     fn has_in_flight(&self) -> bool {
         !self.tracked.is_empty()
@@ -782,6 +792,15 @@ impl DataPlane for FakeDevice {
         plan: ExecutionPlan,
         dispatch: &Dispatch<'_>,
     ) -> Result<Option<ForwardResult>, DataPlaneError> {
+        if let Some(replies) = self.required_demote_ack.take() {
+            let replies = replies.lock().unwrap();
+            assert!(
+                matches!(replies.as_slice(),
+                [ControlOutput::DemoteSessions(session), ControlOutput::DemoteCacheGroups(group)]
+                if session.success && group.success),
+                "metadata ACKs must arrive before dispatching the next forward"
+            );
+        }
         if let Some(id) = dispatch.retirement_id {
             self.replay_pending
                 .push_back((id, self.replay_ack_polls.unwrap()));
@@ -1851,8 +1870,10 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
             reasoning: None,
             reasoning_usage: None,
             logprobs: LogprobServability {
+                full_vocab_top_k: 0,
                 supports_prompt_logprobs: true,
                 logprob_order: "torch".to_owned(),
+                blockwise_logprob_order: false,
                 pipeline_parallel: pipeline,
                 disaggregated: pd.is_some(),
                 lm_head_tp_under_dp: false,
@@ -10088,6 +10109,60 @@ fn a_round_looks_up_its_new_prompts_in_one_request_before_its_plan() {
 }
 
 #[test]
+fn metadata_demotion_ack_precedes_the_next_forward() {
+    for depth in [0, 1] {
+        let setup = Setup::default();
+        let (mut listeners, addresses) = mesh_listeners(1);
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let mut device = fake_device(Layout::Single, 0, &setup);
+        let plans = device.plans.clone();
+        device.required_demote_ack = Some(replies.clone());
+        let mut script: Script = vec![Vec::new(); 10];
+        script[0] = vec![
+            EngineRequest::Control(Box::new(ControlRequest::DemoteSessions(
+                ts_wire::control::DemoteSessionsReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                    session_ids: vec!["finished".into()],
+                    ended: true,
+                },
+            ))),
+            EngineRequest::Control(Box::new(ControlRequest::DemoteCacheGroups(
+                ts_wire::control::DemoteCacheGroupsReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                    cache_group_ids: vec!["finished".into()],
+                    ended: true,
+                },
+            ))),
+            EngineRequest::Add(Box::new(request("next", 16, budget(3)))),
+        ];
+        let frontend = ScriptedFrontend {
+            input: None,
+            script: script.into(),
+            react: no_reaction,
+            reacted: Vec::new(),
+            replies: replies.clone(),
+            finished: Arc::new(Mutex::new(Vec::new())),
+            outputs: Arc::new(Mutex::new(Vec::new())),
+        };
+        let spec = RankSpec {
+            rank: 0,
+            layout: Layout::Single,
+            tiers: Tiers::DeviceOnly,
+            config: loop_config(depth, false, &setup),
+            setup,
+            mesh_listener: listeners.pop().unwrap(),
+            addresses,
+            scheduler_observer: None,
+        };
+        run_rank(spec, device, None, || frontend, &AtomicBool::new(false)).unwrap();
+        assert!(!plans.lock().unwrap().is_empty());
+        assert_eq!(replies.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
 fn a_failed_lookup_stops_the_engine_and_plans_nothing_for_its_prompt() {
     let mut script: Script = vec![Vec::new(); 20];
     script[0] = vec![add("asked", 1, 64, 2)];
@@ -10456,3 +10531,51 @@ fn with_a_pool_weight_loads_and_forward_reloads_are_refused_as_they_arrive() {
 
 #[path = "serving/test_epd_retirement.rs"]
 mod test_epd_retirement;
+
+#[test]
+fn metadata_demotion_agrees_on_mirrored_schedulers_without_a_forward() {
+    for layout in [Layout::Single, Layout::Tp(2), Layout::Dp(2)] {
+        let (_, _, engines) = layout.sizes();
+        let mut script: Script = vec![Vec::new(); 3];
+        script[0] = vec![
+            EngineRequest::Control(Box::new(ControlRequest::DemoteSessions(
+                ts_wire::control::DemoteSessionsReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                    session_ids: vec!["ended".into()],
+                    ended: true,
+                },
+            ))),
+            EngineRequest::Control(Box::new(ControlRequest::DemoteCacheGroups(
+                ts_wire::control::DemoteCacheGroupsReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                    cache_group_ids: vec!["ended".into()],
+                    ended: true,
+                },
+            ))),
+        ];
+        let ranks = run_scripted(
+            layout,
+            0,
+            Tiers::DeviceOnly,
+            Setup::default(),
+            vec![script; engines],
+            no_reaction,
+        );
+        let mut owners = 0;
+        for rank in ranks {
+            assert_eq!(rank.outcome, Ok(()));
+            assert_eq!(rank.forwards, 0);
+            if !rank.replies.is_empty() {
+                owners += 1;
+                assert!(matches!(&rank.replies[0], ControlOutput::DemoteSessions(r) if r.success));
+                assert!(
+                    matches!(&rank.replies[1], ControlOutput::DemoteCacheGroups(r) if r.success)
+                );
+                assert_eq!(rank.replies.len(), 2);
+            }
+        }
+        assert_eq!(owners, engines);
+    }
+}

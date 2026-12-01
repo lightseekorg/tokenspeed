@@ -601,7 +601,120 @@ def iris_lamport_word_max(
     return state.run(words, out)
 
 
+# Columns per FP8 scale group of the optional quantized norm output, and the
+# token-group quantizer's constants that the fused epilogue reproduces.
+FP8_GROUP_SIZE = 128
+FP8_E4M3_MAX = 448.0
+FP8_SCALE_EPS = 1e-10
+
+
+def check_fp8_group_outputs(
+    rows: int,
+    width: int,
+    fp8_out: torch.Tensor | None,
+    fp8_scales_out: torch.Tensor | None,
+) -> bool:
+    """Validate the optional FP8 outputs of a fused norm; return if requested.
+
+    Args:
+        rows: Rows of the norm output.
+        width: Columns of the norm output, a multiple of ``FP8_GROUP_SIZE``
+            when the outputs are requested.
+        fp8_out: Contiguous ``torch.float8_e4m3fn [rows, width]`` codes, or
+            None.
+        fp8_scales_out: Contiguous FP32 ``[rows, width // FP8_GROUP_SIZE]``
+            scales, or None; given exactly when ``fp8_out`` is.
+
+    Returns:
+        Whether the FP8 outputs are requested.
+
+    Raises:
+        ValueError: Only one of the two is given, or one does not match.
+    """
+    if fp8_out is None and fp8_scales_out is None:
+        return False
+    if fp8_out is None or fp8_scales_out is None:
+        raise ValueError("fp8_out and fp8_scales_out must be given together")
+    if width % FP8_GROUP_SIZE:
+        raise ValueError(
+            f"FP8 group outputs need a width divisible by {FP8_GROUP_SIZE}, "
+            f"got {width}"
+        )
+    groups = width // FP8_GROUP_SIZE
+    for name, tensor, shape, dtype in (
+        ("fp8_out", fp8_out, (rows, width), torch.float8_e4m3fn),
+        ("fp8_scales_out", fp8_scales_out, (rows, groups), torch.float32),
+    ):
+        if (
+            tuple(tensor.shape) != shape
+            or tensor.dtype != dtype
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(
+                f"{name} must be a contiguous {dtype} {list(shape)}, got a "
+                f"{tensor.dtype} {list(tensor.shape)} with strides "
+                f"{tensor.stride()}"
+            )
+    return True
+
+
+def fp8_group_quantize_into(
+    values: torch.Tensor, fp8_out: torch.Tensor, fp8_scales_out: torch.Tensor
+) -> None:
+    """Quantize BF16 rows per 128-column group into the given FP8 outputs.
+
+    The standalone token-group quantizer in its reciprocal form: per group,
+    ``scale = max(amax, 1e-10) / 448`` and ``code = e4m3(clamp(y * (1 /
+    scale), -448, 448))``, all in FP32. The row-owned kernel's epilogue
+    (``_iris_fp8_group_quantize``) reproduces it bit for bit; routes without
+    that epilogue run this on their norm output.
+
+    Args:
+        values: Contiguous BF16 ``[rows, width]`` values.
+        fp8_out: Codes destination, as ``check_fp8_group_outputs`` requires.
+        fp8_scales_out: Scales destination, as ``check_fp8_group_outputs``
+            requires.
+    """
+    from tokenspeed_kernel.ops.quantization.triton import (
+        _fp8_token_group_quantize_kernel,
+    )
+
+    rows, width = values.shape
+    assert values.dtype == torch.bfloat16 and values.is_contiguous()
+    check_fp8_group_outputs(rows, width, fp8_out, fp8_scales_out)
+    groups = rows * (width // FP8_GROUP_SIZE)
+    if groups == 0:
+        return
+    # Consecutive groups per single-wave program, the tile the quantizer
+    # takes for its reciprocal form on gfx950; no code depends on the tile.
+    groups_per_program = 16
+    _fp8_token_group_quantize_kernel[(triton.cdiv(groups, groups_per_program),)](
+        values,
+        fp8_out,
+        fp8_scales_out,
+        groups,
+        FP8_GROUP_SIZE,
+        FP8_SCALE_EPS,
+        -FP8_E4M3_MAX,
+        FP8_E4M3_MAX,
+        BLOCK=FP8_GROUP_SIZE,
+        GROUPS_PER_PROGRAM=groups_per_program,
+        USE_RECIPROCAL=True,
+        num_warps=1,
+        num_stages=1,
+    )
+
+
 class IrisAllReduceResidualRMSNorm(object):
+    """Fused all-reduce, residual add and RMSNorm of one group and width.
+
+    Where the row-owned Lamport kernel serves the group and width (gfx950,
+    TP4/TP8, ``LamportResidualRMSNorm.supported``), every call reduces
+    through it in one launch per window of up to ``MAX_ROWS`` rows, reading
+    the caller's partial in place: no staging copy and no device barrier.
+    Otherwise decode-sized rows take the sentinel mailbox below and larger
+    ones the staged pull between two device barriers.
+    """
 
     def __init__(
         self,
@@ -637,16 +750,24 @@ class IrisAllReduceResidualRMSNorm(object):
         if heap_size is None:
             buf_bytes = max_token_num * hidden_dim * dtype.itemsize
             heap_size = max(1 << 28, 4 * buf_bytes + (16 << 20))
-        free_gpu_memory_begin = _get_available_gpu_memory(torch.cuda.current_device())
         from tokenspeed_kernel.ops.communication._iris import get_or_create_context
 
         self._ctx = get_or_create_context(heap_size=heap_size)
-        self._input_buf = self._ctx.zeros((max_token_num, hidden_dim), dtype=dtype)
-        free_gpu_memory_after = _get_available_gpu_memory(torch.cuda.current_device())
-        logger.info(
-            "Iris AR+RMSNorm symmetric-heap buffer allocated: "
-            f"{free_gpu_memory_begin - free_gpu_memory_after!s} GB",
-        )
+        self._row_owned: "LamportResidualRMSNorm | None" = self._prepare_row_owned()
+        self._input_buf: torch.Tensor | None = None
+        self._lamport = None
+        if self._row_owned is None:
+            free_gpu_memory_begin = _get_available_gpu_memory(
+                torch.cuda.current_device()
+            )
+            self._input_buf = self._ctx.zeros((max_token_num, hidden_dim), dtype=dtype)
+            free_gpu_memory_after = _get_available_gpu_memory(
+                torch.cuda.current_device()
+            )
+            logger.info(
+                "Iris AR+RMSNorm symmetric-heap buffer allocated: "
+                f"{free_gpu_memory_begin - free_gpu_memory_after!s} GB",
+            )
 
         self._rank_start = 0
         self._rank_stride = 1
@@ -660,7 +781,39 @@ class IrisAllReduceResidualRMSNorm(object):
             if persistent
             else 0
         )
-        self._lamport = self._prepare_lamport()
+        if self._row_owned is None:
+            self._lamport = self._prepare_lamport()
+
+    def _prepare_row_owned(self) -> "LamportResidualRMSNorm | None":
+        """The row-owned fused reduction's mailboxes, or None.
+
+        Collective: every rank of the group prepares it in the same order,
+        before graph capture. Its mailboxes hold ``MAX_ROWS`` rows (fewer
+        when ``max_token_num`` is smaller); larger calls run one launch per
+        window of rows.
+        """
+        if (
+            self.dtype != torch.bfloat16
+            or not iris_lamport_residual_rmsnorm_supported(
+                self.world_size, self.hidden_dim, self.dtype
+            )
+            # Preparing it synchronizes the group; every rank captures alike.
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        from tokenspeed_kernel.ops.communication._iris import IrisGroup
+        from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
+            LamportResidualRMSNorm,
+        )
+
+        peers = IrisGroup(self._ctx, self.group, self.rank_in_group, self.device)
+        state = LamportResidualRMSNorm(
+            peers,
+            min(self.max_token_num, LamportResidualRMSNorm.MAX_ROWS),
+            self.hidden_dim,
+        )
+        peers.finish_prepare()
+        return state
 
     def _prepare_lamport(self):
         """A sentinel mailbox for decode-sized rows, or None.
@@ -704,6 +857,59 @@ class IrisAllReduceResidualRMSNorm(object):
         addresses = tuple(base + offset for base in bases[: self.world_size])
         return region, epochs, addresses, max_numel
 
+    @property
+    def supports_moe_combine(self) -> bool:
+        """Whether ``fused_moe_combine`` serves this group and width."""
+        return self._row_owned is not None
+
+    def fused_moe_combine(
+        self,
+        route_outputs: torch.Tensor,
+        route_weights: torch.Tensor,
+        shared_outputs: torch.Tensor | None,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        fp8_out: torch.Tensor | None = None,
+        fp8_scales_out: torch.Tensor | None = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``fused`` on the MoE finalize of each rank's deferred routes.
+
+        The row-owned kernel computes each rank's partial from its routes as
+        it reads them (``LamportResidualRMSNorm.run_moe_combine``), bitwise
+        the slot-sum finalize of the MoE kernel, so no finalize launch runs.
+        Needs ``supports_moe_combine``. ``fp8_out`` and ``fp8_scales_out`` are
+        as for ``fused``, always filled by the kernel's epilogue.
+        """
+        if self._row_owned is None:
+            raise RuntimeError("the fused MoE combine needs the row-owned kernel")
+        num_tokens, top_k = route_weights.shape
+        assert num_tokens <= self.max_token_num
+        assert residual.shape == (num_tokens, self.hidden_dim)
+        assert residual.is_contiguous()
+        fp8 = check_fp8_group_outputs(
+            num_tokens, self.hidden_dim, fp8_out, fp8_scales_out
+        )
+        norm_out = torch.empty_like(residual)
+        residual_out = torch.empty_like(residual)
+        window = self._row_owned.max_rows
+        for start in range(0, num_tokens, window):
+            end = min(start + window, num_tokens)
+            self._row_owned.run_moe_combine(
+                route_outputs[start * top_k : end * top_k],
+                route_weights[start:end],
+                None if shared_outputs is None else shared_outputs[start:end],
+                residual[start:end],
+                weight,
+                eps,
+                norm_out=norm_out[start:end],
+                residual_out=residual_out[start:end],
+                fp8_out=fp8_out[start:end] if fp8 else None,
+                fp8_scales_out=fp8_scales_out[start:end] if fp8 else None,
+            )
+        return norm_out, residual_out
+
     def fused(
         self,
         input_tensor: torch.Tensor,
@@ -712,7 +918,21 @@ class IrisAllReduceResidualRMSNorm(object):
         eps: float,
         norm_out: torch.Tensor | None = None,
         residual_out: torch.Tensor | None = None,
+        *,
+        fp8_out: torch.Tensor | None = None,
+        fp8_scales_out: torch.Tensor | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(rmsnorm(all_reduce(input) + residual), the new residual)``.
+
+        ``fp8_out`` (FP8 E4M3 ``[tokens, hidden]``) and ``fp8_scales_out``
+        (FP32 ``[tokens, hidden // 128]``), both contiguous and given
+        together, also receive the BF16 norm output quantized per 128-column
+        group, bitwise as the reciprocal-form token-group quantizer
+        (``fp8_group_quantize_into``) would write it. The row-owned kernel
+        writes them in its own launches; the sentinel-mailbox and staged-pull
+        routes have no such epilogue and run that quantizer after their
+        launches. None means no FP8 output.
+        """
         assert input_tensor.dtype == self.dtype, (
             f"Iris AR+RMSNorm dtype mismatch: input={input_tensor.dtype}, "
             f"backend={self.dtype}"
@@ -737,7 +957,57 @@ class IrisAllReduceResidualRMSNorm(object):
             self.hidden_dim,
         ), f"weight shape {weight.shape} != ({self.hidden_dim},)"
         assert input_tensor.is_contiguous() and residual.is_contiguous()
+        fp8 = check_fp8_group_outputs(
+            num_tokens, self.hidden_dim, fp8_out, fp8_scales_out
+        )
 
+        if norm_out is None:
+            norm_out = torch.empty_like(input_tensor)
+        if residual_out is None:
+            residual_out = torch.empty_like(residual)
+        if self._row_owned is not None:
+            # Each window is a complete launch of the self-synchronizing
+            # protocol, so windows need nothing between them.
+            window = self._row_owned.max_rows
+            for start in range(0, num_tokens, window):
+                end = min(start + window, num_tokens)
+                self._row_owned.run(
+                    input_tensor[start:end],
+                    residual[start:end],
+                    weight,
+                    eps,
+                    norm_out=norm_out[start:end],
+                    residual_out=residual_out[start:end],
+                    fp8_out=fp8_out[start:end] if fp8 else None,
+                    fp8_scales_out=fp8_scales_out[start:end] if fp8 else None,
+                )
+            return norm_out, residual_out
+
+        norm_out, residual_out = self._fused_sentinel_or_pull(
+            input_tensor, residual, weight, eps, norm_out, residual_out
+        )
+        if fp8:
+            fp8_group_quantize_into(norm_out, fp8_out, fp8_scales_out)
+        return norm_out, residual_out
+
+    def _fused_sentinel_or_pull(
+        self,
+        input_tensor: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        norm_out: torch.Tensor,
+        residual_out: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``fused`` without the row-owned kernel, into its outputs.
+
+        Rows of up to the sentinel mailbox's capacity reduce through it, then
+        take the residual add and norm in a second launch; larger ones take
+        the staged pull between two device barriers.
+
+        Returns:
+            ``(norm_out, residual_out)``.
+        """
         from tokenspeed_kernel.ops.communication._iris.all_reduce import (
             iris_arch_policy,
             iris_lamport_bf16_allreduce,
@@ -746,10 +1016,7 @@ class IrisAllReduceResidualRMSNorm(object):
             iris_residual_rmsnorm_rows,
         )
 
-        if norm_out is None:
-            norm_out = torch.empty_like(input_tensor)
-        if residual_out is None:
-            residual_out = torch.empty_like(residual)
+        num_tokens = input_tensor.shape[0]
         numel = input_tensor.numel()
         if (
             self._lamport is not None
@@ -847,6 +1114,30 @@ def create_iris_ar_rmsnorm_state(
     )
 
 
+def iris_moe_combine_allreduce_residual_rmsnorm(
+    state: "IrisAllReduceResidualRMSNorm",
+    route_outputs: torch.Tensor,
+    route_weights: torch.Tensor,
+    shared_outputs: torch.Tensor | None,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    fp8_out: torch.Tensor | None = None,
+    fp8_scales_out: torch.Tensor | None = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    return state.fused_moe_combine(
+        route_outputs,
+        route_weights,
+        shared_outputs,
+        residual,
+        weight,
+        eps,
+        fp8_out=fp8_out,
+        fp8_scales_out=fp8_scales_out,
+    )
+
+
 def iris_allreduce_residual_rmsnorm(
     state: "IrisAllReduceResidualRMSNorm",
     input_tensor: torch.Tensor,
@@ -855,6 +1146,9 @@ def iris_allreduce_residual_rmsnorm(
     eps: float = 1e-6,
     norm_out: torch.Tensor | None = None,
     residual_out: torch.Tensor | None = None,
+    *,
+    fp8_out: torch.Tensor | None = None,
+    fp8_scales_out: torch.Tensor | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     return state.fused(
         input_tensor=input_tensor,
@@ -863,4 +1157,6 @@ def iris_allreduce_residual_rmsnorm(
         eps=eps,
         norm_out=norm_out,
         residual_out=residual_out,
+        fp8_out=fp8_out,
+        fp8_scales_out=fp8_scales_out,
     )

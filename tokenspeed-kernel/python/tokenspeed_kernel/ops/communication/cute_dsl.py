@@ -508,7 +508,7 @@ def create_ll_exchange_state(
         and current_platform().is_nvidia
         and device.type == "cuda"
         and device.index is not None
-        and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
+        and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3), (10, 7))
         and degree in (2, 4, 8)
         and cap_bytes > 0
         and cap_bytes % 16 == 0
@@ -871,7 +871,7 @@ if current_platform().is_nvidia:
         solution="cute_dsl",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=format_signatures(("input",), "dense", {torch.uint8}),
@@ -904,7 +904,7 @@ if current_platform().is_nvidia:
         solution="cute_dsl",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=format_signatures(("input",), "dense", {torch.uint8}),
@@ -943,7 +943,7 @@ if current_platform().is_nvidia:
         solution="cute_dsl",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=format_signatures(("input",), "dense", {torch.uint8}),
