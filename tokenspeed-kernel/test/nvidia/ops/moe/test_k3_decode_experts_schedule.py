@@ -30,10 +30,10 @@ CUDA-graph replays. One rank's TP8 expert shards run on one GPU, unpublished.
 
 from __future__ import annotations
 
+import pathlib
 import subprocess
 import sys
 import types
-from pathlib import Path
 
 import pytest
 import torch
@@ -175,9 +175,12 @@ def test_run_refuses_a_prefetch_table_the_batch_was_not_prepared_for(
 
 
 def _share_workspaces_across_grids():
-    """Row counts on 40-CTA, 64-CTA and full-device grids alternate on one workspace
-    per regime, as the chain shares it, and match an engine whose row counts each
-    keep their own: every call advances every SM's counters."""
+    """Alternate row counts on different grids over shared workspaces.
+
+    Row counts on 40-CTA, 64-CTA and full-device grids share one workspace per
+    regime, as the chain shares it, and match an engine whose row counts each keep
+    their own: every call advances every SM's counters.
+    """
     from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe import experts_runtime
 
     device = torch.device("cuda")
@@ -208,7 +211,7 @@ def _share_workspaces_across_grids():
 def test_row_counts_on_different_grids_share_a_workspace():
     # A stale counter stalls the experts: run them apart so a hang fails on the timeout.
     result = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve())],
+        [sys.executable, str(pathlib.Path(__file__).resolve())],
         capture_output=True,
         text=True,
         timeout=300,
@@ -235,5 +238,9 @@ def test_grids_follow_the_sm_count(experts_weights, monkeypatch, sms):
     assert grids == GRIDS[sms]
 
 
-if __name__ == "__main__":
+def main() -> None:
     _share_workspaces_across_grids()
+
+
+if __name__ == "__main__":
+    main()
