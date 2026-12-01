@@ -1254,6 +1254,7 @@ def sharded_weight_loader(shard_axis: int, tp_rank: int) -> LoaderFunction:
     return loader
 
 
+@torch.no_grad()
 def initialize_dummy_weights(
     model: torch.nn.Module,
     low: float = -1e-3,
@@ -1277,9 +1278,17 @@ def initialize_dummy_weights(
     Non-empty parameters whose ``data_ptr()`` values appear in
     ``exclude_data_ptrs`` are skipped without modification (matching by storage
     pointer rather than ``Parameter`` object identity because ``state_dict()``
-    returns detached tensor views); ``None`` disables exclusions.
+    returns detached tensor views); ``None`` disables exclusions. Parameters
+    with a ``dummy_initializer`` are left to
+    initialize_dummy_integer_weights, which runs their custom initialization
+    before post-processing.
     """
-    for param in model.state_dict().values():
+    # Custom initializers run once, before post-processing, in
+    # initialize_dummy_integer_weights. Preserve their values and derived copies
+    # on both generic fills, including coupled quantized weights and scales.
+    for param in model.state_dict(keep_vars=True).values():
+        if getattr(param, "dummy_initializer", None) is not None:
+            continue
         if (
             exclude_data_ptrs is not None
             and param.numel()
