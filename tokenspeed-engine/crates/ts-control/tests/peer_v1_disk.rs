@@ -198,6 +198,7 @@ fn make_scheduler(
     device_lcm_pages: usize,
     with_disk: bool,
     versioned_shards: bool,
+    host_landing: bool,
 ) -> Scheduler {
     interpreter();
     let (snap_pages, max_retract) = if width == 8 {
@@ -233,6 +234,11 @@ fn make_scheduler(
         )
     };
     let vs = if versioned_shards { "True" } else { "False" };
+    let (tier, credits, ready_timeout) = if host_landing {
+        ("Host", 8, 2_000_000)
+    } else {
+        ("Device", 0, 0)
+    };
     let role = if width == 8 { "P" } else { "Fused" };
     Python::attach(|py| {
         let code = format!(
@@ -273,9 +279,9 @@ cfg.peer_config = ts.PeerConfig(
     hard_pin_us=10_000_000,
     lookup_timeout_us=2_000_000,
     min_fetch_tokens={PAGE},
-    landing_tier=ts.PeerLandingTier.Device,
-    max_host_landing_blocks=0,
-    host_ready_timeout_us=0,
+    landing_tier=ts.PeerLandingTier.{tier},
+    max_host_landing_blocks={credits},
+    host_ready_timeout_us={ready_timeout},
     versioned_shards={vs},
 )
 result = ts.Scheduler(cfg)
@@ -495,6 +501,7 @@ impl MultiRankReplica {
             0,
             custom_pusher,
             None,
+            false,
         )
     }
 
@@ -514,6 +521,7 @@ impl MultiRankReplica {
         retirement_bound_ms: u32,
         custom_pusher: Option<Arc<dyn PagePusher>>,
         disk_enabled_flags: Option<Vec<Arc<AtomicBool>>>,
+        host_landing: bool,
     ) -> Self {
         let mut listener = PeerListener::bind("127.0.0.1", 0).unwrap();
         let name = format!("127.0.0.1:{}", listener.port());
@@ -678,6 +686,7 @@ impl MultiRankReplica {
                 device_lcm_pages,
                 with_disk,
                 versioned_shards,
+                host_landing,
             )));
             let pusher: Arc<dyn PagePusher> = if let Some(custom) = custom_pusher.clone() {
                 custom
@@ -689,9 +698,10 @@ impl MultiRankReplica {
             } else {
                 push
             };
+            let progress = PeerProgress::for_replica(width, &mut sched.lock()).unwrap();
             let mut peer = Peer::start(
                 peer_settings(&name, incarnation, push_us, quarantine_us),
-                PeerProgress::Coordinated,
+                progress,
                 rank,
                 geometries.clone(),
                 listener_opt.take(),
@@ -1147,6 +1157,50 @@ fn tp1_kvp1_holder_disk_to_tp8_kvp8_reader_hybrid_cross_layout() {
 #[test]
 fn single_member_reader_reuses_disk_pages_under_the_registered_protocol() {
     verify_single_holder_landing(1);
+}
+
+#[test]
+fn single_member_reader_lands_on_host_before_prefill() {
+    let arena = Arena::new(ARENA_BASE_OFFSET as usize + 2 * 0x80_000);
+    let semantic = [0x5A; 32];
+    let mut holder =
+        MultiRankReplica::start(1, 10, 11, true, false, ARENA_BASE_OFFSET, &arena, semantic);
+    let mut reader = MultiRankReplica::start_with_full_options(
+        1,
+        11,
+        11,
+        true,
+        false,
+        true,
+        ARENA_BASE_OFFSET + 0x80_000,
+        &arena,
+        semantic,
+        5_000_000,
+        10_000,
+        0,
+        None,
+        None,
+        true,
+    );
+    let prefix: Vec<i32> = (1..=4 * PAGE).collect();
+    holder.run_to_finish("host-seed", prefix.clone());
+    let mut prompt = prefix.clone();
+    prompt.extend(80_000..80_000 + PAGE);
+    reader.submit_requests(&[req_spec("host-read", prompt, &holder.name)]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        holder.round();
+        let (rows, _) = reader.round();
+        if let Some((_, landed)) = rows.into_iter().find(|(rid, _)| rid == "host-read") {
+            assert_eq!(landed, prefix.len() as i32);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    reader.finish_request("host-read");
+    holder.assert_no_leaked_pins();
+    reader.assert_no_leaked_pins();
 }
 
 fn verify_single_holder_landing(reader_width: usize) {
@@ -1679,6 +1733,7 @@ fn non_leader_member_disk_quarantine_truncates_offers_to_device_host_and_reports
         0,
         None,
         Some(flags.clone()),
+        false,
     );
     let prom_dir = std::env::temp_dir().join(format!(
         "ts-peer-quar-prom-{}-{}",
