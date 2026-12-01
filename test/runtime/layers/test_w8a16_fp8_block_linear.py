@@ -83,7 +83,18 @@ def test_linear_preserves_storage_across_updates(monkeypatch, numerics):
         ).bfloat16()
         from tokenspeed_kernel.ops.gemm import mm
 
-        expected = mm(x, expected_weight, plan=layer.quant_method.kernel_plan)
+        expected = mm(
+            x,
+            expected_weight,
+            plan=plan_dense_gemm(
+                mode="mm",
+                input_size=256,
+                output_size=256,
+                dtype=torch.bfloat16,
+                batch_size=None,
+                batch_invariant=numerics == "rl-bitwise",
+            ),
+        )
         actual, _ = layer(x)
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
         if numerics == "rl-bitwise":
@@ -124,3 +135,51 @@ def test_launch_parser_accepts_weight_only_block_mode():
         ["--model", "/checkpoint", "--quantization", "w8a16_fp8_block"]
     )
     assert args.quantization == "w8a16_fp8_block"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_w8a16_partial_blocks_keep_composite_projection_and_bias():
+    from tokenspeed_kernel.ops.gemm import mm
+    from tokenspeed_kernel.ops.gemm.w8a16 import (
+        plan_w8a16_fp8_block_mm,
+        w8a16_fp8_block_mm,
+    )
+
+    # Fused leaves may require full blocks. The existing partial-block decoder
+    # remains usable, including non-contiguous input rows and an empty batch.
+    with torch.device("cuda"):
+        codes = torch.randn(129, 257).to(torch.float8_e4m3fn)
+        scales = torch.rand(2, 3, dtype=torch.float32) * 0.1 + 0.01
+        x = torch.randn(5, 514, dtype=torch.bfloat16)[:, ::2]
+        bias = torch.randn(129, dtype=torch.bfloat16)
+    plan = plan_w8a16_fp8_block_mm(
+        input_size=257, output_size=129, batch_invariant=False
+    )
+    assert plan.mode == "mm"
+    weight = (
+        codes.float()
+        * scales.repeat_interleave(128, 0).repeat_interleave(128, 1)[:129, :257]
+    ).bfloat16()
+    actual = w8a16_fp8_block_mm(x, codes, scales, bias=bias, plan=plan)
+    expected = mm(x, weight, bias=bias, plan=plan)
+    assert torch.equal(actual, expected)
+    assert w8a16_fp8_block_mm(x[:0], codes, scales, bias=bias, plan=plan).shape == (
+        0,
+        129,
+    )
+    with pytest.raises(ValueError, match="matching FP32"):
+        w8a16_fp8_block_mm(x, codes, scales[:, :1], bias=bias, plan=plan)
+    with pytest.raises(ValueError, match="bias"):
+        w8a16_fp8_block_mm(x, codes, scales, bias=bias[:1], plan=plan)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_w8a16_explicit_unavailable_kernel_is_not_replaced():
+    from tokenspeed_kernel.ops.gemm.w8a16 import plan_w8a16_fp8_block_mm
+    from tokenspeed_kernel.selection import kernel_override
+
+    with kernel_override("gemm", "w8a16_fp8_block_mm", "missing_w8a16_test_kernel"):
+        with pytest.raises(NoKernelFoundError):
+            plan_w8a16_fp8_block_mm(
+                input_size=256, output_size=256, batch_invariant=False
+            )

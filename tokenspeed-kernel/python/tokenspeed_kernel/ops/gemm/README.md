@@ -407,3 +407,21 @@ The ordinary `mm` wrapper applies bias. The kernel preserves a supplied output
 and rejects unsupported scale arguments. Its cached callable uses runtime row
 counts, so changing M does not add specializations. The provider is optional;
 builds without this FlashInfer module retain the existing registered kernels.
+
+
+## Weight-only block FP8 with BF16 activations
+
+`plan_w8a16_fp8_block_mm` binds the `gemm/w8a16_fp8_block_mm` operation
+once for a layer's input/output dimensions and numerical envelope. Its leaf
+accepts contiguous E4M3 `[N, K]` codes, FP32 `[ceil(N/128), ceil(K/128)]`
+scales and BF16 `[M, K]` input rows, and writes BF16 `[M, N]` output.
+It must compute with weights rounded as `BF16(FP32(code) * scale)` and
+preserve the selected envelope, without quantizing activations or retaining
+a decoded weight copy. Bias is applied after the projection.
+
+Providers declare hardware, alignment and batch-invariance requirements in
+the registry. When no fused leaf supports the layer, the planner retains
+the existing block decoder plus planned BF16 GEMM, including partial blocks.
+This compatibility choice does not depend on the serving batch size; an
+explicit unavailable kernel override still fails. Both paths read canonical
+codes and scales on every forward, including after in-place weight updates.
