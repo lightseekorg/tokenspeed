@@ -245,6 +245,31 @@ public:
     // without one.
     DiskStats GetDiskStats() const;
     bool SharedPrefixStorageEnabled() const;
+    // Read-only text-prefix match using the same all-group rules as admission.
+    // Unlike KV events, this includes State checkpoints and sliding windows.
+    std::int32_t GetLocalPrefixTokens(std::span<const std::int32_t> tokens, std::int32_t max_prefix_tokens) const;
+    std::int32_t GetLocalPrefixTokensFromHashes(std::span<const std::int32_t> tokens,
+                                                std::span<const std::string> hashes,
+                                                std::int32_t max_prefix_tokens) const;
+    // Exact immutable dependencies for an on-demand storage query. This is
+    // metadata only, not evidence that storage holds the objects or a grant
+    // of cache capacity. Illegal boundaries and key-budget exhaustion stay
+    // distinct in StoragePrefixPlan::max_tokens.
+    StoragePrefixPlan GetStoragePrefixPlan(std::span<const std::int32_t> tokens, std::int32_t max_prefix_tokens,
+                                           std::size_t max_keys) const;
+    // Preserve the reader's content chain (including non-token cache identity).
+    // Only full prefix pages are accepted: this API has no partial-tail salt.
+    StoragePrefixPlan GetStoragePrefixPlanFromHashes(std::span<const std::int32_t> tokens,
+                                                     std::span<const std::string> hashes,
+                                                     std::int32_t max_prefix_tokens, std::size_t max_keys) const;
+    StoragePrefixPlan GetStorageQueryObjectsFromHashes(std::span<const std::int32_t> tokens,
+                                                       std::span<const std::string> hashes,
+                                                       std::int32_t max_tokens) const;
+    StoragePrefixPlan GetResumableStorageObjectsFromHashes(std::span<const std::int32_t> tokens,
+                                                           std::span<const std::string> hashes, std::int32_t max_tokens,
+                                                           std::span<const CacheKey> hits,
+                                                           std::span<const std::uint64_t> sizes,
+                                                           std::uint64_t max_bytes) const;
     struct SharedPrefixPublication {
         std::string status;
         std::int32_t confirmed_prefix_tokens{0};
@@ -376,6 +401,22 @@ public:
 
     std::int32_t CacheGroupTotalPages(const std::string& group_id) const;
     std::int32_t CacheGroupAvailablePages(const std::string& group_id) const;
+
+    std::vector<std::uint32_t> StateCacheGroups() const {
+        std::vector<std::uint32_t> groups;
+        for (std::size_t i = 0; i < config_.cache_groups.size(); ++i) {
+            if (config_.cache_groups[i].attn_kind == AttnKind::kState) groups.push_back(static_cast<std::uint32_t>(i));
+        }
+        return groups;
+    }
+
+    std::vector<std::uint32_t> FullHistoryCacheGroups() const {
+        std::vector<std::uint32_t> groups;
+        for (std::size_t i = 0; i < config_.cache_groups.size(); ++i) {
+            if (config_.cache_groups[i].attn_kind == AttnKind::kFull) groups.push_back(static_cast<std::uint32_t>(i));
+        }
+        return groups;
+    }
 
     // Test/diagnostic view of pdTransferInFlight by request id.
     bool PdTransferPinned(const std::string& request_id) const;
@@ -698,6 +739,7 @@ private:
     std::optional<PeerHostLandings::Started> reservePeerHost(Request& request, const fsm::PeerHit& hit,
                                                              std::optional<TailPublication>& tail);
     void startPeerHostLanding(Request& request);
+    std::vector<PeerPageSlot> peerReusablePages(Request& request, std::int32_t hot_tokens) const;
     // The blocks a landing of [hit_tokens, end_tokens) fills whole in the
     // request's tables: a token-spanned group's from the block holding
     // hit_tokens through the one holding the end, a State group's live slot.

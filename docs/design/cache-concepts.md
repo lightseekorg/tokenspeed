@@ -15,6 +15,35 @@ Compute precision, fusion and parallelism are local choices. The transfer planne
 checks both descriptors before constructing member reads. Persistent storage has
 its own identity.
 
+Direct L3 startup receives the rank's prefix granularity and the resolved model
+context explicitly from bootstrap. These bounds belong to the cache geometry
+and model configuration, not process-global state.
+Direct L3 queries follow the request and model context without an additional
+fixed token cap. RPC key counts and prepared bytes bound each batch independently.
+Before expanding objects across ranks, the native matcher uses optimistic source
+byte costs to bound the feasible prefix. Confirmed Peer pages cost no L3 bytes in
+this calculation. Actual key presence and source-layout costs still determine
+the final complete hit.
+Persistent field slices are immutable per reader rank and cache group; candidate
+objects share these slices until the selected read is encoded for its readers.
+Each L3 query batch covers dependencies of the longest still-feasible prefix
+selected by the native matcher. A history gap or byte budget can shorten that
+prefix before the next RPC. State checkpoints above that bound are excluded.
+After probing, once its Full-history dependencies are confirmed, remaining
+batch capacity can cover lower checkpoints so sparse snapshots do not require
+one RPC per boundary. Lower checkpoints probe the physical shard that most
+recently ruled out a higher checkpoint; a hit still requires every State group
+and owner. This also handles one missing owner among otherwise dense snapshots.
+Unique physical dependencies and their byte costs are computed once per query,
+and reused during native prefix matching. Required keys retain inventory indexes;
+selecting a batch does not scan unrelated checkpoints. Sliding windows are
+validated at each selected checkpoint.
+Once a complete hit reaches the inventory's logical bound, matching stops.
+A cold full hit first queries only its own dependencies. Peer KV pages are
+indexed once per match rather than scanned for every persistent object.
+Group kinds come from the native scheduler configuration; their live page
+slots are not kind markers.
+
 All source members must pin the proposed checkpoint before the holder grants a
 read. All reader members must report retirement before sending RELEASE.
 Only the original holder's matching CLOSED/COMPLETE reply can publish a hit.
@@ -124,6 +153,9 @@ again; cancelling a request or waiting longer does not release its DMA pages.
 This prevents further landings from consuming the cache while a failed reader
 transport drains. It cannot restore capacity already held by a transfer that
 never retires or recover a failed device.
+The same gate covers autonomous direct-L3 lookups, even without a hot-peer hint,
+and discards answered L3 or composed offers that have not reserved destinations.
+New requests may query storage again once every frozen target has retired.
 
 ## Two worlds: logical tokens vs. physical storage
 
@@ -1943,6 +1975,27 @@ Its responsibilities:
   helpers, even when the weights reside in an immutable hub snapshot. The
   definition path uses the loader's process-working-directory resolution.
 
+  `TOKENSPEED_SKIP_CHECKPOINT_HASH=1` explicitly opts out of checkpoint content
+  fingerprinting and hub resolution. It derives a separate, unchecked identity
+  from the configured model identifier and revision; no path-to-release map is
+  needed. Load format, loader options and extensible code remain part of the
+  checkpoint identity, and the deployment/weight namespace still isolates cache
+  layouts, quantization and weight versions. Replacing weights in place is not
+  detected: operators must change the weight version or clear persistent caches.
+  The switch takes precedence over the policies below; unset or `0` keeps them.
+
+  The existing explicit identity policy uses
+  `TOKENSPEED_CHECKPOINT_IDENTITY_MODE`: `content` keeps the algorithm above;
+  `release` uses a publisher-guaranteed immutable release id from the JSON
+  object `TOKENSPEED_CHECKPOINT_RELEASES`, keyed by absolute model path.
+  A release id must uniquely identify all selected weights, metadata and
+  local model code; changing any of them requires a new id. Target and draft
+  paths require their own entries. Release mode skips weight fingerprinting
+  but still includes load format, loader extra config and extensible code.
+  Missing modes or release entries and invalid ids fail explicitly. Directory
+  names alone are not treated as evidence of immutability. This test patch
+  does not change the official image or validate a publisher's immutability.
+
   `L3_RUNTIME_COMPAT` is the explicit compatibility epoch for built-in model,
   positional-encoding or kernel changes that alter KV without changing the
   checkpoint, layout or recorded producer choices. A git SHA would split
@@ -3528,6 +3581,17 @@ use the same batch, access, and accepted-writeback hooks; execution details are
 in `unified_path.md`, "Sparse KV offloading".
 
 ## Diagnosing prefix cache misses
+
+Routing history events are locality estimates, not proof that every cache group
+can resume at that boundary. A direct-storage text probe can request
+`local_prefix_contract: 1` with a positive `min_extra_tokens`. The selected
+Prefill uses `GetLocalPrefixTokens` and the admission prefix matcher to include
+State checkpoints, windows and the Device/Host suffix rule. If the remaining
+gap is below the threshold, the broker returns without querying storage.
+Otherwise it offers only a complete L3 prefix extending that local match by
+the requested minimum. The probe acquires no pages, changes no recency, and
+prepares no source buffers. It remains a snapshot: actual admission and source
+lookup revalidate before any transfer.
 
 For a diagnostic replay, setting `TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS` emits
 one `PrefixCacheDiagnostic` line per successful first admission. The snapshot

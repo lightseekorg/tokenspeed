@@ -668,7 +668,7 @@ cfg.max_batch_size = 4
 cfg.max_resident_requests = 4
 cfg.disable_l2_cache = False
 cfg.enable_l3_storage = True
-cfg.storage_config = ts.StorageConfig(
+cfg.storage_config = ts.StorageConfig(True,
     8, 8, 4, 4, 32, 1, 1000, 1000,
     ts.StoragePressure(8, 65536, 1000),
     ts.StoragePressure(4, 32768, 500),
@@ -1306,6 +1306,137 @@ fn shared_prefix_publication_without_storage_is_explicit_and_bounded() {
 }
 
 #[test]
+fn storage_prefix_metadata_preserves_the_readers_content_chain() {
+    interpreter();
+    let scheduler = Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let tokens: Vec<_> = (1..=32).collect();
+    let before = scheduler.admission_snapshot(16);
+    let raw = scheduler.storage_prefix_plan(&tokens, 32, 4).unwrap();
+    let chain: Vec<_> = raw
+        .objects
+        .iter()
+        .map(|o| o.key.content_hash.clone())
+        .collect();
+    assert_eq!(chain.len(), 2);
+    assert_eq!(
+        scheduler
+            .storage_prefix_plan_from_hashes(&tokens, &chain, 32, 4)
+            .unwrap(),
+        raw
+    );
+    let salted = vec!["a".repeat(64), "b".repeat(64)];
+    let plan = scheduler
+        .storage_prefix_plan_from_hashes(&tokens, &salted, 32, 4)
+        .unwrap();
+    assert_eq!(
+        plan.objects
+            .iter()
+            .map(|o| o.key.content_hash.clone())
+            .collect::<Vec<_>>(),
+        salted
+    );
+    assert_ne!(
+        plan, raw,
+        "equal token IDs need not mean equal cache content"
+    );
+    assert_eq!(
+        scheduler.admission_snapshot(16).available_blocks,
+        before.available_blocks
+    );
+    assert!(scheduler
+        .storage_prefix_plan_from_hashes(&tokens, &[], 32, 4)
+        .is_err());
+    assert!(scheduler
+        .storage_prefix_plan_from_hashes(&tokens, &chain, 31, 4)
+        .is_err());
+}
+
+#[test]
+fn local_prefix_query_matches_admission_without_reserving_cache() {
+    interpreter();
+    let mut scheduler =
+        Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let tokens: Vec<i32> = (1..=40).collect();
+    assert_eq!(scheduler.local_prefix_tokens(&tokens, 39).unwrap(), 0);
+    assert!(scheduler.local_prefix_tokens(&tokens, 41).is_err());
+    scheduler
+        .submit_requests(&[spec("producer", tokens.clone())])
+        .unwrap();
+    scheduler.next_execution_plan(true, false);
+    scheduler
+        .advance(&[event(ForwardEventKind::ExtendResult, "producer", vec![42])])
+        .unwrap();
+    scheduler
+        .advance(&[event(ForwardEventKind::Finish, "producer", vec![])])
+        .unwrap();
+    scheduler.next_execution_plan(true, false);
+    let before = scheduler.admission_snapshot(16);
+    let reusable = scheduler.local_prefix_tokens(&tokens, 39).unwrap();
+    assert!(reusable > 0);
+    assert_eq!(
+        scheduler.local_prefix_tokens(&vec![500; 40], 39).unwrap(),
+        0
+    );
+    assert_eq!(
+        before.available_blocks,
+        scheduler.admission_snapshot(16).available_blocks
+    );
+    assert_eq!(scheduler.active_lcm_blocks(), 0);
+    let extended: Vec<i32> = (1..=64).collect();
+    let metadata = scheduler.storage_prefix_plan(&extended, 64, 8).unwrap();
+    let hashes: Vec<_> = metadata
+        .objects
+        .iter()
+        .map(|o| o.key.content_hash.clone())
+        .collect();
+    let inventory = scheduler
+        .storage_query_objects_from_hashes(&extended, &hashes, 64)
+        .unwrap();
+    assert!(!inventory.objects.is_empty());
+    assert!(
+        inventory.objects.iter().all(|o| o.slot >= reusable / 16),
+        "locally cached history must not generate remote lookup keys"
+    );
+    scheduler
+        .submit_requests(&[spec("replay", tokens)])
+        .unwrap();
+    let plan = scheduler.next_execution_plan(true, false);
+    assert_eq!(plan.forward_batches()[0].extend_prefix_lens[0], reusable);
+}
+
+#[test]
+fn storage_prefix_plan_is_bounded_metadata_without_cache_reservations() {
+    interpreter();
+    let scheduler = Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let tokens: Vec<i32> = (0..35).collect();
+    let before = scheduler.admission_snapshot(16);
+    let plan = scheduler.storage_prefix_plan(&tokens, 35, 3).unwrap();
+    assert_eq!(plan.max_tokens, 35);
+    assert_eq!(
+        plan.objects.iter().map(|o| o.slot).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert!(plan.objects.iter().all(|o| o.key.group_id == 0));
+    assert_eq!(
+        scheduler
+            .storage_prefix_plan(&tokens, 35, 2)
+            .unwrap()
+            .max_tokens,
+        -1
+    );
+    assert!(scheduler.storage_prefix_plan(&tokens, 36, 3).is_err());
+    assert!(scheduler.storage_prefix_plan(&tokens, 0, 3).is_err());
+    assert!(scheduler
+        .storage_prefix_plan(&tokens, 35, usize::MAX)
+        .is_err());
+    let after = scheduler.admission_snapshot(16);
+    assert_eq!(before.available_blocks, after.available_blocks);
+    assert_eq!(before.host_free_blocks, after.host_free_blocks);
+    assert_eq!(scheduler.sizes().waiting, 0);
+    assert!(!scheduler.storage_pending());
+}
+
+#[test]
 fn shared_prefix_publication_exposes_pressure_and_flush_epoch() {
     interpreter();
     let mut scheduler =
@@ -1369,7 +1500,7 @@ fn shared_prefix_publication_rejects_in_forward_state_before_waiting() {
             let code = STORAGE_SCHEDULER.replace(
                 "result = ts.Scheduler(cfg)",
                 &format!(
-                    "cfg.role = ts.SchedulerConfig.Role.{role}\ncfg.prefix_granularity = 4\ncfg.num_host_pages = 32\ncfg.storage_config = ts.StorageConfig(8, 64, 16, 64, 32, 1, 1000, 1000, ts.StoragePressure(8, 65536, 1000), ts.StoragePressure(4, 32768, 500))\ncfg.cache_groups = [ts.CacheGroupConfig('full', 2, 32, ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix)]\ncfg.state_checkpoint_in_forward = {enabled}\n{state}result = ts.Scheduler(cfg)"
+                    "cfg.role = ts.SchedulerConfig.Role.{role}\ncfg.prefix_granularity = 4\ncfg.num_host_pages = 32\ncfg.storage_config = ts.StorageConfig(True, 8, 64, 16, 64, 32, 1, 1000, 1000, ts.StoragePressure(8, 65536, 1000), ts.StoragePressure(4, 32768, 500))\ncfg.cache_groups = [ts.CacheGroupConfig('full', 2, 32, ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix)]\ncfg.state_checkpoint_in_forward = {enabled}\n{state}result = ts.Scheduler(cfg)"
                 ),
             );
             let mut scheduler =
@@ -1417,7 +1548,7 @@ fn shared_prefix_publication_follows_real_prefill_host_copy_and_put() {
             ""
         };
         let code = STORAGE_SCHEDULER.replace("result = ts.Scheduler(cfg)", &format!(
-            "cfg.role = ts.SchedulerConfig.Role.P\ncfg.num_host_pages = 32\ncfg.cache_groups = [ts.CacheGroupConfig('full', 2, 32, ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix)]\ncfg.storage_config = ts.StorageConfig(8, 64, 16, 64, 32, 1, 1000, 1000, ts.StoragePressure(8, 65536, 1000), ts.StoragePressure(4, 32768, 500))\n{state}result = ts.Scheduler(cfg)"));
+            "cfg.role = ts.SchedulerConfig.Role.P\ncfg.num_host_pages = 32\ncfg.cache_groups = [ts.CacheGroupConfig('full', 2, 32, ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix)]\ncfg.storage_config = ts.StorageConfig(True, 8, 64, 16, 64, 32, 1, 1000, 1000, ts.StoragePressure(8, 65536, 1000), ts.StoragePressure(4, 32768, 500))\n{state}result = ts.Scheduler(cfg)"));
         let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
         let tokens = vec![1, 2, 3, 4, 5]; // Includes a real partial-page prompt endpoint.
         scheduler.advance_head(&tick(1), &[]).unwrap();
@@ -2280,4 +2411,171 @@ fn a_pool_refuses_what_is_not_its_own_as_an_error() {
         .commit(1, reservation.ticket, &[pool_prompt_checkpoint()])
         .unwrap_err();
     assert!(error.what().contains("reserves nothing"), "{error}");
+}
+
+#[test]
+fn storage_inventory_matches_shorter_prefixes_without_a_candidate_limit() {
+    interpreter();
+    let scheduler = Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let tokens: Vec<_> = (1..=512).collect();
+    let hashes: Vec<_> = (0..32).map(|i| format!("{i:064x}")).collect();
+    let inventory = scheduler
+        .storage_query_objects_from_hashes(&tokens, &hashes, 512)
+        .unwrap();
+    assert_eq!(inventory.objects.len(), 32);
+    let hits: Vec<_> = inventory
+        .objects
+        .iter()
+        .take(4)
+        .map(|o| o.key.clone())
+        .collect();
+    let matched = scheduler
+        .resumable_storage_objects_from_hashes(&tokens, &hashes, 512, &hits)
+        .unwrap();
+    assert_eq!(
+        matched.max_tokens, 64,
+        "a short cached prefix far below the last eight pages"
+    );
+    let mut gap = hits.clone();
+    gap.remove(1);
+    assert_eq!(
+        scheduler
+            .resumable_storage_objects_from_hashes(&tokens, &hashes, 512, &gap)
+            .unwrap()
+            .max_tokens,
+        16
+    );
+    assert_eq!(scheduler.active_lcm_blocks(), 0);
+    assert_eq!(scheduler.sizes().waiting, 0);
+}
+
+#[test]
+fn storage_inventory_requires_only_the_selected_boundary_state() {
+    interpreter();
+    let code = format!("{NEW_SCHEDULER}\nstate = ts.CacheGroupConfig('state', 0, 64, ts.AttnKind.State, checkpoint_granularity=16)\ncfg.state_checkpoint_in_forward = True\ncfg.cache_groups = [*cfg.cache_groups, state]\nresult = ts.Scheduler(cfg)\n");
+    let scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    let tokens: Vec<_> = (1..=128).collect();
+    let hashes: Vec<_> = (0..8).map(|i| format!("{i:064x}")).collect();
+    let inventory = scheduler
+        .storage_query_objects_from_hashes(&tokens, &hashes, 128)
+        .unwrap();
+    assert_eq!(
+        inventory.objects.len(),
+        16,
+        "each KV block and boundary state appears once"
+    );
+    let mut hits: Vec<_> = inventory
+        .objects
+        .iter()
+        .filter(|o| o.key.group_id == 0)
+        .map(|o| o.key.clone())
+        .collect();
+    assert_eq!(
+        scheduler
+            .resumable_storage_objects_from_hashes(&tokens, &hashes, 128, &hits)
+            .unwrap()
+            .max_tokens,
+        0
+    );
+    let state = inventory
+        .objects
+        .iter()
+        .find(|o| o.key.group_id == 1 && o.key.content_hash == hashes[5])
+        .unwrap();
+    hits.push(state.key.clone());
+    assert_eq!(
+        scheduler
+            .resumable_storage_objects_from_hashes(&tokens, &hashes, 128, &hits)
+            .unwrap()
+            .max_tokens,
+        96
+    );
+    let state = inventory
+        .objects
+        .iter()
+        .find(|o| o.key.group_id == 1 && o.key.content_hash == hashes[7])
+        .unwrap();
+    hits.push(state.key.clone());
+    assert_eq!(
+        scheduler
+            .resumable_storage_objects_from_hashes(&tokens, &hashes, 128, &hits)
+            .unwrap()
+            .max_tokens,
+        128,
+        "earlier absent snapshots do not break KV continuity"
+    );
+    let state64 = inventory
+        .objects
+        .iter()
+        .find(|o| o.key.group_id == 1 && o.key.content_hash == hashes[3])
+        .unwrap();
+    hits.push(state64.key.clone());
+    let costs: Vec<_> = hits
+        .iter()
+        .map(|key| if key.group_id == 0 { 16 } else { 100 })
+        .collect();
+    assert_eq!(
+        scheduler
+            .resumable_storage_objects_with_budget(&tokens, &hashes, 128, &hits, &costs, 164)
+            .unwrap()
+            .max_tokens,
+        64
+    );
+    assert!(scheduler
+        .resumable_storage_objects_with_budget(&tokens, &hashes, 128, &hits, &[], 164)
+        .is_err());
+    hits.retain(|key| key.group_id != 0 || key.content_hash != hashes[2]);
+    assert_eq!(
+        scheduler
+            .resumable_storage_objects_from_hashes(&tokens, &hashes, 128, &hits)
+            .unwrap()
+            .max_tokens,
+        0,
+        "a true early KV hole invalidates both later states"
+    );
+}
+
+#[test]
+fn storage_inventory_accepts_long_context_without_allocating_cache_pages() {
+    interpreter();
+    let scheduler = Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    for length in [102400, 1048576] {
+        let tokens: Vec<_> = (1..=length).collect();
+        let hashes: Vec<_> = (0..length / 16)
+            .map(|i| format!("{i:016x}").repeat(4))
+            .collect();
+        let inventory = scheduler
+            .storage_query_objects_from_hashes(&tokens, &hashes, length)
+            .unwrap();
+        assert_eq!(inventory.max_tokens, length);
+        assert_eq!(inventory.objects.len(), (length / 16) as usize);
+        let count = inventory.objects.len() - 150;
+        let hits: Vec<_> = inventory
+            .objects
+            .iter()
+            .take(count)
+            .map(|o| o.key.clone())
+            .collect();
+        let matched = scheduler
+            .resumable_storage_objects_from_hashes(&tokens, &hashes, length, &hits)
+            .unwrap();
+        assert_eq!(matched.max_tokens, count as i32 * 16);
+        assert_eq!(
+            scheduler
+                .local_prefix_tokens_from_hashes(&tokens, &hashes, length)
+                .unwrap(),
+            0
+        );
+        assert_eq!(scheduler.active_lcm_blocks(), 0);
+    }
+}
+
+#[test]
+fn storage_peer_config_accepts_the_full_model_context() {
+    interpreter();
+    Python::attach(|py| {
+        let code = format!("{NEW_SCHEDULER}\ncfg.peer_config = ts.PeerConfig(name='long-context', incarnation=1, max_leases=8, soft_pin_us=1000000, hard_pin_us=1000000, lookup_timeout_us=1000000, min_fetch_tokens=16, landing_tier=ts.PeerLandingTier.Device, max_host_landing_blocks=0, host_ready_timeout_us=0, versioned_shards=False, storage_min_fetch_tokens=16, storage_max_tokens=1048576, storage_lookup_timeout_us=1000000)\nresult = ts.Scheduler(cfg)\n");
+        let scheduler = Scheduler::from_python(&run(py, &code)).unwrap();
+        assert_eq!(scheduler.active_lcm_blocks(), 0);
+    });
 }

@@ -43,6 +43,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from tokenspeed.runtime.cache.l3.direct import DirectSourceSettings
+
 if TYPE_CHECKING:
     from tokenspeed_engine.scheduler import PeerConfig
 
@@ -99,6 +101,7 @@ def peer_scheduler_config(
     landing_tier: str,
     num_host_blocks: int,
     versioned_shards: bool,
+    storage: DirectSourceSettings | None = None,
 ) -> PeerConfig:
     """The scheduler's peer sharing limits.
 
@@ -115,6 +118,7 @@ def peer_scheduler_config(
         num_host_blocks: The Host pool's blocks in its densest group (its
             parents, the null block excluded, times that group's packing);
             Host landings hold a share of them.
+        storage: Optional local L3 query bounds; absent keeps storage lookup disabled.
 
     Returns:
         The ``SchedulerConfig.peer_config`` value.
@@ -148,6 +152,7 @@ def peer_scheduler_config(
         ),
         host_ready_timeout_us=int(host_ready_s * 1e6) if host else 0,
         versioned_shards=versioned_shards,
+        **(storage.scheduler_limits if storage else {}),
     )
 
 
@@ -365,6 +370,7 @@ class PeerSharingSettings:
     protocol: str
     ib_device: str
     geometry: PeerGeometry
+    storage: DirectSourceSettings | None = None
     semantic_id: bytes = b""
     source_role: str = ""
 

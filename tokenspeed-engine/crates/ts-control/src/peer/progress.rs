@@ -65,6 +65,7 @@ impl Progress {
         control: Arc<Mutex<Control>>,
         scheduler: Arc<Mutex<Scheduler>>,
         reads: Option<Arc<Mutex<Reads>>>,
+        routed_fences: Option<Arc<Mutex<super::composition::Fences>>>,
         origin: Instant,
     ) -> Result<Self, PeerError> {
         let width = control.lock().layout.members.len();
@@ -120,6 +121,11 @@ impl Progress {
                         } else {
                             continue;
                         };
+                        // Route writable signals during the forward wait too; the
+                        // foreground may not report again until computation ends.
+                        if let Some(fences) = &routed_fences {
+                            fences.lock().advance();
+                        }
                         let mut c = control.lock();
                         let report = c.report(Vec::new());
                         let reports = if let Some((m, g)) = mesh.as_mut() {

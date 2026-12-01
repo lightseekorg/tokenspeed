@@ -872,7 +872,8 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     }
     for (auto& [request, grant] : local_candidates) {
         if (request->Is<fsm::Submitted>()) {
-            request->Apply(fsm::StartPeerLookupEvent{grant->lookup.lease, grant->lookup.deadline_us});
+            request->Apply(fsm::StartPeerLookupEvent{grant->lookup.lease, grant->lookup.deadline_us,
+                                                     grant->lookup.holder, config_.peer_config->min_fetch_tokens});
             request->GetIf<fsm::PeerLooking>()->host_grant = std::move(grant);
         } else if (request->IsAnyOf<fsm::Prefilling, fsm::PrefillDone>()) {
             plan.peer_local_choices.emplace_back(request->Id(), "host_wait_local");

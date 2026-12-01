@@ -34,19 +34,25 @@
 
 mod attempt;
 mod autonomous;
+mod composition;
 mod coordinated;
 mod offers;
 mod progress;
 pub use autonomous::Peer;
+pub mod catalog;
 pub(crate) use progress::CacheWait;
 pub mod geometry;
 pub mod landing;
 pub mod layout;
 pub mod net;
+pub mod prepared;
 pub mod push;
 pub mod read;
 pub mod registered;
 pub mod servicer;
+pub mod storage;
+pub mod storage_servicer;
+pub mod stored_layout;
 pub mod v1;
 pub mod wire;
 
@@ -62,8 +68,8 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use ts_collective::{Group, Mesh};
 use ts_scheduler::{
-    PeerAnswerKind, PeerEventKind, PeerEventView, PeerFetchView, PeerLookupView, PeerTier,
-    Scheduler,
+    PeerAnswerKind, PeerEventKind, PeerEventView, PeerFetchView, PeerLeaseView, PeerLookupView,
+    PeerTier, Scheduler,
 };
 
 use crate::{
@@ -73,7 +79,7 @@ use crate::{
         landing::{Action, Landing, Timeouts},
         net::{Inbound, PeerNet},
         push::PagePusher,
-        read::{PageReader, PushJob, ReadJob, Reads},
+        read::{PageReader, PushJob, ReadJob, ReadOutcome, Reads},
         servicer::{empty_event, Holder},
         wire::{read_change, write_change, Prompt, Reply, Request, Stamp},
     },
@@ -201,6 +207,9 @@ pub enum PeerError {
     /// The native scheduler rejected an operation on the worker.
     #[error("peer worker: {0}")]
     Worker(String),
+    /// An admitted source plan cannot describe a complete, disjoint landing.
+    #[error("invalid peer plan: {0}")]
+    Plan(String),
     /// Remote DMA retirement could not be established. Do not recycle these pages.
     #[error(
         "peer hard pin {0:?} was not released; replace the holder engine before reusing its cache"
@@ -218,6 +227,9 @@ pub enum PeerError {
     /// The local replica leaders could not exchange endpoints.
     #[error("peer node listener setup: {0}")]
     Mesh(#[from] ts_collective::Error),
+    /// Every member stops before freeing destinations that may still be written.
+    #[error("native peer read has not retired for {0}; worker restart required")]
+    Unretired(String),
     /// The configured peer driver cannot serve this replica.
     #[error("incompatible peer landing tier or replica size")]
     Topology,
@@ -238,7 +250,7 @@ struct Report {
     /// The first member's: the replies it received.
     replies: Vec<Reply>,
     /// This member's reads that ended, by landing request.
-    outcomes: Vec<(String, bool)>,
+    outcomes: Vec<(String, ReadOutcome)>,
 }
 
 impl Report {
@@ -254,9 +266,13 @@ impl Report {
             out.bytes(&reply.encode());
         }
         out.count(self.outcomes.len());
-        for (request, ok) in &self.outcomes {
+        for (request, outcome) in &self.outcomes {
             out.bytes(request.as_bytes());
-            out.flag(*ok);
+            out.u8(match outcome {
+                ReadOutcome::Complete => 0,
+                ReadOutcome::FailedRetired => 1,
+                ReadOutcome::Unretired => 2,
+            });
         }
         out.finish()
     }
@@ -278,7 +294,13 @@ impl Report {
         let mut outcomes = Vec::with_capacity(count.min(1 << 16));
         for _ in 0..count {
             let request = String::from_utf8(reader.bytes()?.to_vec()).ok()?;
-            outcomes.push((request, reader.flag()?));
+            let outcome = match reader.u8()? {
+                0 => ReadOutcome::Complete,
+                1 => ReadOutcome::FailedRetired,
+                2 => ReadOutcome::Unretired,
+                _ => return None,
+            };
+            outcomes.push((request, outcome));
         }
         reader.finish(Self {
             now_us,
@@ -316,6 +338,7 @@ impl PeerRound {
 struct Layout {
     incarnation: u64,
     ranks: Vec<RankGeometry>,
+    storage: bool,
 }
 
 /// A bound peer endpoint, owned continuously from binding through startup.
@@ -525,6 +548,8 @@ impl PeerFence {
 /// One member's peer sharing.
 struct Protocol {
     progress: PeerProgress,
+    storage_source: Option<storage_servicer::Service>,
+    storage_layout: Option<Arc<registered::Replica>>,
     settings: PeerSettings,
     /// The namespace this member reads and serves under; a weight update
     /// moves it.
@@ -538,6 +563,11 @@ struct Protocol {
     /// Outstanding layout queries and their deadlines on the agreed clock.
     asked: HashMap<String, i64>,
     landings: BTreeMap<String, Landing>,
+    /// One ordinary admission may read disjoint pages from several sources.
+    /// Keys are source lease ids; the scheduler receives one completion only
+    /// after every source is retired and its release acknowledged.
+    landing_groups: BTreeMap<String, Vec<String>>,
+    prepared_sources: HashMap<PeerLeaseView, Vec<Vec<prepared::PreparedObject>>>,
     /// This member's plans with landings, oldest first, whose device work
     /// has not reported done.
     fences: VecDeque<Vec<String>>,
@@ -552,9 +582,11 @@ struct Protocol {
     read_metrics: Option<Arc<ts_metrics::PeerMetrics>>,
     // Only the endpoint owner measures logical attempts.
     lookup_times: HashMap<u64, (String, Instant, i64)>,
+    // L3 completion ownership is independent of optional metrics and Peer driver mode.
+    pending_storage_lookups: HashMap<u64, (String, PeerLeaseView, i64)>,
     decisions: Vec<(String, &'static str)>,
     /// Reads that could not be placed, to report as failed.
-    unplaced: Vec<(String, bool)>,
+    unplaced: Vec<(String, ReadOutcome)>,
     /// Synthetic miss answers for self-lookups short-circuited locally.
     self_lookup_answers: Vec<PeerEventView>,
 }
@@ -585,6 +617,8 @@ impl Protocol {
             .map(|listener| start_endpoint(&settings, progress, replica, listener, scheduler))
             .transpose()?;
         Ok(Self {
+            storage_source: None,
+            storage_layout: None,
             identity: settings.identity(progress),
             settings,
             progress,
@@ -596,6 +630,8 @@ impl Protocol {
             layouts: HashMap::new(),
             asked: HashMap::new(),
             landings: BTreeMap::new(),
+            landing_groups: BTreeMap::new(),
+            prepared_sources: HashMap::new(),
             fences: VecDeque::new(),
             fence: PeerFence(fence),
             fenced_plans,
@@ -604,6 +640,7 @@ impl Protocol {
             metrics: None,
             read_metrics: None,
             lookup_times: HashMap::new(),
+            pending_storage_lookups: HashMap::new(),
             decisions: Vec::new(),
             reads: Arc::new(Mutex::new(Reads::start(
                 transfers.reader,
@@ -613,6 +650,14 @@ impl Protocol {
             unplaced: Vec::new(),
             self_lookup_answers: Vec::new(),
         })
+    }
+
+    /// Own the startup-selected storage source broker on member zero. It uses
+    /// ordinary peer admission and owns no scheduler destination memory.
+    pub fn attach_storage_source(&mut self, source: storage_servicer::Service) {
+        assert!(self.member == 0 && self.storage_source.is_none());
+        source.set_namespace(self.identity.clone(), self.settings.weight_version.clone());
+        self.storage_source = Some(source);
     }
 
     /// Drain queued holder changes on the endpoint owner (empty on other members).
@@ -664,6 +709,15 @@ impl Protocol {
 
     /// Drop an unanswered lookup when its owning request terminates.
     pub fn end_lookup(&mut self, rid: &str, outcome: &str) {
+        self.pending_storage_lookups.retain(|_, (owner, lease, _)| {
+            if owner != rid {
+                return true;
+            }
+            if let Some(storage) = &self.storage_source {
+                storage.cancel_lookup(lease);
+            }
+            false
+        });
         if let Some(metrics) = &self.metrics {
             self.lookup_times.retain(|_, (owner, start, _)| {
                 if owner != rid {
@@ -693,6 +747,11 @@ impl Protocol {
             report.changes = endpoint.holder.lock().take_changes();
             report.replies = endpoint.replies.lock().drain(..).map(|(_, r)| r).collect();
         }
+        if let Some(storage) = &self.storage_source {
+            storage.set_metrics(self.metrics.clone());
+            report.replies.extend(storage.poll());
+        }
+        report.changes.append(&mut self.self_lookup_answers);
         report.encode()
     }
 
@@ -712,11 +771,41 @@ impl Protocol {
         let now_us = first.now_us;
         self.asked.retain(|_, deadline_us| now_us < *deadline_us);
         let mut events = first.changes.clone();
-        events.append(&mut self.self_lookup_answers);
+        for event in &events {
+            if event.kind == PeerEventKind::LookupAnswered {
+                if self
+                    .pending_storage_lookups
+                    .remove(&event.lease.id)
+                    .is_some()
+                {
+                    if let Some((rid, start, _)) = self.lookup_times.remove(&event.lease.id) {
+                        self.decisions.push((rid, "lookup_miss"));
+                        if let Some(metrics) = &self.metrics {
+                            metrics.stage("lookup", "miss", start.elapsed().as_secs_f64());
+                        }
+                    }
+                }
+            }
+        }
         let mut actions = Vec::new();
         for reply in &first.replies {
             self.take_reply(reply, now_us, &mut events, &mut actions);
         }
+        self.pending_storage_lookups
+            .retain(|_, (_, lease, deadline)| {
+                if now_us < *deadline {
+                    return true;
+                }
+                if let Some(storage) = &self.storage_source {
+                    storage.cancel_lookup(lease);
+                }
+                events.push(PeerEventView {
+                    kind: PeerEventKind::LookupAnswered,
+                    lease: lease.clone(),
+                    ..empty_event()
+                });
+                false
+            });
         if let Some(metrics) = &self.metrics {
             self.lookup_times.retain(|_, (rid, start, deadline)| {
                 if now_us < *deadline {
@@ -752,33 +841,70 @@ impl Protocol {
             }
             landing.tick(now_us);
         }
-        self.send(actions, now_us);
-        let done: Vec<(String, i32)> = self
+        if let Some((_, landing)) = self
             .landings
             .iter()
-            .filter_map(|(request, landing)| landing.done().map(|tokens| (request.clone(), tokens)))
+            .find(|(_, landing)| landing.unretired())
+        {
+            // Do not send release or FetchDone. C++ still owns the landing's
+            // pages, including after request cancellation. All mirrored ranks
+            // observe the same terminal failure before another plan can run.
+            return Err(PeerError::Unretired(landing.fetch().request_id.clone()));
+        }
+        self.send(actions, now_us);
+        let done: Vec<String> = self
+            .landing_groups
+            .iter()
+            .filter(|(_, keys)| keys.iter().all(|key| self.landings[key].done().is_some()))
+            .map(|(request, _)| request.clone())
             .collect();
         let mut landed = Vec::new();
-        for (request, num_tokens) in done {
+        for request in done {
+            let keys = self
+                .landing_groups
+                .remove(&request)
+                .expect("finished landing group");
+            let begin = keys
+                .iter()
+                .map(|key| self.landings[key].fetch().begin_tokens)
+                .min()
+                .expect("nonempty group");
+            let end = keys
+                .iter()
+                .map(|key| self.landings[key].fetch().end_tokens)
+                .max()
+                .expect("nonempty group");
+            let complete = keys.iter().all(|key| {
+                let landing = &self.landings[key];
+                landing.done() == Some(landing.fetch().end_tokens)
+            });
+            let num_tokens = if complete { end } else { begin };
             tracing::debug!(request, num_tokens, "peer landing done");
-            let landing = self.landings.remove(&request).expect("finished landing");
-            if self.metrics.is_some()
-                && self.member == 0
-                && num_tokens == landing.fetch().end_tokens
-            {
-                landed.push((request.clone(), landing.fetch().begin_tokens, num_tokens));
-            } else if let Some(stage) = landing.failure() {
-                self.decisions.push((request.clone(), stage));
+            if self.metrics.is_some() && self.member == 0 && complete {
+                landed.push((request.clone(), begin, end));
             }
-            self.fenced.remove(&request);
-            self.reading.remove(&request);
+            let lease = self.landings[&keys[0]].lease().clone();
+            let device_times = self.landings[&keys[0]].device_times;
+            let terminal_us = keys
+                .iter()
+                .map(|key| self.landings[key].phase_started_us())
+                .max()
+                .unwrap_or(0);
+            for key in keys {
+                let landing = self.landings.remove(&key).expect("finished source landing");
+                if let Some(stage) = landing.failure() {
+                    self.decisions.push((request.clone(), stage));
+                }
+                self.prepared_sources.remove(landing.lease());
+                self.fenced.remove(&key);
+                self.reading.remove(&key);
+            }
             events.push(PeerEventView {
                 kind: PeerEventKind::FetchDone,
-                dispatch_us: landing.device_times.unwrap_or_default().0,
-                writable_us: landing.device_times.unwrap_or_default().1,
-                terminal_us: landing
-                    .device_times
-                    .map_or(0, |_| landing.phase_started_us()),
+                lease,
+                dispatch_us: device_times.unwrap_or_default().0,
+                writable_us: device_times.unwrap_or_default().1,
+                terminal_us: device_times.map_or(0, |_| terminal_us),
                 request_id: request,
                 num_tokens,
                 ..empty_event()
@@ -819,6 +945,16 @@ impl Protocol {
                 });
                 continue;
             }
+            if lookup.holder.starts_with("l3@") {
+                self.pending_storage_lookups.insert(
+                    lookup.lease.id,
+                    (
+                        lookup.request_id.clone(),
+                        lookup.lease.clone(),
+                        lookup.deadline_us,
+                    ),
+                );
+            }
             if let Some(endpoint) = &self.endpoint {
                 if self.metrics.is_some() {
                     self.lookup_times.insert(
@@ -826,16 +962,41 @@ impl Protocol {
                         (lookup.request_id, Instant::now(), lookup.deadline_us),
                     );
                 }
-                let request = Request::Lookup {
-                    lease: lookup.lease,
-                    prompt: Prompt {
-                        prefix_hashes: lookup.prefix_hashes,
-                        tokens: lookup.tokens,
-                        max_tokens: lookup.max_tokens,
-                    },
+                let prompt = Prompt {
+                    prefix_hashes: lookup.prefix_hashes,
+                    tokens: lookup.tokens,
+                    max_tokens: lookup.max_tokens,
                 };
-                if let Err(error) = endpoint.net.request(&lookup.holder, &request) {
-                    // The lookup's wait ends at its deadline.
+                let result = if let Some(storage) = self
+                    .storage_source
+                    .as_ref()
+                    .filter(|s| s.name() == lookup.holder)
+                {
+                    storage
+                        .lookup(lookup.lease.clone(), prompt, lookup.reused_pages)
+                        .map_err(|e| e.to_string())
+                } else {
+                    endpoint
+                        .net
+                        .request(
+                            &lookup.holder,
+                            &Request::Lookup {
+                                lease: lookup.lease.clone(),
+                                prompt,
+                            },
+                        )
+                        .map_err(|e| e.to_string())
+                };
+                if let Err(error) = result {
+                    // No query was accepted, so no I/O retirement is needed.
+                    // Publish through the leader's report for identical rank decisions.
+                    if lookup.holder.starts_with("l3@") {
+                        self.self_lookup_answers.push(PeerEventView {
+                            kind: PeerEventKind::LookupAnswered,
+                            lease: lookup.lease,
+                            ..empty_event()
+                        });
+                    }
                     tracing::warn!(holder = lookup.holder, %error, "peer lookup not sent");
                 }
             }
@@ -855,12 +1016,17 @@ impl Protocol {
             self.fences.push_back(
                 fetches
                     .iter()
-                    .map(|fetch| fetch.request_id.clone())
+                    .map(|fetch| fetch.lease.id.to_string())
                     .collect(),
             );
         }
         let mut actions = Vec::new();
         for mut fetch in fetches {
+            let key = fetch.lease.id.to_string();
+            self.landing_groups
+                .entry(fetch.request_id.clone())
+                .or_default()
+                .push(key.clone());
             fetch.holder = normalize_peer_holder(&fetch.holder).to_owned();
             if !wait_for_plan {
                 // The independent Device driver calls here only after the plan fence.
@@ -868,7 +1034,7 @@ impl Protocol {
                     self.progress == PeerProgress::Device
                         || fetch.destinations.iter().all(|d| d.tier == PeerTier::Host)
                 );
-                self.fenced.insert(fetch.request_id.clone());
+                self.fenced.insert(key.clone());
             }
             let known = self.layouts.contains_key(&fetch.holder);
             let request = fetch.request_id.clone();
@@ -886,8 +1052,11 @@ impl Protocol {
             if self.member == 0 {
                 landing.observe_with(self.metrics.clone());
             }
-            self.landings.insert(request.clone(), landing);
-            actions.push((request, action));
+            assert!(
+                self.landings.insert(key.clone(), landing).is_none(),
+                "duplicate source lease"
+            );
+            actions.push((key, action));
         }
         self.send(actions, now_us);
     }
@@ -905,6 +1074,9 @@ impl Protocol {
     pub fn set_weight_version(&mut self, weight_version: &str) {
         self.settings.weight_version = weight_version.to_owned();
         self.identity = self.settings.identity(self.progress);
+        if let Some(storage) = &self.storage_source {
+            storage.set_namespace(self.identity.clone(), weight_version.to_owned());
+        }
         self.layouts.clear();
         self.asked.clear();
         self.self_lookup_answers.clear();
@@ -916,7 +1088,7 @@ impl Protocol {
 
     /// Landings in flight.
     pub fn num_landings(&self) -> usize {
-        self.landings.len()
+        self.landing_groups.len()
     }
 
     fn is_self_stamp(&self, stamp: &Stamp) -> bool {
@@ -933,6 +1105,42 @@ impl Protocol {
         actions: &mut Vec<(String, Action)>,
     ) {
         match reply {
+            Reply::StorageLayout { stamp, members } => {
+                self.asked.remove(&stamp.name);
+                if stamp.identity == self.identity && *members as usize == self.members {
+                    self.layouts.insert(
+                        stamp.name.clone(),
+                        Layout {
+                            incarnation: stamp.incarnation,
+                            ranks: Vec::new(),
+                            storage: true,
+                        },
+                    );
+                }
+            }
+            Reply::Prepared {
+                stamp,
+                lease,
+                num_tokens,
+                ranks,
+            } => {
+                let trusted =
+                    self.trust(stamp) && self.layouts.get(&stamp.name).is_some_and(|l| l.storage);
+                if let Some((request, landing)) = self.landings.iter_mut().find(|(_, landing)| {
+                    landing.lease() == lease && landing.fetch().holder == stamp.name
+                }) {
+                    if let Some(action) =
+                        landing.pinned_prepared(*num_tokens, ranks, trusted, now_us)
+                    {
+                        actions.push((request.clone(), action));
+                    } else if trusted
+                        && landing.ready_to_read()
+                        && !self.prepared_sources.contains_key(lease)
+                    {
+                        self.prepared_sources.insert(lease.clone(), ranks.clone());
+                    }
+                }
+            }
             Reply::Layout { stamp, ranks } => {
                 let holder_name = normalize_peer_holder(&stamp.name).to_owned();
                 self.asked.remove(&holder_name);
@@ -949,6 +1157,7 @@ impl Protocol {
                         Layout {
                             incarnation: stamp.incarnation,
                             ranks: ranks.clone(),
+                            storage: false,
                         },
                     );
                 } else {
@@ -963,6 +1172,14 @@ impl Protocol {
                 let trusted = self.trust(stamp);
                 match answer.kind {
                     PeerAnswerKind::Lookup => {
+                        if stamp.name.starts_with("l3@")
+                            && self
+                                .pending_storage_lookups
+                                .remove(&answer.lease.id)
+                                .is_none()
+                        {
+                            return; // A late answer cannot reopen a finished lookup.
+                        }
                         let valid_peer = stamp.identity == self.identity && !self_reply;
                         if self_reply {
                             tracing::warn!(
@@ -1097,7 +1314,9 @@ impl Protocol {
                         reply_to: self.settings.name.clone(),
                     }
                 }
-                Action::SendPin if self.progress == PeerProgress::Device => {
+                Action::SendPin
+                    if self.progress == PeerProgress::Device && !holder.starts_with("l3@") =>
+                {
                     let fetch = landing.fetch();
                     let Ok(Reply::Answer { stamp, answer }) = Reply::decode(&fetch.checkpoint)
                     else {
@@ -1127,8 +1346,23 @@ impl Protocol {
                 Action::SendPin => Request::Pin { lease },
                 Action::SendRelease { demote } => Request::Release { lease, demote },
             };
-            if let Err(error) = endpoint.net.request(holder, &message) {
-                if matches!(message, Request::Layout { .. }) {
+            let layout = matches!(message, Request::Layout { .. });
+            let result = if let Some(storage) =
+                self.storage_source.as_ref().filter(|s| s.name() == holder)
+            {
+                match message {
+                    Request::Pin { lease } => storage.prepare(lease, &landing.fetch().destinations),
+                    other => storage.request(other),
+                }
+                .map_err(|e| e.to_string())
+            } else {
+                endpoint
+                    .net
+                    .request(holder, &message)
+                    .map_err(|e| e.to_string())
+            };
+            if let Err(error) = result {
+                if layout {
                     self.asked.remove(holder);
                 }
                 // The landing's wait ends at its deadline.
@@ -1149,9 +1383,9 @@ impl Protocol {
             if self.reading.contains(request) || !self.fenced.contains(request) {
                 continue;
             }
-            let Some(pinned) = landing.pages_to_read() else {
+            if !landing.ready_to_read() {
                 continue;
-            };
+            }
             let fetch = landing.fetch();
             if let Some(metrics) = &self.read_metrics {
                 metrics.fence(
@@ -1160,64 +1394,88 @@ impl Protocol {
                     (now_us - landing.phase_started_us()) as f64 / 1e6,
                 );
             }
-            let holder = self
-                .layouts
-                .get(&fetch.holder)
-                .and_then(|layout| layout.ranks.get(self.member));
-            let pages: Vec<_> = fetch
-                .destinations
-                .iter()
-                .filter_map(|destination| {
-                    pinned
-                        .pages
-                        .iter()
-                        .find(|page| {
-                            page.group_id == destination.group_id && page.slot == destination.slot
-                        })
-                        .map(|page| (*page, *destination))
-                })
-                .collect();
-            // The holder's Disk pages are pushed, the rest read.
-            let (disk_pages, read_pages): (Vec<_>, Vec<_>) = pages
-                .into_iter()
-                .partition(|(source, _)| source.tier == PeerTier::Disk);
-            let budget =
-                Duration::from_micros(u64::try_from(self.settings.timeouts.push_us).unwrap_or(0));
-            let job = holder
-                .ok_or_else(|| "no layout of the holder".to_owned())
-                .and_then(|holder| {
-                    let spans = read_spans(holder, &self.geometry, &read_pages)
-                        .map_err(|error| error.to_string())?;
-                    let push = if disk_pages.is_empty() {
-                        None
-                    } else {
-                        Some(PushJob {
-                            endpoint: holder.push.clone().ok_or_else(|| {
-                                "the holder named Disk pages without a push endpoint".to_owned()
-                            })?,
-                            session: self.geometry.session.clone(),
-                            budget,
-                            items: push_items(holder, &self.geometry, &disk_pages)
-                                .map_err(|error| error.to_string())?,
-                        })
-                    };
-                    Ok((holder.session.clone(), spans, push))
-                });
+            let job = if let Some(ranks) = self.prepared_sources.get(landing.lease()) {
+                ranks
+                    .get(self.member)
+                    .ok_or_else(|| "missing prepared owner".to_owned())
+                    .and_then(|objects| {
+                        let spans = match &self.storage_layout {
+                            Some(layout) => prepared::read_spans_registered(
+                                objects,
+                                layout,
+                                self.member,
+                                &fetch.destinations,
+                            ),
+                            None => {
+                                prepared::read_spans(objects, &self.geometry, &fetch.destinations)
+                            }
+                        };
+                        spans
+                            .map(|spans| (spans.into_iter().collect::<Vec<_>>(), None))
+                            .map_err(|error| error.to_string())
+                    })
+            } else {
+                self.layouts
+                    .get(&fetch.holder)
+                    .and_then(|layout| layout.ranks.get(self.member))
+                    .zip(landing.pages_to_read())
+                    .ok_or_else(|| "no cache layout or pinned pages of the holder".to_owned())
+                    .and_then(|(holder, pinned)| {
+                        let pages: Vec<_> = fetch
+                            .destinations
+                            .iter()
+                            .filter_map(|destination| {
+                                pinned
+                                    .pages
+                                    .iter()
+                                    .find(|page| {
+                                        page.group_id == destination.group_id
+                                            && page.slot == destination.slot
+                                    })
+                                    .map(|page| (*page, *destination))
+                            })
+                            .collect();
+                        let (disk_pages, read_pages): (Vec<_>, Vec<_>) = pages
+                            .into_iter()
+                            .partition(|(source, _)| source.tier == PeerTier::Disk);
+                        let spans = read_spans(holder, &self.geometry, &read_pages)
+                            .map_err(|error| error.to_string())?;
+                        let push = if disk_pages.is_empty() {
+                            None
+                        } else {
+                            Some(PushJob {
+                                endpoint: holder.push.clone().ok_or_else(|| {
+                                    "the holder named Disk pages without a push endpoint".to_owned()
+                                })?,
+                                session: self.geometry.session.clone(),
+                                budget: Duration::from_micros(
+                                    u64::try_from(self.settings.timeouts.push_us).unwrap_or(0),
+                                ),
+                                items: push_items(holder, &self.geometry, &disk_pages)
+                                    .map_err(|error| error.to_string())?,
+                            })
+                        };
+                        Ok((vec![(holder.session.clone(), spans)], push))
+                    })
+            };
             self.reading.insert(request.clone());
             match job {
-                Ok((session, spans, push)) => {
+                Ok((sources, push)) => {
                     let observation = self.read_metrics.as_ref().map(|metrics| {
                         metrics.queue_read(
                             fetch.holder.clone(),
                             self.member,
-                            spans.total_bytes() + push.as_ref().map_or(0, PushJob::bytes),
+                            sources
+                                .iter()
+                                .map(|(_, spans)| spans.total_bytes())
+                                .sum::<u64>()
+                                + push.as_ref().map_or(0, PushJob::bytes),
                         )
                     });
                     self.reads.lock().submit_observed(
                         ReadJob {
                             request_id: request.clone(),
-                            session,
-                            spans,
+                            sources,
                             push,
                         },
                         observation,
@@ -1227,7 +1485,8 @@ impl Protocol {
                     // Nothing was posted: a failed read with no late writes,
                     // reported with the next round.
                     tracing::warn!(request, %error, "peer read not placed");
-                    self.unplaced.push((request.clone(), false));
+                    self.unplaced
+                        .push((request.clone(), ReadOutcome::FailedRetired));
                 }
             }
         }

@@ -402,6 +402,7 @@ impl Control {
         fetches: Vec<PeerFetchView>,
         lookups: Vec<PeerLookupView>,
         now: i64,
+        partials: &HashSet<u64>,
     ) {
         if !fetches.is_empty() {
             self.fences
@@ -427,11 +428,15 @@ impl Control {
                     }
                 }
             }
-            if let Some(v) = self
-                .attempts
-                .get_mut(&f.lease.id)
-                .and_then(|a| a.reserve(f, &self.layout, self.rank, now))
-            {
+            if let Some(v) = self.attempts.get_mut(&f.lease.id).and_then(|a| {
+                a.reserve(
+                    f,
+                    &self.layout,
+                    self.rank,
+                    now,
+                    partials.contains(&failed.lease.id),
+                )
+            }) {
                 self.votes.push(v);
             } else {
                 self.missing.push(failed);

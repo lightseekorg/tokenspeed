@@ -170,6 +170,7 @@ void Scheduler::handleEvent(const cache::PeerLookupAnswered& event) {
         request->Apply(fsm::FinishPeerLookupEvent{event.num_tokens > 0
                                                       ? std::optional{fsm::PeerHit{.lease = event.lease,
                                                                                    .num_tokens = event.num_tokens,
+                                                                                   .holder = looking->holder,
                                                                                    .source_mask = event.source_mask,
                                                                                    .checkpoint = event.checkpoint}}
                                                       : std::nullopt});
@@ -502,18 +503,37 @@ void Scheduler::startPeerHostLanding(Request& request) {
                                           std::move(tail)});
 }
 
+std::vector<PeerPageSlot> Scheduler::peerReusablePages(Request& request, std::int32_t hot_tokens) const {
+    const auto grain = config_.prefix_granularity;
+    if (hot_tokens <= 0 || hot_tokens % grain != 0) return {};
+    const auto plan = GetStoragePrefixPlanFromHashes(request.TokenSlice(0, hot_tokens),
+                                                     request.PromptPrefixHashes(hot_tokens / grain), hot_tokens, 1024);
+    if (plan.max_tokens != hot_tokens) return {};
+    std::vector<PeerPageSlot> pages;
+    for (const auto& object : plan.objects) {
+        if (coordinator_.GroupIsState(object.key.group_id)) continue;
+        const auto granularity = coordinator_.GroupBlockGranularity(static_cast<std::int32_t>(object.key.group_id));
+        // A partial packed page may contain bytes from the longer boundary.
+        // Only whole immutable history pages can come from the shorter source.
+        if (object.slot < hot_tokens / granularity) {
+            pages.push_back({object.key.group_id, object.slot});
+        }
+    }
+    return pages;
+}
+
 void Scheduler::preparePeer(Request& request) {
     auto* submitted = request.GetIf<fsm::Submitted>();
-    if (submitted == nullptr) {
-        return;
-    }
-    if (!peer_frozen_targets_.empty() && !request.PeerHolder().empty()) {
+    if (submitted == nullptr || config_.role == Role::kD) return;
+    const bool storage_enabled = config_.peer_config->storage_min_fetch_tokens > 0;
+    if (!peer_frozen_targets_.empty() && (!request.PeerHolder().empty() || storage_enabled)) {
         // A failed read still owns Device pages and may occupy the reader's
         // transport workers. Do not add landings, including previously answered
         // offers, until TargetRetired releases every frozen target. Normal local
         // admission can use the remaining cache capacity (cache-concepts.md).
         submitted->admission.peer_hit.reset();
         submitted->admission.peer_prepared = true;
+        if (storage_enabled) submitted->admission.storage_prepared = true;
         request.peer_local_reason = "reader_retirement_pending";
         return;
     }
@@ -521,19 +541,6 @@ void Scheduler::preparePeer(Request& request) {
     // while frozen, so a flush or a weight update waits for no new landing.
     if (peer_host_landings_ && submitted->admission.peer_hit && forward_allowed_) {
         startPeerHostLanding(request);
-        return;
-    }
-    if (submitted->admission.peer_prepared) {
-        return;
-    }
-    const PeerConfig& limits = *config_.peer_config;
-    const std::string& holder = request.PeerHolder();
-    // The D role computes no prompt: what it lacks comes from its PD peer,
-    // so it never reads from a holder, whatever the request names.
-    const bool self_holder = !holder.empty() && CanonicalPeerEndpoint(holder) == CanonicalPeerEndpoint(limits.name);
-    if (holder.empty() || self_holder || config_.role == Role::kD) {
-        if (self_holder) request.peer_local_reason = "self_holder";
-        submitted->admission.peer_prepared = true;
         return;
     }
     // When a request is still queued behind resident capacity and local Disk
@@ -548,9 +555,30 @@ void Scheduler::preparePeer(Request& request) {
         ++submitted->admission.disk_wait_plans;
         return;
     }
-    submitted->admission.peer_prepared = true;
+    const PeerConfig& limits = *config_.peer_config;
+    auto& admission = submitted->admission;
+    std::string holder;
+    if (!admission.peer_prepared) {
+        admission.peer_prepared = true;
+        const auto& candidate = request.PeerHolder();
+        if (!candidate.empty() && CanonicalPeerEndpoint(candidate) != CanonicalPeerEndpoint(limits.name)) {
+            holder = candidate;
+        } else if (!candidate.empty()) {
+            request.peer_local_reason = "self_holder";
+        }
+    }
+    const bool storage = holder.empty();
+    if (storage) {
+        if (admission.storage_prepared || limits.storage_min_fetch_tokens == 0) return;
+        admission.storage_prepared = true;
+        holder = "l3@" + limits.name;
+    }
+    const auto minimum = storage ? limits.storage_min_fetch_tokens : limits.min_fetch_tokens;
+    const auto lifetime = storage ? limits.storage_lookup_timeout_us : limits.lookup_timeout_us;
     const std::int32_t grain = config_.prefix_granularity;
-    const std::int32_t max_tokens = cacheablePrefixTokens(request);
+    const std::int32_t max_tokens =
+        storage ? std::min(cacheablePrefixTokens(request), limits.storage_max_tokens) : cacheablePrefixTokens(request);
+    if (admission.peer_hit && max_tokens - admission.peer_hit->num_tokens < minimum) return;
     const std::span<const std::string> hashes = request.PromptPrefixHashes(max_tokens / grain);
     const std::span<const std::int32_t> tokens = request.TokenSlice(0, max_tokens);
     const PrefixProbe probe =
@@ -558,29 +586,38 @@ void Scheduler::preparePeer(Request& request) {
                                                  .tokens = tokens,
                                                  .max_tokens = max_tokens,
                                                  .shared_prefix_tokens = request.SharedPrefixTokens()});
-    const std::int32_t local = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
-    if (max_tokens - local < limits.min_fetch_tokens) {
+    const auto local = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
+    // A confirmed hot prefix is the baseline for a storage query. Keep its
+    // soft lease as a fallback, without allocating pages or pinning a source.
+    // Storage supplies only the dependencies not provided by that hot prefix.
+    const auto available = admission.peer_hit ? std::max(local, admission.peer_hit->num_tokens) : local;
+    if (max_tokens - available < minimum) {
         request.peer_local_reason = "lookup_below_min";
         return;
     }
+    // The subtraction above bounds this sum by max_tokens.
+    const auto minimum_tokens = available + minimum;
+    const auto deadline = Deadline(peer_now_us_, lifetime);
     if (static_cast<std::uint32_t>(next_peer_lease_) == std::numeric_limits<std::uint32_t>::max()) {
         request.peer_local_reason = "lease_id_exhausted";
         return;
     }
     PeerLeaseId lease{.reader = limits.name, .id = ++next_peer_lease_};
-    peer_lookups_.push_back(PeerLookupRequest{.request_id = request.Id(),
-                                              .deadline_us = Deadline(peer_now_us_, limits.lookup_timeout_us),
-                                              .lease = lease,
-                                              .holder = holder,
-                                              .prefix_hashes = {hashes.begin(), hashes.end()},
-                                              .tokens = {tokens.begin(), tokens.end()},
-                                              .max_tokens = max_tokens,
-                                              .local_tokens = local});
-    spdlog::debug("[Peer] rid={} lookup {} to {} local_tokens={} bound_tokens={}", request.Id(), lease.id, holder,
-                  local, max_tokens);
-    const bool grant_host = async_host_peer_;
-    request.Apply(fsm::StartPeerLookupEvent{lease, Deadline(peer_now_us_, limits.lookup_timeout_us)});
-    if (grant_host) {
+    peer_lookups_.push_back(PeerLookupRequest{
+        .request_id = request.Id(),
+        .deadline_us = deadline,
+        .lease = lease,
+        .holder = holder,
+        .prefix_hashes = {hashes.begin(), hashes.end()},
+        .tokens = {tokens.begin(), tokens.end()},
+        .max_tokens = max_tokens,
+        .reused_pages = storage && admission.peer_hit ? peerReusablePages(request, admission.peer_hit->num_tokens)
+                                                      : std::vector<PeerPageSlot>{},
+        .local_tokens = local});
+    spdlog::debug("[Peer] rid={} lookup {} to {} local_tokens={} available_tokens={} minimum_tokens={} bound_tokens={}",
+                  request.Id(), lease.id, holder, local, available, minimum_tokens, max_tokens);
+    request.Apply(fsm::StartPeerLookupEvent{lease, deadline, std::move(holder), minimum_tokens});
+    if (async_host_peer_) {
         const auto shared = request.SharedPrefixTokens();
         auto grant = std::make_shared<fsm::PeerHostGrant>();
         grant->lookup = peer_lookups_.back();
@@ -611,12 +648,12 @@ void Scheduler::schedulePeerLandings(AdmissionFeedback& feedback, PlanBuild& bui
         if (!prefillAllowed(*request, build)) {
             return;
         }
+        fsm::PeerHit hit = *submitted->admission.peer_hit;
         // A reused request id must not displace an older landing awaiting retirement.
         if (peer_target_attempts_.contains(request->Id())) {
             submitted->admission.peer_hit.reset();
             continue;
         }
-        fsm::PeerHit hit = *submitted->admission.peer_hit;
         std::size_t path = 0;
         double nominal_us = 0;
         bool probe = false;
@@ -677,10 +714,21 @@ void Scheduler::schedulePeerLandings(AdmissionFeedback& feedback, PlanBuild& bui
                 continue;
             }
         }
-        feedback.admission_failed = false;
-        FirstChunkOutcome outcome = schedulePrefillFirstChunk(
-            build.plan, feedback, request, /*remaining=*/std::numeric_limits<std::int32_t>::max(),
-            config_.decode_input_tokens, kv_token_limit, /*yield_tokens=*/0, /*must_complete=*/false, hit.num_tokens);
+        const auto admit = [&](const fsm::PeerHit& candidate) {
+            feedback.admission_failed = false;
+            return schedulePrefillFirstChunk(build.plan, feedback, request,
+                                             /*remaining=*/std::numeric_limits<std::int32_t>::max(),
+                                             config_.decode_input_tokens, kv_token_limit, /*yield_tokens=*/0,
+                                             /*must_complete=*/false, candidate.num_tokens);
+        };
+        FirstChunkOutcome outcome = admit(hit);
+        if (!outcome.event && submitted->admission.peer_fallback && !lone_requests_.ActedInPlan()) {
+            // A longer prefix must fit the same admission budget. Its hot
+            // alternative may fit even when the storage landing does not.
+            hit = *submitted->admission.peer_fallback;
+            submitted->admission.peer_hit = std::exchange(submitted->admission.peer_fallback, std::nullopt);
+            outcome = admit(hit);
+        }
         if (!outcome.event) {
             if (feedback.admission_failed) {
                 // It waits for room, keeping its hit; its soft pin may lapse.
@@ -693,6 +741,8 @@ void Scheduler::schedulePeerLandings(AdmissionFeedback& feedback, PlanBuild& bui
             submitted->admission.peer_hit.reset();
             continue;
         }
+        const auto hot = submitted->admission.peer_fallback;
+        const auto reused = hot ? peerReusablePages(*request, hot->num_tokens) : std::vector<PeerPageSlot>{};
         std::vector<BlockTransfer> load_pairs = outcome.event->TakeLoadPairs();
         request->Apply(std::move(*outcome.event));
         if (!load_pairs.empty()) {
@@ -711,10 +761,33 @@ void Scheduler::schedulePeerLandings(AdmissionFeedback& feedback, PlanBuild& bui
         }
         PeerFetchOperation fetch{.request_id = request->Id(),
                                  .lease = hit.lease,
-                                 .holder = request->PeerHolder(),
+                                 .holder = hit.holder.empty() ? request->PeerHolder() : hit.holder,
                                  .begin_tokens = landing.window.begin,
                                  .end_tokens = landing.window.begin + landing.window.size,
                                  .destinations = std::move(outcome.peer_destinations)};
+        if (hot && !reused.empty()) {
+            PeerFetchOperation prefix{.request_id = request->Id(),
+                                      .lease = hot->lease,
+                                      .holder = hot->holder,
+                                      .begin_tokens = fetch.begin_tokens,
+                                      .end_tokens = hot->num_tokens,
+                                      .destinations = {}};
+            std::erase_if(fetch.destinations, [&](const PeerPage& page) {
+                if (std::ranges::find(reused, PeerPageSlot{page.group_id, page.slot}) == reused.end()) return false;
+                prefix.destinations.push_back(page);
+                return true;
+            });
+            if (!hot->checkpoint.empty()) {
+                prefix.checkpoint = hot->checkpoint;
+                const auto hashes = request->PromptPrefixHashes(prefix.end_tokens / config_.prefix_granularity);
+                const auto tokens = request->TokenSlice(0, prefix.end_tokens);
+                prefix.prefix_hashes.assign(hashes.begin(), hashes.end());
+                prefix.tokens.assign(tokens.begin(), tokens.end());
+            }
+            // Both source operations belong to one admitted landing. The
+            // runtime reports FetchDone only after every source has retired.
+            if (!prefix.destinations.empty()) build.plan.peer_fetches.push_back(std::move(prefix));
+        }
         spdlog::debug("[Peer] rid={} lands [{}, {}) from {} ({} blocks)", request->Id(), fetch.begin_tokens,
                       fetch.end_tokens, fetch.holder, fetch.destinations.size());
         if (adaptive_device_peer_) {

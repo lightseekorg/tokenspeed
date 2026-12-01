@@ -18,6 +18,24 @@ asynchronous implementation; there is no second synchronous scheduling mode.
 | `HostCacheStorage` | Shared pinned Host allocation and CPU-only block geometry; holds no device buffers or transfer layout |
 | `DeviceHandle` / `HostCacheExecutor` | Ordered D2H/H2D and device completion fences |
 
+The optional Mooncake `registration_max_bytes` connection setting bounds one
+native Host memory registration; omission keeps one registration for the pool.
+The executor rounds the limit down to whole Host LCM blocks and rejects a limit
+smaller than one block. Consequently no stored object crosses a registration
+boundary. This accommodates transports that reject one large registration while
+accepting the same pool in several regions, without reducing L2 capacity or
+adding staging copies. Registration and deregistration remain startup/shutdown
+work; reads and writes retain their ordinary object ranges.
+When peer sharing uses the same allocation, startup supplies the Store's exact
+Host registration regions to the peer engine, preserving its Device regions.
+Separate overlapping partitions of one Host allocation can fail native memory
+registration even when each partition succeeds independently.
+
+The separate layout-metadata staging frame is page-aligned and registered during
+Store connection on the initialization thread. Background layout workers reuse
+that registration; they do not register memory without an Ascend device context.
+Its existing retirement and quarantine rules also apply during shutdown.
+
 The C++ cache subsystem selects reusable prefixes, allocates blocks and owns
 their references. The executor's workers receive immutable keys and Host byte
 ranges; they call neither the scheduler nor GPU APIs or collectives, and no
@@ -673,8 +691,9 @@ Existing model, backend and QCP/DCP role restrictions still apply; storage
 support does not establish validation of every model/parallel configuration.
 Fused and PD-prefill roles can prepare L3 hits. Ordinary PD-decode remote
 landing keeps its Device-only prefix contract; local recovery uses the existing
-matcher. This version adds no PD handshake, direct L3-to-Device DMA, shared
-read deduplication or layer-wise GET publication.
+matcher. The Host-restoration path adds no PD handshake, shared read
+deduplication or layer-wise GET publication. Optional direct-to-Device
+restoration uses the prepared-source contract described below.
 
 Scheduler tests exercise mixed block granularities, sliding windows, sparse
 state, partial results, deadline expiry, cancellation, ID reuse and ownership.
@@ -751,3 +770,249 @@ scheduler built from matching source even when storage is disabled.
 L3 preparation preserves Decode destination publication and receiver lifetime:
 restored Host data enters the existing H2D, forward and PD transfer path.
 Storage adds no model-specific forward or attention implementations.
+
+
+## Direct-landing preparation primitives
+
+The source offers a bounded, on-demand text metadata query (`l3q1`/`l3r1`).
+Its reply identifies the source incarnation, complete prefix length and byte
+counts; querying neither prepares source buffers nor allocates reader pages.
+No L3 inventory is published to the router. A busy or stale offer is advisory
+and cannot bypass ordinary admission. This query contract accepts text only:
+multimodal routing requires the media-aware content chain. Actual restores
+preserve the reader's supplied prefix hashes rather than rehashing token IDs,
+so identical placeholder IDs cannot alias different media.
+
+`SharedPrefixObjects` describes one exact storage boundary using the same
+Full, sliding-window, tail and State rules as publication. Each immutable
+object carries its absolute logical slot, with the peer State slot for a
+checkpoint. The query acquires no Device or Host references. A positive
+`max_tokens` describes a complete dependency; zero means an illegal boundary
+and negative means that the key budget could not describe it completely.
+It does not assert that storage has the objects. The engine exposes this
+metadata through `Scheduler::storage_prefix_plan`; external callers remain
+bounded by token and key limits.
+
+`peer::prepared::read_spans` maps prepared objects into Device destinations
+already granted by ordinary admission. Each object names its actual source
+session and address; sources do not masquerade as a Host pool. The reader's
+namespace supplies the packed field layout. Fields scatter directly into
+the admitted Device pages, grouped by source session, without acquiring an
+inference Host destination. Missing dependencies, duplicate slots, mismatched
+sizes and overflowing addresses reject the whole plan before submission.
+
+`ts-mooncake::offload` provides the optional native metadata/prepare/release
+client. Prepared source ownership transfers to a read guard before addresses
+are exposed. Cancelling an unused lease releases it; a read without retirement
+proof sends no early release and leaves source cleanup to the provider TTL.
+Only a retired read may request the release acknowledgment used to validate
+its source lifetime. Destination ownership remains with ordinary admission.
+
+The optional `--enable-kvstore-storage-direct` selects direct restoration for
+Mooncake-backed Prefill workers with peer sharing and explicit
+`--peer-prefix-landing-tier device`. Direct storage restoration does not support
+a Host destination. The TP8/KVP8 versioned cross-layout Peer reader also
+supports direct storage restoration: hot-cache lookups use the versioned Peer
+protocol, while `l3@` lookups use the local storage coordinator. One plan fence
+is forwarded only to protocols participating in that plan. For a mixed landing,
+the union of their destinations must cover the complete final checkpoint without
+overlap before the hot protocol may accept a partial destination set. The final
+storage lease owns the joined completion; neither source can independently
+publish or release the whole landing.
+Storage reads translate virtual page IDs to the owning rank's local pages and
+check destination registration bounds. Page-sharded history lands only on its
+owner. Same-layout objects continue to use the reader's physical namespace.
+A TP1/KVP1 Decode worker may enable Peer and Mooncake storage together without
+the Prefill-only direct restore flag. In this combination storage publishes
+Host history but does not issue Host QUERY/GET restores; incoming request KV
+still follows PD. Decode without Peer retains its ordinary storage policy.
+This Decode configuration still requires `--kvstore-write-policy write_through`;
+L3 publication does not enable the separate Host `write_back` eviction policy.
+This write-back path additionally advertises an address-free source layout
+through its existing Store connection. A TP8/KVP8 Prefill reader can discover
+that layout by semantic model identity and weight generation, query the original
+Decode object keys, and reuse the live Peer partition planner to read its own
+State and Draft field slices. It does not require a live Decode hot-cache
+holder, rewrite existing PUT keys, or gather the full matrix on Prefill before
+splitting it. The SSD provider still stages a complete source object in Host
+memory; only the required fragments cross the network to each target rank.
+Source staging budgets count whole objects, while transfer estimates count
+fragment bytes (conservatively including replicated history dependencies).
+
+The layout catalog has eight create-only slots per semantic identity and weight
+generation, with a 512 KiB maximum frame per slot. These describe physical
+layouts, never requests or prefix inventories. Racing writers read back the
+winner; readers validate descriptors and keep a bounded in-memory snapshot.
+Publication and discovery run every ten seconds on a background worker through
+the existing Store client, outside the scheduler lock. Metadata scratch memory
+is registered separately and participates in executor retirement and shutdown.
+The optional Store C ABI `batch_get_into_with_retirement` preserves per-target
+completion evidence: a failed placement query has submitted no transfer, so its
+scratch buffer stays reusable and a later catalog refresh can recover without
+restarting the worker. Status-only SDKs retain conservative handling of generic
+errors. Unknown transfer completion still quarantines the destination; a timer
+or a healthy replacement Master is not proof that old I/O has ended.
+Missing, evicted or incompatible descriptors yield a conservative miss;
+ordinary PUT and same-layout restoration continue. Cross-layout reuse requires
+both the descriptor and the complete source checkpoint to remain available.
+Live weight changes retain the existing Peer invalidation policy; restart with
+the new generation to advertise and discover its layouts.
+
+Direct lookup builds each logical history block once, plus the aligned State
+checkpoint keys, then queries unique physical objects in prefix order. The native
+recovery matcher first bounds Full-attention coverage at the first real hole,
+then checks State and window dependencies at legal boundaries. Per-group byte
+prefix sums enforce source credits without rebuilding each complete dependency
+list. Ordered query batches stop when checked gaps prove that unchecked objects
+cannot extend the already complete prefix. It does not limit
+fallback to eight boundaries; `max_candidates` remains accepted for old startup
+configurations but does not truncate direct lookup. A not-ready object row is
+unavailable, like a missing object, rather than a whole-batch transport failure.
+Each reader or compatible Decode source layout is matched independently. A hit must contain all dependencies
+from one physical layout, including the State checkpoint and retained Draft
+window; it cannot combine an MLA object from one namespace with a missing State
+object from another. Prepared replies carry bounded source/destination field
+fragments, validated for source bounds, full destination coverage and overlap
+before submission. Empty fragment lists retain the previous same-layout wire
+format. Other source topologies retain their existing same-layout L3 behavior.
+Single-member background progress and coordinated same-layout peers retain
+the direct path. With it disabled, the usual
+Host restoration policy remains unchanged. With it enabled,
+`restore_to_host=false` keeps PUT/write-back but suppresses Host QUERY/GET jobs.
+Dynamo uses its ordinary hot-cache/load/capacity placement and sends no L3 probe.
+After placement, the Prefill scheduler checks its actual all-group local prefix
+and the existing remote-hot-cache hint. A confirmed remote hot hit remains a
+candidate while a bounded, one-shot L3 lookup checks for a longer prefix, only
+when at least 4096 additional tokens could be recovered beyond both the local
+and remote hot hits. L3 replaces the hot candidate only if its complete prefix
+adds at least that many tokens; a miss, shorter hit or lookup timeout retains
+the hot candidate. When both sources contribute, immutable whole history pages
+covered by the hot prefix come from that peer, and L3 supplies their complement
+at the final boundary. The storage query, source-byte budget and SSD preparation
+exclude those hot pages. State always comes from the final boundary; a sliding
+window uses only pages retained at both boundaries, never an expired hot page.
+Partial packed pages are also left to L3. The same prompt hashes and namespace
+identify both sources. If the longer landing cannot pass ordinary admission, the
+scheduler tries the retained hot candidate before waiting for capacity. The
+lookup holds no destination pages or source buffers.
+Ordinary admission allocates the complete final destination set once. Its
+disjoint hot and storage source operations pin and read independently, so the
+hot read may overlap SSD preparation and the suffix read. Every replica member
+tracks both leases; the request receives one completion only after all source
+reads retire and their releases are acknowledged. A completed part alone never
+publishes a resumable prefix. A failed part waits for the other part to retire
+before returning the entire landing to ordinary recomputation; an unretired
+storage part still fails the worker without recycling destinations. An unknown
+versioned hot read freezes the entire target grant until both paths retire;
+its eventual retirement cannot release pages still being written by storage.
+A remote-hot-cache
+miss may also fall through to L3. Decode and shorter requests do not start
+storage lookups. This composition changes no hot-peer or Mooncake RPC protocol.
+
+This external Store path complements the native local Disk tier (RFC 0006).
+Ordinary peer Device/Host reads, Disk pushes and Host landing keep their existing
+transport and placement paths;
+external L3 uses the same shared peer listener and destination admission.
+The registered Peer progress worker also routes composed-plan writable signals
+inside its agreed cache wait window. A forward therefore does not have to
+finish or return to foreground reporting before a hot read can start. Both
+foreground and background completion facts still pass through the single
+joined landing before the scheduler sees a reusable prefix. The
+local Disk tier and external Store remain mutually exclusive on one worker.
+
+The source coordinator uses an unbounded metadata waiting queue with two query
+workers by default (`query_workers`), independent of source preparation. It is
+not a separate process or TCP service. Queue age counts toward the lookup soft
+deadline; cancelled and expired waiting tasks skip storage. Query records hold
+metadata only and do not consume the bounded preparation slots (`max_records`).
+Lookup enqueue failure and expiry publish an empty lookup completion through
+replica agreement, including with the versioned asynchronous Peer driver. Late
+answers cannot reopen finished attempts. Lookup queries complete persistent dependencies
+and retains metadata only: it allocates neither Device pages nor source buffers.
+After a hit, ordinary peer admission reserves Device destinations under the
+existing capacity rules. Pin then reserves source credits and asks SSD providers
+to prepare the data. Prepared buffers are outside the inference Host cache.
+Complete reads, all-owner agreement and successful source-release acknowledgments
+are required before publishing Device pages. An unretired native read fails the
+owning worker coherently without returning destinations to the allocator.
+
+The direct reader inherits the Store master/discovery entry, tenant and object
+namespace. The native bridge is found beside the Store library, or through
+`TOKENSPEED_MOONCAKE_OFFLOAD_LIBRARY`. `--kvstore-storage-direct-config` is now
+optional advanced JSON overrides; it cannot select a different master or tenant.
+There is no separate L3 query port. Defaults are a 500 ms scheduler lookup wait,
+2 s per native RPC, 15 s record lifetime, provider-owned source lifetime,
+4096 minimum extra tokens, at most 65536 restored tokens (also bounded by model
+context), 1024 keys per query batch, 4 concurrent preparations, a 512 MiB
+source budget and per-request cap, and 128 MiB source batches (at most 8).
+These limits are conservative defaults, not predictions of every model's cost.
+The byte cap covers the complete checkpoint across all owners, including State
+and Draft dependencies, after deduplication. It is not a per-rank allowance:
+even an 8K prefix may exceed 256 MiB. Increasing this cap does not eagerly
+allocate source buffers or increase the inference Host cache; provider capacity
+and source credits still bound actual preparation.
+A no-hit, timeout, source-budget rejection or retired read failure resumes the
+ordinary compute path without repeatedly querying the same request.
+
+For HA, the inherited master entry may be `etcd://https://host:port,...`.
+The discovery adapter uses the installed Mooncake SDK's cluster namespace,
+TLS authentication and ready-leader view. A ready address is cached for at most
+one second. Metadata RPCs reuse idle connections without sharing a client
+between concurrent calls. Failed connections are discarded; prepared source
+leases always keep their own original connection.
+`MOONCAKE_ETCD_CERT_DIR` may contain a CA bundle (`ca*.crt`), one client
+certificate and one private key (`*.key`). TokenSpeed resolves it into the
+SDK's `MOONCAKE_ETCD_CA_CERT`, `MOONCAKE_ETCD_CLIENT_CERT` and
+`MOONCAKE_ETCD_CLIENT_KEY`; explicit file variables take precedence.
+The Master uses those same SDK variables and must share `MC_STORE_CLUSTER_ID`.
+The scheduler wait is a soft deadline: native SDK I/O can finish later and its
+stale reply is ignored. No network call holds the scheduler lock.
+
+Checkpoint identity preserves the existing content/snapshot scheme by default.
+To skip startup weight scanning with one environment variable, set
+`TOKENSPEED_SKIP_CHECKPOINT_HASH=1`. No path mapping or release ID is required.
+The identity then trusts the configured model identifier and revision, while
+load format, loader options, extensible code, cache layout, quantization and
+weight-version isolation remain in effect. This does not skip model loading.
+It does not detect in-place weight replacement: change `--weight-version` or
+clear persistent caches when replacing weights under the same model/revision.
+Set the flag consistently across replicas sharing L3; enabling it changes the
+namespace, so existing content/release-mode objects are not reused. Unset or
+`0` preserves the existing policies; other values fail startup. The flag takes
+precedence over the release settings below, including leftover path mappings.
+
+Deployments with immutable publisher IDs may explicitly select
+`TOKENSPEED_CHECKPOINT_IDENTITY_MODE=release` and supply
+`TOKENSPEED_CHECKPOINT_RELEASES` as a JSON mapping from absolute model paths to
+release IDs. Every change to the published weights must change that ID; a
+missing ID fails startup. This opt-in avoids scanning weight files.
+
+Weight-version changes invalidate pending records; old stamped replies cannot
+authorize a new-generation read. Unused preparations release source buffers.
+Cancelling a submitted read does not prove retirement: source credits remain
+quarantined until restart and native sources use their provider TTL. Each
+provider must enforce its own aggregate arena and lifetime bounds across readers.
+
+L3 object inventory is never published to the hot-cache routing index. A metadata
+hit or completed SSD read alone is not a reusable Device prefix. Model-level
+benefits require end-to-end measurement; CPU tests establish admission, identity
+and lifetime behavior only.
+
+## Direct Device restores: source lifetime
+
+A prepared SSD source advertises its Provider buffer lease. The reader starts
+while that lease is live without requiring a separately configured minimum
+read budget. Source leases are checked again after native retirement, before
+publishing a reusable prefix. Expired or unconfirmed sources force a retired
+read to fall back; unretired native reads continue to quarantine destinations.
+The Provider owns reclamation; broker record lifetime only bounds metadata.
+
+The additive Mooncake PUT retirement API distinguishes rejected PutStart calls
+from submitted I/O. A source proven unused can be released after a transient
+rejection without latching executor isolation. Explicit native uncertainty still
+quarantines the source, even when a legacy status-only heuristic would allow it;
+SDKs without the optional API retain the audited conservative compatibility path.
+The queue depth (`l3_query_queued`), active preparations (`l3_active_prepares`),
+query queue wait, discovery, connection, RPC and metadata service duration are
+reported separately through
+Peer metrics.

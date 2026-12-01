@@ -207,6 +207,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
     let mut controls = Vec::new();
     let mut workers = Vec::new();
     let mut queries = Vec::new();
+    let mut writable = Vec::new();
     for (i, mesh) in meshes.into_iter().enumerate() {
         let (mut c, _) = Control::new(
             origin,
@@ -233,12 +234,17 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
         c.known
             .insert(source.name.clone(), (source.clone(), layout.clone()));
         let control = Arc::new(Mutex::new(c));
+        let (mut routes, signal) = super::super::composition::Fences::new();
+        let (tx, rx) = mpsc::channel();
+        routes.plan(vec![super::super::PeerFence(tx)]);
+        writable.push((signal, rx));
         workers.push(
             Progress::start(
                 Some((mesh, Group::new(0, (0..8).collect(), i).unwrap())),
                 control.clone(),
                 caches[i].clone(),
                 None,
+                Some(Arc::new(Mutex::new(routes))),
                 origin,
             )
             .unwrap(),
@@ -280,7 +286,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
     drop(idle_guards);
     let issued = Instant::now();
     for (c, q) in controls.iter().zip(queries) {
-        c.lock().dispatch(vec![], q, 0);
+        c.lock().dispatch(vec![], q, 0, &HashSet::new());
     }
     let windows = workers
         .iter()
@@ -298,6 +304,9 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
         })
         .collect::<Vec<_>>();
     start();
+    for (signal, _) in &writable {
+        signal.ready();
+    }
     let frames = rx.recv_timeout(Duration::from_secs(3)).unwrap();
     let Some(Message::Lookup(k, _, _, _, prompt)) = Message::decode(&frames[1], false) else {
         panic!("expected lookup")
@@ -327,6 +336,15 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
     }
     holder.versioned(&name, &reply).unwrap();
     let sent = issued.elapsed();
+    // The real progress workers must route a composed plan's writable signal
+    // without a foreground report, while every scheduler is in its wait window.
+    for (_, rx) in &writable {
+        if matches!(delivery, Delivery::DelayedAgreement) {
+            assert!(rx.try_recv().is_err());
+        } else {
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+    }
     finish();
     // No foreground agreement or scheduler tick until the forward completes.
     assert!(issued.elapsed() > budget);
@@ -523,7 +541,7 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
         let ready = readers
             .iter_mut()
             .enumerate()
-            .map(|(rank, a)| a.reserve(f.clone(), &dest, rank, now).unwrap())
+            .map(|(rank, a)| a.reserve(f.clone(), &dest, rank, now, false).unwrap())
             .collect::<Vec<_>>();
         let mut old_offer = None;
         for a in &mut readers {
@@ -710,6 +728,7 @@ fn a_failed_progress_mesh_reports_the_error_before_worker_exit() {
         Arc::new(Mutex::new(control)),
         scheduler(name, Duration::from_millis(50)),
         None,
+        None,
         origin,
     )
     .unwrap();
@@ -768,6 +787,7 @@ fn tiered_offer(
         tokens: vec![42; 8],
         max_tokens: 8,
         local_tokens,
+        reused_pages: Vec::new(),
         deadline_us: 50_000,
     });
     let Some(Message::Lookup(key, ..)) = a.query(&reader, layout, &holder, layout.clone()) else {
@@ -864,6 +884,7 @@ fn tier_feedback_follows_the_reserved_suffix_once_per_business_outcome() {
                 &layout,
                 0,
                 10,
+                false,
             )
             .unwrap();
         assert_eq!(vote.value, 2);

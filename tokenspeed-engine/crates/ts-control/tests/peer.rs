@@ -97,6 +97,28 @@ fn scheduler(
     pages: u64,
     soft_pin_us: i64,
 ) -> Scheduler {
+    scheduler_with_storage(
+        name,
+        incarnation,
+        role,
+        landing,
+        timeout_us,
+        pages,
+        soft_pin_us,
+        false,
+    )
+}
+
+fn scheduler_with_storage(
+    name: &str,
+    incarnation: u64,
+    role: &str,
+    landing: Landing,
+    timeout_us: i64,
+    pages: u64,
+    soft_pin_us: i64,
+    storage: bool,
+) -> Scheduler {
     interpreter();
     let host = match landing {
         Landing::Device => "cfg.disable_l2_cache = True".to_owned(),
@@ -137,15 +159,371 @@ cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granula
 cfg.peer_config = ts.PeerConfig(name="{name}", incarnation={incarnation}, max_leases=8,
                                 soft_pin_us={soft_pin_us}, hard_pin_us=1_000_000,
                                 lookup_timeout_us={timeout_us}, min_fetch_tokens={PAGE},
-                                {tier})
+                                {tier}, storage_min_fetch_tokens={storage_min}, storage_max_tokens={storage_max},
+                                storage_lookup_timeout_us={storage_timeout})
 result = ts.Scheduler(cfg)
-"#
+"#,
+            storage_min = if storage { PAGE } else { 0 },
+            storage_max = if storage { 8 * PAGE } else { 0 },
+            storage_timeout = if storage { 1_000_000 } else { 0 },
         );
         let globals = PyDict::new(py);
         py.run(&CString::new(code).unwrap(), Some(&globals), None)
             .unwrap();
         Scheduler::from_python(&globals.get_item("result").unwrap().unwrap()).unwrap()
     })
+}
+
+#[test]
+fn sparse_state_checkpoints_use_native_group_kinds() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use ts_control::peer::storage::{self, Backend, Error, Limits, LookupContext};
+    use ts_l3::layout::{GroupLayout, HostLayout};
+    use ts_mooncake::offload;
+
+    interpreter();
+    for num_state_groups in [1usize, 7] {
+        let scheduler = Python::attach(|py| {
+            let code = r#"
+import tokenspeed_scheduler as ts
+cfg = ts.SchedulerConfig()
+cfg.prefix_granularity = 128
+cfg.max_scheduled_tokens = 102400
+cfg.max_batch_size = 8
+cfg.max_resident_requests = 8
+cfg.num_device_pages = 1024
+cfg.num_snapshot_pages = 1
+cfg.disable_l2_cache = True
+cfg.state_checkpoint_in_forward = True
+cfg.cache_groups = [ts.CacheGroupConfig("full", 128, 1024, ts.AttnKind.Full)] + [ts.CacheGroupConfig("state" + str(i), 0, 1024, ts.AttnKind.State, checkpoint_granularity=128) for i in range(STATE_GROUPS)] + [ts.CacheGroupConfig("swa", 128, 1024, ts.AttnKind.SlidingWindow, sliding_window_tokens=1024)]
+result = ts.Scheduler(cfg)
+"#;
+            let globals = PyDict::new(py);
+            py.run(
+                &CString::new(code.replace("STATE_GROUPS", &num_state_groups.to_string())).unwrap(),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            Scheduler::from_python(&globals.get_item("result").unwrap().unwrap()).unwrap()
+        });
+        assert_eq!(
+            scheduler.state_cache_groups(),
+            (1..=num_state_groups as u32).collect::<Vec<_>>()
+        );
+        assert_eq!(scheduler.full_history_cache_groups(), [0]);
+        let prompt = ts_control::peer::wire::Prompt {
+            tokens: (0..102_400).collect(),
+            prefix_hashes: (0..800).map(|i| format!("{i:016x}").repeat(4)).collect(),
+            max_tokens: 102_400,
+        };
+        let limits = Limits {
+            max_query_keys: 1024,
+            max_candidates: 1,
+            max_prepare_bytes: 1 << 20,
+            max_source_batch_bytes: 1 << 20,
+            max_source_batches: 1,
+        };
+        let context = LookupContext {
+            scheduler: Arc::new(Mutex::new(scheduler)),
+            layouts: (0..8)
+                .map(|rank| HostLayout {
+                    groups: std::iter::once(GroupLayout {
+                        packing: 1,
+                        block_bytes: 16,
+                        shard_count: 8,
+                    })
+                    .chain((0..num_state_groups).map(|_| GroupLayout {
+                        packing: 1,
+                        block_bytes: 16,
+                        shard_count: 1,
+                    }))
+                    .chain(std::iter::once(GroupLayout {
+                        packing: 1,
+                        block_bytes: 16,
+                        shard_count: 1,
+                    }))
+                    .collect(),
+                    lcm_block_bytes: 16 * (num_state_groups + 2),
+                    num_lcm_blocks: 1024,
+                    owner_rank: rank,
+                    tp_rank: rank,
+                })
+                .collect(),
+            registered: None,
+            catalog: None,
+            grain: 128,
+            max_restore: 102_400,
+            limits,
+        };
+        let plan = context.plan(&prompt, "v1", "test", &[]).unwrap();
+        assert!(plan
+            .objects
+            .iter()
+            .filter(|o| (1..=num_state_groups as u32).contains(&o.group_id))
+            .all(|o| o.slot == 1));
+        struct QueryOnly {
+            keys: HashSet<String>,
+            calls: AtomicUsize,
+            queried_keys: AtomicUsize,
+        }
+        impl Backend for QueryOnly {
+            type Prepared = offload::PreparedLease;
+            fn query(&self, keys: &[String]) -> Result<Vec<Vec<offload::Replica>>, Error> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.queried_keys.fetch_add(keys.len(), Ordering::Relaxed);
+                Ok(keys
+                    .iter()
+                    .map(|key| {
+                        if self.keys.contains(key) {
+                            vec![offload::Replica {
+                                endpoint: "provider".into(),
+                                bytes: 16,
+                                generation: [1, 1],
+                            }]
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .collect())
+            }
+            fn prepare(
+                &self,
+                _: &str,
+                _: &[String],
+                _: &[u64],
+                _: &[[u64; 2]],
+            ) -> Result<Self::Prepared, Error> {
+                Err(Error("query-only test backend".into()))
+            }
+        }
+        // Full history exists through 100K, but only the 8K State checkpoint exists.
+        let backend = QueryOnly {
+            keys: plan
+                .objects
+                .iter()
+                .filter(|o| {
+                    !(1..=num_state_groups as u32).contains(&o.group_id)
+                        || o.key.contains(&prompt.prefix_hashes[63])
+                })
+                .map(|o| o.key.clone())
+                .collect(),
+            calls: AtomicUsize::new(0),
+            queried_keys: AtomicUsize::new(0),
+        };
+        let hit = storage::query_inventory(
+            &backend,
+            plan,
+            &[],
+            limits,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit.num_tokens(), 8192);
+        assert_eq!(hit.bytes(), (128 + 8 * num_state_groups) as u64 * 16);
+        assert!(
+            backend.calls.load(Ordering::Relaxed) <= 4,
+            "sparse checkpoints must be batched"
+        );
+
+        // A cold full hit should not query speculative lower State checkpoints.
+        let complete_plan = context.plan(&prompt, "v1", "test", &[]).unwrap();
+        let mut complete = QueryOnly {
+            keys: backend.keys,
+            calls: AtomicUsize::new(0),
+            queried_keys: AtomicUsize::new(0),
+        };
+        complete.keys.extend(
+            complete_plan
+                .objects
+                .iter()
+                .filter(|o| {
+                    (1..=num_state_groups as u32).contains(&o.group_id)
+                        && o.key.contains(&prompt.prefix_hashes[799])
+                })
+                .map(|o| o.key.clone()),
+        );
+        let hit = storage::query_inventory(
+            &complete,
+            complete_plan,
+            &[],
+            limits,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit.num_tokens(), 102_400);
+        assert_eq!(hit.bytes(), (864 + 8 * num_state_groups) as u64 * 16);
+        assert_eq!(
+            complete.queried_keys.load(Ordering::Relaxed),
+            864 + 8 * num_state_groups
+        );
+
+        // A representative hit never substitutes for another owner's missing State.
+        let partial_plan = context.plan(&prompt, "v1", "test", &[]).unwrap();
+        let missing = partial_plan
+            .objects
+            .iter()
+            .find(|o| {
+                (1..=num_state_groups as u32).contains(&o.group_id)
+                    && o.rank == 7
+                    && o.key.contains(&prompt.prefix_hashes[799])
+            })
+            .unwrap()
+            .key
+            .clone();
+        let mut partial = QueryOnly {
+            keys: complete.keys,
+            calls: AtomicUsize::new(0),
+            queried_keys: AtomicUsize::new(0),
+        };
+        assert!(partial.keys.remove(&missing));
+        let hit = storage::query_inventory(
+            &partial,
+            partial_plan,
+            &[],
+            limits,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit.num_tokens(), 8192);
+        assert_eq!(hit.bytes(), (128 + 8 * num_state_groups) as u64 * 16);
+
+        // Local KV pages cover their actual slots, never every page offset zero.
+        let hot_plan = context.plan(&prompt, "v1", "test", &[]).unwrap();
+        let hot = QueryOnly {
+            keys: hot_plan
+                .objects
+                .iter()
+                .filter(|o| o.group_id != 0)
+                .map(|o| o.key.clone())
+                .collect(),
+            calls: AtomicUsize::new(0),
+            queried_keys: AtomicUsize::new(0),
+        };
+        let reused: Vec<_> = (0..64)
+            .map(|slot| ts_scheduler::PeerPageSlotView { group_id: 0, slot })
+            .collect();
+        let hit = storage::query_inventory(
+            &hot,
+            hot_plan,
+            &reused,
+            limits,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit.num_tokens(), 8192);
+        assert_eq!(hit.bytes(), (64 + 8 * num_state_groups) as u64 * 16);
+
+        // A dense group must not cause repeated probes of the wrong State group.
+        if num_state_groups > 1 {
+            let dense_plan = context.plan(&prompt, "v1", "test", &[]).unwrap();
+            let dense = QueryOnly {
+                keys: dense_plan
+                    .objects
+                    .iter()
+                    .filter(|o| {
+                        o.group_id == 0
+                            || o.group_id > num_state_groups as u32
+                            || o.group_id == 1
+                            || o.key.contains(&prompt.prefix_hashes[63])
+                    })
+                    .map(|o| o.key.clone())
+                    .collect(),
+                calls: AtomicUsize::new(0),
+                queried_keys: AtomicUsize::new(0),
+            };
+            let hit = storage::query_inventory(
+                &dense,
+                dense_plan,
+                &[],
+                limits,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(hit.num_tokens(), 8192);
+            assert!(dense.calls.load(Ordering::Relaxed) <= 4);
+        }
+
+        // Follow the missing physical owner, even if all other owners are dense.
+        let owner_plan = context.plan(&prompt, "v1", "test", &[]).unwrap();
+        let owner = QueryOnly {
+            keys: owner_plan
+                .objects
+                .iter()
+                .filter(|o| {
+                    o.group_id != num_state_groups as u32
+                        || o.rank != 7
+                        || o.key.contains(&prompt.prefix_hashes[63])
+                })
+                .map(|o| o.key.clone())
+                .collect(),
+            calls: AtomicUsize::new(0),
+            queried_keys: AtomicUsize::new(0),
+        };
+        let hit = storage::query_inventory(
+            &owner,
+            owner_plan,
+            &[],
+            limits,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit.num_tokens(), 8192);
+        assert!(owner.calls.load(Ordering::Relaxed) <= 4);
+
+        // Resource admission bounds expansion, with no fixed token cap. Peer
+        // pages reduce source bytes and can extend the feasible boundary.
+        let byte_budget = (128 + 8 * num_state_groups) as u64 * 16;
+        let mut bounded = LookupContext {
+            limits: Limits {
+                max_prepare_bytes: byte_budget,
+                ..limits
+            },
+            ..context
+        };
+        for (reused, expected) in [(&[][..], 8192), (reused.as_slice(), 16384)] {
+            let plan = bounded.plan(&prompt, "v1", "test", reused).unwrap();
+            assert_eq!(
+                plan.fallback_tokens.values().map(|p| p.num_tokens).max(),
+                Some(expected)
+            );
+            let backend = QueryOnly {
+                keys: plan.objects.iter().map(|o| o.key.clone()).collect(),
+                calls: AtomicUsize::new(0),
+                queried_keys: AtomicUsize::new(0),
+            };
+            let hit = storage::query_inventory(
+                &backend,
+                plan,
+                reused,
+                bounded.limits,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(hit.num_tokens(), expected);
+            assert_eq!(hit.bytes(), byte_budget);
+        }
+        let long = ts_control::peer::wire::Prompt {
+            tokens: (0..1_024_000).collect(),
+            prefix_hashes: (0..8000).map(|i| format!("{i:016x}").repeat(4)).collect(),
+            max_tokens: 1_024_000,
+        };
+        bounded.max_restore = long.max_tokens;
+        let plan = bounded.plan(&long, "v1", "test", &[]).unwrap();
+        assert_eq!(
+            plan.fallback_tokens.values().map(|p| p.num_tokens).max(),
+            Some(8192)
+        );
+        assert!(plan.objects.len() <= (num_state_groups + 2) * 64 * 8);
+    }
 }
 
 fn geometry(base: u64) -> RankGeometry {
@@ -381,7 +759,9 @@ impl Replica {
         let fetches = plan.peer_fetches();
         let lookups = scheduler.take_peer_lookups();
         drop(scheduler);
-        self.peer.dispatch(fetches.clone(), lookups, round.now_us);
+        self.peer
+            .dispatch(fetches.clone(), lookups, round.now_us)
+            .unwrap();
         // The data plane reports the fence of every plan it runs, as the
         // control loop hands it the plans that need the device.
         let needs_device = plan.needs_device();
@@ -740,7 +1120,7 @@ fn independent_device_choice(adaptive: bool) {
     let page = &fetches[0].destinations[0];
     let addr = READER_BASE + page.block_id as u64 * PAGE_BYTES;
     drop(sched);
-    reader.peer.dispatch(fetches, vec![], round.now_us);
+    reader.peer.dispatch(fetches, vec![], round.now_us).unwrap();
     // Give a premature write time to surface while the device fence stays closed.
     std::thread::sleep(Duration::from_millis(120));
     assert_eq!(arena.read_bytes(addr, 1), vec![0]);
@@ -844,6 +1224,135 @@ fn a_reader_landing_into_host_admits_the_prefix_as_a_host_hit() {
         reader.scheduler.lock().peer_stats().landed_tokens,
         landing.end_tokens as u64
     );
+}
+
+#[test]
+fn prepared_storage_objects_land_through_ordinary_admission_without_host_destinations() {
+    use ts_control::peer::{
+        geometry::{HostGroup, HostPool},
+        prepared::{read_spans, PreparedObject},
+        read::PageReader,
+        servicer::empty_event,
+    };
+    use ts_scheduler::{PeerEventKind, PeerEventView};
+
+    let mut scheduler = scheduler(
+        "reader",
+        1,
+        "Fused",
+        Landing::Device,
+        1_000_000,
+        PAGES,
+        1_000_000,
+    );
+    let tokens: Vec<i32> = (1..=6 * PAGE + 1).collect();
+    let before = scheduler.admission_snapshot(PAGE);
+    let dependency = scheduler.storage_prefix_plan(&tokens, 4 * PAGE, 4).unwrap();
+    assert_eq!(dependency.max_tokens, 4 * PAGE);
+    let arena = Arena::new(200_000);
+    let objects: Vec<_> = dependency
+        .objects
+        .iter()
+        .map(|object| {
+            let address = 1024 + object.slot as u64 * PAGE_BYTES;
+            arena.write(address, &vec![object.slot as u8 + 1; PAGE_BYTES as usize]);
+            PreparedObject {
+                group_id: object.key.group_id,
+                slot: object.slot,
+                session: "prepared-storage".into(),
+                address,
+                bytes: PAGE_BYTES,
+                fragments: Vec::new(),
+            }
+        })
+        .collect();
+    assert_eq!(
+        scheduler.admission_snapshot(PAGE).available_blocks,
+        before.available_blocks
+    );
+    scheduler
+        .submit_requests(&[spec("restore", tokens, "storage-owner")])
+        .unwrap();
+    scheduler.advance_peer(0, &[]).unwrap();
+    let looking = scheduler.next_execution_plan(true, false);
+    assert!(looking
+        .forward_batches()
+        .iter()
+        .all(|batch| batch.request_ids.is_empty()));
+    assert!(looking.peer_fetches().is_empty());
+    assert_eq!(
+        scheduler.admission_snapshot(PAGE).available_blocks,
+        before.available_blocks
+    );
+    let lookup = scheduler.take_peer_lookups().pop().unwrap();
+    scheduler
+        .advance_peer(
+            1,
+            &[PeerEventView {
+                kind: PeerEventKind::LookupAnswered,
+                lease: lookup.lease,
+                num_tokens: dependency.max_tokens,
+                ..empty_event()
+            }],
+        )
+        .unwrap();
+    let admitted = scheduler.next_execution_plan(true, false);
+    assert!(admitted
+        .forward_batches()
+        .iter()
+        .all(|batch| batch.request_ids.is_empty()));
+    let fetches = admitted.peer_fetches();
+    assert_eq!(fetches.len(), 1);
+    let fetch = &fetches[0];
+    assert_eq!(fetch.end_tokens, dependency.max_tokens);
+    assert!(fetch
+        .destinations
+        .iter()
+        .all(|page| page.tier == ts_scheduler::PeerTier::Device));
+    assert_eq!(
+        scheduler.admission_snapshot(PAGE).host_free_blocks,
+        before.host_free_blocks
+    );
+    let mut layout = geometry(READER_BASE);
+    // The schema describes existing packed objects, not an allocated L2 pool.
+    layout.host = Some(HostPool {
+        address: 0,
+        groups: vec![HostGroup {
+            parent_bytes: PAGE_BYTES,
+            packing: 1,
+            block_bytes: PAGE_BYTES,
+            field_offsets: vec![("layer.0.kv".into(), 0)],
+        }],
+    });
+    let reads = read_spans(&objects, &layout, &fetch.destinations).unwrap();
+    for (session, spans) in reads {
+        arena.read(&session, &spans).unwrap();
+    }
+    for page in &fetch.destinations {
+        assert_eq!(
+            arena.read_bytes(
+                READER_BASE + page.block_id as u64 * PAGE_BYTES,
+                PAGE_BYTES as usize
+            ),
+            vec![page.slot as u8 + 1; PAGE_BYTES as usize]
+        );
+    }
+    // Stand in for the I/O owner's successful retirement/release agreement.
+    // The native lease test verifies that agreement against a real provider.
+    scheduler
+        .advance_peer(
+            2,
+            &[PeerEventView {
+                kind: PeerEventKind::FetchDone,
+                request_id: "restore".into(),
+                num_tokens: dependency.max_tokens,
+                ..empty_event()
+            }],
+        )
+        .unwrap();
+    let compute = scheduler.next_execution_plan(true, false).forward_batches();
+    assert_eq!(compute.len(), 1);
+    assert_eq!(compute[0].extend_prefix_lens, [dependency.max_tokens]);
 }
 
 /// A prefill replica reads a prefix too, and its landing's plan goes to the
@@ -1100,6 +1609,597 @@ fn a_holder_that_moved_to_new_weights_is_no_longer_read() {
         .unwrap();
     let (prefix, landings) = rounds_until_prefill(&mut reader, Some(&mut holder), "r");
     assert_eq!((prefix, landings.len()), (0, 0));
+}
+
+// Only the network storage provider is substituted; the planner, source broker,
+// sockets, scheduler admission, fences, scatter reads and completion agreement
+// below are the runtime implementations.
+mod storage_restore {
+    mod versioned {
+        include!("peer/versioned_storage.rs");
+    }
+    use super::*;
+    use std::collections::HashMap;
+    use ts_control::peer::{storage::*, storage_servicer, wire::Stamp};
+    use ts_l3::layout::{GroupLayout, HostLayout};
+    use ts_mooncake::offload::{Ready, Replica as SsdReplica};
+
+    #[derive(Clone)]
+    struct Provider {
+        objects: HashMap<String, (u64, u64)>,
+        live: Arc<Mutex<usize>>,
+        queries: Arc<Mutex<usize>>,
+        prepared_keys: Arc<Mutex<Vec<String>>>,
+    }
+    struct Source {
+        ready: Ready,
+        live: Arc<Mutex<usize>>,
+        release: bool,
+    }
+    impl Drop for Source {
+        fn drop(&mut self) {
+            if self.release {
+                *self.live.lock() -= 1;
+            }
+        }
+    }
+    impl PreparedSource for Source {
+        type Reading = Source;
+        fn begin_read(mut self) -> Result<Self, Error> {
+            self.release = false;
+            Ok(self)
+        }
+    }
+    impl ReadingSource for Source {
+        fn source(&self) -> &Ready {
+            &self.ready
+        }
+        fn release_retired(mut self) -> Result<bool, Error> {
+            self.release = true;
+            Ok(true)
+        }
+    }
+    impl Backend for Provider {
+        type Prepared = Source;
+        fn query(&self, keys: &[String]) -> Result<Vec<Vec<SsdReplica>>, Error> {
+            *self.queries.lock() += 1;
+            Ok(keys
+                .iter()
+                .map(|k| {
+                    self.objects
+                        .get(k)
+                        .map(|(_, bytes)| {
+                            vec![SsdReplica {
+                                endpoint: "storage-provider".into(),
+                                bytes: *bytes,
+                                generation: [0, 0],
+                            }]
+                        })
+                        .unwrap_or_default()
+                })
+                .collect())
+        }
+        fn prepare(
+            &self,
+            _: &str,
+            keys: &[String],
+            _: &[u64],
+            generations: &[[u64; 2]],
+        ) -> Result<Source, Error> {
+            assert_eq!(generations, vec![[0, 0]; keys.len()]);
+            self.prepared_keys.lock().extend_from_slice(keys);
+            *self.live.lock() += 1;
+            Ok(Source {
+                ready: Ready {
+                    batch_id: 1,
+                    addresses: keys.iter().map(|k| self.objects[k].0).collect(),
+                    session: "storage-provider".into(),
+                    ttl_ms: 60_000,
+                },
+                live: self.live.clone(),
+                release: true,
+            })
+        }
+    }
+
+    #[test]
+    fn hot_prefix_and_storage_suffix_read_together_and_publish_only_after_both_finish() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use ts_control::peer::{
+            geometry::Spans,
+            read::{PageReader, ReadOutcome},
+        };
+
+        struct ControlledReader {
+            arena: Arena,
+            started: Arc<AtomicUsize>,
+            release: Arc<AtomicBool>,
+            fail_storage: bool,
+            fail_hot: bool,
+        }
+        impl PageReader for ControlledReader {
+            fn read(&self, session: &str, spans: &Spans) -> Result<(), String> {
+                self.arena.read(session, spans)
+            }
+            fn read_outcome(&self, session: &str, spans: &Spans) -> ReadOutcome {
+                if session == "storage-provider" {
+                    self.started.fetch_or(2, Ordering::SeqCst);
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while !self.release.load(Ordering::SeqCst) && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    if self.fail_storage {
+                        return ReadOutcome::FailedRetired;
+                    }
+                }
+                if session != "storage-provider" {
+                    self.started.fetch_or(1, Ordering::SeqCst);
+                    if self.fail_hot {
+                        return ReadOutcome::FailedRetired;
+                    }
+                }
+                self.arena.read(session, spans).unwrap();
+                ReadOutcome::Complete
+            }
+        }
+
+        for (background, fail_storage, fail_hot) in [
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let arena = Arena::new(200_000);
+            let holder_listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+            let holder_name = format!("127.0.0.1:{}", holder_listener.port());
+            let mut holder_settings = settings(&holder_name, "v1");
+            if background {
+                holder_settings.driver = TestDriver::Eager;
+            }
+            let mut holder = super::Replica::with_listener(
+                holder_settings,
+                holder_listener,
+                HOLDER_BASE,
+                &arena,
+                "Fused",
+            );
+            let tokens: Vec<_> = (1..=9 * PAGE).collect();
+            holder_computes(&mut holder, &tokens[..2 * PAGE as usize], &arena);
+            let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+            let name = format!("127.0.0.1:{}", listener.port());
+            let scheduler = Arc::new(Mutex::new(scheduler_with_storage(
+                &name,
+                1,
+                "Fused",
+                Landing::Device,
+                1_000_000,
+                PAGES,
+                1_000_000,
+                true,
+            )));
+            let started = Arc::new(AtomicUsize::new(0));
+            let release = Arc::new(AtomicBool::new(false));
+            let progress = if background {
+                let mut scheduler = scheduler.lock();
+                let progress = PeerProgress::for_replica(1, &mut scheduler).unwrap();
+                assert!(scheduler.enable_async_device_peer(false));
+                progress
+            } else {
+                PeerProgress::Coordinated
+            };
+            let peer = Peer::start(
+                settings(&name, "v1").peer,
+                progress,
+                0,
+                vec![geometry_with_host(READER_BASE, 0)],
+                Some(listener),
+                scheduler.clone(),
+                PeerTransfers {
+                    reader: Arc::new(ControlledReader {
+                        arena: arena.clone(),
+                        started: started.clone(),
+                        release: release.clone(),
+                        fail_storage,
+                        fail_hot,
+                    }),
+                    pusher: Arc::new(NoPushes),
+                },
+            )
+            .unwrap();
+            let mut reader = super::Replica {
+                name: name.clone(),
+                scheduler,
+                peer,
+                decisions: Vec::new(),
+                landed: Vec::new(),
+            };
+            reader.enable_logical_metrics();
+            let layout = HostLayout {
+                groups: vec![GroupLayout {
+                    packing: 1,
+                    block_bytes: PAGE_BYTES as usize,
+                    shard_count: 1,
+                }],
+                lcm_block_bytes: PAGE_BYTES as usize,
+                num_lcm_blocks: 64,
+                owner_rank: 0,
+                tp_rank: 0,
+            };
+            let candidate = PrefixPlan::from_scheduler(
+                &reader.scheduler.lock(),
+                &tokens,
+                8 * PAGE,
+                "test-namespace",
+                &[layout.clone()],
+                64,
+            )
+            .unwrap()
+            .unwrap();
+            // L3 has only the six suffix pages. The first two are available
+            // solely from the hot peer; a full-prefix storage query would miss.
+            let mut objects = HashMap::new();
+            let mut expected_keys = Vec::new();
+            for object in candidate.objects.iter().filter(|object| object.slot >= 2) {
+                let address = 10_000 + object.slot as u64 * PAGE_BYTES;
+                arena.write(address, &vec![object.slot as u8 + 100; PAGE_BYTES as usize]);
+                objects.insert(object.key.clone(), (address, PAGE_BYTES));
+                expected_keys.push(object.key.clone());
+            }
+            let live = Arc::new(Mutex::new(0));
+            let queries = Arc::new(Mutex::new(0));
+            let prepared_keys = Arc::new(Mutex::new(Vec::new()));
+            let backend = Provider {
+                objects,
+                live: live.clone(),
+                queries: queries.clone(),
+                prepared_keys: prepared_keys.clone(),
+            };
+            let budget = SourceBudget::new(6 * PAGE_BYTES).unwrap();
+            let local_scheduler = reader.scheduler.clone();
+            let context = LookupContext {
+                scheduler: reader.scheduler.clone(),
+                layouts: vec![layout.clone()],
+                registered: None,
+                catalog: None,
+                grain: PAGE,
+                max_restore: 8 * PAGE,
+                limits: Limits {
+                    max_query_keys: 64,
+                    max_candidates: 1,
+                    max_prepare_bytes: 6 * PAGE_BYTES,
+                    max_source_batch_bytes: 6 * PAGE_BYTES,
+                    max_source_batches: 4,
+                },
+            };
+            let service = storage_servicer::Service::start(
+                storage_servicer::Settings {
+                    stamp: Stamp {
+                        name: format!("l3@{name}"),
+                        incarnation: 42,
+                        identity: "deployment/v1".into(),
+                    },
+                    weight_version: "v1".into(),
+                    members: 1,
+                    limits: Limits {
+                        max_query_keys: 64,
+                        max_candidates: 1,
+                        max_prepare_bytes: 6 * PAGE_BYTES,
+                        max_source_batch_bytes: 6 * PAGE_BYTES,
+                        max_source_batches: 1,
+                    },
+                    max_records: 8,
+                    query_workers: 2,
+                    query_timeout: Duration::from_secs(2),
+                    min_extra_tokens: PAGE,
+                    record_lifetime: Duration::from_secs(10),
+                },
+                Arc::new(move |prompt, weight, reused| {
+                    context.plan(prompt, weight, "test-namespace", reused)
+                }),
+                Arc::new(move |prompt| {
+                    local_scheduler
+                        .lock()
+                        .local_prefix_tokens(&prompt.tokens, prompt.max_tokens)
+                        .map_err(|error| Error(error.to_string()))
+                }),
+                backend,
+                budget.clone(),
+            )
+            .unwrap();
+            reader.peer.attach_storage_source(service);
+            reader
+                .scheduler
+                .lock()
+                .submit_requests(&[spec("mixed", tokens, &holder.name)])
+                .unwrap();
+            let mut fetches = Vec::new();
+            let until = Instant::now() + Duration::from_secs(3);
+            let mut early_rows = Vec::new();
+            while Instant::now() < until && started.load(Ordering::SeqCst) != 3 {
+                holder.round();
+                let (rows, parts) = reader.round();
+                early_rows.extend(rows);
+                fetches.extend(parts);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // The hot read can retire while the suffix is still in flight.
+            for _ in 0..4 {
+                holder.round();
+                early_rows.extend(reader.round().0);
+            }
+            let observed = started.load(Ordering::SeqCst);
+            let published_early = !reader.landed.is_empty();
+            release.store(true, Ordering::SeqCst);
+            assert_eq!(observed, 3, "both sources must read concurrently");
+            assert!(
+                early_rows.is_empty(),
+                "a partial prefix must not enter forward"
+            );
+            assert!(!published_early);
+            assert_eq!(fetches.len(), 2);
+            assert_eq!(fetches[0].destinations.len(), 2);
+            assert_eq!(fetches[1].destinations.len(), 6);
+            let (prefix, extra) = rounds_until_prefill(&mut reader, Some(&mut holder), "mixed");
+            assert!(extra.is_empty());
+            let failed = fail_storage || fail_hot;
+            assert_eq!(prefix, if failed { 0 } else { 8 * PAGE });
+            if !failed {
+                assert_eq!(reader.landed, [("mixed".into(), 0, 8 * PAGE)]);
+                for destination in &fetches[1].destinations {
+                    assert_eq!(
+                        arena.read_bytes(
+                            READER_BASE + destination.block_id as u64 * PAGE_BYTES,
+                            PAGE_BYTES as usize
+                        ),
+                        vec![destination.slot as u8 + 100; PAGE_BYTES as usize]
+                    );
+                }
+            }
+            expected_keys.sort();
+            let mut prepared = prepared_keys.lock().clone();
+            prepared.sort();
+            assert_eq!(
+                prepared, expected_keys,
+                "only suffix data may be staged from SSD"
+            );
+            assert_eq!(*queries.lock(), 1);
+            assert_eq!(*live.lock(), 0);
+            assert_eq!(budget.usage(), (0, 0));
+            assert_eq!(reader.peer.num_landings(), 0);
+            holder.round();
+            assert_eq!(holder.scheduler.lock().peer_stats().pinned_blocks, 0);
+        }
+    }
+
+    #[test]
+    fn storage_broker_restores_through_the_real_admission_and_read_agreement() {
+        for missing in [false, true] {
+            let arena = Arena::new(200_000);
+            let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+            let name = format!("127.0.0.1:{}", listener.port());
+            let mut reader = super::Replica::with_landing(
+                settings(&name, "v1"),
+                listener,
+                geometry_with_host(READER_BASE, 0),
+                &arena,
+                "Fused",
+                Landing::Device,
+            );
+            reader.enable_logical_metrics();
+            let tokens: Vec<_> = (1..=5 * PAGE).collect();
+            let layout = HostLayout {
+                groups: vec![GroupLayout {
+                    packing: 1,
+                    block_bytes: PAGE_BYTES as usize,
+                    shard_count: 1,
+                }],
+                lcm_block_bytes: PAGE_BYTES as usize,
+                num_lcm_blocks: 64,
+                owner_rank: 0,
+                tp_rank: 0,
+            };
+            let candidate = PrefixPlan::from_scheduler(
+                &reader.scheduler.lock(),
+                &tokens,
+                4 * PAGE,
+                "test-namespace",
+                &[layout.clone()],
+                64,
+            )
+            .unwrap()
+            .unwrap();
+            let mut objects = HashMap::new();
+            for object in &candidate.objects {
+                let address = 10_000 + object.slot as u64 * PAGE_BYTES;
+                arena.write(address, &vec![object.slot as u8 + 1; PAGE_BYTES as usize]);
+                objects.insert(object.key.clone(), (address, PAGE_BYTES));
+            }
+            if missing {
+                objects.remove(&candidate.objects[0].key);
+            }
+            let live = Arc::new(Mutex::new(0));
+            let queries = Arc::new(Mutex::new(0));
+            let backend = Provider {
+                objects,
+                live: live.clone(),
+                queries: queries.clone(),
+                prepared_keys: Arc::new(Mutex::new(Vec::new())),
+            };
+            let name = format!("l3@{}", reader.name);
+            let expected = tokens.clone();
+            let local_scheduler = reader.scheduler.clone();
+            let source_budget = SourceBudget::new(4096).unwrap();
+            let context = LookupContext {
+                scheduler: reader.scheduler.clone(),
+                layouts: vec![layout.clone()],
+                registered: None,
+                catalog: None,
+                grain: PAGE,
+                max_restore: 8 * PAGE,
+                limits: Limits {
+                    max_query_keys: 64,
+                    max_candidates: 1,
+                    max_prepare_bytes: 4096,
+                    max_source_batch_bytes: 4096,
+                    max_source_batches: 4,
+                },
+            };
+            let service = storage_servicer::Service::start(
+                storage_servicer::Settings {
+                    stamp: Stamp {
+                        name: name.clone(),
+                        incarnation: 42,
+                        identity: "deployment/v1".into(),
+                    },
+                    weight_version: "v1".into(),
+                    members: 1,
+                    limits: Limits {
+                        max_query_keys: 64,
+                        max_candidates: 1,
+                        max_prepare_bytes: 4096,
+                        max_source_batch_bytes: 4096,
+                        max_source_batches: 4,
+                    },
+                    max_records: 8,
+                    query_workers: 2,
+                    query_timeout: Duration::from_secs(2),
+                    min_extra_tokens: PAGE,
+                    record_lifetime: Duration::from_secs(5),
+                },
+                Arc::new(move |prompt, _weight_version, reused| {
+                    assert_eq!(prompt.tokens, expected[..prompt.tokens.len()]);
+                    context.plan(prompt, _weight_version, "test-namespace", reused)
+                }),
+                Arc::new(move |prompt| {
+                    local_scheduler
+                        .lock()
+                        .local_prefix_tokens(&prompt.tokens, prompt.max_tokens)
+                        .map_err(|error| ts_control::peer::storage::Error(error.to_string()))
+                }),
+                backend,
+                source_budget.clone(),
+            )
+            .unwrap();
+            let before = reader.scheduler.lock().admission_snapshot(PAGE);
+            let hashes: Vec<_> = reader
+                .scheduler
+                .lock()
+                .storage_prefix_plan(&tokens, 4 * PAGE, 64)
+                .unwrap()
+                .objects
+                .into_iter()
+                .map(|o| o.key.content_hash)
+                .collect();
+            let probe = ts_control::peer::wire::Request::Lookup {
+                lease: ts_scheduler::PeerLeaseView {
+                    reader: reader.name.clone(),
+                    id: 999,
+                },
+                prompt: ts_control::peer::wire::Prompt {
+                    tokens: tokens.clone(),
+                    prefix_hashes: hashes,
+                    max_tokens: 4 * PAGE,
+                },
+            };
+            service.request(probe).unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            let reply = loop {
+                if let Some(reply) = service.poll().next() {
+                    break reply;
+                }
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            match reply {
+                ts_control::peer::wire::Reply::Answer { answer, .. } => {
+                    assert_eq!(answer.num_tokens, if missing { 0 } else { 4 * PAGE });
+                }
+                _ => panic!("expected metadata lookup answer"),
+            }
+            assert_eq!(*live.lock(), 0, "lookup must not prepare SSD buffers");
+            assert_eq!(source_budget.usage(), (0, 0));
+            assert_eq!(
+                reader
+                    .scheduler
+                    .lock()
+                    .admission_snapshot(PAGE)
+                    .available_blocks,
+                before.available_blocks,
+                "lookup must not reserve L1"
+            );
+            reader.peer.attach_storage_source(service);
+            reader
+                .scheduler
+                .lock()
+                .submit_requests(&[spec("storage-r", tokens, &name)])
+                .unwrap();
+            let first = reader.round();
+            assert!(first.0.is_empty());
+            assert_eq!(
+                reader
+                    .scheduler
+                    .lock()
+                    .admission_snapshot(PAGE)
+                    .available_blocks,
+                before.available_blocks,
+                "lookup and preparation cannot allocate L1"
+            );
+            let (prefix, landings) = rounds_until_prefill(&mut reader, None, "storage-r");
+            if missing {
+                assert_eq!(prefix, 0);
+                assert!(landings.is_empty());
+            } else {
+                assert_eq!(prefix, 4 * PAGE);
+                assert_eq!(landings.len(), 1);
+                for destination in &landings[0].destinations {
+                    assert!(destination.tier == ts_scheduler::PeerTier::Device);
+                    assert_eq!(
+                        arena.read_bytes(
+                            READER_BASE + destination.block_id as u64 * PAGE_BYTES,
+                            PAGE_BYTES as usize
+                        ),
+                        vec![destination.slot as u8 + 1; PAGE_BYTES as usize]
+                    );
+                }
+                assert_eq!(
+                    reader.scheduler.lock().peer_stats().landed_tokens,
+                    (4 * PAGE) as u64
+                );
+            }
+            assert_eq!(
+                reader
+                    .scheduler
+                    .lock()
+                    .admission_snapshot(PAGE)
+                    .host_free_blocks,
+                before.host_free_blocks
+            );
+            assert_eq!(
+                *live.lock(),
+                0,
+                "source release acknowledged before forward"
+            );
+            assert_eq!(source_budget.usage(), (0, 0));
+            // Once the reader has computed/published the complete prefix, the
+            // same routing probe must stop before touching the storage backend.
+            reader.advance(&[
+                event(ForwardEventKind::ExtendResult, "storage-r", vec![7]),
+                event(ForwardEventKind::Finish, "storage-r", Vec::new()),
+            ]);
+            reader.round();
+            let queries_before = *queries.lock();
+            reader
+                .scheduler
+                .lock()
+                .submit_requests(&[spec("storage-hot", (1..=4 * PAGE + 1).collect(), &name)])
+                .unwrap();
+            // A fully local prefix is admitted without a storage lookup.
+            reader.round();
+            assert_eq!(*queries.lock(), queries_before);
+        }
+    }
 }
 
 #[test]
@@ -1724,7 +2824,7 @@ fn held_host_read(shutdown: bool) {
         let _plan = cache.next_execution_plan(true, false);
         let lookups = cache.take_peer_lookups();
         assert_eq!(lookups.len(), 1);
-        reader.peer.dispatch(vec![], lookups, 0);
+        reader.peer.dispatch(vec![], lookups, 0).unwrap();
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             if reader

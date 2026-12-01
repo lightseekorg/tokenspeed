@@ -78,7 +78,8 @@ from tokenspeed.runtime.cache.disk import (
 )
 from tokenspeed.runtime.cache.host_storage import host_block_capacity
 from tokenspeed.runtime.cache.l3.config import L3Settings
-from tokenspeed.runtime.cache.l3.factory import l3_settings
+from tokenspeed.runtime.cache.l3.direct import DirectSourceSettings
+from tokenspeed.runtime.cache.l3.factory import cache_deployment_id, l3_settings
 from tokenspeed.runtime.cache.peer import (
     PUSH_TIMEOUT_S,
     QUARANTINE_S,
@@ -1371,6 +1372,9 @@ def _peer_sharing_settings(
     *,
     deployment_id: str,
     geometry,
+    l3,
+    prefix_granularity: int,
+    max_model_len: int,
 ) -> PeerSharingSettings:
     """Build the live cache namespace and agree on the TP replica's settings."""
     mapping = server_args.mapping
@@ -1414,6 +1418,16 @@ def _peer_sharing_settings(
         protocol=protocol,
         ib_device=server_args.disaggregation_ib_device or "",
         geometry=geometry,
+        storage=(
+            DirectSourceSettings.resolve(
+                server_args.kvstore_storage_direct_config,
+                l3,
+                prefix_granularity=prefix_granularity,
+                max_model_len=max_model_len,
+            )
+            if server_args.enable_kvstore_storage_direct
+            else None
+        ),
         semantic_id=geometry.semantic_id,
         source_role=server_args.disaggregation_mode,
     )
@@ -1630,6 +1644,9 @@ class HostBootstrap:
                     server_args,
                     deployment_id=device.peer_deployment_id,
                     geometry=device.peer_geometry,
+                    l3=l3,
+                    prefix_granularity=device.specs.cache_geometry.prefix_granularity,
+                    max_model_len=model_config.context_len,
                 )
                 peer_config = peer_scheduler_config(
                     name=self.peer_sharing.name,
@@ -1647,6 +1664,7 @@ class HostBootstrap:
                         if device.host_cache is not None
                         else 0
                     ),
+                    storage=self.peer_sharing.storage,
                 )
             specs = device.specs
             geometry = specs.cache_geometry

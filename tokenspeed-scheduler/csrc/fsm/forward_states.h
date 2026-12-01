@@ -144,6 +144,7 @@ struct StorageReadyHold {
 struct PeerHit {
     PeerLeaseId lease;
     std::int32_t num_tokens{0};
+    std::string holder;
     unsigned source_mask{0};               // Device=1, Host=2, Disk=4; mixed sources combine bits.
     std::vector<std::uint8_t> checkpoint;  // Original holder answer, for an exact re-PIN.
 };
@@ -173,6 +174,8 @@ struct AdmissionResources {
     std::optional<std::size_t> disk_retry_below_held_blocks;
     std::uint8_t disk_read_retries{0};
     std::optional<PeerHit> peer_hit;
+    // Retained until a longer storage candidate passes ordinary admission.
+    std::optional<PeerHit> peer_fallback;
     // Successful later first admissions while this is the oldest waiting prompt.
     std::int32_t prefill_bypasses{0};
     // Fixed prompt identities for admission retries, never residency. Leaving

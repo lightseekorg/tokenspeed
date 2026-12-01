@@ -25,13 +25,18 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <limits>
+#include "cache/coordinator/recovery_route.h"
 #include <span>
+#include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "cache/tier/peer.h"
 #include "utils.h"
+#include "cache/tier/peer.h"
 
 namespace tokenspeed {
 
@@ -64,15 +69,24 @@ void StorageQueries::forEachStorageDependency(const PrefixProbe::Tier& probe,
 
 StorageQuery StorageQueries::SharedPrefixKeys(const PromptPrefix& prompt, std::size_t max_keys) const {
     StorageQuery result;
+    auto plan = SharedPrefixObjects(prompt, max_keys);
+    result.max_tokens = plan.max_tokens;
+    result.keys.reserve(plan.objects.size());
+    for (auto& object : plan.objects) result.keys.push_back(std::move(object.key));
+    return result;
+}
+
+StoragePrefixPlan StorageQueries::SharedPrefixObjects(const PromptPrefix& prompt, std::size_t max_keys) const {
+    StoragePrefixPlan result;
     if (prompt.max_tokens <= 0) return result;
     const auto full_tokens = prompt.max_tokens / store_.PrefixGranularity() * store_.PrefixGranularity();
     const auto tail_tokens = prompt.max_tokens - full_tokens;
     if (static_cast<std::size_t>(full_tokens / store_.PrefixGranularity()) > prompt.prefix_hashes.size() ||
         (tail_tokens && (!prompt.tail || prompt.tail->tail_tokens != tail_tokens)))
         return result;
-    const auto add = [&](CacheKey key) {
-        if (result.keys.size() == max_keys) return false;
-        result.keys.push_back(std::move(key));
+    const auto add = [&](CacheKey key, std::int32_t slot) {
+        if (result.objects.size() == max_keys) return false;
+        result.objects.push_back({std::move(key), slot});
         return true;
     };
     for (const auto i : store_.MatchOrder()) {
@@ -82,7 +96,7 @@ StorageQuery StorageQueries::SharedPrefixKeys(const PromptPrefix& prompt, std::s
             const ContentHash hash =
                 tail_tokens ? prompt.tail->hash
                             : ContentHash{prompt.prefix_hashes[full_tokens / store_.PrefixGranularity() - 1]};
-            if (!add(CacheKey{.group_id = group.Id(), .content_hash = hash, .page_offset = 0})) {
+            if (!add(CacheKey{.group_id = group.Id(), .content_hash = hash, .page_offset = 0}, kPeerStateSlot)) {
                 result.max_tokens = -1;
                 return result;
             }
@@ -99,7 +113,8 @@ StorageQuery StorageQueries::SharedPrefixKeys(const PromptPrefix& prompt, std::s
             for (auto block = sink.first; block < std::min(sink.past_end, full_blocks); ++block) {
                 if (!add(CacheKey{.group_id = group.Id(),
                                   .content_hash = ContentHash{prompt.prefix_hashes[block / per_prefix]},
-                                  .page_offset = block % per_prefix})) {
+                                  .page_offset = block % per_prefix},
+                         block)) {
                     result.max_tokens = -1;
                     return result;
                 }
@@ -108,7 +123,8 @@ StorageQuery StorageQueries::SharedPrefixKeys(const PromptPrefix& prompt, std::s
         for (auto block = first; block < full_blocks; ++block) {
             if (!add(CacheKey{.group_id = group.Id(),
                               .content_hash = ContentHash{prompt.prefix_hashes[block / per_prefix]},
-                              .page_offset = block % per_prefix})) {
+                              .page_offset = block % per_prefix},
+                     block)) {
                 result.max_tokens = -1;
                 return result;
             }
@@ -117,7 +133,7 @@ StorageQuery StorageQueries::SharedPrefixKeys(const PromptPrefix& prompt, std::s
             const auto keys = store_.TailKeysForGroup(i, prompt.tail->hash, tail_tokens);
             for (std::size_t j = 0; j < keys.size(); ++j) {
                 if (full_blocks + static_cast<std::int32_t>(j) < first) continue;
-                if (!add(keys[j])) {
+                if (!add(keys[j], full_blocks + static_cast<std::int32_t>(j))) {
                     result.max_tokens = -1;
                     return result;
                 }
@@ -126,6 +142,145 @@ StorageQuery StorageQueries::SharedPrefixKeys(const PromptPrefix& prompt, std::s
     }
     result.max_tokens = prompt.max_tokens;
     return result;
+}
+
+StoragePrefixPlan StorageQueries::PrefixQueryObjects(const PromptPrefix& prompt) const {
+    StoragePrefixPlan out;
+    if (prompt.max_tokens <= 0 || prompt.max_tokens % store_.PrefixGranularity() != 0) return out;
+    std::vector<std::pair<std::int32_t, StoragePrefixObject>> ordered;
+    const auto pages = prompt.max_tokens / store_.PrefixGranularity();
+    if (static_cast<std::size_t>(pages) > prompt.prefix_hashes.size()) return out;
+    const auto local = prober_.ProbePromptPrefix(prompt);
+    const auto floor = std::max(local.device.num_common_tokens, local.host.num_common_tokens);
+    const auto present = [&](const CacheKey& key) {
+        const auto& index = store_.Groups()[key.group_id].Index();
+        return index.Contains(store_.DevicePool(), key) ||
+               (store_.HostPool() && index.Contains(*store_.HostPool(), key));
+    };
+    for (const auto i : store_.MatchOrder()) {
+        const auto& group = store_.Groups()[i];
+        if (store_.GroupIsState(i)) {
+            for (std::int32_t page = 0; page < pages; ++page) {
+                const auto boundary = (page + 1) * store_.PrefixGranularity();
+                if (boundary <= floor || boundary % group.Spec().checkpoint_granularity != 0) continue;
+                ordered.push_back({boundary,
+                                   {CacheKey{.group_id = group.Id(),
+                                             .content_hash = ContentHash{prompt.prefix_hashes[page]},
+                                             .page_offset = 0},
+                                    kPeerStateSlot}});
+            }
+        } else {
+            const auto grain = store_.Geometry()[i].BlockGranularity();
+            const auto per_page = store_.PrefixGranularity() / grain;
+            for (std::int32_t block = 0; block < prompt.max_tokens / grain; ++block) {
+                const CacheKey key{.group_id = group.Id(),
+                                   .content_hash = ContentHash{prompt.prefix_hashes[block / per_page]},
+                                   .page_offset = block % per_page};
+                if (present(key)) continue;
+                ordered.push_back({(block + 1) * grain, {key, block}});
+            }
+        }
+    }
+    // Resolve history holes before probing checkpoints. Within State, prefer
+    // the longest boundary; an earlier absent State does not bound later ones.
+    std::ranges::stable_sort(ordered, [&](const auto& a, const auto& b) {
+        const bool a_state = store_.GroupIsState(a.second.key.group_id);
+        const bool b_state = store_.GroupIsState(b.second.key.group_id);
+        if (a_state != b_state) return !a_state;
+        return a_state ? a.first > b.first : a.first < b.first;
+    });
+    out.max_tokens = prompt.max_tokens;
+    out.objects.reserve(ordered.size());
+    for (auto& [boundary, object] : ordered) out.objects.push_back(std::move(object));
+    return out;
+}
+
+StoragePrefixPlan StorageQueries::ResumablePrefixObjects(const PromptPrefix& prompt, std::span<const CacheKey> hits,
+                                                         std::span<const std::uint64_t> sizes,
+                                                         std::uint64_t max_bytes) const {
+    if (hits.size() != sizes.size()) throw std::invalid_argument("storage hit cost shape mismatch");
+    std::unordered_map<CacheKey, std::uint64_t, CacheKeyHash> bytes;
+    for (std::size_t i = 0; i < hits.size(); ++i) bytes.emplace(hits[i], sizes[i]);
+    const std::unordered_set<CacheKey, CacheKeyHash> external(hits.begin(), hits.end());
+    const auto prepared = prober_.ResolvePreparedPrefixKeys(prompt);
+    const auto& keys = *prepared;
+    const auto contains = [&](const CacheKey& key, CacheTier tier) {
+        const auto& index = store_.Groups()[key.group_id].Index();
+        if (tier == CacheTier::kDevice) return index.Contains(store_.DevicePool(), key);
+        return external.contains(key) || (store_.HostPool() && index.Contains(*store_.HostPool(), key));
+    };
+    const auto cost = [&](const CacheKey& key) -> std::uint64_t {
+        if (store_.HostPool() && store_.Groups()[key.group_id].Index().Contains(*store_.HostPool(), key)) return 0;
+        const auto it = bytes.find(key);
+        return it == bytes.end() ? 0 : it->second;
+    };
+    std::vector<std::vector<std::uint64_t>> sums(store_.Groups().size());
+    // Summarize holes once. The shared recovery matcher then checks any window
+    // interval without rescanning the whole KV prefix for every checkpoint.
+    std::vector<std::array<std::vector<std::int32_t>, 2>> missing(store_.Groups().size());
+    auto upper = prompt.max_tokens;
+    for (const auto group : store_.MatchOrder()) {
+        if (store_.GroupIsState(group)) continue;
+        const auto grain = store_.Geometry()[group].BlockGranularity();
+        bool bounded = false;
+        sums[group].push_back(0);
+        for (std::int32_t block = 0; block < prompt.max_tokens / grain; ++block) {
+            const auto& key = keys[group][block];
+            const auto size = cost(key);
+            if (size > std::numeric_limits<std::uint64_t>::max() - sums[group].back())
+                throw std::overflow_error("storage prefix cost overflow");
+            sums[group].push_back(sums[group].back() + size);
+            const bool device = contains(key, CacheTier::kDevice);
+            const bool host = contains(key, CacheTier::kHost);
+            if (!device) missing[group][0].push_back(block);
+            if (!host) missing[group][1].push_back(block);
+            if (!bounded && !device && !host && store_.Groups()[group].Matcher().IsPrefixClosed()) {
+                upper = std::min(upper, block * grain);
+                bounded = true;
+            }
+        }
+    }
+    StoragePrefixPlan out;
+    prober_.ForEachCandidateBoundary(prompt, 0, upper, [&](std::int32_t full, std::int32_t tail, const ContentHash&) {
+        if (tail != 0) return true;  // The direct query uses complete prefix pages.
+        const ContentHash hash{prompt.prefix_hashes[full / store_.PrefixGranularity() - 1]};
+        const auto route = ResolveRecoveryRanges(
+            store_, full, true, true, [&](std::size_t group, std::int32_t first, std::int32_t end, CacheTier tier) {
+                if (store_.GroupIsState(group)) {
+                    const CacheKey key{.group_id = static_cast<std::uint32_t>(group), .content_hash = hash};
+                    return contains(key, tier) ? end : first;
+                }
+                const auto& holes = missing[group][tier == CacheTier::kDevice ? 0 : 1];
+                const auto it = std::lower_bound(holes.begin(), holes.end(), first);
+                return it == holes.end() ? end : std::min(*it, end);
+            });
+        if (!route) return true;
+        std::uint64_t required = 0;
+        for (const auto& range : route->dependencies) {
+            if (range.tier == CacheTier::kDevice) continue;
+            const auto amount =
+                store_.GroupIsState(range.group)
+                    ? cost(CacheKey{.group_id = static_cast<std::uint32_t>(range.group), .content_hash = hash})
+                    : sums[range.group][range.past_end] - sums[range.group][range.first];
+            if (amount > max_bytes - required) return true;
+            required += amount;
+        }
+        out.max_tokens = full;
+        for (const auto& range : route->dependencies) {
+            if (range.tier == CacheTier::kDevice) continue;
+            for (auto block = range.first; block < range.past_end; ++block) {
+                const bool state = store_.GroupIsState(range.group);
+                const CacheKey key =
+                    state ? CacheKey{.group_id = static_cast<std::uint32_t>(range.group), .content_hash = hash}
+                          : keys[range.group][block];
+                if (store_.HostPool() && store_.Groups()[range.group].Index().Contains(*store_.HostPool(), key))
+                    continue;
+                out.objects.push_back({key, state ? kPeerStateSlot : block});
+            }
+        }
+        return false;
+    });
+    return out;
 }
 
 StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std::size_t max_keys) const {

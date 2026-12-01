@@ -23,6 +23,7 @@
 use super::*;
 
 enum Command {
+    Storage(storage_servicer::Service),
     Lookup(Vec<PeerLookupView>, i64),
     DevicePlan(Vec<PeerFetchView>, Instant),
     Metrics(
@@ -65,11 +66,15 @@ enum Driver {
 
 /// The protocol owner and its control-loop handoff.
 pub struct Peer {
+    catalog: Option<super::catalog::Catalog>,
     driver: Driver,
     versioned: Option<Arc<Mutex<super::coordinated::Control>>>,
     window: Option<super::progress::Progress>,
     scheduler: Arc<Mutex<Scheduler>>,
     epoch: u64,
+    versioned_fence: Option<PeerFence>,
+    routed_fences: Option<Arc<Mutex<super::composition::Fences>>>,
+    composed: super::composition::Landings,
     device_pin_gate: Arc<servicer::DevicePinGate>,
     pusher: Arc<dyn PagePusher>,
     port: Option<u16>,
@@ -84,6 +89,11 @@ pub struct Peer {
 }
 
 impl Peer {
+    /// Keep Decode's immutable layout advertisement alive with its Peer runtime.
+    pub fn attach_catalog(&mut self, catalog: super::catalog::Catalog) {
+        self.catalog = Some(catalog);
+    }
+
     /// Start the configured protocol owner.
     pub fn start(
         settings: PeerSettings,
@@ -144,10 +154,14 @@ impl Peer {
             Driver::Rounds(Box::new(protocol))
         };
         Ok(Self {
+            catalog: None,
             versioned: None,
             window: None,
             scheduler,
             epoch: 0,
+            versioned_fence: None,
+            routed_fences: None,
+            composed: Default::default(),
             driver,
             device_pin_gate,
             pusher,
@@ -161,6 +175,14 @@ impl Peer {
             next_sample_us: 0,
             previous_totals: [0; 4],
         })
+    }
+
+    /// Attach the local L3 provider to the protocol owner before issuing lookups.
+    pub fn attach_storage_source(&mut self, source: storage_servicer::Service) {
+        match &mut self.driver {
+            Driver::Rounds(p) => p.attach_storage_source(source),
+            Driver::Background(w) => w.send(Command::Storage(source)),
+        }
     }
 
     pub(crate) fn lends_scheduler(&self) -> bool {
@@ -188,6 +210,9 @@ impl Peer {
 
     /// Report to the normal replica collective (empty for the independent owner).
     pub fn report(&mut self) -> Vec<u8> {
+        if let Some(fences) = &mut self.routed_fences {
+            fences.lock().advance();
+        }
         let legacy = match &mut self.driver {
             Driver::Rounds(p) => p.report(),
             Driver::Background(_) => Vec::new(),
@@ -209,7 +234,7 @@ impl Peer {
     ) -> Result<(), PeerError> {
         let (mut control, fence) = super::coordinated::Control::new(
             self.origin,
-            layout,
+            layout.clone(),
             self.member,
             super::v1::Generation {
                 name,
@@ -232,7 +257,14 @@ impl Peer {
                     "a registered reader requires peer exports and device landing",
                 ));
             }
-            self.fence = fence;
+            let Driver::Rounds(protocol) = &mut self.driver else {
+                unreachable!("versioned reader must be coordinated");
+            };
+            protocol.storage_layout = Some(layout);
+            let (routes, joined) = super::composition::Fences::new();
+            self.routed_fences = Some(Arc::new(Mutex::new(routes)));
+            self.versioned_fence = Some(fence);
+            self.fence = joined;
         }
         self.versioned = Some(Arc::new(Mutex::new(control)));
         Ok(())
@@ -259,6 +291,7 @@ impl Peer {
             control,
             self.scheduler.clone(),
             reads,
+            self.routed_fences.clone(),
             self.origin,
         )?);
         Ok(())
@@ -298,6 +331,7 @@ impl Peer {
             Driver::Background(_) => None,
         };
         control.advance(versioned, scheduler, reads.as_deref(), &mut round)?;
+        self.composed.advance(&mut round)?;
         Ok(round)
     }
     /// Consume results already completed by the protocol owner.
@@ -374,22 +408,48 @@ impl Peer {
         fetches: Vec<PeerFetchView>,
         lookups: Vec<PeerLookupView>,
         now_us: i64,
-    ) {
-        if let Some(mut reader) = self
+    ) -> Result<(), PeerError> {
+        let (fetches, lookups) = if let Some(mut reader) = self
             .versioned
             .as_ref()
             .map(|v| v.lock())
             .filter(|v| v.reader())
         {
-            reader.dispatch(fetches, lookups, now_us);
-            return;
-        }
+            let partials = self.composed.register(&fetches, &reader.layout.contract)?;
+            let (storage_fetches, peer_fetches): (Vec<_>, Vec<_>) = fetches
+                .into_iter()
+                .partition(|f| f.holder.starts_with("l3@"));
+            let (storage_lookups, peer_lookups): (Vec<_>, Vec<_>) = lookups
+                .into_iter()
+                .partition(|q| q.holder.starts_with("l3@"));
+            if !storage_fetches.is_empty() || !peer_fetches.is_empty() {
+                let mut routes = Vec::new();
+                if !storage_fetches.is_empty() {
+                    let Driver::Rounds(protocol) = &self.driver else {
+                        unreachable!();
+                    };
+                    routes.push(protocol.fence());
+                }
+                if !peer_fetches.is_empty() {
+                    routes.push(self.versioned_fence.as_ref().unwrap().clone());
+                }
+                self.routed_fences.as_ref().unwrap().lock().plan(routes);
+            }
+            reader.dispatch(peer_fetches, peer_lookups, now_us, &partials);
+            (storage_fetches, storage_lookups)
+        } else {
+            (fetches, lookups)
+        };
         match &mut self.driver {
             Driver::Rounds(p) => p.dispatch(fetches, lookups, now_us),
             Driver::Background(w) => {
                 if !fetches.is_empty() {
                     assert!(w.device, "Host reservations do not come from device plans");
-                    w.pending += fetches.len();
+                    w.pending += fetches
+                        .iter()
+                        .map(|f| &f.request_id)
+                        .collect::<HashSet<_>>()
+                        .len();
                     w.send(Command::DevicePlan(fetches, Instant::now()));
                 }
                 if !lookups.is_empty() {
@@ -398,6 +458,7 @@ impl Peer {
                 }
             }
         }
+        Ok(())
     }
     /// The port of this replica member.
     pub fn port(&self) -> Option<u16> {
@@ -413,7 +474,8 @@ impl Peer {
     }
     /// Attempts which still own progress or await consumption.
     pub fn num_landings(&self) -> usize {
-        self.versioned.as_ref().map_or(0, |v| v.lock().len())
+        self.composed.len()
+            + self.versioned.as_ref().map_or(0, |v| v.lock().len())
             + match &self.driver {
                 Driver::Rounds(p) => p.num_landings(),
                 Driver::Background(w) => w.pending,
@@ -725,6 +787,7 @@ fn drive(
     loop {
         loop {
             match commands.try_recv() {
+                Ok(Command::Storage(source)) => p.attach_storage_source(source),
                 Ok(Command::Lookup(lookups, scheduler_tick)) => {
                     for mut l in lookups {
                         l.holder = normalize_peer_holder(&l.holder).to_owned();
@@ -794,13 +857,16 @@ fn drive(
         }
         let holder_work = exports.advance(p, &scheduler, stopping)?;
         // Take the clock and queue under the same lock used to stamp arrivals.
-        let (now, inbox) = {
+        let (now, mut inbox) = {
             let mut queue = p.endpoint.as_ref().unwrap().replies.lock();
             (
                 p.origin.elapsed().as_micros() as i64,
                 std::mem::take(&mut *queue),
             )
         };
+        if let Some(storage) = &p.storage_source {
+            inbox.extend(storage.poll().map(|reply| (Instant::now(), reply)));
+        }
         let mut out = PeerRound::default();
         let mut report = Report {
             now_us: now,
@@ -918,7 +984,19 @@ fn drive(
                 let message = Request::Reading {
                     lease: landing.lease().clone(),
                 };
-                if let Err(error) = p.endpoint.as_ref().unwrap().net.request(holder, &message) {
+                let result = if let Some(source) =
+                    p.storage_source.as_ref().filter(|s| s.name() == holder)
+                {
+                    source.request(message).map_err(|error| error.to_string())
+                } else {
+                    p.endpoint
+                        .as_ref()
+                        .unwrap()
+                        .net
+                        .request(holder, &message)
+                        .map_err(|error| error.to_string())
+                };
+                if let Err(error) = result {
                     tracing::warn!(holder, %error, "could not renew active peer read");
                 }
             }

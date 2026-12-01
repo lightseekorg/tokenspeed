@@ -27,7 +27,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ts_mooncake::store::{regex_escape, Store as Client, StoreLibrary, StoreSetup};
+use ts_mooncake::{
+    memory::AlignedBuffer,
+    store::{regex_escape, Store as Client, StoreLibrary, StoreSetup},
+};
 
 use crate::{
     layout::Range,
@@ -49,6 +52,8 @@ pub struct MooncakeStore {
     client: Client,
     host: HostBuffer,
     in_flight_puts: InFlightPuts,
+    registrations: Vec<Range>,
+    metadata: Mutex<Option<MetadataBuffer>>,
 }
 
 /// One Store client is shared by several workers. Keep its concurrent writes
@@ -109,28 +114,125 @@ impl Drop for PutClaim<'_> {
     }
 }
 
+/// Keep each stored block inside one native memory registration. Some
+/// transports reject large registrations even when the entire pool fits.
+pub(crate) fn registration_regions(
+    host: HostBuffer,
+    lcm_bytes: usize,
+    maximum: Option<usize>,
+) -> Result<Vec<Range>, ts_mooncake::Error> {
+    if lcm_bytes == 0 || host.len % lcm_bytes != 0 || host.base.checked_add(host.len).is_none() {
+        return Err(ts_mooncake::Error::Shape(
+            "invalid Host registration geometry",
+        ));
+    }
+    if host.len == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = maximum.unwrap_or(host.len);
+    let chunk = (limit / lcm_bytes) * lcm_bytes;
+    if chunk == 0 {
+        return Err(ts_mooncake::Error::Shape(
+            "registration limit is smaller than one Host LCM block",
+        ));
+    }
+    Ok((0..host.len)
+        .step_by(chunk)
+        .map(|offset| Range {
+            offset,
+            size: chunk.min(host.len - offset),
+        })
+        .collect())
+}
+
+struct MetadataBuffer {
+    bytes: AlignedBuffer,
+    retired: bool,
+}
+impl MetadataBuffer {
+    fn allocate() -> Self {
+        Self {
+            bytes: AlignedBuffer::zeroed(crate::store::MAX_METADATA_BYTES),
+            retired: true,
+        }
+    }
+
+    fn host(&self) -> HostBuffer {
+        HostBuffer {
+            base: self.bytes.as_ptr() as usize,
+            len: self.bytes.len(),
+        }
+    }
+
+    fn available(&mut self) -> Result<&mut Self, StoreError> {
+        if !self.retired {
+            return Err(StoreError("layout metadata staging is quarantined".into()));
+        }
+        Ok(self)
+    }
+
+    fn finish_read(&mut self, outcome: IoResult) -> Result<Option<Vec<u8>>, StoreError> {
+        self.retired = outcome.retired;
+        if !outcome.retired {
+            return Err(StoreError("layout metadata read has not retired".into()));
+        }
+        if !outcome.success[0] {
+            if outcome.object_failures[0] {
+                return Ok(None);
+            }
+            return Err(StoreError("layout metadata read failed".into()));
+        }
+        let length = u32::from_le_bytes(self.bytes[..4].try_into().unwrap()) as usize;
+        if length > self.bytes.len() - 4 {
+            return Err(StoreError("invalid layout metadata frame".into()));
+        }
+        Ok(Some(self.bytes[4..4 + length].to_vec()))
+    }
+}
+
 impl MooncakeStore {
+    fn metadata_buffer<'a>(
+        &self,
+        slot: &'a mut Option<MetadataBuffer>,
+    ) -> Result<&'a mut MetadataBuffer, StoreError> {
+        let buffer = slot
+            .as_mut()
+            .ok_or_else(|| StoreError("layout metadata staging is closed".into()))?;
+        buffer.available()
+    }
+
     /// Load `library`, connect as `setup` says and register the Host pool.
     pub fn connect(
         library: &Path,
         setup: &StoreSetup,
         host: HostBuffer,
+        lcm_bytes: usize,
+        registration_max_bytes: Option<usize>,
     ) -> Result<Self, ts_mooncake::Error> {
+        let registrations = registration_regions(host, lcm_bytes, registration_max_bytes)?;
         let library = StoreLibrary::load(library)?;
         let client = Client::connect(Arc::clone(&library), setup)?;
-        if host.len > 0 {
-            client.register_buffer(host.base, host.len)?;
+        for &region in &registrations {
+            client.register_buffer(host.address(region), region.size)?;
         }
+        // Registration needs the initialization thread's device context.
+        // Metadata I/O workers can use this registration without inheriting it.
+        let metadata = MetadataBuffer::allocate();
+        let buffer = metadata.host();
+        client.register_buffer(buffer.base, buffer.len)?;
         tracing::info!(
             protocol = %setup.protocol,
             master = %setup.master_server_address,
             segment = setup.global_segment_size,
+            registrations = registrations.len(),
             "Mooncake Store L3 ready"
         );
         Ok(Self {
             client,
             host,
             in_flight_puts: InFlightPuts::default(),
+            registrations,
+            metadata: Mutex::new(Some(metadata)),
         })
     }
 
@@ -203,12 +305,72 @@ fn put_outcome(exists: Vec<bool>, missing: &[usize], results: &[i32]) -> IoResul
     }
 }
 
+fn put_outcome_with_retirement(
+    exists: Vec<bool>,
+    missing: &[usize],
+    results: &[i32],
+    retired: Option<&[u8]>,
+) -> IoResult {
+    let mut outcome = put_outcome(exists, missing, results);
+    if let Some(proof) = retired {
+        outcome.retired = proof.len() == results.len() && proof.iter().all(|&value| value == 1);
+    }
+    outcome
+}
+
 /// The objects of the namespace `prefix`, as the store's regular expression.
 fn namespace_pattern(prefix: &str) -> String {
     format!("^{}.*", regex_escape(prefix))
 }
 
 impl Store for MooncakeStore {
+    fn metadata_get(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut slot = self.metadata.lock().unwrap_or_else(|p| p.into_inner());
+        let buffer = self.metadata_buffer(&mut slot)?;
+        buffer.retired = false;
+        let outcome = self.batch_get_into(
+            &[key.into()],
+            buffer.host(),
+            &[Range {
+                offset: 0,
+                size: buffer.bytes.len(),
+            }],
+        )?;
+        buffer.finish_read(outcome)
+    }
+    fn metadata_put(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        if bytes.len() > crate::store::MAX_METADATA_BYTES - 4 {
+            return Err(StoreError("layout record exceeds metadata budget".into()));
+        }
+        let mut slot = self.metadata.lock().unwrap_or_else(|p| p.into_inner());
+        let buffer = self.metadata_buffer(&mut slot)?;
+        buffer.bytes.fill(0);
+        buffer.bytes[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        buffer.bytes[4..4 + bytes.len()].copy_from_slice(bytes);
+        buffer.retired = false;
+        let outcome = self.batch_put_from(
+            &[key.into()],
+            buffer.host(),
+            &[Range {
+                offset: 0,
+                size: buffer.bytes.len(),
+            }],
+        )?;
+        buffer.retired = outcome.retired;
+        if outcome.retired && outcome.success[0] {
+            Ok(())
+        } else {
+            Err(StoreError("layout metadata publication failed".into()))
+        }
+    }
+    fn metadata_retired(&self) -> bool {
+        self.metadata
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_none_or(|b| b.retired)
+    }
+
     fn failures_retire(&self) -> bool {
         // A top-level SDK error supplies no per-key status vector and does not
         // prove that native access to the Host bytes stopped.
@@ -247,9 +409,11 @@ impl Store for MooncakeStore {
         let (addrs, sizes) = Self::addresses(host, ranges);
         let results = self
             .client
-            .batch_get_into(keys, &addrs, &sizes)
+            .batch_get_into_with_retirement(keys, &addrs, &sizes)
             .map_err(failed)?;
-        Ok(get_outcome(&results, &sizes))
+        let mut outcome = get_outcome(&results.results, &sizes);
+        outcome.retired = results.retired.iter().all(|&retired| retired);
+        Ok(outcome)
     }
 
     fn batch_put_from(
@@ -286,9 +450,14 @@ impl Store for MooncakeStore {
         claim.native_started();
         let results = self
             .client
-            .batch_put_from(&put_keys, &addrs, &sizes)
+            .batch_put_from_with_retirement(&put_keys, &addrs, &sizes)
             .map_err(failed)?;
-        let result = put_outcome(exists, &missing, &results);
+        let result = put_outcome_with_retirement(
+            exists,
+            &missing,
+            &results.results,
+            results.retired.as_deref(),
+        );
         claim.native_finished(result.retired);
         Ok(result)
     }
@@ -312,8 +481,14 @@ impl Store for MooncakeStore {
     }
 
     fn close(&self) {
-        if self.host.len > 0 {
-            if let Err(error) = self.client.unregister_buffer(self.host.base) {
+        let mut slot = self.metadata.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(buffer) = slot.take() {
+            if !buffer.retired || self.client.unregister_buffer(buffer.host().base).is_err() {
+                std::mem::forget(buffer);
+            }
+        }
+        for &region in &self.registrations {
+            if let Err(error) = self.client.unregister_buffer(self.host.address(region)) {
                 tracing::warn!(%error, "deregistering the Host pool from the store failed");
             }
         }
@@ -327,6 +502,47 @@ mod tests {
 
     const RPC_FAIL: i32 = -900;
     const RPC_TIMEOUT: i32 = -901;
+
+    #[test]
+    fn retired_query_failure_allows_next_metadata_read_without_reopening() {
+        let mut buffer = MetadataBuffer::allocate();
+        let address = buffer.host().base;
+        buffer.retired = false;
+        let failed = IoResult {
+            success: vec![false],
+            retired: true, // Native placement-query failure, before transfer.
+            object_failures: vec![false],
+        };
+        assert!(buffer.finish_read(failed).is_err());
+        assert!(buffer.available().is_ok());
+        buffer.bytes[..4].copy_from_slice(&6_u32.to_le_bytes());
+        buffer.bytes[4..10].copy_from_slice(b"layout");
+        buffer.retired = false;
+        let read = buffer
+            .finish_read(IoResult {
+                success: vec![true],
+                retired: true,
+                object_failures: vec![false],
+            })
+            .unwrap();
+        assert_eq!(read, Some(b"layout".to_vec()));
+        assert_eq!(buffer.host().base, address);
+        assert!(buffer.available().is_ok());
+    }
+
+    #[test]
+    fn unknown_transfer_completion_still_blocks_metadata_buffer_reuse() {
+        let mut buffer = MetadataBuffer::allocate();
+        buffer.retired = false;
+        assert!(buffer
+            .finish_read(IoResult {
+                success: vec![false],
+                retired: false,
+                object_failures: vec![false],
+            })
+            .is_err());
+        assert!(buffer.available().is_err());
+    }
 
     #[test]
     fn put_claims_filter_only_overlapping_objects_and_release_before_submission() {
@@ -347,6 +563,22 @@ mod tests {
         drop(next);
         drop(second);
         assert!(registry.keys.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn native_put_retirement_distinguishes_rejected_start_from_unknown_io() {
+        for code in [-703, RPC_FAIL, RPC_TIMEOUT] {
+            let rejected = put_outcome_with_retirement(vec![false], &[0], &[code], Some(&[1]));
+            assert!(rejected.retired);
+            assert_eq!(rejected.success, [false]);
+            assert!(!put_outcome_with_retirement(vec![false], &[0], &[code], Some(&[0])).retired);
+        }
+        assert!(
+            !put_outcome_with_retirement(vec![false], &[0], &[0], Some(&[0])).retired,
+            "explicit native uncertainty overrides legacy assumptions"
+        );
+        assert!(!put_outcome_with_retirement(vec![false], &[0], &[-703], None).retired);
+        assert!(!put_outcome_with_retirement(vec![false], &[0], &[-703], Some(&[])).retired);
     }
 
     #[test]
@@ -427,6 +659,45 @@ mod tests {
             .sum::<usize>();
         assert_eq!(shared_writers, 1);
         assert!(registry.keys.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn registrations_cover_the_pool_without_splitting_a_parent() {
+        let host = HostBuffer {
+            base: 4096,
+            len: 12 * 320,
+        };
+        let regions = registration_regions(host, 320, Some(1024)).unwrap();
+        assert_eq!(regions.len(), 4);
+        assert_eq!(regions.iter().map(|r| r.size).sum::<usize>(), host.len);
+        for parent in 0..12 {
+            let start = parent * 320;
+            assert_eq!(
+                regions
+                    .iter()
+                    .filter(|r| r.offset <= start && start + 320 <= r.offset + r.size)
+                    .count(),
+                1
+            );
+        }
+        assert!(regions.iter().all(|r| r.size <= 1024));
+        assert_eq!(
+            registration_regions(host, 320, None).unwrap(),
+            vec![Range {
+                offset: 0,
+                size: host.len
+            }]
+        );
+        assert!(registration_regions(host, 320, Some(319)).is_err());
+        assert!(registration_regions(
+            HostBuffer {
+                base: usize::MAX,
+                len: 320
+            },
+            320,
+            Some(1024)
+        )
+        .is_err());
     }
 
     #[test]

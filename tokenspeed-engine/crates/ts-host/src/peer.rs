@@ -23,6 +23,8 @@
 //! bootstrap's `PeerSharingSettings` (`cache/peer.py`), and the outbox the
 //! data plane reports each plan's landing fence through.
 
+mod storage;
+
 use std::{
     path::PathBuf,
     sync::{Arc, OnceLock},
@@ -77,6 +79,8 @@ impl Outbox {
 
 /// What the bootstrap resolved for this rank.
 pub struct Settings {
+    l3: Option<ts_l3::Settings>,
+    storage: Option<storage::Settings>,
     peer: PeerSettings,
     node_leaders: Vec<(usize, u32)>,
     bind_host: String,
@@ -101,6 +105,25 @@ fn micros(seconds: f64) -> i64 {
 }
 
 impl Settings {
+    /// The Store and peer register the same Host allocation. Native transports
+    /// may share exact registrations but reject partially overlapping ones.
+    pub fn use_storage_registrations(&mut self, l3: &ts_l3::Settings) -> Result<(), String> {
+        self.l3 = Some(l3.clone());
+        if matches!(l3.store, ts_l3::StoreSettings::Memory) {
+            return Ok(());
+        }
+        if self
+            .host
+            .as_ref()
+            .is_none_or(|host| host.address != l3.host.base as u64)
+        {
+            return Err("L3 and peer must share the same Host allocation".into());
+        }
+        let regions = l3.host_registrations().map_err(|e| e.to_string())?;
+        self.regions = replace_host_regions(&self.regions, l3.host, &regions)?;
+        Ok(())
+    }
+
     /// The weight version the cache namespace starts at.
     pub fn weight_version(&self) -> &str {
         &self.peer.weight_version
@@ -148,6 +171,8 @@ impl Settings {
             })
         };
         Ok(Some(Self {
+            l3: None,
+            storage: storage::Settings::from_python(&settings.getattr("storage")?)?,
             peer: PeerSettings {
                 name: settings.getattr("name")?.extract()?,
                 incarnation: settings.getattr("incarnation")?.extract()?,
@@ -184,6 +209,85 @@ impl Settings {
     }
 }
 
+fn replace_host_regions(
+    existing: &[(usize, usize)],
+    host: ts_l3::HostBuffer,
+    replacements: &[ts_l3::Range],
+) -> Result<Vec<(usize, usize)>, String> {
+    let end = host
+        .base
+        .checked_add(host.len)
+        .ok_or("Host address overflow")?;
+    let mut device = Vec::new();
+    let mut old_host = Vec::new();
+    for &(address, length) in existing {
+        let limit = address.checked_add(length).ok_or("peer address overflow")?;
+        if address < end && limit > host.base {
+            if address < host.base || limit > end {
+                return Err("peer registration partially overlaps the Host pool".into());
+            }
+            old_host.push((address - host.base, length));
+        } else {
+            device.push((address, length));
+        }
+    }
+    old_host.sort_unstable();
+    let covers_pool = |regions: &[(usize, usize)]| {
+        let mut cursor = 0_usize;
+        for &(offset, length) in regions {
+            if offset != cursor || length == 0 {
+                return false;
+            }
+            let Some(next) = cursor.checked_add(length) else {
+                return false;
+            };
+            cursor = next;
+        }
+        cursor == host.len
+    };
+    let replacement_ranges = replacements
+        .iter()
+        .map(|r| (r.offset, r.size))
+        .collect::<Vec<_>>();
+    if !covers_pool(&old_host) || !covers_pool(&replacement_ranges) {
+        return Err("peer and L3 registrations must cover the same complete Host pool".into());
+    }
+    device.extend(replacements.iter().map(|&r| (host.address(r), r.size)));
+    Ok(device)
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::replace_host_regions;
+    use ts_l3::{HostBuffer, Range};
+
+    #[test]
+    fn store_and_peer_share_exact_regions_without_changing_device_registration() {
+        let host = HostBuffer {
+            base: 4096,
+            len: 512,
+        };
+        let old = [(16384, 1024), (4096, 256), (4352, 256)];
+        let new = [
+            Range {
+                offset: 0,
+                size: 128,
+            },
+            Range {
+                offset: 128,
+                size: 384,
+            },
+        ];
+        assert_eq!(
+            replace_host_regions(&old, host, &new).unwrap(),
+            vec![(16384, 1024), (4096, 128), (4224, 384)]
+        );
+        assert!(replace_host_regions(&old, host, &new[..1]).is_err());
+        assert!(replace_host_regions(&[(4095, 513)], host, &new).is_err());
+        assert!(replace_host_regions(&[(4096, 256)], host, &new).is_err());
+    }
+}
+
 /// Start this rank's peer sharing over `scheduler`: its transfer engine with
 /// the cache registered, its push endpoint, serving `disk`'s pages when the
 /// rank has a Disk tier, the replica's geometries gathered over `mesh` (every
@@ -195,6 +299,7 @@ pub fn start(
     scheduler: Arc<Mutex<Scheduler>>,
     outbox: &Outbox,
     disk: Option<&DiskTier>,
+    l3_executor: Option<&ts_l3::Executor>,
 ) -> Result<Peer, String> {
     let library =
         ts_mooncake::Library::load(&settings.library).map_err(|error| error.to_string())?;
@@ -316,6 +421,41 @@ pub fn start(
                 .into(),
         );
     }
+    let catalog = if replica.index() == 0 {
+        match (registered.as_ref(), settings.l3.as_ref(), l3_executor) {
+            (Some(layout), Some(l3), Some(executor)) => {
+                let source = if settings.source_role == "decode" && layout.members.len() == 1 {
+                    Some(
+                        ts_control::peer::stored_layout::StoredLayout::from_decode(
+                            layout,
+                            &settings.contract,
+                            &l3.namespace,
+                            &l3.weight_version,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                if source.is_some() || settings.storage.is_some() {
+                    Some(
+                        ts_control::peer::catalog::Catalog::start(
+                            executor.metadata(),
+                            layout.semantic,
+                            l3.weight_version.clone(),
+                            source,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     if let Some((executor, disk_layout, ring, slot_bytes)) = push_source {
         push.serve(PushSource {
             executor,
@@ -367,6 +507,22 @@ pub fn start(
     } else {
         None
     };
+    let storage = if replica.index() == 0 {
+        settings
+            .storage
+            .map(|storage| {
+                storage.start(
+                    &settings.peer,
+                    geometries.len(),
+                    scheduler.clone(),
+                    registered.clone(),
+                    catalog.clone(),
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
     if let (Some(listener), Some(layout)) = (listener.as_mut(), registered.as_ref()) {
         listener.set_registered_layout(layout.clone());
     }
@@ -386,6 +542,12 @@ pub fn start(
         },
     )
     .map_err(|error| error.to_string())?;
+    if let Some(storage) = storage {
+        peer.attach_storage_source(storage);
+    }
+    if let Some(catalog) = catalog {
+        peer.attach_catalog(catalog);
+    }
     if let Some(layout) = registered {
         let retirement_env = std::env::var("TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS");
         let retirement_env_unset = matches!(retirement_env, Err(std::env::VarError::NotPresent));

@@ -355,7 +355,10 @@ rust::Vec<PeerLookupView> take_peer_lookups(tokenspeed::Scheduler& scheduler) {
                                      .prefix_hashes = ToRustStrings(lookup.prefix_hashes),
                                      .tokens = ToRustVec(lookup.tokens),
                                      .max_tokens = lookup.max_tokens,
-                                     .local_tokens = lookup.local_tokens});
+                                     .reused_pages = {}, .local_tokens = lookup.local_tokens});
+        for (const auto& page : lookup.reused_pages) {
+            out.back().reused_pages.push_back(PeerPageSlotView{.group_id = page.group_id, .slot = page.slot});
+        }
     }
     return out;
 }
@@ -533,6 +536,92 @@ std::size_t demote_session(tokenspeed::Scheduler& scheduler, rust::Str session_i
 
 bool shared_prefix_storage_enabled(const tokenspeed::Scheduler& scheduler) {
     return scheduler.SharedPrefixStorageEnabled();
+}
+
+rust::Vec<std::uint32_t> state_cache_groups(const tokenspeed::Scheduler& scheduler) {
+    rust::Vec<std::uint32_t> groups;
+    for (const auto group : scheduler.StateCacheGroups()) groups.push_back(group);
+    return groups;
+}
+
+rust::Vec<std::uint32_t> full_history_cache_groups(const tokenspeed::Scheduler& scheduler) {
+    rust::Vec<std::uint32_t> groups;
+    for (const auto group : scheduler.FullHistoryCacheGroups()) groups.push_back(group);
+    return groups;
+}
+
+std::int32_t local_prefix_tokens(const tokenspeed::Scheduler& scheduler, rust::Slice<const std::int32_t> input_ids,
+                                 std::int32_t max_prefix_tokens) {
+    return scheduler.GetLocalPrefixTokens({input_ids.data(), input_ids.size()}, max_prefix_tokens);
+}
+
+std::int32_t local_prefix_tokens_from_hashes(const tokenspeed::Scheduler& scheduler,
+                                             rust::Slice<const std::int32_t> input_ids,
+                                             rust::Slice<const rust::String> hashes, std::int32_t max_prefix_tokens) {
+    std::vector<std::string> chain;
+    chain.reserve(hashes.size());
+    for (const auto& hash : hashes) chain.emplace_back(hash);
+    return scheduler.GetLocalPrefixTokensFromHashes({input_ids.data(), input_ids.size()}, chain, max_prefix_tokens);
+}
+
+namespace {
+StoragePrefixPlanView storage_plan_view(const tokenspeed::StoragePrefixPlan& plan) {
+    StoragePrefixPlanView out;
+    out.max_tokens = plan.max_tokens;
+    for (const auto& object : plan.objects) out.objects.push_back(StoragePrefixObjectView{StorageKeyView{object.key.group_id, rust::String(object.key.content_hash.ToString()), object.key.page_offset}, object.slot});
+    return out;
+}
+}
+StoragePrefixPlanView storage_query_objects_from_hashes(const tokenspeed::Scheduler& scheduler,
+    rust::Slice<const std::int32_t> ids, rust::Slice<const rust::String> hashes, std::int32_t max_tokens) {
+    std::vector<std::string> chain;
+    for (const auto& hash : hashes) chain.emplace_back(hash);
+    return storage_plan_view(scheduler.GetStorageQueryObjectsFromHashes({ids.data(), ids.size()}, chain, max_tokens));
+}
+StoragePrefixPlanView resumable_storage_objects_from_hashes(const tokenspeed::Scheduler& scheduler,
+    rust::Slice<const std::int32_t> ids, rust::Slice<const rust::String> hashes, std::int32_t max_tokens, rust::Slice<const StorageKeyView> hits, rust::Slice<const std::uint64_t> sizes, std::uint64_t max_bytes) {
+    std::vector<std::string> chain;
+    for (const auto& hash : hashes) chain.emplace_back(hash);
+    std::vector<tokenspeed::CacheKey> keys;
+    for (const auto& key : hits) keys.push_back(tokenspeed::CacheKey{.group_id = key.group_id, .content_hash = tokenspeed::ContentHash{std::string(key.content_hash)}, .page_offset = key.page_offset});
+    return storage_plan_view(scheduler.GetResumableStorageObjectsFromHashes({ids.data(), ids.size()}, chain, max_tokens, keys, {sizes.data(), sizes.size()}, max_bytes));
+}
+
+StoragePrefixPlanView storage_prefix_plan(const tokenspeed::Scheduler& scheduler,
+                                          rust::Slice<const std::int32_t> input_ids, std::int32_t max_prefix_tokens,
+                                          std::size_t max_keys) {
+    const auto plan = scheduler.GetStoragePrefixPlan({input_ids.data(), input_ids.size()}, max_prefix_tokens, max_keys);
+    StoragePrefixPlanView out;
+    out.max_tokens = plan.max_tokens;
+    out.objects.reserve(plan.objects.size());
+    for (const auto& object : plan.objects) {
+        out.objects.push_back(StoragePrefixObjectView{
+            StorageKeyView{object.key.group_id, rust::String(object.key.content_hash.ToString()),
+                           object.key.page_offset},
+            object.slot});
+    }
+    return out;
+}
+
+StoragePrefixPlanView storage_prefix_plan_from_hashes(const tokenspeed::Scheduler& scheduler,
+                                                      rust::Slice<const std::int32_t> input_ids,
+                                                      rust::Slice<const rust::String> hashes,
+                                                      std::int32_t max_prefix_tokens, std::size_t max_keys) {
+    std::vector<std::string> chain;
+    chain.reserve(hashes.size());
+    for (const auto& hash : hashes) chain.emplace_back(hash);
+    const auto plan = scheduler.GetStoragePrefixPlanFromHashes({input_ids.data(), input_ids.size()}, chain,
+                                                               max_prefix_tokens, max_keys);
+    StoragePrefixPlanView out;
+    out.max_tokens = plan.max_tokens;
+    out.objects.reserve(plan.objects.size());
+    for (const auto& object : plan.objects) {
+        out.objects.push_back(StoragePrefixObjectView{
+            StorageKeyView{object.key.group_id, rust::String(object.key.content_hash.ToString()),
+                           object.key.page_offset},
+            object.slot});
+    }
+    return out;
 }
 
 SharedPrefixPublication shared_prefix_publication(const tokenspeed::Scheduler& scheduler,
