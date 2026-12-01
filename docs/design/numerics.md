@@ -471,15 +471,17 @@ library GEMM. It also requires a batch-invariant `--numerics` envelope (such as
 `rl-bitwise`): the flag covers those two operators only, and the launch is
 refused under any other envelope.
 
-The guarantee is over sampled proposals, so the role that verifies a chain
-(decode, or a fused engine) must enable `--enable-speculative-sampling`;
-without it the launch is refused there. A prefill worker never verifies a
-chain and refuses that option, but a disaggregated DFLASH launch can still
-propose candidate token ids on prefill, and decode installs them
-(`run_remote_prefill_landing`); only the ids cross the handoff, not their
-proposal distribution. That is why the flag is accepted on prefill, and on
-encode (a vision tower that never drafts): the ids prefill computes are part
-of the same contract.
+The guarantee is over locally sampled proposals, so the role that verifies a
+chain (decode, or a fused engine) enables `--enable-speculative-sampling`;
+without it the launch is refused there. A prefill worker refuses that option
+(it never verifies a chain), yet a disaggregated DFLASH launch may still
+propose candidate token ids on prefill, which decode installs
+(`run_remote_prefill_landing`). Prefill takes the greedy proposal branch, and
+the ids arrive without their proposal distribution: on this dense DFLASH path
+the probability sentinel makes the first sampled verification reject a remote
+proposal. Those ids are therefore outside this guarantee. That is why the flag
+is accepted on prefill and on encode (a vision tower that never runs the
+draft): neither serves the sampled path the guarantee covers.
 
 The draft's attention backend must resolve to the Triton leaf
 (`--drafter-attention-backend triton`): the `trtllm` draft backend has no
