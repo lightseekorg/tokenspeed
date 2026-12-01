@@ -1097,7 +1097,10 @@ mod tests {
 
         shared.close(StreamError::ClientClosed);
 
-        let ended = stream.recv().await.expect("the later close ends the stream");
+        let ended = stream
+            .recv()
+            .await
+            .expect("the later close ends the stream");
         let Err(reason) = ended else {
             panic!("the stream ended with output, not a close reason");
         };
