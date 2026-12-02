@@ -150,8 +150,11 @@ def test_dense_batch_sizes_reuse_compilation(kda):
 
 
 # K3.1 TP8 decode projections (N, K) past the 64-row tile: ragged 16-column
-# tails (6288), the narrow shared gate/up, and the 768-deep shared down.
-@pytest.mark.parametrize("n,k", [(6288, 7168), (3808, 7168), (1536, 7168), (7168, 768)])
+# tails (6288), the narrow shared gate/up, the 768-deep shared down and the
+# 1536-deep o_proj.
+@pytest.mark.parametrize(
+    "n,k", [(6288, 7168), (3808, 7168), (1536, 7168), (7168, 768), (7168, 1536)]
+)
 @pytest.mark.parametrize("m", [65, 96, 144, 288, 511])
 def test_dense_mid_m_rows_match_torch(m, n, k):
     assert use_gluon_wmma_dense_gfx1250(m, k, n)
@@ -166,13 +169,21 @@ def test_dense_mid_m_rows_match_torch(m, n, k):
 
 
 def test_dense_mid_m_tiles_and_band():
-    # 128-row tiles widen columns only while 150 programs remain.
-    assert _dense_mid_m_tiles(96, 7168, 6288)[:2] == (128, 32)
+    # Short K: 64 x 128 tiles while one wave of them keeps 100 programs.
+    assert _dense_mid_m_tiles(96, 1536, 7168)[:3] == (64, 128, 128)
+    assert _dense_mid_m_tiles(240, 768, 7168)[:3] == (64, 128, 128)
+    assert _dense_mid_m_tiles(288, 1536, 7168)[:3] == (128, 128, 128)
+    # Long K: the first of 128 x 64, 64 x 64, 64 x 128 and 64 x 32 that fills
+    # one wave with 130 programs.
+    assert _dense_mid_m_tiles(96, 7168, 6288)[:2] == (64, 64)
     assert _dense_mid_m_tiles(192, 7168, 6288)[:2] == (128, 64)
-    assert _dense_mid_m_tiles(384, 7168, 6288)[:2] == (128, 128)
+    assert _dense_mid_m_tiles(288, 7168, 6288)[:2] == (64, 128)
     assert _dense_mid_m_tiles(96, 7168, 3808)[:3] == (64, 32, 256)
     assert _dense_mid_m_tiles(192, 7168, 1536)[:3] == (64, 32, 256)
-    assert _dense_mid_m_tiles(256, 7168, 1536)[:2] == (128, 32)
+    assert _dense_mid_m_tiles(256, 7168, 1536)[:3] == (64, 32, 256)
+    # Past one wave of every candidate, 128-row tiles widen columns only
+    # while 150 programs remain.
+    assert _dense_mid_m_tiles(384, 7168, 6288)[:2] == (128, 128)
     # The large-M kernel owns 512 rows; wide vocab shards stay on rocBLAS.
     assert not use_gluon_wmma_dense_gfx1250(512, 7168, 6288)
     assert not use_gluon_wmma_dense_gfx1250(96, 7168, 20480)

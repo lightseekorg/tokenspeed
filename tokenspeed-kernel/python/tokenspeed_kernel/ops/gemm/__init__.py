@@ -3715,6 +3715,8 @@ _SKINNY_ADD3_CONFIGS = MappingProxyType(
 )
 _skinny_add3_warmed: set[tuple[int, int, int, int]] = set()
 _skinny_add3_warmed_lock = threading.Lock()
+# From 512 rows the CDNA5 large-M GEMM runs, which has no add3 epilogue.
+_GFX1250_WMMA_ADD3_MAX_M = 511
 
 
 @lru_cache(maxsize=8)
@@ -3822,8 +3824,8 @@ def kimi3_latent_projection_add3(
             skinny epilogue where supported, the fused row-CTA GEMV
             for other one-token execution, the fused MFMA epilogue for CDNA4
             decode batches (2 <= M <= 32), the fused WMMA epilogue for CDNA5
-            batches of 2 to 64 rows, and otherwise composes the
-            projection and add kernels. ``"cute_dsl"``, ``"rowcta_gemv"``, ``"skinny_add3"``,
+            batches of 2 to 511 rows, and otherwise composes the
+            registered projection and add kernels. ``"cute_dsl"``, ``"rowcta_gemv"``, ``"skinny_add3"``,
             ``"gluon_mfma_add3"``, ``"gluon_wmma_add3"``,
             ``"triton_wmma_add3"``, and ``"composed"`` force an implementation.
 
@@ -3956,7 +3958,7 @@ def kimi3_latent_projection_add3(
             solution = "gluon_mfma_add3"
         elif (
             Platform.get().is_cdna5
-            and 2 <= m <= 64
+            and 2 <= m <= _GFX1250_WMMA_ADD3_MAX_M
             and (k, n) == (KIMI3_LATENT_SIZE, KIMI3_HIDDEN_SIZE)
             and specialized
         ):
@@ -4024,13 +4026,14 @@ def kimi3_latent_projection_add3(
     if solution == "gluon_wmma_add3":
         if (
             not Platform.get().is_cdna5
-            or not 2 <= m <= 64
+            or not 2 <= m <= _GFX1250_WMMA_ADD3_MAX_M
             or (k, n) != (KIMI3_LATENT_SIZE, KIMI3_HIDDEN_SIZE)
             or not specialized
         ):
             raise ValueError(
-                "gluon_wmma_add3 projection-add3 requires 2-64 contiguous "
-                "CUDA BF16 rows with the K3 3584->7168 shape on CDNA5"
+                "gluon_wmma_add3 projection-add3 requires "
+                f"2-{_GFX1250_WMMA_ADD3_MAX_M} contiguous CUDA BF16 rows with "
+                "the K3 3584->7168 shape on CDNA5"
             )
         from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
             gluon_wmma_tdm_add3_gfx1250,

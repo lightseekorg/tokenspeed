@@ -42,8 +42,27 @@ _LARGEM_NUM_XCDS = 8
 _DENSE_M64_MIN_M = 17
 _DENSE_MAX_M = 64
 _DENSE_M64_MAX_N = 8192
-# Past the 64-row tile, 128-row tiles take the widest column block that still
-# leaves this many programs; fewer starve the 256 CUs of B bandwidth.
+# Mid-M (65-511 row) tiles as (block_m, block_n, block_k), in preference
+# order; the first whose grid fits one wave over the CUs with at least the
+# listed programs runs, on four warps and the deepest ring LDS allows. Through
+# _DENSE_MID_M_SHORT_K, 64 x 128 tiles keep each program's B stream long
+# enough to win from ~100 programs: 1.2-2x over 128-row tiles on the K3
+# 7168-wide projections at 96-240 rows. Deeper K re-reads B from L2 once per
+# row tile, so 128-row tiles come first and need more programs (qkvfab 192
+# rows 27.8 -> 21.3 us, MLA qkv_a 15.4 -> 11.1 us).
+_DENSE_MID_M_SHORT_K = 3584
+_DENSE_MID_M_SHORT_K_TILES = ((64, 128, 128), (128, 128, 128))
+_DENSE_MID_M_SHORT_K_MIN_PROGRAMS = 100
+_DENSE_MID_M_LONG_K_TILES = (
+    (128, 64, 128),
+    (64, 64, 128),
+    (64, 128, 128),
+    (64, 32, 256),
+)
+_DENSE_MID_M_LONG_K_MIN_PROGRAMS = 130
+# Other shapes: past the 64-row tile, 128-row tiles take the widest column
+# block that still leaves this many programs; fewer starve the 256 CUs of B
+# bandwidth.
 _DENSE_MID_M_MIN_PROGRAMS = 150
 # Through these many columns the 64-row tile keeps streaming B fastest.
 _DENSE_MID_M_NARROW_N = 2048
@@ -658,10 +677,22 @@ def _dense_mid_m_tiles(
 ) -> tuple[int, int, int, tuple[tuple[int, int], ...], int]:
     """Return ``(block_m, block_n, block_k, warp_bases, buffers)`` for 65-511 rows.
 
-    Narrow outputs, and 7168-deep outputs through 4096 columns up to 128 rows,
-    keep the 64-row tile. Other shapes take 128-row tiles, widening the
-    column block while the grid keeps ``_DENSE_MID_M_MIN_PROGRAMS`` programs.
+    The first ``_DENSE_MID_M_*_TILES`` candidate for this K whose grid fits
+    one wave with enough programs wins. Otherwise narrow outputs, and
+    7168-deep outputs through 4096 columns up to 128 rows, keep the 64-row
+    tile, and other shapes take 128-row tiles, widening the column block while
+    the grid keeps ``_DENSE_MID_M_MIN_PROGRAMS`` programs.
     """
+    if k <= _DENSE_MID_M_SHORT_K:
+        candidates = _DENSE_MID_M_SHORT_K_TILES
+        min_programs = _DENSE_MID_M_SHORT_K_MIN_PROGRAMS
+    else:
+        candidates = _DENSE_MID_M_LONG_K_TILES
+        min_programs = _DENSE_MID_M_LONG_K_MIN_PROGRAMS
+    for block_m, block_n, block_k in candidates:
+        programs = triton.cdiv(m, block_m) * triton.cdiv(n, block_n)
+        if k % block_k == 0 and min_programs <= programs <= _NUM_CUS:
+            return block_m, block_n, block_k, _WARP_BASES_4, _DENSE_BUFFERS
     if k % 256 == 0 and (
         (n <= _DENSE_MID_M_NARROW_N and m <= 192)
         or (k >= 4096 and n <= 4096 and m <= 128)
@@ -1145,15 +1176,18 @@ def gluon_wmma_tdm_add3_gfx1250(
     addend_a: torch.Tensor,
     addend_b: torch.Tensor,
 ) -> torch.Tensor:
-    """Run the Kimi-K3 CDNA5 projection-plus-add3 path on up to 64 rows.
+    """Run the Kimi-K3 CDNA5 projection-plus-add3 path on up to 511 rows.
 
-    Up to 16 rows run as one 16-row tile and 17 to 64 rows as one 64-row tile.
-    The sum keeps the M16 kernel's rounding: the projection is materialized in
-    BF16 before each BF16 addition.
+    Up to 16 rows run as one 16-row tile, 17 to 64 rows as one 64-row tile and
+    more on the dense mid-M tiles without a K split. The sum keeps the M16
+    kernel's rounding: the projection is materialized in BF16 before each BF16
+    addition.
     """
     m = A.shape[0] if A.ndim == 2 else 0
-    if not 1 <= m <= _DENSE_MAX_M:
-        raise ValueError(f"A must hold 1 to {_DENSE_MAX_M} rows, got {tuple(A.shape)}")
+    if not 1 <= m < _LARGEM_MIN_M:
+        raise ValueError(
+            f"A must hold 1 to {_LARGEM_MIN_M - 1} rows, got {tuple(A.shape)}"
+        )
     for name, tensor, shape in (
         ("A", A, (m, 3584)),
         ("B", B, (7168, 3584)),
@@ -1182,7 +1216,12 @@ def gluon_wmma_tdm_add3_gfx1250(
             )
 
     out = A.new_empty((m, 7168))
-    if _use_dense_m64_tile(m):
+    block_n, block_k, num_buffers = 32, 256, _DENSE_BUFFERS
+    if _use_dense_mid_m_tiles(m):
+        block_m, block_n, block_k, warp_bases, num_buffers = _dense_mid_m_tiles(
+            m, 3584, 7168
+        )
+    elif _use_dense_m64_tile(m):
         block_m, warp_bases = 64, _WARP_BASES_4
     else:
         block_m, warp_bases = 16, _WARP_BASES_2
@@ -1191,11 +1230,11 @@ def gluon_wmma_tdm_add3_gfx1250(
         B,
         out,
         block_m=block_m,
-        block_n=32,
-        block_k=256,
+        block_n=block_n,
+        block_k=block_k,
         warp_bases=warp_bases,
         split_k=1,
-        num_buffers=_DENSE_BUFFERS,
+        num_buffers=num_buffers,
         addends=(addend_a, addend_b),
     )
     return out
