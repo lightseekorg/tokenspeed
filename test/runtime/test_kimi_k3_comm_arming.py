@@ -773,7 +773,7 @@ def test_staged_projection_window(monkeypatch, rows, eligible):
     assert comm.acquire_projection_output(like, projection) is None
 
 
-def test_staged_projection_reduce_returns_a_copy(monkeypatch):
+def test_staged_projection_reduce_copies_only_the_residual(monkeypatch):
     module, comm = _staged_projection_comm(monkeypatch, ("tp", 8192))
     partial = torch.arange(12, dtype=torch.bfloat16).view(3, 4)
     reduce = Mock(side_effect=lambda view, group_name: view.mul_(2))
@@ -785,11 +785,16 @@ def test_staged_projection_reduce_returns_a_copy(monkeypatch):
     reduce.assert_called_once_with(partial, "tp")
     plain.assert_not_called()
     assert residual is prefix
-    # AttnRes keeps the sum after the MoE tail restages the buffer.
-    assert delta.data_ptr() != partial.data_ptr()
+    # AttnRes adds the delta in place before the shared experts write the buffer.
+    assert delta is partial
     assert torch.equal(delta, torch.arange(12, dtype=torch.bfloat16).view(3, 4) * 2)
+    # A block-write layer's residual is the sum itself and outlives the shared partial.
+    residual, delta = comm.reduce_for_attnres(partial, None, producer_direct=True)
+    assert delta is None
+    assert residual.data_ptr() != partial.data_ptr()
+    assert torch.equal(residual, torch.arange(12, dtype=torch.bfloat16).view(3, 4) * 4)
     comm.reduce_for_attnres(partial, None, producer_direct=False)
-    assert reduce.call_count == 1
+    assert reduce.call_count == 2
     plain.assert_called_once_with(partial, (0, 1))
 
 
