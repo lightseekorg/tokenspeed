@@ -209,6 +209,8 @@ def test_dense_mid_m_tiles_and_band():
     assert _dense_mid_m_tiles(96, 7168, 3808)[:3] == (64, 32, 256)
     assert _dense_mid_m_tiles(192, 7168, 1536)[:3] == (64, 32, 256)
     assert _dense_mid_m_tiles(256, 7168, 1536)[:3] == (64, 32, 256)
+    # Narrow outputs keep the 64-row tile through 192 rows.
+    assert _dense_mid_m_tiles(192, 1536, 2304)[:3] == (64, 32, 256)
     # Past one wave of every candidate, 128-row tiles widen columns only
     # while 150 programs remain.
     assert _dense_mid_m_tiles(384, 7168, 6288)[:2] == (128, 128)
