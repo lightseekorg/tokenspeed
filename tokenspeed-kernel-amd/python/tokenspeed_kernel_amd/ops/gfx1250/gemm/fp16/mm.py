@@ -74,8 +74,9 @@ _DENSE_MID_M_LONG_K_MIN_PROGRAMS = 130
 # block that still leaves this many programs; fewer starve the 256 CUs of B
 # bandwidth.
 _DENSE_MID_M_MIN_PROGRAMS = 150
-# Through these many columns the 64-row tile keeps streaming B fastest.
-_DENSE_MID_M_NARROW_N = 2048
+# Through these many columns the 64-row tile keeps streaming B fastest
+# (1536-deep 2304 columns at 72-192 rows: 3.9-4.7 us, 128-row tiles 4.9-5.6).
+_DENSE_MID_M_NARROW_N = 2304
 # This package runs on gfx1250, and that part has 256 CUs.
 _NUM_CUS = 256
 _REDUCE_BLOCK_N = 512
