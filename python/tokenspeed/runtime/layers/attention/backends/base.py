@@ -552,6 +552,11 @@ class AttentionBackend(CachePoolBinding, ABC):
     # degrades to plain sliding-window attention: no error, only a quality
     # loss, so a drafter refuses the pairing up front.
     supports_layer_window_sink: bool = False
+    # This leaf reads --enable-draft-forward-batch-invariant and then decodes
+    # a draft's rows independently of the batch. Left False, the flag is
+    # never read: the launch would look right while the draft's decode
+    # attention stays batch-dependent, so a drafter refuses the pairing.
+    supports_draft_forward_batch_invariance: bool = False
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig) -> None:
         self.device = config.device
