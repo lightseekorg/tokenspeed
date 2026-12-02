@@ -467,6 +467,78 @@ the current callers.
 Plans for different operators or phases still require cross-phase numerical
 acceptance; an individual capability declaration does not establish that.
 
+### Draft forward batch invariance (`--enable-draft-forward-batch-invariant`)
+
+Under `--enable-speculative-sampling` a DFLASH draft's tokens enter the served
+trajectory, so the draft's rows must not move with the batch. Two of its
+operators do, and the flag replaces them. It is off by default, also under
+`rl-bitwise`; with it off the draft keeps the adaptive attention leaf and the
+library GEMM. It also requires a batch-invariant `--numerics` envelope (such as
+`rl-bitwise`): the flag covers those two operators only, and the launch is
+refused under any other envelope.
+
+The guarantee is over locally sampled proposals, so the role that verifies a
+chain (decode, or a fused engine) enables `--enable-speculative-sampling`;
+without it the launch is refused there. A prefill worker refuses that option
+(it never verifies a chain), yet a disaggregated DFLASH launch may still
+propose candidate token ids on prefill, which decode installs
+(`run_remote_prefill_landing`). Prefill takes the greedy proposal branch, and
+the ids arrive without their proposal distribution: on this dense DFLASH path
+the probability sentinel makes the first sampled verification reject a remote
+proposal. Those ids are therefore outside this guarantee. That is why the flag
+is accepted on prefill and on encode (a vision tower that never runs the
+draft): neither serves the sampled path the guarantee covers.
+
+The draft's attention backend must resolve to the Triton leaf
+(`--drafter-attention-backend triton`): the `trtllm` draft backend has no
+batch-invariant decode, and any other solution the invariant leaf cannot serve
+is refused when the backend is built.
+
+Mixed prefill/decode batching (`--enable-mixed-batch`) is refused with the
+flag: a round that carries a prefill row writes the same decode row's context
+K|V through the per-layer writer instead of the fused one, and the two store
+different K bits (the fused scatter keeps normalized K in FP32 through RoPE,
+and a per-layer GEMM adds a projection bias the stacked write omits). One
+writer per row is the flag's contract; the deployment keeps mixed batches off
+until the writers are bitwise equivalent.
+
+Both K|V projections plan through `plan_dense_gemm(batch_invariant=True)` with
+the draft's BF16 weights, and the host registers no dense BF16 MM leaf that
+declares `batch_invariant` (the in-tree one targets gfx950 and returns FP32).
+The configuration therefore needs an out-of-tree kernel plugin that supplies a
+batch-invariant BF16 MM for both projection shapes; without one planning fails
+when the draft is built, so the launch stops instead of falling back to the
+library GEMM.
+
+**Supported and verified: a DFLASH GQA draft whose layers all use a sliding
+window, with unquantized weights** (32 query and 8 KV heads, head dim 128,
+window 1024 with a 16-token sink, verify width 8, on H200). Anything else stops
+the launch when the draft model is built: another speculative algorithm, a
+DFlash2 or DSpark draft, an MLA draft, a draft with a full-attention layer, a
+quantized draft. None of these is verified, and the MLA draft's stacked K|V
+write still multiplies with an unplanned `torch.mm`.
+
+* **Attention.** `mha_decode_with_kvcache` takes a required `batch_invariant`
+  argument, which the draft's `MHAAttnBackend` sets from the flag (the target's
+  backend does not). It selects the `triton_invariant_mha_decode_with_kvcache`
+  leaf, which folds each row's keys in index order in one program, in place of
+  the adaptive leaf whose key-split count follows the batch and SM count;
+  selection fails rather than falling back, and no split schedule is passed.
+  The leaf has no split dimension, so it costs time where the batch leaves the
+  device underfilled: a windowed block draft takes 1.75x the adaptive leaf's
+  time at batch 1 and matches it from batch 8, and an unwindowed row over 4K to
+  128K keys takes 5x to 12x at batch 1 (`_triton/invariant_decode.py` lists the
+  measurements). It takes no logit cap and no q/k/v scales.
+* **Context K|V write.** The write multiplies the round's context rows, a count
+  the accepted lengths and the co-batch decide, by the draft's `qkv_proj`.
+  `DFlashAttention` plans the per-layer slice and `DFlash` plans the stacked
+  write through `plan_dense_gemm(batch_invariant=True)` at construction. The
+  stacked plan is made outside the fused-write `try`, which degrades to the
+  per-layer write on any error: an unmet flag stops the launch.
+
+The flag changes these two operators only. The draft's other operators get
+their batch invariance from the numerics envelope.
+
 A planned attention leaf that can be recorded into a CUDA graph also declares
 the `cuda_graph` feature. `MLAAttnBackend` and `DSABackend` derive their graph
 support from the leaves they planned (`CudaGraphSupport.from_plans`), so a

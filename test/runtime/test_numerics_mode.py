@@ -1089,3 +1089,94 @@ class TestModelNumericsPolicy:
                 vocab_size=65536,
                 hf_config=config,
             )
+
+
+class TestDraftForwardBatchInvariantFlag:
+    """``--enable-draft-forward-batch-invariant`` is an opt-in for DFLASH."""
+
+    def test_off_by_default_also_under_the_bitwise_envelope(self):
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        off = parser.parse_args(["--model", "x"])
+        on = parser.parse_args(
+            ["--model", "x", "--enable-draft-forward-batch-invariant"]
+        )
+        assert not off.enable_draft_forward_batch_invariant
+        assert on.enable_draft_forward_batch_invariant
+        # The envelope does not turn it on: the flag is the opt-in.
+        envelope = ServerArgs(model="x", numerics="rl-bitwise")
+        assert not envelope.enable_draft_forward_batch_invariant
+
+    def test_a_speculative_algorithm_other_than_dflash_is_refused(self):
+        with pytest.raises(
+            ValueError, match="applies to --speculative-algorithm DFLASH"
+        ):
+            ServerArgs(model="x", enable_draft_forward_batch_invariant=True)
+
+    def test_a_non_batch_invariant_envelope_is_refused(self):
+        """The flag covers two operators only; the rest need the envelope."""
+        with pytest.raises(
+            ValueError, match="needs a batch-invariant --numerics envelope"
+        ):
+            ServerArgs(
+                model="x",
+                numerics="auto",
+                speculative_algorithm="DFLASH",
+                enable_draft_forward_batch_invariant=True,
+                enable_speculative_sampling=True,
+            )
+
+    def test_sampled_proposals_are_required_on_a_drafting_role(self):
+        base = dict(
+            model="x",
+            numerics="rl-bitwise",
+            speculative_algorithm="DFLASH",
+            enable_draft_forward_batch_invariant=True,
+        )
+        with pytest.raises(ValueError, match="covers sampled draft"):
+            ServerArgs(**base, disaggregation_mode="decode")
+        ServerArgs(
+            **base, disaggregation_mode="decode", enable_speculative_sampling=True
+        )
+        # Prefill proposes candidate ids but never verifies a chain, and encode
+        # never runs the draft, so a shared preset may carry the flag for both.
+        ServerArgs(**base, disaggregation_mode="prefill")
+        ServerArgs(**base, disaggregation_mode="encode")
+
+    def test_mixed_batching_is_refused(self):
+        """A prefill row beside a decode row switches the draft's K|V writer."""
+        with pytest.raises(ValueError, match="needs one draft K"):
+            ServerArgs(
+                model="x",
+                numerics="rl-bitwise",
+                speculative_algorithm="DFLASH",
+                enable_draft_forward_batch_invariant=True,
+                enable_speculative_sampling=True,
+                enable_mixed_batch=True,
+            )
+
+    def test_the_bitwise_envelope_is_accepted(self):
+        args = ServerArgs(
+            model="x",
+            numerics="rl-bitwise",
+            speculative_algorithm="DFLASH",
+            enable_draft_forward_batch_invariant=True,
+            enable_speculative_sampling=True,
+        )
+        assert args.enable_draft_forward_batch_invariant
+
+    def test_the_flag_reaches_the_runtime_dict(self):
+        from tokenspeed.runtime.utils.env import (
+            global_server_args_dict,
+            global_server_args_dict_update,
+        )
+
+        key = "enable_draft_forward_batch_invariant"
+        previous = global_server_args_dict[key]
+        try:
+            global_server_args_dict_update(ServerArgs(model="x"))
+            assert global_server_args_dict[key] is False
+        finally:
+            global_server_args_dict[key] = previous
