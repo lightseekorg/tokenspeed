@@ -1531,7 +1531,7 @@ class HostCacheExecutor:
     def _start_writing(
         self,
         op_ids: Sequence[int],
-        transfers: Sequence[tuple[int, int, int]],
+        transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
         *,
         lane: HostTransferLane,
         prerequisite_stream,
@@ -1569,7 +1569,7 @@ class HostCacheExecutor:
     def _start_loading(
         self,
         op_ids: Sequence[int],
-        transfers: Sequence[tuple[int, int, int]],
+        transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
         *,
         prerequisite_stream,
         observations: ObservationBatch = ObservationBatch(),

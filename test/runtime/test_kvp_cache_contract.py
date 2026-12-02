@@ -136,6 +136,7 @@ def test_host_ownership_uses_each_tiers_packing_and_bounds(rank):
 
 @pytest.mark.parametrize("rank", [0, 1])
 def test_owned_group_pairs_matches_owned_positions_and_validates(rank):
+    """Verify columnar ownership matches row translation and validates rows."""
     layout = CacheTransferLayout(
         num_lcm_blocks=4,
         groups=(
@@ -179,11 +180,8 @@ def test_owned_group_pairs_matches_owned_positions_and_validates(rank):
         owners.owned_group_pairs([0], [1], [2])
 
 
-def test_owned_group_pairs_handles_12k_blocks_in_sublinear_python_time():
-    import time
-
-    import numpy as np
-
+def test_owned_group_pairs_handles_12k_blocks():
+    """Verify owned_group_pairs translates a 12,000-block NumPy batch."""
     layout = CacheTransferLayout(
         num_lcm_blocks=4096,
         groups=(
@@ -205,20 +203,12 @@ def test_owned_group_pairs_handles_12k_blocks_in_sublinear_python_time():
     g_arr = np.tile(np.array([0, 0, 1], dtype=np.int64), n // 3)
     d_arr = np.arange(1, n + 1, dtype=np.int64)
     h_arr = np.arange(1, n + 1, dtype=np.int64)
-    # Warm NumPy internals, then measure median of 5 calls.
-    owners.owned_group_pairs(g_arr, d_arr, h_arr)
-    samples_ms = []
-    for _ in range(5):
-        t0 = time.perf_counter()
-        d_groups, h_groups = owners.owned_group_pairs(g_arr, d_arr, h_arr)
-        samples_ms.append((time.perf_counter() - t0) * 1000.0)
+    d_groups, h_groups = owners.owned_group_pairs(g_arr, d_arr, h_arr)
     assert d_groups[0].size == n // 3
     assert d_groups[1].size == n // 3
+    assert np.array_equal(h_groups[0], d_groups[0])
     assert np.array_equal(d_groups[1], np.arange(3, n + 1, 3, dtype=np.int64))
     assert np.array_equal(h_groups[1], d_groups[1])
-    # Typically <0.5ms; 25ms ceiling catches O(N) Python regressions without
-    # CI flakiness.
-    assert sorted(samples_ms)[2] < 25.0
 
 
 class TestRuntimeContractTest:

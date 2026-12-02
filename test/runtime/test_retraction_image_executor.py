@@ -1308,6 +1308,7 @@ def _round_trip_two_ranks(io_backend, executors):
 
 
 def test_multi_op_l2_writeback_and_loadback_hoist_batch_vectors_and_preserve_rows():
+    """Verify multi-op L2 batches read vectors once and preserve owned rows."""
     layout = _layout(8, [("full", 4), ("state", 1)])
     executor, _, lanes = _build(layout=layout, shard_counts=[2, 1], rank=0)
 
