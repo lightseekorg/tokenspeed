@@ -880,7 +880,7 @@ class K3MoeTailComm:
         )[:, start : start + width]
 
     def acquire_shared_output(self, num_tokens: int) -> torch.Tensor | None:
-        """Return the staging view the shared experts write a wide partial into.
+        """Return the staging view the shared experts write their partial into.
 
         Returns None at or below ``_MULTIMEM_AR_MIN_TOKENS`` rows and for
         one-rank groups. ``up_proj_inject_ar`` reduces the partial in place in

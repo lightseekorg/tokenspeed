@@ -18,10 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Distributed K3 TP4/TP8/TP16 stage-2 dispatch, stream-ordering and Multimem
-buffer-lifetime checks.
+"""Distributed K3 stage-2 dispatch, stream-order and Multimem buffer checks.
 
-The LL/BT/HT contracts are covered by the allreduce_fusion kernel tests.
+These run at TP4, TP8 and TP16 and check buffer lifetimes. The LL/BT/HT contracts are covered by the allreduce_fusion kernel tests.
 Run this file under torchrun with 4, 8, or 16 ranks.
 """
 
@@ -213,7 +212,7 @@ def test_stage2_matches_reference_in_eager_and_graph(m):
 
 
 def _build_attn_comm():
-    """The attention reduce, whose o-projection stages in the MoE tail's buffer."""
+    """The attention reduce, staging its o-projection in the tail's buffer."""
     from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm, K3MoeTailComm
 
     world = _world_size()
@@ -231,7 +230,7 @@ def _build_attn_comm():
 def _build_layer(
     rank: int, device: torch.device, tail
 ) -> tuple[SimpleNamespace, tuple[torch.Tensor, ...], SimpleNamespace]:
-    """Stub o-projection, AttnRes weights and MoE experts around the real tail."""
+    """Stub o-projection, AttnRes weights and experts around the real tail."""
     from tokenspeed.runtime.layers.dense import UnquantizedLinearMethod
     from tokenspeed.runtime.utils.cuda_stream import StreamFork
 
