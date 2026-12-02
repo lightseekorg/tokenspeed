@@ -3907,6 +3907,10 @@ class FlashAttentionDecodeSm100Bias:
             # TODO: Prefetch O for L2 reduction {$nv-internal-release}
             sO_final_nbar.arrive_and_wait()
             cute.copy(tma_atom_o, sO_tma, gO_tma)
+            # The store reads sO asynchronously and this warp returns next: wait for
+            # the reads so the CTA cannot exit while the store still needs its smem.
+            cute.arch.cp_async_bulk_commit_group()
+            cute.arch.cp_async_bulk_wait_group(0, read=True)
 
         ##############################
         # MMA KQ (BMM1) Dispatch
