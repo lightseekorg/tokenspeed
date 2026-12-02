@@ -491,6 +491,12 @@ class DeviceHandle:
     # Per-round work
     # ------------------------------------------------------------------
 
+    def record_embedding_read_fence(self):
+        """Fence the execution stream that scatters external embedding rows."""
+        event = self._executor.device_module.Event()
+        event.record(self._executor.execution_stream)
+        return event
+
     def retire_replay(self, retirement_id: int, slots: Sequence[int]) -> None:
         """Materialize old slots after settling drafting, ahead of their reuse."""
         event = None

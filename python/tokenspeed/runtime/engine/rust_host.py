@@ -669,6 +669,8 @@ class HostConfig:
     engine_role: str
     eplb: EplbSettings | None
     epd_receive_enabled: bool
+    epd_admission_max_waiting: int | None
+    epd_admission_timeout_s: float
     reasoning: ReasoningGrammar | None
     grammar: GrammarSettings | None
     eager_grammar: bool
@@ -969,6 +971,10 @@ class HostDataPlane:
             )
             # Every handshaked image this forward scatters was received at
             # admission; one that was not is a bug, not a cue to encode.
+            if self._epd is not None and planned.multimodal_context is not None:
+                planned.multimodal_context.on_embedding_replaced = (
+                    self._epd.propagate_rebuild
+                )
             assert_embeddings_received(self._epd, planned.multimodal_context)
         # Each op once, validated before any owner runs one: the Host copies
         # go to the device; the host's L3 executor took the storage
@@ -1101,6 +1107,10 @@ class HostDataPlane:
         if retirement_id is not None:
             self._device.retire_replay(retirement_id, retirement_slots)
         for rid, request in requests:
+            if self._epd is not None and request.multimodal_inputs is not None:
+                self._epd.retire(
+                    request.admission_id, self._device.record_embedding_read_fence
+                )
             if request.grammar is not None:
                 request.grammar.release()
             features = request.multimodal_inputs
@@ -1226,6 +1236,13 @@ class HostDataPlane:
             )
         return request.multimodal_inputs.mm_items
 
+    def epd_reserve(self, admission: int, rows: list[int]) -> bool:
+        """Reserve the full reconstructed rows before any rank advertises an address."""
+        return self._epd.reserve(admission, rows)
+
+    def epd_rollback(self, admission: int) -> None:
+        self._epd.rollback(admission)
+
     def epd_publish(
         self,
         landed: list[tuple[str, list[tuple[int, int | None, int, int, int]]]],
@@ -1239,7 +1256,8 @@ class HostDataPlane:
         receiving rank of the attention-TP group."""
         self._device.settle()
         self._epd.publish(
-            [(self._epd_items(rid, "publish"), items) for rid, items in landed]
+            [(self._epd_items(rid, "publish"), items) for rid, items in landed],
+            admissions=[self._admission_id(rid) for rid, _ in landed],
         )
 
     def epd_rebuild(self, requests: list[tuple[str, list[int]]]) -> None:
@@ -1863,6 +1881,10 @@ class HostBootstrap:
                     get_trace_provider(server_args.trace_provider)
                     if server_args.trace_provider is not None
                     else None
+                ),
+                epd_admission_max_waiting=server_args.epd_admission_max_waiting,
+                epd_admission_timeout_s=float(
+                    envs.TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT.get()
                 ),
                 epd_receive_enabled=(
                     (

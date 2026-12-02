@@ -214,6 +214,7 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
             log_spec_accept_lengths: false,
         },
         kv_events: false,
+        epd_admission: None,
         epd_receive_enabled: false,
         eager_grammar: false,
         prefill_delay: None,
