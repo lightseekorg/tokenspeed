@@ -47,6 +47,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 
 import torch
+from tokenspeed_kernel.compile_monitor import is_serving
 
 # The package defines SLOT_ORDERS before importing its leaves.
 from tokenspeed_kernel.ops.attention.dsa import SLOT_ORDERS
@@ -193,11 +194,14 @@ def gvr_decode_topk(
     """Exact per-row top-k of decode indexer logits with the self-sampling GVR.
 
     Each row's selected values are exact; among keys tied at the threshold any
-    may be selected. The row count fixes GVR's launch plan, so under kernel
+    may be selected. The row count fixes GVR's decode plan, so under kernel
     warmup the call first runs every smaller multiple of ``q_len_per_req`` rows
     of ``logits`` that is not compiled yet: a warmup decode at the largest batch
-    compiles every batch. Without one (roles whose warmup runs no decode), a
-    batch compiles on its first eager decode.
+    compiles every batch. Otherwise a batch compiles on its first decode before
+    serving, as the CUDA graph batches do. Serving never compiles: a batch
+    without a decode plan then, such as an eager batch above the largest CUDA
+    graph, selects through GVR's prefill plans, compiled along with the first
+    decode plan (``_gvr_decode_topk_via_prefill``).
 
     Args:
         logits: FP32 or BF16 ``[requests * q_len_per_req, columns]`` scores with
@@ -210,7 +214,7 @@ def gvr_decode_topk(
         q_len_per_req: Query rows per request.
         max_seq_len: Upper bound of every row's candidate count, fixed for the
             server (the block-table capacity); it picks the launch plan.
-        out: int32 ``[rows, topk]`` output with unit column stride.
+        out: Contiguous, 16-byte aligned int32 ``[rows, topk]`` output.
 
     Returns:
         ``out``: each row's selected columns in no particular order; a row of at
@@ -219,6 +223,23 @@ def gvr_decode_topk(
     workspace = _gvr_workspace(logits.device)
     # GVR's 16-bit kernels take no PDL.
     pdl = logits.dtype == torch.float32 and pdl_enabled()
+    if not _gvr_host.varlen_ready(
+        logits, out, q_len_per_req, max_seq_len=max_seq_len, pdl=pdl
+    ):
+        if is_serving():
+            return _gvr_decode_topk_via_prefill(
+                logits,
+                seq_lens,
+                q_len_per_req=q_len_per_req,
+                max_seq_len=max_seq_len,
+                out=out,
+            )
+        if not torch.cuda.is_current_stream_capturing():
+            # The plans of serving's batches without a decode plan
+            # (_gvr_decode_topk_via_prefill); once per top-k width and dtype.
+            _gvr_host.warmup_prefill(
+                out.shape[1], _GVR_PREFILL_WARMUP_COLUMNS, dtype=logits.dtype
+            )
     if is_warming_up():
         for rows in range(q_len_per_req, logits.shape[0], q_len_per_req):
             if not _gvr_host.varlen_ready(
@@ -251,8 +272,40 @@ def gvr_decode_topk(
     return out
 
 
+def _gvr_decode_topk_via_prefill(
+    logits: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    q_len_per_req: int,
+    max_seq_len: int,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """``gvr_decode_topk`` of a serving batch without a decode plan.
+
+    Serving never compiles a kernel per batch shape
+    (``tokenspeed_kernel.compile_monitor``; ``ops/gemm`` routes its eager rows
+    alike), and GVR's decode plans follow the row count. Its prefill plans
+    follow only the row count's tier and a power-of-two bucket of
+    ``max_seq_len``, all compiled before serving. Each row selects among its
+    causal window ``[0, n)``: the same exact selection.
+    """
+    offsets = torch.arange(
+        1 - q_len_per_req, 1, device=seq_lens.device, dtype=torch.int32
+    )
+    row_ends = (seq_lens.unsqueeze(1) + offsets).reshape(-1).clamp_min(0)
+    return gvr_prefill_topk(
+        logits,
+        torch.zeros_like(row_ends),
+        row_ends,
+        max_row_keys=max_seq_len,
+        out=out,
+    )
+
+
 # A width past every plan GVR's prefill picks by row length: its power-of-two
 # buckets stop at 32K, and BF16 rows strided past 64K take a 32-bit staging plan.
+# Decode warms the prefill plans with the same width, so a role that also
+# prefills compiles them once.
 _GVR_PREFILL_WARMUP_COLUMNS = 1 << 20
 
 

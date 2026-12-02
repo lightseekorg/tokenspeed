@@ -25,14 +25,16 @@ may pick any of the tied keys): a decode row's causal window, a prefill row's
 ``[start, end)`` range, whose offsets are relative to its start. A row of at
 most K candidates takes them in order and then ``-1``. Columns outside the
 candidates hold +inf, so a read outside them would be selected. A warmup call
-compiles every later decode batch and every prefill plan, and decode CUDA graph
-replay follows new lengths and scores.
+compiles every later decode batch and every prefill plan, a serving decode batch
+without a decode plan selects through the prefill plans without compiling, and
+decode CUDA graph replay follows new lengths and scores.
 """
 
 from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel import compile_monitor
 from utils import assert_no_cute_compile, is_nvidia
 
 if not is_nvidia():
@@ -119,6 +121,25 @@ def test_decode_warmup_compiles_every_smaller_batch(dtype) -> None:
             )
             out = _decode_select(logits, seq_lens, q_len_per_req, 2048)
             _check(logits, row_lengths, out)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_serving_decode_without_a_plan_selects_through_prefill_plans(
+    dtype, monkeypatch
+) -> None:
+    q_len_per_req = 3
+    logits, seq_lens, _ = _decode_case([5000] * 2, q_len_per_req, dtype, seed=21)
+    # The first decode before serving compiles its batch and the prefill plans.
+    _decode_select(logits, seq_lens, q_len_per_req, 2048)
+    # mark_serving() closes the process-wide compile switch; reopen it afterwards.
+    monkeypatch.setattr(compile_monitor, "_serving", False)
+    compile_monitor.mark_serving()
+    # Five requests: a row count no decode plan was compiled for.
+    lengths = [1, 2049, 70_000, WIDTH, 3000]
+    logits, seq_lens, row_lengths = _decode_case(lengths, q_len_per_req, dtype, seed=22)
+    with assert_no_cute_compile():
+        out = _decode_select(logits, seq_lens, q_len_per_req, 2048)
+    _check(logits, row_lengths, out)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

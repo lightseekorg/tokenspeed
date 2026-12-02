@@ -249,8 +249,12 @@ warmup compiles every plan the server can later pick:
   runs). A warmup decode forward at the largest batch therefore first runs
   every smaller multiple of `q_len_per_req` rows. Roles whose warmup runs no
   decode (an aggregated server without a drafter) compile each batch size on
-  its first eager decode: CUDA graph capture's eager runs cover the capture
-  sizes, and a mixed or larger batch outside them stalls once.
+  its first decode before serving, which CUDA graph capture's eager runs make
+  for the capture sizes. Serving never compiles: a batch without a decode plan
+  then (an eager batch above the largest CUDA graph, or a mixed batch) selects
+  each row's causal window through the prefill plans below, which the first
+  decode plan's compile also compiles; that costs a few microseconds per layer
+  over a decode plan.
 - A prefill plan is fixed by the row count's tier (up to one wave of CTAs,
   148 on Blackwell, up to two waves, more), K and a power-of-two bucket of the
   longest row, which
