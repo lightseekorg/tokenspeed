@@ -173,6 +173,10 @@ The check uses the scheduler's existing request lookup; it does not reclaim
 an id ahead of its in-flight work. Once both owners have released an id, this
 admission guard allows it again.
 
+With a zero generation budget, the engine still prefills the prompt and can
+score it, then returns an empty completion. KV readiness is recorded when
+prefill completes, with zero output tokens.
+
 The native frontend's `abort(rid)` and `cancel(rid)` send the ordinary wire
 abort. After a successful send, the frontend detaches the original local
 stream if it is still attached and releases its in-flight count. After any
