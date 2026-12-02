@@ -139,7 +139,7 @@ def _unpack_row(
         page = tl.where(raw > 0, page, 0)
         vals = tl.where(in_table, page, 0)
         tl.store(
-            dst_ptr + b * dst_stride_b + col,
+            dst_ptr + b.to(tl.int64) * dst_stride_b + col,
             vals.to(tl.int32),
             mask=col < stack_max_num_pages,
         )
@@ -234,7 +234,7 @@ def _unpack_packed_groups_kernel(
         if g == i:
             _unpack_row(
                 packed_ptr + offsets[i],
-                dst_ptr + i * dst_stride_g,
+                dst_ptr + g.to(tl.int64) * dst_stride_g,
                 b,
                 b < actual_bs,
                 blocks[i],
@@ -242,6 +242,198 @@ def _unpack_packed_groups_kernel(
                 RATIOS[i],
                 ATOM_PAGES[i],
                 MAX_NUM_PAGES[i],
+                dst_stride_b,
+                stack_max_num_pages,
+                BLOCK_COLS,
+            )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "actual_bs",
+        *(f"offset{i}" for i in range(_PACKED_MAX_GROUPS)),
+        *(f"blocks{i}" for i in range(_PACKED_MAX_GROUPS)),
+    ],
+    do_not_specialize_on_alignment=["packed_ptr"],
+)
+def _unpack_packed_groups_ascend_kernel(
+    packed_ptr,
+    dst_ptr,
+    offset0,
+    offset1,
+    offset2,
+    offset3,
+    offset4,
+    offset5,
+    offset6,
+    offset7,
+    blocks0,
+    blocks1,
+    blocks2,
+    blocks3,
+    blocks4,
+    blocks5,
+    blocks6,
+    blocks7,
+    dst_stride_g,
+    dst_stride_b,
+    stack_max_num_pages,
+    actual_bs,
+    RATIO_0: tl.constexpr,
+    RATIO_1: tl.constexpr,
+    RATIO_2: tl.constexpr,
+    RATIO_3: tl.constexpr,
+    RATIO_4: tl.constexpr,
+    RATIO_5: tl.constexpr,
+    RATIO_6: tl.constexpr,
+    RATIO_7: tl.constexpr,
+    ATOM_0: tl.constexpr,
+    ATOM_1: tl.constexpr,
+    ATOM_2: tl.constexpr,
+    ATOM_3: tl.constexpr,
+    ATOM_4: tl.constexpr,
+    ATOM_5: tl.constexpr,
+    ATOM_6: tl.constexpr,
+    ATOM_7: tl.constexpr,
+    MAX_PAGES_0: tl.constexpr,
+    MAX_PAGES_1: tl.constexpr,
+    MAX_PAGES_2: tl.constexpr,
+    MAX_PAGES_3: tl.constexpr,
+    MAX_PAGES_4: tl.constexpr,
+    MAX_PAGES_5: tl.constexpr,
+    MAX_PAGES_6: tl.constexpr,
+    MAX_PAGES_7: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+):
+    """Packed row expansion for Ascend, whose Triton cannot index constexpr tuples."""
+    b = tl.program_id(0).to(tl.int64)
+    g = tl.program_id(1).to(tl.int64)
+    dst = dst_ptr + g * dst_stride_g
+    live = b < actual_bs
+    if g == 0:
+        _unpack_row(
+            packed_ptr + offset0.to(tl.int64),
+            dst,
+            b,
+            live,
+            blocks0,
+            blocks0,
+            RATIO_0,
+            ATOM_0,
+            MAX_PAGES_0,
+            dst_stride_b,
+            stack_max_num_pages,
+            BLOCK_COLS,
+        )
+    if NUM_GROUPS > 1:
+        if g == 1:
+            _unpack_row(
+                packed_ptr + offset1.to(tl.int64),
+                dst,
+                b,
+                live,
+                blocks1,
+                blocks1,
+                RATIO_1,
+                ATOM_1,
+                MAX_PAGES_1,
+                dst_stride_b,
+                stack_max_num_pages,
+                BLOCK_COLS,
+            )
+    if NUM_GROUPS > 2:
+        if g == 2:
+            _unpack_row(
+                packed_ptr + offset2.to(tl.int64),
+                dst,
+                b,
+                live,
+                blocks2,
+                blocks2,
+                RATIO_2,
+                ATOM_2,
+                MAX_PAGES_2,
+                dst_stride_b,
+                stack_max_num_pages,
+                BLOCK_COLS,
+            )
+    if NUM_GROUPS > 3:
+        if g == 3:
+            _unpack_row(
+                packed_ptr + offset3.to(tl.int64),
+                dst,
+                b,
+                live,
+                blocks3,
+                blocks3,
+                RATIO_3,
+                ATOM_3,
+                MAX_PAGES_3,
+                dst_stride_b,
+                stack_max_num_pages,
+                BLOCK_COLS,
+            )
+    if NUM_GROUPS > 4:
+        if g == 4:
+            _unpack_row(
+                packed_ptr + offset4.to(tl.int64),
+                dst,
+                b,
+                live,
+                blocks4,
+                blocks4,
+                RATIO_4,
+                ATOM_4,
+                MAX_PAGES_4,
+                dst_stride_b,
+                stack_max_num_pages,
+                BLOCK_COLS,
+            )
+    if NUM_GROUPS > 5:
+        if g == 5:
+            _unpack_row(
+                packed_ptr + offset5.to(tl.int64),
+                dst,
+                b,
+                live,
+                blocks5,
+                blocks5,
+                RATIO_5,
+                ATOM_5,
+                MAX_PAGES_5,
+                dst_stride_b,
+                stack_max_num_pages,
+                BLOCK_COLS,
+            )
+    if NUM_GROUPS > 6:
+        if g == 6:
+            _unpack_row(
+                packed_ptr + offset6.to(tl.int64),
+                dst,
+                b,
+                live,
+                blocks6,
+                blocks6,
+                RATIO_6,
+                ATOM_6,
+                MAX_PAGES_6,
+                dst_stride_b,
+                stack_max_num_pages,
+                BLOCK_COLS,
+            )
+    if NUM_GROUPS > 7:
+        if g == 7:
+            _unpack_row(
+                packed_ptr + offset7.to(tl.int64),
+                dst,
+                b,
+                live,
+                blocks7,
+                blocks7,
+                RATIO_7,
+                ATOM_7,
+                MAX_PAGES_7,
                 dst_stride_b,
                 stack_max_num_pages,
                 BLOCK_COLS,
@@ -336,7 +528,9 @@ class GroupTableStacks:
         self.page_sizes = torch.tensor(
             self.page_sizes_cpu, dtype=torch.int32, device=device
         )
-        if self.tables.is_cuda and g <= _PACKED_MAX_GROUPS:
+        if g <= _PACKED_MAX_GROUPS and (
+            self.tables.is_cuda or self.tables.device.type == "npu"
+        ):
             # Compile this geometry's packed fill now, not while serving.
             zeros = torch.zeros((g, 1), dtype=torch.int32, device=device)
             self.fill(1, 1, dict(zip(self.group_ids, zeros.split(1))))
@@ -436,14 +630,16 @@ class GroupTableStacks:
                     f"cache group {gid!r} table has {src.shape[0]} request rows for "
                     f"a live batch of {actual_bs}"
                 )
-        if self.tables.is_cuda:
+        if self.tables.is_cuda or self.tables.device.type == "npu":
             stack_max_num_pages = self.tables.shape[2]
             block_cols = 128 if stack_max_num_pages >= 128 else 64
             packed = _packed_layout(srcs)
             if packed is not None:
                 base, offsets = packed
-                pad = [0] * (_PACKED_MAX_GROUPS - len(srcs))
-                _unpack_packed_groups_kernel[(bs, len(srcs))](
+                pad_count = _PACKED_MAX_GROUPS - len(srcs)
+                pad = (0,) * pad_count
+                grid = (bs, len(srcs))
+                args = (
                     base,
                     self.tables,
                     *offsets,
@@ -454,12 +650,29 @@ class GroupTableStacks:
                     self.tables.stride(1),
                     stack_max_num_pages,
                     actual_bs,
-                    RATIOS=self._ratios,
-                    ATOM_PAGES=self._atom_pages,
-                    MAX_NUM_PAGES=self._max_num_pages,
-                    NUM_GROUPS=len(srcs),
-                    BLOCK_COLS=block_cols,
                 )
+                if self.tables.device.type == "npu":
+                    unused_geometry = (1,) * pad_count
+                    _unpack_packed_groups_ascend_kernel[grid](
+                        *args,
+                        *self._ratios,
+                        *unused_geometry,
+                        *self._atom_pages,
+                        *unused_geometry,
+                        *self._max_num_pages,
+                        *unused_geometry,
+                        NUM_GROUPS=len(srcs),
+                        BLOCK_COLS=block_cols,
+                    )
+                else:
+                    _unpack_packed_groups_kernel[grid](
+                        *args,
+                        RATIOS=self._ratios,
+                        ATOM_PAGES=self._atom_pages,
+                        MAX_NUM_PAGES=self._max_num_pages,
+                        NUM_GROUPS=len(srcs),
+                        BLOCK_COLS=block_cols,
+                    )
                 return
             for i, src in enumerate(srcs):
                 if src.stride(1) != 1:

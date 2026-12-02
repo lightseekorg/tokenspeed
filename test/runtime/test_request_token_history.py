@@ -144,6 +144,19 @@ def test_graph_layout_masks_padding_rows() -> None:
     assert not buffers.active_request_mask_buf.any()
 
 
+def test_unpadded_decode_history_is_ready_for_graph_replay() -> None:
+    buffers = _input_buffers()
+    # A live batch follows an idle replay that marked the entire bucket inactive.
+    buffers.prepare_request_token_history_graph_inputs(
+        active_bs=0, padded_bs=4, decode_width=8
+    )
+    buffers.prepare_request_token_history_inputs(
+        batch_size=4, num_extends=0, decode_width=8
+    )
+    assert buffers.input_start_offsets_buf.tolist() == [0, 8, 16, 24, 32]
+    assert buffers.active_request_mask_buf.tolist() == [True] * 4
+
+
 def _draft_states() -> RuntimeStates:
     states = RuntimeStates(
         req_pool_size=4,

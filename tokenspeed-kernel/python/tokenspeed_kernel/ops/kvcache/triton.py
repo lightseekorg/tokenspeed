@@ -760,6 +760,47 @@ def _zero_page_fields_kernel(
             )
 
 
+@triton.jit(do_not_specialize=["num_fields", "num_ranges"])
+def _zero_page_fields_u64_kernel(
+    backing_ptr,
+    words_ptr,
+    pages_ptr,
+    fields_ptr,
+    num_fields,
+    num_ranges,
+    BLOCK_SIZE: tl.constexpr,
+):
+    range_id = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
+    word_offsets = tl.arange(0, BLOCK_SIZE)
+    for entry in range(range_id, num_ranges, tl.num_programs(0)):
+        page = tl.load(pages_ptr + entry // num_fields).to(tl.int64)
+        field = fields_ptr + (entry % num_fields) * 3
+        range_offset = tl.load(field) + page * tl.load(field + 1)
+        range_size = tl.load(field + 2)
+        # Backing is 8-byte aligned, but field offsets and page strides need
+        # not be. Clip the head when the payload ends before alignment.
+        align_bytes = (-range_offset) & 7
+        head_bytes = tl.minimum(align_bytes, range_size)
+        aligned_offset = tl.multiple_of(range_offset + align_bytes, 8)
+        remaining_bytes = range_size - head_bytes
+        word_count = remaining_bytes // 8
+        if tile == 0:
+            edge = tl.arange(0, 8)
+            tail_bytes = remaining_bytes % 8
+            tail_offset = range_offset + range_size - tail_bytes
+            tl.store(backing_ptr + range_offset + edge, 0, edge < head_bytes)
+            tl.store(backing_ptr + tail_offset + edge, 0, edge < tail_bytes)
+        for start in range(
+            tile * BLOCK_SIZE, word_count, tl.num_programs(1) * BLOCK_SIZE
+        ):
+            tl.store(
+                words_ptr + (aligned_offset // 8) + start + word_offsets,
+                0,
+                word_offsets < word_count - start,
+            )
+
+
 def zero_page_fields(
     backing: torch.Tensor,
     pages: torch.Tensor,
@@ -801,13 +842,23 @@ def zero_page_fields(
     if num_ranges == 0:
         return
 
+    kernel = _zero_page_fields_kernel
+    backing_args: tuple[torch.Tensor, ...] = (backing,)
+    tile_elements = max_field_bytes
+    if backing.data_ptr() % 8 == 0 and backing.numel() >= 8:
+        # BiShengHIR needs both element types as kernel arguments. The word
+        # view shares the backing storage and covers only complete words.
+        words = backing.flatten()[: (backing.numel() // 8) * 8].view(torch.int64)
+        kernel = _zero_page_fields_u64_kernel
+        backing_args = (backing, words)
+        tile_elements = max_field_bytes // 8 + 2
     block_size = 1024
     # Same CTA budget as zero_byte_ranges: bound short ranges, keep a few
     # large ones wide enough to occupy the device.
     tiles_per_range = max(32, triton.cdiv(1024, num_ranges))
     grid = (
         num_ranges,
-        min(tiles_per_range, triton.cdiv(max_field_bytes, block_size)),
+        min(tiles_per_range, triton.cdiv(tile_elements, block_size)),
     )
     # Ascend's launch limit applies to the flattened grid. Stride the ranges
     # when long-context admission exceeds it; every requested page is cleared.
@@ -815,8 +866,8 @@ def zero_page_fields(
     # leaves at least one program in the first dimension.
     if backing.device.type == "npu":
         grid = (min(grid[0], 65535 // grid[1]), grid[1])
-    _zero_page_fields_kernel[grid](
-        backing,
+    kernel[grid](
+        *backing_args,
         pages,
         fields,
         fields.shape[0],

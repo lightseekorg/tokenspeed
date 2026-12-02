@@ -22,9 +22,9 @@
 
 A verify batch packs ``rows_per_request`` rows per request, and a request
 that accepts ``n`` of them continues from its row ``n - 1``. A drafter
-that seeds its next proposals from that row reads it here; on CUDA (and
-ROCm) devices one Triton launch gathers every request's row, other
-devices run the same arithmetic as tensor ops.
+that seeds its next proposals from that row reads it here. CUDA, ROCm and
+Ascend gather every request's row in one Triton launch. Other devices run
+the same arithmetic as tensor ops.
 """
 
 from __future__ import annotations
@@ -125,7 +125,7 @@ def gather_last_accepted_rows(
         )
     if requests == 0 or rows.shape[0] == 0:
         return out
-    if not rows.is_cuda:
+    if not (rows.is_cuda or rows.device.type == "npu"):
         _gather_last_accepted_rows_torch(rows, accept_lengths, rows_per_request, out)
         return out
     width = rows.shape[1]

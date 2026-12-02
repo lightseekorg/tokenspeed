@@ -473,6 +473,96 @@ class TestGroupTableStacksTest:
         stacks_cuda.fill(7, 5, {FULL: full.clone(), SWA: swa.clone()})
         torch.testing.assert_close(stacks_cuda.tables, stacks_ref.tables)
 
+    @pytest.mark.parametrize("num_groups", [1, 8])
+    def test_ascend_fill_matches_cpu_for_packed_and_separate_tables(self, num_groups):
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("NPU unavailable")
+
+        import importlib.util
+        from pathlib import Path
+
+        from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
+            _unpack_packed_groups_ascend_kernel,
+        )
+
+        helper = Path(__file__).resolve().parents[2] / "tokenspeed-kernel/test/utils.py"
+        spec = importlib.util.spec_from_file_location("kernel_test_utils", helper)
+        utils = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(utils)
+
+        specs = []
+        tables_cpu = {}
+        for i in range(num_groups):
+            ratio = 1 << (i % 3)
+            group_id = f"group_{i}"
+            specs.append(GroupTableSpec(group_id, 4 * ratio, 4, 129 + i, ratio + i))
+            # Some tables span two output tiles; others end before the first tile.
+            width = 130 + i if i % 2 == 0 else 3 + i
+            raw = torch.arange(1, 3 * width + 1, dtype=torch.int32).view(3, width)
+            raw[0, :2] = torch.tensor([0, -1], dtype=torch.int32)
+            tables_cpu[group_id] = raw
+
+        settings = dict(max_bs=5, max_tokens_per_req=1, max_extend_tokens=0)
+        cpu = GroupTableStacks(specs, device="cpu", **settings)
+        npu = GroupTableStacks(specs, device="npu", **settings)
+
+        # The packed upload can arrive in a different group order, at an
+        # unaligned offset. Separate strided views take the per-group path.
+        reversed_tables = list(reversed(tables_cpu.items()))
+        packed = torch.cat(
+            [torch.zeros(1, dtype=torch.int32)]
+            + [raw.flatten() for _, raw in reversed_tables]
+        ).to("npu")
+        offset = 1
+        packed_tables = {}
+        for group_id, raw in reversed_tables:
+            packed_tables[group_id] = packed.narrow(0, offset, raw.numel()).view(
+                raw.shape
+            )
+            offset += raw.numel()
+        separate_tables = {
+            group_id: raw.repeat_interleave(2, dim=1).to("npu")[:, ::2]
+            for group_id, raw in tables_cpu.items()
+        }
+        cpu.tables.fill_(-5)
+        cpu.fill(4, 2, tables_cpu)
+
+        def check(tables):
+            npu.tables.fill_(-5)
+            npu.fill(4, 2, tables)
+            torch.testing.assert_close(npu.tables.cpu(), cpu.tables)
+
+        with utils.assert_no_triton_compile(_unpack_packed_groups_ascend_kernel):
+            check(packed_tables)
+        check(separate_tables)
+
+    def test_ascend_packed_fill_reads_past_int32_element_offsets(self):
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("NPU unavailable")
+        if torch.npu.mem_get_info()[0] < 10 * 1024**3:
+            pytest.skip("large-offset regression requires 10 GiB free")
+
+        stacks = self._stacks("npu")
+        far_offset = 2**31 + 1
+        packed = torch.empty(far_offset + 2, dtype=torch.int32, device="npu")
+        full = packed[:2].view(2, 1)
+        swa = packed[far_offset:].view(2, 1)
+        full.fill_(5)
+        swa.fill_(9)
+        stacks.fill(3, 2, {FULL: full, SWA: swa})
+        assert stacks.table(FULL, 3).cpu().tolist() == [
+            [5, 0, 0],
+            [5, 0, 0],
+            [0, 0, 0],
+        ]
+        assert stacks.table(SWA, 3).cpu().tolist() == [
+            [18, 19, 0, 0, 0, 0],
+            [18, 19, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0],
+        ]
+
     @pytest.mark.skipif(not (torch.cuda.is_available()), reason=("needs CUDA"))
     def test_cuda_fill_reads_any_packed_order_and_in_place_padding(self):
         from unittest.mock import patch

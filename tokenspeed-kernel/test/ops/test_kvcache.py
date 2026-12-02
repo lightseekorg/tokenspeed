@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     _store_kv_cache_kernel,
     _store_state_rows_kernel,
     _zero_page_fields_kernel,
+    _zero_page_fields_u64_kernel,
     copy_page_fields,
     copy_state_rows,
     fused_fp8_set_kv_buffer,
@@ -347,8 +348,7 @@ def test_zero_byte_ranges_strides_and_preserves_neighbors(
 def test_zero_page_fields_matches_host_expansion_without_recompiling(
     device: str,
 ) -> None:
-    # Three fields with page-major strides: one short plane, one that spans
-    # several 1 KiB tiles, and one wide enough for the tile loop to repeat.
+    # Cover both short and multi-tile field payloads.
     fields = [(64, 4096, 48), (1_000_000, 8192, 3000), (3_000_000, 70_000, 65_537)]
     field_table = torch.tensor(fields, dtype=torch.int64, device=device)
     backing = torch.full((8_000_000,), 173, dtype=torch.uint8, device=device)
@@ -360,7 +360,7 @@ def test_zero_page_fields_matches_host_expansion_without_recompiling(
             for base, stride, size in rows:
                 expected[base + page * stride : base + page * stride + size] = 0
         zero_page_fields(
-            backing,
+            backing.view(-1, 5),
             torch.tensor(page_ids, dtype=torch.int32, device=device),
             table,
             max_field_bytes=max(size for _, _, size in rows),
@@ -369,7 +369,7 @@ def test_zero_page_fields_matches_host_expansion_without_recompiling(
         backing.fill_(173)
 
     run([1], field_table)
-    with assert_no_triton_compile(_zero_page_fields_kernel):
+    with assert_no_triton_compile(_zero_page_fields_u64_kernel):
         # Page and field counts vary per batch and per group; neither may
         # trigger a compile (num_fields is do_not_specialize, so 1 and 16
         # share the binary too).
@@ -421,6 +421,52 @@ def test_zero_page_fields_small_grid_strides_pages_and_fields(
 
     # Check all bytes, including unselected pages, payload tails and guards.
     torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backing_offset", [0, 1, 8])
+def test_zero_page_fields_preserves_unaligned_edges(
+    device: str, backing_offset: int
+) -> None:
+    # The page stride also changes the alignment from one page to the next.
+    fields = [(1, 11, 3), (64, 71, 17), (340, 9279, 8213), (39942, 13, 4)]
+    page_ids = [0, 1, 3]
+    expected = torch.full((40000,), 173, dtype=torch.uint8)
+    backing = expected.to(device)
+    for page in page_ids:
+        for base, stride, size in fields:
+            start = backing_offset + base + page * stride
+            expected[start : start + size] = 0
+
+    zero_page_fields(
+        backing[backing_offset:-7],
+        torch.tensor(page_ids, dtype=torch.int32, device=device),
+        torch.tensor(fields, dtype=torch.int64, device=device),
+        max_field_bytes=8213,
+    )
+    torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
+
+
+def test_zero_page_fields_large_byte_offsets(device: str) -> None:
+    stride = 2**31 + 8
+    page = 2
+    far_offset = page * stride
+    if torch.cuda.mem_get_info()[0] < far_offset + 2**28:
+        pytest.skip("large-offset test requires more than 4 GiB free")
+    backing = torch.empty(far_offset + 40, dtype=torch.uint8, device=device)
+    untouched = backing[:40].fill_(173)
+    selected = backing[far_offset:].fill_(173)
+    zero_page_fields(
+        backing,
+        torch.tensor([page], dtype=torch.int32, device=device),
+        torch.tensor([(3, stride, 29)], dtype=torch.int64, device=device),
+        max_field_bytes=29,
+    )
+    torch.testing.assert_close(
+        untouched, torch.full_like(untouched, 173), rtol=0, atol=0
+    )
+    expected = torch.full_like(selected, 173)
+    expected[3:32] = 0
+    torch.testing.assert_close(selected, expected, rtol=0, atol=0)
 
 
 def test_zero_page_fields_large_admission_preserves_unselected_bytes(

@@ -20,8 +20,8 @@
 
 """Real scheduler token views reach input buffers without mutating the plan.
 
-CPU checks substitute only GPU metadata kernels and pinned allocation; CUDA
-checks exercise the real fill path, including its asynchronous token uploads.
+CPU checks substitute only accelerator metadata kernels and pinned allocation.
+CUDA and Ascend exercise the real fill path and its asynchronous token uploads.
 """
 
 from __future__ import annotations
@@ -56,11 +56,15 @@ pytestmark = pytest.mark.filterwarnings(
 )
 
 
-@pytest.fixture(params=["cpu", "cuda"])
+@pytest.fixture(params=["cpu", "cuda", "npu"])
 def buffers(request, monkeypatch):
     device = request.param
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires CUDA")
+    if device == "npu":
+        torch_npu = pytest.importorskip("torch_npu")
+        if not torch_npu.npu.is_available():
+            pytest.skip("requires Ascend NPU")
     if device == "cpu":
         # The kernels the fill path launches are GPU-only; the CPU runs here
         # check the host token copies around them, so they stand in with

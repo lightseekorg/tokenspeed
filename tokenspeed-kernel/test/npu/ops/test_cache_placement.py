@@ -18,17 +18,38 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Exact stable KVP compaction and mutable NPU graph replay."""
+"""Exact cache placement, page field clearing, and NPU graph replay."""
 
 import pytest
 import torch
 
 pytest.importorskip("torch_npu")
+from tokenspeed_kernel.ops.kvcache.triton import zero_page_fields
 from tokenspeed_kernel.ops.kvcache.triton_cache_placement import compact_kvp_pages
 
 pytestmark = pytest.mark.skipif(
     not torch.npu.is_available(), reason="requires an Ascend NPU"
 )
+
+
+def test_zero_page_fields_with_word_interior_and_byte_edges():
+    pages = [0, 2]
+    fields = [(1, 13, 5), (65, 33, 27)]
+    expected = torch.full((159,), 173, dtype=torch.uint8)
+    backing = expected.npu()
+    for page in pages:
+        for base, stride, size in fields:
+            start = base + page * stride
+            expected[start : start + size] = 0
+
+    zero_page_fields(
+        backing,
+        torch.tensor(pages, dtype=torch.int32, device="npu"),
+        torch.tensor(fields, dtype=torch.int64, device="npu"),
+        max_field_bytes=27,
+    )
+
+    torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
 
 
 def _inputs(columns, subpages, phase, *, rows):

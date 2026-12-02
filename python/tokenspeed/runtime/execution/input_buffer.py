@@ -28,7 +28,13 @@ import torch
 from tokenspeed_kernel.ops.metadata import PrepTape, Reg
 from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_inputs
 
-from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_prep
+from tokenspeed.runtime.execution.cache_loc_kernel import (
+    fused_decode_input_prep,
+    fused_decode_prep_and_scrub,
+    fused_dummy_decode_buffers,
+    fused_load_decode_input_ids,
+    fused_request_token_history_inputs,
+)
 from tokenspeed.runtime.execution.forward_batch_info import compute_position_triton
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.types import NGramInputs
@@ -165,6 +171,17 @@ class InputBuffers:
             )
         if decode_width <= 0:
             raise ValueError("request-token history decode width must be positive")
+        if num_extends == 0 and torch.device(self.device).type == "npu":
+            fused_request_token_history_inputs(
+                hist_lengths_buf=self.request_token_history_input_lengths_buf,
+                hist_offsets_buf=self.input_start_offsets_buf,
+                active_request_mask_buf=self.active_request_mask_buf,
+                active_bs=batch_size,
+                padded_bs=batch_size,
+                decode_width=decode_width,
+                write_lengths=True,
+            )
+            return
         lengths = self.request_token_history_input_lengths_buf[:batch_size]
         lengths.copy_(self.input_lengths_buf[:batch_size])
         lengths[num_extends:].fill_(decode_width)
@@ -182,6 +199,17 @@ class InputBuffers:
                 "request-token history graph batch sizes must satisfy "
                 f"0 <= active_bs <= padded_bs <= {self.max_bs}"
             )
+        if torch.device(self.device).type == "npu":
+            fused_request_token_history_inputs(
+                hist_lengths_buf=self.request_token_history_input_lengths_buf,
+                hist_offsets_buf=self.input_start_offsets_buf,
+                active_request_mask_buf=self.active_request_mask_buf,
+                active_bs=active_bs,
+                padded_bs=padded_bs,
+                decode_width=decode_width,
+                write_lengths=False,
+            )
+            return
         torch.arange(
             0,
             padded_bs * decode_width + 1,
@@ -466,6 +494,54 @@ class InputBuffers:
         fresh_execution_slots = list(
             compress(execution_slots, forward_op.execution_slot_fresh)
         )
+        uniform_decode_len = (
+            total_tokens // batch_size if num_extends == 0 and batch_size > 0 else 0
+        )
+        if (
+            num_extends == 0
+            and batch_size > 0
+            and uniform_decode_len > 0
+            and total_tokens == batch_size * uniform_decode_len
+            and torch.device(self.device).type == "npu"
+            and all(n == uniform_decode_len for n in input_lengths)
+        ):
+            (row_slots_cpu,) = self._bulk_pinned((3 * self.max_bs, torch.int64))
+            self._stage_row_slots(
+                row_slots_cpu,
+                fresh_execution_slots,
+                execution_slots,
+                req_pool_indices,
+            )
+            self.all_extends_mid_chunk = False
+            decode_width = (
+                runtime_states.future_input_map.shape[1]
+                if runtime_states.has_request_token_history
+                else 1
+            )
+            fused_decode_prep_and_scrub(
+                req_pool_indices_buf=self.req_pool_indices_buf,
+                valid_cache_lengths=runtime_states.valid_cache_lengths,
+                input_ids_buf=self.input_ids_buf,
+                positions_buf=self.positions_buf,
+                mrope_positions_buf=self.mrope_positions_buf,
+                input_lengths_buf=self.input_lengths_buf,
+                state_write_req_pool_indices_buf=self.state_write_req_pool_indices_buf,
+                seq_lens_buf=self.seq_lens_buf,
+                hist_lengths_buf=self.request_token_history_input_lengths_buf,
+                hist_offsets_buf=self.input_start_offsets_buf,
+                active_request_mask_buf=self.active_request_mask_buf,
+                batch_size=batch_size,
+                total_tokens=total_tokens,
+                max_bs=self.max_bs,
+                max_num_tokens=self.max_num_tokens,
+                uniform_input_length=uniform_decode_len,
+                decode_width=decode_width,
+                pad_pool_idx=self.state_write_padding_pool_index,
+                write_history=runtime_states.has_request_token_history,
+                do_decode_prep=True,
+            )
+            return decode_input_ids
+
         row_slots_cpu, input_lengths_cpu = self._bulk_pinned(
             (3 * self.max_bs, torch.int64),
             (len(input_lengths), torch.int32),
@@ -762,6 +838,35 @@ class InputBuffers:
                     "decode forward",
                 )
             width = runtime_states.future_input_map.shape[1]
+            if (
+                torch.device(self.device).type == "npu"
+                and batch_size > 0
+                and total_tokens == batch_size * width
+            ):
+                clamp_all = self.ngram_previous_tokens_buf is None
+                fused_load_decode_input_ids(
+                    future_input_map=runtime_states.future_input_map,
+                    req_pool_indices=req_pool_indices_device,
+                    out_input_ids=self.input_ids_buf[:total_tokens],
+                    total_tokens=total_tokens,
+                    width=width,
+                    input_vocab_size=runtime_states.input_vocab_size,
+                    vocab_size=runtime_states.vocab_size,
+                    clamp_all=clamp_all,
+                )
+                if clamp_all:
+                    if ngram_inputs is not None:
+                        self.fill_ngram_inputs(
+                            ngram_inputs, total_tokens, runtime_states, forward_op
+                        )
+                    return
+                self.fill_ngram_inputs(
+                    ngram_inputs, total_tokens, runtime_states, forward_op
+                )
+                self.input_ids_buf[:total_tokens].clamp_(
+                    0, runtime_states.input_vocab_size - 1
+                )
+                return
             torch.index_select(
                 runtime_states.future_input_map,
                 0,
@@ -831,6 +936,21 @@ class InputBuffers:
                 uniform_length=0,
                 hash_params=self.ngram_hash_params,
             )
+        if torch.device(self.device).type == "npu":
+            self.reset_row_slots()
+            fused_dummy_decode_buffers(
+                input_ids_buf=self.input_ids_buf,
+                positions_buf=self.positions_buf,
+                mrope_positions_buf=self.mrope_positions_buf,
+                input_lengths_buf=self.input_lengths_buf,
+                req_pool_indices_buf=self.req_pool_indices_buf,
+                state_write_req_pool_indices_buf=self.state_write_req_pool_indices_buf,
+                seq_lens_buf=self.seq_lens_buf,
+                batch_size=batch_size,
+                total_tokens=total_tokens,
+                pad_pool_idx=self.state_write_padding_pool_index,
+            )
+            return
         if total_tokens > 0:
             self.input_ids_buf[:total_tokens].fill_(1)
             self.positions_buf[:total_tokens].fill_(0)

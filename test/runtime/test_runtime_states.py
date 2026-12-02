@@ -389,6 +389,100 @@ def test_reused_rid_updates_stop_criteria(
     assert states.stopped[0].item() == expected_stopped
 
 
+@pytest.fixture
+def npu_device():
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("requires Ascend NPU")
+    return torch.device("npu", torch.npu.current_device())
+
+
+@pytest.mark.parametrize("width", [3, 8])
+@pytest.mark.parametrize("padding_index", [7, -1])
+def test_npu_decode_stop_conditions_match_torch(npu_device, width, padding_index):
+    slots = torch.tensor([3, 0, 1, padding_index, 4, 2, padding_index])
+    tokens = torch.full((7, width), 4, dtype=torch.int32)
+    tokens[0, 1:3] = torch.tensor([8, 9])  # Earliest accepted stop wins.
+    tokens[4, 1] = 8  # Outside this row's accepted prefix.
+    accepted = torch.tensor([width, width, width, 2, 1, width, 2], dtype=torch.int32)
+    ends = torch.full((7,), -99, dtype=torch.int32)
+    inputs = torch.full_like(accepted, width)
+    prompts = torch.empty((0,), dtype=torch.int32)
+
+    def run(device):
+        states = RuntimeStates(7, 32, 32, width, device)
+        states.stop_token_ids[3, :2] = torch.tensor([9, 8], device=device)
+        states.stop_token_ids[4, 0] = 8
+        states.valid_cache_lengths[:3].fill_(2)
+        states.token_limits[0] = 4  # One token of budget.
+        states.token_limits[2] = 3  # No token budget left.
+        states.stopped[1] = True
+        lengths = accepted.to(device, copy=True)
+        request_ends = ends.to(device, copy=True)
+        states.apply_stop_conditions(
+            slots.to(device),
+            tokens.view(-1).to(device),
+            lengths,
+            inputs.to(device),
+            prompts.to(device),
+            request_ends,
+            num_extends=0,
+            num_prefill_outputs=0,
+            decode_width=width,
+            padding_index=padding_index,
+        )
+        return lengths.cpu(), request_ends.cpu(), states.stopped.cpu()
+
+    expected = run("cpu")
+    assert expected[0].tolist() == [2, 1, 0, 2, 1, 0, 2]
+    assert expected[1].tolist() == [1, 1, 1, 0, 0, 1, 0]
+    for actual, reference in zip(run(npu_device), expected, strict=True):
+        assert torch.equal(actual, reference)
+
+
+def test_npu_decode_stop_conditions_read_past_int32_offsets(npu_device):
+    from tokenspeed_kernel.ops.metadata import REQUEST_ENDED, apply_stop_conditions
+
+    if torch.npu.mem_get_info()[0] < 10 * 1024**3:
+        pytest.skip("requires 10 GiB of free device memory")
+    stop_id_count = 128
+    slot = (1 << 31) // stop_id_count + 1
+    stop_ids = torch.empty(
+        (slot + 1, stop_id_count), dtype=torch.int32, device=npu_device
+    )
+    valid = torch.empty(slot + 1, dtype=torch.int32, device=npu_device)
+    limits = torch.empty_like(valid)
+    stopped = torch.empty(slot + 1, dtype=torch.bool, device=npu_device)
+    stop_ids[-1].fill_(-1)
+    stop_ids[-1, -1] = 7
+    valid[-1] = 0
+    limits[-1] = 10
+    stopped[-1] = False
+    accepted = torch.full((1,), 3, dtype=torch.int32, device=npu_device)
+    ends = torch.empty_like(accepted)
+
+    apply_stop_conditions(
+        torch.tensor([slot], device=npu_device),
+        torch.tensor([1, 7, 2], dtype=torch.int32, device=npu_device),
+        accepted,
+        accepted.clone(),
+        torch.empty(0, dtype=torch.int32, device=npu_device),
+        valid,
+        stop_ids,
+        limits,
+        stopped,
+        ends,
+        num_extends=0,
+        num_prefill_outputs=0,
+        decode_width=3,
+        padding_index=0,
+    )
+
+    assert accepted.item() == 2
+    assert ends.item() == REQUEST_ENDED
+    assert stopped[-1].item()
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_binding_reports_the_slots_that_change_admission(device):
     """The slots a binding hands to a new admission are the ones whose

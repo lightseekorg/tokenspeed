@@ -143,6 +143,12 @@ scatter tasks, rather than the int64 sort that dispatches to AICPU.
 
 ### Large Ascend clear grids
 
+An 8-byte-aligned backing buffer uses word stores for the aligned interior
+of each field range. The launcher passes an int64 view of the complete words
+alongside the original byte tensor so BiShengHIR receives typed pointers.
+Bytes before and after the word interior use byte stores, including ranges
+whose page stride changes alignment between pages.
+
 `zero_page_fields` caps the flattened Ascend launch grid at 65535 programs
 and strides over remaining page/field ranges. The logical page count remains
 a runtime argument. The tile dimension is at most 1024 for every nonempty

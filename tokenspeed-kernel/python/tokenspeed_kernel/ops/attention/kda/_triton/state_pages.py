@@ -140,8 +140,9 @@ def verify_state_blocks(
     )
 
 
-# Groups one verify_state_groups launch resolves; more fall back to one launch each.
+# Groups one verify_state_groups launch resolves on CUDA.
 MAX_VERIFY_GROUPS = 4
+_MAX_ASCEND_VERIFY_GROUPS = 8
 
 
 @triton.jit
@@ -213,6 +214,146 @@ def _verify_state_groups_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+@triton.jit
+def _verify_group_row_ascend(
+    table,
+    table_stride,
+    pages_out,
+    live_pages_out,
+    row,
+    live,
+    pad_page,
+    HAS_LIVE: tl.constexpr,
+):
+    if live:
+        offset = row * table_stride.to(tl.int64)
+        checkpoint = tl.load(table + offset)
+        working = tl.load(table + offset + 1)
+        tl.store(pages_out + row, tl.where(checkpoint > 0, checkpoint, working))
+        if HAS_LIVE:
+            tl.store(live_pages_out + row, working)
+    else:
+        tl.store(pages_out + row, pad_page)
+        if HAS_LIVE:
+            tl.store(live_pages_out + row, pad_page)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "bs",
+        "pad_page",
+        *(f"stride{i}" for i in range(_MAX_ASCEND_VERIFY_GROUPS)),
+    ],
+    do_not_specialize_on_alignment=[
+        *(f"table{i}" for i in range(_MAX_ASCEND_VERIFY_GROUPS)),
+        *(f"pages{i}" for i in range(_MAX_ASCEND_VERIFY_GROUPS)),
+        *(f"live{i}" for i in range(_MAX_ASCEND_VERIFY_GROUPS)),
+    ],
+)
+def _verify_state_groups_ascend_kernel(
+    table0,
+    stride0,
+    pages0,
+    live0,
+    table1,
+    stride1,
+    pages1,
+    live1,
+    table2,
+    stride2,
+    pages2,
+    live2,
+    table3,
+    stride3,
+    pages3,
+    live3,
+    table4,
+    stride4,
+    pages4,
+    live4,
+    table5,
+    stride5,
+    pages5,
+    live5,
+    table6,
+    stride6,
+    pages6,
+    live6,
+    table7,
+    stride7,
+    pages7,
+    live7,
+    bs,
+    pad_page,
+    NUM_GROUPS: tl.constexpr,
+    HAS_LIVE: tl.constexpr,
+):
+    # A scalar program per request avoids wide gathers for small verify batches.
+    row = tl.program_id(0).to(tl.int64)
+    live = row < bs
+    _verify_group_row_ascend(
+        table0, stride0, pages0, live0, row, live, pad_page, HAS_LIVE
+    )
+    if NUM_GROUPS > 1:
+        _verify_group_row_ascend(
+            table1, stride1, pages1, live1, row, live, pad_page, HAS_LIVE
+        )
+    if NUM_GROUPS > 2:
+        _verify_group_row_ascend(
+            table2, stride2, pages2, live2, row, live, pad_page, HAS_LIVE
+        )
+    if NUM_GROUPS > 3:
+        _verify_group_row_ascend(
+            table3, stride3, pages3, live3, row, live, pad_page, HAS_LIVE
+        )
+    if NUM_GROUPS > 4:
+        _verify_group_row_ascend(
+            table4, stride4, pages4, live4, row, live, pad_page, HAS_LIVE
+        )
+    if NUM_GROUPS > 5:
+        _verify_group_row_ascend(
+            table5, stride5, pages5, live5, row, live, pad_page, HAS_LIVE
+        )
+    if NUM_GROUPS > 6:
+        _verify_group_row_ascend(
+            table6, stride6, pages6, live6, row, live, pad_page, HAS_LIVE
+        )
+    if NUM_GROUPS > 7:
+        _verify_group_row_ascend(
+            table7, stride7, pages7, live7, row, live, pad_page, HAS_LIVE
+        )
+
+
+def _verify_state_groups_ascend(
+    tables: Sequence[torch.Tensor],
+    *,
+    batch_size: int,
+    padded_batch_size: int,
+    pages_out: Sequence[torch.Tensor],
+    live_pages_out: Sequence[torch.Tensor] | None,
+    pad_page: int,
+) -> None:
+    args = []
+    # Reuse valid pointers for the groups and live outputs compiled out of the kernel.
+    for i in range(_MAX_ASCEND_VERIFY_GROUPS):
+        j = min(i, len(tables) - 1)
+        args.extend(
+            (
+                tables[j],
+                tables[j].stride(0),
+                pages_out[j],
+                pages_out[j] if live_pages_out is None else live_pages_out[j],
+            )
+        )
+    _verify_state_groups_ascend_kernel[(padded_batch_size,)](
+        *args,
+        batch_size,
+        pad_page,
+        NUM_GROUPS=len(tables),
+        HAS_LIVE=live_pages_out is not None,
+    )
+
+
 def verify_state_groups(
     tables: Sequence[torch.Tensor],
     *,
@@ -226,7 +367,8 @@ def verify_state_groups(
 
     Each group gets :func:`verify_state_blocks` for its live rows, and rows
     ``[batch_size, padded_batch_size)`` of its outputs get ``pad_page``. Up to
-    :data:`MAX_VERIFY_GROUPS` groups on CUDA share one launch.
+    :data:`MAX_VERIFY_GROUPS` groups on CUDA or eight on Ascend NPU share one
+    launch.
 
     Args:
         tables: Per-group block tables ``[>=batch_size, 2]``, dense inner.
@@ -254,6 +396,17 @@ def verify_state_groups(
             raise ValueError("outputs cannot hold padded_batch_size rows")
     if padded_batch_size == 0 or not tables:
         return
+    if len(tables) <= _MAX_ASCEND_VERIFY_GROUPS and all(
+        t.device.type == "npu" for t in [*tables, *outputs]
+    ):
+        return _verify_state_groups_ascend(
+            tables,
+            batch_size=batch_size,
+            padded_batch_size=padded_batch_size,
+            pages_out=pages_out,
+            live_pages_out=live_pages_out,
+            pad_page=pad_page,
+        )
     if len(tables) > MAX_VERIFY_GROUPS or not all(
         t.is_cuda for t in [*tables, *outputs]
     ):

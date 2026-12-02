@@ -336,9 +336,11 @@ class TestHostPageSizeMirror:
         tables = torch.tensor([3, 0, -1], dtype=torch.int32).expand(2, 3, 3).clone()
         stacks.tables.copy_(tables.to(device))
         lengths = torch.tensor([3, 7, 2**31 - 2], dtype=torch.int32, device=device)
-        # Prove the guard detects the old device-scalar fallback.
-        with pytest.raises(AssertionError, match="page-size scalar"):
-            with NoScalarReads():
+        # The CPU path without host page sizes still reads scalars.
+        if device == "cpu":
+            with pytest.raises(
+                AssertionError, match="page-size scalar"
+            ), NoScalarReads():
                 decode_write_locations(
                     stacks.tables,
                     stacks.page_sizes,
@@ -392,3 +394,98 @@ class TestHostPageSizeMirror:
                 1,
                 page_sizes_cpu=mirror,
             )
+
+
+class TestStridedWriteLocations:
+    @pytest.mark.parametrize("device", ["cpu", "npu"])
+    @pytest.mark.parametrize(
+        "strided_arg",
+        ["tables", "page_sizes", "seq_lens", "extend_seq_lens", "out", "all"],
+    )
+    def test_strided_inputs_match_contiguous_cpu_reference(self, device, strided_arg):
+        if device == "npu":
+            pytest.importorskip("torch_npu")
+            if not torch.npu.is_available():
+                pytest.skip("NPU unavailable")
+
+        def maybe_stride(tensor, dim, flag_name):
+            if strided_arg not in (flag_name, "all"):
+                return tensor
+            slices = [slice(None)] * tensor.ndim
+            slices[dim] = slice(None, None, 2)
+            expanded_shape = list(tensor.shape)
+            expanded_shape[dim] *= 2
+            backing = torch.full(
+                expanded_shape, 99, dtype=tensor.dtype, device=tensor.device
+            )
+            backing[tuple(slices)] = tensor
+            view = backing[tuple(slices)]
+            assert view.stride(dim) == 2
+            return view
+
+        tables_base = torch.tensor(
+            [
+                [[3, 5, 0], [7, -1, 8]],
+                [[10, 11, 12], [0, 14, 15]],
+            ],
+            dtype=torch.int32,
+            device=device,
+        )
+        page_sizes_base = torch.tensor([4, 2], dtype=torch.int32, device=device)
+        seq_lens_base = torch.tensor([6, 3], dtype=torch.int32, device=device)
+
+        tables = maybe_stride(tables_base, 2, "tables")
+        page_sizes = maybe_stride(page_sizes_base, 0, "page_sizes")
+        seq_lens = maybe_stride(seq_lens_base, 0, "seq_lens")
+
+        bs, width = 2, 3
+        out_base = torch.full((2, bs * width), -5, dtype=torch.int64, device=device)
+        out = maybe_stride(out_base, 1, "out")
+
+        decode_write_locations(tables, page_sizes, seq_lens, out, bs, width)
+        expected_decode = torch.empty((2, bs * width), dtype=torch.int64)
+        decode_write_locations(
+            tables_base.cpu(),
+            page_sizes_base.cpu(),
+            seq_lens_base.cpu(),
+            expected_decode,
+            bs,
+            width,
+        )
+        torch.testing.assert_close(out.cpu(), expected_decode)
+
+        out_win = maybe_stride(
+            torch.full((2, bs * width), -5, dtype=torch.int64, device=device), 1, "out"
+        )
+        window_starts_base = torch.tensor([1, 4], dtype=torch.int32, device=device)
+        window_starts = maybe_stride(window_starts_base, 0, "seq_lens")
+        window_write_locations(tables, page_sizes, window_starts, out_win, bs, width)
+        expected_win = torch.empty((2, bs * width), dtype=torch.int64)
+        window_write_locations(
+            tables_base.cpu(),
+            page_sizes_base.cpu(),
+            window_starts_base.cpu(),
+            expected_win,
+            bs,
+            width,
+        )
+        torch.testing.assert_close(out_win.cpu(), expected_win)
+
+        prefix_base = torch.tensor([1, 2], dtype=torch.int32, device=device)
+        new_base = torch.tensor([3, 2], dtype=torch.int32, device=device)
+        prefix = maybe_stride(prefix_base, 0, "seq_lens")
+        new = maybe_stride(new_base, 0, "extend_seq_lens")
+        total = 5
+        ext_out = maybe_stride(
+            torch.full((2, total), -5, dtype=torch.int64, device=device), 1, "out"
+        )
+        extend_write_locations(tables, page_sizes, prefix, new, total, ext_out)
+        expected_ext = extend_write_locations(
+            tables_base.cpu(),
+            page_sizes_base.cpu(),
+            prefix_base.cpu(),
+            new_base.cpu(),
+            total,
+            torch.empty((2, total), dtype=torch.int64),
+        )
+        torch.testing.assert_close(ext_out.cpu(), expected_ext)

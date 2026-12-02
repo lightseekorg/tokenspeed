@@ -358,6 +358,63 @@ def apply_stop_conditions(
     )
 
 
+@triton.jit(do_not_specialize=["padding_index"])
+def _apply_stop_conditions_decode_npu_kernel(
+    req_pool_indices_ptr,
+    output_tokens_ptr,
+    accept_lengths_ptr,
+    valid_cache_lengths_ptr,
+    stop_token_ids_ptr,
+    token_limits_ptr,
+    stopped_ptr,
+    request_ends_ptr,
+    padding_index,
+    DECODE_WIDTH: tl.constexpr,
+    WIDTH_PAD: tl.constexpr,
+    NUM_STOP_IDS: tl.constexpr,
+    NUM_STOP_IDS_PAD: tl.constexpr,
+    ENDED: tl.constexpr,
+):
+    row = tl.program_id(0)
+    slot = tl.load(req_pool_indices_ptr + row)
+    ends = tl.full((), 0, tl.int32)
+    if slot != padding_index:
+        valid = tl.load(valid_cache_lengths_ptr + slot)
+        limit = tl.load(token_limits_ptr + slot)
+        accepted = tl.load(accept_lengths_ptr + row).to(tl.int32)
+        first_stop = tl.full((), WIDTH_PAD, tl.int32)
+        if NUM_STOP_IDS > 0:
+            cols = tl.arange(0, WIDTH_PAD)
+            col_mask = cols < DECODE_WIDTH
+            tokens = tl.load(
+                output_tokens_ptr + row.to(tl.int64) * DECODE_WIDTH + cols,
+                mask=col_mask,
+                other=-1,
+            )
+            stop_cols = tl.arange(0, NUM_STOP_IDS_PAD)
+            stop_ids = tl.load(
+                stop_token_ids_ptr + slot.to(tl.int64) * NUM_STOP_IDS + stop_cols,
+                mask=stop_cols < NUM_STOP_IDS,
+                other=-1,
+            )
+            matches = (tokens[:, None] == stop_ids[None, :]) & (stop_ids[None, :] >= 0)
+            is_stop = tl.sum(matches.to(tl.int32), axis=1) > 0
+            first_stop = tl.min(
+                tl.where(is_stop & col_mask & (cols < accepted), cols, WIDTH_PAD),
+                axis=0,
+            )
+
+        budget = tl.maximum(limit - valid - 1, 0)
+        kept = tl.minimum(tl.minimum(accepted, first_stop + 1), budget)
+        already_stopped = tl.load(stopped_ptr + slot) != 0
+        stops = already_stopped | (first_stop < kept) | (kept >= budget)
+        tl.store(accept_lengths_ptr + row, tl.where(already_stopped, 0, kept))
+        tl.store(stopped_ptr + slot, stops)
+        ends = tl.where(stops, ENDED, 0)
+    # The per-forward report is written even when the slot is padding.
+    tl.store(request_ends_ptr + row, ends)
+
+
 @register_kernel(
     "metadata",
     "apply_stop_conditions",
@@ -394,6 +451,25 @@ def triton_apply_stop_conditions(
     Shapes, dtypes and in-place semantics follow :func:`apply_stop_conditions`.
     """
     batch_size = req_pool_indices.shape[0]
+    if req_pool_indices.device.type == "npu" and num_extends == 0:
+        num_stop_ids = stop_token_ids.shape[1]
+        _apply_stop_conditions_decode_npu_kernel[(batch_size,)](
+            req_pool_indices,
+            output_tokens,
+            accept_lengths,
+            valid_cache_lengths,
+            stop_token_ids if num_stop_ids else accept_lengths,
+            token_limits,
+            stopped,
+            request_ends,
+            padding_index,
+            DECODE_WIDTH=decode_width,
+            WIDTH_PAD=max(2, triton.next_power_of_2(decode_width)),
+            NUM_STOP_IDS=num_stop_ids,
+            NUM_STOP_IDS_PAD=triton.next_power_of_2(max(2, num_stop_ids)),
+            ENDED=REQUEST_ENDED,
+        )
+        return
     _apply_stop_conditions_kernel[(triton.cdiv(batch_size, _BLOCK),)](
         req_pool_indices,
         # An unfinished prefill batch can owe no sample. Keep a valid pointer
