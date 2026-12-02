@@ -1000,7 +1000,9 @@ def _dsa_split_topk_histogram_kernel(
     shared_histogram = gl.allocate_shared_memory(
         gl.int32,
         [_MAX_BUCKETS],
-        gl.PaddedSharedLayout.with_identity_for([[_MAX_BUCKETS, 1]], [_MAX_BUCKETS], [0]),
+        gl.PaddedSharedLayout.with_identity_for(
+            [[_MAX_BUCKETS, 1]], [_MAX_BUCKETS], [0]
+        ),
     )
     shared_histogram.store(gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout))
     _, values, valid = _load_topk_tile(
@@ -1093,7 +1095,9 @@ def _resolve_split_candidates(
     )
     positions = gl.arange(0, CHUNK, layout=chunk_layout)
     valid = positions < candidate_count
-    keys = _load_split_candidates(row_keys, positions, valid).to(gl.uint32, bitcast=True)
+    keys = _load_split_candidates(row_keys, positions, valid).to(
+        gl.uint32, bitcast=True
+    )
     slots = _load_split_candidates(row_slots, positions, valid)
     bucket_offsets = gl.arange(0, _MAX_BUCKETS, layout=histogram_layout)
     remaining = topk - count_greater
@@ -1103,8 +1107,12 @@ def _resolve_split_candidates(
         if pass_index == 2:
             radix_bits = _RADIX2_BITS
             shift = 0
-        shared_histogram.store(gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout))
-        _count_split_candidates(keys, valid, prefix, shift, radix_bits, shared_histogram)
+        shared_histogram.store(
+            gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout)
+        )
+        _count_split_candidates(
+            keys, valid, prefix, shift, radix_bits, shared_histogram
+        )
         for chunk_start in range(CHUNK, candidate_count, CHUNK):
             more_positions = chunk_start + positions
             more_valid = more_positions < candidate_count
@@ -1186,7 +1194,9 @@ def _resolve_split_row(
         if pass_index == 2:
             radix_bits = _RADIX2_BITS
             shift = 0
-        shared_histogram.store(gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout))
+        shared_histogram.store(
+            gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout)
+        )
         for tile_start in range(0, length, BLOCK_N):
             _accumulate_histogram_tile(
                 row_logits,
@@ -1291,7 +1301,9 @@ def _dsa_split_topk_select_kernel(
     shared_histogram = gl.allocate_shared_memory(
         gl.int32,
         [_MAX_BUCKETS],
-        gl.PaddedSharedLayout.with_identity_for([[_MAX_BUCKETS, 1]], [_MAX_BUCKETS], [0]),
+        gl.PaddedSharedLayout.with_identity_for(
+            [[_MAX_BUCKETS, 1]], [_MAX_BUCKETS], [0]
+        ),
     )
     req, start, length = _split_topk_row(
         row, row_starts, row_ends, q_len_per_req, IS_DECODE
@@ -1374,7 +1386,9 @@ def _dsa_split_topk_select_kernel(
     # are acknowledged the arrival needs no release or acquire of its own.
     _wait_stores()
     gl.barrier()
-    arrived = gl.atomic_add(row_workspace + _MAX_BUCKETS + 1, 1, sem="relaxed", scope="gpu")
+    arrived = gl.atomic_add(
+        row_workspace + _MAX_BUCKETS + 1, 1, sem="relaxed", scope="gpu"
+    )
     if arrived == gl.cdiv(length, BLOCK_N) - 1:
         gl.store(
             row_workspace + bucket_offsets,
