@@ -953,6 +953,53 @@ if current_platform().is_amd:
 
     @register_kernel(
         "attention",
+        "mla_project_value",
+        name="gluon_mla_project_value_k_major_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    attention=dense_tensor_format(torch.bfloat16),
+                    weight=dense_tensor_format(torch.bfloat16),
+                    out=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "batch_size": frozenset(range(1, 129)),
+            "num_q_heads": frozenset({12, 16}),
+            "value_head_dim": frozenset({128}),
+            "kv_lora_rank": frozenset({512}),
+            "gate_kind": frozenset({"none", "sigmoid"}),
+            "weight_k_major": frozenset({True}),
+        },
+    )
+    def gluon_mla_project_value_k_major_gfx1250(
+        *,
+        attention: torch.Tensor,
+        weight: torch.Tensor,
+        gate: torch.Tensor | None,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        """The projection reading K-major ``w_vc`` in place.
+
+        A strided gate row is read in place; attention or a gate without a
+        unit inner stride is made contiguous first.
+        """
+        if gate is not None and gate.stride(-1) != 1:
+            gate = gate.contiguous()
+        return _mla_project_value_gfx1250_impl(
+            attention.contiguous(), weight, gate=gate, out=out
+        )
+
+    @register_kernel(
+        "attention",
         "mla_extend_with_kvcache",
         name="gluon_mla_extend_gfx1250",
         solution="gluon",
