@@ -1,0 +1,88 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+name: Ascend NPU Model Tests
+
+"on":
+  push:
+    branches: [main]
+    paths: &model_paths
+      - "python/**"
+      - "tokenspeed-engine/**"
+      - "tokenspeed-scheduler/**"
+      - "tokenspeed-kernel/python/**"
+      - "tokenspeed-kernel-npu/**"
+      - "test/ci/eval/*-npu.yaml"
+      - "test/ci_system/**"
+      - ".github/workflows/ascend-npu-model-tests.yml"
+      - ".github/workflows/run-ci-task-matrix.yml"
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: *model_paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-test-npu-model-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  select:
+    if: |
+      (github.repository == 'lightseekorg/tokenspeed' ||
+       github.repository == vars.TOKENSPEED_NPU_CI_REPOSITORY) &&
+      vars.TOKENSPEED_NPU_ARM_CI_ENABLED == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.scan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select NPU model tasks
+        id: scan
+        run: |
+          python3 -m pip install PyYAML==6.0.3
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) trigger=per-commit ;;
+            push) trigger=post-submit ;;
+            workflow_dispatch) trigger=manual ;;
+            *) exit 1 ;;
+          esac
+          matrix=$(python3 -B test/ci_system/pipeline.py scan \
+            --repo-root "$GITHUB_WORKSPACE" --runner-group npu \
+            --workflow-stage model-test --trigger "$trigger")
+          echo "$matrix" | jq -e '.include | length > 0' >/dev/null
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  model:
+    name: Ascend NPU model evaluation
+    needs: select
+    uses: ./.github/workflows/run-ci-task-matrix.yml
+    with:
+      matrix: ${{ needs.select.outputs.matrix }}
+      install_tokenspeed_mla_from_source: 'false'
+      checkout_ref: ${{ github.sha }}
+      timeout_minutes: 60

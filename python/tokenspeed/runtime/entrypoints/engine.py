@@ -451,15 +451,25 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
             )
         scheduler_procs.extend(procs)
         scheduler_pipe_readers.extend(readers)
-        for data in receive_ready_messages(scheduler_pipe_readers, scheduler_procs):
-            if data.get("status") != "ready":
-                raise RuntimeError(
-                    "Scheduler initialization failed. See the error messages above."
-                )
-        logger.info(
-            "headless scheduler(s) ready; SMG handshake endpoint="
-            f"{server_args.zmq_handshake_endpoint()!s}",
-        )
+        try:
+            ready_messages = receive_ready_messages(
+                scheduler_pipe_readers,
+                scheduler_procs,
+                stop_requested=lambda: bool(terminate_requested_at),
+            )
+        except InterruptedError:
+            # A request during rank creation may precede their registration.
+            _terminate_schedulers()
+        else:
+            for data in ready_messages:
+                if data.get("status") != "ready":
+                    raise RuntimeError(
+                        "Scheduler initialization failed. See the error messages above."
+                    )
+            logger.info(
+                "headless scheduler(s) ready; SMG handshake endpoint="
+                f"{server_args.zmq_handshake_endpoint()!s}",
+            )
 
         failed = _supervise_schedulers(
             scheduler_procs,
