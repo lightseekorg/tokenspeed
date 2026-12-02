@@ -255,6 +255,43 @@ def test_inkling_reasoning_parser_wraps_json_schema_in_content_text_block():
     assert elements[1]["end"] == "<|end_message|>"
 
 
+def test_hy4_reasoning_parser_detects_suffixed_think_markers():
+    class _Hy4Tokenizer:
+        def get_vocab(self):
+            return {
+                "<think:opensource>": 10,
+                "</think:opensource>": 11,
+                "hello": 12,
+            }
+
+        def convert_tokens_to_ids(self, token):
+            return self.get_vocab().get(token)
+
+        def convert_ids_to_tokens(self, ids):
+            inv = {v: k for k, v in self.get_vocab().items()}
+            return [inv.get(i) for i in ids]
+
+    tok = _Hy4Tokenizer()
+    assert reasoning_block_markers("hy_v4", tok) == (
+        "<think:opensource>",
+        "</think:opensource>",
+    )
+    grammar = reasoning_grammar("hy_v4", tok)
+    assert grammar is not None
+    assert grammar.markers == (10, 11)
+
+    # Prompt ended inside <think:opensource> -> continues thinking then JSON.
+    cont_tag = _host_tag(grammar, [12, 10])
+    assert _accepts(cont_tag, "reasoning text</think:opensource>" + _ANSWER)
+    assert not _accepts(cont_tag, _ANSWER)
+
+    # Prompt ended with </think:opensource> (no_think) -> optional think or direct JSON.
+    closed_tag = _host_tag(grammar, [12, 10, 11])
+    assert _accepts(closed_tag, _ANSWER)
+    assert _accepts(closed_tag, "<think:opensource>hi</think:opensource>" + _ANSWER)
+    assert not _accepts(closed_tag, _WRONG_ANSWER)
+
+
 def test_a_parser_without_a_template_defers_nothing():
     assert reasoning_grammar("passthrough", _NoTokenizer()) is None
 

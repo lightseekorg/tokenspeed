@@ -89,6 +89,8 @@ DEFAULT_REASONING_PARSER = "passthrough"
 DEEPSEEK_V41_REASONING_PARSER = "deepseek_v41"
 GLM_REASONING_PARSER = "glm45"
 GLM_TOOL_CALL_PARSER = "glm47_moe"
+HY4_REASONING_PARSER = "hy_v4"
+HY4_TOOL_CALL_PARSER = "hy_v4"
 INKLING_REASONING_PARSER = "inkling"
 INKLING2_REASONING_PARSER = "inkling2"
 INKLING_TOOL_CALL_PARSER = "inkling"
@@ -547,6 +549,28 @@ def _is_kimi_k3_model(model_id: str | None) -> bool:
     )
 
 
+def _is_hy4_model(model_id: str | None) -> bool:
+    if not model_id:
+        return False
+    if re.search(r"(?<![a-z0-9])hy[-_]?v?4(?:[-_/]|$)", model_id, re.IGNORECASE):
+        return True
+    config = _load_model_config(model_id)
+    architectures = config.get("architectures") or []
+    return config.get("model_type") in {
+        "hy_v4",
+        "hy_v4_flash",
+        "hy_v4_flash_text",
+    } or any(
+        arch
+        in {
+            "HYV4ForCausalLM",
+            "HYV4FlashForConditionalGeneration",
+            "HYV4FlashForCausalLM",
+        }
+        for arch in architectures
+    )
+
+
 def _is_muse_spark_model(model_id: str | None) -> bool:
     if not model_id:
         return False
@@ -689,6 +713,16 @@ def _args_with_default_model_parsers(
             gateway_result.extend(["--reasoning-parser", KIMI_K3_REASONING_PARSER])
         if "--tool-call-parser" not in gateway_result:
             gateway_result.extend(["--tool-call-parser", KIMI_K3_TOOL_CALL_PARSER])
+
+    elif _is_hy4_model(model_id):
+        if (
+            "--reasoning-parser" not in engine_result
+            and "--reasoning-parser" not in gateway_result
+        ):
+            engine_result.extend(["--reasoning-parser", HY4_REASONING_PARSER])
+            gateway_result.extend(["--reasoning-parser", HY4_REASONING_PARSER])
+        if "--tool-call-parser" not in gateway_result:
+            gateway_result.extend(["--tool-call-parser", HY4_TOOL_CALL_PARSER])
 
     return engine_result, gateway_result
 
