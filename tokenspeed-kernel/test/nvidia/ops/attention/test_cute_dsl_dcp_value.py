@@ -21,9 +21,9 @@
 """The DCP value tail (``DcpValue``) keeps the bits of the unfused chain.
 
 Its output equals the records all-to-all, ``combine_dcp_attention_partials``
-and ``mla_value``, call after call and under CUDA graph replay with new inputs;
-a peer that never calls traps the kernel at the timeout, and every refusal is
-voted on.
+and ``mla_value``, and its merge alone the first two, call after call and under
+CUDA graph replay with new inputs; a peer that never calls traps the kernel at
+the timeout, and every refusal is voted on.
 """
 
 import os
@@ -35,11 +35,13 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from utils import assert_no_cute_compile
 
 HEADS, LATENT, VALUE = 12, 512, 128
 CAP = 128
 BATCHES = (1, 8, 17, 64, 128)
 TIMEOUT_NS = 60 * 10**9
+ARCHES = ((10, 0), (10, 3), (10, 7))
 
 
 def _port() -> int:
@@ -69,23 +71,29 @@ def _partials(batch, degree, rank, device, seed):
     return rows[:, :gathered], lse[:, :gathered]
 
 
-def _reference(rows, lse, w_uv, gate, degree):
+def _merged(rows, lse, degree):
+    """The records all-to-all and combine: this rank's ``[batch, HEADS, 512]``."""
     from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
         combine_dcp_attention_partials,
         dispatch_dcp_attention_partials,
     )
-    from tokenspeed_kernel.ops.attention.mla.cute_dsl import cute_dsl_mla_project_value
 
     records = dispatch_dcp_attention_partials(rows, lse, degree=degree)
     received = torch.empty_like(records)
     dist.all_to_all_single(received.flatten(), records.flatten())
-    latent = combine_dcp_attention_partials(
+    return combine_dcp_attention_partials(
         received,
         head_dim=LATENT,
         partial_dtype=torch.bfloat16,
         output_dtype=torch.bfloat16,
         sink=None,
     )
+
+
+def _reference(rows, lse, w_uv, gate, degree):
+    from tokenspeed_kernel.ops.attention.mla.cute_dsl import cute_dsl_mla_project_value
+
+    latent = _merged(rows, lse, degree)
     out = torch.empty(
         (rows.shape[0], HEADS * VALUE), dtype=torch.bfloat16, device=rows.device
     )
@@ -126,7 +134,8 @@ def _worker(rank, degree, port):
         w_uv = torch.randn((HEADS, VALUE, LATENT), device=device, generator=gen)
         w_uv = (w_uv / 16).to(torch.bfloat16).transpose(1, 2)
         failures = []
-        # Back-to-back calls of changing sizes alternate the parities.
+        # Back-to-back calls of changing sizes alternate the parities; merges
+        # and projecting calls share them.
         for seed, batch in enumerate(BATCHES * 2):
             rows, lse = _partials(batch, degree, rank, device, seed)
             gate = None
@@ -140,9 +149,24 @@ def _worker(rank, degree, port):
             torch.cuda.synchronize()
             if not _same_bits(out, expected):
                 failures.append(("eager", batch, seed))
+            assert tail.serves_merge(rows, lse)
+            if not _same_bits(tail.merge(rows, lse), _merged(rows, lse, degree)):
+                failures.append(("merge", batch, seed))
+        # Serving batch sizes reuse the compiled merge and projection.
+        with assert_no_cute_compile():
+            for batch in (3, 40, CAP):
+                rows, lse = _partials(batch, degree, rank, device, 30)
+                tail.merge(rows, lse)
+                out = torch.empty(
+                    (batch, HEADS * VALUE), dtype=torch.bfloat16, device=device
+                )
+                tail(rows, lse, w_uv, None, out)
+        torch.cuda.synchronize()
         rows, lse = _partials(CAP + 1, degree, rank, device, 40)
         out = torch.empty((CAP + 1, HEADS * VALUE), dtype=torch.bfloat16, device=device)
         assert not tail.serves(rows, lse, w_uv, None, out)
+        assert not tail.serves_merge(rows, lse)
+        assert not tail.serves_merge(rows[:CAP].float(), lse[:CAP])
         # Graph replays with new inputs.
         batch = 24
         rows, lse = _partials(batch, degree, rank, device, 50)
@@ -162,6 +186,7 @@ def _worker(rank, degree, port):
             for _ in range(3):
                 assert tail.serves(rows, lse, w_uv, gate, out)
             tail(rows, lse, w_uv, gate, out)
+            latent = tail.merge(rows, lse)
         for seed in (60, 61):
             fresh_rows, fresh_lse = _partials(batch, degree, rank, device, seed)
             rows.copy_(fresh_rows)
@@ -172,6 +197,8 @@ def _worker(rank, degree, port):
             torch.cuda.synchronize()
             if not _same_bits(out, _reference(rows, lse, w_uv, gate, degree)):
                 failures.append(("graph", batch, seed))
+            if not _same_bits(latent, _merged(rows, lse, degree)):
+                failures.append(("graph merge", batch, seed))
         graph.reset()
         flag = torch.tensor([len(failures)], device=device)
         dist.all_reduce(flag)
@@ -185,8 +212,8 @@ def _worker(rank, degree, port):
 def test_dcp_value_is_the_combine_and_projection_bit_for_bit(degree):
     if torch.cuda.device_count() < degree:
         pytest.skip(f"needs {degree} GPUs")
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("DcpValue needs SM100 or SM103")
+    if torch.cuda.get_device_capability() not in ARCHES:
+        pytest.skip("DcpValue needs SM100, SM103 or SM107")
     mp.spawn(_worker, args=(degree, _port()), nprocs=degree, join=True)
 
 
@@ -261,14 +288,14 @@ def _timeout_worker(rank, degree, port):
 def test_dcp_value_refusals_are_voted(degree):
     if torch.cuda.device_count() < degree:
         pytest.skip(f"needs {degree} GPUs")
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("DcpValue needs SM100 or SM103")
+    if torch.cuda.get_device_capability() not in ARCHES:
+        pytest.skip("DcpValue needs SM100, SM103 or SM107")
     mp.spawn(_refusal_worker, args=(degree, _port()), nprocs=degree, join=True)
 
 
 def test_dcp_value_traps_when_a_peer_never_calls():
     if torch.cuda.device_count() < 2:
         pytest.skip("needs 2 GPUs")
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("DcpValue needs SM100 or SM103")
+    if torch.cuda.get_device_capability() not in ARCHES:
+        pytest.skip("DcpValue needs SM100, SM103 or SM107")
     mp.spawn(_timeout_worker, args=(2, _port()), nprocs=2, join=True)

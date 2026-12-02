@@ -27,7 +27,7 @@ own keys, and each head's owner merges the ranks' partials before projecting
 them: records dispatch, an all-to-all, `combine_dcp_attention_partials` and
 `mla_project_value`, four launches with the exchange between them.
 
-`create_dcp_value_tail` (NVIDIA SM100 to SM103, KVP groups of 2, 4 or 8)
+`create_dcp_value_tail` (NVIDIA SM100, SM103 and SM107, KVP groups of 2, 4 or 8)
 builds a group's Lamport mailboxes in symmetric memory, and a
 `DcpValueTail` call does all four in one launch
 (the vendored `DcpValue` of `thirdparty/cute_dsl/k3_decode/mla/dcp.py`):
@@ -50,6 +50,13 @@ builds a group's Lamport mailboxes in symmetric memory, and a
   call traps the kernel, as a hung NCCL kernel would end the group. Groups
   whose mailbox would hold 2^31 or more elements get no tail, since the merge
   addresses it with int32 offsets.
+
+`DcpValueTail.merge` stops at the merged BF16 latent, the bits of the records
+all-to-all and `combine_dcp_attention_partials`: the runtime's head-sharded
+`combine_attention_partials` takes it for BF16 partials without a sink where
+the group prepared a tail, so a decode whose model projects after the merge
+still exchanges and merges in one launch. Merges and projecting calls share
+the mailbox and its call count.
 
 On GB300, eight ranks over two nodes, 12 heads per rank, CUDA graphs of
 back-to-back calls, microseconds per call:
