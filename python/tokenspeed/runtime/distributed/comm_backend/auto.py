@@ -1009,10 +1009,11 @@ class AutoBackend(CommBackend):
         weight: torch.Tensor,
         weight_scales: torch.Tensor | None,
         owner_rows: tuple[int, ...],
+        out: torch.Tensor,
         workspace: ProjectionWorkspace,
-    ) -> torch.Tensor | None:
+    ) -> bool:
         return self._projection.try_fused_dp_column_linear(
-            tensor, weight, weight_scales, owner_rows, workspace
+            tensor, weight, weight_scales, owner_rows, out, workspace
         )
 
     def try_fused_dp_row_linear(

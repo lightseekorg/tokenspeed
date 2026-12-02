@@ -244,9 +244,8 @@ class ProjectionWorkspace:
     Intermediate tensors borrow storage only for the current projection;
     consumers finish on the same stream before another projection reuses it.
     Independent preparations own separate allocations. Final inverse-A2A/RS
-    outputs are caller-owned except fused BF16 TP4 columns; these and a
-    transpose's owner rows are borrowed until the next projection. Destroy
-    referencing CUDA graphs before close().
+    outputs are caller-owned, but a transpose's owner rows are borrowed until
+    the next projection. Destroy referencing CUDA graphs before close().
     """
 
     def __init__(
@@ -881,9 +880,10 @@ class ProjectionBackend:
         weight: torch.Tensor,
         weight_scales: torch.Tensor | None,
         owner_rows: tuple[int, ...],
+        out: torch.Tensor,
         workspace: ProjectionWorkspace,
-    ) -> torch.Tensor | None:
-        """Return fused output, borrowed when the prepared kernel supports it."""
+    ) -> bool:
+        """Run fused DP column-linear, or leave out untouched and return False."""
         # Use the subgroup maximum so unequal or empty owners take the same
         # collective path. Each weight format has one cutoff across row buckets.
         rows = max(owner_rows)
@@ -891,7 +891,7 @@ class ProjectionBackend:
             workspace.spec.weight_dtype != torch.bfloat16
             and len(owner_rows) not in _FUSED_FP8_COL_TP_SIZES
         ):
-            return None
+            return False
         bf16 = workspace.spec.weight_dtype == torch.bfloat16
         if (
             workspace.fused_column is None
@@ -899,10 +899,10 @@ class ProjectionBackend:
             or weight.dtype != workspace.spec.weight_dtype
             or not weight.is_contiguous()
         ):
-            return None
+            return False
         if bf16:
             if inputs.dtype != torch.bfloat16 or weight_scales is not None:
-                return None
+                return False
             from tokenspeed_kernel.ops.communication.cute_dsl import (
                 cute_dsl_fused_bf16_dp_column_linear as fused,
             )
@@ -913,25 +913,21 @@ class ProjectionBackend:
                 or weight_scales.dtype != torch.float32
                 or not weight_scales.is_contiguous()
             ):
-                return None
+                return False
             from tokenspeed_kernel.ops.communication.cute_dsl import (
                 cute_dsl_fused_fp8_dp_column_linear as fused,
             )
 
         _check_workspace(rows, workspace, self._fallback)
-        out = (
-            None
-            if bf16
-            else inputs.new_empty((inputs.shape[0], workspace.spec.output_size))
-        )
-        return fused(
+        fused(
             workspace.fused_column,
             inputs,
             weight,
             weight_scales,
             owner_rows,
-            out,
+            out[: inputs.shape[0]],
         )
+        return True
 
     def try_fused_dp_row_linear(
         self,

@@ -243,28 +243,17 @@ def _worker(
 
         def project(x, counts, out):
             if kind == "column":
-                result = backend.try_fused_dp_column_linear(
-                    x, weight, weight_scales, counts, workspace
+                fused = backend.try_fused_dp_column_linear(
+                    x, weight, weight_scales, counts, out, workspace
                 )
-                selected = result is not None
-                assert selected == (max(counts) >= dispatch_rows), (kind, counts)
-                if result is None:
-                    result = run(
-                        state,
-                        x,
-                        weight,
-                        weight_scales,
-                        counts,
-                        out if quantized else None,
-                    )
-                out.copy_(result)
             else:
-                selected = backend.try_fused_dp_row_linear(
+                fused = backend.try_fused_dp_row_linear(
                     x, None, weight, weight_scales, counts, out, workspace
                 )
-                assert selected == (max(counts) >= dispatch_rows), (kind, counts)
-                if not selected:
-                    run(state, x, weight, weight_scales, counts, out)
+            assert fused == (max(counts) >= dispatch_rows), (kind, counts)
+            if not fused:
+                # Keep native coverage for batches below the runtime cutoff.
+                run(state, x, weight, weight_scales, counts, out)
 
         # Give every rank invalid operands so the test can catch the error
         # without leaving a peer inside a collective.
@@ -372,17 +361,7 @@ def _worker(
         ref = reference(x, counts)
         out = torch.full_like(ref, float("nan"))
         torch.testing.assert_close(
-            run(
-                state,
-                x,
-                weight,
-                weight_scales,
-                counts,
-                None if kind == "column" and not quantized else out,
-            ),
-            ref,
-            rtol=0,
-            atol=0,
+            run(state, x, weight, weight_scales, counts, out), ref, rtol=0, atol=0
         )
         state.close()
         # Caller-owned outputs survive later calls and workspace replacement.

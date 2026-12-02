@@ -104,7 +104,11 @@ def _worker(
     ]
     for counts in patterns:
         x = source[: counts[rank]]
-        out = source.new_empty((counts[rank], output_size)) if row_parallel else None
+        out = (
+            source.new_empty((counts[rank], output_size))
+            if row_parallel
+            else state.borrow_column_output(counts)
+        )
         if row_parallel:
             expected = torch.zeros((counts[rank], output_size), device=device)
             for peer in range(world_size):

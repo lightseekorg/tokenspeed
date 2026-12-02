@@ -1927,6 +1927,8 @@ class KimiLinearKDA(nn.Module):
             attnres_partial_args = None
         if precomputed_projection is not None:
             output = precomputed_projection
+        elif self.qkv_parallel is not None:
+            output = self.qkvgb_proj.forward_intermediate(hidden_states, ctx=ctx)
         elif attnres_partial_args is None:
             output, _ = self.qkvgb_proj(hidden_states, ctx=ctx)
         else:

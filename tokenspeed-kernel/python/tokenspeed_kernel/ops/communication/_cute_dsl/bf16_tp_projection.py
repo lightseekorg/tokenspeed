@@ -238,6 +238,11 @@ class Bf16TPColumnProjectionState:
         ):
             raise ValueError("BF16 TP column projection counts exceed capacity")
 
+    def borrow_column_output(self, owner_rows: tuple[int, ...]) -> torch.Tensor:
+        """Return local receive rows for consumption before the next projection."""
+        self._check_rows(owner_rows)
+        return self.receive[: owner_rows[self.rank]]
+
     def run(
         self,
         inputs: torch.Tensor,

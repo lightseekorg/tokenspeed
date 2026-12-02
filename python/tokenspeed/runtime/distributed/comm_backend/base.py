@@ -137,10 +137,11 @@ class CommBackend(ABC):
         weight: torch.Tensor,
         weight_scales: torch.Tensor | None,
         owner_rows: tuple[int, ...],
+        out: torch.Tensor,
         workspace: "ProjectionWorkspace",
-    ) -> torch.Tensor | None:
-        """Return fused output, or None when the ordinary path is selected."""
-        return None
+    ) -> bool:
+        """Run fused DP column-linear, or leave out untouched and return False."""
+        return False
 
     def try_fused_dp_row_linear(
         self,

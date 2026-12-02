@@ -322,13 +322,14 @@ per-rank gather of 120 KiB takes 6.7 us (NCCL 23.6 us), 944 KiB 18.1 us
 
 The column and row projection factories share a persistent BF16 GEMM on
 SM100/SM103. Peer tuples, owner counts and control storage derive from the
-projection group size. Both accept ordinary contiguous local
-inputs. Column projection returns the owner's receive-buffer view; row
-projection writes a caller-owned output. Every rank supplies the
-same physical row counts, including empty owners. Calls are serialized on one
+projection group size. Both accept ordinary contiguous local inputs.
+Ordinary projection outputs are independently owned; column intermediates may
+borrow the owner's receive-buffer view until the next call. MLA/DSA and KDA use
+this intermediate path for their QKV/gate projections. Every rank supplies
+the same physical row counts, including empty owners. Calls are serialized on one
 stream, and consumers must finish before that workspace is reused. Input
-exchange runs inside the GEMM launch; there is no separate input or output copy
-kernel. Column input exchange uses NVLink multicast.
+exchange runs inside the GEMM launch. Column input exchange uses NVLink multicast;
+borrowed intermediates avoid the copy into an independently owned output.
 
 `bf16_tp_projection.py` owns BF16 column/row buffers and preparation;
 `bf16_tp_projection_kernel.py` contains their shared GEMM and fused launches.

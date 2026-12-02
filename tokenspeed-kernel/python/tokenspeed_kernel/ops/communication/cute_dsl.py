@@ -760,12 +760,12 @@ if current_platform().is_nvidia:
         weight: torch.Tensor,
         weight_scales: None,
         owner_rows: tuple[int, ...],
-        out: torch.Tensor | None,
+        out: torch.Tensor,
     ) -> torch.Tensor:
         """Run BF16 all-gather, column GEMM and inverse all-to-all together.
 
-        A BF16 state (``Bf16TPColumnProjectionState``) pushes inputs inside its
-        GEMM and returns its receive buffer; other states write ``out``.
+        A borrowed receive view avoids the output copy. An independent ``out``
+        preserves its contents across later calls and state teardown.
 
         Args:
             state: Collectively prepared BF16 state, used serially on one stream.
@@ -774,28 +774,36 @@ if current_platform().is_nvidia:
             weight_scales: Explicit None; BF16 operands are not quantized.
             owner_rows: Physical row counts in group-rank order on every peer;
                 counts may differ or be zero.
-            out: Caller-owned contiguous BF16 [R, N] destination, or None to
-                return the BF16 receive view or allocate an ordinary destination.
+            out: Contiguous BF16 [R, N] destination. Use the state's
+                ``borrow_column_output`` for a same-stream intermediate.
 
         Returns:
-            For a BF16 state, a [R, N] view of its receive buffer, valid until
-            the next call on that state; otherwise out, valid across later
-            calls and state teardown. Destroy graphs referencing state before
-            closing it collectively.
+            out. Borrowed receive views remain valid until the next call on
+            that state. Destroy graphs before closing state collectively.
         """
         from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection import (
             Bf16TPColumnProjectionState,
         )
 
         if isinstance(state, Bf16TPColumnProjectionState):
-            if weight_scales is not None or out is not None:
+            if weight_scales is not None:
                 raise ValueError(
-                    "The BF16 column projection takes no scales and returns "
-                    "its receive buffer instead of writing out"
+                    "BF16 column projection does not accept quantization scales"
                 )
-            return state.run(inputs, weight, owner_rows)
-        if out is None:
-            out = inputs.new_empty((inputs.shape[0], state.output_size))
+            if (
+                out.shape != (inputs.shape[0], state.output_size)
+                or out.dtype != torch.bfloat16
+                or out.device != state.device
+                or not out.is_contiguous()
+            ):
+                raise ValueError(
+                    "BF16 column projection out must be contiguous BF16 local rows "
+                    "with the full output width on the state device"
+                )
+            result = state.run(inputs, weight, owner_rows)
+            if out.data_ptr() != result.data_ptr():
+                out.copy_(result)
+            return out
         return state.run(inputs, weight, weight_scales, owner_rows, out)
 
     @register_kernel(
