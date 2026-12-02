@@ -20,7 +20,8 @@
 
 """Distributed K3 stage-2 dispatch, stream-order and Multimem buffer checks.
 
-These run at TP4, TP8 and TP16 and check buffer lifetimes. The LL/BT/HT contracts are covered by the allreduce_fusion kernel tests.
+These run at TP4, TP8 and TP16 and check buffer lifetimes. The LL/BT/HT
+contracts are covered by the allreduce_fusion kernel tests.
 Run this file under torchrun with 4, 8, or 16 ranks.
 """
 
