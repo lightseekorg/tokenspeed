@@ -1012,6 +1012,9 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         disable_autotune=False,
         model_is_mrope=False,
         device=ib.device,
+        disable_prefill_graph=False,
+        prefill_graph_max_tokens=7,
+        prefill_graph_capture_sizes=None,
     )
     executor.input_buffers = ib
     executor.runtime_states = runtime

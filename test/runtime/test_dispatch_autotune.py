@@ -242,6 +242,19 @@ class _AutotuneConfig:
     model_is_mrope: bool = False
     prefill_only: bool = False
     decode_only_attention: bool = False
+    query_shard_size: int = 1
+    disable_prefill_graph: bool = False
+    prefill_graph_max_tokens: int = 0
+    prefill_graph_capture_sizes: list[int] | None = None
+
+
+def _eager_extend_events(span, speculative):
+    """The kernel platform's extra eager extends below ``span``."""
+    return [
+        event
+        for n in executor_module.extra_warmup_forward_rows(span)
+        for event in (("target", n), *([("draft_extend", n)] if speculative else []))
+    ]
 
 
 class _ModelRunnerDouble:
@@ -317,6 +330,7 @@ class _AutotuneExecutor:
 
     # autotune() and warm_kernels() both run the real traversal.
     _warm_kernels = ModelExecutor._warm_kernels
+    _warm_extend = ModelExecutor._warm_extend
 
     def _model_input_kwargs(self, num_tokens, bs, rows):
         return self._model_input_kwargs_hook(num_tokens, bs, rows)
@@ -486,6 +500,7 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
                 if speculative
                 else []
             ),
+            *_eager_extend_events(32 if chunk_size < 0 else chunk_size, speculative),
             *(["draft"] if speculative and not prefill_only else []),
             ("group", None),
             *(["save"] if not disabled else []),
@@ -496,7 +511,10 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
         tensor.fill_(1)  # Capture must be able to mutate warmup metadata later.
 
 
-def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(monkeypatch, tmp_path):
+@pytest.mark.parametrize("prefill_graph_max_tokens", [0, 64])
+def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
+    monkeypatch, tmp_path, prefill_graph_max_tokens
+):
     # The post-rebind warm-up runs the same forwards under kernel warmup, but
     # with profiling off and no cache load or save, so it allocates no tuning
     # workspace outside the rebind's reserve.
@@ -519,6 +537,7 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(monkeypatch, tmp_path)
             autotune_cache_key={},
             disable_autotune=False,
             prefill_only=False,
+            prefill_graph_max_tokens=prefill_graph_max_tokens,
         ),
         forward=forward,
         input_buffers=_InputBuffersDouble(
@@ -557,6 +576,7 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(monkeypatch, tmp_path)
         ("target", 16),
         ("draft_extend", 16),
         ("draft_experts", 16),
+        *([] if prefill_graph_max_tokens else _eager_extend_events(16, True)),
         "draft",
     ]
     assert not tuning_module.is_warming_up()
@@ -587,6 +607,7 @@ def test_a_query_sharding_engine_tunes_on_the_shards_rows(monkeypatch):
             world_group=(0, 1, 2, 3),
             global_rank=2,
             prefill_only=True,
+            query_shard_size=4,
         ),
         forward=forward,
         input_buffers=_InputBuffersDouble(
@@ -2281,8 +2302,9 @@ def test_startup_warmup_runs_on_the_serving_stream_only_on_npu(monkeypatch, is_n
     )
     executor.device_module = device_module
     executor.execution_stream = _StreamDouble("serving", log)
-    platform = type("_Platform", (), {"is_npu": is_npu})()
+    platform = type("_Platform", (), {"is_npu": is_npu, "is_cdna4": False})()
     monkeypatch.setattr(executor_module, "current_platform", lambda: platform)
+    monkeypatch.setattr(executor_module, "extra_warmup_forward_rows", lambda _: ())
     for name in ("load_autotune_cache", "save_autotune_cache"):
         monkeypatch.setattr(executor_module, name, lambda *args: None)
     monkeypatch.setattr(executor_module, "set_autotune_process_group", lambda g: None)

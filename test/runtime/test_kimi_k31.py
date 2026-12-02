@@ -1823,6 +1823,19 @@ def test_prefill_topk_matches_the_causal_reference(prefix_len, extend_len) -> No
         workspace_indices=selected.workspace_indices,
         kv_workspace_slots=selected.kv_workspace_slots,
     )
+    # The page table the record carries gives the slot map's slots.
+    assert selected.slot_page_table is not None
+    assert torch.equal(
+        workspace_topk_to_global_slots(
+            workspace_indices=selected.workspace_indices,
+            kv_workspace_slots=selected.kv_workspace_slots,
+            page_table=selected.slot_page_table,
+            page_size=selected.slot_page_size,
+            row_starts=selected.row_starts,
+            row_requests=selected.row_requests,
+        ),
+        chosen,
+    )
 
     for row in range(extend_len):
         visible = prefix_len + row + 1

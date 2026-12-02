@@ -198,6 +198,11 @@ class GlmDsaPrefillTopK:
     candidate_lens_cpu: torch.Tensor | None = None
     # DCP index metadata for owned-width tiles, reused by later indexer layers.
     dcp_index: DCPIndexMetadata | None = None
+    # Each row's request, and the page table and page size kv_workspace_slots
+    # was built from, which the slot conversion reads instead.
+    row_requests: torch.Tensor | None = None
+    slot_page_table: torch.Tensor | None = None
+    slot_page_size: int = 0
 
 
 @dataclass
@@ -987,6 +992,7 @@ class GlmDsaSparseAttentionMixin:
                 num_prefill_tokens=num_prefill_tokens,
                 topk=self.index_topk,
                 dcp_index=cached.dcp_index,
+                row_requests=cached.row_requests,
             )
 
         chunk_meta = ctx.attn_backend.chunked_prefill_metadata
@@ -1034,8 +1040,15 @@ class GlmDsaSparseAttentionMixin:
         torch.cumsum(seq_lens_cpu, dim=0, out=seq_cu_cpu[1:])
         row_starts_cpu = seq_cu_cpu.index_select(0, token_req_cpu)
         row_ends_cpu = row_starts_cpu + candidate_lens_cpu
-        seq_lens, row_starts, row_ends, kv_seq_lens = _int32_to_device(
-            (seq_lens_cpu, row_starts_cpu, row_ends_cpu, candidate_lens_cpu), device
+        seq_lens, row_starts, row_ends, kv_seq_lens, row_requests = _int32_to_device(
+            (
+                seq_lens_cpu,
+                row_starts_cpu,
+                row_ends_cpu,
+                candidate_lens_cpu,
+                token_req_cpu,
+            ),
+            device,
         )
         page_size = ctx.token_to_kv_pool.index_k_page_size
         max_pages = (max_seq_len + page_size - 1) // page_size
@@ -1066,6 +1079,7 @@ class GlmDsaSparseAttentionMixin:
             num_prefill_tokens=num_prefill_tokens,
             topk=self.index_topk,
             dcp_index=None,
+            row_requests=row_requests,
         )
 
     def _select_prefill_topk_rows(
@@ -1200,9 +1214,11 @@ class GlmDsaSparseAttentionMixin:
         num_prefill_tokens: int,
         topk: int,
         dcp_index: DCPIndexMetadata | None,
+        row_requests: torch.Tensor | None,
     ) -> GlmDsaPrefillTopK:
         """Prefill top-k of the round's rows. ``dcp_index`` is this forward's
-        previous indexer layer's DCP index metadata, or ``None``."""
+        previous indexer layer's DCP index metadata, or ``None``;
+        ``row_requests`` each row's request, if known."""
         q = indexer_output.query[:num_prefill_tokens].contiguous()
         # Raw BF16 weights view (may be column-split and noncompact); the top-k
         # scorer consumes the row/head strides and upcasts weights in-kernel.
@@ -1217,8 +1233,11 @@ class GlmDsaSparseAttentionMixin:
         placement = ctx.attn_backend.cache_placement(self.attn_mqa)
         history = None if placement is None else ctx.attn_backend.history_prefill_plan()
         owned_index = None
+        slot_page_table = page_table
+        slot_page_size = ctx.token_to_kv_pool.index_k_page_size
         if history is not None:
             kv_workspace_slots = history.slots
+            slot_page_table, slot_page_size = history.page_table, history.page_size
             workspace_indices, topk_lens = self._select_history_prefill_topk_rows(
                 ctx,
                 history,
@@ -1309,6 +1328,9 @@ class GlmDsaSparseAttentionMixin:
             row_ends=row_ends,
             candidate_lens_cpu=candidate_lens_cpu,
             dcp_index=owned_index,
+            row_requests=row_requests,
+            slot_page_table=None if row_requests is None else slot_page_table,
+            slot_page_size=slot_page_size,
         )
 
     def _select_history_prefill_topk_rows(
@@ -1933,6 +1955,10 @@ class GlmDsaSparseAttentionMixin:
             topk_slots=workspace_topk_to_global_slots(
                 workspace_indices=prefill_topk.workspace_indices,
                 kv_workspace_slots=prefill_topk.kv_workspace_slots,
+                page_table=prefill_topk.slot_page_table,
+                page_size=prefill_topk.slot_page_size,
+                row_starts=prefill_topk.row_starts,
+                row_requests=prefill_topk.row_requests,
             ),
             topk_lens=prefill_topk.topk_lens,
             max_seq_len=prefill_topk.max_seq_len,
