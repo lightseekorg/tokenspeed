@@ -679,6 +679,42 @@ def test_linear_attnres_partials_gfx1250_rejects_unsupported_tokens() -> None:
         )
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or "gfx1250" not in getattr(torch.cuda.get_device_properties(0), "gcnArchName", ""),
+    reason="gfx1250 is required",
+)
+@pytest.mark.parametrize("tokens", [16, 48, 192, 511, 512, 1024])
+@pytest.mark.parametrize("output_size", [3648, 3808, 6288])
+def test_linear_attnres_partials_gfx1250_multitoken_fallback_uses_gluon(
+    monkeypatch, tokens: int, output_size: int
+) -> None:
+    import tokenspeed_kernel.ops.gemm as gemm_api
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        use_gluon_largem_gfx1250,
+    )
+
+    hidden, weight, blocks, scores, scratch = _kimi3_linear_attnres_inputs(
+        tokens, output_size
+    )
+    projection = Mock(wraps=gemm_api.mm)
+    monkeypatch.setattr(gemm_api, "mm", projection)
+    out = torch.empty(tokens, output_size, device="cuda", dtype=torch.bfloat16)
+
+    actual = linear_attnres_partials(
+        hidden, weight, blocks, *scores, *scratch, eps=1e-6, out=out
+    )
+
+    assert actual is out
+    if use_gluon_largem_gfx1250(tokens, 7168, output_size):
+        projection.assert_not_called()
+    else:
+        projection.assert_called_once_with(hidden, weight, out=out)
+    _assert_linear_attnres_matches_composition(
+        hidden, weight, blocks, scores, scratch, actual
+    )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm is required")
 def test_linear_attnres_partials_cuda_portable_strided_inputs() -> None:
     generator = torch.Generator(device="cuda").manual_seed(37)

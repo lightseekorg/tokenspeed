@@ -3116,6 +3116,15 @@ def linear_attnres_partials(
             out.copy_(projected)
         else:
             out = projected
+    elif (
+        hidden_states.is_cuda
+        and current_platform().is_cdna5
+        and weight.shape[0] != weight.shape[1]
+    ):
+        # gfx1250 has no tuned hipBLASLt table; mm takes the Gluon GEMMs.
+        # A square weight would read as K-major there.
+        if _try_gluon_largem_gfx1250(hidden_states, weight, out=out) is None:
+            mm(hidden_states, weight, out=out)
     else:
         if override is None and solution is None:
             autotune_bf16_gemm(hidden_states, weight)
