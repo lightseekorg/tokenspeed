@@ -66,13 +66,17 @@ def kda_retained_panel(
     d_channel,
     values,
     keys,
+    first=0,
 ):
-    """Reconstruct one owned [value, key] panel from accepted FP32 records."""
+    """Reconstruct one owned [value, key] panel from accepted FP32 records.
+
+    Records before ``first`` must already be applied to ``running``.
+    """
     slot = slot.to(gl.int64)
     head = head.to(gl.int64)
     values = values.to(gl.int64)
     keys = keys.to(gl.int64)
-    for position in range(length):
+    for position in range(first, length):
         history_position = position.to(gl.int64)
         u = gl.load(
             correction
