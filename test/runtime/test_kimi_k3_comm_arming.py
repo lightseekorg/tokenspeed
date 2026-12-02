@@ -617,13 +617,16 @@ def test_attention_producer_window(monkeypatch, rows, eligible, platform):
 @pytest.mark.parametrize(
     "rows,is_cdna4,is_cdna5,eligible",
     [
-        (64, True, False),
-        (192, True, False),
-        (200, True, True),
-        (201, True, False),
-        (8192, True, True),
-        (8200, True, False),
-        (512, False, False),
+        (64, True, False, False),
+        (192, True, False, False),
+        (200, True, False, True),
+        (201, True, False, False),
+        (8192, True, False, True),
+        (8200, True, False, False),
+        (200, False, True, True),
+        (8192, False, True, True),
+        (8200, False, True, False),
+        (512, False, False, False),
     ],
 )
 def test_attention_mix_window(monkeypatch, rows, is_cdna4, is_cdna5, eligible):
@@ -730,7 +733,9 @@ def _staged_projection_comm(monkeypatch, staged):
     comm.mapping = SimpleNamespace(attn=SimpleNamespace(tp_size=8, tp_group=(0, 1)))
     monkeypatch.setattr(module.K3AttnComm, "staged_projection", staged)
     monkeypatch.setattr(
-        module, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
+        module,
+        "current_platform",
+        lambda: SimpleNamespace(is_cdna4=False, is_cdna5=False),
     )
     return module, comm
 
