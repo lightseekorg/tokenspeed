@@ -3495,7 +3495,7 @@ class ModelExecutor:
         self,
         req_pool_indices: list[int],
         *,
-        remote_prefill: scheduler.Forward.Batch | None = None,
+        remote_prefill: scheduler.Forward.Batch,
     ) -> None:
         """Clear backend restore state before publishing RDMA destinations.
 
@@ -3508,10 +3508,7 @@ class ModelExecutor:
         slots = [int(slot) for slot in req_pool_indices]
         self.execution_stream.wait_stream(self.default_stream)
         with self.device_module.stream(self.execution_stream):
-            if (
-                remote_prefill is not None
-                and self.attn_backend.needs_remote_cache_admissions
-            ):
+            if self.attn_backend.needs_remote_cache_admissions:
                 admissions = RemoteCacheAdmission.from_prefill(remote_prefill, slots)
                 self.attn_backend.prepare_remote_cache_admissions(admissions)
             else:

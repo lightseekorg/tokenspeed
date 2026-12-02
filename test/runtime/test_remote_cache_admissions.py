@@ -24,6 +24,8 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
+from tokenspeed_engine import scheduler as ts
+
 from tokenspeed.runtime.execution.device import DeviceHandle
 from tokenspeed.runtime.execution.model_executor import ModelExecutor
 from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
@@ -33,7 +35,6 @@ from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
 from tokenspeed.runtime.layers.attention.backends.remote_cache import (
     RemoteCacheAdmission,
 )
-from tokenspeed_engine import scheduler as ts
 
 
 def test_remote_admission_owns_absolute_frontier_and_destination_rows():
