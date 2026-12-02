@@ -43,8 +43,8 @@ import torch.distributed as dist
 from torch import nn
 
 from tokenspeed.runtime.layers.moe.peer_weights import (
-    MoEPeerWeights,
-    peer_weights_controller_for,
+    PeerStorageController,
+    peer_weight_controllers_for,
 )
 from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
 
@@ -84,7 +84,7 @@ def _agree_group_errors(
         raise local_error
 
 
-def _require_owned_updates(model: nn.Module, controller: MoEPeerWeights) -> None:
+def _require_owned_updates(model: nn.Module, controller: PeerStorageController) -> None:
     """Refuse a session whose model cannot write its owned peer shards."""
     if not controller.owned_updates_enabled:
         raise RuntimeError(
@@ -123,7 +123,7 @@ def weight_update_session(
             ``cpu_group`` before yielding or quiescing peer weight owners.
     """
     opened: list[BaseCausalLM] = []
-    peer_controllers: list[MoEPeerWeights] = []
+    peer_controllers: list[PeerStorageController] = []
     setup_error: BaseException | None = None
     try:
         if require_complete and not models:
@@ -135,13 +135,13 @@ def weight_update_session(
                         f"{type(model).__name__} cannot validate "
                         "a complete weight update"
                     )
-                controller = peer_weights_controller_for(model)
-                if controller is not None:
+                controllers = peer_weight_controllers_for(model)
+                for controller in controllers:
                     _require_owned_updates(model, controller)
-                    peer_controllers.append(controller)
+                peer_controllers.extend(controllers)
                 continue
-            controller = peer_weights_controller_for(model)
-            if controller is not None:
+            controllers = peer_weight_controllers_for(model)
+            for controller in controllers:
                 _require_owned_updates(model, controller)
             if model._weight_update_active:
                 raise RuntimeError(
@@ -155,8 +155,7 @@ def weight_update_session(
                 model.abort_weight_update()
                 raise
             opened.append(model)
-            if controller is not None:
-                peer_controllers.append(controller)
+            peer_controllers.extend(controllers)
             if require_complete:
                 names = model.required_weight_update_names()
                 if not isinstance(names, set) or any(
