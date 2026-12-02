@@ -220,7 +220,8 @@ def test_cuda_mxfp8_row_gather_sorted_path_does_not_recompile_per_batch():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cuda_host_uint8_row_gather_does_not_recompile_across_tables():
-    small = torch.arange(20 * 64, dtype=torch.uint8).reshape(20, 64).pin_memory()
+    """Varying row counts and strides must not recompile uint8 gather."""
+    small = torch.arange(32 * 64, dtype=torch.uint8).reshape(32, 64).pin_memory()
     padded = (
         torch.arange(37 * 96, dtype=torch.uint8).reshape(37, 96).pin_memory()[:, :64]
     )
@@ -237,6 +238,12 @@ def test_cuda_host_uint8_row_gather_does_not_recompile_across_tables():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cuda_mxfp8_row_gather_warmup_covers_sorted_threshold_and_strides():
+    """Warmup covers sorted, unsorted, and misaligned MXFP8 gather paths.
+
+    Verifies that warming up on a small batch precompiles the unsorted,
+    misaligned-slice, and sorted duplicate-fanout kernels with zero
+    subsequent Triton compilations.
+    """
     generator = torch.Generator().manual_seed(7)
     warm_table = _mxfp8_table(32, 256, generator).pin_memory()
     warm_ids = torch.randint(0, 32, (2, 4), device="cuda:0", dtype=torch.int64)
