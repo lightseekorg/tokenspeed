@@ -215,6 +215,52 @@ os.execv(sys.executable, [sys.executable, *args, "--dry-run"])
     assert json.loads(result.stdout)["runner"] == "b200-1gpu"
 
 
+@pytest.mark.parametrize(
+    ("name", "minutes"),
+    [
+        ("ut-runtime-1gpu-part-ii", 90),
+        ("ut-tokenspeed-kernel-part-i", 90),
+        ("ut-runtime-prefix-cache-e2e", 60),
+    ],
+)
+def test_pack_step_time_limit_follows_the_task(tmp_path, name, minutes):
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    (commands / "scontrol").write_text("#!/bin/sh\necho RealMemory=1024\n")
+    (commands / "srun").write_text("""#!/usr/bin/env python3
+import json,sys
+from pathlib import Path
+mounts = next(a.split("=",1)[1] for a in sys.argv if a.startswith("--container-mounts="))
+directory = Path(next(m.rsplit(":",1)[0] for m in mounts.split(",") if m.endswith(":/workspace/.ci-artifacts")))
+(directory / "argv.json").write_text(json.dumps(sys.argv))
+(directory / "result.json").write_text(json.dumps({"ok": True}))
+""")
+    for executable in commands.iterdir():
+        executable.chmod(0o755)
+    source = tmp_path / "source.tar"
+    with tarfile.open(source, "w"):
+        pass
+    packed = [PackedTask(Task(f"{name}.yaml", name, "ut", "b200-1gpu", 1), False, "")]
+    runs = tmp_path / "runs"
+    script = render_pack_script(packed, source, runs, tmp_path / "cache", "image")
+    result = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PATH": f"{commands}:{os.environ['PATH']}",
+            "SLURM_JOB_ID": "123",
+            "SLURM_CPUS_ON_NODE": "8",
+            "SLURMD_NODENAME": "node",
+            "SLURM_TMPDIR": str(tmp_path),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    argv = json.loads((runs / "123/0/argv.json").read_text())
+    assert f"--time={minutes}" in argv
+
+
 @pytest.mark.parametrize("failure", ["exit", "missing", "optional"])
 def test_pack_keeps_sibling_results_and_reports_failure(tmp_path, failure):
     """Run the generated shell, replacing only the unavailable Slurm boundary."""
