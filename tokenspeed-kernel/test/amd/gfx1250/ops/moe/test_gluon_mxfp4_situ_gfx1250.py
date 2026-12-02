@@ -429,3 +429,37 @@ def test_gfx1250_small_route_fp8_quantize_matches_standalone(
     assert torch.equal(routed.view(torch.uint8), expected.view(torch.uint8))
     for actual, reference in zip(route[1:], plain[1:]):
         assert torch.equal(actual, reference)
+
+
+@pytest.mark.parametrize("scaled", [False, True], ids=["unscaled", "scaled"])
+@pytest.mark.parametrize("num_tokens", [64, 192, 288, 1024])
+def test_gfx1250_fp8_route_casts_in_the_routing_launch(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int, scaled: bool
+) -> None:
+    generator = torch.Generator(device="cuda").manual_seed(11 + num_tokens)
+    hidden_states = torch.randn(
+        num_tokens, 3584, dtype=torch.bfloat16, device="cuda", generator=generator
+    )
+    topk_ids = (
+        torch.rand(num_tokens, 896, device="cuda", generator=generator)
+        .topk(16, dim=1)
+        .indices.to(torch.int32)
+    )
+    topk_weights = torch.rand(num_tokens, 16, device="cuda", generator=generator)
+    scale = (
+        torch.full((1,), 0.37, dtype=torch.float32, device="cuda") if scaled else None
+    )
+    expected = fused._quantize_fp8_activation(hidden_states, scale)
+    plain = fused._precomputed_topk_route(topk_weights, topk_ids, 896)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("the FP8 route launched the standalone cast")
+
+    monkeypatch.setattr(fused, "_quantize_fp8_activation", fail)
+    *route, routed = fused._precomputed_topk_route_fp8(
+        topk_weights, topk_ids, 896, hidden_states, scale
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(routed.view(torch.uint8), expected.view(torch.uint8))
+    for actual, reference in zip(route[1:], plain[1:]):
+        assert torch.equal(actual, reference)
