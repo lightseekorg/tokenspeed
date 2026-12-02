@@ -1676,6 +1676,7 @@ def test_owner_topology_and_reject_invalid_recipes():
 def test_pool_strides_owner_fences_and_no_redundant_fields():
     backend = _backend("cpu", 2)
     pool = backend.cache_pool
+    assert pool.layer_accesses_wait_for_load is True
     waited: list[int] = []
 
     class _Tracker:
@@ -1726,7 +1727,9 @@ def test_pool_strides_owner_fences_and_no_redundant_fields():
 def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
     tracker_at_capture, declared
 ):
-    """A Host tail hit loads the global R1 block into page 2 while a captured
+    """Replay waits for a delayed Host load before writing a global page.
+
+    A Host tail hit loads the global R1 block into page 2 while a captured
     prefill segment writes new rows into its upper half via ``write_global``.
     With the H2D held back on the load stream, the replay must wait before the
     segment (using the noted layerwise wait when declared and captured with the
@@ -1736,6 +1739,7 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     ts = pytest.importorskip("tokenspeed_engine.scheduler")
+    from contextlib import nullcontext
     from unittest.mock import patch
 
     from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
@@ -1949,7 +1953,7 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
                         main_rope_cache=None,
                     )
                 else:
-                    # Around the fence, as an undeclared pool's accessor may write.
+                    # Bypass the fence, as an undeclared pool accessor may.
                     dsv41.cache_scatter(
                         new_main, raw_global, tail_slots, backend.global_format
                     )
@@ -1989,7 +1993,18 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
 
                 pool.__class__ = Undeclared
             try:
-                with maybe_inference_mode():
+                replay_guard = (
+                    patch.object(
+                        pool.layerwise_load_tracker,
+                        "wait_for_all_layers",
+                        side_effect=AssertionError(
+                            "declared replay must use noted layer waits"
+                        ),
+                    )
+                    if tracker_at_capture and declared
+                    else nullcontext()
+                )
+                with replay_guard, maybe_inference_mode():
                     result = owner.replay(
                         ctx,
                         torch.ones(bucket, dtype=torch.int64),
