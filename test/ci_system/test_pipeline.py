@@ -1957,7 +1957,15 @@ def test_execute_task_retries_eval_after_command_failure(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     ("group", "expected"),
     [
-        ("npu", ["tokenspeed-npu-arm64"]),
+        (
+            "npu",
+            [
+                "tokenspeed-npu-arm64-1npu",
+                "tokenspeed-npu-arm64-2npu",
+                "tokenspeed-npu-arm64-4npu",
+                "tokenspeed-npu-arm64-8npu",
+            ],
+        ),
         ("amd-mi350", ["amd-mi35x-1gpu-test"]),
         ("amd-mi450", ["amd-mi450-1gpu", "amd-mi45x-cpu-test"]),
         ("amd", ["amd-mi35x-1gpu-test", "amd-mi450-1gpu", "amd-mi45x-cpu-test"]),
@@ -1976,7 +1984,10 @@ def test_build_matrix_keeps_npu_separate_from_gpu_groups(
         _default_body(
             "ut-vendors",
             [
-                "tokenspeed-npu-arm64",
+                "tokenspeed-npu-arm64-1npu",
+                "tokenspeed-npu-arm64-2npu",
+                "tokenspeed-npu-arm64-4npu",
+                "tokenspeed-npu-arm64-8npu",
                 "amd-mi35x-1gpu-test",
                 "amd-mi450-1gpu",
                 "amd-mi45x-cpu-test",
@@ -2558,3 +2569,18 @@ def test_stale_torch_extension_cleanup_fails_if_lock_survives(tmp_path, monkeypa
 def test_jit_cache_env_keeps_explicit_overrides():
     env = {"RUNNER_NAME": "gb200-1gpu-0", "TRITON_CACHE_DIR": "/mnt/triton"}
     assert "TRITON_CACHE_DIR" not in get_jit_cache_env(env)
+
+
+def test_npu_model_task_can_plan_eval(capsys):
+    repo_root = Path(__file__).resolve().parents[2]
+    result = pipeline.execute_task(
+        config="test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml",
+        runner="tokenspeed-npu-arm64-1npu",
+        work_dir=str(repo_root),
+        dry_run=True,
+        print_plan=True,
+        result_json=None,
+    )
+    assert result == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["stages"] == ["install", "server", "eval.install", "eval"]
