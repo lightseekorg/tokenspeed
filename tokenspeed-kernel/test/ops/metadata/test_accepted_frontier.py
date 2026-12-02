@@ -27,6 +27,7 @@ from tokenspeed_kernel.numerics.torch.metadata import (
 )
 from tokenspeed_kernel.ops.metadata import advance_accepted_frontier
 
+
 def _accelerator_device() -> str:
     if torch.cuda.is_available():
         return "cuda"
