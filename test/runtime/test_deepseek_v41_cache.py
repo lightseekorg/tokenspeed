@@ -1781,6 +1781,9 @@ class _ReplayDeviceExecutor:
     _cache_kvp_rank: int
     drafter: Any
 
+    def complete_pending_drafting(self) -> None:
+        """No-op settle hook called by DeviceHandle.execute."""
+
 
 class _V41ReplayHarness(NamedTuple):
     """CUDA backend, executor, handle, context, and PrefillGraph for replay."""
@@ -1930,8 +1933,8 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         chunked_prefill_size=bucket,
         vocab_size=2,
         input_vocab_size=2,
-        context_len=backend.config.context_len,
-        physical_context_len=backend.config.context_len,
+        context_len=backend.context_len,
+        physical_context_len=backend.context_len,
         device="cuda",
         gpu_id=torch.cuda.current_device(),
         global_rank=0,
