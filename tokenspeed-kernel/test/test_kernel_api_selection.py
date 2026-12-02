@@ -4522,7 +4522,7 @@ def test_kimi3_mxfp4_situ_selection_on_cdna4(
     # Only the TP applies read the fused router's expert sort, at the decode
     # widths it sorts itself.
     if ep_size == 1:
-        assert plan["sorted_route_rows"] == frozenset(range(8, 193))
+        assert plan["sorted_route_rows"] == frozenset(range(2, 289))
         assert plan["sorted_route_block_size"] == 16
     else:
         assert plan["sorted_route_rows"] == frozenset()

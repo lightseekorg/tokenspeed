@@ -138,11 +138,13 @@ def test_kimi3_mla_projection_owns_schedule_selection() -> None:
         return_value=SimpleNamespace(is_cdna4=True, is_cdna5=False),
     ):
         decode = kimi3_mla_qkv_gate_projection(torch.ones(1, 5), weight, 6)
-        prefill = kimi3_mla_qkv_gate_projection(torch.ones(33, 5), weight, 6)
+        verify = kimi3_mla_qkv_gate_projection(torch.ones(512, 5), weight, 6)
+        prefill = kimi3_mla_qkv_gate_projection(torch.ones(513, 5), weight, 6)
 
     assert decode.packed is not None
+    assert verify.packed is not None
     assert prefill.packed is None
-    expected = torch.nn.functional.linear(torch.ones(33, 5), weight)
+    expected = torch.nn.functional.linear(torch.ones(513, 5), weight)
     torch.testing.assert_close(prefill.qkv, expected[:, :6])
     torch.testing.assert_close(prefill.gate, expected[:, 6:])
 

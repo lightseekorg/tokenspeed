@@ -37,7 +37,7 @@ from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 from tokenspeed_kernel.ops.attention.dsv41.triton import cache_pack, cache_unpack
 from tokenspeed_kernel.ops.kvcache.triton import index_k_layernorm_fp8_scatter
 from tokenspeed_kernel.selection import NoKernelFoundError
-from utils import is_cdna4
+from utils import assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip(
@@ -189,8 +189,9 @@ def test_decode_scores(captured_logits, heads, q_len):
         )
 
 
-@pytest.mark.parametrize("heads", [32, 64])
-def test_prefill_scores(captured_logits, heads):
+def _check_prefill_scores(captured_logits, heads, **launch) -> None:
+    """Score 300 ragged rows over 3000 workspace keys against the FP32
+    reference."""
     torch.manual_seed(1)
     pages, rows, tokens = 80, 3000, 300
     plane, keys = _mxfp4_plane(
@@ -213,12 +214,67 @@ def test_prefill_scores(captured_logits, heads):
         page_size=_PAGE,
         q_scales=q_scales,
         index_k_format="mxfp4",
+        **launch,
     )
-    (logits,) = captured_logits
+    logits = torch.cat(captured_logits)
     columns = torch.arange(rows, device="cuda")[None]
     live = (columns >= starts[:, None]) & (columns < ends[:, None])
     want = _reference(values, weights, keys[workspace])
     _assert_scores(torch.where(live, logits, 0.0), torch.where(live, want, 0.0))
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+def test_prefill_scores(captured_logits, heads):
+    _check_prefill_scores(captured_logits, heads)
+
+
+@pytest.mark.parametrize("tile", sparse_mla._MXFP4_PREFILL_TILES[32])
+def test_prefill_scores_on_every_tile(captured_logits, monkeypatch, tile):
+    monkeypatch.setattr(sparse_mla, "_MXFP4_PREFILL_TILES", {32: (tile,)})
+    _check_prefill_scores(captured_logits, 32)
+
+
+def test_prefill_scores_under_the_logits_budget(captured_logits):
+    """A 200-row logits budget scores the 300 rows over several launches."""
+    _check_prefill_scores(captured_logits, 32, max_logits_bytes=200 * 3000 * 4)
+
+
+def test_prefill_warmup_covers_every_tile():
+    torch.manual_seed(4)
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    # From this width on, 1024 rows of 16-row programs give every CU two.
+    width = 2048 * ((2 * cus + 63) // 64)
+    plane, _ = _mxfp4_plane(
+        torch.randn(width, _DIM, device="cuda", dtype=torch.bfloat16)
+    )
+    q, q_scales, _ = _mxfp4_query(1024, 32)
+    weights = torch.rand(1024, 32, device="cuda")
+
+    def score(shape, warm_variants=False):
+        tokens, rows = shape
+        ends = torch.randint(1, rows + 1, (tokens,), device="cuda", dtype=torch.int32)
+        sparse_mla.launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
+            q[:tokens],
+            weights[:tokens],
+            torch.randperm(width, device="cuda")[:rows],
+            (ends // 3).to(torch.int32),
+            ends,
+            topk=2048,
+            softmax_scale=_SCALE,
+            index_k_cache=plane,
+            page_size=_PAGE,
+            q_scales=q_scales[:tokens],
+            index_k_format="mxfp4",
+            warm_variants=warm_variants,
+        )
+
+    # Each tile in turn: the widest, the narrower chunk, the 8-row tile.
+    assert_warmup_covers(
+        (sparse_mla.gluon_dsa_prefill_topk_fp8_rows_gfx950,),
+        lambda: score((64, 4608), warm_variants=True),
+        score,
+        ((1024, width), (1024, width // 2), (64, 4608)),
+    )
 
 
 @pytest.mark.parametrize("rows,requests", [(8, None), (512, 2)])
