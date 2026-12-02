@@ -224,31 +224,55 @@ def test_out_of_range_ids_leave_guard_pages(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
-def test_no_recompile_across_pool_sizes_and_index_offsets():
-    def launch(num_blocks, offset, index_dtype):
+@pytest.mark.parametrize("indexed", [False, True])
+def test_no_recompile_across_pool_sizes_and_index_offsets(indexed):
+    def launch(num_blocks, offset, index_dtype_pair, rows):
+        source_dtype, destination_dtype = index_dtype_pair
         conv = torch.randn(num_blocks, 8, 4, dtype=torch.bfloat16, device="cuda")
         state = torch.randn(num_blocks, 2, 7, 9, dtype=torch.bfloat16, device="cuda")
         # Offset slices of larger index buffers, as the runtime hands them over.
-        src = torch.zeros(8, dtype=index_dtype, device="cuda")[offset : offset + 4]
-        dst = torch.zeros(8, dtype=index_dtype, device="cuda")[offset : offset + 4]
+        src = torch.zeros(8, dtype=source_dtype, device="cuda")[offset : offset + 4]
+        dst = torch.zeros(8, dtype=destination_dtype, device="cuda")[
+            offset : offset + 4
+        ]
         src.copy_(torch.tensor([2, 0, num_blocks - 1, num_blocks]))
         dst.copy_(torch.tensor([3, 1, -1, num_blocks + 1]))
+        src, dst = src[:rows], dst[:rows]
         expected_conv = conv.clone()
         expected, expected_history = torch_prepare_prefill_state_inputs(
             expected_conv, state, src, dst
         )
         actual, history = prepare_prefill_state_inputs(
-            conv, state, src, dst, dtype=torch.bfloat16
+            conv, state, src, dst, dtype=None if indexed else torch.bfloat16
         )
-        _assert_bitwise(actual, expected)
+        if indexed:
+            expected_dtype = torch.promote_types(source_dtype, destination_dtype)
+            assert (
+                actual.read_indices.dtype
+                == actual.write_indices.dtype
+                == expected_dtype
+            )
+            assert torch.equal(
+                actual.read_indices, torch.where(expected_history, src, -1)
+            )
+            valid_destination = (dst > 0) & (dst < num_blocks)
+            assert torch.equal(
+                actual.write_indices, torch.where(valid_destination, dst, -1)
+            )
+        else:
+            _assert_bitwise(actual, expected)
         assert torch.equal(history, expected_history)
         _assert_bitwise(conv, expected_conv)
 
-    index_dtypes = (torch.int32, torch.int64)
+    index_dtype_pairs = (
+        (torch.int32, torch.int32),
+        (torch.int64, torch.int64),
+        (torch.int32, torch.int64),
+    )
 
     def warm():
-        for index_dtype in index_dtypes:
-            launch(8, 0, index_dtype)
+        for index_dtype_pair in index_dtype_pairs:
+            launch(8, 0, index_dtype_pair, 4)
         torch.cuda.synchronize()
 
     assert_warmup_covers(
@@ -256,10 +280,10 @@ def test_no_recompile_across_pool_sizes_and_index_offsets():
         warm,
         lambda case: launch(*case),
         [
-            (num_blocks, offset, index_dtype)
+            (num_blocks, offset, index_dtype_pair, offset if indexed else 4)
             for num_blocks in (16, 17, 32, 65)
             for offset in (1, 2, 3)
-            for index_dtype in index_dtypes
+            for index_dtype_pair in index_dtype_pairs
         ],
     )
 

@@ -711,19 +711,19 @@ requiring full server initialization. Decode treats in-forward production as
 a no-op; GDS retains the publication filters but does not use LRU demotion hints.
 
 Capacity prefill graphs (`backends/state/prefill_capacity.py`) keep this
-contract at a captured request count: an unused request slot scans one
-padding row past the live tokens, its state-block index is negative so the
-masked state writer (`store_state_rows`) drops its result, and the padded
-output rows are zeroed by a device-side bound the capture cannot freeze. The
-live tokens keep the packing of the unpadded forward, so a capture of any
-request count matches eager bit for bit; nothing about padding reaches the
-cache or the scheduler. On a server that writes in-forward State checkpoints
+contract at a captured request capacity. An indexed GDN scan skips unused
+request slots with zero tokens. Scans that require positive lengths process
+one padding row per unused slot. Negative state-write indices suppress
+cache stores for padding, and a device-side bound zeroes padded output rows.
+Live tokens keep the packing of the unpadded forward, so each capture
+matches eager bit for bit. On a server that writes in-forward State checkpoints
 (`ServerArgs.writes_state_checkpoints_in_forward`, which `GdnAttnBackend`
 takes at construction), the GDN layers of a forward that writes one stay
 captured too. Their capacity metadata keeps one fixed checkpoint slot per
 request slot, and the captured scan stores a state at every multiple of the
 bound pool's prefix granularity, which divides every checkpoint offset, into
-a float32 scratch that all captured shapes share (`CapacityCheckpointLayout`).
+a scratch buffer in the scan's state dtype that all captured shapes share
+(`CapacityCheckpointLayout`).
 Before each use the refresh rewrites in place each sequence's state count and
 each live checkpoint's scratch row, token index and block; an unused slot
 keeps an in-range token index and block `-1`, which the masked writers of the

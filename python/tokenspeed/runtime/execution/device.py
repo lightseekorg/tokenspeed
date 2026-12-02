@@ -1676,10 +1676,10 @@ def probe_arena_floor(
 ) -> int:
     """Parent blocks a probe arena needs for the widest row the boot fabricates.
 
-    Both terms track a knob: the ladder is built from the resolved prefill-graph
-    ceiling, which is a default rather than zero when unset, and a capture
-    batch size, configured or the default, fabricates that many rows. Returned
-    rather than inlined so a test can assert the number instead of the source.
+    The resolved prefill-graph ceiling and the request capacities determine
+    how many rows a prefill fabricates. Budget for the widest indexed GDN
+    capture because the selected scan's indexing support is resolved when
+    the backend binds its state pool.
     A narrowing model's decoder ladder (``decoder_rows_per_request`` is its
     ``max_decoder_rows_per_request``, None for other models) fabricates one
     request per decoder window of a bucket within the forward's token budget,
@@ -1695,15 +1695,29 @@ def probe_arena_floor(
     )
     from tokenspeed.runtime.execution.prefill_graph import (
         PREFILL_DEFAULT_CAPTURE_REQUESTS,
+        prefill_token_bucket_ceiling,
+    )
+    from tokenspeed.runtime.layers.attention.registry import (
+        resolve_model_linear_attention,
     )
     from tokenspeed.runtime.utils.server_args import EXTEND_GRAPH_SPEC_ALGORITHMS
 
-    tokens = max(max_forward_tokens, _resolve_prefill_graph_max_tokens(server_args))
+    prefill_graph_tokens = _resolve_prefill_graph_max_tokens(server_args)
+    tokens = max(max_forward_tokens, prefill_graph_tokens)
     capture_batch_sizes = server_args.prefill_graph_capture_batch_sizes
     if capture_batch_sizes is None:
-        capture_batch_sizes = [
-            min(PREFILL_DEFAULT_CAPTURE_REQUESTS, server_args.max_num_seqs)
-        ]
+        default_requests = PREFILL_DEFAULT_CAPTURE_REQUESTS
+        if (
+            resolve_model_linear_attention(model_config) == "gdn"
+            and prefill_graph_tokens > 0
+            and not server_args.disable_prefill_graph
+            and decoder_rows_per_request is None
+            and server_args.mapping.attn.dp_size == 1
+        ):
+            default_requests = prefill_token_bucket_ceiling(
+                prefill_graph_tokens, server_args.chunked_prefill_size
+            )
+        capture_batch_sizes = [min(default_requests, server_args.max_num_seqs)]
     return probe_arena_parent_blocks(
         max_forward_tokens=tokens,
         context_len=model_config.context_len,

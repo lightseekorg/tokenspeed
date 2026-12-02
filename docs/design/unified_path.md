@@ -2296,9 +2296,9 @@ GEMM arithmetic.
 ### Capturing recurrent layers in the outer graph
 
 `CapacityPrefillBackend` (`state/prefill_capacity.py`) owns this contract for
-KDA, Mamba2, and GDN; each subclass only states which forwards it admits, whether
-uncaptured shapes also run the capacity layout, and whether that layout stores
-in-forward State checkpoints.
+KDA, Mamba2, and GDN. Each subclass declares the forwards it admits, the
+padding the scan accepts, and whether the capacity layout applies to eager
+forwards or stores in-forward State checkpoints.
 Supported pure-extend forwards use `prepare_prefill_metadata` before eager
 execution, startup capture, and replay. This consumer-stream seam builds or
 refreshes `CapacityPrefillMetadata` with the selected token and request capacities.
@@ -2328,18 +2328,25 @@ Mamba2, uncaptured shapes keep the scheduler metadata. The scan chunks each
 sequence from its own start, so captures of any request count match eager bit
 for bit.
 
+When the selected GDN scan supports indexed state, eager and captured prefills
+pass the layer's State pool and its read and write block vectors. Fresh
+requests use a read index of `-1` to start from zero, and padding uses write
+index `-1`. Shared prefix pages remain read-only. The scan writes each live
+final state to its working block. Convolution history preparation maps the
+null page and out-of-range block ids to `-1` in those vectors.
+
 A forward writing in-forward State checkpoints
 (`--enable-state-checkpoint-in-forward`) runs inline too: GDN is told the flag
 at construction, and its capacity metadata then keeps one fixed checkpoint slot
 per request slot (a row writes at most one). The captured scan stores a state
 at every page of the bound pool's prefix granularity, which divides every
-checkpoint offset, into one float32 scratch that all shapes share (forwards
-run in stream order), with a row per page of the widest captured token
-capacity. Before each use the refresh rewrites, in one pinned upload and a
-few device copies, each sequence's state count and each live checkpoint's
-scratch row, token index and block; an unused slot keeps an in-range token
-index and block `-1`, which the masked writers of the conv window and the
-recurrent state skip. The stored states are the scan's own, so the checkpoint
+checkpoint offset, into one scratch that all shapes share in stream order.
+The scratch uses the pool dtype for indexed scans and float32 for dense scans,
+with a row per page of the widest captured token capacity. Before each use one
+pinned upload and a few device copies refresh each sequence's state count
+and each live checkpoint's scratch row, token index and block. An unused
+slot keeps an in-range token index and block `-1`, which the masked writers
+of the conv window and the recurrent state skip. The stored states are the scan's own, so the checkpoint
 blocks match eager bit for bit; the cost is the extra scratch writes and the
 shared scratch. A backend without the flag, and every other family, keeps such
 a forward on its live metadata at the eager break. There KDA, whose scan
@@ -2366,29 +2373,38 @@ ordinary route: host cache-step callbacks must remain live, and DP admission
 must stay rank-uniform. Retained metadata rejects a replacement cache pool; graph
 release and recapture remain the orchestrator's responsibility.
 
-Replay uses a captured request capacity; live counts, row identities and
-lengths can change. The outer owner captures request capacities from
-`prefill_graph_capture_batch_sizes` (unset: 4 requests, capped by `max_num_seqs`
-per DP rank and the bucket, and at least the minimum count per token bucket)
-with one variant per token bucket and request count. `ModelExecutorConfig`
-requires this field explicitly: factories forward the configured list or `None`
-for the default, so missing configuration wiring fails at
-construction. Token buckets still follow the shared prefill token ladder.
-Capture requests have positive lengths and fit the model context and request
-buffers. At replay, unused execution slots have zero convolution length,
-negative state-block indices and one padding row each in the scan, past the
-live tokens. Native scans still receive only positive-length sequences;
-padding owns no cache blocks and its scan result reaches none: the masked
-state writer (`store_state_rows`) drops rows whose block is negative, and the
-padded output rows are zeroed by a device-side bound the capture cannot
-freeze. The live context and scheduler/MLA request counts remain unchanged.
-Selection reserves `live_tokens + padded_requests` in the token bucket; a full
-bucket can use the next existing token bucket, otherwise the ordinary fallback
-remains. Startup autotuning uses the same dummy-batch builder with an explicit
+Replay uses a captured request capacity and refreshes live counts, row
+identities and lengths. Capture requests have positive lengths and fit the
+model context and request buffers. At replay, unused slots have zero
+convolution length and both state-block indices are `-1`. The live context,
+scheduler and full-attention breaks use the actual request count. The
+recurrent layer zeroes padded output rows using the live device boundary.
+
+An indexed GDN scan skips repeated boundaries and writes no state or
+checkpoints for an empty slot. Each eligible token bucket captures one inline
+graph. Its capacity defaults to `max_num_seqs` per attention-DP rank. An
+explicit `prefill_graph_capture_batch_sizes` list selects its largest value.
+The token count of each bucket caps its capacity. The startup memory probe
+budgets pages for the widest candidate capture before the GDN backend binds
+the state pool.
+A four-slot capture of 2048 tokens can replay lengths `[2048, 0, 0, 0]`
+with cumulative offsets `[0, 2048, 2048, 2048, 2048]`. Any live request
+count up to the capacity can use the smallest fitting token bucket,
+including a full one.
+
+Scans that require positive lengths capture one variant per configured
+request count that fits the bucket. The default is 4 slots, bounded by the
+rank-local request limit, the token bucket and the minimum count required
+by the model context. Each unused slot scans one padding row past the live
+tokens and the masked state writer drops its result.
+Selection reserves `live_tokens + padded_requests` and can use the next
+existing bucket when the smallest bucket is full.
+
+Startup autotuning uses the same dummy-batch builder with an explicit
 minimum request count, `ceil(num_tokens / context_len)`, independent of the
 configured capture request counts. Its token budget also respects rank-local
 request capacity. Request counts exceeding captured capacity retain the
-ordinary attention break and eager KDA. Replay refresh includes
+ordinary attention breaks. Replay refresh includes
 `scan_query_start_loc`, which the recurrent dispatcher consumes, as well as
 the convolution boundary and existing int64 mirror. Unifying metadata does not
 imply zero padding cost.
