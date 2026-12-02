@@ -2120,7 +2120,10 @@ They retain the original role boundaries; the unclassified series are unchanged.
 The metrics relay carries a bounded `request_type` of `text`, `multimodal` or `video`;
 reporter-specific names belong to the output plugin. Pre-extracted frames are video when the processor marks their item as video;
 ordinary image items stay multimodal, without guessing from timestamp text.
-Packers must preserve video precedence when combining image and video items.
+Packers preserve video precedence with `metric_has_video`, a CPU int64 tensor
+of shape `[1]` and value 1 in item metadata. This statistics-only marker survives
+prepared metadata and cache transport without changing execution modality, pad
+IDs, draft input restoration or encoder batching.
 ## Process replacement boundary
 
 A headless launcher owns every rank it starts, including node zero. A rank

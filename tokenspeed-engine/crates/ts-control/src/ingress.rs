@@ -250,7 +250,14 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
                 if inputs
                     .mm_items
                     .iter()
-                    .any(|item| item.modality == ts_wire::Modality::Video) =>
+                    .any(|item| {
+                        item.modality == ts_wire::Modality::Video
+                            || item.model_specific_data.get("metric_has_video").is_some_and(|flag| {
+                                matches!(flag.dtype.as_str(), "int64" | "<i8")
+                                    && flag.shape == [1]
+                                    && flag.data.as_ref() == 1i64.to_le_bytes()
+                            })
+                    }) =>
             {
                 RequestMedia::Video
             }
@@ -1570,7 +1577,13 @@ mod tests {
         let img = image(vec![(0, 1)], None);
         let mut video = image(vec![(2, 3)], None);
         video.modality = ts_wire::Modality::Video;
+        let mut mixed = img.clone();
+        mixed.model_specific_data = ts_wire::Dict(vec![(
+            "metric_has_video".to_owned(),
+            ts_wire::Tensor { dtype: "int64".to_owned(), shape: vec![1], data: 1i64.to_le_bytes().to_vec().into() },
+        )]);
         for (items, expected) in [
+            (vec![mixed], RequestMedia::Video),
             (vec![], RequestMedia::Text),
             (vec![img.clone()], RequestMedia::Multimodal),
             (vec![video.clone()], RequestMedia::Video),
