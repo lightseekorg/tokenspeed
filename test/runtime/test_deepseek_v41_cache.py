@@ -1679,9 +1679,6 @@ def test_pool_strides_owner_fences_and_no_redundant_fields():
     pool = backend.cache_pool
     assert pool.layer_accesses_wait_for_load is True
 
-    class _UndeclaredV41Pool(DeepseekV41CachePool):
-        """Subclass omitting ``layer_accesses_wait_for_load``."""
-
     undeclared = _UndeclaredV41Pool(
         pool.arena,
         layer_num=pool.layer_num,
