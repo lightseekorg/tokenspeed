@@ -3529,6 +3529,15 @@ def _largest_max_tokens_per_rank(profile: _Profile, world_size: int) -> int:
 
 
 class GluonPetitCapacity(NamedTuple):
+    """The largest workspace Gluon Petit fits for one MoE shape and EP size.
+
+    Attributes:
+        profile: Name of the Petit profile that serves the shape, such as
+            ``"dsv41_flash"``.
+        max_tokens_per_rank: Most tokens one rank may send per call, a
+            multiple of Petit's 32-row sorted-token block.
+    """
+
     profile: str
     max_tokens_per_rank: int
 
@@ -3538,7 +3547,16 @@ def gluon_petit_capacity(
 ) -> GluonPetitCapacity | None:
     """Largest per-rank token capacity Petit fits for a MoE layer of this shape.
 
-    Returns None when no Petit profile serves the shape at ``ep_size``.
+    Args:
+        num_experts: Routed experts per MoE layer, across all EP ranks.
+        top_k: Routed experts each token is sent to.
+        hidden_size: Width of the routed experts' input and output rows.
+        intermediate_size: Each routed expert's logical intermediate width.
+        ep_size: Expert-parallel world size the workspace spans.
+
+    Returns:
+        The serving profile and its largest per-rank capacity, or None when no
+        Petit profile serves the shape at ``ep_size``.
     """
     profile = _profile_for(num_experts, top_k, hidden_size, intermediate_size)
     if profile is None or ep_size not in profile.world_sizes:

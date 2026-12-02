@@ -27,6 +27,9 @@ from typing import TYPE_CHECKING
 from tokenspeed_kernel.platform import current_platform
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.moe.gluon import GluonPetitCapacity
+
+    from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -254,7 +257,17 @@ def decode_tokens_per_rank(
     speculative_num_draft_tokens: int | None,
 ) -> int:
     """Tokens one attention-DP rank feeds a full decode step: its share of
-    --max-num-seqs, each request at the speculative verify width."""
+    --max-num-seqs, each request at the speculative verify width.
+
+    Args:
+        max_num_seqs: The server's ``--max-num-seqs``.
+        attn_dp_size: The number of attention data-parallel ranks.
+        speculative_algorithm: The speculative algorithm, or None without
+            speculation.
+        speculative_num_draft_tokens: The tokens each request verifies per
+            step. Resolved whenever ``speculative_algorithm`` is set; None, and
+            unused, without speculation.
+    """
     verify_tokens = (
         speculative_num_draft_tokens if speculative_algorithm is not None else 1
     )
@@ -262,8 +275,10 @@ def decode_tokens_per_rank(
 
 
 def gluon_petit_model_capacity(
-    server_args: ServerArgs, model_config, draft_model_config
-):
+    server_args: ServerArgs,
+    model_config: ModelConfig,
+    draft_model_config: ModelConfig | None,
+) -> GluonPetitCapacity | None:
     """Gluon Petit's per-rank token capacity for the served models, or None
     without Petit on CDNA4.
 
