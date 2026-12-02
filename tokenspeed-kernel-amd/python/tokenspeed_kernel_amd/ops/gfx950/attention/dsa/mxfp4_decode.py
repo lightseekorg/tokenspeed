@@ -103,7 +103,8 @@ def _issue_tile(
 ):
     """Start the async copies of ``tile``'s selected rows into one LDS stage:
     E2M1 codes, UE8M0 exponents and the BF16 RoPE key. Keys past the split's
-    end, past ``valid_len`` or at -1 slots copy in as zero bytes."""
+    end, past ``valid_len`` or at -1 slots copy in as zero bytes. Returns the
+    keys' row offsets, -1 where masked, which the tile's softmax mask reuses."""
     D_V: gl.constexpr = 512
     D_ROPE: gl.constexpr = 64
     CODE_BYTES: gl.constexpr = D_V // 2
@@ -113,47 +114,48 @@ def _issue_tile(
 
     live = tile < tile_end
     idx_base = gl.minimum(tile, LAST_TILE) * TILE_K
-    local_c = gl.arange(0, TILE_K, layout=gl.SliceLayout(0, blk_codes))
     local_s = gl.arange(0, TILE_K, layout=gl.SliceLayout(0, blk_scales))
-    local_r = gl.arange(0, TILE_K, layout=gl.SliceLayout(0, blk_krope))
-    idx_c = _load_selected(topk_indices, idx_row, idx_base + local_c, TOPK)
-    idx_s = _load_selected(topk_indices, idx_row, idx_base + local_s, TOPK)
-    idx_r = _load_selected(topk_indices, idx_row, idx_base + local_r, TOPK)
-    valid_c = live & ((tile * TILE_K + local_c) < valid_len) & (idx_c >= 0)
-    valid_s = live & ((tile * TILE_K + local_s) < valid_len) & (idx_s >= 0)
-    valid_r = live & ((tile * TILE_K + local_r) < valid_len) & (idx_r >= 0)
-    row_c = _row_offset(gl.where(valid_c, idx_c, 0), page_size, page_stride, ROW_BYTES)
-    row_s = _row_offset(gl.where(valid_s, idx_s, 0), page_size, page_stride, ROW_BYTES)
-    # The BF16 view's element offset; page strides are even.
-    row_r = (
-        _row_offset(gl.where(valid_r, idx_r, 0), page_size, page_stride, ROW_BYTES) // 2
+    # One load of the tile's slots; the three copies and the softmax mask
+    # share its row offsets (-1 marks a masked key).
+    idx = _load_selected(topk_indices, idx_row, idx_base + local_s, TOPK)
+    valid = live & ((tile * TILE_K + local_s) < valid_len) & (idx >= 0)
+    row = gl.where(
+        valid,
+        _row_offset(gl.where(valid, idx, 0), page_size, page_stride, ROW_BYTES),
+        -1,
     )
+    row_c = gl.convert_layout(row, gl.SliceLayout(0, blk_codes))
+    row_r = gl.convert_layout(row, gl.SliceLayout(0, blk_krope))
+    valid_s = row >= 0
+    valid_c = row_c >= 0
+    valid_r = row_r >= 0
+    row_s = gl.multiple_of(gl.maximum(row, 0), [16])
+    row_c = gl.multiple_of(gl.maximum(row_c, 0), [16])
+    # The BF16 view's element offset; page strides are even.
+    row_r = gl.multiple_of(gl.maximum(row_r, 0), [16]) // 2
     offs_b = gl.arange(0, CODE_BYTES, layout=gl.SliceLayout(1, blk_codes))
     offs_g = gl.arange(0, GROUPS, layout=gl.SliceLayout(1, blk_scales))
     offs_r = gl.arange(0, D_ROPE, layout=gl.SliceLayout(1, blk_krope))
     gl.amd.cdna4.async_copy.buffer_load_to_shared(
         dest=dst_codes,
         ptr=kv,
-        offsets=(row_c[None, :] + offs_b[:, None].to(tl.int64)).to(tl.int32),
+        offsets=row_c[None, :] + offs_b[:, None],
         mask=valid_c[None, :],
     )
     gl.amd.cdna4.async_copy.buffer_load_to_shared(
         dest=dst_scales,
         ptr=kv,
-        offsets=(row_s[None, :] + (CODE_BYTES + offs_g[:, None]).to(tl.int64)).to(
-            tl.int32
-        ),
+        offsets=row_s[None, :] + (CODE_BYTES + offs_g[:, None]),
         mask=valid_s[None, :],
     )
     gl.amd.cdna4.async_copy.buffer_load_to_shared(
         dest=dst_krope,
         ptr=kv_rope,
-        offsets=(row_r[None, :] + (ROPE_START + offs_r[:, None]).to(tl.int64)).to(
-            tl.int32
-        ),
+        offsets=row_r[None, :] + (ROPE_START + offs_r[:, None]),
         mask=valid_r[None, :],
     )
     gl.amd.cdna4.async_copy.commit_group()
+    return row
 
 
 @gluon.jit(
@@ -302,7 +304,7 @@ def _mxfp4_sparse_decode_kernel(
         gl.bfloat16, [BLOCK_H, TILE_K], layout=sh_probs
     )
     # The first tile's rows are in flight while the query is quantized.
-    _issue_tile(
+    row_next = _issue_tile(
         topk_indices,
         idx_row,
         tile_start,
@@ -383,7 +385,6 @@ def _mxfp4_sparse_decode_kernel(
     )
     q_rope_dot = gl.convert_layout(q_rope.to(gl.bfloat16), dot_qrope_a)
 
-    local_offs_mma = gl.arange(0, TILE_K, layout=gl.SliceLayout(0, softmax_layout))
     offs_h_mma = hg_offset + gl.arange(0, BLOCK_H, layout=softmax_scalar_layout)
     mask_h_mma = offs_h_mma < num_heads
     m_i = gl.full(
@@ -398,9 +399,10 @@ def _mxfp4_sparse_decode_kernel(
     for i in range(num_tiles):
         tile = tile_start + i
         cur = i % 2
+        row_cur = row_next
         # The next tile's rows land in the other stage behind this tile's
         # products; past the split's end the copies are fully masked.
-        _issue_tile(
+        row_next = _issue_tile(
             topk_indices,
             idx_row,
             tile + 1,
@@ -420,15 +422,7 @@ def _mxfp4_sparse_decode_kernel(
             blk_scales,
             blk_krope,
         )
-        live = tile < tile_end
-        idx_m = _load_selected(
-            topk_indices,
-            idx_row,
-            gl.minimum(tile, (TOPK + TILE_K - 1) // TILE_K - 1) * TILE_K
-            + local_offs_mma,
-            TOPK,
-        )
-        valid_mma = live & ((tile * TILE_K + local_offs_mma) < valid_len) & (idx_m >= 0)
+        valid_mma = gl.convert_layout(row_cur, gl.SliceLayout(0, softmax_layout)) >= 0
         gl.amd.cdna4.async_copy.wait_group(1)
 
         codes_cur = smem_codes.index(cur)
