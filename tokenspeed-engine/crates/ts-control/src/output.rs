@@ -38,6 +38,11 @@ use crate::{
     request_timing::EventStamp,
 };
 
+type ClassifiedRequestSample = (ts_metrics::RequestMetricKind, f64, ts_metrics::RequestMedia);
+
+/// Destinations and output clock for one collected TPOT observation.
+type TpotObservation<'a> = (&'a mut Vec<f64>, &'a mut Vec<ClassifiedRequestSample>, f64);
+
 const NUMERICAL_ERROR: &str = "Request terminated: numerical corruption (NaN logits or \
      out-of-vocab sample) detected during generation.";
 
@@ -545,7 +550,7 @@ pub struct RequestMetrics {
     /// Time from request creation to its first output token.
     pub ttft_seconds: Vec<f64>,
     /// Classified observations: kind, value, and normalized request media type.
-    pub classified_samples: Vec<(ts_metrics::RequestMetricKind, f64, ts_metrics::RequestMedia)>,
+    pub classified_samples: Vec<ClassifiedRequestSample>,
     /// Time from request creation to its end (role-specific end boundary).
     pub request_seconds: Vec<f64>,
     /// Decode phase: first token to request end (plain and decode roles).
@@ -598,7 +603,7 @@ pub struct OutputProcessor {
     prompt_tokens: u64,
     cache_hit_tokens: u64,
     ttft_seconds: Vec<f64>,
-    classified_samples: Vec<(ts_metrics::RequestMetricKind, f64, ts_metrics::RequestMedia)>,
+    classified_samples: Vec<ClassifiedRequestSample>,
     request_seconds: Vec<f64>,
     decode_seconds: Vec<f64>,
     tpot_seconds: Vec<f64>,
@@ -2087,12 +2092,8 @@ impl OutputProcessor {
         metrics_enabled: bool,
         role: Role,
         samples: &'a mut Vec<f64>,
-        classified: &'a mut Vec<(ts_metrics::RequestMetricKind, f64, ts_metrics::RequestMedia)>,
-    ) -> Option<(
-        &'a mut Vec<f64>,
-        &'a mut Vec<(ts_metrics::RequestMetricKind, f64, ts_metrics::RequestMedia)>,
-        f64,
-    )> {
+        classified: &'a mut Vec<ClassifiedRequestSample>,
+    ) -> Option<TpotObservation<'a>> {
         (metrics_enabled && role != Role::Prefill).then(|| (samples, classified, wall_seconds()))
     }
 
@@ -2105,11 +2106,7 @@ impl OutputProcessor {
         stream_interval: i64,
         spec_num_tokens: Option<usize>,
         metrics_enabled: bool,
-        tpot_observation: Option<(
-            &mut Vec<f64>,
-            &mut Vec<(ts_metrics::RequestMetricKind, f64, ts_metrics::RequestMedia)>,
-            f64,
-        )>,
+        tpot_observation: Option<TpotObservation<'_>>,
     ) -> Option<StreamedOutput> {
         if !state.output_due(stream_interval) {
             return None;
