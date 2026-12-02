@@ -916,9 +916,8 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
 
     std::vector<SharedL2Operation> shared_l2_operations;
     if (shared_l2_proxy_) {
-        // What the build's Device hits used, and what its admissions no
-        // longer hold: the lookups they consumed, and the load-backs that
-        // landed since the last plan.
+        // What the build's Device hits used, and the lookup entries no
+        // request or load-back holds any longer.
         shared_l2_operations = shared_l2_proxy_->NextOperations(coordinator_.TakeDeviceHits());
         // The writes the finishes started pin their sources already: every
         // plan carries them, as it does a finish's Host store, so a round

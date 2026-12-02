@@ -239,6 +239,116 @@ def test_plan_adapter_leaves_a_shared_l2_pools_commands_to_the_host():
     assert cache_ops_from_plan(plan, request_admission={}.__getitem__) == ((), ())
 
 
+def _prefill_with_shared_l2_hit(device_pages, prompt_tokens, hit_tokens):
+    config = _config(
+        role="prefill",
+        num_device_pages=device_pages,
+        num_host_pages=65,
+        disable_l2_cache=False,
+        host_group_packing=(1,),
+        cache_groups=[
+            ts.CacheGroupConfig(
+                "full",
+                2,
+                device_pages,
+                ts.AttnKind.Full,
+                transfer_policy=ts.CacheTransferPolicy.FullSuffix,
+            )
+        ],
+        shared_l2_config=ts.SharedL2Config(
+            max_writes_in_flight=2, max_keys_per_write=8
+        ),
+    )
+    scheduler = ts.Scheduler(config)
+    spec = ts.RequestSpec()
+    spec.request_id = "read-hit"
+    spec.tokens = list(range(1, prompt_tokens + 1))
+    spec.max_new_tokens = 1
+    scheduler.submit_requests([spec])
+    ready = ts.ExecutionEvent()
+    ready.add_event(ts.PD.BootstrappedEvent(spec.request_id))
+    ready.add_event(ts.PD.DestinationReadyEvent(spec.request_id))
+    scheduler.advance(ready)
+    [lookup] = scheduler.start_shared_l2_lookups()
+    keys = [(0, 0, page, 0) for page in lookup[1][: hit_tokens // 2]]
+    scheduler.apply_shared_l2_answers(
+        [
+            (
+                spec.request_id,
+                7,
+                hit_tokens,
+                hit_tokens,
+                None,
+                [(key, 0, 11 + i) for i, key in enumerate(keys)],
+            )
+        ]
+    )
+    plan = scheduler.next_execution_plan()
+    [load] = [op for op in plan.cache if type(op).__name__ == "LoadBackOp"]
+    return scheduler, spec.request_id, keys, load.op_ids[0]
+
+
+def test_shared_l2_input_does_not_block_admission_for_a_duplicate_store():
+    scheduler, rid, _, load_id = _prefill_with_shared_l2_hit(10, 15, 12)
+    result = ts.ForwardEvent.ExtendResult()
+    result.request_id = rid
+    result.tokens = [99]
+    landed = ts.ExecutionEvent()
+    landed.add_event(ts.Cache.LoadBackDoneEvent(load_id))
+    landed.add_event(result)
+    scheduler.advance(landed)
+    handoff = scheduler.next_execution_plan()
+    assert handoff.remote_decode is not None
+
+    done = ts.ExecutionEvent()
+    done.add_event(ts.PD.SucceededEvent(rid))
+    scheduler.advance(done)
+
+    newcomer = ts.RequestSpec()
+    newcomer.request_id = "next"
+    newcomer.tokens = [100, 101, 102]
+    newcomer.max_new_tokens = 1
+    scheduler.submit_requests([newcomer])
+    ready = ts.ExecutionEvent()
+    ready.add_event(ts.PD.BootstrappedEvent(newcomer.request_id))
+    ready.add_event(ts.PD.DestinationReadyEvent(newcomer.request_id))
+    scheduler.advance(ready)
+    [lookup] = scheduler.start_shared_l2_lookups()
+    scheduler.apply_shared_l2_answers([(lookup[0], 0, 0, 0, None, [])])
+    plan = scheduler.next_execution_plan()
+    assert [rid for batch in plan.forward for rid in batch.request_ids] == ["next"]
+    releases = [
+        op.ticket for op in plan.cache if type(op).__name__ == "SharedL2ReleaseOp"
+    ]
+    assert releases == [7]
+
+
+def test_shared_l2_input_hold_is_released_after_abort():
+    scheduler, rid, _, load_id = _prefill_with_shared_l2_hit(32, 7, 4)
+    abort = ts.ForwardEvent.Abort()
+    abort.request_id = rid
+    cancelled = ts.ExecutionEvent()
+    cancelled.add_event(ts.Cache.LoadBackDoneEvent(load_id))
+    cancelled.add_event(abort)
+    scheduler.advance(cancelled)
+    waiting = scheduler.next_execution_plan()
+    releases = [
+        op.ticket for op in waiting.cache if type(op).__name__ == "SharedL2ReleaseOp"
+    ]
+
+    result = ts.ForwardEvent.ExtendResult()
+    result.request_id = rid
+    landed = ts.ExecutionEvent()
+    landed.add_event(ts.PD.TransferStoppedEvent(rid))
+    landed.add_event(result)
+    scheduler.advance(landed)
+    plan = scheduler.next_execution_plan()
+    releases.extend(
+        op.ticket for op in plan.cache if type(op).__name__ == "SharedL2ReleaseOp"
+    )
+    assert releases == [7]
+
+
 @pytest.mark.parametrize(
     "kind",
     [

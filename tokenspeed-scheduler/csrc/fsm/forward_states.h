@@ -181,10 +181,10 @@ struct AdmissionResources {
     // With a shared L2 pool: the prompt's lookup. It is handed out once, and
     // the prompt is admitted only once the lookup is settled, so a prefix
     // the pool holds is not recomputed. shared_l2_hit_blocks pins the proxy
-    // Host entries the answer mirrored until this state goes: admission
-    // consumes it (the load-back it starts holds its sources itself), or the
-    // request leaves. shared_l2_kv_tokens is how far the answer said the
-    // pool's KV reaches: past the hit, a junction the first chunk is cut at.
+    // Host entries the answer mirrored: admission moves them into the
+    // request's forward resources, or the request leaves. shared_l2_kv_tokens
+    // is how far the answer said the pool's KV reaches: past the hit, a
+    // junction the first chunk is cut at.
     SharedL2LookupState shared_l2_lookup_state{SharedL2LookupState::kNotAsked};
     std::vector<CacheBlockRef> shared_l2_hit_blocks;
     std::int32_t shared_l2_kv_tokens{0};
@@ -222,6 +222,9 @@ struct ForwardResources {
     // when the request reserves none.
     std::vector<std::vector<CacheBlockRef>> copy_in_blocks;
     CacheProgress cache_progress;
+    // Keep input hits mirrored through prefill publication, avoiding
+    // duplicate Device store pins.
+    std::vector<CacheBlockRef> shared_l2_hit_blocks;
     // Forwards scheduled for this request whose results have not come back.
     // More than one is normal under the overlap schedule, which plans the
     // next step before committing the previous one.

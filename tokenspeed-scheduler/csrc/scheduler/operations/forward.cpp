@@ -1087,11 +1087,15 @@ DecodeOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::Sc
     // purpose: overlap plans the decode BEFORE the result lands, and the
     // device fills the input from its in-flight capture. A restored request
     // is quiescent at its first decode, so LastToken() is the landed input.
-    const bool needs_bootstrap_token = request->Is<fsm::PrefillDone>() && config_.role != Role::kFused;
+    const bool first_decode = request->Is<fsm::PrefillDone>();
+    const bool needs_bootstrap_token = first_decode && config_.role != Role::kFused;
     const bool needs_explicit_token = needs_bootstrap_token || request->ResumedByRestore();
     const std::int32_t explicit_token = needs_explicit_token ? request->LastToken() : -1;
     std::vector<std::int32_t> spec_candidate_ids =
         config_.role == Role::kP && needs_bootstrap_token ? request->TakeSpecCandidates() : std::vector<std::int32_t>{};
+    if (first_decode && config_.role != Role::kP) {
+        request->ForwardResourcesRef().shared_l2_hit_blocks.clear();
+    }
     // The event builds a fresh Decoding, so the restore marker is consumed here.
     DecodeOperation operation = applyDecodeEvent(*request, std::move(event), config_.role, config_.decode_input_tokens,
                                                  coordinator_, cache_group_ids_);

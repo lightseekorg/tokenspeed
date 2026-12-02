@@ -45,6 +45,7 @@ SchedulePrefillFirstChunkEvent::operator()(Submitted&& state) {
         .block_tables = std::move(block_tables_),
         .copy_in_blocks = std::move(copy_in_blocks_),
         .cache_progress = std::move(cache_progress_),
+        .shared_l2_hit_blocks = std::move(state.admission.shared_l2_hit_blocks),
         .results_in_flight = 0,
     };
     // A local hit re-feeds the replay window before it (bounded replay). A

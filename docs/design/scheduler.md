@@ -175,10 +175,14 @@ pool* entry of `event-loop.md`.
   page the owner pinned under the answer's ticket; from there admission,
   junction cuts and load-back are the Host L2 code. The prompt's
   pre-admission state holds the entries
-  (`AdmissionResources::shared_l2_hit_blocks`): dropping it lets them go,
-  while a load-back the admission started holds its sources until its ACK.
+  (`AdmissionResources::shared_l2_hit_blocks`), then admission moves them
+  into its forward resources. They stay through prefill publication, so
+  input pages already in the pool need no duplicate Device store pins.
+  Local decoding drops these holds when it starts; an offloaded prefill
+  keeps them until its resources retire. A load-back independently holds
+  its copy sources until its ACK.
   Each plan drops a ticket's proxy entries from its answer's last one back,
-  up to the first one a waiting prompt or a load-back still holds, and
+  up to the first one a request or a load-back still holds, and
   releases the tickets left without an entry: an entry nothing
   holds stays while a later one of its ticket is held, and the owner keeps
   the ticket's pages pinned meanwhile.
