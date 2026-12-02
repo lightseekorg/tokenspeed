@@ -226,9 +226,10 @@ BF16 logits in place. Decode rows take the causal row lengths of the other
 length-aware selectors and get unordered local offsets that
 `local_topk_to_global_slots` maps to slots; prefill rows take their
 `[row_start, row_end)` candidate range and get offsets relative to its start,
-as `indexer_topk_prefill` gives. The selected values are exact; equal scores at
-the threshold may select any of the tied keys, so batch-invariant selection
-keeps its own path. Elsewhere the leaves keep `persistent_topk` (decode) and
+as `indexer_topk_prefill` gives. The KPool dense decode selects pools with
+`gvr_decode_topk` as well. The selected values are exact; equal scores at the
+threshold may select any of the tied keys, so batch-invariant selection keeps
+its own path. Elsewhere the leaves keep `persistent_topk` (decode) and
 `indexer_topk_prefill` (prefill). The FP8 fused prefill scorer, which never
 materializes logits, is unchanged.
 
