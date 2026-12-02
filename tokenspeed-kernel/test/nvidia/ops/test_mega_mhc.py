@@ -128,7 +128,7 @@ def test_packed_decode_mhc_replays_new_inputs_and_weights(enable_pdl, request):
     with assert_no_cute_compile():
         args["pre"] = args["pre"].t().contiguous().t()
         assert try_mhc_decode_boundary(**args, packed_weight=packed) is None
-        for rows in (0, 1, 15, 336, 337):
+        for rows in (0, 1, 15, 126, 224, 230, 336, 337):
             args = _inputs(rows, 5120, 20)
             weight = args.pop("weight")
             if rows in (0, 337):

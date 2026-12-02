@@ -69,10 +69,20 @@ def prepare_mhc_decode_weight(
     *,
     out: torch.Tensor | None,
 ) -> torch.Tensor | None:
-    """Pack a [24, 4*H] mixer and warm the single-wave decode kernels.
+    """Pack a mixer and warm the single-wave decode kernels.
 
-    Unsupported weights return None. On reload, update the output in place
-    because CUDA graphs retain its address.
+    Args:
+        weight: FP32 mixer of shape [24, 4 * 5120] on a supported CUDA device.
+        sinkhorn_iters: Positive number of Sinkhorn iterations.
+        out: Packed buffer to refresh in place for CUDA Graph replay, or None
+            for first-time preparation.
+
+    Returns:
+        The packed buffer, or None for unsupported inputs when out is None.
+
+    Raises:
+        ValueError: If a refresh has unsupported inputs or an incompatible out
+            buffer.
     """
     if (
         weight.shape != (24, 4 * 5120)

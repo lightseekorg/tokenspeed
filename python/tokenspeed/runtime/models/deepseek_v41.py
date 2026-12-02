@@ -2037,6 +2037,7 @@ class V41HCPost:
 
 
 _MHC_ATTN_MAX_ROWS = 16
+# FFN performance cutoff, currently equal to mhc_boundary.SINGLE_WAVE_ROWS.
 _MHC_FFN_MAX_ROWS = 336
 
 
@@ -2211,7 +2212,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         # The packed join reads BF16 and changes the mixer's reduction order.
         if (
             self.ffn_norm.weight.dtype != torch.bfloat16
-            or global_server_args_dict.get("disaggregation_mode") == "prefill"
+            or global_server_args_dict["disaggregation_mode"] == "prefill"
             or global_server_args_dict["numerics"] in BITWISE_ENVELOPES
         ):
             return
