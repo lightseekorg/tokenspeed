@@ -1853,11 +1853,20 @@ def _attention_mla_project_value_amd(
     batch: int = 1,
     heads: int = 12,
     use_gate: bool = False,
+    k_major: bool = False,
 ) -> object:
     attention = torch.empty((batch, heads, 512), dtype=torch.bfloat16)
-    weight = torch.empty((heads, 512, 128), dtype=torch.bfloat16)
+    if k_major:
+        weight = torch.empty((heads, 128, 512), dtype=torch.bfloat16).transpose(1, 2)
+    else:
+        weight = torch.empty((heads, 512, 128), dtype=torch.bfloat16)
     out = torch.empty((batch, heads * 128), dtype=torch.bfloat16)
     gate = torch.empty_like(out) if use_gate else None
+    if use_gate and k_major:
+        # A row of a wider fused projection, as the K3.1 decode passes it.
+        gate = torch.empty((batch, 2 * heads * 128), dtype=torch.bfloat16)[
+            :, heads * 128 :
+        ]
     return _attention_mla_pkg.mla_project_value(
         attention,
         weight,
@@ -6694,6 +6703,35 @@ _CASES = [
         "gluon_mla_project_value_gfx1250",
         lambda: _attention_mla_project_value_amd(batch=8, use_gate=True),
         id_suffix="batch8-sigmoid-gate",
+    ),
+    _case(
+        _is_cdna5,
+        "cdna5",
+        "attention",
+        "mla_project_value",
+        "gluon_mla_project_value_k_major_gfx1250",
+        lambda: _attention_mla_project_value_amd(k_major=True),
+        id_suffix="k-major",
+    ),
+    _case(
+        _is_cdna5,
+        "cdna5",
+        "attention",
+        "mla_project_value",
+        "gluon_mla_project_value_k_major_gfx1250",
+        lambda: _attention_mla_project_value_amd(batch=8, use_gate=True, k_major=True),
+        id_suffix="k-major-batch8-strided-gate",
+    ),
+    _case(
+        _is_cdna5,
+        "cdna5",
+        "attention",
+        "mla_project_value",
+        "gluon_mla_project_value_k_major_gfx1250",
+        lambda: _attention_mla_project_value_amd(
+            batch=128, heads=16, use_gate=True, k_major=True
+        ),
+        id_suffix="k-major-batch128",
     ),
     _case(
         _is_cdna5,

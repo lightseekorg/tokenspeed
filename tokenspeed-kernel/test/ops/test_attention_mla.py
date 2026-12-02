@@ -1211,19 +1211,26 @@ def test_mla_project_value_fallback_preserves_fp32_gate_math(
     assert not torch.equal(output, attention.reshape(1, 1) * gate.sigmoid())
 
 
-@pytest.mark.parametrize("batch", [1, 8])
+@pytest.mark.parametrize("k_major", [False, True], ids=["latent-major", "k-major"])
+@pytest.mark.parametrize("batch", [1, 8, 128])
 def test_mla_project_value_amd_batches(
     device: str,
     batch: int,
+    k_major: bool,
 ) -> None:
     if not (platform.is_cdna4 or platform.is_cdna5):
         pytest.skip("batched MLA value projection requires CDNA4 or CDNA5")
-    if platform.is_cdna4 and batch not in {1, 2, 4}:
-        pytest.skip("gfx950 MLA value projection supports batches 1, 2, and 4")
+    if platform.is_cdna4 and (k_major or batch not in {1, 2, 4}):
+        pytest.skip("gfx950 MLA value projection takes contiguous batches 1, 2, 4")
+    if not k_major and batch > 8:
+        pytest.skip("gfx1250 latent-major value projection takes batches up to 8")
 
     torch.manual_seed(73 + batch)
     attention = torch.randn(batch, 12, 512, device=device, dtype=torch.bfloat16)
     weight = torch.randn(12, 512, 128, device=device, dtype=torch.bfloat16)
+    contiguous_weight = weight
+    if k_major:
+        weight = weight.transpose(1, 2).contiguous().transpose(1, 2)
     gate_storage = torch.randn(
         batch,
         3648,
@@ -1235,11 +1242,12 @@ def test_mla_project_value_amd_batches(
     expected = torch.einsum("bhl,hlv->bhv", attention, weight).reshape_as(out)
     expected = (expected.float() * torch.sigmoid(gate.float())).to(torch.bfloat16)
 
-    override = (
-        "gluon_mla_project_value_gfx1250"
-        if platform.is_cdna5
-        else "gluon_mla_project_value_gfx950"
-    )
+    if k_major:
+        override = "gluon_mla_project_value_k_major_gfx1250"
+    elif platform.is_cdna5:
+        override = "gluon_mla_project_value_gfx1250"
+    else:
+        override = "gluon_mla_project_value_gfx950"
     returned = mla_project_value(
         attention,
         weight,
@@ -1250,6 +1258,14 @@ def test_mla_project_value_amd_batches(
 
     assert returned.data_ptr() == out.data_ptr()
     torch.testing.assert_close(out, expected, atol=0.125, rtol=0.05)
+    if k_major and batch <= 8:
+        latent_major = mla_project_value(
+            attention,
+            contiguous_weight,
+            gate=gate,
+            override="gluon_mla_project_value_gfx1250",
+        )
+        torch.testing.assert_close(out, latent_major, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("heads", [8, 16])

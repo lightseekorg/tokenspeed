@@ -43,6 +43,7 @@ def gluon_mla_project_value_gfx1250(
     GATE_STRIDE_N: gl.constexpr,
     HAS_GATE: gl.constexpr,
     BATCHED: gl.constexpr,
+    WEIGHT_K_MAJOR: gl.constexpr,
     BLOCK_N: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
@@ -70,13 +71,17 @@ def gluon_mla_project_value_gfx1250(
         attention_ptr,
         (batch_head * LATENT + offs_k).to(gl.int32),
     ).to(gl.float32)
+    # Each lane holds LATENT // 32 consecutive k of its rows: k-major weights
+    # load them as 128-bit vectors, [latent, value] ones one element at a time.
+    weight_n = offs_n[:, None].to(gl.int64)
+    weight_k = offs_k[None, :].to(gl.int64)
+    if WEIGHT_K_MAJOR:
+        weight_offsets = weight_n * LATENT + weight_k
+    else:
+        weight_offsets = weight_k * VALUE + weight_n
     weight = gl.amd.cdna5.buffer_load(
         weight_ptr,
-        (
-            head * LATENT * VALUE
-            + offs_k[None, :].to(gl.int64) * VALUE
-            + offs_n[:, None].to(gl.int64)
-        ).to(gl.int32),
+        (head * LATENT * VALUE + weight_offsets).to(gl.int32),
     )
     attention = gl.convert_layout(attention[None, :], layout)
     projected = gl.sum(weight.to(gl.float32) * attention, axis=1)
@@ -103,8 +108,9 @@ def launch_gluon_mla_project_value_gfx1250(
 
     Args:
         attention: Contiguous BF16 latent values shaped ``[batch, heads, latent]``.
-        weight: Contiguous BF16 projection weights shaped
-            ``[heads, latent, value]``.
+        weight: BF16 projection weights shaped ``[heads, latent, value]``,
+            contiguous or k-major (a transposed contiguous
+            ``[heads, value, latent]``).
         gate: Optional BF16 sigmoid gate shaped ``[batch, heads * value]``
             with a contiguous inner dimension.
         out: Optional contiguous BF16 output shaped ``[batch, heads * value]``.
@@ -117,19 +123,21 @@ def launch_gluon_mla_project_value_gfx1250(
     batch = attention.shape[0]
     expected_attention = (batch, heads, latent)
     expected_output = (batch, heads * value)
-    for tensor, shape, name in (
-        (attention, expected_attention, "attention"),
-        (weight, (heads, latent, value), "weight"),
+    weight_k_major = weight.transpose(1, 2).is_contiguous()
+    for tensor, shape, contiguous, name in (
+        (attention, expected_attention, attention.is_contiguous(), "attention"),
+        (
+            weight,
+            (heads, latent, value),
+            weight_k_major or weight.is_contiguous(),
+            "weight",
+        ),
     ):
         if tuple(tensor.shape) != shape:
             raise ValueError(f"MLA value projection requires {name} {shape}")
         if tensor.dtype != torch.bfloat16:
             raise TypeError(f"MLA value projection requires BF16 {name}")
-        if (
-            not tensor.is_cuda
-            or not tensor.is_contiguous()
-            or tensor.device != attention.device
-        ):
+        if not tensor.is_cuda or not contiguous or tensor.device != attention.device:
             raise ValueError(
                 f"MLA value projection requires contiguous colocated {name}"
             )
@@ -166,6 +174,7 @@ def launch_gluon_mla_project_value_gfx1250(
         GATE_STRIDE_N=0 if gate is None else gate.stride(1),
         HAS_GATE=gate is not None,
         BATCHED=batch > 1,
+        WEIGHT_K_MAJOR=weight_k_major,
         BLOCK_N=_BLOCK_N,
         NUM_WARPS=_NUM_WARPS,
         num_warps=_NUM_WARPS,
