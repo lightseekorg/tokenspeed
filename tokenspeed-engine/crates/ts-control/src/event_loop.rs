@@ -227,6 +227,9 @@ struct Submission {
     _room_lease: Option<RoomLease>,
 }
 
+/// Maximum number of external embedding items in one bounded prefill admission.
+const MAX_EPD_ITEMS_PER_REQUEST: usize = 256;
+
 /// `control::gate_code` of a forward reload.
 const RELOAD_GATE_CODE: i64 = 7;
 
@@ -2119,32 +2122,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // transfer event for a request the scheduler does not know is a
             // failure.
             for submission in staged {
-                if let Some((limit, _)) = self.config.epd_admission {
-                    let rows: Vec<_> = submission.embeddings.iter().map(|item| item.rows).collect();
-                    let fits = self.staged.len() < limit
-                        && rows.len() <= 256
-                        && (self.embeddings.is_none()
-                            || self
-                                .data_plane
-                                .epd_reserve(submission.spec.admission_id, &rows)?);
-                    if self.replica_min(vec![i64::from(fits)])?[0] == 0 {
-                        if fits && self.embeddings.is_some() {
-                            self.data_plane.epd_rollback(submission.spec.admission_id)?;
-                        }
-                        if let (Some(peer), Some(bootstrap)) =
-                            (&mut self.transfer, &submission.bootstrap)
-                        {
-                            peer.abort_room(&submission.rid, bootstrap.room);
-                        }
-                        let failed = self.outputs.fail_unscheduled(
-                            &submission.rid,
-                            "EPD prefill embedding or staging capacity exhausted",
-                            Some(429),
-                        );
-                        outputs.extend(failed.outputs);
-                        released.extend(failed.released);
-                        continue;
+                if let Some((status, reason)) = self.reserve_epd_staging(&submission)? {
+                    if let (Some(peer), Some(bootstrap)) =
+                        (&mut self.transfer, &submission.bootstrap)
+                    {
+                        peer.abort_room(&submission.rid, bootstrap.room);
                     }
+                    let failed =
+                        self.outputs
+                            .fail_unscheduled(&submission.rid, &reason, Some(status));
+                    outputs.extend(failed.outputs);
+                    released.extend(failed.released);
+                    continue;
                 }
                 if let Some(receiver) = self.embeddings.as_mut() {
                     receiver.stage(&submission.rid, &submission.embeddings);
@@ -2157,6 +2146,40 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return Ok(());
         }
         self.submit(submissions, outputs, released)
+    }
+
+    /// Reserve staging capacity across the replica, or return the refusal for the client.
+    fn reserve_epd_staging(
+        &mut self,
+        submission: &Submission,
+    ) -> Result<Option<(u16, String)>, LoopError> {
+        let Some((limit, _)) = self.config.epd_admission else {
+            return Ok(None);
+        };
+        // Every rank sees the same external items in the relayed request.
+        let item_count = submission.embeddings.len();
+        if item_count > MAX_EPD_ITEMS_PER_REQUEST {
+            let reason = format!(
+                "EPD prefill request has {item_count} external items, maximum is {MAX_EPD_ITEMS_PER_REQUEST}"
+            );
+            return Ok(Some((400, reason)));
+        }
+        let rows: Vec<_> = submission.embeddings.iter().map(|item| item.rows).collect();
+        let fits = self.staged.len() < limit
+            && (self.embeddings.is_none()
+                || self
+                    .data_plane
+                    .epd_reserve(submission.spec.admission_id, &rows)?);
+        if self.replica_min(vec![i64::from(fits)])?[0] != 0 {
+            return Ok(None);
+        }
+        if fits && self.embeddings.is_some() {
+            self.data_plane.epd_rollback(submission.spec.admission_id)?;
+        }
+        Ok(Some((
+            429,
+            "EPD prefill embedding or staging capacity exhausted".into(),
+        )))
     }
 
     /// EPD: admit the staged requests whose embeddings landed on every rank

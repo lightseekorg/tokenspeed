@@ -410,6 +410,8 @@ struct FakeDevice {
     applied: Applied,
     /// EPD: requests admitted once their embeddings were received, in order.
     epd_admitted: Arc<Mutex<Vec<String>>>,
+    /// Available device capacity for an embedding reservation, in rows.
+    epd_available_rows: Option<i64>,
     /// EPD: the data-plane calls in the order they ran.
     epd_log: Arc<Mutex<Vec<EpdCall>>>,
     /// EPD: receive slots published and not yet reported copied out.
@@ -1296,6 +1298,12 @@ impl DataPlane for FakeDevice {
         Ok(())
     }
 
+    fn epd_reserve(&mut self, _admission: u64, rows: &[i64]) -> Result<bool, DataPlaneError> {
+        Ok(self
+            .epd_available_rows
+            .is_none_or(|available| rows.iter().sum::<i64>() <= available))
+    }
+
     fn epd_publish(&mut self, landed: &[LandedItems]) -> Result<(), DataPlaneError> {
         if landed.is_empty() {
             self.epd_log.lock().unwrap().push(EpdCall::PublishNothing);
@@ -1956,6 +1964,7 @@ struct Setup {
     /// An EPD prefill node.
     epd_receive_enabled: bool,
     epd_admission: Option<(usize, Duration)>,
+    epd_available_rows: Option<i64>,
     /// Real embedding receivers for native transfer lifecycle tests.
     epd_receivers: Option<Arc<Mutex<Vec<Option<ts_pd::epd::receiver::Receiver>>>>>,
     /// EPD (`epd_receive_enabled`): the fake receive pool's slots; eight
@@ -2335,6 +2344,7 @@ fn run_rank<F: Frontend>(
 fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
     let (world, _, _) = layout.sizes();
     FakeDevice {
+        epd_available_rows: setup.epd_available_rows,
         metrics_dir: setup
             .metrics_dir
             .as_ref()
@@ -4178,6 +4188,14 @@ fn epd_request(rid: &str) -> TokenizedGenerateReqInput {
 /// An EPD request with `items` images, each with its own encode room and two
 /// tokens of the prompt.
 fn epd_request_with_items(rid: &str, items: usize) -> TokenizedGenerateReqInput {
+    epd_request_with_rows(rid, items, 2)
+}
+
+fn epd_request_with_rows(
+    rid: &str,
+    items: usize,
+    rows_per_item: usize,
+) -> TokenizedGenerateReqInput {
     TokenizedGenerateReqInput {
         multimodal_inputs: Some(MultimodalInputs {
             mm_items: (0..items)
@@ -4185,7 +4203,10 @@ fn epd_request_with_items(rid: &str, items: usize) -> TokenizedGenerateReqInput 
                     modality: Modality::Image,
                     hash: None,
                     pad_value: None,
-                    offsets: Some(vec![((2 * index) as i64, (2 * index + 1) as i64)]),
+                    offsets: Some(vec![(
+                        (rows_per_item * index) as i64,
+                        (rows_per_item * (index + 1) - 1) as i64,
+                    )]),
                     feature: None,
                     feature_shm: None,
                     model_specific_data: Dict::default(),
@@ -4205,7 +4226,7 @@ fn epd_request_with_items(rid: &str, items: usize) -> TokenizedGenerateReqInput 
             mrope_position_delta_scalar: None,
             mrope_position_delta_repeated_cache: None,
         }),
-        ..request(rid, 8, budget(3))
+        ..request(rid, (items * rows_per_item).max(8), budget(3))
     }
 }
 
@@ -4465,6 +4486,75 @@ async fn epd_requests_wait_for_their_embeddings_on_every_rank() {
             .collect();
         // The failed one too: the data plane forgets every admitted request.
         assert_eq!(released, ["img-0", "lost-0", "text-0"]);
+    }
+}
+
+#[test]
+fn epd_prefill_distinguishes_invalid_item_counts_from_capacity_pressure() {
+    let wire = Wire {
+        prefill_ranks: 2,
+        rooms: HashMap::from([(
+            3,
+            WireRoom {
+                preallocated: Some(0),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    let image = |rid: &str, room, items, rows_per_item| {
+        let mut req = epd_request_with_rows(rid, items, rows_per_item);
+        req.bootstrap_host = Some("127.0.0.1".into());
+        req.bootstrap_port = Some(8998);
+        req.bootstrap_room = Some(room);
+        EngineRequest::Add(Box::new(req))
+    };
+    let mut script: Script = vec![Vec::new(); 80];
+    script[0] = vec![
+        image("too-many", 1, 257, 1),
+        image("byte-budget", 2, 1, 257),
+        image("at-limit", 3, 256, 1),
+        image("too-many-while-full", 4, 257, 1),
+        image("staging-full", 5, 1, 1),
+    ];
+    let ranks = run_scripted(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Prefill,
+                wire: Arc::new(Mutex::new(wire)),
+            }),
+            epd_receive_enabled: true,
+            epd_admission: Some((1, Duration::from_secs(3))),
+            epd_available_rows: Some(256),
+            ..Default::default()
+        },
+        vec![script],
+        no_reaction,
+    );
+    for rank in &ranks {
+        assert_eq!(rank.outcome, Ok(()));
+    }
+    assert_scripted_tokens(&ranks[0], "at-limit", 1);
+    let invalid = "EPD prefill request has 257 external items, maximum is 256";
+    let full = "EPD prefill embedding or staging capacity exhausted";
+    for (rid, status, message) in [
+        ("too-many", 400i64, invalid),
+        ("byte-budget", 429, full),
+        ("too-many-while-full", 400, invalid),
+        ("staging-full", 429, full),
+    ] {
+        let output = ranks[0].outputs.iter().find(|out| out.rid == rid).unwrap();
+        assert_eq!(output.finish_reason, Some("abort"), "{rid}");
+        let details = output.finish_details.as_ref().unwrap();
+        assert_eq!(
+            details.get("status_code"),
+            Some(&Value::from(status)),
+            "{rid}"
+        );
+        assert_eq!(details.get("message"), Some(&Value::from(message)), "{rid}");
     }
 }
 

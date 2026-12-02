@@ -98,9 +98,9 @@ after model, KV, fixed receive storage and execution workspace.
 
 A rank accepts when its reserved-but-unpublished bytes, live published bytes
 and the new request fit within its limit. Check and reserve atomically. All
-ranks must agree before the first item gets an address. On refusal, roll back
-partial reservations, record the attempt's overload outcome and leave text
-ingress available. Reserve bytes for the entire request, then let individual
+ranks must agree before the first item gets an address. On a capacity refusal,
+roll back partial reservations, record the attempt's overload outcome and leave
+text ingress available. Reserve bytes for the entire request, then let individual
 items use and return transfer slots as they land. This supports more items
 than receive slots. Keep the full request charge through publication and request release. Reclaim
 it on a subsequent reservation once the published storage and both copy-out
@@ -296,9 +296,15 @@ memory.
 Without `--epd-admission-max-waiting`, workers use their existing admission
 path. The option accepts 1–65,536 requests per replica. A P that enables it
 requires a positive byte budget expressed in MiB. Each staged P request can
-carry up to 256 external items. Fixed receive pools have their own allocation.
-The byte limit covers complete received tensors, including deepstack. Model
-activations created after admission use ordinary execution memory. A model
+carry up to 256 external items (`MAX_EPD_ITEMS_PER_REQUEST`). P checks the
+item count before reserving embedding bytes. Above the limit, P returns 400
+with the actual count and the maximum. The client must reduce the item count
+before retrying. If the staging queue is full or the available embedding bytes
+cannot cover the request, P returns 429.
+
+Fixed receive pools have their own allocation. The byte limit covers complete
+received tensors, including deepstack. Model activations created after admission
+use ordinary execution memory. A model
 that projects received codes into embeddings uses
 `MultimodalForwardContext.replace_received_encoding` so later prefill chunks
 can validate the reconstructed tensor after the projection.
