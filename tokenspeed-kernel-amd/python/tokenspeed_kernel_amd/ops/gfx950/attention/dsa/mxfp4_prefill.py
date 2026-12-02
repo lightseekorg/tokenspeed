@@ -109,9 +109,9 @@ def _mxfp8_query_kernel(
 def _row_offset(slots, page_size, page_stride, ROW_BYTES: gl.constexpr):
     """Byte offset of cache slot ``slots`` within the cache view; 16-byte
     aligned (the launcher checks the page stride), which the 16-byte async
-    copies need."""
-    offset = (slots // page_size).to(tl.int64) * page_stride + (slots % page_size).to(
-        tl.int64
+    copies need. 32-bit: the launchers bound the view below 2**31 bytes."""
+    offset = (slots // page_size) * page_stride.to(tl.int32) + (
+        slots % page_size
     ) * ROW_BYTES
     return gl.multiple_of(offset, [16])
 
@@ -285,10 +285,7 @@ def _mxfp4_sparse_prefill_kernel(
         tile_end = total_tiles
         num_tiles = gl.maximum(total_tiles, 1)
 
-    local_offs_codes = gl.arange(0, TILE_K, layout=gl.SliceLayout(0, blk_codes))
     local_offs_scales = gl.arange(0, TILE_K, layout=gl.SliceLayout(0, blk_scales))
-    local_offs_krope = gl.arange(0, TILE_K, layout=gl.SliceLayout(0, blk_krope))
-    local_offs_mma = gl.arange(0, TILE_K, layout=gl.SliceLayout(0, softmax_layout))
     offs_b_codes = gl.arange(0, CODE_BYTES, layout=gl.SliceLayout(1, blk_codes))
     offs_g_scales = gl.arange(0, GROUPS, layout=gl.SliceLayout(1, blk_scales))
     offs_r_krope = gl.arange(0, D_ROPE, layout=gl.SliceLayout(1, blk_krope))
@@ -324,54 +321,47 @@ def _mxfp4_sparse_prefill_kernel(
         live = tile < tile_end
         # An empty split still runs one fully masked tile.
         idx_base = gl.minimum(tile, LAST_TILE) * TILE_K
-        idx_c = _load_selected(topk_indices, idx_row, idx_base + local_offs_codes, TOPK)
-        idx_s = _load_selected(
-            topk_indices, idx_row, idx_base + local_offs_scales, TOPK
+        # One index load and one address per key, shared by the three copies
+        # and the softmax mask; -1 marks a masked key. Masked keys copy in as
+        # zero bytes (buffer loads' out-of-bounds value): zero scores the
+        # softmax drops and zero values.
+        idx = _load_selected(topk_indices, idx_row, idx_base + local_offs_scales, TOPK)
+        valid = live & ((tile * TILE_K + local_offs_scales) < valid_len) & (idx >= 0)
+        row = gl.where(
+            valid,
+            _row_offset(gl.where(valid, idx, 0), page_size, page_stride, ROW_BYTES),
+            -1,
         )
-        idx_r = _load_selected(topk_indices, idx_row, idx_base + local_offs_krope, TOPK)
-        valid_c = live & ((tile * TILE_K + local_offs_codes) < valid_len) & (idx_c >= 0)
-        valid_s = (
-            live & ((tile * TILE_K + local_offs_scales) < valid_len) & (idx_s >= 0)
-        )
-        valid_r = live & ((tile * TILE_K + local_offs_krope) < valid_len) & (idx_r >= 0)
-        # Masked keys copy in as zero bytes (buffer loads' out-of-bounds
-        # value): zero scores the softmax drops and zero values.
-        row_c = _row_offset(
-            gl.where(valid_c, idx_c, 0), page_size, page_stride, ROW_BYTES
-        )
-        row_s = _row_offset(
-            gl.where(valid_s, idx_s, 0), page_size, page_stride, ROW_BYTES
-        )
+        row_s = row
+        row_c = gl.convert_layout(row, gl.SliceLayout(0, blk_codes))
+        row_r = gl.convert_layout(row, gl.SliceLayout(0, blk_krope))
+        valid_s = row_s >= 0
+        valid_c = row_c >= 0
+        valid_r = row_r >= 0
+        row_s = gl.multiple_of(gl.maximum(row_s, 0), [16])
+        row_c = gl.multiple_of(gl.maximum(row_c, 0), [16])
         # The BF16 view's element offset; page strides are even.
-        row_r = (
-            _row_offset(gl.where(valid_r, idx_r, 0), page_size, page_stride, ROW_BYTES)
-            // 2
-        )
+        row_r = gl.multiple_of(gl.maximum(row_r, 0), [16]) // 2
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
             dest=smem_codes,
             ptr=kv,
-            offsets=(row_c[None, :] + offs_b_codes[:, None].to(tl.int64)).to(tl.int32),
+            offsets=row_c[None, :] + offs_b_codes[:, None],
             mask=valid_c[None, :],
         )
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
             dest=smem_scales,
             ptr=kv,
-            offsets=(
-                row_s[None, :] + (CODE_BYTES + offs_g_scales[:, None]).to(tl.int64)
-            ).to(tl.int32),
+            offsets=row_s[None, :] + (CODE_BYTES + offs_g_scales[:, None]),
             mask=valid_s[None, :],
         )
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
             dest=smem_krope,
             ptr=kv_rope,
-            offsets=(
-                row_r[None, :] + (ROPE_START + offs_r_krope[:, None]).to(tl.int64)
-            ).to(tl.int32),
+            offsets=row_r[None, :] + (ROPE_START + offs_r_krope[:, None]),
             mask=valid_r[None, :],
         )
         gl.amd.cdna4.async_copy.commit_group()
-        idx_m = _load_selected(topk_indices, idx_row, idx_base + local_offs_mma, TOPK)
-        valid_mma = live & ((tile * TILE_K + local_offs_mma) < valid_len) & (idx_m >= 0)
+        valid_mma = gl.convert_layout(row, gl.SliceLayout(0, softmax_layout)) >= 0
         gl.amd.cdna4.async_copy.wait_group(0)
 
         scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma_qk)
