@@ -230,3 +230,10 @@ tokens inside a bin, or opposite errors across contexts, can cancel. The test
 also cannot detect model-logit errors shared by the sampler and its probability
 diagnostic. Statistical rejection identifies inconsistency with reported
 probabilities and does not by itself locate a faulty kernel.
+
+
+For the Ascend full sampler, an intermediate chunk of a prompt does not commit
+a generated token. Splitting a prompt must preserve the request's random
+stream and output-token penalty counts through its last prefill chunk. A cached
+prefix uses the same rule. Completing prefill rows and the decode suffix of a
+mixed batch continue to advance independently.

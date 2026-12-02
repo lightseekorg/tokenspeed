@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import torch
@@ -152,6 +153,10 @@ class PooledSamplingBackend(SamplingBackend):
             (pool_rows,), dtype=torch.int64, device=config.device
         )
 
+        # sample() uses a persistent buffer because it may run in a graph.
+        self._sample_count_weights = torch.ones_like(self._ones_buf)
+        self._pending_incomplete_rows: frozenset[int] = frozenset()
+        self._masked_count_rows: frozenset[int] = frozenset()
         self._cpu_generator_per_slot: list[torch.Generator | None] = [None] * pool_rows
         self._cpu_generator_per_slot[0] = self._capture_gen
 
@@ -206,12 +211,38 @@ class PooledSamplingBackend(SamplingBackend):
         self._coins_buf[:bs, :n].uniform_(lo, 1.0, generator=self._capture_gen)
         self._final_coins_buf[:bs].uniform_(lo, 1.0, generator=self._capture_gen)
 
+    def set_prefill_chunks(
+        self,
+        prefix_lengths: Sequence[int],
+        input_lengths: Sequence[int],
+        prompt_lengths: Sequence[int],
+    ) -> None:
+        self._pending_incomplete_rows = frozenset(
+            row
+            for row, (prefix, current, prompt) in enumerate(
+                zip(prefix_lengths, input_lengths, prompt_lengths, strict=True)
+            )
+            if prefix + current < prompt
+        )
+
     def _prepare_step_hook(
         self,
         num_tokens_per_req: int,
         bs: int,
         request_pool_indices: list[int] | None = None,
     ) -> None:
+        incomplete = (
+            self._pending_incomplete_rows
+            if request_pool_indices is not None
+            else frozenset()
+        )
+        self._pending_incomplete_rows = frozenset()
+        if incomplete != self._masked_count_rows:
+            # Clear padding and the preceding step's provisional rows as well.
+            self._sample_count_weights.fill_(1)
+            for row in incomplete:
+                self._sample_count_weights[row].zero_()
+            self._masked_count_rows = incomplete
         if bs <= 0:
             return
 
@@ -230,6 +261,10 @@ class PooledSamplingBackend(SamplingBackend):
                     f"sampling slot {pool_idx} was not initialized before "
                     "coin-buffer refill"
                 )
+            if i in incomplete:
+                # Preview this step's coins. Only an emitted token may advance
+                # the per-admission generator (also used on subsequent steps).
+                gen = gen.clone_state()
             cpu_coins[i, :n].uniform_(lo, 1.0, generator=gen)
             cpu_final[i].uniform_(lo, 1.0, generator=gen)
 

@@ -3171,6 +3171,12 @@ class ModelExecutor:
                     # are now backend-internal (pool-indexed, seeded on flip
                     # from sp.seed), so the event loop no longer threads them
                     # through.
+                    if num_extends:
+                        self.sampling_backend.set_prefill_chunks(
+                            forward_op.extend_prefix_lens,
+                            forward_op.input_lengths[:num_extends],
+                            forward_op.prefill_lengths[:num_extends],
+                        )
                     self.sampling_backend.prepare_step(
                         admission_ids=admission_ids,
                         request_pool_indices=forward_op.request_pool_indices,

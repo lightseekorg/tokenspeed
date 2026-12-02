@@ -543,6 +543,18 @@ class SamplingBackend(ABC):
                 continue
             dist.broadcast(t, src=self._tp_src_global_rank, group=self._tp_pg)
 
+    def set_prefill_chunks(
+        self,
+        prefix_lengths: Sequence[int],
+        input_lengths: Sequence[int],
+        prompt_lengths: Sequence[int],
+    ) -> None:
+        """Describe the next step's leading prefill rows before prepare_step.
+
+        An unfinished chunk's provisional sample is discarded. Backends can
+        use the host lengths to avoid committing RNG or token history for it.
+        """
+
     def prepare_step(
         self,
         admission_ids: Sequence[int],
