@@ -36,6 +36,12 @@ _LARGEM_WARP_PIPELINE_MIN_N = 1536
 # A 2 x 2 CTA cluster multicasts each A and B panel to two CTAs, halving
 # their L2 reads; it measured best across the K3 shapes, ragged ones included.
 _LARGEM_WARP_PIPELINE_CLUSTER = (2, 2)
+# Its 256 x 256 tile does four 128 x 128 tiles' work in about twice their time,
+# so below _LARGEM_WIDE_M rows it runs when it needs under half the 128 x 128
+# kernel's waves (1.4-1.9x at 1536-4095 rows on the 6288- and 7168-wide K3
+# projections), in the first of these clusters that pads the output to the
+# fewest waves.
+_LARGEM_WARP_PIPELINE_CLUSTERS = ((2, 2), (2, 1), (1, 2), (1, 1))
 # MI450 has eight XCDs, each with its own L2; workgroups are dispatched
 # round-robin over them.
 _LARGEM_NUM_XCDS = 8
@@ -115,8 +121,10 @@ _LARGEM_SHAPES = {
     (7168, 6288),
     (7168, 8448),
 }
-# Past these rows hipBLASLt measured faster over the rest of the range.
-_LARGEM_MAX_M = {(7168, 1536): 2560}
+# Past these rows hipBLASLt measured as fast or faster over the rest of the
+# range; the shared expert gate/up's 128 x 128 tiles beat it by 1.1-1.5x up to
+# there (52 us vs 79 us at 3072 rows).
+_LARGEM_MAX_M = {(7168, 1536): 4095}
 # From this K the 128 x 64 dense tiles, where one wave of them covers the
 # output, beat the large-M kernel's 128 x 128 tiles; shorter K loses to them.
 _LARGEM_DENSE_MIN_K = 1024
@@ -1882,8 +1890,9 @@ def gluon_mm_a16w16_largem_gfx1250(
     """Run K3 BF16 projections on CDNA5 WMMA kernels.
 
     From ``_LARGEM_WIDE_M`` rows this is the eight-wave warp pipeline kernel with
-    256 x 256 tiles; fewer rows use the four-warp 128 x 128 kernel, unless one
-    wave of the general GEMM's dense tiles covers a narrow output (see
+    256 x 256 tiles; fewer rows use it when it needs under half the waves of
+    the four-warp 128 x 128 kernel, and that kernel otherwise, unless one wave
+    of the general GEMM's dense tiles covers a narrow output (see
     ``_LARGEM_DENSE_MIN_K``). Each covers the whole output, including ragged M
     and N edges, rather than having the caller peel them off into vendor calls.
     """
@@ -1944,14 +1953,36 @@ def gluon_mm_a16w16_largem_gfx1250(
     return out
 
 
+def _largem_warp_pipeline_cluster(m: int, n: int) -> tuple[int, int] | None:
+    """Return the warp pipeline kernel's CTA cluster for an ``[m, n]`` output,
+    or None when the other large-M kernels should run it."""
+    # Narrower outputs leave the warp pipeline kernel's 256-wide grid underfilled.
+    if n < _LARGEM_WARP_PIPELINE_MIN_N:
+        return None
+    if m >= _LARGEM_WIDE_M:
+        return _LARGEM_WARP_PIPELINE_CLUSTER
+
+    def waves(cluster: tuple[int, int]) -> int:
+        cta_m, cta_n = cluster
+        clusters = triton.cdiv(m, 256 * cta_m) * triton.cdiv(n, 256 * cta_n)
+        return triton.cdiv(clusters * cta_m * cta_n, _NUM_CUS)
+
+    cluster = min(_LARGEM_WARP_PIPELINE_CLUSTERS, key=waves)
+    small_tiles = triton.cdiv(m, 128) * triton.cdiv(n, 128)
+    if 2 * waves(cluster) < triton.cdiv(small_tiles, _NUM_CUS):
+        return cluster
+    return None
+
+
 def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
     """Store ``A @ B.T`` in ``out``'s dtype with the large-M kernels."""
     m, k = A.shape
     n = B.shape[0]
     # The warp pipeline kernel writes its tile with one TDM store, so it needs a
-    # contiguous output; narrower outputs leave its 256-wide grid underfilled.
-    if m >= _LARGEM_WIDE_M and n >= _LARGEM_WARP_PIPELINE_MIN_N and out.is_contiguous():
-        cta_m, cta_n = _LARGEM_WARP_PIPELINE_CLUSTER
+    # contiguous output.
+    cluster = _largem_warp_pipeline_cluster(m, n) if out.is_contiguous() else None
+    if cluster is not None:
+        cta_m, cta_n = cluster
         grid = triton.cdiv(m, 256 * cta_m) * triton.cdiv(n, 256 * cta_n)
         _wmma_tdm_dense_largem_warp_pipeline_kernel[(grid,)](
             A,
