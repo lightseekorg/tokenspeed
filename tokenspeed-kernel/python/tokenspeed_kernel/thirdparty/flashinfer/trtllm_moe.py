@@ -31,7 +31,11 @@ trtllm-gen's dynamic persistent scheduler. Such a kernel can retire one CTA of
 a cluster while its peer still signals it, which faults with "Cluster target
 block not present" (CUDA_EXCEPTION_17) every few million launches under steady
 decode (flashinfer-ai/flashinfer#6298). The cache key carries this policy, so
-tactics tuned before it re-tune.
+tactics tuned before it re-tune. MXFP8 x MXFP4 tuning on SM107 keeps them: with
+FlashInfer 0.7.6's sm107a cubins, every such tactic ran without a fault and
+within the reference tolerance at Kimi-K3.1 TP8 shapes from 1 to 16384 tokens,
+including CUDA-graph replay stress loops, and a sampled subset is clean under
+compute-sanitizer memcheck.
 """
 
 from __future__ import annotations
@@ -172,6 +176,7 @@ def _prefer_tile_32(tactics):
 # trtllm-gen's TileScheduler::Persistent, the dynamic (cluster launch control) scheduler.
 _DYNAMIC_PERSISTENT_SCHEDULER = 1
 _CLUSTER_POLICY_TAG = "tokenspeed-no-cluster-persistent-v1"
+_SM107_MXFP4_CLUSTER_POLICY_TAG = "tokenspeed-sm107-mxfp4-cluster-persistent-v1"
 
 
 def _cluster_persistent_configs(metainfo: str) -> frozenset[int]:
@@ -346,17 +351,30 @@ def _entrypoints():
                 return "tokenspeed-kimi-k3-tile32-v1"
             return None
 
+        def _keeps_cluster_persistent(self) -> bool:
+            """Whether tuning keeps cluster-persistent tactics: MXFP8 x MXFP4 on SM107."""
+            return (
+                self.dtype_act == DtypeTrtllmGen.MxE4m3
+                and self.dtype_weights == DtypeTrtllmGen.MxE2m1
+                and torch.cuda.get_device_capability() == (10, 7)
+            )
+
         def cache_key_for_profile(self, key):
             hidden_index = MoeRunnerInputs._FIELDS.index("hidden_states")
             tag = self._tile_32_tag(key.nearest_profile[hidden_index][0])
-            extras = (*key.extras, _CLUSTER_POLICY_TAG)
+            policy = (
+                _SM107_MXFP4_CLUSTER_POLICY_TAG
+                if self._keeps_cluster_persistent()
+                else _CLUSTER_POLICY_TAG
+            )
+            extras = (*key.extras, policy)
             if tag is not None:
                 extras = (*extras, tag)
             return replace(key, extras=extras)
 
         def get_valid_tactics(self, inputs, profile):
             tactics = super().get_valid_tactics(inputs, profile)
-            if tactics:
+            if tactics and not self._keeps_cluster_persistent():
                 # Same module choice as FlashInfer's get_trtllm_moe_sm100_module.
                 enable_rubin = torch.cuda.get_device_capability() == (10, 7)
                 tactics = _without_cluster_persistent(

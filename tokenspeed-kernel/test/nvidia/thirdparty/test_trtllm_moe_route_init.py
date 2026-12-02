@@ -27,9 +27,11 @@ import pytest
 import torch
 from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
     _CLUSTER_POLICY_TAG,
+    _SM107_MXFP4_CLUSTER_POLICY_TAG,
     _clone,
     _cluster_persistent_configs,
     _entrypoints,
+    _module_cluster_persistent_configs,
     _prefer_tile_32,
     _register_private,
     _require_runner_rebinding,
@@ -84,7 +86,14 @@ _KIMI_K3 = dict(top_k=16, num_local_experts=896, intermediate_size=384, num_expe
 
 
 def _moe_runner_and_inputs(
-    num_tokens, hidden_size, weight_dtype, geometry=_QWEN38, *, device="cpu"
+    num_tokens,
+    hidden_size,
+    weight_dtype,
+    geometry=_QWEN38,
+    *,
+    device="cpu",
+    act_dtype="Bfloat16",
+    first_fc1_config=-1,
 ):
     core = pytest.importorskip("flashinfer.fused_moe.core")
     inputs_module = pytest.importorskip("flashinfer.fused_moe.shared.inputs")
@@ -98,13 +107,16 @@ def _moe_runner_and_inputs(
 
         def trtllm_get_valid_moe_factorizations(self, *query_key):
             # No batched-GEMM config has index -1, so the cluster filter keeps all.
-            return [[int(t[0]), int(t[1]), -1, -1, 1] for t in tactics]
+            return [
+                [8, 1, first_fc1_config, -1, 1],
+                [32, 2, -1, -1, 1],
+            ]
 
     runner = _entrypoints()["TrtllmMoERunner"](
         MoeOp(),
         top_k=geometry["top_k"],
         num_local_experts=geometry["num_local_experts"],
-        dtype_act=enums.DtypeTrtllmGen.Bfloat16,
+        dtype_act=enums.DtypeTrtllmGen[act_dtype],
         dtype_weights=enums.DtypeTrtllmGen[weight_dtype],
         fp8_quantization_type=enums.Fp8QuantizationType.NoneFp8,
         hidden_size=hidden_size,
@@ -268,6 +280,48 @@ def test_kimi_k3_decode_valid_tactics_keep_tile_32(num_tokens, targeted):
     )
     expected = [tactics[1]] if targeted else tactics
     assert runner.get_valid_tactics(inputs, None) == expected
+
+
+def _is_sm107():
+    return torch.cuda.get_device_capability() == (10, 7)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not _is_blackwell(),
+    reason="the cluster policy follows the Blackwell or Rubin device",
+)
+@pytest.mark.parametrize(
+    ("act_dtype", "weight_dtype", "kept_on_sm107"),
+    [
+        ("MxE4m3", "MxE2m1", True),
+        ("Bfloat16", "MxE2m1", False),
+        ("E2m1", "E2m1", False),
+    ],
+)
+def test_sm107_mxfp4_policy_keeps_cluster_persistent_tactics(
+    act_dtype, weight_dtype, kept_on_sm107
+):
+    configs = _module_cluster_persistent_configs(_is_sm107())
+    core, runner, inputs, tactics, _ = _moe_runner_and_inputs(
+        8192,
+        3584,
+        weight_dtype,
+        _KIMI_K3,
+        device="cuda",
+        act_dtype=act_dtype,
+        first_fc1_config=min(configs),
+    )
+    autotuner = pytest.importorskip("flashinfer.autotuner")
+    extras = runner.get_cache_key_extras(inputs)
+    key = core.AutoTuner._get_cache_key(
+        "test_moe", runner, _input_shapes(inputs), autotuner.TuningConfig(), extras
+    )
+    if kept_on_sm107 and _is_sm107():
+        assert runner.get_valid_tactics(inputs, None) == tactics
+        assert key.extras == (*extras, _SM107_MXFP4_CLUSTER_POLICY_TAG)
+    else:
+        assert runner.get_valid_tactics(inputs, None) == [tactics[1]]
+        assert key.extras == (*extras, _CLUSTER_POLICY_TAG)
 
 
 def _metainfo(*entries, length=None):
