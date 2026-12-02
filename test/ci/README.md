@@ -311,6 +311,11 @@ for more work. A required failure fails the pack after the other tasks
 finish. Missing results fail the task. The workflow retains changed-path
 selection and waits for both unit-test routes before model tests.
 
+Packed single-GPU runtime partitions and kernel suites have a 90-minute step
+budget, including dependency installation. Other packed tasks have 60 minutes.
+Runtime partitions still enforce their per-file timeout; the longer step budget
+lets the complete partition finish after setup.
+
 Tests using four or more GPUs, model tests, and other vendors retain their existing routes.
 Fork pull requests retain the B200 route. The GB200 route uses the existing
 Slurm dispatcher, independently of exclusions for legacy GB200 GitHub runners.
