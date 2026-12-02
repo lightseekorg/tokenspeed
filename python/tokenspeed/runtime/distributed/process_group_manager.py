@@ -26,8 +26,10 @@ from datetime import timedelta
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.mapping import Group, Mapping
+from tokenspeed.runtime.execution.weight_update_group import _no_default_group_split
 from tokenspeed.runtime.utils import get_colorful_logger
 
 logger = get_colorful_logger(__name__)
@@ -203,6 +205,24 @@ class ProcessGroupManager:
         """Return the accelerator collective group for the requested ranks."""
         return self.get_process_group(self._device_backend, group)
 
+    def _new_device_group(self, ranks: Group, **kwargs) -> dist.ProcessGroup:
+        """``dist.new_group`` over ``ranks`` on the device backend.
+
+        With the world bound to a device, torch splits every new group's
+        communicator off the world's. gfx1250's RCCL sets up its DDA fabric
+        collectives only in a communicator initialized on its own, so a split
+        one runs the generic kernels: ~180 us per small all-reduce across two
+        trays against ~12 us. There each group initializes its own, eagerly on
+        the world's device.
+        """
+        if not current_platform().is_cdna5:
+            return dist.new_group(ranks, backend=self._device_backend, **kwargs)
+        device_id = dist.distributed_c10d._get_default_group().bound_device_id
+        with _no_default_group_split():
+            return dist.new_group(
+                ranks, backend=self._device_backend, device_id=device_id, **kwargs
+            )
+
     def get_node_local_device_group(self, mapping: Mapping) -> dist.ProcessGroup:
         """Reuse or create the device group that spans this node's ranks."""
         first_rank = mapping.rank - mapping.local_rank
@@ -211,11 +231,8 @@ class ProcessGroupManager:
         if not self.has_process_group(backend, ranks):
             # Node groups are disjoint, so their creation needs no rendezvous
             # with nonmembers or matching group-creation order across nodes.
-            group = dist.new_group(
-                ranks,
-                backend=backend,
-                timeout=self._pg_timeout,
-                use_local_synchronization=True,
+            group = self._new_device_group(
+                ranks, timeout=self._pg_timeout, use_local_synchronization=True
             )
             self.register_process_group(backend, ranks, group)
         return self.get_device_process_group(ranks)
@@ -265,7 +282,10 @@ class ProcessGroupManager:
                 )
                 continue
             for g in _make_all_groups(group):
-                pg = dist.new_group(g, backend=backend, timeout=self._pg_timeout)
+                if backend == self._device_backend:
+                    pg = self._new_device_group(g, timeout=self._pg_timeout)
+                else:
+                    pg = dist.new_group(g, backend=backend, timeout=self._pg_timeout)
                 if g == group:
                     self.register_process_group(backend, g, pg, name=name)
 
@@ -281,9 +301,7 @@ class ProcessGroupManager:
         key = (namespace, tuple(group))
         if key not in self._dedicated_groups:
             for ranks in _make_all_groups(group):
-                process_group = dist.new_group(
-                    ranks, backend=self._device_backend, timeout=self._pg_timeout
-                )
+                process_group = self._new_device_group(ranks, timeout=self._pg_timeout)
                 if ranks == group:
                     self._dedicated_groups[key] = process_group
         return self._dedicated_groups[key]
