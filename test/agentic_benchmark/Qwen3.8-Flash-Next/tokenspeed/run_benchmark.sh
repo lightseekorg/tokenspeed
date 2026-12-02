@@ -74,6 +74,8 @@ fi
     2>&1 | tee "${SWEEP_DIR}/warmup.log"
 
 BENCH_NAME=${BENCH_NAME:-attn_tp4_moe_ep4}
+read -r -a PARALLELS <<< "${BENCH_PARALLELS:-1 2 4 8 16 32}"
+read -r -a NUMBERS <<< "${BENCH_NUMBERS:-4 4 4 8 16 32}"
 
 "$EVALSCOPE_BIN" perf \
     --model "$QWEN_MODEL_ID" \
@@ -84,8 +86,8 @@ BENCH_NAME=${BENCH_NAME:-attn_tp4_moe_ep4}
     --dataset-path "$DATASET_PATH" \
     --max-tokens 500 \
     --multi-turn \
-    --number 4 4 4 8 16 32 \
-    --parallel 1 2 4 8 16 32 \
+    --number "${NUMBERS[@]}" \
+    --parallel "${PARALLELS[@]}" \
     --extra-args '{"ignore_eos": true}' \
     --name "$BENCH_NAME" \
     --outputs-dir "$SWEEP_DIR" \
@@ -94,7 +96,7 @@ BENCH_NAME=${BENCH_NAME:-attn_tp4_moe_ep4}
 
 python3 "${SCRIPT_DIR}/collect_outputs.py" "$SWEEP_DIR" \
     --config "$BENCH_NAME" \
-    --expected-concurrencies 1 2 4 8 16 32 \
+    --expected-concurrencies "${PARALLELS[@]}" \
     --output "${SWEEP_DIR}/summary.csv"
 cat "${SWEEP_DIR}/summary.csv"
 echo

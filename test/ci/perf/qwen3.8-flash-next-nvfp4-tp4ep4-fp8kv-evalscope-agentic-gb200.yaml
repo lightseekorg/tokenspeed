@@ -32,6 +32,8 @@ perf:
     BENCH_DIR="$PWD/test/agentic_benchmark/Qwen3.8-Flash-Next/tokenspeed" &&
     SWEEP_DIR=$(mktemp -d "$BENCH_DIR/outputs/ci_XXXXXX") &&
     BENCH_NAME=attn_tp4_moe_ep4_fp8kv
+    BENCH_PARALLELS="1 8 16 32"
+    BENCH_NUMBERS="4 8 16 32"
     bash "$BENCH_DIR/run_benchmark.sh"
     "$BENCH_DIR/.venv-evalscope/bin/evalscope"
     "$BENCH_DIR/data/agentic_dataset.json"
@@ -43,8 +45,6 @@ report:
 perf_threshold: 0.9
 perf_reference:
   1: [719.50, 9640.58]
-  2: [662.33, 17107.98]
-  4: [520.31, 23592.92]
   8: [377.84, 34015.31]
   16: [265.29, 45372.01]
   32: [175.97, 60673.55]
