@@ -23,11 +23,13 @@
 import torch
 from tokenspeed_kernel._triton import gl, gluon, triton
 from tokenspeed_kernel.ops.communication._iris import IrisGroup, allocation_bytes
-from tokenspeed_kernel.ops.communication._iris.all_reduce import _iris_subgroup_any
+from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+    _iris_subgroup_any,
+    iris_arch_policy,
+)
 from tokenspeed_kernel.platform import current_platform
 
-# Words one subgroup moves per tile: 64 lanes of 16 bytes.
-_TILE_WORDS = 256
+hip_utils = triton.language.extra.hip.utils
 
 
 @gluon.jit
@@ -112,6 +114,7 @@ def _iris_pull_exchange(
     WORLD: gl.constexpr,
     ITERS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    PEER_PAYLOAD_LOAD_CACHE: gl.constexpr,
 ):
     """``output[p * words + i] = buffer_p[source_offset + i]`` for every rank
     ``p`` and ``i < words``, over int32 words.
@@ -123,13 +126,16 @@ def _iris_pull_exchange(
     finish publishes the epoch in each peer's ``done`` and waits for every
     peer's, so no rank's next producer overwrites a buffer a peer still reads.
     """
-    layout: gl.constexpr = gl.BlockedLayout([1, 4], [64, 1], [NUM_WARPS, 1], [1, 0])
-    LANES: gl.constexpr = 64 * NUM_WARPS
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 4], [SUBGROUP_SIZE, 1], [NUM_WARPS, 1], [1, 0]
+    )
+    LANES: gl.constexpr = SUBGROUP_SIZE * NUM_WARPS
     lane = gl.arange(0, LANES, layout=gl.SliceLayout(1, layout))
     element = gl.arange(0, 4, layout=gl.SliceLayout(0, layout))
     # Every subgroup polls the peers on its first lanes.
-    peers = lane % 64
-    remote = (peers < WORLD) & (peers != RANK) & (lane < 64)
+    peers = lane % SUBGROUP_SIZE
+    remote = (peers < WORLD) & (peers != RANK) & (lane < SUBGROUP_SIZE)
     epoch = gl.load(state_ptr) + 1
     pid = gl.program_id(0)
     _await_producers(ready_ptr, heaps, peers, remote, epoch, pid, RANK, WORLD)
@@ -158,7 +164,7 @@ def _iris_pull_exchange(
                             offsets,
                             mask=mask,
                             other=0,
-                            cache=".cg",
+                            cache=PEER_PAYLOAD_LOAD_CACHE,
                         ),
                     )
                 for step in gl.static_range(WORLD):
@@ -192,6 +198,7 @@ def _iris_pull_combine_records(
     BLOCK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     MIN_NORMAL: gl.constexpr,
+    PEER_PAYLOAD_LOAD_CACHE: gl.constexpr,
 ):
     """``combine_dcp_attention_partials`` without a sink of the ``records``
     DCP records every rank's buffer holds for this rank (from word ``RANK *
@@ -202,13 +209,14 @@ def _iris_pull_combine_records(
     subgroup merges one record at a time, the ranks in order.
     """
     gl.static_assert(WORLD == 8)
-    flag_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    flag_layout: gl.constexpr = gl.BlockedLayout([1], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     layout: gl.constexpr = gl.BlockedLayout(
-        [1, BLOCK // 64], [1, 64], [NUM_WARPS, 1], [1, 0]
+        [1, BLOCK // SUBGROUP_SIZE], [1, SUBGROUP_SIZE], [NUM_WARPS, 1], [1, 0]
     )
-    lane = gl.arange(0, 64 * NUM_WARPS, layout=flag_layout)
-    peers = lane % 64
-    remote = (peers < WORLD) & (peers != RANK) & (lane < 64)
+    lane = gl.arange(0, SUBGROUP_SIZE * NUM_WARPS, layout=flag_layout)
+    peers = lane % SUBGROUP_SIZE
+    remote = (peers < WORLD) & (peers != RANK) & (lane < SUBGROUP_SIZE)
     epoch = gl.load(state_ptr) + 1
     pid = gl.program_id(0)
     _await_producers(ready_ptr, heaps, peers, remote, epoch, pid, RANK, WORLD)
@@ -233,13 +241,17 @@ def _iris_pull_combine_records(
             record * (WORDS + 1) + WORDS,
             mask=live,
             other=0,
-            cache=".cg",
+            cache=PEER_PAYLOAD_LOAD_CACHE,
         )
         lse = bits.to(gl.float32, bitcast=True)
         lses += (gl.where(lse == float("inf"), -float("inf"), lse),)
         packed += (
             gl.amd.cdna4.buffer_load(
-                sources[source], words, mask=mask, other=0, cache=".cg"
+                sources[source],
+                words,
+                mask=mask,
+                other=0,
+                cache=PEER_PAYLOAD_LOAD_CACHE,
             ),
         )
     maximum = lses[0]
@@ -315,9 +327,12 @@ class IrisPullExchange:
         ) + 2 * allocation_bytes((world_size,), torch.int32)
 
     def __init__(self, peers: IrisGroup, max_bytes: int) -> None:
-        if not current_platform().is_cdna4 or not 2 <= peers.world_size <= 8:
+        platform = current_platform()
+        if not (platform.is_cdna4 or platform.is_cdna5) or not (
+            2 <= peers.world_size <= 8
+        ):
             raise ValueError(
-                "Iris pull exchanges need two to eight CDNA4 ranks, got "
+                "Iris pull exchanges need two to eight CDNA4 or CDNA5 ranks, got "
                 f"{peers.world_size}"
             )
         # The kernels keep int32 offsets: buffer loads and stores reach 2**31
@@ -329,6 +344,7 @@ class IrisPullExchange:
                 f"an Iris pull exchange of {max_bytes} bytes over "
                 f"{peers.world_size} ranks exceeds its 32-bit offsets"
             )
+        self._arch = iris_arch_policy()
         self.peers = peers
         self.buffer = peers.ctx.zeros((words,), dtype=torch.int32)
         self.ready = peers.ctx.zeros((peers.world_size,), dtype=torch.int32)
@@ -434,6 +450,7 @@ class IrisPullExchange:
             BLOCK=max(64, triton.next_power_of_2(words)),
             NUM_WARPS=warps,
             MIN_NORMAL=torch.finfo(torch.float32).tiny,
+            PEER_PAYLOAD_LOAD_CACHE=self._arch.peer_payload_load,
             num_warps=warps,
             enable_fp_fusion=False,
         )
@@ -441,7 +458,9 @@ class IrisPullExchange:
 
     def _pull(self, output: torch.Tensor, words: int, source_offset: int) -> None:
         warps, iters = _launch_shape(words)
-        _iris_pull_exchange[(triton.cdiv(words, _TILE_WORDS * warps * iters),)](
+        # Words one subgroup moves per tile: a lane's 16 bytes each.
+        tile_words = 4 * triton.runtime.driver.active.get_current_target().warp_size
+        _iris_pull_exchange[(triton.cdiv(words, tile_words * warps * iters),)](
             output.view(-1).view(torch.int32),
             self.buffer,
             self.ready,
@@ -454,5 +473,6 @@ class IrisPullExchange:
             WORLD=self.peers.world_size,
             ITERS=iters,
             NUM_WARPS=warps,
+            PEER_PAYLOAD_LOAD_CACHE=self._arch.peer_payload_load,
             num_warps=warps,
         )

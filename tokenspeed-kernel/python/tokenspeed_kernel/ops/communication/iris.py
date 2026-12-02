@@ -692,7 +692,7 @@ def iris_lamport_word_max_supported(world_size: int) -> bool:
         Whether this device has the kernel for this group size.
     """
     # Iris is installed only on ROCm, so check the device before importing it.
-    if not _platform.is_cdna4:
+    if not (_platform.is_cdna4 or _platform.is_cdna5):
         return False
     from tokenspeed_kernel.ops.communication._iris.word_max import LamportWordMax
 

@@ -2886,7 +2886,11 @@ def iris_lamport_twoshot_bf16_allreduce(
     TILE: gl.constexpr = 64 * VECTOR
     gl.static_assert(MAX_SHARD_ELEMENTS % TILE == 0)
     gl.static_assert(NUM_STAGES >= 3)
-    layout: gl.constexpr = gl.BlockedLayout([1, VECTOR], [64, 1], [1, 1], [0, 1])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // hip_utils.num_warps()
+    # Each lane owns 64 / SUBGROUP_SIZE consecutive packs of the 64-pack tile.
+    layout: gl.constexpr = gl.BlockedLayout(
+        [64 // SUBGROUP_SIZE, VECTOR], [SUBGROUP_SIZE, 1], [1, 1], [1, 0]
+    )
     pack = gl.program_id(0) * 64 + gl.arange(0, 64, layout=gl.SliceLayout(1, layout))
     element = gl.arange(0, VECTOR, layout=gl.SliceLayout(0, layout))
     offsets = pack[:, None] * VECTOR + element[None, :]
