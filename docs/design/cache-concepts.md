@@ -260,9 +260,10 @@ By default, Host allocations follow PyTorch's existing allocator configuration, 
 never overrides an explicit registration method or thread count. Without one,
 NVIDIA keeps the original serial allocation policy, and ROCm defaults to
 parallel registration because it page-locks a large Host L2 faster than serial
-`hipHostMalloc`, modestly on bare metal and by orders of magnitude on hosts
-behind a virtualizing IOMMU (see the server configuration's
-"Scheduler and memory" section).
+`hipHostMalloc`, most of all on hosts behind a virtualizing IOMMU. With kernel
+NUMA balancing enabled, ROCm keeps `hipHostMalloc`: NUMA balancing migrates
+registered pages, and every migration suspends the process's GPU queues (see
+the server configuration's "Scheduler and memory" section).
 
 An L2 buffer retains a 4 KiB-aligned tensor view when the Disk tier requires
 direct I/O alignment, or on NVIDIA CUDA with the native allocator and
