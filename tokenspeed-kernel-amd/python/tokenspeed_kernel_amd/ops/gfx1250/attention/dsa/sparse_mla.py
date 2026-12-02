@@ -65,6 +65,23 @@ _DECODE_TOPK_BLOCK_N = 8192
 _DECODE_TOPK_NUM_WARPS = 32
 _DECODE_TOPK_WAVES_PER_EU = 1
 _DECODE_TOPK_HIST_REPLICAS = 8
+# Decode launches of at most this many rows over buffers at least this wide
+# split each row over BLOCK_N-key tiles: one CTA per row serializes the whole
+# radix select (57k-key rows: 36 us), while split rows run in parallel.
+_SPLIT_TOPK_MAX_ROWS = 32
+_SPLIT_TOPK_MIN_COLS = 16384
+_SPLIT_TOPK_BLOCK_N = 4096
+# Every tile scans the 4096-bin histogram; more threads shorten that scan.
+_SPLIT_TOPK_NUM_WARPS = 32
+# The row's last tile ranks the threshold bucket's keys from a list of at most
+# CANDIDATES keys, CHUNK at a time; larger buckets (heavy ties) stream the row
+# again. The bucket of 57k-131k random-normal scores holds about 700-900 keys,
+# 1200-1500 once the scores sit two deviations above zero.
+_SPLIT_TOPK_CANDIDATES = 16384
+_SPLIT_TOPK_CHUNK = 2048
+# Per row: the first-pass histogram, then the packed output counter and the
+# tile arrival counter.
+_SPLIT_TOPK_WORKSPACE_STRIDE = (1 << max(_RADIX_BITS)) + 32
 _STANDARD_DECODE_BLOCK_N = 32
 _STANDARD_DECODE_CHUNK_N = 64
 _STANDARD_DECODE_NUM_WARPS = 1
@@ -897,6 +914,510 @@ def _dsa_wave32_radix_topk_kernel(
     )
 
 
+@gluon.jit
+def _wait_stores():
+    """Wait until this wave's global stores are acknowledged."""
+    gl.inline_asm_elementwise(
+        asm="s_wait_storecnt 0x0",
+        constraints="=v,0",
+        args=[gl.arange(0, 32, gl.BlockedLayout([1], [32], [gl.num_warps()], [0]))],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _split_topk_row(
+    row,
+    row_starts,
+    row_ends,
+    q_len_per_req: gl.constexpr,
+    IS_DECODE: gl.constexpr,
+):
+    """Return a split row's request, first logical column, and length."""
+    if IS_DECODE:
+        req = row // q_len_per_req
+        start = gl.full([], 0, gl.int32)
+        end = gl.load(row_ends + req).to(gl.int32)
+        if q_len_per_req != 1:
+            end = end - (q_len_per_req - 1) + (row - req * q_len_per_req)
+    else:
+        req = row
+        start = gl.load(row_starts + row).to(gl.int32)
+        end = gl.load(row_ends + row).to(gl.int32)
+    return req, start, gl.maximum(end - start, 0)
+
+
+@gluon.jit
+def _split_topk_slots(
+    block_table,
+    req,
+    logical_offsets,
+    mask,
+    block_table_cols: gl.constexpr,
+    page_size: gl.constexpr,
+    IS_DECODE: gl.constexpr,
+):
+    if IS_DECODE:
+        block_idx = logical_offsets // page_size
+        page = gl.load(
+            block_table + req * block_table_cols + block_idx,
+            mask=mask & (block_idx < block_table_cols),
+            other=0,
+        ).to(gl.int32)
+        return page * page_size + (logical_offsets - block_idx * page_size)
+    return logical_offsets
+
+
+@gluon.jit
+def _dsa_split_topk_histogram_kernel(
+    logits,
+    row_starts,
+    row_ends,
+    workspace,
+    logits_stride: tl.int64,
+    topk: gl.constexpr,
+    q_len_per_req: gl.constexpr,
+    IS_DECODE: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    WORKSPACE_STRIDE: gl.constexpr,
+):
+    """Add one tile's first-pass digit counts to its row's histogram."""
+    row = gl.program_id(0)
+    tile_start = gl.program_id(1) * BLOCK_N
+    _, start, length = _split_topk_row(
+        row, row_starts, row_ends, q_len_per_req, IS_DECODE
+    )
+    if (length <= topk) | (tile_start >= length):
+        return
+    value_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), BLOCK_N // (32 * gl.num_warps())
+    )
+    histogram_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), _MAX_BUCKETS // (32 * gl.num_warps())
+    )
+    shared_histogram = gl.allocate_shared_memory(
+        gl.int32,
+        [_MAX_BUCKETS],
+        gl.PaddedSharedLayout.with_identity_for([[_MAX_BUCKETS, 1]], [_MAX_BUCKETS], [0]),
+    )
+    shared_histogram.store(gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout))
+    _, values, valid = _load_topk_tile(
+        logits + row * logits_stride + start,
+        tile_start,
+        length,
+        value_layout,
+        BLOCK_N,
+        True,
+    )
+    keys = _fp32_to_topk_key(values)
+    shared_histogram.atomic_scatter_add(
+        gl.full([BLOCK_N], 1, gl.int32, layout=value_layout),
+        (keys >> (32 - _RADIX0_BITS)).to(gl.int32),
+        axis=0,
+        mask=valid,
+    )
+    counts = shared_histogram.load(histogram_layout)
+    gl.atomic_add(
+        workspace
+        + row * WORKSPACE_STRIDE
+        + gl.arange(0, _MAX_BUCKETS, layout=histogram_layout),
+        counts,
+        mask=counts != 0,
+        sem="relaxed",
+        scope="gpu",
+    )
+
+
+@gluon.jit
+def _load_split_candidates(row_values, positions, valid):
+    return gl.load(
+        row_values + positions,
+        mask=valid,
+        other=0,
+        cache_modifier=".cg",
+        volatile=True,
+    )
+
+
+@gluon.jit
+def _count_split_candidates(keys, valid, prefix, shift, radix_bits, shared_histogram):
+    shared_histogram.atomic_scatter_add(
+        gl.full(keys.shape, 1, gl.int32, layout=keys.type.layout),
+        ((keys >> shift) & ((1 << radix_bits) - 1)).to(gl.int32),
+        axis=0,
+        mask=valid & ((keys >> (shift + radix_bits)) == prefix),
+    )
+
+
+@gluon.jit
+def _emit_split_candidates(
+    keys, slots, valid, prefix, count_greater, remaining, written, row_out, topk
+):
+    """Write a chunk's selected keys; return the packed running counts."""
+    above = valid & (keys < prefix)
+    equal = valid & (keys == prefix)
+    flags = above.to(gl.int32) | (equal.to(gl.int32) << 16)
+    ranks = written + gl.cumsum(flags, 0) - flags
+    equal_rank = ranks >> 16
+    gl.store(row_out + count_greater + (ranks & 0xFFFF), slots, mask=above)
+    gl.store(
+        row_out + topk - remaining + equal_rank,
+        slots,
+        mask=equal & (equal_rank < remaining),
+    )
+    return written + gl.sum(flags, axis=0)
+
+
+@gluon.jit
+def _resolve_split_candidates(
+    row_keys,
+    row_slots,
+    candidate_count,
+    prefix,
+    count_greater,
+    shared_histogram,
+    row_out,
+    topk: gl.constexpr,
+    CHUNK: gl.constexpr,
+    histogram_layout: gl.constexpr,
+    group_layout: gl.constexpr,
+):
+    """Rank the threshold bucket's listed keys on their last two digits.
+
+    The first CHUNK keys stay in registers; any further ones reload per pass.
+    """
+    chunk_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), CHUNK // (32 * gl.num_warps())
+    )
+    positions = gl.arange(0, CHUNK, layout=chunk_layout)
+    valid = positions < candidate_count
+    keys = _load_split_candidates(row_keys, positions, valid).to(gl.uint32, bitcast=True)
+    slots = _load_split_candidates(row_slots, positions, valid)
+    bucket_offsets = gl.arange(0, _MAX_BUCKETS, layout=histogram_layout)
+    remaining = topk - count_greater
+    for pass_index in gl.static_range(1, 3):
+        radix_bits = _RADIX1_BITS
+        shift = 32 - _RADIX0_BITS - _RADIX1_BITS
+        if pass_index == 2:
+            radix_bits = _RADIX2_BITS
+            shift = 0
+        shared_histogram.store(gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout))
+        _count_split_candidates(keys, valid, prefix, shift, radix_bits, shared_histogram)
+        for chunk_start in range(CHUNK, candidate_count, CHUNK):
+            more_positions = chunk_start + positions
+            more_valid = more_positions < candidate_count
+            _count_split_candidates(
+                _load_split_candidates(row_keys, more_positions, more_valid).to(
+                    gl.uint32, bitcast=True
+                ),
+                more_valid,
+                prefix,
+                shift,
+                radix_bits,
+                shared_histogram,
+            )
+        bucket, greater, bucket_count = _select_bucket(
+            shared_histogram.load(histogram_layout),
+            remaining,
+            bucket_offsets,
+            group_layout,
+        )
+        prefix = (prefix << radix_bits) | bucket
+        remaining -= greater
+
+    written = _emit_split_candidates(
+        keys,
+        slots,
+        valid,
+        prefix,
+        count_greater,
+        remaining,
+        gl.full([], 0, gl.int32),
+        row_out,
+        topk,
+    )
+    for chunk_start in range(CHUNK, candidate_count, CHUNK):
+        more_positions = chunk_start + positions
+        more_valid = more_positions < candidate_count
+        written = _emit_split_candidates(
+            _load_split_candidates(row_keys, more_positions, more_valid).to(
+                gl.uint32, bitcast=True
+            ),
+            _load_split_candidates(row_slots, more_positions, more_valid),
+            more_valid,
+            prefix,
+            count_greater,
+            remaining,
+            written,
+            row_out,
+            topk,
+        )
+
+
+@gluon.jit
+def _resolve_split_row(
+    row_logits,
+    length,
+    start,
+    bucket,
+    count_greater,
+    shared_histogram,
+    row_out,
+    block_table,
+    req,
+    topk: gl.constexpr,
+    block_table_cols: gl.constexpr,
+    page_size: gl.constexpr,
+    IS_DECODE: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    value_layout: gl.constexpr,
+    histogram_layout: gl.constexpr,
+    group_layout: gl.constexpr,
+):
+    """Resolve a threshold bucket too large to list by streaming the row."""
+    bucket_offsets = gl.arange(0, _MAX_BUCKETS, layout=histogram_layout)
+    prefix = bucket
+    remaining = topk - count_greater
+    for pass_index in gl.static_range(1, 3):
+        radix_bits = _RADIX1_BITS
+        shift = 32 - _RADIX0_BITS - _RADIX1_BITS
+        if pass_index == 2:
+            radix_bits = _RADIX2_BITS
+            shift = 0
+        shared_histogram.store(gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout))
+        for tile_start in range(0, length, BLOCK_N):
+            _accumulate_histogram_tile(
+                row_logits,
+                tile_start,
+                length,
+                prefix,
+                shared_histogram,
+                shift,
+                radix_bits,
+                value_layout,
+                BLOCK_N,
+                BLOCK_N // (32 * gl.num_warps()),
+                1,
+                False,
+                True,
+            )
+        selected, greater, _ = _select_bucket(
+            shared_histogram.load(histogram_layout),
+            remaining,
+            bucket_offsets,
+            group_layout,
+        )
+        prefix = (prefix << radix_bits) | selected
+        remaining -= greater
+
+    written_greater = gl.full([], 0, gl.int32)
+    written_equal = gl.full([], 0, gl.int32)
+    for tile_start in range(0, length, BLOCK_N):
+        offsets, values, valid = _load_topk_tile(
+            row_logits, tile_start, length, value_layout, BLOCK_N, True
+        )
+        keys = _fp32_to_topk_key(values)
+        above = valid & ((keys >> (32 - _RADIX0_BITS)) == bucket) & (keys < prefix)
+        equal = valid & (keys == prefix)
+        flags = above.to(gl.int32) | (equal.to(gl.int32) << 16)
+        ranks = gl.cumsum(flags, 0) - flags
+        equal_rank = written_equal + (ranks >> 16)
+        equal_write = equal & (equal_rank < remaining)
+        slots = _split_topk_slots(
+            block_table,
+            req,
+            start + offsets.to(gl.int32),
+            above | equal_write,
+            block_table_cols,
+            page_size,
+            IS_DECODE,
+        )
+        gl.store(
+            row_out + count_greater + written_greater + (ranks & 0xFFFF),
+            slots,
+            mask=above,
+        )
+        gl.store(row_out + topk - remaining + equal_rank, slots, mask=equal_write)
+        tile_counts = gl.sum(flags, axis=0)
+        written_greater += tile_counts & 0xFFFF
+        written_equal += tile_counts >> 16
+
+
+@gluon.jit
+def _dsa_split_topk_select_kernel(
+    logits,
+    block_table,
+    row_starts,
+    row_ends,
+    workspace,
+    candidate_keys,
+    candidate_slots,
+    out,
+    lens_out,
+    logits_stride: tl.int64,
+    out_stride: gl.constexpr,
+    block_table_cols: gl.constexpr,
+    page_size: gl.constexpr,
+    topk: gl.constexpr,
+    q_len_per_req: gl.constexpr,
+    IS_DECODE: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    WORKSPACE_STRIDE: gl.constexpr,
+    CANDIDATES: gl.constexpr,
+    CHUNK: gl.constexpr,
+):
+    """Select one tile's keys from its row's first-pass histogram.
+
+    Keys above the threshold bucket take output slots from a per-row counter;
+    the bucket's keys are listed for the row's last tile, which ranks them on
+    their remaining digits and rearms the row's histogram and counters.
+    """
+    row = gl.program_id(0)
+    tile = gl.program_id(1)
+    value_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), BLOCK_N // (32 * gl.num_warps())
+    )
+    histogram_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), _MAX_BUCKETS // (32 * gl.num_warps())
+    )
+    group_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), (_MAX_BUCKETS // 2) // (32 * gl.num_warps())
+    )
+    output_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), topk // (32 * gl.num_warps())
+    )
+    shared_histogram = gl.allocate_shared_memory(
+        gl.int32,
+        [_MAX_BUCKETS],
+        gl.PaddedSharedLayout.with_identity_for([[_MAX_BUCKETS, 1]], [_MAX_BUCKETS], [0]),
+    )
+    req, start, length = _split_topk_row(
+        row, row_starts, row_ends, q_len_per_req, IS_DECODE
+    )
+    row_out = out + row * out_stride
+    if length <= topk:
+        if tile == 0:
+            output_offsets = gl.arange(0, topk, layout=output_layout)
+            valid = output_offsets < length
+            slots = _split_topk_slots(
+                block_table,
+                req,
+                start + output_offsets.to(gl.int32),
+                valid,
+                block_table_cols,
+                page_size,
+                IS_DECODE,
+            )
+            gl.store(row_out + output_offsets, gl.where(valid, slots, -1))
+            gl.store(lens_out + row, length)
+        return
+    tile_start = tile * BLOCK_N
+    if tile_start >= length:
+        return
+    if tile == 0:
+        gl.store(lens_out + row, gl.full([], topk, gl.int32))
+
+    # The tile, its pages, and the row histogram load together: the selection
+    # is a chain of dependent round trips, so each one it skips counts.
+    row_logits = logits + row * logits_stride + start
+    offsets, values, valid = _load_topk_tile(
+        row_logits, tile_start, length, value_layout, BLOCK_N, True
+    )
+    slots = _split_topk_slots(
+        block_table,
+        req,
+        start + offsets.to(gl.int32),
+        valid,
+        block_table_cols,
+        page_size,
+        IS_DECODE,
+    )
+    row_workspace = workspace + row * WORKSPACE_STRIDE
+    bucket_offsets = gl.arange(0, _MAX_BUCKETS, layout=histogram_layout)
+    counts = gl.load(row_workspace + bucket_offsets, cache_modifier=".cg")
+    bucket, count_greater, bucket_count = _select_bucket(
+        counts, gl.full([], topk, gl.int32), bucket_offsets, group_layout
+    )
+    keys = _fp32_to_topk_key(values)
+    high = keys >> (32 - _RADIX0_BITS)
+    listing = bucket_count <= CANDIDATES
+    greater = valid & (high < bucket)
+    listed = valid & (high == bucket) & listing
+    # Fewer than topk keys rank above the bucket and at most CANDIDATES lie in
+    # it, so one packed counter reserves both runs.
+    gl.static_assert(CANDIDATES < 32768, "packed counters need 16-bit runs")
+    flags = greater.to(gl.int32) | (listed.to(gl.int32) << 16)
+    ranks = gl.cumsum(flags, 0) - flags
+    base = gl.atomic_add(
+        row_workspace + _MAX_BUCKETS,
+        gl.sum(flags, axis=0),
+        sem="relaxed",
+        scope="gpu",
+    )
+    gl.store(row_out + (base & 0xFFFF) + (ranks & 0xFFFF), slots, mask=greater)
+    listed_positions = row * CANDIDATES + (base >> 16) + (ranks >> 16)
+    gl.store(
+        candidate_keys + listed_positions,
+        keys.to(gl.int32, bitcast=True),
+        mask=listed,
+        cache_modifier=".cg",
+    )
+    gl.store(
+        candidate_slots + listed_positions,
+        slots,
+        mask=listed,
+        cache_modifier=".cg",
+    )
+    # ".cg" stores and loads work at device scope, so once every wave's stores
+    # are acknowledged the arrival needs no release or acquire of its own.
+    _wait_stores()
+    gl.barrier()
+    arrived = gl.atomic_add(row_workspace + _MAX_BUCKETS + 1, 1, sem="relaxed", scope="gpu")
+    if arrived == gl.cdiv(length, BLOCK_N) - 1:
+        gl.store(
+            row_workspace + bucket_offsets,
+            gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout),
+        )
+        gl.store(row_workspace + _MAX_BUCKETS, gl.full([], 0, gl.int32))
+        gl.store(row_workspace + _MAX_BUCKETS + 1, gl.full([], 0, gl.int32))
+        if listing:
+            _resolve_split_candidates(
+                candidate_keys + row * CANDIDATES,
+                candidate_slots + row * CANDIDATES,
+                bucket_count,
+                bucket,
+                count_greater,
+                shared_histogram,
+                row_out,
+                topk,
+                CHUNK,
+                histogram_layout,
+                group_layout,
+            )
+        else:
+            _resolve_split_row(
+                row_logits,
+                length,
+                start,
+                bucket,
+                count_greater,
+                shared_histogram,
+                row_out,
+                block_table,
+                req,
+                topk,
+                block_table_cols,
+                page_size,
+                IS_DECODE,
+                BLOCK_N,
+                value_layout,
+                histogram_layout,
+                group_layout,
+            )
+
+
 def _check_score_input_contract(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -1004,6 +1525,83 @@ def _check_topk_contract(topk: int) -> None:
         )
 
 
+_split_topk_workspaces: dict[tuple[int, int, int], torch.Tensor] = {}
+
+
+def _split_topk_workspace(rows: int, device: torch.device) -> torch.Tensor:
+    """Return zero-once split top-k counters for the current stream.
+
+    The select kernel's last tile per row rezeroes what the row used, so the
+    workspace stays zero between launches on its stream; caching it per stream
+    keeps graph-captured pointers alive.
+    """
+    device_index = device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    stream = int(torch.cuda.current_stream(device_index).cuda_stream)
+    key = (device_index, stream, triton.next_power_of_2(rows))
+    workspace = _split_topk_workspaces.get(key)
+    if workspace is None:
+        workspace = torch.zeros(
+            (key[2], _SPLIT_TOPK_WORKSPACE_STRIDE), dtype=torch.int32, device=device
+        )
+        _split_topk_workspaces[key] = workspace
+    return workspace
+
+
+def _dsa_split_topk(
+    logits: torch.Tensor,
+    block_table: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    *,
+    block_table_cols: int,
+    page_size: int,
+    topk: int,
+    q_len_per_req: int,
+    is_decode: bool,
+    out: torch.Tensor,
+    lens_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, cols = logits.shape
+    workspace = _split_topk_workspace(rows, logits.device)
+    candidate_keys = torch.empty(
+        (rows, _SPLIT_TOPK_CANDIDATES), dtype=torch.int32, device=logits.device
+    )
+    candidate_slots = torch.empty_like(candidate_keys)
+    grid = (rows, triton.cdiv(cols, _SPLIT_TOPK_BLOCK_N))
+    common = dict(
+        topk=topk,
+        q_len_per_req=q_len_per_req,
+        IS_DECODE=is_decode,
+        BLOCK_N=_SPLIT_TOPK_BLOCK_N,
+        WORKSPACE_STRIDE=_SPLIT_TOPK_WORKSPACE_STRIDE,
+        num_warps=_SPLIT_TOPK_NUM_WARPS,
+    )
+    _dsa_split_topk_histogram_kernel[grid](
+        logits, row_starts, row_ends, workspace, logits.stride(0), **common
+    )
+    _dsa_split_topk_select_kernel[grid](
+        logits,
+        block_table,
+        row_starts,
+        row_ends,
+        workspace,
+        candidate_keys,
+        candidate_slots,
+        out,
+        lens_out,
+        logits.stride(0),
+        out.stride(0),
+        block_table_cols,
+        page_size=int(page_size),
+        CANDIDATES=_SPLIT_TOPK_CANDIDATES,
+        CHUNK=_SPLIT_TOPK_CHUNK,
+        **common,
+    )
+    return out, lens_out
+
+
 def _dsa_topk_indices(
     logits: torch.Tensor,
     row_starts: torch.Tensor,
@@ -1023,6 +1621,24 @@ def _dsa_topk_indices(
     else:
         is_decode = True
         block_table_cols = block_table.shape[1]
+    if (
+        is_decode
+        and logits.shape[0] <= _SPLIT_TOPK_MAX_ROWS
+        and logits.shape[1] >= _SPLIT_TOPK_MIN_COLS
+    ):
+        return _dsa_split_topk(
+            logits,
+            block_table,
+            row_starts,
+            row_ends,
+            block_table_cols=block_table_cols,
+            page_size=page_size,
+            topk=topk,
+            q_len_per_req=q_len_per_req,
+            is_decode=True,
+            out=out,
+            lens_out=lens_out,
+        )
     if is_decode:
         block_n = _DECODE_TOPK_BLOCK_N
         num_warps = min(_DECODE_TOPK_NUM_WARPS, topk // 32)
