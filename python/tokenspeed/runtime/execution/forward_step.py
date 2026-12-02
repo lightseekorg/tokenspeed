@@ -1594,7 +1594,9 @@ class ForwardStepRunner:
                 )
             if self._graph_debug:
                 self._verify_graph_metadata(graph_key)
-            if self.device == "npu":
+            if self.device == "npu" and getattr(
+                self.attn_backend, "requires_npu_graph_update", True
+            ):
                 # Update callbacks write the inference tensors created at capture.
                 with torch.inference_mode():
                     graph.update(
