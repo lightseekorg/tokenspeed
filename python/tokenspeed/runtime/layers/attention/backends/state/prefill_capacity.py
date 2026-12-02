@@ -94,7 +94,7 @@ class CapacityCheckpointLayout:
     Args:
         every_n_tokens: The scan's checkpoint interval (the bound pool's
             prefix granularity).
-        states: Float32 scan scratch ``[rows, *state_shape]`` that every shape
+        states: Scan scratch ``[rows, *state_shape]`` that every shape
             shares (forwards run in stream order), with at least
             ``max(1, token_capacity // every_n_tokens)`` rows.
         group_ids: The State groups a checkpoint stores.
@@ -198,13 +198,15 @@ def _capacity_metadata(source, bucket, checkpoints):
     if checkpoints is None and source.state_checkpoints is not None:
         raise ValueError("this capacity layout stores no in-forward State checkpoint")
     # The live checkpoint plan fits this forward only (its interval and scan
-    # buffer); fixed slots replace it.
+    # buffer); fixed slots replace it. The backend plans the scan over the
+    # snapshot's own boundaries (``prepare_prefill_metadata``).
     cloned = _clone_metadata(
         replace(
             source,
             state_checkpoints=None,
             scan_state_checkpoints=None,
             scan_checkpoint_rows=None,
+            prefill_scan_plan=None,
         )
     )
     result = CapacityPrefillMetadata(
@@ -281,11 +283,11 @@ def _refresh_checkpoint_slots(
 
     Run once the target's lengths are refreshed: the scan stores
     ``length // interval`` states per sequence, none for an unused request
-    slot (which scans one row). A live checkpoint takes the scan row of its
-    offset; the slots past the live ones keep an in-range token index (the
-    bucket end) and block ``-1``, which the masked writers skip. Captured
-    token, block and scan tensors keep their addresses; one pinned upload
-    carries the scan counts and rows.
+    slot. A live checkpoint takes the scan row of its offset. The slots past
+    the live ones keep an in-range token index (the bucket end) and block
+    ``-1``, which the masked writers skip. Captured token, block and scan
+    tensors keep their addresses. One pinned upload carries the scan counts
+    and rows.
 
     Args:
         target: Capacity metadata holding slots from ``_checkpoint_slots``.
@@ -362,13 +364,16 @@ def _clone_metadata(value):
     return value
 
 
-def prepare_capacity_prefill_metadata(source, token_capacity, target, *, checkpoints):
+def prepare_capacity_prefill_metadata(
+    source, token_capacity, target, *, checkpoints, allow_empty_slots: bool
+):
     """Prepare one execution shape, optionally refreshing retained storage.
 
     ``source`` is the scheduler-derived metadata for this forward. Fresh
     execution metadata reserves its positive-length request count. A retained
-    target may have extra request slots: convolution gives them zero length
-    and the scan one masked dummy token per slot. ``target`` is either a
+    target may have extra request slots. Convolution gives them zero length;
+    the scan does too when ``allow_empty_slots`` is true, or otherwise scans
+    one masked dummy token per slot. ``target`` is either a
     startup-retained view for that shape or None for fresh per-forward storage.
     ``checkpoints`` is the backend's ``CapacityCheckpointLayout``, or None when
     its capacity layout stores no in-forward State checkpoint (a source with
@@ -386,11 +391,11 @@ def prepare_capacity_prefill_metadata(source, token_capacity, target, *, checkpo
         and checkpoints.every_n_tokens != retained.every_n_tokens
     ):
         raise RuntimeError("checkpoint layout changed without graph recapture")
-    _refresh_capacity_metadata(target, source)
+    _refresh_capacity_metadata(target, source, allow_empty_slots=allow_empty_slots)
     return target
 
 
-def _refresh_capacity_metadata(target, source):
+def _refresh_capacity_metadata(target, source, *, allow_empty_slots: bool):
     """Refresh target contents at stable addresses without modifying source.
 
     Run once before all consuming layers, in consumer-stream order; do not
@@ -405,19 +410,16 @@ def _refresh_capacity_metadata(target, source):
     PrefillCapacity(capacity.token_capacity, actual_bs).validate(
         source.cu_extend_seq_lens_cpu, capacity.token_capacity
     )
-    padding = capacity.num_sequences - actual_bs
-    if (
-        padding < 0
-        or int(source.cu_extend_seq_lens_cpu[-1]) + padding > capacity.token_capacity
-    ):
-        raise ValueError("padded requests exceed the captured capacity")
+    padded_requests = capacity.num_sequences - actual_bs
     live_total = int(source.cu_extend_seq_lens_cpu[-1])
+    padding_tokens = 0 if allow_empty_slots else padded_requests
+    if padded_requests < 0 or live_total + padding_tokens > capacity.token_capacity:
+        raise ValueError("padded requests exceed the captured capacity")
     # Convolution gives unused request slots no work: repeated boundaries.
     target.query_start_loc[: actual_bs + 1].copy_(source.query_start_loc)
     target.query_start_loc[actual_bs + 1 :].fill_(live_total)
-    # The scan needs a positive length per slot: each unused slot scans one
-    # padding row past the live tokens (zeroed by ``scrub_padding`` before
-    # and after the convolution; its output row and final state are dropped).
+    # Scans that require positive lengths consume one masked padding row
+    # per unused slot. Indexed GDN skips the unused slots altogether.
     for name in (
         "scan_query_start_loc",
         "query_start_loc_int64",
@@ -425,19 +427,23 @@ def _refresh_capacity_metadata(target, source):
     ):
         old, new = getattr(target, name), getattr(source, name)
         old[: actual_bs + 1].copy_(new)
-        # Built where the target lives: no pageable H2D copy on the forward thread.
-        torch.arange(
-            live_total + 1,
-            live_total + padding + 1,
-            dtype=old.dtype,
-            device=old.device,
-            out=old[actual_bs + 1 :],
-        )
+        tail = old[actual_bs + 1 :]
+        if allow_empty_slots:
+            tail.fill_(live_total)
+        else:
+            # Build offsets on the target's device to avoid a pageable H2D copy.
+            torch.arange(
+                live_total + 1,
+                live_total + padding_tokens + 1,
+                dtype=old.dtype,
+                device=old.device,
+                out=tail,
+            )
     if target.req_pool_indices is not None:
         target.req_pool_indices[:actual_bs].copy_(source.req_pool_indices)
         target.req_pool_indices[actual_bs:].zero_()
     target.extend_seq_lens_cpu[:actual_bs].copy_(source.extend_seq_lens_cpu)
-    target.extend_seq_lens_cpu[actual_bs:].fill_(1)
+    target.extend_seq_lens_cpu[actual_bs:].fill_(0 if allow_empty_slots else 1)
     refresh_causal_conv1d_capacity_metadata(
         target.query_start_loc,
         target.conv_prefill_metadata,
@@ -518,7 +524,7 @@ class CapacityPrefillBackend(MambaAttnBackend):
             ssm_states = self._state_components(self._state_layer_ids()[0])[1]
             self._checkpoint_states = torch.empty(
                 (max(1, widest // interval), *ssm_states.shape[1:]),
-                dtype=torch.float32,
+                dtype=self._prefill_checkpoint_dtype(ssm_states.dtype),
                 device=self.device,
             )
         return CapacityCheckpointLayout(
@@ -590,7 +596,16 @@ class CapacityPrefillBackend(MambaAttnBackend):
             token_capacity,
             retained,
             checkpoints=self._checkpoint_layout(token_capacity),
+            allow_empty_slots=self.prefill_graph_allows_empty_slots,
         )
+        if retained is None:
+            target.prefill_scan_plan = self._build_prefill_scan_plan(
+                target.scan_query_start_loc
+            )
+        else:
+            self._refresh_prefill_scan_plan(
+                target.scan_query_start_loc, retained.prefill_scan_plan
+            )
         if capture:
             # Only startup grows retained storage; serving never captures.
             self._prefill_metadata[key] = target

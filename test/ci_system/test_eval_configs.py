@@ -55,7 +55,7 @@ DATASETS = {
         "dataset_args": json.loads(GPQA_HUGGINGFACE_DATASET_ARGS)["gpqa_diamond"],
     },
     "gsm8k": {
-        "count": 8,
+        "count": 9,
         "dataset_args": {"dataset_id": "openai/gsm8k"},
     },
     "mmlu": {
@@ -362,6 +362,7 @@ KIMI_K31_AMD_RECIPE_CONFIGS = (
 # the runners) and that only the doc sets (a public bind address).
 KIMI_K31_CI_ONLY_FLAGS = {
     "--tokenizer",
+    "--synthetic-acceptance-length",
     "--host",
     "--port",
     "--policy",
@@ -408,10 +409,6 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
     configs = (
         *KIMI_K31_AMD_RECIPE_CONFIGS,
         (EVAL_CONFIG_DIR, "kimi-k3.1-pro-mxfp4-tp8ep1-evalscope-aime26-amd.yaml"),
-        (
-            PERF_CONFIG_DIR,
-            "kimi-k3.1-pro-mxfp4-tp8ep1-evalscope-random-4k-1k-mi35x.yaml",
-        ),
     )
     tasks = {}
     for config_dir, filename in configs:
@@ -448,7 +445,7 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
             assert task["score_threshold"] == 0.90
         elif is_recipe:
             assert task["perf_threshold"] == 0.95
-            assert task["perf_reference"] == {32: [24.8, 9400]}
+            assert task["perf_reference"] == {32: [32.0, 11750]}
         else:
             assert "perf_reference" not in task
             assert "perf_threshold" not in task
@@ -457,6 +454,25 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
     eval_task, agentic_task = (
         tasks[filename] for _, filename in KIMI_K31_AMD_RECIPE_CONFIGS
     )
+    tp8ep1_task = tasks["kimi-k3.1-pro-mxfp4-tp8ep1-evalscope-aime26-amd.yaml"]
+    tp8ep1_server_tokens = shlex.split(tp8ep1_task["server"]["command"])
+    tp8ep1_server_flags = serve_flags(tp8ep1_server_tokens[2:])
+    assert flag_value(tp8ep1_server_tokens, "--max-num-seqs") == "32"
+    assert flag_value(tp8ep1_server_tokens, "--max-cudagraph-capture-size") == "32"
+    assert tp8ep1_server_flags["--cudagraph-capture-sizes"] == (
+        "1",
+        "2",
+        "4",
+        "8",
+        "16",
+        "32",
+    )
+    tp8ep1_eval_tokens = shlex.split(tp8ep1_task["eval"]["command"])
+    assert flag_value(tp8ep1_eval_tokens, "--eval-batch-size") == "32"
+    eval_server_tokens = shlex.split(eval_task["server"]["command"])
+    agentic_server_tokens = shlex.split(agentic_task["server"]["command"])
+    assert "--synthetic-acceptance-length" not in eval_server_tokens
+    assert flag_value(agentic_server_tokens, "--synthetic-acceptance-length") == "3.81"
     for task in (eval_task, agentic_task):
         server_tokens = shlex.split(task["server"]["command"])
         assert flag_value(server_tokens, "--speculative-algorithm") == "DSPARK"

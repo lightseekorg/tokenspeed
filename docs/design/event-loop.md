@@ -113,6 +113,13 @@ calls every scheduler it drives); the transport turns it into the engine's
 own operation and answers it under its call id once the operation's reply
 comes back, so the loop sees only its own operations.
 
+Session and cache-group demotion acknowledge immediately after the scheduler
+metadata mutation and replica agreement, before planning or waiting for another
+forward. The acknowledgment confirms all mirrored schedulers applied the mutation;
+attention-DP engines acknowledge independently. These replies confirm metadata
+changes, not device work retirement. Pause, flush, memory release and transfer
+retirement retain their existing drain fences.
+
 Scheduler load travels on the same output wire, including an empty batch at
 startup and at most once per second without token outputs. Reports carry
 running and waiting counts and resident, active, and total LCM blocks; the
@@ -124,6 +131,29 @@ interpret an LCM block as a fixed-size token page.
 
 EPD encode-mode metric ownership and units are documented in
 [encoder-metrics.md](encoder-metrics.md).
+
+## Binary full-vocabulary outputs
+
+A request may set `return_full_vocab_topk` and select the server's fixed
+`--full-vocab-top-k` width through `top_logprobs_num`. Ingress requires
+sampled logprobs, a blockwise normalizer and the unmodified
+full-vocabulary temperature-one distribution; pipeline parallelism is refused.
+This does not change the semantics of ordinary requests in the same batch.
+
+The forward reports sampled logprobs and a flat binary matrix in output-token
+order, including verification padding. One pinned D2H allocation owns both;
+the existing copy event lands it before Rust copies the exported buffer views. The existing commit loop selects accepted
+positions, validates rows and appends only emitted tokens, stopping at the
+same condition as token output. The request owns the packed bytes, which the
+transport sends as `output_full_vocab_topk` (MessagePack binary). Public
+frontends decide how to consume these bytes; the event loop performs no
+external storage or publication I/O.
+
+P/D completion carries the first token's packed row beside its sampled
+logprob. Decode validates and owns it before appending later decode rows.
+Missing or invalid rows abort the requesting sequence rather than producing
+misaligned output; older peers can omit the frame only for ordinary requests.
+
 
 ## Request identity and submission failures
 
@@ -142,6 +172,10 @@ An id in that interval receives a 409 refusal before data-plane admission.
 The check uses the scheduler's existing request lookup; it does not reclaim
 an id ahead of its in-flight work. Once both owners have released an id, this
 admission guard allows it again.
+
+With a zero generation budget, the engine still prefills the prompt and can
+score it, then returns an empty completion. KV readiness is recorded when
+prefill completes, with zero output tokens.
 
 The native frontend's `abort(rid)` and `cancel(rid)` send the ordinary wire
 abort. After a successful send, the frontend detaches the original local
@@ -446,7 +480,78 @@ through the host's embedding receiver (`ts-pd`'s `epd::receiver`): it looks
 up and registers with the encode ranks, leases each item a slot of the
 receive pools and tells the encode rank where to write, and every round
 reports each staged request's state, which the replica MIN-reduces, so a
-request is admitted, or failed, on every rank in the same round. Later
+request is admitted, or failed, on every rank in the same round. An item's
+slot lives only until its rows are copied out, not until its request's
+embedding is complete: a staged request hands over each item as it lands, and
+the pool's slots bound the items in flight, not a request's item count, so a
+request may carry more items than the pool has slots. `poll` returns the
+request states and the items that landed since the previous round.
+`epd_publish` copies those rows out of their slots onto the items before any
+forward of the request. Every receiving rank calls it in every round in which
+any receiving rank landed an item, with no items on the ranks that did not:
+like every non-forward data-plane task it settles the last forward's pending
+draft round, and settling it at a rank-asymmetric point would wait on
+collectives that a peer with no forward in that round never launches. The
+round's existing code reduce carries the "some rank landed" vote, so all
+ranks publish or all skip together; publishing every round would queue empty
+operations for as long as an encoder takes. While embeddings are the only
+work outstanding, a round also waits as an idle one does instead of spinning
+through empty rounds and their collectives, except while a handed slot's copy
+out is pending: its release is what the next item leases, so the round polls
+it instead of sleeping. The wait costs up to its length in landing detection
+and in noticing a finished copy out, per item; that latency is the price of
+not running a round and its collectives per millisecond.
+`epd_released`, a completion query, reports the slots whose copies finished,
+so the receiver leases them again and the request's remaining items take
+them. A failed request cancels its items' rooms at the encode ranks through
+the resolution each room already went through; retries reuse that address
+from the status thread, so a cancel never resolves again and never waits on a
+connect attempt. The encode rank drops a chunk that is
+not being written and frees its send slot at once, instead of parking it
+until the bootstrap timeout, and refuses the cancelled room to later asks for
+the rest of the sender's life (its tombstone has no TTL), so a retry must use
+a fresh room, as the PD peer requires. A write already started finishes, and the retirement the encode
+rank then confirms is what releases the receiver's slot: a failure notice
+alone never does, since a native write that returned an error may still be in
+flight. Until that confirmation the slot is held, not reused. With row
+sharding the copy is rank-local, but the
+rebuild of an image's other rows is one NCCL broadcast per item per rank and
+must be issued in the same order everywhere, so it waits for the
+replica-agreed admission: `epd_rebuild` rebuilds an admitted request's
+received items, in item order, before its first forward. A deployment
+without row sharding queues no rebuild at all; with sharding, every rank of
+the group joins the rebuild, even one whose shard of an image is empty.
+Both run on the forward thread, the same issuing thread as the model's
+collectives, which keeps the cross-rank launch order.
+
+On the encode side, an item takes a send ring slot only once every prefill
+rank of its room has asked for its destination: the tower batches what the
+receive pools can accept rather than filling the ring ahead of them, so an
+item never holds a send slot while the receive slot it needs waits for that
+slot, whichever order each side processes its items in. The round's exchange,
+which already agrees the free send slots and the first rank's requests, also
+agrees the admissions each rank can hand over (the intersection of the ranks'
+sets) and the ones any rank can no longer write (the union of the ranks'
+timed-out, cancelled and already-concluded rooms), so every vision-tower batch holds the same
+items and every rank drops the same admissions. A room whose prefill ranks
+never asked past the bootstrap timeout is failed and its admission returned to
+the data plane without encoding or taking a slot; for a begun room the expiry
+is anchored at admission, not at a prefill ask that created the room entry
+first, so an item whose turn in the receive pool comes later than the
+bootstrap timeout is failed even though its prefill rank is still waiting.
+A room whose first ask is not followed by its admission within the bootstrap
+timeout is failed by the sender's un-begun sweep at that ask plus the
+timeout, so a delayed intake can still fail an item whose ask was early. A deployment whose pool cycling can outlast the
+bootstrap timeout must raise the encode-side timeout with the prefill's
+waiting timeout; a cancelled room's admission
+is only returned, keeping its cancellation outcome, and dropping it concludes
+the room (the cancel could not while the admission still held it), so its
+tombstone is all that remains, keeping the room unwritable after the loop
+reclaims its state. A duplicated
+request for a room another admission still holds only gives its data back,
+since the room belongs to the admission that began it.
+
+Later
 pipeline stages hold no receiver and agree with whatever the first decides;
 decode builds none. Aggregated serving opts into the same receive admission with
 --enable-external-encoder: it owns a standalone Mooncake transport and remains
@@ -454,15 +559,13 @@ a Plain execution role, with no P/D KV peer. A PD Prefill receiver shares its
 KV peer transport. The receive pool budget uses the same capability gate as
 allocation. The data plane keeps the device half. It allocates the
 pools (one device buffer, after the cache is sized; the host registers it
-once). `epd_publish` copies the landed rows out of their slots onto the
-items before any forward of the request and, with row sharding, rebuilds
-each image's other rows with NCCL broadcasts — on the forward thread, the
-same issuing thread as the model's collectives, which keeps the cross-rank
-launch order. `epd_released`, a completion query, reports the slots whose
-copies finished, so the receiver leases them again.
+once).
 
-A failed embedding receive retains its published slots until the expected encode
-rank confirms that its writes retired. Empty shards hold no receive memory:
+A failed embedding receive retains its published, never-landed slots until the
+expected encode rank confirms that its writes retired. A dead encode rank
+therefore keeps those slots -- and the memory release that waits on them --
+waiting indefinitely; only the stall report fires, since elapsed time is never
+a fence. Empty shards hold no receive memory:
 their cancellation retries do not block memory drain. Cancellation retries
 continue without staged requests; elapsed time never releases a slot. Queued and
 executing writes own their retirement through RAII. Fanout destinations retire
@@ -508,7 +611,7 @@ startup and the frontend handshake (weight loading, tuning, capture, the
 transfer and L2 builders all synchronize on purpose); there is no switch to
 leave it off. `TOKENSPEED_DATA_PLANE_SYNC_DEBUG=warn` (the default) reports
 each offending site with its Python location, `error` raises there. CI
-serves every `server_smoke`, `eval`, and `perf` task with `error`, which a
+serves every `eval` and `perf` task with `error`, which a
 task cannot relax; the commit's event wait and the non-blocking copies pass
 unflagged, so a report is always a real stall. A deliberate wait off the
 per-round path is wrapped in `allow_host_sync` (`utils/host_sync.py`).
@@ -524,6 +627,10 @@ collective state. EAGLE-Harness chains a round's captured graphs on the GPU,
 behind the decode graph (`BaseDrafter.replay_decode_graph`), so what the
 forward queues after that graph (the verified-state commit, the outputs) runs
 beside the round too; an eager round polls a pinned flag to launch each depth.
+Draft graph overlap, on by default for eligible Eagle MTP decode graphs
+(`unified_path.md`), does the same within one captured decode graph: after its
+first draft step, the commit, outputs and next target metadata refresh run
+beside the rest of the draft chain.
 
 A JIT compilation on the forward thread is the same kind of stall, only
 longer: the round waits 100 ms to seconds while a kernel compiles for a new
@@ -977,10 +1084,24 @@ The capture barriers use the default WORLD group, bound eagerly during
 distributed initialization; NVIDIA fabric discovery also exercises its
 all-gather before model construction, outside any managed allocation region.
 
+Zeroed kernel state (split-K and arrival counters from
+`tokenspeed_kernel.workspace.zeroed_state`) uses the workspace region as well:
+each stream's eager buffer and each capture session's arena, which the graph
+replays without zeroing. The executor registers the region before warmup and
+capture; it keeps both their addresses and their zeros across a release.
+
 The default generator's graph seed and offset join the CPU-backed region when
 registered, before CUDA capture begins. They keep their addresses and values
 across weights sleep/wake; the graph's private temporary buffers remain
 discardable under the separate `cuda_graph` tag.
+
+When deterministic RS/AG is forced and communication fusion is disabled,
+startup does not allocate unused TRTLLM IPC or MNNVL workspaces. These would
+otherwise retain ordinary allocator segments across sleep even though the
+selected collective route never consumes them. Fusion that is enabled, either
+explicitly or by topology-dependent defaults, still prepares its workspace
+before serving. The skip therefore requires fusion to resolve to disabled;
+forcing deterministic RS/AG alone does not guarantee this.
 
 A resume containing NCCL uses the same-round operation gate: it waits until
 every attention-DP engine holds its resume before entering device collectives.
@@ -1275,11 +1396,12 @@ The special cases, one sentence each, with where the code is:
   (`RankThreads::close` in `shared_l2/client.rs`;
   `SharedL2LoadExecutor.shutdown`).
 * *A frozen round.* Its plan forwards nothing and starts no write, but it
-  still releases the tickets nothing holds any more, such as one whose last
-  holder was a load-back acknowledged at the round's head, so a frozen
-  round hands its plan's shared L2 ops to the client too and the owner does
-  not keep those pages pinned (`Pool::dispatch` in the frozen branch of
-  `round_with`).
+  still carries the writes requests' finishes started, which pin their
+  Device blocks already, and releases the tickets nothing holds any more,
+  such as one whose last holder was a load-back acknowledged at the round's
+  head, so a frozen round hands its plan's shared L2 ops to the client too:
+  those writes complete, and the owner does not keep those tickets' pages
+  pinned (`Pool::dispatch` in the frozen branch of `round_with`).
 * *A cache flush or a stall count while a write is in flight.* A pool write
   the client has not reported is a cache transfer in flight: a flush, which
   clears the rank's Device cache and its proxy Host tier and leaves the pool
@@ -1590,7 +1712,12 @@ request whose images an encode node embeds is staged at admission; each
 round the replica MIN-reduces which staged requests' embeddings landed on
 every rank, submits those, and fails those whose receive failed or timed out
 on any. The receives settle while paused too: one that lands then is
-withheld, like any admission.
+withheld, like any admission. With bounded early-PD admission enabled, P
+reserves the entire request's embedding bytes across the replica before
+advertising receive addresses. D keeps the matching request ahead of its
+scheduler and transfer peer until attention-TP rank zero relays the selected
+P group's readiness. The bounds, deadlines and promotion order are described
+in [Multimodal admission with EPD](epd_admission.md).
 
 **Grammars** (`grammar`, `--grammar-backend xgrammar`). A constrained
 request waits in the loop's grammar queue until its grammar compiled (off the
@@ -1727,6 +1854,13 @@ For orientation, one `EventLoop::round`:
    ended, send the round's outputs with the scheduler's load, resolve any
    pending pause or release drain, and send the control replies.
 
+On a D node, attention backends that validate landed cache pages can opt in to
+remote admission metadata. Before the pull, the executor copies each admitted
+slot's request ID, absolute prompt length and raw destination rows for every
+cache group. A hybrid backend forwards the same snapshot to its children;
+slot-only children still receive their slot indices. After the transfer succeeds,
+the backend receives that slot's readiness hook before its first decode.
+
 ## Startup process ownership
 
 The launcher starts every local rank before waiting for readiness, and
@@ -1746,6 +1880,11 @@ cleanup runs outside the callback.
 In particular, a signal can interrupt a buffered stderr write. Logging again
 can raise before the callback records a failure or requests shutdown.
 
+The headless readiness wait also stops once the launcher records a shutdown
+request. The launcher then supervises ranks using the grace period measured
+from the first request, including ranks blocked in startup with their ready
+pipe open.
+
 While serving generation, a fatal control-loop or forward-thread error
 signals the owning launcher once from the thread that detects it. The
 signal requires no Python call and precedes the Rust error log and any wait
@@ -1760,6 +1899,11 @@ Later distinct failures and cleanup errors remain visible without replacing
 the original serving error.
 Failures outside generation serving use the same native notifier when
 they reach the host's final error handler; their cleanup timing is unchanged.
+
+The headless launcher records rank failure in a boolean. A second SIGUSR1
+can re-enter the callback on the main thread, so recording the failure must
+not acquire a lock. The supervisor uses this flag to report failure even if
+the rank's exit status does not reflect the original error.
 
 ### Startup requests
 
@@ -1834,6 +1978,31 @@ tokens. Before the first probe a waiting prompt counts in full; reporting
 does not trigger a probe, and admission always rechecks cache residency.
 Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.
+
+A client's connection ends for good on the first of three events: the Dead
+sentinel an engine sends as it shuts down, a failure of the client's own
+output socket, or the client being dropped. The reason is published to a
+supervisor that waits on it, so a worker is withdrawn when the group is gone
+rather than when a request next fails. The sentinel leaves when the rank
+drops its transport, before the cache release that can take seconds.
+
+An ordinary EOF on the PUSH/PULL output socket reports no peer loss, so a
+rank whose process disappears may leave no event. The Rust client therefore
+reads a report's age as a generate-serving engine's liveness
+(`EngineClient::stale_engines`); an engine that has not reported yet counts
+from the completed group handshake, so its first report is not required
+before the bound, and a rank that dies before reporting is still named once
+the bound has passed. The bound must exceed the report cadence above and any
+round delay a healthy rank can have: a round publishes its report at the
+end, so a blocked round pauses it for as long as the weight load, memory
+release or resume, forward reload, or single forward it runs. A heartbeat
+emitted off the round would tell a blocked rank from a dead one; until one
+exists, the caller's age bound only bounds how long that ambiguity is
+tolerated, and it cannot tell the two apart. A quiet subset while other
+engines keep reporting points at those engines; the whole group quiet points
+at a blocked group rather than at every rank dying at once. A caller that
+acts on the signal must also stop routing to the engine, which the client
+keeps selecting until then. An encode server publishes no load at all.
 
 ## Independent execution with shared weights
 
@@ -1984,3 +2153,53 @@ same prefix in the same generation. Only a newer offer with exactly the original
 boundary, prefix and page manifest can be pinned. All holder members revalidate
 their own pages while acquiring references. A partial PIN aborts the group and
 releases acquired references. A live offer takes the original direct PIN path.
+
+
+## Request metric classification
+
+Multimodal-enabled ingress snapshots the request media type before consuming the
+payload. Video takes precedence over other media in mixed requests. Request state
+retains this classification through remote
+encoding, cached execution and completion. The output processor emits additional
+classified TTFT, output-chunk TPOT and per-ended-request prompt length samples.
+They retain the original role boundaries; the unclassified series are unchanged.
+The metrics relay carries a bounded `request_type` of `text`, `multimodal` or `video`;
+reporter-specific names belong to the output plugin. Pre-extracted frames are video when the processor marks their item as video;
+ordinary image items stay multimodal, without guessing from timestamp text.
+Packers preserve video precedence with `metric_has_video`, a CPU int64 tensor
+of shape `[1]` and value 1 in item metadata. This statistics-only marker survives
+prepared metadata and cache transport without changing execution modality, pad
+IDs, draft input restoration or encoder batching.
+The marker is an external producer contract: packers must emit the exact tensor
+encoding above, and producer integration tests must cover metadata transport.
+Absent or malformed markers do not imply video; an explicit video item still
+classifies the request as video. Do not infer media types from timestamp text.
+
+`multimodal` means non-video media, including audio, not exclusively images.
+An image-specific reporter name is only appropriate for deployments whose
+supported non-video inputs are images. Audio-specific series are out of scope.
+Classification is enabled only for multimodal engines: text-only requests to
+such engines receive `text`, whereas `--language-model-only` deployments keep
+only the existing unclassified series. This intentionally avoids adding a
+second set of observations to text-only engines.
+Classified TTFT and TPOT histograms share the unclassified series' bucket bounds;
+relay events retain each original sample value.
+
+## Process replacement boundary
+
+A headless launcher owns every rank it starts, including node zero. A rank
+must not outlive a hard launcher failure. If starting a later rank or sending
+its bootstrap arguments fails, startup releases previously acquired processes,
+pipes and sentinel descriptors before propagating the failure. This includes
+encode ranks and does not terminate another independently launched engine.
+Creating the exit sentinel must also release the control socketpair on failure.
+After spawning a host, the launcher closes its copy of the receiving socket
+before sending bootstrap data, so an early host exit breaks the send instead
+of leaving startup blocked on its own open peer.
+
+A replacement must recreate the complete communication world with fresh
+frontend connections. Attention-DP ranks share per-round collectives and cannot
+be replaced individually while other members of that world continue. Independent
+engine instances use independent launchers, GPU assignments and rendezvous
+ports; restarting one must not require resources assigned to another instance.
+Allocation and multi-node restart coordination remain the caller's responsibility.

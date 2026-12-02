@@ -78,8 +78,8 @@ def test_msa_prefill_and_decode_after_2048() -> None:
         )[None]
         positions = torch.arange(prefill_len, device="cuda")
         slot_mapping = (
-            (positions // _BLOCK_SIZE + 1) * _BLOCK_SIZE + positions % _BLOCK_SIZE
-        ).to(torch.int32)
+            positions // _BLOCK_SIZE + 1
+        ) * _BLOCK_SIZE + positions % _BLOCK_SIZE
         index_query = torch.randn(
             prefill_len,
             1,

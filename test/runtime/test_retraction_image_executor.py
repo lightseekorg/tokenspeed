@@ -334,6 +334,8 @@ def _build(
     ):
         executor = HostCacheExecutor(
             _Pool(layout, shard_counts),
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
             draft_pool=None,
             l2_tier=l2_tier,
             host_ratio=1.5,  # 3 L2 LCM blocks over a 2-block device layout
@@ -513,6 +515,8 @@ def test_constructor_requires_a_tier_and_resolves_the_pool_against_the_layout():
         with pytest.raises(ValueError, match="slot-state exporters"):
             HostCacheExecutor(
                 _Pool(layout, [1]),
+                host_register_chunk_bytes=0,
+                host_register_serialize=False,
                 l2_tier=True,
                 host_ratio=1.0,
                 host_size_gb=0,
@@ -528,6 +532,8 @@ def test_constructor_requires_a_tier_and_resolves_the_pool_against_the_layout():
         with pytest.raises(ValueError, match="slot-state rows"):
             HostCacheExecutor(
                 _Pool(layout, [1]),
+                host_register_chunk_bytes=0,
+                host_register_serialize=False,
                 l2_tier=True,
                 host_ratio=1.0,
                 host_size_gb=0,
@@ -1212,6 +1218,8 @@ def _round_trip_two_ranks(io_backend, executors):
             )
             executors[rank] = HostCacheExecutor(
                 pool,
+                host_register_chunk_bytes=0,
+                host_register_serialize=False,
                 draft_pool=None,
                 l2_tier=True,
                 host_ratio=1.5,  # 3 L2 LCM blocks

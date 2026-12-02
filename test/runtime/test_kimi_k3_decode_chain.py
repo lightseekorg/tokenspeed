@@ -499,7 +499,7 @@ class _NoConfig:
 
 def _model(**overrides):
     model = SimpleNamespace(
-        embed_tokens=lambda ids: torch.zeros(ids.shape[0], HIDDEN),
+        _embed=lambda ids: torch.zeros(ids.shape[0], HIDDEN),
         decode_final=object(),
         decode_batches=(1, 8),
         layers_to_capture=[],
@@ -605,7 +605,7 @@ def _chain_model(log, **overrides):
                 )
             )
         else:
-            decoder.mlp = lambda x: f"{name}.mlp"
+            decoder.dense_mlp = lambda x: f"{name}.mlp"
         return decoder
 
     def closing(prefix, out, event):
@@ -677,7 +677,7 @@ def test_the_ordinary_forward_rejoins_the_moe_chain_after_its_layers(monkeypatch
 
     monkeypatch.setattr(kimi_k3, "_apply_attn_res", closing)
     model = SimpleNamespace(
-        embed_tokens=lambda ids: torch.zeros(ids.shape[0], HIDDEN),
+        _embed=lambda ids: torch.zeros(ids.shape[0], HIDDEN),
         decode_final=None,
         decode_batches=(),
         decode_chain=_ChainOwner(log),

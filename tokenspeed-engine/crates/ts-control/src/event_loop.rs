@@ -61,7 +61,7 @@ use std::{
 use parking_lot::{lock_api::ArcMutexGuard, Mutex, RawMutex};
 use ts_collective::{Group, Mesh, Reduce};
 use ts_metrics::{DiskMetrics, EngineMetrics, L3Metrics};
-use ts_pd::{EmbeddingItem, EmbeddingReceiver, LandedRequest, PdError, PdEvent, TransferPeer};
+use ts_pd::{EmbeddingItem, EmbeddingReceiver, LandedItems, PdError, PdEvent, TransferPeer};
 use ts_scheduler::{
     profile, CacheEvent, CacheOpKind, ExecutionPlan, ForwardBatchView, ForwardEvent,
     ForwardEventKind, Scheduler, SchedulerSizes, StorageRound, StorageTickView,
@@ -78,8 +78,10 @@ use crate::{
     control::{self, ControlConfig, Controls, Drain, Effect},
     disk::{DiskError, DiskTier},
     eplb::{self, InternalOp, SlotMoves},
-    grammar::{self as grammar_cache, GrammarKey, Grammars, InvalidGrammar, Lookup},
-    ingress::{self, Admission, Admitted, IngressLimits},
+    grammar::{
+        self as grammar_cache, GrammarKey, Grammars, InvalidGrammar, Lookup, ThinkingBudgetTokens,
+    },
+    ingress::{self, Admission, Admitted, Constraint, IngressLimits},
     kv_events::KvEventPublisher,
     l3::{L3Error, Tier},
     output::{
@@ -190,7 +192,9 @@ impl ActivePages {
 #[derive(Clone, Default)]
 struct PendingRooms(Arc<Mutex<HashSet<u64>>>);
 
-struct RoomLease {
+pub(crate) struct RoomLease {
+    /// EPD promotion binds the subsequent KV bootstrap to the P that proved ready.
+    pub(crate) prefill_route: Option<String>,
     rooms: Arc<Mutex<HashSet<u64>>>,
     room: u64,
 }
@@ -204,6 +208,7 @@ impl Drop for RoomLease {
 impl PendingRooms {
     fn try_reserve(&self, room: u64) -> Option<RoomLease> {
         self.0.lock().insert(room).then(|| RoomLease {
+            prefill_route: None,
             rooms: Arc::clone(&self.0),
             room,
         })
@@ -221,6 +226,9 @@ struct Submission {
     /// takes ownership (or the submission ends before scheduling).
     _room_lease: Option<RoomLease>,
 }
+
+/// Maximum number of external embedding items in one bounded prefill admission.
+const MAX_EPD_ITEMS_PER_REQUEST: usize = 256;
 
 /// `control::gate_code` of a forward reload.
 const RELOAD_GATE_CODE: i64 = 7;
@@ -345,10 +353,27 @@ pub trait DataPlane {
         grammars: &[(String, u64, Vec<i32>)],
     ) -> Result<(), DataPlaneError>;
 
-    /// EPD: put the landed embeddings onto the requests' items, before any
-    /// forward of theirs; with row sharding, the replica's ranks rebuild
-    /// each image's other rows in the same order.
-    fn epd_publish(&mut self, landed: &[LandedRequest]) -> Result<(), DataPlaneError>;
+    /// Reserve reconstructed embedding tensors before advertising any address.
+    fn epd_reserve(&mut self, _admission: u64, _rows: &[i64]) -> Result<bool, DataPlaneError> {
+        Err(DataPlaneError("EPD embedding budget is unavailable".into()))
+    }
+    /// Undo a local reservation another rank refused before staging.
+    fn epd_rollback(&mut self, _admission: u64) -> Result<(), DataPlaneError> {
+        Err(DataPlaneError("EPD embedding budget is unavailable".into()))
+    }
+
+    /// EPD: copy the landed items' rows out of their receive slots onto the
+    /// items, before any forward of theirs. Called in every round in which
+    /// any receiving rank landed an item (an empty list on the ranks that did
+    /// not): besides the copies it settles the pending draft round, which
+    /// must stay at the same point on every receiving rank of the
+    /// attention-TP group, so the ranks must agree on the rounds they call.
+    fn epd_publish(&mut self, landed: &[LandedItems]) -> Result<(), DataPlaneError>;
+
+    /// EPD: rebuild each admitted request's other attention-TP ranks' row
+    /// shards, the requests in admission order, their items in item order,
+    /// before any forward of theirs.
+    fn epd_rebuild(&mut self, requests: &[(String, Vec<usize>)]) -> Result<(), DataPlaneError>;
 
     /// EPD: the receive slots whose rows `epd_publish` finished copying out.
     fn epd_released(&mut self) -> Result<Vec<usize>, DataPlaneError>;
@@ -561,6 +586,8 @@ pub struct LoopConfig {
     /// receives them ([`Subsystems::embeddings`]); a later stage follows the
     /// first's decisions.
     pub epd_receive_enabled: bool,
+    /// External-encoder admission capacity and readiness deadline, when configured.
+    pub epd_admission: Option<(usize, Duration)>,
     /// The data plane fills grammar bitmasks before a forward from the
     /// matchers' state, which only a commit advances: a grammar batch
     /// cannot overlap a pending forward (`uses_eager_grammar`).
@@ -717,6 +744,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// EPD: admissions waiting for their images' embeddings, in staging
     /// order (rank-identical, the order the receiver reports them in).
     staged: Vec<Submission>,
+    epd_gate: Option<crate::epd_admission::Gate>,
     /// PD bootstrap rooms reserved by admitted requests not yet registered
     /// with `transfer`.
     pending_rooms: PendingRooms,
@@ -743,6 +771,9 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// prefill work to schedule, and whether it would decode this round.
     dp_wants_prefill: Vec<bool>,
     dp_has_decode_work: Vec<bool>,
+    /// Some receiving rank had a handed slot awaiting its copy out at the
+    /// last round: its release is what the next item leases.
+    epd_copies_pending: bool,
 }
 
 struct MemoryCall {
@@ -761,6 +792,7 @@ struct Relayed {
     stop: bool,
     /// Its frontend messages.
     messages: Vec<EngineRequest>,
+    decisions: Vec<ts_pd::readiness::Decision>,
     /// With L3 or the Disk tier, every member's storage report, in member
     /// order; empty without.
     storage_reports: Vec<Vec<u8>>,
@@ -789,6 +821,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if let Some(delay) = &config.prefill_delay {
             tracing::info!(?delay, "prefill delay gate on");
         }
+        let epd_gate = config
+            .epd_admission
+            .filter(|_| outputs.role() == crate::output::Role::Decode)
+            .map(|(limit, timeout)| {
+                crate::epd_admission::Gate::new(limit, timeout, ranks.replica.index() == 0)
+            });
         let replay_retirements = data_plane
             .replay_retirement_enabled()
             .then(ReplayRetirements::default);
@@ -832,6 +870,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             deferred_flushes: 0,
             withheld: Vec::new(),
             staged: Vec::new(),
+            epd_gate,
             pending_rooms: PendingRooms::default(),
             dp_idle: true,
             forward_allowed: true,
@@ -842,6 +881,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             rounds_since_prefill: 0,
             dp_wants_prefill: Vec::new(),
             dp_has_decode_work: Vec::new(),
+            epd_copies_pending: false,
         }
     }
 
@@ -887,7 +927,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             self.startup_cache_clear = true;
             loop {
-                self.sync_peer_holder_changes()?;
                 if self.clear_cache()? == Some(true) {
                     break;
                 }
@@ -922,6 +961,39 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.cache_clear_started.is_none()
             && self.requests_idle()
             && !self.scheduler.storage_progress_pending()
+    }
+
+    /// Every admitted request is staged for embeddings this rank waits for,
+    /// and no forward, cache op, storage tick or retirement runs. The round
+    /// then waits like an idle one: spinning would queue an empty publish
+    /// (and a replica collective) as fast as the CPU allows while a request
+    /// waits for its encoder.
+    fn waiting_for_embeddings(&self) -> bool {
+        if self.staged.is_empty()
+            || self.cache_clear_started.is_some()
+            || !self.in_flight.is_empty()
+            || self.cache_ops.open() != 0
+            || self.replay_retirements_pending()
+            // A handed slot's copy out is work: the next item leases it as
+            // soon as the copy finishes, so the round polls instead of
+            // waiting. The replica-wide vote covers a peer's pending copy,
+            // which the local check cannot see.
+            || self.epd_copies_pending
+            || self
+                .embeddings
+                .as_ref()
+                .is_some_and(|receiver| receiver.copies_pending())
+            || self.scheduler.storage_progress_pending()
+            || self
+                .shared_l2
+                .as_ref()
+                .is_some_and(|shared_l2| shared_l2.open_writes() != 0)
+            || self.outputs.num_running() != self.staged.len()
+        {
+            return false;
+        }
+        let sizes = self.scheduler.sizes();
+        sizes.waiting == 0 && sizes.prefilling == 0 && sizes.decoding == 0 && sizes.retracted == 0
     }
 
     /// The model requests and Device copies drained. Storage I/O has its own
@@ -1025,7 +1097,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut released: Vec<String> = Vec::new();
 
         let received = if self.owns_frontend() {
-            let wait = (submitted.is_empty() && self.idle() && self.dp_idle).then_some(IDLE_WAIT);
+            let wait = (submitted.is_empty()
+                && (self.idle() || self.waiting_for_embeddings())
+                && self.dp_idle)
+                .then_some(IDLE_WAIT);
             let _span = profile::span("Frontend::receive");
             let mut received = submitted;
             let frontend = &mut self.frontend;
@@ -1050,6 +1125,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let Relayed {
             mut stop,
             messages,
+            decisions,
             storage_reports,
             peer_reports,
             replay_completed,
@@ -1066,6 +1142,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         busy |= self.peer_round(&peer_reports)?;
         self.admit(messages, &mut outputs, &mut released)?;
         self.apply_pause_transitions(&mut outputs, &mut released)?;
+        self.promote_embeddings(decisions, &mut outputs, &mut released)?;
         self.drain_grammar_queue(&mut outputs, &mut released)?;
         self.drain_staged(&mut outputs, &mut released)?;
         // A reload past its timeout expires on every replica member in the same round.
@@ -1543,7 +1620,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let (prompt_tokens, cache_hit_tokens) = self.outputs.take_request_tokens();
             metrics.record_request_tokens(prompt_tokens, cache_hit_tokens);
             let request = self.outputs.take_request_metrics();
-            for (rid, lookup, admission, aborted) in request.peer_stops {
+            for (_, lookup, admission, aborted) in request.peer_stops {
                 let outcome = if aborted { "cancelled" } else { "no_gain" };
                 if let Some(start) = admission {
                     metrics
@@ -1555,15 +1632,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         .peer
                         .stage("lookup_to_ready", outcome, start.elapsed().as_secs_f64());
                 }
-                if let Some(peer) = &mut self.peer {
-                    peer.end_lookup(&rid, outcome);
-                }
             }
             for reason in request.peer_local_reasons {
                 metrics.peer.decision(&reason);
             }
             for (expected, actual, outcome) in request.peer_usage {
                 metrics.peer.usage(expected, actual, outcome);
+            }
+            for (kind, value, multimodal) in request.classified_samples {
+                metrics.observe_classified_request(kind, value, multimodal);
             }
             for seconds in request.ttft_seconds {
                 metrics.observe_time_to_first_token(seconds);
@@ -1748,6 +1825,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
         }
         if self.controls.take_cancel_unscheduled() {
+            if let Some(gate) = self.epd_gate.as_mut() {
+                for mut pending in gate.drain() {
+                    pending
+                        .admission
+                        .state
+                        .abort("Aborted by drain", true, None);
+                    outputs.extend(self.outputs.publish_finished_at_admission(
+                        &pending.admission.rid,
+                        pending.admission.state,
+                    ));
+                }
+            }
             // Requests still compiling their grammars or receiving their
             // images' embeddings produced nothing yet: cancelled, they end
             // toward their clients (the grammar queue's next pass, or their
@@ -1814,6 +1903,23 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.data_plane
             .attach_grammars(&[(rid.to_owned(), handle, stop_token_ids)])?;
         Ok(true)
+    }
+
+    /// Attach the matcher that holds a request's thinking block to `budget`
+    /// tokens. It never ends the request, so it has no stop tokens.
+    fn start_thinking_budget(
+        &mut self,
+        rid: &str,
+        tokens: &ThinkingBudgetTokens,
+        budget: u64,
+    ) -> Result<(), LoopError> {
+        let matcher = Grammars::thinking_matcher(tokens, budget).map_err(LoopError::Control)?;
+        let (handle, matcher) = ts_grammar::table::register(matcher);
+        self.outputs
+            .attach_grammar(rid, RequestGrammar { handle, matcher });
+        self.data_plane
+            .attach_grammars(&[(rid.to_owned(), handle, Vec::new())])?;
+        Ok(())
     }
 
     /// Whether each row of `batch` advances its grammar, if any row has
@@ -2014,18 +2120,65 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // Its transfer registers only once it reaches the scheduler: a
             // transfer event for a request the scheduler does not know is a
             // failure.
-            if let Some(receiver) = self.embeddings.as_mut() {
-                for submission in &staged {
+            for submission in staged {
+                if let Some((status, reason)) = self.reserve_epd_staging(&submission)? {
+                    if let (Some(peer), Some(bootstrap)) =
+                        (&mut self.transfer, &submission.bootstrap)
+                    {
+                        peer.abort_room(&submission.rid, bootstrap.room);
+                    }
+                    let failed =
+                        self.outputs
+                            .fail_unscheduled(&submission.rid, &reason, Some(status));
+                    outputs.extend(failed.outputs);
+                    released.extend(failed.released);
+                    continue;
+                }
+                if let Some(receiver) = self.embeddings.as_mut() {
                     receiver.stage(&submission.rid, &submission.embeddings);
                 }
+                self.staged.push(submission);
             }
-            self.staged.extend(staged);
         }
         if self.controls.admit_blocked() {
             self.withheld.extend(submissions);
             return Ok(());
         }
         self.submit(submissions, outputs, released)
+    }
+
+    /// Reserve staging capacity across the replica, or return the refusal for the client.
+    fn reserve_epd_staging(
+        &mut self,
+        submission: &Submission,
+    ) -> Result<Option<(u16, String)>, LoopError> {
+        let Some((limit, _)) = self.config.epd_admission else {
+            return Ok(None);
+        };
+        // Every rank sees the same external items in the relayed request.
+        let item_count = submission.embeddings.len();
+        if item_count > MAX_EPD_ITEMS_PER_REQUEST {
+            let reason = format!(
+                "EPD prefill request has {item_count} external items, maximum is {MAX_EPD_ITEMS_PER_REQUEST}"
+            );
+            return Ok(Some((400, reason)));
+        }
+        let rows: Vec<_> = submission.embeddings.iter().map(|item| item.rows).collect();
+        let fits = self.staged.len() < limit
+            && (self.embeddings.is_none()
+                || self
+                    .data_plane
+                    .epd_reserve(submission.spec.admission_id, &rows)?);
+        if self.replica_min(vec![i64::from(fits)])?[0] != 0 {
+            return Ok(None);
+        }
+        if fits && self.embeddings.is_some() {
+            self.data_plane.epd_rollback(submission.spec.admission_id)?;
+        }
+        Ok(Some((
+            429,
+            "EPD prefill embedding or staging capacity exhausted".into(),
+        )))
     }
 
     /// EPD: admit the staged requests whose embeddings landed on every rank
@@ -2053,27 +2206,75 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         // A later pipeline stage receives nothing: it agrees with whatever
         // the first decides (landed, the MIN's neutral value).
-        let codes = match self.embeddings.as_mut() {
+        let received = match self.embeddings.as_mut() {
             Some(receiver) => receiver.poll(),
-            None => vec![2; self.staged.len()],
+            None => ts_pd::Received {
+                codes: vec![2; self.staged.len()],
+                landed: Vec::new(),
+                failures: vec![None; self.staged.len()],
+            },
         };
-        if codes.len() != self.staged.len() {
+        if received.codes.len() != self.staged.len() || received.failures.len() != self.staged.len()
+        {
             return Err(LoopError::DataPlane(DataPlaneError(format!(
-                "{} EPD receive states for {} staged requests",
-                codes.len(),
+                "{} EPD receive states and {} failure reasons for {} staged requests",
+                received.codes.len(),
+                received.failures.len(),
                 self.staged.len()
             ))));
         }
-        let codes = self.replica_min(codes)?;
+        // The data plane looks up each landed request by id; a batch naming
+        // a request this loop did not stage is a bookkeeping divergence, not
+        // something to hand to the host as a missing key.
+        let staged_rids: HashSet<&str> = self.staged.iter().map(|s| s.rid.as_str()).collect();
+        if let Some(landed) = received
+            .landed
+            .iter()
+            .find(|batch| !staged_rids.contains(batch.rid.as_str()))
+        {
+            return Err(LoopError::DataPlane(DataPlaneError(format!(
+                "EPD receive landed items for request {}, which is not staged",
+                landed.rid
+            ))));
+        }
+        // Fold "some rank landed an item this round" into the code reduce:
+        // MIN yields 0 iff any rank did, so every receiving rank publishes in
+        // the same rounds and skips in the same rounds. The publish also
+        // settles the last forward's pending draft round, a collective that
+        // must not be launched by one rank alone; skipping locally would
+        // desynchronize the replica, and publishing every round would queue
+        // empty operations for as long as an encoder takes.
+        let staged_count = self.staged.len();
+        let mut values = received.codes;
+        values.push(i64::from(received.landed.is_empty()));
+        // The same reduce votes on the other ranks' pending copy outs: the
+        // frontend owner must not wait as idle while a peer's release is what
+        // unblocks the next item.
+        values.push(i64::from(
+            self.embeddings
+                .as_ref()
+                .is_none_or(|receiver| !receiver.copies_pending()),
+        ));
+        let mut codes = self.replica_min(values)?;
+        let copies_vote = codes.pop().expect("the copy vote");
+        let some_landed = codes.pop().expect("the landed vote") == 0;
+        self.epd_copies_pending = copies_vote == 0 && self.embeddings.is_some();
+        debug_assert_eq!(codes.len(), staged_count);
+        // Items are copied out as they land, so each slot returns to the
+        // pool while its request still waits for the others.
+        if self.embeddings.is_some() && some_landed {
+            self.data_plane.epd_publish(&received.landed)?;
+        }
         if let Some(receiver) = self.embeddings.as_mut() {
-            let landed = receiver.settle(&codes);
-            if !landed.is_empty() {
-                self.data_plane.epd_publish(&landed)?;
-            }
+            receiver.settle(&codes);
         }
         let mut admitted = Vec::new();
         let mut leftover = Vec::new();
-        for (submission, code) in std::mem::take(&mut self.staged).into_iter().zip(codes) {
+        for ((submission, code), failure) in std::mem::take(&mut self.staged)
+            .into_iter()
+            .zip(codes)
+            .zip(received.failures)
+        {
             match code {
                 2 => {
                     // Aborted while receiving: finish it instead of running it.
@@ -2097,7 +2298,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     }
                     let failed = self.outputs.fail_unscheduled(
                         &submission.rid,
-                        "EPD embedding receive failed or timed out",
+                        failure
+                            .as_deref()
+                            .unwrap_or("EPD embedding receive failed on a replica rank"),
                         None,
                     );
                     outputs.extend(failed.outputs);
@@ -2131,7 +2334,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .map(|submission| {
                 (
                     submission.spec,
-                    (submission.rid, submission.bootstrap, submission._room_lease),
+                    (
+                        submission.rid,
+                        submission.bootstrap,
+                        submission._room_lease,
+                        submission.embeddings,
+                    ),
                 )
             })
             .unzip();
@@ -2139,7 +2347,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // SubmitRequests validates the whole batch before inserting it.
             // No transfer may start for requests the scheduler rejected.
             let reason = format!("Scheduler submission failed: {}", error.what());
-            for (rid, bootstrap, _room_lease) in requests {
+            for (rid, bootstrap, _room_lease, _) in requests {
                 if let (Some(transfer), Some(bootstrap)) = (self.transfer.as_mut(), bootstrap) {
                     transfer.abort_room(&rid, bootstrap.room);
                 }
@@ -2149,11 +2357,41 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             return Ok(());
         }
+        // EPD: a received request's rows are rebuilt from the replica's
+        // shards on the forward thread, in item order, before its first
+        // forward. Only the first pipeline stage receives them (it alone
+        // holds a receiver and the publisher), and its items were all copied
+        // out by now. A rank that receives an item whole has nothing to
+        // rebuild.
+        let rebuild: Vec<(String, Vec<usize>)> = if self
+            .embeddings
+            .as_ref()
+            .is_some_and(|receiver| receiver.shards())
+        {
+            requests
+                .iter()
+                .filter(|(_, _, _, embeddings)| !embeddings.is_empty())
+                .map(|(rid, _, _, embeddings)| {
+                    (
+                        rid.clone(),
+                        embeddings.iter().map(|item| item.index).collect(),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !rebuild.is_empty() {
+            self.data_plane.epd_rebuild(&rebuild)?;
+        }
         let now = std::time::Instant::now();
-        for (rid, bootstrap, _room_lease) in requests {
+        for (rid, bootstrap, mut room_lease, _) in requests {
             self.outputs.mark_submitted(&rid, now);
             if let (Some(transfer), Some(bootstrap)) = (self.transfer.as_mut(), &bootstrap) {
-                transfer.register(&rid, bootstrap)?;
+                let route = room_lease
+                    .as_mut()
+                    .and_then(|lease| lease.prefill_route.take());
+                transfer.register_at_route(&rid, bootstrap, route)?;
                 // An abort may precede this round's batched submission.
                 if self.outputs.state(&rid).is_some_and(|state| state.to_abort) {
                     transfer.cancel(&rid);
@@ -2308,14 +2546,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         mesh.all_reduce(world, row, Reduce::Max)
                     })?
                 };
-                // Any peer Lookup/Pin/Release answered while waiting on sibling DP
-                // ranks in `all_reduce` must be applied to `self.scheduler` before
-                // `clear_cache` or `next_execution_plan` runs in this round.
-                // Limited to single-member replicas so TP/PP adds no per-round broadcast,
-                // and only when no forward is in flight and every dispatched copy batch
-                // is behind a forward that completed. The round-head `bump`, the idle
-                // receive and `complete()` hand the scheduler over regardless, as on main.
-                self.sync_peer_holder_changes()?;
+                // The registered worker applies pin/release under the same scheduler lock.
+                // Cache transitions additionally require the replica to have no live leases.
                 reduced
             } else {
                 self.ranks.mesh.all_reduce(world, row, Reduce::Max)?
@@ -2556,7 +2788,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Ordinary clear keeps the original indexed-pin semantics, including
         // deployments without L3. Storage draining only discounts its own pins;
         // the stronger all-owner check belongs to actual retained recovery.
-        let can_clear = !self.replay_retirements_pending()
+        let can_clear = self
+            .peer
+            .as_ref()
+            .is_none_or(|peer| peer.num_landings() == 0)
+            && !self.replay_retirements_pending()
             && if storage_path {
                 self.scheduler.can_prepare_storage_clear()
             } else {
@@ -2826,9 +3062,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         self.controls
             .commit_prepared_shared_weight_version(controls);
-        if let Some(version) = peer_version {
+        if peer_version.is_some() {
             if let Some(peer) = &mut self.peer {
-                peer.set_weight_version(&version);
+                peer.invalidate();
             }
         }
         Ok((true, message))
@@ -2985,10 +3221,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .ok_or_else(|| LoopError::Control("expert rebalancing is not enabled".to_owned()))
     }
 
-    /// No PD transfer can still read or write the cache.
+    /// No PD transfer or peer lease can still own the cache.
     fn transfers_idle(&self) -> bool {
         let sizes = self.scheduler.sizes();
-        sizes.bootstrapping == 0
+        self.peer
+            .as_ref()
+            .is_none_or(|peer| peer.num_landings() == 0)
+            && sizes.bootstrapping == 0
             && sizes.pd_transfer == 0
             && self
                 .transfer
@@ -3056,12 +3295,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             false
         };
-        // Sync any peer Lookup/Pin/Release answered while `self.scheduler` was
-        // unlocked earlier in this round before `storage_non_storage_clearable`
-        // or `clear_l1_cache` inspects hard pins. Only runs when a Reload or
-        // Release drain is actually active, adding zero per-round collectives.
-        if self.controls.reload_pending() && self.peer.is_some() && self.replica_any(drained)? {
-            self.sync_peer_holder_changes()?;
+        // Keep a replica-wide drain decision before a weight reload. Pins are
+        // installed under the scheduler mutex before the holder can grant DMA.
+        if self.controls.reload_pending() && self.peer.is_some() {
+            let busy = self
+                .peer
+                .as_ref()
+                .is_some_and(|peer| peer.num_landings() != 0);
+            if self.replica_any(busy)? {
+                return Ok(());
+            }
         }
         let Some(drain) = self.controls.drain() else {
             return Ok(());
@@ -3091,7 +3334,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     return Ok(());
                 }
                 if clears_kv {
-                    self.sync_peer_holder_changes()?;
                     let ready = self.scheduler.can_clear_l1_cache();
                     if !self.memory_all(ready)? {
                         return Ok(());
@@ -3104,11 +3346,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         ));
                     }
                 }
-            } else if clears_kv {
-                self.sync_peer_holder_changes()?;
-                if !self.scheduler.clear_l1_cache() {
-                    return Ok(());
-                }
+            } else if clears_kv && !self.scheduler.clear_l1_cache() {
+                return Ok(());
             }
         }
         match self.controls.take_drain().expect("checked above") {
@@ -3250,7 +3489,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         match self.controls.handle(request, refusal) {
             Effect::DemoteSessions(ids, ended) => {
                 let changed = self.scheduler.demote_sessions(&ids, ended);
-                self.controls.reply(ControlOutput::DemoteSessions(
+                // All mirrored schedulers must apply the metadata mutation before
+                // its owner replies; device retirement remains a separate fence.
+                self.replica_min(vec![1])?;
+                self.frontend.reply(ControlOutput::DemoteSessions(
                     ts_wire::control::DemoteSessionsReqOutput {
                         rid: None,
                         http_worker_ipc: None,
@@ -3261,7 +3503,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             Effect::DemoteCacheGroups(ids, ended) => {
                 let changed = self.scheduler.demote_cache_groups(&ids, ended);
-                self.controls.reply(ControlOutput::DemoteCacheGroups(
+                self.replica_min(vec![1])?;
+                self.frontend.reply(ControlOutput::DemoteCacheGroups(
                     ts_wire::control::DemoteCacheGroupsReqOutput {
                         rid: None,
                         http_worker_ipc: None,
@@ -3370,9 +3613,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         peer_report: Option<Vec<u8>>,
         mut replay_completed: Option<u64>,
     ) -> Result<Relayed, LoopError> {
+        let decisions = if self.owns_frontend() {
+            self.epd_gate
+                .as_mut()
+                .map(|gate| gate.decisions())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let replica = &self.ranks.replica;
         if replica.size() == 1 {
             return Ok(Relayed {
+                decisions,
                 stop: stop_requested,
                 messages: received,
                 storage_reports: storage_report.into_iter().collect(),
@@ -3383,7 +3635,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let _span = profile::span("EventLoop::relay");
         let owner = self.owns_frontend();
         let payload = if owner {
-            relay::encode(stop_requested, &received)
+            relay::encode_round(stop_requested, &received, &decisions)
         } else {
             Vec::new()
         };
@@ -3430,12 +3682,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             relayed
         };
-        let (stop, messages) = if owner {
-            (stop_requested, received)
+        let (stop, messages, decisions) = if owner {
+            (stop_requested, received, decisions)
         } else {
-            relay::decode(&relayed)?
+            relay::decode_round(&relayed)?
         };
         Ok(Relayed {
+            decisions,
             stop,
             messages,
             storage_reports,
@@ -3526,36 +3779,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
     }
 
-    /// Drain any holder changes answered on `ts-peer-servicer` while
-    /// `self.scheduler` was unlocked, share them across the replica so every
-    /// TP/PP member applies the exact same sequence, and advance `self.scheduler`.
-    fn sync_peer_holder_changes(&mut self) -> Result<(), LoopError> {
-        let Some(peer) = &self.peer else {
-            return Ok(());
-        };
-        let changes = if self.ranks.replica.size() == 1 {
-            peer.take_holder_changes()
-        } else {
-            let payload = if self.owns_frontend() {
-                Peer::encode_changes(&peer.take_holder_changes())
-            } else {
-                Vec::new()
-            };
-            let shared = self.ranks.mesh.broadcast(&self.ranks.replica, 0, payload)?;
-            Peer::decode_changes(&shared)?
-        };
-        if !changes.is_empty() {
-            self.scheduler
-                .advance_peer(self.peer_now_us, &changes)
-                .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
-        }
-        Ok(())
-    }
-
     /// With attention DP, every rank's batch this round, and whether any
     /// rank is stopping. When `allow_unlock` is true and no forward is in
     /// flight, releases `self.scheduler` across the DP `all_gather` so
-    /// `ts-peer-servicer` can answer while waiting on sibling DP ranks.
+    /// the peer worker can progress while sibling DP ranks synchronize.
     fn dp_round(
         &mut self,
         forward: Option<&ForwardBatchView>,
@@ -3793,6 +4020,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             done.bootstrap_token,
                             done.cached_tokens,
                             done.bootstrap_logprob,
+                            done.bootstrap_topk_row,
                             done.kv_ready_at,
                         );
                     }
@@ -3876,6 +4104,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             rid,
                             state.cached_tokens,
                             state.output_logprobs.first().copied(),
+                            (!state.output_full_vocab_topk.is_empty())
+                                .then_some(state.output_full_vocab_topk.as_slice()),
                         );
                     }
                 }
@@ -3983,11 +4213,46 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut admissions = Vec::new();
         let mut room_leases = Vec::new();
         let mut seen = HashSet::new();
+        let mut staged_this_round = 0;
         for message in received {
+            let staged_bytes = match &message {
+                EngineRequest::Add(request)
+                    if self.epd_gate.is_some()
+                        && request
+                            .multimodal_inputs
+                            .as_ref()
+                            .is_some_and(|inputs| !inputs.mm_items.is_empty()) =>
+                {
+                    Some(
+                        message
+                            .to_frames()
+                            .iter()
+                            .map(|frame| frame.len())
+                            .sum::<usize>(),
+                    )
+                }
+                _ => None,
+            };
             match message {
                 EngineRequest::Abort(rids) => {
                     for rid in rids {
+                        if let Some(mut pending) =
+                            self.epd_gate.as_mut().and_then(|g| g.cancel(&rid))
+                        {
+                            pending
+                                .admission
+                                .state
+                                .abort("AbortReq from client", false, None);
+                            outputs.extend(
+                                self.outputs
+                                    .publish_finished_at_admission(&rid, pending.admission.state),
+                            );
+                            continue;
+                        }
                         self.outputs.mark_abort(&rid, false);
+                        if let Some(peer) = self.peer.as_mut() {
+                            peer.cancel_request(&rid);
+                        }
                         if let Some(transfer) = self.transfer.as_mut() {
                             transfer.cancel(&rid);
                         }
@@ -4011,7 +4276,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         // The wire routes outputs by rid alone: an error for a
                         // duplicate would terminate the original stream too.
                         // Check before ingress, which can itself emit errors.
-                        if !seen.insert(rid.clone()) || self.outputs.state(rid).is_some() {
+                        if !seen.insert(rid.clone())
+                            || self.outputs.state(rid).is_some()
+                            || self.epd_gate.as_ref().is_some_and(|g| g.contains(rid))
+                        {
                             tracing::warn!(
                                 rid,
                                 "dropping duplicate request id; original request retained"
@@ -4042,6 +4310,49 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                                                 &mut admission.state,
                                                 admission.bootstrap.as_ref(),
                                             );
+                                        }
+                                        if let Some(metadata_bytes) =
+                                            staged_bytes.filter(|_| admission.bootstrap.is_some())
+                                        {
+                                            let gate = self
+                                                .epd_gate
+                                                .as_mut()
+                                                .expect("EPD admission enabled");
+                                            if self.outputs.has_pending_abort(&admission.rid) {
+                                                admission.state.abort(
+                                                    "AbortReq from client",
+                                                    false,
+                                                    None,
+                                                );
+                                            } else if self.controls.releasing_or_released()
+                                                || self.controls.drain().is_some()
+                                            {
+                                                admission.state.abort(
+                                                    "PD worker is draining or released",
+                                                    true,
+                                                    Some(503),
+                                                );
+                                            } else if staged_this_round
+                                                >= crate::epd_admission::PER_ROUND
+                                                || !gate.has_capacity(metadata_bytes)
+                                            {
+                                                admission.state.abort(
+                                                    "EPD decode waiting capacity exhausted",
+                                                    true,
+                                                    Some(429),
+                                                );
+                                            } else {
+                                                staged_this_round += 1;
+                                                gate.stage(admission, room_lease, metadata_bytes);
+                                                continue;
+                                            }
+                                            outputs.extend(
+                                                self.outputs.publish_finished_at_admission(
+                                                    &admission.rid,
+                                                    admission.state,
+                                                ),
+                                            );
+                                            continue;
                                         }
                                         admissions.push(*admission);
                                         room_leases.push(room_lease);
@@ -4095,6 +4406,37 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.register(admissions, room_leases, outputs, released)
     }
 
+    fn promote_embeddings(
+        &mut self,
+        decisions: Vec<ts_pd::readiness::Decision>,
+        outputs: &mut Vec<StreamedOutput>,
+        released: &mut Vec<String>,
+    ) -> Result<(), LoopError> {
+        let Some(gate) = &mut self.epd_gate else {
+            return Ok(());
+        };
+        for decision in decisions {
+            if let Some((mut p, reason)) = gate.decide(decision) {
+                p.admission.state.abort(&reason, true, Some(503));
+                outputs.extend(
+                    self.outputs
+                        .publish_finished_at_admission(&p.admission.rid, p.admission.state),
+                );
+            }
+        }
+        if self.controls.admit_blocked() {
+            return Ok(());
+        }
+        let mut admissions = Vec::new();
+        let mut leases = Vec::new();
+        for _ in 0..crate::epd_admission::PER_ROUND {
+            let Some(p) = gate.pop_ready() else { break };
+            admissions.push(*p.admission);
+            leases.push(p.lease);
+        }
+        self.register(admissions, leases, outputs, released)
+    }
+
     /// Register admitted requests with the data plane and the output
     /// processor, then hand them to the scheduler, or withhold them while
     /// paused (registered, so an abort still reaches them).
@@ -4127,21 +4469,28 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 embeddings: admission.embeddings,
                 _room_lease: room_lease,
             };
-            if let Some(key) = admission.grammar {
-                // A cache hit admits at once, unless the replica must first
-                // agree it is ready on every rank.
-                let grammars = self
-                    .grammars
-                    .as_mut()
-                    .expect("the ingress admits grammars only with a backend");
-                let (lookup, hit) = grammars.lookup(&key);
-                if !hit || self.ranks.replica.size() > 1 {
-                    self.grammar_queue.push((submission, key, Instant::now()));
-                    continue;
+            match admission.constraint {
+                Some(Constraint::Grammar(key)) => {
+                    // A cache hit admits at once, unless the replica must first
+                    // agree it is ready on every rank.
+                    let grammars = self
+                        .grammars
+                        .as_mut()
+                        .expect("the ingress admits grammars only with a backend");
+                    let (lookup, hit) = grammars.lookup(&key);
+                    if !hit || self.ranks.replica.size() > 1 {
+                        self.grammar_queue.push((submission, key, Instant::now()));
+                        continue;
+                    }
+                    if !self.start_grammar(&submission.rid, &key, lookup, outputs, released)? {
+                        continue;
+                    }
                 }
-                if !self.start_grammar(&submission.rid, &key, lookup, outputs, released)? {
-                    continue;
+                // A budget compiles nothing, so the request goes on at once.
+                Some(Constraint::ThinkingBudget { tokens, budget }) => {
+                    self.start_thinking_budget(&submission.rid, &tokens, budget)?;
                 }
+                None => {}
             }
             submissions.push(submission);
         }

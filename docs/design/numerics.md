@@ -352,6 +352,12 @@ Within one deployment they keep the contract as follows.
   `o_proj` / `down_proj` run replicated or at TP1. `resolve_numerics`
   therefore warns when head TP runs under `rl-bitwise` without
   `--tp-batch-invariant attn`.
+- Weight-only block FP8 supports the batch-invariant dense layout: the
+  column-parallel `down_proj` retains codes/scales and computes with BF16
+  activations over the full intermediate dimension. Its FP32 scale multiply
+  rounds weights to BF16 before multiplication. This does not relax the
+  unquantized attention-output requirement or admit activation-quantized dense
+  layouts.
 - Topology invariance across layouts is not promised beyond that: the
   vocab-sharded log-softmax and the trainer-aligned fold remain the deferred
   layers above, and a deployment advertising `rl-bitwise` with one of these
@@ -460,6 +466,77 @@ the per-model verification below); out-of-tree models that are verified are
 the current callers.
 Plans for different operators or phases still require cross-phase numerical
 acceptance; an individual capability declaration does not establish that.
+
+### Draft forward batch invariance (`--enable-draft-forward-batch-invariant`)
+
+Under `--enable-speculative-sampling` a DFLASH draft's tokens enter the served
+trajectory, so the draft's rows must not move with the batch. Two of its
+operators do, and the flag replaces them. It is off by default, also under
+`rl-bitwise`; with it off the draft keeps the adaptive attention leaf and the
+library GEMM.
+
+**The flag needs a bitwise envelope** (`--numerics rl-bitwise`) and is refused
+under `auto`. It replaces those two operators only. The draft's other GEMMs
+(`fc`, the query side of `qkv_proj`, `o_proj`, the MLP, the head projection)
+plan batch-invariantly under a bitwise envelope alone; under `auto` they use
+the library GEMM, whose row bits follow the batch's row count, so the drafted
+tokens would still depend on the co-batch.
+
+**A batch-invariant `gemm.mm` leaf must exist for the draft's dtype.** The
+per-layer K|V slice is planned at construction with
+`plan_dense_gemm(batch_invariant=True)`, which selects a leaf that
+declares the `batch_invariant` feature and produces BF16 output from BF16
+inputs. The kernel tree registers none: its only such leaf, on gfx950, writes
+FP32 output, so it cannot serve a BF16 draft. On every platform a provider
+comes from outside the tree; without one the planning fails when the draft
+model is built and the launch stops, as for any other missing provider (see
+[Initialization-time kernel plans](#initialization-time-kernel-plans)).
+
+**Supported and verified: a DFLASH GQA draft whose layers all use a sliding
+window, with unquantized weights** (32 query and 8 KV heads, head dim 128,
+window 1024 with a 16-token sink, verify width 8, on H200). Anything else stops
+the launch when the draft model is built: another speculative algorithm, a
+DFlash2 or DSpark draft, an MLA draft, a draft with a full-attention layer, a
+quantized draft. None of these is verified.
+
+**The drafter attention backend must serve the flag.** Only `mha` and `triton`
+do. The MHA leaf reads the flag and passes it to every decode call, but the one
+decode kernel declaring `batch_invariant` is registered under the Triton
+solution, so a leaf pinned to `fa3`, `fa4` or `flashinfer` would fail kernel
+selection at its first draft decode. The leaf declares this as
+`supports_draft_forward_batch_invariance`, narrowed by its pinned solution as
+`supports_layer_window_sink` is, and `DFlash` checks it when it is built.
+`trtllm` and QSA do not read the flag, so their decode would stay
+batch-dependent while the K|V plan and the per-layer write follow it. In each
+case the launch stops. The check names the cause when the drafter's backend came
+from the target's `--attention-backend`, which the drafter takes only when
+`--drafter-attention-backend` is unset.
+
+* **Attention.** `mha_decode_with_kvcache` takes a required `batch_invariant`
+  argument, which the draft's `MHAAttnBackend` sets from the flag (the target's
+  backend does not). It selects the `triton_invariant_mha_decode_with_kvcache`
+  leaf, which folds each row's keys in index order in one program, in place of
+  the adaptive leaf whose key-split count follows the batch and SM count;
+  selection fails rather than falling back, and no split schedule is passed.
+  The leaf has no split dimension, so it costs time where the batch leaves the
+  device underfilled: a windowed block draft takes 1.75x the adaptive leaf's
+  time at batch 1 and matches it from batch 8, and an unwindowed row over 4K to
+  128K keys takes 5x to 12x at batch 1 (`_triton/invariant_decode.py` lists the
+  measurements). It takes no logit cap and no q/k/v scales.
+* **Context K|V write.** The write multiplies the round's context rows, a count
+  the accepted lengths and the co-batch decide, by the draft's `qkv_proj`.
+  `DFlashAttention` plans the per-layer slice through
+  `plan_dense_gemm(batch_invariant=True)` at construction, so an unmet flag stops
+  the launch. Every round writes through the per-layer path: the stacked fused
+  write is off under the flag. Without the flag a round takes the fused write
+  when no prefill shares it, and that write rounds K once where the per-layer
+  write rounds it after the norm and again after the rotation. Left on, a
+  request's cache rows would follow whether another request prefills in its
+  round. The fused write needs one GEMM and one kernel launch for all layers;
+  the per-layer write needs a GEMM, a norm, a rotation and a scatter per layer.
+
+The flag changes these two operators only. The draft's other operators get
+their batch invariance from the numerics envelope.
 
 A planned attention leaf that can be recorded into a CUDA graph also declares
 the `cuda_graph` feature. `MLAAttnBackend` and `DSABackend` derive their graph
@@ -708,9 +785,11 @@ The launch resolves the same registered architecture that the model loader
 uses, before worker environment export and process-group creation. This lets
 the model select its verified arithmetic and parallel mapping before those
 choices become fixed. Standard models retain the existing RL resolver.
-When plugins register model policies during headless CLI preparation, RL
-resolution completes their deferred registration before reading checkpoint
-configuration or selecting a model profile. `auto` retains deferred loading.
+Plugins publish model policies and lightweight profile factories during the
+same registration pass used by every launcher. Both `auto` and `rl-bitwise`
+resolve checkpoint facts from those declarations without importing execution
+classes or replaying registration. Implementation imports remain owned by model
+construction and kernel planning.
 
 Consumers with a narrower qualification scope can inspect the selected policy
 with `launch_rl_numerics(server_args)` without applying the resolver again.
@@ -868,3 +947,17 @@ vocabulary; the prompt and the first (verified) decode token retain input bounds
 The existing defensive clamp still prevents a stale proposal from indexing
 outside output probability tensors. This extra clamp only runs for split
 vocabularies, stays on the device and is shared by eager and graph execution.
+
+
+## Dummy checkpoint initialization
+
+The dummy loader fills ordinary floating weights before post-processing and
+again afterwards to cover replacement layouts and dtypes. A parameter with
+`dummy_initializer(param, generator)` owns its dummy values: generic fills skip
+it, and the loader invokes its initializer once before post-processing. This
+keeps derived copies consistent and lets quantized weights initialize codes and
+scales together. Every parameter in a coupled pair must have an initializer;
+the companion may use a no-op when the primary initializer writes both.
+Post-processing that replaces a custom-owned parameter must preserve the
+initializer attribute if its result must survive the final fill. Checkpoint
+loads and weight updates do not invoke dummy initializers.

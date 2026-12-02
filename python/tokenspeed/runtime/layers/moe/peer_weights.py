@@ -72,6 +72,7 @@ class MoEPeerWeights:
         self._layers: dict[int, _LayerWeights] = {}
         self._first_layer: int | None = None
         self._finalized = False
+        self._owned_updates = False
 
     def publish(
         self,
@@ -144,6 +145,24 @@ class MoEPeerWeights:
         """Whether the underlying peer-weight physical storage is currently released."""
         return self.store.released
 
+    @property
+    def owned_updates_enabled(self) -> bool:
+        """Whether the model declared that its loader writes the owned shards."""
+        return self._owned_updates
+
+    def enable_owned_updates(self) -> None:
+        """Declare that ``load_weights`` routes expert tensors into ``owned_weights()``.
+
+        Call this only after ``finalize()`` and after installing the loader that
+        binds every expert tensor to this owner's shard. Until a model declares
+        it, admission refuses online updates: the published parameter views
+        cover all experts, so a plain checkpoint write would land in another
+        owner's pages or in shared staging.
+        """
+        if not self._finalized:
+            raise RuntimeError("Finalize peer weights before enabling owned updates")
+        self._owned_updates = True
+
     def managed_parameters(self) -> tuple[torch.nn.Parameter, ...]:
         """Return every registered layer parameter bound to this controller in layer order."""
         return tuple(
@@ -179,6 +198,10 @@ class MoEPeerWeights:
         """Quiesce peer readers and copy streams before rewriting owned shards; requires finalization."""
         if not self._finalized:
             raise RuntimeError("Finalize peer weights before updating weights")
+        if not self._owned_updates:
+            raise RuntimeError(
+                "Peer expert weights are immutable; restart to change the checkpoint"
+            )
         self.store.prepare_weight_update()
 
     def refresh_weights(self) -> None:

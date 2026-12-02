@@ -38,6 +38,11 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_sanitize_lamport_bf16,
     _iris_subgroup_any,
 )
+from tokenspeed_kernel.ops.communication._iris.kimi_k3 import (
+    _K3_GATHER_GEMV_BLOCKS,
+    _k3_gather_warmup_variants,
+)
+from tokenspeed_kernel.warmup import register_triton_warmup
 
 # Each row's block starts on its own pair of 512-element Lamport tiles.
 K3_GATHER_ROW_STRIDE = 1024
@@ -219,15 +224,17 @@ def _k3moe_gather_send(
 
 
 @gluon.jit
-def _k3moe_mfma_send(
+def _k3moe_mfma_tile(
     latent_ptr,
-    norm_weight_ptr,
     weight_ptr,
     prefix_ptr,
     shared_ptr,
     epochs,
     regions,
-    program,
+    staged_norm,
+    staged_weights,
+    row_tile,
+    first_column,
     M,
     latent_stride,
     prefix_stride,
@@ -243,21 +250,17 @@ def _k3moe_mfma_send(
     NUM_WARPS: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
     ROW_LAYOUT: gl.constexpr,
+    COPY_WEIGHTS: gl.constexpr,
 ):
-    """Project a 16x16 tile of rows and columns into slot RANK of every mailbox.
+    """Project row tile ``row_tile`` against the column block staged in LDS.
 
-    Subgroup s owns the CHUNK-wide K slices s, s + NUM_WARPS, ... of the tile:
-    it copies their weights to LDS, loads their latent and moves it into MFMA
-    operand registers, and runs one MFMA chain over them; the subgroups'
-    partial tiles are then summed. A tile's whole weight block is in flight
-    at once. ``ROW_LAYOUT`` stores each row of the tile in that row's block,
-    as ``_k3moe_gather_send`` does, instead of the tile as one block.
+    Returns the tile's sanitized values, mailbox offsets and mask for
+    ``_iris_lamport_push``. ``COPY_WEIGHTS`` issues the block's copy behind
+    this tile's latent loads; later tiles of the program find it complete.
     """
-    gl.static_assert(K % (NUM_WARPS * CHUNK) == 0)
     STEPS: gl.constexpr = K // (NUM_WARPS * CHUNK)
     COLUMN_TILES: gl.constexpr = LOCAL_WIDTH // 16
-    first_row = (program // COLUMN_TILES) * 16
-    first_column = (program % COLUMN_TILES) * 16
+    first_row = row_tile * 16
     mfma: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4,
         instr_shape=[16, 16, 32],
@@ -267,30 +270,6 @@ def _k3moe_mfma_send(
     dot_a: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=8)
     dot_b: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=8)
 
-    # L2 operands load before the weights, as loads complete in order; norm via LDS.
-    if HAS_NORM:
-        norm_layout: gl.constexpr = gl.BlockedLayout(
-            [1, 1, 8], [8, 1, 8], [1, 1, NUM_WARPS], [2, 1, 0]
-        )
-        n_slices = gl.arange(
-            0, NUM_WARPS, layout=gl.SliceLayout(1, gl.SliceLayout(2, norm_layout))
-        )
-        n_k = gl.arange(
-            0, CHUNK, layout=gl.SliceLayout(0, gl.SliceLayout(1, norm_layout))
-        )
-        n_offsets = (n_slices[:, None, None] * CHUNK + n_k[None, None, :]).to(gl.int32)
-        staged_norm = gl.allocate_shared_memory(
-            norm_weight_ptr.dtype.element_ty,
-            [STEPS, NUM_WARPS, 1, CHUNK],
-            gl.SwizzledSharedLayout(1, 1, 1, order=[2, 1, 0]),
-        )
-        for step in gl.static_range(STEPS):
-            gl.amd.cdna4.async_copy.buffer_load_to_shared(
-                staged_norm.index(step),
-                norm_weight_ptr,
-                n_offsets + step * NUM_WARPS * CHUNK,
-            )
-        gl.amd.cdna4.async_copy.commit_group()
     # Every lane stores whole 32-bit words, so the reducers' empty test stays exact.
     store_layout: gl.constexpr = gl.BlockedLayout(
         [1, 4], [16, 4], [NUM_WARPS, 1], [1, 0]
@@ -299,6 +278,7 @@ def _k3moe_mfma_send(
     tile_columns = gl.arange(0, 16, layout=gl.SliceLayout(0, store_layout))
     out_rows = first_row + tile_rows
     out_columns = first_column + tile_columns
+    # A run's tiles past the last row store nothing.
     valid = (out_rows < M)[:, None] & (out_columns >= 0)[None, :]
     columns = RANK * LOCAL_WIDTH + out_columns
     prefix = gl.amd.cdna4.buffer_load(
@@ -323,9 +303,12 @@ def _k3moe_mfma_send(
         stage = gl.load(epochs + elements // 512, mask=valid, other=0).to(gl.uint32) % 3
     else:
         # One contiguous 256-element tile: 512-byte stores per peer, in one Lamport tile.
-        block = program * 256
+        block = (row_tile * COLUMN_TILES + first_column // 16) * 256
         elements = block + tile_rows[:, None] * 16 + tile_columns[None, :]
-        stage = gl.load(epochs + block // 512).to(gl.uint32) % 3
+        stage = (
+            gl.load(epochs + block // 512, mask=first_row < M, other=0).to(gl.uint32)
+            % 3
+        )
 
     # Load latent as whole 128-byte lines and move it to the operand layout through LDS.
     latent_layout: gl.constexpr = gl.BlockedLayout(
@@ -356,40 +339,33 @@ def _k3moe_mfma_send(
     for step in gl.static_range(STEPS):
         operands += (gl.convert_layout(latent[step], dot_a),)
     latent = operands
-    # Copy the weight block to LDS in whole 128-byte lines before the norm runs.
-    gl.static_assert(CHUNK == 64)
-    copy_layout: gl.constexpr = gl.BlockedLayout(
-        [1, 8, 1], [1, 8, 8], [NUM_WARPS, 1, 1], [1, 2, 0]
-    )
-    b_slices = gl.arange(
-        0, NUM_WARPS, layout=gl.SliceLayout(1, gl.SliceLayout(2, copy_layout))
-    )
-    b_k = gl.arange(0, CHUNK, layout=gl.SliceLayout(0, gl.SliceLayout(2, copy_layout)))
-    b_columns = first_column + gl.arange(
-        0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(1, copy_layout))
-    )
-    b_offsets = (
-        b_slices[:, None, None] * CHUNK
-        + b_k[None, :, None]
-        + b_columns[None, None, :] * K
-    ).to(gl.int32)
-    staged_weights = ()
-    for step in gl.static_range(STEPS):
-        staged_weights += (
-            gl.allocate_shared_memory(
-                weight_ptr.dtype.element_ty,
-                [NUM_WARPS, CHUNK, 16],
-                gl.SwizzledSharedLayout(8, 1, 8, order=[1, 2, 0]),
-            ),
+    if COPY_WEIGHTS:
+        # Copy the weight block to LDS in whole 128-byte lines before the norm runs.
+        copy_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 8, 1], [1, 8, 8], [NUM_WARPS, 1, 1], [1, 2, 0]
         )
-    for step in gl.static_range(STEPS):
-        gl.amd.cdna4.async_copy.buffer_load_to_shared(
-            staged_weights[step],
-            weight_ptr,
-            b_offsets + step * NUM_WARPS * CHUNK,
-            cache_modifier=".cg",
+        b_slices = gl.arange(
+            0, NUM_WARPS, layout=gl.SliceLayout(1, gl.SliceLayout(2, copy_layout))
         )
-        gl.amd.cdna4.async_copy.commit_group()
+        b_k = gl.arange(
+            0, CHUNK, layout=gl.SliceLayout(0, gl.SliceLayout(2, copy_layout))
+        )
+        b_columns = first_column + gl.arange(
+            0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(1, copy_layout))
+        )
+        b_offsets = (
+            b_slices[:, None, None] * CHUNK
+            + b_k[None, :, None]
+            + b_columns[None, None, :] * K
+        ).to(gl.int32)
+        for step in gl.static_range(STEPS):
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
+                staged_weights[step],
+                weight_ptr,
+                b_offsets + step * NUM_WARPS * CHUNK,
+                cache_modifier=".cg",
+            )
+            gl.amd.cdna4.async_copy.commit_group()
 
     if HAS_NORM:
         # Triton RMSNorm's FP32 ops and one BF16 rounding; only the sum order differs.
@@ -427,29 +403,144 @@ def _k3moe_mfma_send(
     sums += prefix.to(gl.float32)
     sums += shared.to(gl.float32)
     values = _iris_sanitize_lamport_bf16(sums.to(gl.bfloat16))
-
     offsets = (
         (stage * (WORLD_SIZE * MAX_ELEMENTS)).to(gl.int32)
         + RANK * MAX_ELEMENTS
         + elements
     )
-    published = ()
-    for _ in gl.static_range(1, WORLD_SIZE):
-        published += (values,)
-    _iris_lamport_push(
-        published,
-        regions,
-        0,
-        offsets,
-        valid,
-        gl.program_id(0),
-        RANK,
-        WORLD_SIZE,
-        PEER_SIGNAL_STORE_CACHE,
+    return values, offsets, valid
+
+
+@gluon.jit
+def _k3moe_mfma_send(
+    latent_ptr,
+    norm_weight_ptr,
+    weight_ptr,
+    prefix_ptr,
+    shared_ptr,
+    epochs,
+    regions,
+    program,
+    M,
+    latent_stride,
+    prefix_stride,
+    shared_stride,
+    eps,
+    RANK: gl.constexpr,
+    WORLD_SIZE: gl.constexpr,
+    K: gl.constexpr,
+    LOCAL_WIDTH: gl.constexpr,
+    MAX_ELEMENTS: gl.constexpr,
+    CHUNK: gl.constexpr,
+    HAS_NORM: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    PEER_SIGNAL_STORE_CACHE: gl.constexpr,
+    ROW_LAYOUT: gl.constexpr,
+    RUN: gl.constexpr,
+):
+    """Project a 16-column tile of RUN row tiles into slot RANK of every mailbox.
+
+    Subgroup s owns the CHUNK-wide K slices s, s + NUM_WARPS, ... of a tile:
+    it copies their weights to LDS, loads their latent and moves it into MFMA
+    operand registers, and runs one MFMA chain over them; the subgroups'
+    partial tiles are then summed. The program's whole weight block is in
+    flight at once and serves each of its row tiles. Every tile is pushed
+    after the last one is projected, because a load's wait also waits for
+    the stores issued before it. ``ROW_LAYOUT`` stores each row of a tile in
+    that row's block, as ``_k3moe_gather_send`` does, instead of the tile as
+    one block.
+    """
+    gl.static_assert(K % (NUM_WARPS * CHUNK) == 0)
+    STEPS: gl.constexpr = K // (NUM_WARPS * CHUNK)
+    COLUMN_TILES: gl.constexpr = LOCAL_WIDTH // 16
+    first_tile = (program // COLUMN_TILES) * RUN
+    first_column = (program % COLUMN_TILES) * 16
+
+    # L2 operands load before the weights, as loads complete in order; norm via LDS.
+    norm_layout: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 8], [8, 1, 8], [1, 1, NUM_WARPS], [2, 1, 0]
     )
-    # Write through: the reducer may poll the own slot from another XCD.
+    staged_norm = gl.allocate_shared_memory(
+        norm_weight_ptr.dtype.element_ty,
+        [STEPS, NUM_WARPS, 1, CHUNK],
+        gl.SwizzledSharedLayout(1, 1, 1, order=[2, 1, 0]),
+    )
+    if HAS_NORM:
+        n_slices = gl.arange(
+            0, NUM_WARPS, layout=gl.SliceLayout(1, gl.SliceLayout(2, norm_layout))
+        )
+        n_k = gl.arange(
+            0, CHUNK, layout=gl.SliceLayout(0, gl.SliceLayout(1, norm_layout))
+        )
+        n_offsets = (n_slices[:, None, None] * CHUNK + n_k[None, None, :]).to(gl.int32)
+        for step in gl.static_range(STEPS):
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
+                staged_norm.index(step),
+                norm_weight_ptr,
+                n_offsets + step * NUM_WARPS * CHUNK,
+            )
+        gl.amd.cdna4.async_copy.commit_group()
+    gl.static_assert(CHUNK == 64)
+    staged_weights = ()
+    for step in gl.static_range(STEPS):
+        staged_weights += (
+            gl.allocate_shared_memory(
+                weight_ptr.dtype.element_ty,
+                [NUM_WARPS, CHUNK, 16],
+                gl.SwizzledSharedLayout(8, 1, 8, order=[1, 2, 0]),
+            ),
+        )
+    tiles = ()
+    for run in gl.static_range(RUN):
+        tiles += (
+            _k3moe_mfma_tile(
+                latent_ptr,
+                weight_ptr,
+                prefix_ptr,
+                shared_ptr,
+                epochs,
+                regions,
+                staged_norm,
+                staged_weights,
+                first_tile + run,
+                first_column,
+                M,
+                latent_stride,
+                prefix_stride,
+                shared_stride,
+                eps,
+                RANK,
+                WORLD_SIZE,
+                K,
+                LOCAL_WIDTH,
+                MAX_ELEMENTS,
+                CHUNK,
+                HAS_NORM,
+                NUM_WARPS,
+                PEER_SIGNAL_STORE_CACHE,
+                ROW_LAYOUT,
+                run == 0,
+            ),
+        )
     own = gl.multiple_of(regions[RANK].to(gl.pointer_type(gl.bfloat16)), 16)
-    gl.amd.cdna4.buffer_store(values, own, offsets, mask=valid, cache=".wt")
+    for run in gl.static_range(RUN):
+        values, offsets, valid = tiles[run]
+        published = ()
+        for _ in gl.static_range(1, WORLD_SIZE):
+            published += (values,)
+        _iris_lamport_push(
+            published,
+            regions,
+            0,
+            offsets,
+            valid,
+            gl.program_id(0),
+            RANK,
+            WORLD_SIZE,
+            PEER_SIGNAL_STORE_CACHE,
+        )
+        # Write through: the reducer may poll the own slot from another XCD.
+        gl.amd.cdna4.buffer_store(values, own, offsets, mask=valid, cache=".wt")
 
 
 @gluon.jit
@@ -736,6 +827,180 @@ def _k3moe_mix_finish(
     )
 
 
+@gluon.jit
+def _k3moe_bank_finish(
+    region,
+    epochs,
+    out_ptr,
+    row,
+    block_ptr,
+    stride_block_n,
+    stride_block_t,
+    res_weight_ptr,
+    rms_weight_ptr,
+    out_norm_ptr,
+    snapshot_ptr,
+    mixed_ptr,
+    score_eps,
+    out_eps,
+    BLOCKS: gl.constexpr,
+    CHUNK: gl.constexpr,
+    WRITE_SNAPSHOT: gl.constexpr,
+    WORLD_SIZE: gl.constexpr,
+    LOCAL_WIDTH: gl.constexpr,
+    MAX_ELEMENTS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """Gather ``row`` as ``_k3moe_mix_finish`` does and mix it into the next
+    layer's attention input over the block snapshots itself.
+
+    While the senders project, the row's first BLOCKS snapshots of
+    ``block_ptr`` (``[blocks, rows, hidden]`` strides ``stride_block_n``,
+    ``stride_block_t``) are scored CHUNK at a time into an online softmax;
+    the gathered row joins it as the last candidate, and the mix is
+    RMS-normalized with ``out_norm_ptr``, as ``attn_res_fwd`` with an output
+    norm computes it up to FP32 summation order. ``WRITE_SNAPSHOT`` also
+    stores the gathered row at ``snapshot_ptr``.
+    """
+    HIDDEN: gl.constexpr = WORLD_SIZE * LOCAL_WIDTH
+    gl.static_assert(_MIX_BLOCK < HIDDEN and HIDDEN <= 2 * _MIX_BLOCK)
+    gl.static_assert(LOCAL_WIDTH % 8 == 0 and LOCAL_WIDTH <= _ROW_STRIDE)
+    gl.static_assert(8 * 64 * NUM_WARPS == _MIX_BLOCK)
+    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    col0 = gl.arange(0, _MIX_BLOCK, layout=layout)
+    col1 = _MIX_BLOCK + col0
+    mask0 = col0 < HIDDEN
+    mask1 = col1 < HIDDEN
+    row_offsets = row * HIDDEN
+    s0 = gl.amd.cdna4.buffer_load(res_weight_ptr, col0, mask=mask0, other=0.0).to(
+        gl.float32
+    ) * gl.amd.cdna4.buffer_load(rms_weight_ptr, col0, mask=mask0, other=0.0).to(
+        gl.float32
+    )
+    s1 = gl.amd.cdna4.buffer_load(res_weight_ptr, col1, mask=mask1, other=0.0).to(
+        gl.float32
+    ) * gl.amd.cdna4.buffer_load(rms_weight_ptr, col1, mask=mask1, other=0.0).to(
+        gl.float32
+    )
+    ow0 = gl.amd.cdna4.buffer_load(out_norm_ptr, col0, mask=mask0, other=0.0)
+    ow1 = gl.amd.cdna4.buffer_load(out_norm_ptr, col1, mask=mask1, other=0.0)
+    # K3AttentionBank.supports keeps the token stride a multiple of 8 elements.
+    token = gl.multiple_of(row.to(gl.int64) * stride_block_t, 8)
+    if BLOCKS > 0:
+        snapshots: gl.constexpr = gl.BlockedLayout(
+            [1, 8], [1, 64], [1, NUM_WARPS], [1, 0]
+        )
+        hidden: gl.constexpr = gl.SliceLayout(0, snapshots)
+        h0 = gl.arange(0, _MIX_BLOCK, layout=hidden)
+        h1 = _MIX_BLOCK + h0
+        hmask0 = h0 < HIDDEN
+        hmask1 = h1 < HIDDEN
+        hs0 = gl.convert_layout(s0, hidden)
+        hs1 = gl.convert_layout(s1, hidden)
+        candidate = gl.arange(0, CHUNK, layout=gl.SliceLayout(1, snapshots))
+        for chunk in gl.static_range((BLOCKS + CHUNK - 1) // CHUNK):
+            index = chunk * CHUNK + candidate
+            live = index < BLOCKS
+            base = block_ptr + index.to(gl.int64)[:, None] * stride_block_n + token
+            b0 = gl.load(
+                base + h0[None, :], mask=live[:, None] & hmask0[None, :], other=0.0
+            ).to(gl.float32)
+            b1 = gl.load(
+                base + h1[None, :], mask=live[:, None] & hmask1[None, :], other=0.0
+            ).to(gl.float32)
+            square_sum = gl.sum(b0 * b0, axis=1) + gl.sum(b1 * b1, axis=1)
+            dot = gl.sum(b0 * hs0[None, :], axis=1) + gl.sum(b1 * hs1[None, :], axis=1)
+            score = gl.where(
+                live, dot * gl.rsqrt(square_sum / HIDDEN + score_eps), float("-inf")
+            )
+            chunk_m = gl.max(score, axis=0)
+            if chunk == 0:
+                m_b = chunk_m
+                weight = gl.exp(score - m_b)
+                s_b = gl.sum(weight, axis=0)
+                a0 = gl.convert_layout(gl.sum(weight[:, None] * b0, axis=0), layout)
+                a1 = gl.convert_layout(gl.sum(weight[:, None] * b1, axis=0), layout)
+            else:
+                maximum = gl.maximum(m_b, chunk_m)
+                correction = gl.exp(m_b - maximum)
+                weight = gl.exp(score - maximum)
+                s_b = s_b * correction + gl.sum(weight, axis=0)
+                a0 = a0 * correction + gl.convert_layout(
+                    gl.sum(weight[:, None] * b0, axis=0), layout
+                )
+                a1 = a1 * correction + gl.convert_layout(
+                    gl.sum(weight[:, None] * b1, axis=0), layout
+                )
+                m_b = maximum
+
+    low_stage = gl.load(epochs + 2 * row).to(gl.uint32) % 3
+    high_stage = gl.load(epochs + 2 * row + 1).to(gl.uint32) % 3
+    slots0 = _k3moe_row_slots(
+        col0, row, low_stage, high_stage, WORLD_SIZE, LOCAL_WIDTH, MAX_ELEMENTS
+    )
+    slots1 = _k3moe_row_slots(
+        col1, row, low_stage, high_stage, WORLD_SIZE, LOCAL_WIDTH, MAX_ELEMENTS
+    )
+    v0 = gl.amd.cdna4.buffer_load(region, slots0, mask=mask0, other=0.0, cache=".cv")
+    v1 = gl.amd.cdna4.buffer_load(region, slots1, mask=mask1, other=0.0, cache=".cv")
+    while _iris_subgroup_any(
+        _k3moe_row_missing(v0, col0, mask0) | _k3moe_row_missing(v1, col1, mask1)
+    ):
+        v0 = gl.amd.cdna4.buffer_load(
+            region, slots0, mask=mask0, other=0.0, cache=".cv"
+        )
+        v1 = gl.amd.cdna4.buffer_load(
+            region, slots1, mask=mask1, other=0.0, cache=".cv"
+        )
+    sentinel = (
+        gl.where(col0 % 2 == 0, 0, 0x8000).to(gl.uint16).to(gl.bfloat16, bitcast=True)
+    )
+    gl.amd.cdna4.buffer_store(sentinel, region, slots0, mask=mask0, cache=".wt")
+    gl.amd.cdna4.buffer_store(sentinel, region, slots1, mask=mask1, cache=".wt")
+    gl.amd.cdna4.buffer_store(v0, out_ptr, row_offsets + col0, mask=mask0)
+    gl.amd.cdna4.buffer_store(v1, out_ptr, row_offsets + col1, mask=mask1)
+    if WRITE_SNAPSHOT:
+        snapshot = snapshot_ptr + token
+        gl.amd.cdna4.buffer_store(v0, snapshot, col0, mask=mask0)
+        gl.amd.cdna4.buffer_store(v1, snapshot, col1, mask=mask1)
+    # All subgroups have left the poll, so local senders have read this row's stages.
+    gl.barrier()
+    gl.store(epochs + 2 * row, ((low_stage + 1) % 3).to(gl.int32))
+    gl.store(epochs + 2 * row + 1, ((high_stage + 1) % 3).to(gl.int32))
+
+    v0 = v0.to(gl.float32)
+    v1 = v1.to(gl.float32)
+    if BLOCKS > 0:
+        square_sum = gl.sum(v0 * v0, axis=0) + gl.sum(v1 * v1, axis=0)
+        dot = gl.sum(v0 * s0, axis=0) + gl.sum(v1 * s1, axis=0)
+        logit = dot * gl.rsqrt(square_sum / HIDDEN + score_eps)
+        maximum = gl.maximum(m_b, logit)
+        correction = gl.exp(m_b - maximum)
+        weight = gl.exp(logit - maximum)
+        inverse_sum = 1.0 / (s_b * correction + weight)
+        mix0 = ((a0 * correction + weight * v0) * inverse_sum).to(gl.bfloat16)
+        mix1 = ((a1 * correction + weight * v1) * inverse_sum).to(gl.bfloat16)
+        mix0 = mix0.to(gl.float32)
+        mix1 = mix1.to(gl.float32)
+    else:
+        mix0 = v0
+        mix1 = v1
+    mix_square_sum = gl.sum(mix0 * mix0, axis=0) + gl.sum(mix1 * mix1, axis=0)
+    inverse_rms = gl.rsqrt(gl.div_rn(mix_square_sum, HIDDEN) + out_eps)
+    gl.amd.cdna4.buffer_store(
+        (mix0 * inverse_rms * ow0.to(gl.float32)).to(mixed_ptr.dtype.element_ty),
+        mixed_ptr,
+        row_offsets + col0,
+        mask=mask0,
+    )
+    gl.amd.cdna4.buffer_store(
+        (mix1 * inverse_rms * ow1.to(gl.float32)).to(mixed_ptr.dtype.element_ty),
+        mixed_ptr,
+        row_offsets + col1,
+        mask=mask1,
+    )
+
+
 @gluon.jit(do_not_specialize=("M", "latent_stride", "prefix_stride", "shared_stride"))
 def iris_k3moe_gemv_lamport_gather(
     latent_ptr,
@@ -850,6 +1115,15 @@ def iris_k3moe_mfma_lamport_gather(
     mix_acc_ptr,
     mixed_ptr,
     mix_eps,
+    bank_block_ptr,
+    bank_stride_n,
+    bank_stride_t,
+    bank_res_ptr,
+    bank_rms_ptr,
+    bank_norm_ptr,
+    bank_snapshot_ptr,
+    bank_score_eps,
+    bank_out_eps,
     RANK: gl.constexpr,
     WORLD_SIZE: gl.constexpr,
     K: gl.constexpr,
@@ -860,29 +1134,63 @@ def iris_k3moe_mfma_lamport_gather(
     NUM_WARPS: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
     HAS_MIX: gl.constexpr,
+    RUN: gl.constexpr,
+    HAS_BANK: gl.constexpr,
+    BANK_BLOCKS: gl.constexpr,
+    BANK_CHUNK: gl.constexpr,
+    BANK_SNAPSHOT: gl.constexpr,
 ):
     """Normalize, project, add and gather M decode rows of the K3 tail with MFMA.
 
     The contract of ``iris_k3moe_gemv_lamport_gather`` for any M with
-    ``cdiv(M, 16) * 16 * LOCAL_WIDTH <= MAX_ELEMENTS``, with grid
-    ``(cdiv(M, 16) * LOCAL_WIDTH // 16 * 5 // 4,)``: each of the first
-    ``cdiv(M, 16) * LOCAL_WIDTH // 16`` programs projects one 16-row,
-    16-column tile and stores it as a contiguous 256-element block of its
-    slot (tile ``t`` at ``t * 256``), and each of the rest gathers 1024
-    elements of every slot.
+    ``cdiv(M, 16) * 16 * LOCAL_WIDTH <= MAX_ELEMENTS``. The row tiles split
+    into runs of RUN, and each of the first ``cdiv(cdiv(M, 16), RUN) *
+    LOCAL_WIDTH // 16`` programs projects one 16-column tile of every row
+    tile in a run, storing each 16 x 16 tile as a
+    contiguous 256-element block of its slot (tile ``t`` of the row-major
+    tile grid at ``t * 256``). Each of the ``cdiv(M, 16) * LOCAL_WIDTH //
+    64`` programs after them gathers 1024 elements of every slot.
 
-    ``HAS_MIX`` (``M * 1024 <= MAX_ELEMENTS``, grid ``(cdiv(M, 16) *
-    LOCAL_WIDTH // 16 + M,)``) also writes the next layer's AttnRes attention
-    input to ``mixed_ptr``: senders store rows in the GEMV senders' row
-    blocks, and each of the last M programs gathers one row and mixes it as
+    ``HAS_MIX`` (``M * 1024 <= MAX_ELEMENTS``) instead has M programs after
+    the senders, and also writes the next layer's AttnRes attention input to
+    ``mixed_ptr``: senders store rows in the GEMV senders' row blocks, and
+    each of the last M programs gathers one row and mixes it as
     ``_k3moe_mix_finish`` does. The ``mix_*`` operands are unused otherwise.
+    ``HAS_BANK`` (same bound) lays rows out the same way and mixes each over
+    its BANK_BLOCKS block snapshots as ``_k3moe_bank_finish`` does instead,
+    storing the residual rows at ``bank_snapshot_ptr`` too with
+    ``BANK_SNAPSHOT``; the ``bank_*`` operands are unused otherwise.
     """
     gl.static_assert(LOCAL_WIDTH % 32 == 0)
-    senders = (LOCAL_WIDTH // 16) * ((M + 15) // 16)
+    senders = (LOCAL_WIDTH // 16) * (((M + 15) // 16 + RUN - 1) // RUN)
     program = gl.program_id(0)
     # Reducers are the last programs, so every sender dispatches before they spin.
     if program >= senders:
-        if HAS_MIX:
+        if HAS_BANK:
+            _k3moe_bank_finish(
+                region,
+                epochs,
+                out_ptr,
+                program - senders,
+                bank_block_ptr,
+                bank_stride_n,
+                bank_stride_t,
+                bank_res_ptr,
+                bank_rms_ptr,
+                bank_norm_ptr,
+                bank_snapshot_ptr,
+                mixed_ptr,
+                bank_score_eps,
+                bank_out_eps,
+                BANK_BLOCKS,
+                BANK_CHUNK,
+                BANK_SNAPSHOT,
+                WORLD_SIZE,
+                LOCAL_WIDTH,
+                MAX_ELEMENTS,
+                NUM_WARPS,
+            )
+        elif HAS_MIX:
             _k3moe_mix_finish(
                 region,
                 epochs,
@@ -936,5 +1244,15 @@ def iris_k3moe_mfma_lamport_gather(
             HAS_NORM,
             NUM_WARPS,
             PEER_SIGNAL_STORE_CACHE,
-            HAS_MIX,
+            HAS_MIX or HAS_BANK,
+            RUN,
         )
+
+
+register_triton_warmup(
+    iris_k3moe_gemv_lamport_gather,
+    variants=({"BLOCK_M": _K3_GATHER_GEMV_BLOCKS},),
+)
+register_triton_warmup(
+    iris_k3moe_mfma_lamport_gather, variants=_k3_gather_warmup_variants
+)

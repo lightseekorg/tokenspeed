@@ -187,9 +187,9 @@ def muse_spark_layer_decode(
         a, a_out: BF16 ``[rows, 8192]``: the layer's attention input (normed
             with its input norm) and the next layer's. Outputs alias no
             input.
-        seq_len, slot: int32 ``[rows]``: each row's length including its
-            token, and the token's KV cache slot. Row ``t`` of request ``b``
-            is the token at position ``seq_len[b chain] - 1 + t``.
+        seq_len: int32 ``[rows]``: each row's length including its token. Row
+            ``t`` of request ``b`` is at position ``seq_len[b chain] - 1 + t``.
+        slot: int32 or int64 ``[rows]``: the token's KV cache slot.
         page_table: int32 ``[requests, pages]`` (or ``[pages]`` for one
             request): each request's page table of the layer's cache group
             (64 tokens a page, absolute positions).

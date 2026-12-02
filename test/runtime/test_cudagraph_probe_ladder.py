@@ -124,6 +124,7 @@ def _prefill_graph(buckets, *, decoder_buckets=None, context_len=4096, sizes=Non
     graph.reset_backend = []
     graph.dummies = []
     graph.attn_backend = SimpleNamespace(
+        prefill_graph_allows_empty_slots=False,
         admits_prefill_graph=lambda *_a: True,
         prepare_prefill_metadata=lambda *_a, **_k: True,
         init_prefill_graph_state=lambda **kwargs: graph.reset_backend.append(kwargs),
@@ -362,7 +363,7 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
     monkeypatch.setattr(
         prefill_graph,
         "BreakableCapture",
-        lambda pool, stream, handoff_storage: _Recorder("capture", pool, stream),
+        lambda pool, stream, **_options: _Recorder("capture", pool, stream),
     )
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: active_stream)
     monkeypatch.setattr(torch.cuda, "stream", on_stream)
@@ -482,7 +483,7 @@ def test_narrowing_decoders_share_outputs_and_encoders_keep_their_handoffs(
     given = []
 
     class _Capture:
-        def __init__(self, pool, stream, handoff_storage):
+        def __init__(self, pool, stream, handoff_storage, **_options):
             given.append(handoff_storage)
             self.pool = pool or "pool"
             self.stream = SimpleNamespace(wait_stream=lambda _stream: None)

@@ -166,6 +166,13 @@ impl TransferInfo {
                 .parse()
                 .map_err(|_| WireError(format!("{name} is not an integer")))
         };
+        // A room is a `u64` on both ends: ingress accepts the full range, and
+        // a room with the high bit set must round-trip like any other.
+        let uint = |index: usize, name: &str| -> Result<u64, WireError> {
+            text(index, name)?
+                .parse()
+                .map_err(|_| WireError(format!("{name} is not an unsigned integer")))
+        };
         let ptr = |index: usize, name: &str| -> Result<u64, WireError> {
             let bytes: [u8; 8] = frames[index]
                 .as_ref()
@@ -174,8 +181,7 @@ impl TransferInfo {
             Ok(u64::from_ne_bytes(bytes))
         };
         Ok(Self {
-            room: u64::try_from(int(0, "room")?)
-                .map_err(|_| WireError("negative room".to_owned()))?,
+            room: uint(0, "room")?,
             endpoint: text(1, "endpoint")?,
             port: u16::try_from(int(2, "port")?)
                 .map_err(|_| WireError("invalid port".to_owned()))?,
@@ -341,6 +347,24 @@ mod tests {
             assert_eq!(Reply::from_frames(&reply.to_frames()), Ok(reply));
         }
         assert!(Reply::from_frames(&[ascii(42), ascii(4), ascii(1)]).is_err());
+        // A room is a u64 on both ends: the high bit and u64::MAX round-trip
+        // through the destination, the cancel and the reply.
+        for room in [1u64 << 63, (1u64 << 63) + 5, u64::MAX] {
+            let high = TransferInfo {
+                room,
+                ..info.clone()
+            };
+            assert_eq!(
+                TransferInfo::from_frames(&high.to_frames()),
+                Ok(high.clone())
+            );
+            assert_eq!(
+                TransferInfo::from_frames(&high.cancel_frames()[1..]),
+                Ok(high.clone())
+            );
+            let reply = Reply::new(&high, 1, Some(TransferPoll::Success));
+            assert_eq!(Reply::from_frames(&reply.to_frames()), Ok(reply));
+        }
         assert!(TransferInfo::is_cancel(&info.cancel_frames()));
         assert_eq!(
             TransferInfo::from_frames(&info.cancel_frames()[1..]),

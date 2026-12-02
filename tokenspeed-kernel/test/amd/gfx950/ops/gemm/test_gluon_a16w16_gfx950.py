@@ -66,6 +66,7 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (  # noqa: E402
     _choose_mfma_lds_mediumm_config,
     _get_partial_scratch,
+    _launch_decode_config,
     _supports_mfma_lds_smallm,
     gluon_grouped_mm_a16w16_decode_num_counters_gfx950,
     gluon_mm_a16w16_decode_num_counters_gfx950,
@@ -245,7 +246,8 @@ def test_choose_mfma_lds_mediumm_config_falls_back_for_slow_shapes() -> None:
     assert _choose_mfma_lds_mediumm_config(576, 7168, 3584) is None
 
 
-@pytest.mark.parametrize("m,k", [(8192, 1536), (2048, 768)])
+# Whole 256-row owner tiles, one tile per owner, and a 255-row partial last tile.
+@pytest.mark.parametrize("m,k", [(8192, 1536), (2048, 768), (6136, 768)])
 def test_largem_publish_rows_keeps_bits_and_counts_column_tiles(m, k) -> None:
     torch.manual_seed(m + k)
     a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
@@ -263,13 +265,14 @@ def test_largem_publish_rows_keeps_bits_and_counts_column_tiles(m, k) -> None:
             is out
         )
         torch.testing.assert_close(out, full, atol=0, rtol=0)
-        tiles = m // 2048
+        # Owner ranges tile from their own first row; the last tile may be partial.
+        tiles = -(-(m // 8) // 256)
         expected = [-3 + call * 8 * 28] * tiles + [-3] * (5 - tiles)
         assert counters.tolist() == expected
-    # Owner ranges of partial tiles, or too few counters, launch nothing.
-    for rows, width in ((m - 8, 7168), (m, 7168)):
+    # Rows that split unevenly over the owners, or too few counters, launch nothing.
+    for rows, width in ((m - 4, 7168), (m, 7168)):
         operand = a[:rows]
-        short = counters[: m // 2048 - 1] if rows == m else counters
+        short = counters[: tiles - 1] if rows == m else counters
         assert (
             launch_gluon_mm_a16w16_prefill_publish_rows_gfx950(
                 operand, b, out[:rows, :width], short, heaps, rank=3
@@ -486,7 +489,13 @@ def test_decode_gemm_supports_only_measured_buckets() -> None:
     assert supports_gluon_mm_a16w16_decode_gfx950(9, 1024, 8192)
     assert supports_gluon_mm_a16w16_decode_gfx950(32, 1024, 8192)
     assert not supports_gluon_mm_a16w16_decode_gfx950(33, 1024, 8192)
-    assert not supports_gluon_mm_a16w16_decode_gfx950(129, 1536, 7168)
+    # Row-tail entries serve only the rows their tiles cover.
+    assert supports_gluon_mm_a16w16_decode_gfx950(144, 6288, 7168)
+    assert not supports_gluon_mm_a16w16_decode_gfx950(145, 6288, 7168)
+    assert supports_gluon_mm_a16w16_decode_gfx950(192, 1536, 7168)
+    assert not supports_gluon_mm_a16w16_decode_gfx950(193, 1536, 7168)
+    assert supports_gluon_mm_a16w16_decode_gfx950(288, 2112, 7168)
+    assert not supports_gluon_mm_a16w16_decode_gfx950(289, 2112, 7168)
     assert not supports_gluon_mm_a16w16_decode_gfx950(65, 20480, 7168)
     # The Qwen3.8 attention q|gate|k|v 256-row bucket starts at 193 rows.
     assert not supports_gluon_mm_a16w16_decode_gfx950(192, 13312, 2560)
@@ -557,6 +566,37 @@ def test_decode_gemm_k31_buckets(n: int, k: int, rows: tuple[int, ...]) -> None:
             )
 
 
+# Row-tail configs (ninth element): split and unsplit, a tail narrower than
+# the eight-wave row pass, and row counts that end inside the main block,
+# inside the tail, exactly at it, and in a second row tile.
+@pytest.mark.parametrize(
+    "n,k,config",
+    [
+        pytest.param(6288, 7168, (128, 128, 64, 2, 4, 4, 4, 8, 32), id="split-tail32"),
+        pytest.param(3648, 7168, (128, 64, 64, 1, 4, 5, 2, 8, 16), id="split-tail16"),
+        pytest.param(7168, 1536, (128, 64, 64, 1, 4, 4, 1, 1, 64), id="tail64"),
+    ],
+)
+@pytest.mark.parametrize("m", [100, 129, 144, 160, 161, 300])
+def test_decode_gemm_row_tail_matches_reference(n, k, config, m) -> None:
+    torch.manual_seed(0)
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    rows_per_tile = config[0] + config[8]
+    counters = zeroed_state(
+        -(-m // rows_per_tile) * -(-n // config[1]), dtype=torch.int32, device="cuda"
+    )
+    for _ in range(2):
+        a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+        # Rows past M guard against stores of a partial last row tile.
+        out = torch.full((m + 64, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+        _launch_decode_config(a, b, out[:m], counters, config, warm=False)
+        torch.testing.assert_close(
+            out[:m], _decode_reference(a, b, torch.bfloat16), atol=1e-4, rtol=_RTOL
+        )
+        assert out[m:].isnan().all()
+    assert not counters.any()
+
+
 # Kimi K3 shared gate/up, the Muse TP8 pre-expert projection, whose 64-row
 # bucket splits K, and the indexer wq_b, which has only a 32-row and a 64-row
 # tile.
@@ -616,6 +656,8 @@ def test_decode_add3_supports_only_single_pass_buckets() -> None:
     assert not supports_gluon_mm_a16w16_decode_add3_gfx950(33, 7168, 3584)
     assert not supports_gluon_mm_a16w16_decode_add3_gfx950(16, 3584, 7168)
     assert not supports_gluon_mm_a16w16_decode_add3_gfx950(1, 7168, 3584)
+    # A ninth config element is a row tail, whose addends are not fused.
+    assert not supports_gluon_mm_a16w16_decode_add3_gfx950(288, 4096, 1536)
 
 
 def test_decode_add3_row_count_does_not_recompile() -> None:

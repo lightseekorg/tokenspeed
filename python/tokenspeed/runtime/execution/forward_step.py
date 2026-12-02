@@ -33,7 +33,12 @@ import torch.distributed as dist
 import tqdm
 from tokenspeed_kernel.workspace import capture_session
 
-from tokenspeed.runtime.execution._draft_overlap import DecodeGraphOverlap
+from tokenspeed.runtime.execution._draft_overlap import (
+    DRAFT_GRAPH_OVERLAP_ENV,
+    DecodeGraphOverlap,
+    draft_overlap_ineligibility,
+    resolve_draft_overlap,
+)
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.cudagraph_memory import (
     CapturedLadder,
@@ -52,6 +57,7 @@ from tokenspeed.runtime.execution.memory_delta import (
     MemoryDeltaObserver,
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.execution.types import ForwardLogprobs
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     compute_max_logical_pages_for_capture,
 )
@@ -308,19 +314,35 @@ def live_graph_outputs(outputs: tuple, bs: int, max_tokens_per_req: int) -> tupl
     output_lengths, output_logprobs, output_cumulative_probs,
     forward_logprobs)`` for the padded batch. The sampled-token columns keep
     ``bs * max_tokens_per_req`` rows and the lengths ``bs``; a decode graph
-    never gathers prompt logprobs or top-k alternatives, so its last output is
-    None.
+    never gathers prompt logprobs or JSON top-k alternatives. Its optional binary
+    full-vocabulary rows use the same live-token slice as sampled logprobs.
     """
     tokens, lengths, logprobs, cumulative_probs, forward_logprobs = outputs
-    if forward_logprobs is not None:
-        raise RuntimeError("a captured decode graph returned prompt or top-k logprobs")
     rows = bs * max_tokens_per_req
+    if forward_logprobs is not None:
+        if any(
+            value is not None
+            for value in (
+                forward_logprobs.input_token_logprobs,
+                forward_logprobs.input_top_logprobs_val,
+                forward_logprobs.input_top_logprobs_idx,
+                forward_logprobs.output_top_logprobs_val,
+                forward_logprobs.output_top_logprobs_idx,
+            )
+        ):
+            raise RuntimeError(
+                "a decode graph returned eager-only prompt or top-k logprobs"
+            )
+        forward_logprobs = ForwardLogprobs(
+            full_vocab_topk=forward_logprobs.full_vocab_topk[:rows],
+            full_vocab_logprobs=forward_logprobs.full_vocab_logprobs[:rows],
+        )
     return (
         tokens[:rows],
         lengths[:bs],
         None if logprobs is None else logprobs[:rows],
         None if cumulative_probs is None else cumulative_probs[:rows],
-        None,
+        forward_logprobs,
     )
 
 
@@ -347,6 +369,20 @@ def mega_moe_stages_whole_batches(
         True when every rank stages its group's whole padded batch.
     """
     return attention_tp_size in (1, moe_tp_ep_size)
+
+
+def _update_npu_graph_lengths(graph: object, seq_lens: torch.Tensor) -> None:
+    """Refresh captured NPU graph sequence lengths unless no op registered updates."""
+    if getattr(graph, "auto_dispatch_capture", False) is True:
+        dispatch = getattr(graph, "graph_dispatch_mode", None)
+        records = getattr(dispatch, "graph_dispatch_records", None)
+        # Only skip when torch_npu explicitly recorded 0 update callbacks.
+        if type(records) is list and not records:
+            return
+    # Update callbacks write the inference tensors created at capture.
+    with torch.inference_mode():
+        lengths = seq_lens.to("cpu").tolist()
+        graph.update(cpu_update_input=[{"actual_seq_lengths_kv": lengths}])
 
 
 class ForwardStepRunner:
@@ -552,58 +588,39 @@ class ForwardStepRunner:
         # capture never runs then, but the attribute must still exist.
         self.stream = self.device_module.Stream()
         self.draft_overlap: DecodeGraphOverlap | None = None
-        overlap = os.environ.get("TOKENSPEED_DRAFT_GRAPH_OVERLAP")
-        if overlap not in (None, "0", "1"):
-            raise ValueError("TOKENSPEED_DRAFT_GRAPH_OVERLAP must be 0 or 1")
-        if overlap == "1":
-            self._enable_draft_overlap()
+        if resolve_draft_overlap(
+            os.environ.get(DRAFT_GRAPH_OVERLAP_ENV),
+            self._draft_overlap_ineligibility,
+            log=self.global_rank == 0,
+        ):
+            self.draft_overlap = DecodeGraphOverlap()
         if self.drafter is not None:
             self.drafter.decode_overlap = self.draft_overlap
 
-    def _enable_draft_overlap(self) -> None:
-        """Check stream and state ownership before enabling draft-tail overlap."""
-        from tokenspeed.runtime.execution.drafter.eagle import Eagle
-
+    def _draft_overlap_ineligibility(self) -> str | None:
+        """This runner's first unmet draft-overlap condition (stream and state ownership)."""
         config = self.config
-        if (
-            torch.device(self.device).type != "cuda"
-            or torch.version.hip is not None
-            or self.disable
-            or config.pp_size != 1
-            or self.dp_size != 1
-        ):
-            raise ValueError(
-                "Draft graph overlap requires NVIDIA decode graphs, DP1/PP1"
+
+        def cache_layers() -> tuple[set[int], set[int]]:
+            draft_pool = self.draft_token_to_kv_pool
+            return set(self.token_to_kv_pool.field_layer_range), (
+                set(draft_pool.field_layer_range) if draft_pool is not None else set()
             )
-        drafter = self.drafter
-        if config.spec_algo != "MTP" or type(drafter) is not Eagle:
-            raise ValueError("Draft graph overlap requires the Eagle MTP drafter")
-        drafter.validate_decode_overlap()
-        if config.grammar_backend != "none":
-            raise ValueError("Draft graph overlap does not support grammar")
-        if (
-            self._expert_load_rows is not None
-            or self._mega_moe_live_requests is not None
-        ):
-            raise ValueError(
-                "Draft graph overlap does not support shared MoE row masks"
-            )
-        target_layers = set(self.token_to_kv_pool.field_layer_range)
-        draft_layers = (
-            set(self.draft_token_to_kv_pool.field_layer_range)
-            if self.draft_token_to_kv_pool is not None
-            else set()
+
+        return draft_overlap_ineligibility(
+            nvidia_decode_graphs=torch.device(self.device).type == "cuda"
+            and torch.version.hip is None
+            and not self.disable,
+            pp_size=config.pp_size,
+            dp_size=self.dp_size,
+            spec_algo=config.spec_algo,
+            drafter=self.drafter,
+            grammar_backend=config.grammar_backend,
+            shared_moe_row_masks=self._expert_load_rows is not None
+            or self._mega_moe_live_requests is not None,
+            cache_layers=cache_layers,
+            separate_metadata=self.attn_backend is not self.draft_attn_backend,
         )
-        if (
-            not target_layers
-            or not draft_layers
-            or not target_layers.isdisjoint(draft_layers)
-            or self.attn_backend is self.draft_attn_backend
-        ):
-            raise ValueError(
-                "Draft graph overlap requires separate target/draft cache layers and metadata"
-            )
-        self.draft_overlap = DecodeGraphOverlap()
 
     # ------------------------------------------------------------------
     # Graph capture
@@ -1035,7 +1052,9 @@ class ForwardStepRunner:
         else:
             # Only the graph's private pool joins the ``cuda_graph`` region:
             # capture_session's pre-zeroed kernel state is allocated before
-            # the capture starts and stays resident across a release.
+            # the capture starts, in the executor's workspace region
+            # (set_zeroed_state_region), so it keeps its zeros and addresses
+            # across a release.
             graph_capture = self.memory_saver_adapter.cuda_graph(
                 graph,
                 pool=global_graph_memory_pool,
@@ -1484,6 +1503,10 @@ class ForwardStepRunner:
             )
             self.input_buffers.seq_lens_buf[:padded_bs].copy_(seq_lens)
             self.input_buffers.req_pool_indices_buf[:padded_bs].copy_(req_pool_indices)
+            # Execution slots take no padding pass: the fill uploads every row
+            # past the batch as execution_slot_padding (max_bs + 1, never a
+            # request-pool padding row) with the rows themselves, so the eager
+            # and graph paths read one buffer and padding costs no launch.
         else:
             seq_lens = self.input_buffers.seq_lens_buf[:padded_bs]
             req_pool_indices = self.input_buffers.req_pool_indices_buf[:padded_bs]
@@ -1592,13 +1615,7 @@ class ForwardStepRunner:
             if self._graph_debug:
                 self._verify_graph_metadata(graph_key)
             if self.device == "npu":
-                # Update callbacks write the inference tensors created at capture.
-                with torch.inference_mode():
-                    graph.update(
-                        cpu_update_input=[
-                            {"actual_seq_lengths_kv": seq_lens.to("cpu").tolist()}
-                        ]
-                    )
+                _update_npu_graph_lengths(graph, seq_lens)
             query_tokens = (
                 self._decode_query_tokens or padded_bs * self.max_tokens_per_req
             )

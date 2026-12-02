@@ -39,6 +39,9 @@ from tokenspeed.runtime.layers.attention.dsa.utils import (
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
+from tokenspeed.runtime.layers.quantization.mxfp4 import (
+    preprocess_mxfp4_checkpoint_weights,
+)
 from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.deepseek_nextn import (
@@ -56,6 +59,9 @@ from tokenspeed.runtime.models.glm5 import (
 
 class GlmMoeDsaModelNextN(DeepseekModelNextN):
     decoder_cls = GlmMoeDsaDecoderLayer
+    # Quark MXFP4 checkpoints list the draft layer's block-FP8 attention
+    # modules by checkpoint name (``model.layers.78.self_attn.*``).
+    decoder_named_after_checkpoint_layer = True
 
     def forward(
         self,
@@ -196,6 +202,11 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
         return self.get_param(params_dict, name)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        # Quark MXFP4 checkpoints name block-FP8 weight scales
+        # ``weight_scale``; the loaders below read ``weight_scale_inv``.
+        weights = preprocess_mxfp4_checkpoint_weights(
+            weights, self.quant_config, dequantize_mxfp4_module=lambda module: False
+        )
         super().load_weights(self._load_indexer_weights(weights))
 
     def _load_indexer_weights(

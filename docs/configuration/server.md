@@ -15,7 +15,7 @@ For a compact compatibility table, see
 | `--model` | Equivalent to positional `model`. |
 | `--tokenizer` | Tokenizer path when it differs from the model path. |
 | `--tokenizer-mode` | Select tokenizer behavior. `auto` uses fast tokenizers and model-specific hooks when available. |
-| `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `instanttensor`, `runai_streamer`, `npcache`, `dummy`, or `extensible`. See [InstantTensor](/guides/instanttensor) for the accelerated NVIDIA loader. `runai_streamer` requires `runai-model-streamer>=0.16.1` and streams safetensors from local paths or object-store URIs (`gs://`, `s3://`). |
+| `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `runai_streamer`, `npcache`, `dummy`, or `extensible`. `runai_streamer` requires `runai-model-streamer>=0.16.1` and streams safetensors from local paths or object-store URIs (`gs://`, `s3://`). |
 | `--model-loader-extra-config` | Optional JSON object of loader-specific options. For `runai_streamer` (requires `runai-model-streamer>=0.16.1`, or `pip install "tokenspeed[runai]"`): `concurrency` (positive int), `memory_limit` (non-negative int bytes), `distributed` (bool), and `distributed_scope` (`"local"` or `"global"`, required when `distributed` is `true` and rejected when `false`). `"local"` sets `RUNAI_STREAMER_DIST_GLOBAL=0` (broadcast within each node); `"global"` sets `RUNAI_STREAMER_DIST_GLOBAL=1` (shard reads and broadcast across all hosts in the default NCCL process group). Distributed streaming requires CUDA and a multi-rank process group with NCCL serving CUDA, pins `RUNAI_STREAMER_DIST=1`, and streams through `cuda:<rank>` (subject to `runai-model-streamer`'s internal `2 * max_chunk` free-VRAM check). Yielded tensors are copied out of streamer staging buffers to standalone CPU storage in both distributed and non-distributed modes. |
 | `--trust-remote-code` | Allow custom model code from the model repository. |
 | `--revision` | Model branch, tag, or commit. |
@@ -219,6 +219,8 @@ policy applies in eager execution, graph replay and chain verification.
 | Parameter | Purpose |
 | --- | --- |
 | `--enable-output-logprobs` | Gate for every logprob request. Off by default; the sampler gathers logprobs only when on, and a request asking for them on a server without the flag is rejected. |
+| `--full-vocab-top-k K` | Enable fixed-width binary head/tail scoring for requests with `return_full_vocab_topk=true`; 0 disables it. Requires output logprobs, a blockwise logprob order, and request `top_logprobs_num=K` (1–128). See [binary output](../design/full-vocabulary-output.md). |
+| `--full-vocab-top-k-solution SOLUTION` | Explicit block-sum-exp provider for binary full-vocabulary scoring; required when K is nonzero. Choose the provider matching the deployment's numerical contract. |
 | `--input-logprob-chunk-tokens` | Prompt rows pushed through the LM head per chunk when a request asks for prompt (input) logprobs. Defaults to `256`. A sizing knob only: the transient per-chunk cost is about `chunk × vocab × (2 + 2 + 4)` bytes (the bf16 logits shard, the bf16 TP-gathered logits, the fp32 log-softmax), so the default costs about 256 MiB at a 128K vocabulary, and the value never changes a result (log-softmax is row-local). |
 
 A request asks for logprobs with `return_logprob`. Its output frames carry
@@ -532,16 +534,25 @@ Trainer-side contract:
 
 ## Scheduler and memory
 
-Host L2 allocation honors PyTorch's original allocator environment variables;
+By default, Host L2 allocation honors PyTorch's original allocator environment variables;
 TokenSpeed does not temporarily override the user's registration or thread
 settings. With no registration option set, NVIDIA uses the original serial
 path. On ROCm the launcher instead defaults to parallel registration
 (`pinned_use_hip_host_register:True,pinned_num_register_threads:64`), which
-page-locks large buffers faster than serial `hipHostMalloc`: about 3x on bare
-metal with the GPUs in IOMMU passthrough, and orders of magnitude on cloud VMs
-behind a virtualizing IOMMU, where serial allocation of a large Host L2 can hold
-startup for tens of minutes. Setting any registration
+page-locks large buffers faster than serial `hipHostMalloc`, most of all on
+cloud VMs behind a virtualizing IOMMU, where serial allocation of a large Host
+L2 can hold startup for a long time. Setting any registration
 option, in either the `cuda` or `hip` spelling, keeps your choice.
+
+On hosts with kernel NUMA balancing enabled (`/proc/sys/kernel/numa_balancing`
+nonzero), ROCm keeps the serial `hipHostMalloc` default instead. Registered
+buffers are private anonymous memory that NUMA balancing migrates between NUMA
+nodes, and each migration makes the GPU driver suspend the process's queues
+while it revalidates the registered range, which stalls decoding requests;
+`hipHostMalloc` memory is a shared mapping that NUMA balancing skips. To keep
+parallel registration on such a host, disable NUMA balancing
+(`sysctl kernel.numa_balancing=0`); setting the registration options explicitly
+on a host that keeps NUMA balancing brings the stalls back.
 To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
 startup:
 
@@ -552,7 +563,7 @@ export PYTORCH_ALLOC_CONF="pinned_use_cuda_host_register:True,pinned_num_registe
 The legacy name `PYTORCH_CUDA_ALLOC_CONF` remains supported by PyTorch; older
 builds that ignore `PYTORCH_ALLOC_CONF` require this legacy name. Keep any
 existing allocator options in the same value. `pinned_num_register_threads`
-accepts powers of two from 1 to 128; use 1 for serial registration, or disable
+accepts powers of two from 1 to 128; use 1 for serial page touching, or disable
 registration with `pinned_use_cuda_host_register:False`.
 
 The parallel task count is not the thread-pool size: PyTorch 2.14 creates a
@@ -576,7 +587,8 @@ LCM blocks when possible. Other policies keep their original allocation sizes.
 | `--chunked-prefill-size` | Token budget the scheduler may issue in one iteration; it also bounds the multimodal placeholder tokens one encoder call produces (an item larger than that runs alone). Defaults to `8192`. Set `-1` to disable chunked prefill. On Muse Spark with Iris owned-row prefill (gfx950, attention TP 4 or 8), chunks above 8192 tokens stay on the owned-row layout instead of replicated rows: their attention-output and expert sums are then taken in another order, and the owned-row buffers grow with the chunk size (three per-rank buffers of that many 8192-wide BF16 rows), up to 24576 rows: larger chunks replicate their rows; `--numerics rl-bitwise` keeps 8192. |
 | `--prefill-chunk-yield-tokens` | Prefill servers: the room, in tokens, a prefill chunk that cannot finish its prompt makes for bootstrapped prompts waiting behind it that fit whole (counted past their prefix hit), so they run complete in the same forward instead of waiting for the long prompt's chunk to pass. The chunk ends on an earlier page and gives up fewer than N plus one page, only while such prompts wait and only what they take, so the long prompt keeps about half of every round or more. `0` (default) is off: no chunk gives way; at most half of `--chunked-prefill-size`; a decode server ignores it. Whatever N, a prefill server fills the budget a chunk leaves on its own with bootstrapped prompts that fit whole in it; [scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue) describes both. |
 | `--max-prefill-tokens` | Prefill token budget used when chunked prefill is disabled. Defaults to `8192`. |
-| `--enable-short-prefill-first` | Prefill and aggregated servers: rank new local prefills by remaining work after Device/Host prefix reuse, including replay work, with stable ties and oldest-request protection after eight successful bypasses. Resident chunks keep priority. Off by default, preserving submission order ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
+| `--prefill-scheduling-policy` | Select local engine prefill admission order: fifo preserves submission order; short-prefill-first ranks remaining work after reusable Device/Host prefixes, including replay work, with stable ties and oldest-request protection after eight successful bypasses. Both policies keep resident chunks first. Unset preserves the default or the legacy short-prefill flag; cannot be combined with `--enable-short-prefill-first` ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
+| `--enable-short-prefill-first` | Legacy flag temporarily retained for backward compatibility. Use `--prefill-scheduling-policy short-prefill-first` for new configurations and migrate existing uses to that option. Selects the same short-prefill-first policy on prefill and aggregated servers. Cannot be combined with `--prefill-scheduling-policy`. Off by default, preserving submission order ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
 | `--prefill-decode-interval` | After a round that runs a prefill chunk, run this many decode rounds before the next prefill round, unless no decode can run or `--prefill-interval-min-decoding` waives it. Every chunk starts a new interval, but no prompt is held back more than this many decode rounds in total (per chunk under `--max-consecutive-prefill-rounds`; below `--prefill-interval-min-decoding` the count may pass it), so running decodes stall less often and, while that threshold is met or unset, TTFT grows by at most this many decode steps; below it, one decode round follows each run of at most `--max-consecutive-prefill-rounds` prefill rounds that held decodes back. Aggregated serving only. `0` (default) is off; nonzero values are mutually exclusive with the [DP prefill gate](../design/prefill-delay.md) ([scheduler §3.3](../design/scheduler.md#33-fused--one-engine-everything-local)). |
 | `--prefill-decode-min-interval` | After every round that runs a prefill chunk, run at least this many decode rounds before the next prefill round, unless no decode can run or `--prefill-interval-min-decoding` waives it. Unlike `--prefill-decode-interval`, this floor still applies once a prompt has been held back for its full interval, so a long prompt's chunks alternate with decode rounds instead of stalling running decodes back to back. Aggregated serving only. `0` (default) is off; nonzero values are mutually exclusive with the [DP prefill gate](../design/prefill-delay.md). |
 | `--max-consecutive-prefill-rounds` | With `--prefill-decode-interval`: the most back-to-back prefill rounds that hold a decode back while an overdue prompt suspends the interval. The round that reaches it owes the decodes the whole interval again, and a prompt's held-back count restarts whenever one of its chunks runs, so the interval's bound applies to each chunk. Rounds with nothing to decode, and in mixed mode rounds that decode beside their prefill, end the run. Aggregated serving only. `0` (default) keeps the unbounded suspension ([scheduler §3.3](../design/scheduler.md#33-fused--one-engine-everything-local)). |
@@ -585,7 +597,7 @@ LCM blocks when possible. Other policies keep their original allocation sizes.
 | `--prefill-any-attempt-interval` | ANY attempt interval, in scheduling rounds, for the [DP prefill gate](../design/prefill-delay.md): one eligible rank is enough to open the window. Must be set together with `--prefill-attempt-interval` and be at least its value (`1 <= ALL <= ANY`). This is an admission opportunity, not a hard TTFT deadline. Aggregated (fused) serving only (`--disaggregation-mode null`); mutually exclusive with nonzero `--prefill-decode-interval` or `--prefill-decode-min-interval`. |
 | `--prefill-single-round` | One prefill round per window for the [DP prefill gate](../design/prefill-delay.md#1-the-two-attempt-points): the round after a prefill round is not an ALL point while any rank has decode work, so a backlog does not drain in consecutive prefill rounds; the next ALL point is `--prefill-attempt-interval` rounds later. An idle engine still admits at once, and ANY points are unchanged. Off by default; requires `--prefill-attempt-interval` and `--prefill-any-attempt-interval`. |
 | `--max-total-tokens` | Override the automatically calculated token pool size. |
-| `--enable-state-checkpoint-in-forward` | Hybrid (recurrent-state) models: the prefill forward that spans the last prefix-page boundary before a long prompt's replay tail (normally the final token) also writes the recurrent state there, so a later request that resends the prompt or diverges from it after that boundary resumes there. No extra prefill round; that forward holds one more state block. The recurrent-state checkpoints, and their KV tails, that a next turn re-rendering the end of the previous prompt and its reply cannot resume at are then kept out of the prefix cache. On prefill and fused servers this is the prompt end when it lies inside the page that boundary starts and the request did not resume past it; a prompt end published at the request's finish, as on a prefill server, is kept if the state at the boundary has left the cache by then. On fused servers it is also every finish past the prompt end, including that of a prompt too short to have such a boundary. A next turn that repeats the previous reply verbatim therefore resumes at an earlier checkpoint and recomputes the reply. Requires prefix caching; a decode server ignores it; startup refuses it unless every State group is GDN (FlashInfer prefill, a prefix granularity that is a multiple of its 64-token scan chunk), KDA, or Qwen4-Exp PLE. With prefill graphs, the GDN layers of a forward that writes one stay captured; every captured shape shares one float32 scan scratch of (largest prefill-graph token capacity / prefix granularity) recurrent states. The KDA layers of such a forward run at their eager breaks and scan each checkpointed row's tokens before its checkpoint a second time. When a request publishes an in-forward checkpoint past the one it resumed from, which its own predecessor wrote past an earlier one, that earlier checkpoint -- two turns back on the conversation -- is evicted early from the device and host caches, and no new store or eviction write-back copies it to host, unless another request also resumed from it, or acquired or republished it after the conversation's previous turn resumed there, so multi-turn traffic keeps more live prefixes cached. On a prefill server, a prompt too short for the in-forward checkpoint (by default, one no longer than the chunk budget) whose end lies inside a prefix page also leaves only its full pages in the prefix cache, with no recurrent state and no KV tail at its end; a longer prompt that repeats it whole resumes at an earlier checkpoint instead, a page-aligned prompt end keeps its state, and a fused server keeps short prompt ends. Off by default ([scheduler §1.2](../design/scheduler.md#12-state-groups-two-slots-natural-checkpoints)). |
+| `--enable-state-checkpoint-in-forward` | Hybrid (recurrent-state) models: the prefill forward that spans the last prefix-page boundary before a long prompt's replay tail (normally the final token) also writes the recurrent state there, so a later request that resends the prompt or diverges from it after that boundary resumes there. No extra prefill round; that forward holds one more state block. The recurrent-state checkpoints, and their KV tails, that a next turn re-rendering the end of the previous prompt and its reply cannot resume at are then kept out of the prefix cache. On prefill and fused servers this is the prompt end when it lies inside the page that boundary starts and the request did not resume past it; a prompt end published at the request's finish, as on a prefill server, is kept if the state at the boundary has left the cache by then. On fused servers it is also every finish past the prompt end, including that of a prompt too short to have such a boundary. A next turn that repeats the previous reply verbatim therefore resumes at an earlier checkpoint and recomputes the reply. Requires prefix caching; a decode server ignores it; startup refuses it unless every State group is GDN (FlashInfer prefill, a prefix granularity that is a multiple of its 64-token scan chunk), KDA, or Qwen4-Exp PLE. With prefill graphs, the GDN layers of a forward that writes one stay captured; every captured shape shares one scan scratch of (largest prefill-graph token capacity / prefix granularity) recurrent states in the scan's state dtype. The KDA layers of such a forward run at their eager breaks and scan each checkpointed row's tokens before its checkpoint a second time. When a request publishes an in-forward checkpoint past the one it resumed from, which its own predecessor wrote past an earlier one, that earlier checkpoint -- two turns back on the conversation -- is evicted early from the device and host caches, and no new store or eviction write-back copies it to host, unless another request also resumed from it, or acquired or republished it after the conversation's previous turn resumed there, so multi-turn traffic keeps more live prefixes cached. On a prefill server, a prompt too short for the in-forward checkpoint (by default, one no longer than the chunk budget) whose end lies inside a prefix page also leaves only its full pages in the prefix cache, with no recurrent state and no KV tail at its end; a longer prompt that repeats it whole resumes at an earlier checkpoint instead, a page-aligned prompt end keeps its state, and a fused server keeps short prompt ends. Off by default ([scheduler §1.2](../design/scheduler.md#12-state-groups-two-slots-natural-checkpoints)). |
 | `--enable-prefix-caching` / `--disable-prefix-caching` | Enable or disable prefix cache reuse. |
 | `--enforce-eager` | Disable device-graph execution (CUDA Graph on CUDA, ACL Graph on NPU). |
 | `--disable-prefill-graph` | Keep prefill eager while leaving decode device graphs enabled. |
@@ -600,7 +612,8 @@ LCM blocks when possible. Other policies keep their original allocation sizes.
 | `--max-cudagraph-capture-size` | Largest decode batch size to capture as a device graph. |
 | `--cudagraph-capture-sizes` | Explicit decode batch sizes to capture as device graphs. |
 | `--prefill-graph-capture-token-sizes` | Total input-token capacities per forward, summed across the batch. Shorter inputs are padded. |
-| `--prefill-graph-capture-batch-sizes` | Request capacities for inline recurrent-layer (KDA, Mamba2, GDN) prefill capture. Replay selects the smallest compatible capacity that fits the batch, padding the missing requests. Unset: `4` (capped by `--max-num-seqs` per data-parallel rank), so a prefill round of up to 4 requests runs its recurrent layers inside the graph; a round of more requests, or one too full for the padding, runs them at eager breaks. Each added count is one more graph per token bucket, with its capture time and memory. |
+| `--prefill-graph-decoder-capture-token-sizes` | CED decoder graph capacities in retained token rows. By default, sizes follow the decoder window. Explicit sizes may exceed the largest encoder bucket within the forward token budget and per-rank request capacity. |
+| `--prefill-graph-capture-batch-sizes` | Request capacities for inline recurrent prefill capture. Indexed GDN captures one capacity per bucket, capped by the bucket's token count. It uses the largest configured count or defaults to `--max-num-seqs` per attention-DP rank. Empty slots take zero tokens. Other recurrent scans capture each compatible count and default to `4` within the bucket's valid range. They reserve one token per empty slot. Batches exceeding the captured capacity run their recurrent layers at eager breaks. |
 | `--retraction-snapshot-host-gb` | Explicit size, in gigabytes, of the per-rank pinned Host pool that holds a retraction image's tail (a retracted request's blocks of groups Host L2 never holds, a state group's unpublished input block, and its slot state; the published blocks, the partial last page and the live state block included, go to Host L2 and stay pinned there until the request is restored; with `--disable-kvstore` the pool holds whole images). Wins over `--retraction-snapshot-ratio` when set; `0` (the default) means not set, like `--kvstore-size` against `--kvstore-ratio`. A request a capacity retraction suspends is imaged here and resumes exactly where it stopped once the image is copied back; nothing is recomputed. When no resident's image fits -- the pool or its rows are exhausted -- the scheduler aborts the newest resident instead (finish `err_type` 524, see "Retraction snapshot pool" below), so the pool bounds how much can be suspended at once, never how long an admission waits. Fused and decode roles only; the prefill and encode roles never retract and ignore it with a log. Allowed under `--kv-parallel-size > 1`. |
 | `--retraction-snapshot-ratio` | Size of the retraction snapshot pool as a multiple of this rank's Device KV capacity (the base `--kvstore-ratio` scales too), used when `--retraction-snapshot-host-gb` is not set. Unset (the default) derives the pool at device build: 0.1 of the Device KV without the Host KVStore (whole images, kept cheap to pin; `1` uses the Device KV pool's usable LCM-block count, with request rows limited separately), else the image tails of `--retraction-snapshot-max-requests` requests (table below). An explicit `0` is the one way to run **without a pool**: nothing can be imaged, so every capacity block aborts its victim (the newest resident). |
 | `--retraction-snapshot-max-requests` | Slot-state image rows of the retraction snapshot pool, that is, the most requests suspended at once, and the request count the derived pool size is multiplied by. `0` (the default) derives to the rank-local resident capacity C: B+E on decode and B on fused, where B is max-num-seqs divided by attention-DP size. An explicit positive cap is preserved. Refused with `--retraction-snapshot-ratio 0`, which has no rows to size. When no row is free the scheduler aborts a resident rather than waiting. |
@@ -625,6 +638,36 @@ the model context.
 `--max-num-batched-tokens`: in TokenSpeed it is the scheduler's per-iteration
 issue budget, while `--max-total-tokens` controls the global token pool.
 
+For NVIDIA L2 buffers, `--kvstore-host-register-chunk-size 1` opts into a
+continuous, OS-page-aligned mapping registered in sequential chunks of at most
+1 GiB. Fractional GiB values are accepted if they specify whole OS pages.
+The default `0` retains the PyTorch allocator. This controls registration
+chunk size, not KV cache pages or OS page size. Different ranks register
+concurrently; add `--kvstore-host-register-serialize` to serialize their
+registrations with a node-local, per-user lock. Serialization requires a
+positive chunk size. Workers must share the same `XDG_RUNTIME_DIR`, or the
+same `/tmp` when it is unset. The lock directory must belong to the current
+user with mode `0700`; without `XDG_RUNTIME_DIR`, TokenSpeed creates
+`/tmp/tokenspeed-host-register-<uid>`. Lock files use mode `0600`. Symlinks,
+hard-linked files, and unsafe ownership or permissions are rejected. The
+lock file remains in place after release so workers keep using one inode.
+Use an umask that preserves owner access, such as `0077`. Permission validation
+errors also identify the process umask as a possible cause.
+
+This path bypasses the PyTorch pinned allocator, including its registration
+thread setting and power-of-two reservation buckets. It pins the L2 payload
+rounded up to OS pages. Snapshot and slot-state pools keep the original
+PyTorch allocation policy. Failed registration releases completed chunks;
+Tensor views retain the mapping. Final release waits for the allocating
+worker's CUDA device, unregisters every chunk, then unmaps it. Chunking reduces
+individual registration size, not total pinned memory or host budget checks.
+
+Registration chunks are rounded down to multiples of both the Host LCM block
+and the OS page size; the requested limit must fit at least one such unit.
+CUDA DMA may not span separate registrations. Keeping each LCM block within
+one registration preserves the existing per-field DMA and mapped-host kernel
+transfer paths without splitting their cache geometry.
+
 ## Parallelism
 
 | Parameter | Purpose |
@@ -636,7 +679,7 @@ issue budget, while `--max-total-tokens` controls the global token pool.
 | `--attn-head-tp-size` | Shard the MLA head projections (`q_b_proj`, `kv_b_proj`, `o_proj`) by heads over this many contiguous ranks that hold different rows; the attention exchanges heads for tokens around its core. Over attention-DP ranks (needs attention TP 1, attention DP and `--disaggregation-mode decode`; each rank keeps its own KV) the layout serves decode rows only, so it sets `--disable-prefill-graph` and tunes on a decode step; it admits any `max_new_tokens`, because a retracted request resumes by restore rather than by a recovery prefill. Over the query shards of a prefill engine (must equal `--query-context-parallel-size`) the extend rows run the absorbed sparse prefill through the exchange and none of the decode-only rules apply. Defaults to the ranks holding the same rows: the attention TP size, or 1 (head-replicated) under `--query-context-parallel-size`. See [Parallelism](../serving/parallelism.md#decode-side-tp-layouts-under-attention-dp). |
 | `--ple-table-layout` | Qwen4-Exp PLE vocabulary layout. `global_sharded` (default) shards one table across the pipeline stage. `attn_tp_sharded` shards within each attention TP group, replicating across DP. Both support GPU and host storage. With PLE offloading enabled, `shared` maps one complete host table per node and `peer_sharded` maps every rank-owned shard on the same node (the whole table group must fit on that node). Both shared layouts read local IDs directly. The PLE hot cache supports single-table addressing and cannot be enabled with `peer_sharded`. |
 | `--lm-head-tp-size` | Vocab-shard the LM head over this many contiguous ranks. Under attention DP the default 1 replicates it; a wider group gathers distinct DP groups' rows before the logits GEMM and transposes the vocabulary shards back. Attention TP greater than one is supported; LM-head and attention TP widths must tile each other. Without attention DP it must equal the attention TP size. Not combinable with `--dp-sampling`; under attention DP, requests asking for prompt logprobs (`logprob_start_len`) are refused. |
-| `--tp-batch-invariant` | `none` (default), `attn`, or `attn+dense`: make the head-sharded `o_proj` and the dense `down_proj` column-parallel on hidden (all-gather of the reduction dim, full-K GEMM, all-to-all back to own rows) so no cross-rank sum remains outside MoE and the bits equal a TP1 full-K GEMM. `attn` needs `--attn-head-tp-size` > 1; `attn+dense` also needs a dense TP group wider than attention TP (so not under `--query-context-parallel-size`, whose dense group is 1 or the attention TP width; only `attn` applies there); both need unquantized `o_proj` / `down_proj`, judged on the checkpoint's resolved quantization (a quantized checkpoint passes when its `disable_quant_module` excludes `self_attn` and, for `attn+dense`, `dense_mlp` / `mlps`). |
+| `--tp-batch-invariant` | `none` (default), `attn`, or `attn+dense`: make the head-sharded `o_proj` and the dense `down_proj` column-parallel on hidden (all-gather of the reduction dim, full-K GEMM, all-to-all back to own rows) so no cross-rank sum remains outside MoE and the bits equal a TP1 full-K GEMM. `attn` needs `--attn-head-tp-size` > 1; `attn+dense` also needs a dense TP group wider than attention TP (so not under `--query-context-parallel-size`, whose dense group is 1 or the attention TP width; only `attn` applies there). Both require unquantized `o_proj`; `attn+dense` accepts unquantized or weight-only block FP8 (`w8a16_fp8_block`) `down_proj`. Admission uses the checkpoint's resolved quantization: a quantized checkpoint must exclude `self_attn` in `disable_quant_module`; for `attn+dense`, it must also exclude `dense_mlp` / `mlps` unless the resolved method is `w8a16_fp8_block`. |
 | `--head-tp-exchange-max-rows` | Rows per rank the head-TP Lamport exchanges are prepared for (the absorbed query, the latent attention output, and, under `--tp-batch-invariant`, the `o_proj` rows). The symmetric-memory scratch is allocated before CUDA-graph capture; larger forwards fall back to the generic all-to-all. Only used with `--attn-head-tp-size` > 1. 256 (default). |
 | `--query-context-parallel-size` | Query context parallelism (QCP) on the PD prefill role: shard every extend forward's rows over the attention TP group, each request split into `2N` near-equal segments with rank `r` computing segments `r` and `2N - 1 - r` against the gathered KV history (the KV write, index-K write, sampled rows and prompt-logprob rows are gathered across the group; the scheduler, cache allocation and PD transfer are unchanged, and `--chunked-prefill-size` keeps counting the whole chunk). Requires `--disaggregation-mode prefill` and must equal both `--attn-tp-size` and `--kv-parallel-size` (the shard is a layout over the sharded pages, so it inherits KVP's rules: Host KVStore, snapshot pool and L3 use the same owner translation); attention DP 1, no `--enable-mixed-batch`, `--dense-tp-size` and the MoE TP×EP group each 1 or the attention TP width; GPU DSA attention with a bf16 KV cache (the gathered write stores native latent rows), checked where the attention config is built. The prefill stays eager -- the GPU DSA backend declares no prefill graph under a shard -- without `--disable-prefill-graph` on the launch. The attention weights are head-replicated unless `--attn-head-tp-size` equals it, which shards them over the shard group. 1 (default) is off. |
 | `--dense-tp-size` | Tensor parallel size for dense layers. Defaults to the attention TP width: the full world without DP attention, one replica with it. |
@@ -688,7 +731,7 @@ for the online variant.
 | --- | --- |
 | `--attention-backend` | Attention kernel backend. Common values include `mha`, `fa3`, `fa4`, `triton`, `flashinfer`, `trtllm_mla`, and `tokenspeed_mla`. Names are checked against the backend registry at startup, after plugins load, so an installed plugin's backends are accepted too. On SM103 (B300/GB300), `fa4` ranks below every other attention kernel: naming it here or in `--drafter-attention-backend` selects it, and the default selection is unchanged. |
 | `--drafter-attention-backend` | Attention backend for the speculative decoding drafter model; accepts the same names as `--attention-backend`. |
-| `--enable-qsa-prefill-bf16-scratch` | Opt-in for QSA sparse-attention models (Qwen4-Exp) with `--kv-cache-dtype fp8_e4m3` (or `fp8`) on SM100 to SM107. A target prefill call of at least 2048 query rows copies the FP8 KV pages it can read into a BF16 scratch and attends there with the CuTe QSA kernel's BF16 path instead of the FP8 prefill kernel (FlashInfer FA2 by default, or the CuTe kernel's FP8 path under a kernel override); smaller or mixed calls, calls whose context exceeds the scratch or 128 cache tokens per query row, decode, verify and drafts keep the FP8 path, and the cache stays FP8. The scratch holds one maximum-length context plus one `--chunked-prefill-size` chunk of pages, with that chunk's remapped slots and attention output; it is reserved from the KV cache budget before the pool is sized, so the pool shrinks by its size (logged at startup). Startup fails for a model without QSA layers, another KV cache dtype (`mxfp8` included), `--chunked-prefill-size` below 2048 or disabled, or a GPU without the CuTe QSA kernel. The decode role, which runs no prefill, reserves no scratch. Part of the L3 storage identity when set. Off by default. |
+| `--enable-qsa-prefill-bf16-scratch` | Opt-in for QSA sparse-attention models (Qwen4-Exp) with `--kv-cache-dtype fp8_e4m3` (or `fp8`) on SM100 to SM107. A target prefill call of at least 2048 query rows copies the FP8 KV pages it can read into a BF16 scratch and attends there with the CuTe QSA kernel's BF16 path instead of the FP8 prefill kernel (by default the native FP8 CuTe prefill kernel on SM107 with 12 query heads per KV head and FlashInfer FA2 otherwise, or the CuTe kernel's FP8 path under a kernel override); smaller or mixed calls, calls whose context exceeds the scratch or 128 cache tokens per query row, decode, verify and drafts keep the FP8 path, and the cache stays FP8. The scratch holds one maximum-length context plus one `--chunked-prefill-size` chunk of pages, with that chunk's remapped slots and attention output; it is reserved from the KV cache budget before the pool is sized, so the pool shrinks by its size (logged at startup). On SM107 with 24 query and 2 KV heads per rank, every such call of 2048 to `--chunked-prefill-size` rows instead reads the FP8 cache directly with the CuTe kernel's FP8 prefill tactic, producing output bitwise equal to the scratch path's output, and only the attention output is reserved; the context limits guard only the copy, so this also serves the longer contexts the scratch would leave to the FP8 prefill kernel. Startup fails for a model without QSA layers, another KV cache dtype (`mxfp8` included), `--chunked-prefill-size` below 2048 or disabled, or a GPU without the CuTe QSA kernel. The decode role, which runs no prefill, reserves no scratch. Part of the L3 storage identity when set. Off by default. |
 | `--enable-ple-hot-cache` | Cache rows from offloaded PLE tables in GPU memory. Off by default. Requires a Qwen4-Exp target with PLE layers and PLE offloading. Unsupported targets and cache geometry fail at startup. See [PLE hot cache](../recipes/models.md#optional-ple-hot-cache) for eligible formats, lookup sizes, and memory usage. |
 | `--qwen4-exp-flat-kv` / `--no-qwen4-exp-flat-kv` | Qwen4-Exp layout: target/draft KV, GDN, PLE and QSA share one physical plane. All GDN layers use one state group; PLE and QSA retain their own groups. Full-history tables translate scheduler blocks to contiguous atom pages; state and recent windows retain explicit strides. Requires PP=1, uniform per-view K/V heads and non-MXFP8 KV. On by default; use `--no-qwen4-exp-flat-kv` for the plane-based layout. L3 identity follows the actual cache layout. |
 | `--moe-backend` | MoE backend. |
@@ -725,8 +768,48 @@ with the logits output.
 
 | Parameter | Purpose |
 | --- | --- |
-| `--reasoning-parser` | Parser for extracting reasoning content from model outputs (handled by the smg gateway). The engine also uses its single-token block markers to emit cumulative `reasoning_tokens` in output batches, independently of `--grammar-backend`; parsers without known markers report zero. |
+| `--reasoning-parser` | Parser for extracting reasoning content from model outputs (handled by the smg gateway). The engine also uses its single-token block markers to emit cumulative `reasoning_tokens` in output batches, independently of `--grammar-backend`, and to enforce a request's `thinking_budget` (see below), which needs `--grammar-backend xgrammar`; parsers without known markers report zero. |
 | `--tool-call-parser` | Parser for OpenAI-compatible tool-call payloads (handled by the smg gateway). |
+
+### Thinking budget
+
+A request's `thinking_budget` bounds how many tokens its reasoning block may
+hold. The engine reads it from the request's sampling parameters: the Dynamo
+frontend carries it as `thinking_budget` or `nvext.max_thinking_tokens`, and a
+gateway whose request schema has no such field cannot pass it on, the block then
+staying unbounded. It needs `--reasoning-parser` with known single-token block
+markers (for example `longcat_xml`) and `--grammar-backend xgrammar`, and applies
+only when
+the prompt ends inside an open block, that is, when the last marker in the
+prompt is the opening marker (a chat template run with thinking on). Once the
+block holds `thinking_budget` tokens, the only token the next position may take
+is the closing marker, and the answer follows. A budget of 0 closes the block at
+the first token. The model may close the block earlier, or leave it through a
+token that implicitly ends it (DeepSeek V4.1's tool-block opener); the budget
+then has nothing left to enforce.
+
+The closing marker is an ordinary sampled token, enforced through the grammar
+bitmask: speculative verify, the accepted frontier and the request's token
+history see no rewritten token. The count depends only on the prompt and the
+committed output, so it holds the same whether or not a prefix was cached and
+on either role of a disaggregated deployment.
+
+A budget can be combined with `json_schema`. The reasoning block is then held to
+the budget inside the same structural tag that makes the schema wait for the
+block, so one grammar carries both. Each distinct budget value compiles and
+caches its own grammar for a given schema.
+
+A request whose prompt does not end inside an open block, or that runs on a
+server whose parser has no known single-token markers, carries a budget the
+engine has nothing to bound, and runs as if it had none. On an open block these
+are refused as the request's error (HTTP 400):
+
+- a negative budget (refused on any prompt);
+- a budget when the server runs with `--grammar-backend none`, because the
+  budget rides the grammar bitmask;
+- a budget together with `regex`, `ebnf` or `structural_tag`, or with a
+  json_object response or a `json_schema` that is not valid JSON: these
+  constrain the reply from its first token, the reasoning block included.
 
 Common reasoning parser values include `kimi_k25`, `base`, `qwen3`,
 `deepseek_r1`, `deepseek_v31`, and `deepseek_v41`. Common tool-call parser values include
@@ -758,6 +841,7 @@ parser option keeps its existing behavior.
 | `--synthetic-acceptance-length` | Benchmark-only mean emitted tokens per speculative verification, including the guaranteed target token. Unset disables it. |
 | `--speculative-eagle-topk` | Children each draft node expands to per step. Defaults to `1` (a chain); above 1 the draft is a tree. |
 | `--enable-speculative-sampling` | Draft-prob rejection sampling for the chain drafters, EAGLE-Harness trees and chains, and `DFLASH` (base or DFlash2 draft, see below). Off by default. |
+| `--enable-draft-forward-batch-invariant` | Make a `DFLASH` draft's rows independent of the batch they run in: its decode attention folds a row's keys in index order and its context K\|V write uses a batch-invariant GEMM plan and takes the per-layer path in every round (the stacked fused write is off). Needs `--numerics rl-bitwise` (refused under `auto`, where the draft's other GEMMs are not batch-invariant) and a batch-invariant `gemm.mm` leaf with BF16 output, which the kernel tree does not provide (its gfx950 leaf writes FP32), so a provider from outside the tree is required on every platform; without one the launch stops when the draft is built. Supported and verified only for a DFLASH GQA draft whose layers all use a sliding window, unquantized, with a drafter attention backend of `mha` or `triton` (the only decode kernel declaring batch invariance is Triton's, so a pin to `fa3`, `fa4` or `flashinfer` fails); any other draft or backend (for example `trtllm`) fails at startup. Off by default, also under `--numerics rl-bitwise`. See [Draft forward batch invariance](../design/numerics.md#draft-forward-batch-invariance---enable-draft-forward-batch-invariant). |
 | `--speculative-rejection-sample-method` | Verify rule, named as vLLM's `rejection_sample_method`: `standard` (default, token-wise), `block` (block verification; see [Block verification](#block-verification-experimental)) or `synthetic` (set by `--synthetic-acceptance-length`). |
 | `--spec-reject-draft-prob-threshold` | With `--enable-speculative-sampling`, recorded draft probabilities above this value mark a request with no proposal yet and always reject. Defaults to `2.0`; must lie within `[1.0, 2**20]`. No effect on `DFLASH` with a DFlash2 draft, which records a sparse `q`. |
 | `--eagle3-layers-to-capture` | Target layers whose hidden states feed an `EAGLE3` or `EAGLE4` draft. A target whose forward returns no layer taps (for example Qwen3, Qwen3-MoE or DeepSeek V4.1) refuses these drafts and `DFLASH` at startup. |
@@ -769,6 +853,17 @@ parser option keeps its existing behavior.
 
 Prefer `--speculative-config` for recipe-style launches because it keeps method,
 draft model, and token count together.
+
+### Draft graph overlap
+
+Where the configuration supports it (an MTP greedy chain of at least two steps
+on NVIDIA decode graphs with DP1/PP1 and a draft model that declares support;
+today the Qwen4-Exp MTP head), the decode graph releases the execution stream
+after its first draft step, so the verified-state commit, output copies and the
+next round's metadata refresh run beside the rest of the draft chain. Rank 0
+logs whether it is on. `TOKENSPEED_DRAFT_GRAPH_OVERLAP=0` turns it off; `=1`
+requires it and fails at startup when the configuration does not support it.
+See [the design note](../design/unified_path.md#whole-graph-draft-overlap).
 
 ### Synthetic acceptance length
 
@@ -1253,6 +1348,29 @@ server fails the request at its waiting timeout; pages it had already
 allocated go back only when the prefill ranks acknowledge the cancellation,
 which a dead prefill process never does, as under `early`.
 
+### Failed Decode receive retirement
+
+After a receive fails or is cancelled, its destination KV pages stay pinned
+until every writer acknowledges cancellation or the transport establishes a
+remote-write fence. A request error alone does not permit reuse. RDMA can
+revoke a registration; TCP cannot currently provide that guarantee when a
+Prefill process dies before acknowledging.
+
+Decode servers may set `--disaggregation-retirement-timeout SECONDS` to fail
+the engine if a cancelled receive remains unfenced for that long. The deadline
+starts at cancellation/failure, not at request arrival. It never releases
+unfenced pages, and every member of the attention replica agrees to fail.
+The existing launcher cleans up the engine's ranks; an external supervisor
+must restart that complete engine. Other requests on that engine can fail
+as well, so configure routing/retry and restart budgets together. If relying
+on RDMA revocation first, allow more time than
+`TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` plus transport cleanup.
+
+Omitting this option preserves the existing wait-for-fence behavior. It does
+not change fused or Prefill serving, normal request timeouts or successful
+cancellation. A `ts_decode_retirement_timeout` error identifies this recovery
+cause; it is not a successful cancellation acknowledgement.
+
 ## Observability
 
 | Parameter | Purpose |
@@ -1628,15 +1746,29 @@ The ZMQ publisher sends three frames: topic bytes, an 8-byte big-endian sequence
 number, and a msgpack payload. The payload is an array-like `KVEventBatch`:
 
 ```python
-[timestamp, [["BlockStored", [block_hash], parent_hash, token_ids, block_size, None, medium]], attn_dp_rank]
-[timestamp, [["BlockRemoved", [block_hash], medium]], attn_dp_rank]
+[timestamp, [["BlockStored", [block_hash, ...], parent_hash, token_ids, block_size, None, medium]], attn_dp_rank]
+[timestamp, [["BlockRemoved", [block_hash, ...], medium]], attn_dp_rank]
 ```
 
 This is vLLM's layout: the `None` is `lora_id`, and `medium` is `None` for
-the GPU cache or `"CPU_PINNED"` for the Host cache.
+the GPU cache, `"CPU_PINNED"` for the Host cache, or `"DISK"` for the Disk
+tier. Each `BlockStored` or `BlockRemoved` event may carry multiple block
+hashes (for `BlockStored`, `block_hashes` forms a linear `parent -> child`
+chain whose first block's parent is `parent_hash`, and `token_ids` is the
+concatenated token list across those blocks).
 
 With attention data parallelism, each attention DP rank publishes on an offset
 port from the configured endpoint.
+
+By default, the publisher coalesces single-round `BlockStored` linear
+`parent -> child` chains and contiguous same-medium `BlockRemoved` runs into
+multi-block wire events without adding cross-round batching delay, preserving
+phase boundaries and cross-medium parent-first / leaf-first ordering.
+`TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS` sets the maximum blocks per merged
+wire event (default `128`, valid range `0..=1024`). Subscribers that assume
+one block per event can roll back to byte-identical single-block payloads by
+setting `TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS=1` (or `0`). Malformed or
+out-of-range values fail startup.
 
 ### PD KV transfer metrics
 

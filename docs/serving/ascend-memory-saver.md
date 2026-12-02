@@ -53,13 +53,18 @@ PYVERSIONS
 ```
 
 Build the runtime, kernels and native host from the same TokenSpeed checkout. The
-matching SMG gateway supplies HTTP control. The kernel setup installs
-Triton-Ascend 3.2.1 and Transformers 5.12.0.
+matching SMG gateway supplies HTTP control. The commands below target the
+older stack described above, separately from the prepared model-CI environment.
 
 ```bash
 export TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.0.0
 source "$TOKENSPEED_CANN_ROOT/set_env.sh"
-TOKENSPEED_TVM_FFI_VERSION=0.1.13.post3 bash test/ci_system/install_triton_ascend.sh
+python -m pip install --timeout 600 \
+  'apache-tvm-ffi==0.1.13.post3' 'transformers==5.12.0' 'triton-ascend==3.2.1' \
+  --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+python -m pip install --no-deps -e ./tokenspeed-kernel-npu
+PYTHONPATH="$PWD/python:$PWD/tokenspeed-kernel/python:$PWD/tokenspeed-kernel-npu/python${PYTHONPATH:+:$PYTHONPATH}" \
+  python test/ci_system/verify_triton_ascend.py
 
 TOKENSPEED_KERNEL_BACKEND=npu python -m pip install \
   -e ./tokenspeed-kernel/python ./tokenspeed-engine -e ./python
@@ -153,8 +158,7 @@ checkpoint and a model loading contract that can verify complete replacement.
 For Qwen3, the disk loader ignores stored rotary frequencies and a head on a
 rank that does not own it. Every required local tensor must still arrive once.
 File selection and loading follow the existing checkpoint loader; Memory Saver
-does not introduce another format allowlist. The existing InstantTensor reader
-requires CUDA/NCCL and is unavailable on NPU. Do not modify files during reload.
+does not introduce another format allowlist. Do not modify files during reload.
 
 With `cpu_backup`, omit the update when keeping the original weights, or supply
 a partial disk checkpoint or SDK update to replace selected weights. All target weight

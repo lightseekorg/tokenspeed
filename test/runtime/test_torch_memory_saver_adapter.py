@@ -584,11 +584,17 @@ def _check_managed_metadata_on_cuda():
                 assert tensor.data_ptr() == pointer
                 torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
 
-    from tokenspeed_kernel.ops.attention.kda import kda_paged_prefill
+    from tokenspeed_kernel.ops.attention.kda import (
+        build_kda_prefill_plan,
+        kda_paged_prefill,
+        refresh_kda_prefill_plan,
+    )
     from tokenspeed_kernel.ops.attention.kda.cute_dsl import cutedsl_kda_supported
 
     if cutedsl_kda_supported():
-        # Exercise lazy compilation and both workspace routes, including growth.
+        # Exercise lazy compilation, both CuTe routes and handoffs, including
+        # growth, with two layers sharing a retained plan as captured
+        # prefill graphs hold it.
         for tokens, heads, sequences in (
             (32, 12, 1),
             (257, 96, 1),
@@ -612,27 +618,34 @@ def _check_managed_metadata_on_cuda():
                 bias = torch.zeros(heads, 128, device="cuda")
                 state = torch.zeros(sequences, heads, 128, 128, device="cuda")
                 bounds = host_bounds.to("cuda")
+            with saver.named_region("attention_state"):
+                plan = build_kda_prefill_plan(bounds, heads=heads, layers=2)
 
-            def scan():
-                return kda_paged_prefill(
-                    *packed.unbind(2),
-                    gate,
-                    beta,
-                    decay,
-                    bias,
-                    initial_state=state,
-                    cu_seqlens=bounds,
-                    cu_seqlens_cpu=host_bounds,
-                    capacity=None,
-                    lower_bound=-5.0,
-                    solution="cutedsl_kda",
-                    recurrent_layout="v_major",
-                )
+            def forward():
+                refresh_kda_prefill_plan(bounds, plan)
+                results = [
+                    kda_paged_prefill(
+                        *packed.unbind(2),
+                        gate,
+                        beta,
+                        decay,
+                        bias,
+                        initial_state=state,
+                        cu_seqlens=bounds,
+                        cu_seqlens_cpu=host_bounds,
+                        capacity=None,
+                        plan=plan,
+                        plan_layer=layer,
+                        lower_bound=-5.0,
+                        solution="cutedsl_kda",
+                        recurrent_layout="v_major",
+                    )
+                    for layer in range(2)
+                ]
+                return [(r.out.cpu(), r.final_state.cpu()) for r in results]
 
-            result = scan()
-            expected_out, expected_state = result.out.cpu(), result.final_state.cpu()
-            del result
-            pointer = packed.data_ptr()
+            expected = forward()
+            pointers = [packed.data_ptr(), plan.flags.data_ptr()]
             for _ in range(2):
                 torch.cuda.synchronize()
                 saver.pause(tag="weights")
@@ -645,15 +658,10 @@ def _check_managed_metadata_on_cuda():
                 )
                 assert ordinary_bytes == 0, ordinary_bytes
                 saver.resume(tag="weights")
-                assert packed.data_ptr() == pointer
-                result = scan()
-                torch.testing.assert_close(
-                    result.out.cpu(), expected_out, rtol=0, atol=0
-                )
-                torch.testing.assert_close(
-                    result.final_state.cpu(), expected_state, rtol=0, atol=0
-                )
-                del result
+                assert [packed.data_ptr(), plan.flags.data_ptr()] == pointers
+                for (out, final), (ref_out, ref_final) in zip(forward(), expected):
+                    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+                    torch.testing.assert_close(final, ref_final, rtol=0, atol=0)
 
 
 def _run_with_cuda_memory_saver(check, *, timeout=90):
@@ -679,6 +687,149 @@ def _run_with_cuda_memory_saver(check, *, timeout=90):
 )
 def test_managed_metadata_survives_sleep_and_growth_with_zero_ordinary_bytes():
     _run_with_cuda_memory_saver(_check_managed_metadata_on_cuda)
+
+
+def _check_prefill_count_weights_on_cuda():
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.flashinfer_full import (
+        FlashInferFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
+    from tokenspeed.runtime.sampling.backends.triton_full import (
+        TritonFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    config = SamplingBackendConfig(
+        max_bs=2,
+        max_req_pool_size=3,
+        vocab_size=512,
+        device="cuda",
+        synthetic_acceptance_length=None,
+        enable_speculative_sampling=False,
+        sampling_stream="per-request",
+        logprob_order="torch",
+    )
+    params = [SamplingParams(seed=3), SamplingParams(seed=4)]
+    for backend_type in (
+        FlashInferFullSamplingBackend,
+        TritonFullSamplingBackend,
+        SonicSamplingBackend,
+    ):
+        with saver.named_region("runtime_states"):
+            backend = backend_type(config)
+        weights = backend._sample_count_weights
+        address = weights.data_ptr()
+        for lengths in ([4, 8], [8, 4]):
+            backend.set_prefill_chunks([0, 0], lengths, [8, 8])
+            backend.prepare_step([10, 11], [1, 3], params)
+            torch.cuda.synchronize()
+            saver.pause(tag="weights")
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0
+            saver.resume(tag="weights")
+            assert weights.data_ptr() == address
+            assert weights.tolist() == [int(n == 8) for n in lengths]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_prefill_count_weights_survive_release_and_resume():
+    _run_with_cuda_memory_saver(_check_prefill_count_weights_on_cuda)
+
+
+@torch.inference_mode()
+def _check_gdn_prefill_state_pages_on_cuda():
+    from tokenspeed_kernel.ops.attention.gdn import gdn_chunk_prefill
+    from tokenspeed_kernel.ops.attention.gdn.triton import prepare_prefill_state_inputs
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    heads, dim, tokens = 2, 128, 192
+    with saver.region(tag="kv_cache"):
+        conv = torch.zeros(4, 3 * heads * dim, 3, device="cuda", dtype=torch.bfloat16)
+        states = torch.zeros(4, heads, dim, dim, device="cuda", dtype=torch.bfloat16)
+    with saver.named_region("executor_inputs"):
+        q = torch.full(
+            (1, tokens, heads, dim), 0.125, device="cuda", dtype=torch.bfloat16
+        )
+        gate = torch.full((1, tokens, heads), -0.1, device="cuda")
+        beta = torch.full_like(gate, 0.5)
+
+    stream = torch.cuda.Stream()
+    for live_rows, rows in ((1, 1), (3, 3), (1, 3)):
+        with saver.named_region("attention_state"):
+            source = torch.full((rows,), -1, dtype=torch.int32, device="cuda")
+            source[:live_rows].zero_()
+            destination = torch.arange(1, rows + 1, dtype=torch.int32, device="cuda")
+            destination[live_rows:].fill_(-1)
+            offsets = torch.arange(rows + 1, dtype=torch.int32, device="cuda")
+            offsets.clamp_max_(live_rows).mul_(tokens // live_rows)
+
+        def scan():
+            pages, _ = prepare_prefill_state_inputs(
+                conv, states, source, destination, dtype=None
+            )
+            return gdn_chunk_prefill(
+                q,
+                q,
+                q,
+                gate,
+                beta,
+                scale=dim**-0.5,
+                initial_state=pages,
+                cu_seqlens=offsets,
+                qk_l2norm=True,
+                output_final_state=True,
+                output_h=False,
+                state_checkpoints=None,
+            ).out
+
+        expected_out, expected_states = scan().cpu(), states.cpu()
+        graph = torch.cuda.CUDAGraph()
+        with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
+            output = scan()
+        tensors = (source, destination, offsets)
+        references = [(tensor.data_ptr(), tensor.cpu()) for tensor in tensors]
+        for _ in range(2):
+            torch.cuda.synchronize()
+            saver.pause(tag="cuda_graph")
+            saver.pause(tag="weights")
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0
+            saver.resume(tag="weights")
+            saver.resume(tag="cuda_graph")
+            for tensor, (address, reference) in zip(tensors, references, strict=True):
+                assert tensor.data_ptr() == address
+                torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+            graph.replay()
+            torch.testing.assert_close(output.cpu(), expected_out, rtol=0, atol=0)
+            torch.testing.assert_close(states.cpu(), expected_states, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_gdn_prefill_state_pages_survive_sleep_with_zero_ordinary_bytes():
+    from tokenspeed_kernel.ops.attention.gdn import (
+        gdn_chunk_prefill_supports_state_pages,
+    )
+
+    if not gdn_chunk_prefill_supports_state_pages(
+        torch.bfloat16,
+        state_dtype=torch.bfloat16,
+        head_dim=128,
+        value_head_dim=128,
+        num_q_heads=2,
+        num_v_heads=2,
+        qk_l2norm=True,
+        state_checkpoints=False,
+    ):
+        pytest.skip("requires a GDN prefill scan with indexed state")
+    _run_with_cuda_memory_saver(_check_gdn_prefill_state_pages_on_cuda)
 
 
 @torch.inference_mode()
@@ -1196,6 +1347,88 @@ def _check_checkpoint_metadata_on_cuda():
                         torch.testing.assert_close(
                             actual_blocks.cpu(), expected_blocks, rtol=0, atol=0
                         )
+
+
+def _check_zeroed_kernel_state_on_cuda():
+    """Eager split-K state and a capture arena survive repeated sleep/wake."""
+    from functools import partial
+
+    import tokenspeed_kernel.workspace as workspace
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    # What ModelExecutor registers before warmup and capture.
+    workspace.set_zeroed_state_region(partial(saver.named_region, "workspace"))
+    with saver.named_region("executor_inputs"):
+        out = torch.zeros(64, dtype=torch.int32, device="cuda")
+
+    def launch() -> torch.Tensor:
+        # A split-K launch: count an arrival, then leave the state zeroed.
+        state = workspace.zeroed_state(64, dtype=torch.int32, device=out.device)
+        state.add_(1)
+        out.add_(state)
+        state.sub_(1)
+        return state
+
+    eager_state = launch()
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        with workspace.capture_session(graph), saver.cuda_graph(
+            graph, pool=None, stream=stream, tag="cuda_graph"
+        ):
+            captured_state = launch()
+    torch.cuda.current_stream().wait_stream(stream)
+    retained = [(t, t.data_ptr()) for t in (eager_state, captured_state)]
+    for cycle in range(3):
+        torch.cuda.synchronize()
+        saver.pause(tag="weights")
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        ordinary_bytes = sum(
+            segment["total_size"]
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == torch.cuda.current_device()
+            and tuple(segment["segment_pool_id"]) == (0, 0)
+        )
+        assert ordinary_bytes == 0, ordinary_bytes
+        saver.resume(tag="weights")
+        for tensor, pointer in retained:
+            assert tensor.data_ptr() == pointer
+            assert not tensor.any()
+        out.zero_()
+        launch()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.all(out == 2)
+        # A split-K shape first seen after a release allocates its state
+        # lazily; it joins the region and survives the next cycle.
+        lazy_state = workspace.zeroed_state(
+            128 + cycle, dtype=torch.int32, device=out.device
+        )
+        assert not lazy_state.any()
+        retained.append((lazy_state, lazy_state.data_ptr()))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_zeroed_kernel_state_survives_sleep_with_zero_ordinary_bytes():
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_torch_memory_saver_adapter import "
+                "_check_zeroed_kernel_state_on_cuda; "
+                "_check_zeroed_kernel_state_on_cuda()",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=90,
+        )
 
 
 @pytest.mark.skipif(

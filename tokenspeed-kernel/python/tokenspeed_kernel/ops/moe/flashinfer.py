@@ -2671,7 +2671,7 @@ if platform.is_nvidia:
         capability=CapabilityRequirement(
             vendors=frozenset({"nvidia"}),
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
         ),
         signatures=format_signatures("x", "dense", {torch.bfloat16}),
         traits={
@@ -2686,6 +2686,7 @@ if platform.is_nvidia:
             # FlashInfer's SiTU cubins are MxFP4 x MxFP8 (w4a8) only.
             "internal_activation_dtype": frozenset({"fp8"}),
             "supports_bias": frozenset({False}),
+            "supports_out": frozenset({True}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -2700,6 +2701,7 @@ if platform.is_nvidia:
         max_num_tokens_per_gpu: int | None = None,
         do_finalize: bool = True,
         enable_pdl: bool = False,
+        out: torch.Tensor | None = None,
     ):
         has_topk_weights = topk_weights is not None
         has_topk_ids = topk_ids is not None
@@ -2760,13 +2762,12 @@ if platform.is_nvidia:
         # Deferred finalize returns the raw triple and needs no destination.
         output = None
         if do_finalize:
-            out_buf = getattr(w, "_situ_output_buffer", None)
             if (
-                out_buf is not None
-                and out_buf.shape == (x.shape[0], hidden_padded)
-                and out_buf.is_contiguous()
+                out is not None
+                and out.shape == (x.shape[0], hidden_padded)
+                and out.is_contiguous()
             ):
-                output = out_buf
+                output = out
             else:
                 output = torch.empty(
                     x.shape[0], hidden_padded, dtype=torch.bfloat16, device=x.device
@@ -4133,6 +4134,7 @@ if platform.is_nvidia:
             # NVFP4 SiTU runs w4a4, accepting BF16 or an already-quantized pair.
             "internal_activation_dtype": frozenset({"input"}),
             "supports_bias": frozenset({False}),
+            "supports_out": frozenset({True}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -4147,6 +4149,7 @@ if platform.is_nvidia:
         max_num_tokens_per_gpu: int | None = None,
         do_finalize: bool = True,
         enable_pdl: bool = False,
+        out: torch.Tensor | None = None,
     ):
         if topk_weights is None or topk_ids is None:
             raise ValueError("precomputed_topk plan requires topk_weights and topk_ids")
@@ -4180,7 +4183,7 @@ if platform.is_nvidia:
         # deferred mode returns the permuted triple (gemm2 rows, the caller's
         # bf16 expert weights echoed back, expanded_idx) instead of finalized
         # rows, so no destination exists to write into.
-        out_buf = getattr(w, "_situ_output_buffer", None) if do_finalize else None
+        out_buf = out if do_finalize else None
         if not (
             out_buf is not None
             and out_buf.shape == output_shape

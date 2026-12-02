@@ -58,7 +58,7 @@ use ts_control::{
     ingress::Admission,
     output::{ForwardResult, HistorySeeds, LogprobPlan, NgramWindows},
 };
-use ts_pd::LandedRequest;
+use ts_pd::LandedItems;
 use ts_scheduler::{profile, CacheEvent, CacheEventKind, ExecutionPlan};
 use ts_wire::{control::ProfileReq, ControlRequest, Wire};
 
@@ -83,9 +83,13 @@ struct Execution {
 }
 
 /// EPD: one landed item as the data plane's `epd_publish` takes it: the
-/// item's index, its slot or None, the first row received, how many, the
-/// image's rows, and whether they are this rank's shard.
-type PyLandedItem = (usize, Option<usize>, i64, i64, i64, bool);
+/// item's index, its slot or None, the first row received, how many, and the
+/// image's rows.
+type PyLandedItem = (usize, Option<usize>, i64, i64, i64);
+
+/// EPD: an admitted request's items whose rows to rebuild, as the data
+/// plane's `epd_rebuild` takes it: the request and its items' indices.
+type PyRebuild = (String, Vec<usize>);
 
 /// An operation for the forward thread.
 enum Op {
@@ -151,8 +155,10 @@ enum Op {
     SnapshotExpertLoad {
         reply: mpsc::SyncSender<Result<ExpertLoad, String>>,
     },
-    /// EPD: landed embeddings to publish onto their items.
-    EpdPublish(Vec<LandedRequest>),
+    /// EPD: landed rows to copy out of their slots onto their items.
+    EpdPublish(Vec<LandedItems>),
+    /// EPD: an admitted request's shard rows to rebuild from the replica.
+    EpdRebuild(Vec<PyRebuild>),
     ApplyExpertPlacement {
         layer_ids: Vec<usize>,
         rows: Vec<Vec<i32>>,
@@ -184,6 +190,7 @@ impl Op {
             Op::FinishMemoryResume { .. } => "Op::FinishMemoryResume",
             Op::SnapshotExpertLoad { .. } => "Op::SnapshotExpertLoad",
             Op::EpdPublish(_) => "Op::EpdPublish",
+            Op::EpdRebuild(_) => "Op::EpdRebuild",
             Op::ApplyExpertPlacement { .. } => "Op::ApplyExpertPlacement",
         }
     }
@@ -635,8 +642,24 @@ impl DataPlane for PythonDataPlane {
         self.queue(Op::AttachGrammars(grammars.to_vec()))
     }
 
-    fn epd_publish(&mut self, landed: &[LandedRequest]) -> Result<(), DataPlaneError> {
+    fn epd_reserve(&mut self, admission: u64, rows: &[i64]) -> Result<bool, DataPlaneError> {
+        self.query(|plane| {
+            plane
+                .call_method1("epd_reserve", (admission, rows.to_vec()))?
+                .extract()
+        })
+    }
+
+    fn epd_rollback(&mut self, admission: u64) -> Result<(), DataPlaneError> {
+        self.query(|plane| plane.call_method1("epd_rollback", (admission,)).map(|_| ()))
+    }
+
+    fn epd_publish(&mut self, landed: &[LandedItems]) -> Result<(), DataPlaneError> {
         self.queue(Op::EpdPublish(landed.to_vec()))
+    }
+
+    fn epd_rebuild(&mut self, requests: &[(String, Vec<usize>)]) -> Result<(), DataPlaneError> {
+        self.queue(Op::EpdRebuild(requests.to_vec()))
     }
 
     /// A completion query: the copies' events, read on this thread.
@@ -778,6 +801,7 @@ fn forward_loop(
                 | Op::Release(..)
                 | Op::Land { .. }
                 | Op::EpdPublish(_)
+                | Op::EpdRebuild(_)
                 | Op::AttachGrammars(_) => {}
             }
             continue;
@@ -1036,7 +1060,6 @@ fn run(
                                 item.row_start,
                                 item.row_count,
                                 item.rows,
-                                item.sharded,
                             )
                         })
                         .collect();
@@ -1045,6 +1068,11 @@ fn run(
                 .collect();
             plane
                 .call_method1("epd_publish", (landed,))
+                .map_err(python)?;
+        }
+        Op::EpdRebuild(requests) => {
+            plane
+                .call_method1("epd_rebuild", (requests,))
                 .map_err(python)?;
         }
         Op::SnapshotExpertLoad { reply } => {
@@ -1104,6 +1132,7 @@ type Completed = (
         Option<Py<PyAny>>,
         Option<TopLogprobBuffers>,
         Option<TopLogprobBuffers>,
+        Option<TopLogprobBuffers>,
     )>,
     Option<Py<PyAny>>,
     Option<Vec<i32>>,
@@ -1123,7 +1152,7 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         output_token_cumulative_probs,
         request_ends,
     ): Completed = plane.call_method1("complete", (launched,))?.extract()?;
-    let (input_token_logprobs, input_top_logprobs, output_top_logprobs) =
+    let (input_token_logprobs, input_top_logprobs, output_top_logprobs, full_vocab_topk) =
         logprobs.unwrap_or_default();
     let py = plane.py();
     let floats = |value: Py<PyAny>| result_buffers::float_vector(value.bind(py));
@@ -1143,6 +1172,9 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         input_token_logprobs: input_token_logprobs.map(floats).transpose()?,
         input_top_logprobs: input_top_logprobs.map(top).transpose()?,
         output_top_logprobs: output_top_logprobs.map(top).transpose()?,
+        full_vocab_topk: full_vocab_topk
+            .map(|(values, rows)| result_buffers::full_vocab_topk(values.bind(py), rows.bind(py)))
+            .transpose()?,
     })
 }
 

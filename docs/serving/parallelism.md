@@ -1015,14 +1015,13 @@ pipeline, context or attention data parallelism, an MoE TP x EP size other
 than the attention TP size, `--mm-encoder-tp-mode data`, PD disaggregation,
 fused all-reduce, or an `--all2all-backend` transport.
 
-## Headless plugin registration
+## Plugin registration at startup
 
-A compatible headless launcher can register a plugin's typed server arguments and numerical profiles
-before parsing, start the engine ranks, and finish the supervisor's plugin
-registration while the ranks initialize. The full registration must finish
-before the supervisor reports readiness. Every enabled runtime plugin must provide a
-`register_extra_server_args()` hook that registers its complete argument policy
-without execution dependencies. Otherwise all plugins use eager loading.
+All launchers use the same plugin discovery and registration lifecycle before
+argument parsing. Plugins publish schemas, model profiles, reporter callbacks and
+execution references once. Ranks resolve model and kernel implementations during
+initialization; the launcher can prepare metrics without importing model code.
+See [plugin registration](../design/plugin-registration.md).
 
 ## Runtime notes
 
@@ -1072,8 +1071,13 @@ mailbox's parities.
 Past 1024 rows, a Kimi-K3 attention layer's BF16 o-projection writes its
 partial straight into the multimem staging buffer of the MoE tail's
 up-projection (`K3AttnComm.prepare_staged_projection`). The sum then runs as
-the same in-switch all-reduce instead of NCCL. The reduced rows are copied
-out, because AttnRes keeps them after the MoE tail restages the buffer. Under
+the same in-switch all-reduce instead of NCCL. The MoE's shared experts then
+write their partial straight into the same buffer
+(`K3MoeTailComm.acquire_shared_output`), where the tail reduces it. On a layer
+with an AttnRes prefix the attention's reduced rows are a delta, which AttnRes
+adds into the residual in place before the MoE starts. Only a block-write
+layer copies them out, because its residual is the sum itself and outlives
+the shared partial. Under
 `--batch-invariant-collectives` or `--force-deterministic-rsag` the attention
 keeps its ordinary all-reduce.
 

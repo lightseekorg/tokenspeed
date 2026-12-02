@@ -95,6 +95,19 @@ void SchedulerConfig::Validate() const {
         throw std::invalid_argument("Scheduler: gds requires a cacheable State group");
     }
     ValidateCapacityInputs();
+    if (prefill_scheduling_policy) {
+        if (enable_short_prefill_first) {
+            throw std::invalid_argument(
+                "Scheduler: prefill_scheduling_policy conflicts with enable_short_prefill_first");
+        }
+        switch (*prefill_scheduling_policy) {
+            case PrefillSchedulingPolicyKind::kFifo:
+            case PrefillSchedulingPolicyKind::kShortPrefillFirst:
+                break;
+            default:
+                throw std::invalid_argument("Scheduler: prefill_scheduling_policy must be fifo or short-prefill-first");
+        }
+    }
     if (max_kv_page_num < 0) {
         throw std::invalid_argument("Scheduler: max_kv_page_num must be >= 0");
     }
@@ -165,6 +178,12 @@ void SchedulerConfig::Validate() const {
         throw std::invalid_argument(
             "Scheduler: prefill_chunk_yield_max_rounds must be positive when prefill_chunk_yield_tokens is positive");
     }
+    if (max_remote_admissions_per_round <= 0) {
+        throw std::invalid_argument("Scheduler: max_remote_admissions_per_round must be positive");
+    }
+    if (max_remote_admissions_per_round > 1 && role != Role::kD) {
+        throw std::invalid_argument("Scheduler: max_remote_admissions_per_round > 1 applies to the D role only");
+    }
     if (!enable_l3_storage && storage_config) {
         throw std::invalid_argument("StorageConfig requires L3 storage to be enabled");
     }
@@ -187,15 +206,13 @@ void SchedulerConfig::Validate() const {
         }
         if (std::ranges::any_of(cache_groups, [](const CacheGroupConfig& group) { return group.shard_count != 1; })) {
             const bool supported =
-                peer_config->versioned_shards && role == Role::kP &&
-                peer_config->landing_tier == PeerLandingTier::kDevice &&
-                std::ranges::all_of(cache_groups, [](const CacheGroupConfig& group) {
-                    return (group.attn_kind == AttnKind::kFull && group.shard_count == 8) ||
+                peer_config->versioned_shards && std::ranges::all_of(cache_groups, [](const CacheGroupConfig& group) {
+                    return (group.attn_kind == AttnKind::kFull && group.shard_count >= 1) ||
                            ((group.attn_kind == AttnKind::kState || group.attn_kind == AttnKind::kSlidingWindow) &&
                             group.shard_count == 1);
                 });
             if (!supported)
-                throw std::invalid_argument("Scheduler: sharded peer sharing requires the v1 TP8/KVP8 P Device reader");
+                throw std::invalid_argument("Scheduler: unsupported cache group layout for registered peer sharing");
         }
         // A replayable group is never cached, so no holder exports the
         // suffix a landed prefix would have to replay.

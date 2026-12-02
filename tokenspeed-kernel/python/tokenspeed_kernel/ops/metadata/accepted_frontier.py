@@ -22,8 +22,8 @@
 
 A step accepts ``input_lengths[i]`` tokens of an extend request and
 ``accept_lengths[i]`` of a decode request. That many tokens join the
-request's valid cache. On CUDA (and ROCm) devices one Triton launch does it;
-other devices run the same arithmetic as tensor ops. Models that keep an
+request's valid cache. CUDA, ROCm and Ascend run one Triton kernel.
+Other devices run the same arithmetic as tensor ops. Models that keep an
 n-gram history commit it with the cache length in ``ngram.commit_ngram_inputs``.
 """
 
@@ -131,7 +131,7 @@ def advance_accepted_frontier(
         raise ValueError("advance_accepted_frontier needs colocated tensors")
     if batch_size == 0:
         return
-    if not req_pool_indices.is_cuda:
+    if req_pool_indices.device.type not in ("cuda", "npu"):
         _advance_accepted_frontier_torch(
             req_pool_indices,
             input_lengths,

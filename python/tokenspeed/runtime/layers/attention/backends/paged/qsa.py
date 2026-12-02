@@ -33,7 +33,6 @@ from tokenspeed_kernel.ops.attention.qsa import (
     qsa_sparse_attention,
 )
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     current_valid_rows,
     slice_to_real_tokens,
@@ -43,6 +42,7 @@ from tokenspeed.runtime.layers.attention.backends.paged.base import (
 )
 from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
 from tokenspeed.runtime.layers.attention.qsa.bf16_scratch import (
     QSABf16PrefillScratch,
     QSABf16ScratchPlan,
@@ -55,7 +55,6 @@ from tokenspeed.runtime.layers.attention.qsa.metadata import (
     QSASelection,
     decode_query_lengths,
 )
-from tokenspeed.runtime.layers.attention.registry import register_backend
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -73,6 +72,10 @@ class QSAAttnBackend(MHAAttnBackend):
     MHA supplies the unified metadata path. The indexer owns cross-group
     indexing; the root backend's side state owns verify commits outside this leaf.
     """
+
+    # Its sparse decode does not take the call sites that read
+    # --enable-draft-forward-batch-invariant; only the dense fallback does.
+    supports_draft_forward_batch_invariance: bool = False
 
     @classmethod
     def resolve_kernel_page_size(
@@ -99,6 +102,15 @@ class QSAAttnBackend(MHAAttnBackend):
         self._bf16_scratch: QSABf16PrefillScratch | None = None
         # Host lengths of the current forward while the scratch is in use.
         self._extend_lengths: QSAExtendLengths | None = None
+
+    def validate_cache_pool(self, cache_pool: CachePool) -> None:
+        super().validate_cache_pool(cache_pool)
+        # Selected slots feed int32 TMA coordinates for full-KV reads.
+        cache_pool.validate_int32_read_slots(
+            FULL_ATTENTION,
+            self.kernel_page_size,
+            consumer="QSA sparse",
+        )
 
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         super()._publish_cache_pool(cache_pool)
@@ -369,6 +381,3 @@ class QSAAttnBackend(MHAAttnBackend):
                 q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
             )
         return self._sparse_attention(q, layer, token_to_kv_pool, topk_indices, ctx)
-
-
-register_backend("qsa", {AttentionArch.MHA}, QSAAttnBackend)

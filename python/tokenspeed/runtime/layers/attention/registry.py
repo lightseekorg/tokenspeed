@@ -22,10 +22,10 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING
 
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.dots3_note_config import Dots3NoteConfig
@@ -85,6 +85,12 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.visualization import (
     format_cache_layout,
+)
+from tokenspeed.runtime.layers.attention.registration import (
+    _BACKEND_REGISTRY,
+    _LINEAR_ATTN_BACKENDS,
+    HYBRID_LINEAR_ATTN_BACKEND,
+    validate_attention_backend_name,
 )
 from tokenspeed.runtime.layers.attention.utils import (
     check_probe_cache_fits,
@@ -264,36 +270,25 @@ def _cache_storage_report(
 
 # ---------- backend registry ----------
 
-# Maps backend_name -> (supported archs, backend class)
-_BACKEND_REGISTRY: dict[str, tuple[set[AttentionArch], type[AttentionBackend]]] = {}
-
 
 def register_backend(
-    name: str,
-    archs: set[AttentionArch],
-    cls: type[AttentionBackend],
+    name: str, archs: set[AttentionArch], cls: type[AttentionBackend]
 ) -> None:
-    _BACKEND_REGISTRY[name] = (archs, cls)
+    """Register an execution backend; plugins use the transactional public API."""
+    _BACKEND_REGISTRY[name] = (set(archs), cls)
 
 
-# The composite name the hybrid linear-attention wrapper runs under; it
-# selects the wrapper, never a registered leaf.
-HYBRID_LINEAR_ATTN_BACKEND = "hybrid_linear_attn"
-
-
-def validate_attention_backend_name(name: str | None, *, flag: str) -> None:
-    """Reject a launch backend name no in-tree or plugin backend registered.
-
-    Runs after plugin discovery, so plugin backends are accepted exactly like
-    in-tree ones.
-    """
-    if name is None or name == HYBRID_LINEAR_ATTN_BACKEND:
-        return
-    if name not in _BACKEND_REGISTRY:
-        raise ValueError(
-            f"Unknown {flag} {name!r}; available: "
-            f"{sorted([*_BACKEND_REGISTRY, HYBRID_LINEAR_ATTN_BACKEND])}"
-        )
+def _resolve_backend(name: str):
+    entry = _BACKEND_REGISTRY.get(name)
+    if entry is not None and isinstance(entry[1], ImportRef):
+        archs, reference = entry
+        cls = reference.resolve()
+        if not isinstance(cls, type):
+            raise TypeError(
+                f"Attention backend {name!r} implementation {reference} is not a class"
+            )
+        entry = _BACKEND_REGISTRY[name] = (archs, cls)
+    return entry
 
 
 _HYBRID_GDN_ARCHITECTURES = {
@@ -413,7 +408,7 @@ def _resolve_attn_side(
             is_qwen4_exp=False,
             is_qsa=False,
             is_inkling=False,
-            is_dspark=False,
+            is_dspark=any(a in _DSPARK_DRAFT_ARCHITECTURES for a in architectures),
             model_profile=model_config.model_profile,
         )
     text_config = getattr(hf_config, "text_config", hf_config)
@@ -439,6 +434,11 @@ def _resolve_attn_side(
         is_dspark=is_dspark,
         model_profile=None,
     )
+
+
+def resolve_model_linear_attention(model_config: ModelConfig) -> str | None:
+    """Resolve the linear-attention backend name from a profile or architecture."""
+    return _resolve_attn_side(model_config, requested_backend=None).linear_attention
 
 
 def _check_pd_support(
@@ -613,13 +613,13 @@ def _get_backend_cls(
         if spec.paged_backend_cls is not None:
             return spec.paged_backend_cls
     if name is None:
-        entry = _BACKEND_REGISTRY.get(_get_default_backend_name(arch))
+        entry = _resolve_backend(_get_default_backend_name(arch))
         if entry is not None and arch in entry[0]:
             return entry[1]
         raise ValueError(
             f"No backend supports arch {arch}. Available: {list(_BACKEND_REGISTRY)}"
         )
-    entry = _BACKEND_REGISTRY.get(name)
+    entry = _resolve_backend(name)
     if entry is None:
         raise ValueError(
             f"Unknown attention backend: {name!r}. Available: {list(_BACKEND_REGISTRY)}"
@@ -952,13 +952,6 @@ def _mamba2_linear_attn_backend(
 # Linear-attention backends by name: ``factory(server_args, config)`` builds
 # the backend a hybrid model's linear layers run on. Plugins add entries via
 # ``tokenspeed.runtime.plugins.registry.register_linear_attention_backend``.
-_LINEAR_ATTN_BACKENDS: dict[
-    str, Callable[[ServerArgs, AttnConfig], AttentionBackend]
-] = {
-    "kda": _kda_linear_attn_backend,
-    "gdn": _gdn_linear_attn_backend,
-    "mamba2": _mamba2_linear_attn_backend,
-}
 
 
 def _create_hybrid_linear_attn_backend(

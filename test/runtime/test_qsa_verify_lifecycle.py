@@ -187,22 +187,22 @@ def _runner(
     return wrapper, events, commits
 
 
-def _run(wrapper, mode):
+def _run(wrapper, mode, *, bs=2):
     ctx = SimpleNamespace(
         attn_backend=wrapper.attn_backend,
-        bs=2,
-        num_extends=1 if mode.is_mixed() else (2 if mode.is_extend() else 0),
+        bs=bs,
+        num_extends=1 if mode.is_mixed() else (bs if mode.is_extend() else 0),
         forward_mode=mode,
         global_num_tokens=None,
         all_decode_or_idle=mode.is_decode(),
         capture_hidden_mode=None,
-        input_num_tokens=8,
+        input_num_tokens=bs * wrapper.max_tokens_per_req,
         output_layout=None,
         query_shard=None,
     )
     empty = torch.empty(0, dtype=torch.int32)
     result = wrapper(
-        2,
+        bs,
         ctx,
         None,
         extend_with_prefix=False,
@@ -217,8 +217,47 @@ def _run(wrapper, mode):
         block_tables_cpu={},
         settle=lambda: None,
     )
-    assert ctx.bs == 2
+    assert ctx.bs == bs
     return result
+
+
+def test_npu_host_length_updates_follow_the_captured_bucket():
+    class Graph:
+        auto_dispatch_capture = True
+
+        def __init__(self, callbacks):
+            self.graph_dispatch_mode = SimpleNamespace(graph_dispatch_records=callbacks)
+            self.lengths = []
+            self.replays = 0
+
+        def update(self, cpu_update_input):
+            self.lengths.append(cpu_update_input[0]["actual_seq_lengths_kv"])
+
+        def replay(self):
+            self.replays += 1
+
+    runner, _, _ = _runner(
+        use_graph=True, has_drafter=False, consumers=(), fail_forward=False
+    )
+    runner._padded_bs = lambda bs, ctx: bs
+    runner.device = "npu"
+    captures = {1: Graph([]), 2: Graph([object()]), 3: Graph(None), 4: Graph([])}
+    captures[4].auto_dispatch_capture = False
+    outputs = runner.output_buffers[(CUDA_GRAPH_VARIANT_DEFAULT, 4)]
+    for bs, graph in captures.items():
+        key = (CUDA_GRAPH_VARIANT_DEFAULT, bs)
+        runner.graphs[key] = graph
+        runner.output_buffers[key] = outputs
+        for offset in (10, 20):
+            lengths = torch.arange(bs) + offset
+            if bs == 1:
+                # A meta tensor fails if replay tries to materialize CPU lengths.
+                lengths = lengths.to("meta")
+            runner.input_buffers.seq_lens_buf = lengths
+            _run(runner, ForwardMode.DECODE, bs=bs)
+        expected = [] if bs == 1 else [list(range(n, n + bs)) for n in (10, 20)]
+        assert graph.lengths == expected
+        assert graph.replays == 2
 
 
 @pytest.mark.parametrize(
@@ -444,6 +483,8 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
         model_is_mrope=False,
         autotune_cache_key=None,
         prefill_only=False,
+        full_vocab_top_k=0,
+        full_vocab_top_k_solution=None,
         input_logprob_chunk_tokens=1024,
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,

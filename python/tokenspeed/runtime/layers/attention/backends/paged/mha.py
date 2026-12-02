@@ -39,7 +39,6 @@ from tokenspeed_kernel.ops.quantization import quantize_mxfp8
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.execution.breakable_cuda_graph import slice_to_real_tokens
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -59,7 +58,7 @@ from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     GLUON_MHA_DECODE_PAGE_SIZE,
 )
-from tokenspeed.runtime.layers.attention.registry import register_backend
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
@@ -69,13 +68,9 @@ if TYPE_CHECKING:
     )
 
 
-_KERNEL_SOLUTION_BY_BACKEND = {
-    "mha": None,
-    "fa3": "fa3",
-    "fa4": "fa4",
-    "triton": "triton",
-    "flashinfer": "flashinfer",
-}
+from tokenspeed.runtime.layers.attention.registration import (
+    MHA_KERNEL_SOLUTIONS as _KERNEL_SOLUTION_BY_BACKEND,
+)
 
 
 def _fp8_scale_kwargs(layer: PagedAttention) -> dict:
@@ -148,6 +143,11 @@ class MHAAttnBackend(PagedAttentionBackend):
     # only the Triton decode leaf, so a backend pinned to another solution
     # cannot serve one and says so before a layer declares a sink.
     supports_layer_window_sink: bool = False
+    # ``batch_invariant`` below reaches every decode call site. Set from the
+    # resolved kernel solution in __init__: only the Triton decode leaf declares
+    # ``batch_invariant``, so a backend pinned to another solution would fail
+    # kernel selection at its first decode. A subclass declaring False stays so.
+    supports_draft_forward_batch_invariance: bool = True
 
     @classmethod
     def resolve_kernel_page_size(
@@ -170,12 +170,22 @@ class MHAAttnBackend(PagedAttentionBackend):
 
     def __init__(self, config: AttnConfig, spec: MHAConfig, *, kernel_page_size: int):
         super().__init__(config, spec, kernel_page_size=kernel_page_size)
+        # --enable-draft-forward-batch-invariant: the draft's decode takes a leaf whose rows
+        # do not move with the batch, and selection fails at startup when none
+        # serves the call. The target's backend keeps the adaptive leaf.
+        self.batch_invariant = (
+            bool(config.is_draft)
+            and global_server_args_dict["enable_draft_forward_batch_invariant"]
+        )
         # Map the selected backend to the corresponding kernel solution string.
         backend_name = spec.backend_name or "mha"
         self.kernel_solution = _KERNEL_SOLUTION_BY_BACKEND[backend_name]
         # ``None`` leaves selection free, so the sink-capable leaf is reachable;
         # a pinned solution must be the one that declares the trait.
         self.supports_layer_window_sink = self.kernel_solution in (None, "triton")
+        solution_serves_invariant_decode = self.kernel_solution in (None, "triton")
+        if not solution_serves_invariant_decode:
+            self.supports_draft_forward_batch_invariance = False
 
         self.skip_softmax_threshold = spec.skip_softmax_threshold
 
@@ -607,6 +617,7 @@ class MHAAttnBackend(PagedAttentionBackend):
             # and length (refresh_decode_metadata): one key read per block.
             uniform_row_groups=self.block_decode_expansion,
             solution=self.kernel_solution,
+            batch_invariant=self.batch_invariant,
             **scale_kwargs,
         )
         return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
@@ -671,6 +682,7 @@ class MHAAttnBackend(PagedAttentionBackend):
                 softmax_scale=layer.scaling,
                 solution="triton",
                 block_draft=False,
+                batch_invariant=self.batch_invariant,
             )
         else:
             prefix_out, prefix_lse = self._lane_prefix_decode(
@@ -729,6 +741,7 @@ class MHAAttnBackend(PagedAttentionBackend):
             softmax_scale=layer.scaling,
             solution="triton",
             block_draft=False,
+            batch_invariant=self.batch_invariant,
         )
         out = out.view(num_reqs, heads, rows, -1).transpose(1, 2)
         lse = lse.view(num_reqs, heads, rows).transpose(1, 2)
@@ -823,6 +836,7 @@ class MHAAttnBackend(PagedAttentionBackend):
             max_seqlen_q=1,
             block_draft=False,
             solution=self.kernel_solution,
+            batch_invariant=self.batch_invariant,
         )
         decode_output = decode_output.reshape(
             -1, layer.tp_q_head_num * layer.v_head_dim
@@ -935,7 +949,3 @@ class MHAAttnBackend(PagedAttentionBackend):
             layer.v_head_dim,
         )
         return k_cache, v_cache
-
-
-for _backend_name in _KERNEL_SOLUTION_BY_BACKEND:
-    register_backend(_backend_name, {AttentionArch.MHA}, MHAAttnBackend)

@@ -55,6 +55,8 @@ struct CheckpointConfig {
     CheckpointRetentionHints retention;
 };
 
+enum class PrefillSchedulingPolicyKind : std::uint8_t { kFifo, kShortPrefillFirst };
+
 struct SchedulerConfig {
     CheckpointConfig ResolveCheckpoints() const;
     std::int32_t prefix_granularity{};
@@ -187,6 +189,9 @@ struct SchedulerConfig {
     // cap and the next round decodes (docs/design/scheduler.md §3.3). 0
     // always owes them.
     std::int32_t prefill_interval_min_decoding{0};
+    // Explicit selector. Omission preserves the legacy boolean below.
+    std::optional<PrefillSchedulingPolicyKind> prefill_scheduling_policy;
+    // Legacy selector, used only when prefill_scheduling_policy is absent.
     // P and fused roles: rank new local prefills by work after Device/Host
     // prefix reuse, keeping stable ties and resident chunks first. Only the
     // oldest waiting prompt counts successful later first admissions; after
@@ -292,6 +297,9 @@ struct SchedulerConfig {
     // Positive when prefill_chunk_yield_tokens is; the default leaves it
     // unbounded.
     std::int32_t prefill_chunk_yield_max_rounds{std::numeric_limits<std::int32_t>::max()};
+    // D role: maximum Submitted prompts admitted remotely into plan.remote_prefill
+    // in one scheduling round (default 1; positive, > 1 for D role only).
+    std::int32_t max_remote_admissions_per_round{1};
 
     // The single validation entry point for a scheduler configuration: every
     // scheduler scalar, every group's own invariants, and the cross-checks
