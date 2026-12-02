@@ -256,7 +256,11 @@ def test_flip_detection_writes_slot_state_once():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("vocab", [VOCAB, 129024])
 def test_every_picked_config_draws_the_same_tokens(vocab, dtype):
-    """The config table picks among configs that differ in speed only; 129024 reaches all six, with a whole last 2k tile and a partial last 4k, 8k and 16k tile."""
+    """The config table picks among configs that differ in speed only.
+
+    129024 columns reach all six configs, with a whole last 2k tile and a
+    partial last 4k, 8k and 16k tile.
+    """
     from tokenspeed_kernel.ops.sampling.sonic import configs
 
     torch.manual_seed(3)
