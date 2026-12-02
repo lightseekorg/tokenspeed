@@ -32,7 +32,7 @@ pytestmark = pytest.mark.skipif(
 _EXPERTS = 896
 _TOPK = 16
 _BLOCK = 16
-_ROWS = (1, 8, 13, 32, 33, 64, 128, 192, 256)
+_ROWS = (1, 8, 13, 32, 33, 64, 128, 192, 256, 257, 512)
 
 
 def _logits(kind: str, rows: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -231,8 +231,8 @@ def test_sorted_routing_takes_only_its_layer_and_logits():
     assert kimi3_sorted_routing_supported(_EXPERTS, _TOPK)
     assert not kimi3_sorted_routing_supported(_EXPERTS, 8)
     assert not kimi3_sorted_routing_supported(384, _TOPK)
-    logits = torch.zeros((257, _EXPERTS), device="cuda")
-    assert kimi3_sorted_routing_accepts(logits[:256])
+    logits = torch.zeros((513, _EXPERTS), device="cuda")
+    assert kimi3_sorted_routing_accepts(logits[:512])
     assert not kimi3_sorted_routing_accepts(logits)
     assert not kimi3_sorted_routing_accepts(logits[:8].half())
     assert not kimi3_sorted_routing_accepts(logits[:8, :448])
@@ -248,13 +248,13 @@ def test_sorted_routing_graph_replay_and_one_binary():
     )
 
     scratch = kimi3_sorted_routing_scratch(torch.device("cuda"))
-    # One binary per mask-word bucket: through 32, 64, 128 and 256 rows.
-    for rows in (3, 64, 128, 256):
+    # One binary per mask-word bucket: through 32, 64, 128, 256 and 512 rows.
+    for rows in (3, 64, 128, 256, 512):
         _fused(*_logits("random", rows, 0), 2.827, True, scratch)
     torch.cuda.synchronize()
     layers = [
         _logits("random", rows, 77 + rows)
-        for rows in (16, 192, 8, 64, 17, 128, 33, 255)
+        for rows in (16, 192, 8, 64, 17, 128, 33, 255, 257)
     ]
     references = [_reference(*layer, 2.827, True) for layer in layers]
     snapshots = []
@@ -329,9 +329,11 @@ def _k3_tp8_experts(request):
     return plan, module
 
 
-# The narrow and the wide sorted stage 2, and every row on the same experts.
+# The narrow and the wide sorted stage 2, every row on the same experts, and
+# rows past eight arrival-mask words per expert.
 @pytest.mark.parametrize(
-    "kind, rows", (("random", 8), ("same_rows", 64), ("random", 192))
+    "kind, rows",
+    (("random", 8), ("same_rows", 64), ("random", 192), ("random", 288)),
 )
 def test_a8w4_moe_takes_the_fused_sort_bitwise(
     _k3_tp8_experts, rows, kind, monkeypatch
@@ -341,14 +343,11 @@ def test_a8w4_moe_takes_the_fused_sort_bitwise(
     from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (
         kimi3_sorted_routing_scratch,
     )
-    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import moe as fused_moe
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
         gluon_moe_sorting,
     )
 
     plan, module = _k3_tp8_experts
-    # Serve rows through 192 on the warp decode, the runtime's fused routing bound.
-    monkeypatch.setattr(fused_moe, "_SITU_WARP_DECODE_MAX_M", 192)
     sorts = []
 
     def counted_sort(*args, **kwargs):
@@ -385,8 +384,9 @@ def test_a8w4_moe_takes_the_fused_sort_bitwise(
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
-# 32-column programs through 32 rows, 64-column programs above; a row-strided
-# output in both.
+# 32-column programs through 32 rows, 64-column programs above, and 128-row
+# chunks past 128 rows, the first with a one-row tail; a row-strided output in
+# each.
 @pytest.mark.parametrize(
     "rows, out_kind",
     (
@@ -394,6 +394,8 @@ def test_a8w4_moe_takes_the_fused_sort_bitwise(
         (1, "allocated"),
         (33, "contiguous"),
         (128, "strided"),
+        (129, "strided"),
+        (512, "contiguous"),
     ),
 )
 def test_sorted_routing_carries_shared_down(rows, out_kind):
@@ -431,7 +433,7 @@ def test_sorted_routing_shared_down_graph_replay():
 
     scratch = kimi3_sorted_routing_scratch(torch.device("cuda"))
     layers = []
-    for rows in (8, 96, 16, 33):
+    for rows in (8, 96, 16, 288, 33):
         logits, bias = _logits("random", rows, 900 + rows)
         hidden, weight = _shared_down_inputs(rows, 950 + rows)
         out = torch.empty((rows, _SHARED_N), dtype=torch.bfloat16, device="cuda")
@@ -472,14 +474,14 @@ def test_sorted_routing_rejects_unsupported_shared_down():
     )
 
     scratch = kimi3_sorted_routing_scratch(torch.device("cuda"))
-    hidden, weight = _shared_down_inputs(129, 7)
-    assert kimi3_sorted_routing_fuses_shared_down(hidden[:128], weight, None)
+    hidden, weight = _shared_down_inputs(513, 7)
+    assert kimi3_sorted_routing_fuses_shared_down(hidden[:512], weight, None)
     # Above 32 rows the programs write 64 columns each.
     assert kimi3_sorted_routing_fuses_shared_down(hidden[:32], weight[:7136], None)
     assert not kimi3_sorted_routing_fuses_shared_down(hidden[:33], weight[:7136], None)
     out = torch.empty((16, _SHARED_N), dtype=torch.bfloat16, device="cuda")
     unsupported = (
-        # More rows than the MFMA tiles cover.
+        # More rows than a sorted launch routes.
         (hidden, weight, None),
         (hidden[:16].float(), weight, None),
         # K outside the 256-wide steps, N outside the 32-column programs.
@@ -506,9 +508,25 @@ def test_sorted_routing_rejects_unsupported_rows():
     )
 
     scratch = kimi3_sorted_routing_scratch(torch.device("cuda"))
-    logits, bias = _logits("random", 257, 3)
+    logits, bias = _logits("random", 513, 3)
     with pytest.raises(ValueError):
         _fused(logits, bias, 1.0, True, scratch)
+
+
+def test_routed_latent_gather_shares_the_scratch_layout():
+    """The latent gather routes into the same scratch through 32 rows."""
+    from tokenspeed_kernel.ops.communication._iris.kimi_k3.latent_route import (
+        K3_ROUTE_SCRATCH_WORDS,
+        K3_ROUTE_SELF_MASKS,
+    )
+    from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (
+        _SORTED_ROW_WORDS,
+        kimi3_sorted_routing_scratch,
+    )
+
+    scratch = kimi3_sorted_routing_scratch(torch.device("cuda"))
+    assert scratch.numel() == K3_ROUTE_SCRATCH_WORDS
+    assert K3_ROUTE_SELF_MASKS.value == _EXPERTS * _SORTED_ROW_WORDS + 16
 
 
 def test_sorted_routing_rejects_strided_scratch():

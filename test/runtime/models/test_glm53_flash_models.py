@@ -25,6 +25,7 @@ from tokenspeed.runtime.layers.dense import unquant
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
+from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.models import glm53_flash
 from tokenspeed.runtime.models.glm5 import GlmDsaDecodeTopK, GlmDsaPrefillTopK
 from tokenspeed.runtime.models.glm53_flash import (
@@ -360,6 +361,28 @@ def test_glm53_flash_vision_loader_routes_checkpoint_weights(monkeypatch) -> Non
     assert model.language_model.loaded_weights[0][0] == "probe"
 
 
+def test_quark_block_fp8_scales_reach_the_text_loader_renamed(monkeypatch) -> None:
+    """Quark stores block-FP8 scales as ``weight_scale``; the text loader
+    reads ``weight_scale_inv``."""
+    o_proj = "model.language_model.layers.3.self_attn.o_proj"
+    model = _build_model(monkeypatch)
+    model.quant_config = Mxfp4Config(ignored_layers=[], fp8_block_layer_names=[o_proj])
+    block_scale, e8m0 = torch.ones(1, 1), torch.zeros(1, 1, dtype=torch.uint8)
+
+    model.load_weights(
+        [
+            (f"{o_proj}.weight_scale", block_scale),
+            # An MXFP4 module's E8M0 scales keep their name.
+            ("model.language_model.layers.3.mlp.down_proj.weight_scale", e8m0),
+        ]
+    )
+
+    assert model.language_model.loaded_weights == [
+        ("model.layers.3.self_attn.o_proj.weight_scale_inv", block_scale),
+        ("model.layers.3.mlp.down_proj.weight_scale", e8m0),
+    ]
+
+
 def test_kda_checkpoint_input_weights_load_into_one_projection(monkeypatch) -> None:
     config = _tiny_text_config()
     mapping = Mapping(
@@ -612,6 +635,36 @@ def test_nextn_checkpoint_prefix_preserves_bf16_kv_b_projection() -> None:
     assert isinstance(attention.q_b_proj.quant_method, Fp8LinearMethod)
 
 
+def test_quark_block_fp8_overrides_build_block_fp8_attention() -> None:
+    attn = "model.language_model.layers.4.self_attn"
+    quant_config = Mxfp4Config(
+        ignored_layers=[],
+        is_checkpoint_mxfp4_serialized=True,
+        fp8_block_layer_names=[
+            f"{attn}.{leaf}"
+            for leaf in ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj", "o_proj")
+        ],
+    )
+    with torch.device("meta"):
+        attention = Glm53FlashAttention(
+            _tiny_text_config(),
+            Mapping(rank=0, world_size=1),
+            layer_id=0,
+            quant_config=quant_config,
+            prefix="model.layers.4.self_attn",
+        )
+
+    for projection in (
+        attention.fused_qkv_a_proj_with_mqa,
+        attention.q_b_proj,
+        attention.o_proj,
+    ):
+        assert isinstance(projection.quant_method, Fp8LinearMethod)
+        assert projection.quant_method.block_quant
+    # A projection without an override keeps the checkpoint's global scheme.
+    assert not isinstance(attention.kv_b_proj.quant_method, Fp8LinearMethod)
+
+
 def test_nextn_keeps_flat_kv_prefill_slots_when_compacting_topk() -> None:
     prefill = GlmDsaPrefillTopK(
         workspace_indices=torch.tensor(
@@ -687,5 +740,13 @@ def test_nextn_fused_qkv_fp8_scale_uses_block_row_offset() -> None:
             )
         ]
     )
+
+    assert calls == [(scale, loaded_scale, 12)]
+
+    # A Quark MXFP4 checkpoint names the same block scales ``weight_scale``.
+    kv_a = "model.language_model.layers.45.self_attn.kv_a_proj_with_mqa"
+    model.quant_config = Mxfp4Config(ignored_layers=[], fp8_block_layer_names=[kv_a])
+    calls.clear()
+    model.load_weights([(f"{kv_a}.weight_scale", loaded_scale)])
 
     assert calls == [(scale, loaded_scale, 12)]

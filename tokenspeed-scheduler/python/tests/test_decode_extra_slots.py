@@ -80,6 +80,8 @@ def _admit_all(scheduler, request_ids: tuple[str, ...]) -> list[int]:
         plan = scheduler.next_execution_plan()
         assert plan.remote_prefill is not None
         assert list(plan.remote_prefill.request_ids) == [rid]
+        assert list(plan.remote_prefill.execution_slots) == [-1]
+        assert list(plan.remote_prefill.execution_slot_fresh) == [False]
         slots.extend(plan.remote_prefill.request_pool_indices)
     return slots
 
@@ -101,23 +103,35 @@ def test_fused_decode_uses_request_capacity_without_decode_permits():
             for i, rid in enumerate(("a", "b", "c"))
         ]
     )
-    assert _forward_ids(scheduler.next_execution_plan()) == ["a", "b"]
+    first = _find_forward_op(scheduler.next_execution_plan())
+    assert list(first.request_ids) == ["a", "b"]
+    assert list(first.execution_slots) == list(first.request_pool_indices)
+    assert list(first.execution_slot_fresh) == [True, True]
     for rid in ("a", "b"):
         _advance(scheduler, rid, [42])
     assert scheduler.allocated_request_slots() == 2
     assert scheduler.ready_waiting_size() == 0
 
     for token in (43, 44):
-        assert _forward_ids(scheduler.next_execution_plan()) == ["a", "b"]
+        step = _find_forward_op(scheduler.next_execution_plan())
+        assert list(step.request_ids) == ["a", "b"]
+        assert list(step.execution_slots) == list(step.request_pool_indices)
+        assert list(step.execution_slot_fresh) == [False, False]
         assert scheduler.decoding_size() == 2
         assert scheduler.active_decode_slots() == 0
         for rid in ("a", "b"):
             _advance(scheduler, rid, [token])
 
     _finish(scheduler, "a")
-    assert _forward_ids(scheduler.next_execution_plan()) == ["c"]
+    c_prefill = _find_forward_op(scheduler.next_execution_plan())
+    assert list(c_prefill.request_ids) == ["c"]
+    assert list(c_prefill.execution_slots) == list(c_prefill.request_pool_indices)
+    assert list(c_prefill.execution_slot_fresh) == [True]
     _advance(scheduler, "c", [42])
-    assert _forward_ids(scheduler.next_execution_plan()) == ["b", "c"]
+    bc = _find_forward_op(scheduler.next_execution_plan())
+    assert list(bc.request_ids) == ["b", "c"]
+    assert list(bc.execution_slots) == list(bc.request_pool_indices)
+    assert list(bc.execution_slot_fresh) == [False, False]
     assert scheduler.allocated_request_slots() == 2
     assert scheduler.active_decode_slots() == 0
     assert scheduler.ready_waiting_size() == 0
@@ -158,7 +172,10 @@ def test_fused_decode_restores_without_reserving_a_decode_permit():
     assert scheduler.decoding_size() == 1
     assert scheduler.request_token_size("running") == 5
 
-    assert _forward_ids(scheduler.next_execution_plan()) == ["running"]
+    resumed = _find_forward_op(scheduler.next_execution_plan())
+    assert list(resumed.request_ids) == ["running"]
+    assert list(resumed.execution_slots) == list(resumed.request_pool_indices)
+    assert list(resumed.execution_slot_fresh) == [True]
     assert scheduler.active_decode_slots() == 0
     assert scheduler.ready_waiting_size() == 0
     _advance(scheduler, "running", [45])
@@ -259,8 +276,14 @@ def test_terminal_request_keeps_its_permit_until_overlap_results_land(terminal):
     _submit(scheduler, "running", "waiting")
     _admit_all(scheduler, ("running", "waiting"))
     _ready(scheduler, "running", "waiting")
-    assert _forward_ids(scheduler.next_execution_plan()) == ["running"]
-    assert _forward_ids(scheduler.next_execution_plan()) == ["running"]
+    first = _find_forward_op(scheduler.next_execution_plan())
+    assert list(first.request_ids) == ["running"]
+    assert list(first.execution_slots) == [1]
+    assert list(first.execution_slot_fresh) == [True]
+    second = _find_forward_op(scheduler.next_execution_plan())
+    assert list(second.request_ids) == ["running"]
+    assert list(second.execution_slots) == [1]
+    assert list(second.execution_slot_fresh) == [False]
     active_pages = scheduler.active_lcm_blocks()
     _send(scheduler, _event(terminal, "running"))
     assert scheduler.active_lcm_blocks() == active_pages
@@ -273,7 +296,11 @@ def test_terminal_request_keeps_its_permit_until_overlap_results_land(terminal):
     _advance(scheduler, "running", [44])
     assert scheduler.active_decode_slots() == 0
     assert scheduler.allocated_request_slots() == 1
-    assert _forward_ids(scheduler.next_execution_plan()) == ["waiting"]
+    reused = _find_forward_op(scheduler.next_execution_plan())
+    assert list(reused.request_ids) == ["waiting"]
+    assert list(reused.request_pool_indices) == [2]
+    assert list(reused.execution_slots) == [1]
+    assert list(reused.execution_slot_fresh) == [True]
 
 
 def test_aborted_forward_does_not_publish_a_prefix():
@@ -334,9 +361,15 @@ def test_restore_reserves_a_permit_until_its_ack(cancel_restore):
     assert scheduler.active_decode_slots() == (0 if cancel_restore else 1)
     assert scheduler.allocated_request_slots() == (2 if cancel_restore else 3)
     expected = ["waiting"] if cancel_restore else ["running"]
-    assert _forward_ids(scheduler.next_execution_plan()) == expected
+    resumed = _find_forward_op(scheduler.next_execution_plan())
+    assert list(resumed.request_ids) == expected
+    assert list(resumed.execution_slots) == [1]
+    assert list(resumed.execution_slot_fresh) == [True]
     _advance(scheduler, expected[0], [45])
-    assert _forward_ids(scheduler.next_execution_plan()) == expected
+    steady = _find_forward_op(scheduler.next_execution_plan())
+    assert list(steady.request_ids) == expected
+    assert list(steady.execution_slots) == [1]
+    assert list(steady.execution_slot_fresh) == [False]
 
 
 @pytest.mark.parametrize("batch_size", [1, 2])

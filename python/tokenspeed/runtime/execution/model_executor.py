@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.tuning import (
     autotune,
     autotune_cache_path,
+    extra_warmup_forward_rows,
     kernel_warmup,
     load_autotune_cache,
     save_autotune_cache,
@@ -88,6 +89,7 @@ from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.prefill_graph import (
     PrefillGraph,
     dummy_batch_size,
+    get_prefill_token_buckets,
     narrowing_prefill_model,
 )
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -168,6 +170,15 @@ logger = get_colorful_logger(__name__)
 
 LOG_MM_TIMING = envs.TOKENSPEED_LOG_MM_TIMING.get()
 LOG_SPEC_ACCEPT_LENGTHS = envs.TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS.get()
+
+
+def _extra_eager_extend_warmup_tokens(
+    config: ModelExecutorConfig, max_num_tokens: int
+) -> tuple[int, ...]:
+    """Extra kernel row classes that this engine can reach through eager extend."""
+    if get_prefill_token_buckets(config) or config.query_shard_size > 1:
+        return ()
+    return extra_warmup_forward_rows(max_num_tokens)
 
 
 def _last_packed_token_rows(input_lengths: torch.Tensor) -> torch.Tensor:
@@ -878,6 +889,8 @@ class ModelExecutor:
         self.attn_backend.bind_request_stop_flags(
             self.runtime_states.stopped, self.request_ends
         )
+        # Each forward row's execution slot; padding rows hold max_bs + 1.
+        self.attn_backend.bind_execution_slots(self.input_buffers.execution_slots_buf)
         self._configure_for_pools()
 
         # Backend-declared CUDA-graph support, AND-composed over the target
@@ -1052,6 +1065,12 @@ class ModelExecutor:
         self.runtime_states.reset_states(
             slots, torch.zeros_like(slots, dtype=torch.int32)
         )
+        # Reset execution slots after the last fill so capture dummy forwards
+        # never read served slots.
+        self.device_module.current_stream(self.device).wait_stream(
+            self.execution_stream
+        )
+        self.input_buffers.reset_row_slots()
 
     def release_graphs(self) -> None:
         """Drop the captured graphs and unfreeze the workspace they pinned.
@@ -1409,30 +1428,15 @@ class ModelExecutor:
                         graph_phase=False,
                     )
                 else:
-                    bs = dummy_batch_size(num_tokens, self.config.context_len)
-                    ctx = self.prefill_graph.make_dummy_batch(num_tokens, bs)
-                    # The model's rows: the span, or this rank's query shard of
-                    # it, as on a real extend (_run_target_forward).
-                    rows = (
-                        slice(0, num_tokens)
-                        if ctx.query_shard is None
-                        else ctx.query_shard.local_row_ids
-                    )
-                    positions = (
-                        ib.mrope_positions_buf[:, rows]
-                        if self.config.model_is_mrope
-                        else ib.positions_buf[rows]
-                    )
-                    with active_forward(ctx):
-                        self.model_runner.forward(
-                            ctx=ctx,
-                            input_ids=ib.input_ids_buf[rows],
-                            positions=positions,
-                            **self._model_input_kwargs(num_tokens, ctx.bs, rows),
-                        )
+                    self._warm_extend(num_tokens)
                     if self.drafter is not None:
-                        self.drafter.warmup_extend(num_tokens)
                         self._autotune_draft_experts(num_tokens)
+                    # Elsewhere a missing prefill graph mostly means DeepEP,
+                    # whose normal dispatch times out on these extends.
+                    for short in _extra_eager_extend_warmup_tokens(
+                        self.config, num_tokens
+                    ):
+                        self._warm_extend(short)
                     if self.drafter is not None and not self.config.prefill_only:
                         # Prefill-only roles do not allocate decode/verify scratch.
                         # The draft model is reached through the shared speculative
@@ -1476,6 +1480,33 @@ class ModelExecutor:
             save_autotune_cache(cache_path, cpu_group, owner_rank)
 
         logger.info(f"Kernel startup warmup finished in {time.time() - tic:.1f}s")
+
+    def _warm_extend(self, num_tokens: int) -> None:
+        """One dummy extend of ``num_tokens`` through the target and draft."""
+        ib = self.input_buffers
+        bs = dummy_batch_size(num_tokens, self.config.context_len)
+        ctx = self.prefill_graph.make_dummy_batch(num_tokens, bs)
+        # The model's rows: the span, or this rank's query shard of
+        # it, as on a real extend (_run_target_forward).
+        rows = (
+            slice(0, num_tokens)
+            if ctx.query_shard is None
+            else ctx.query_shard.local_row_ids
+        )
+        positions = (
+            ib.mrope_positions_buf[:, rows]
+            if self.config.model_is_mrope
+            else ib.positions_buf[rows]
+        )
+        with active_forward(ctx):
+            self.model_runner.forward(
+                ctx=ctx,
+                input_ids=ib.input_ids_buf[rows],
+                positions=positions,
+                **self._model_input_kwargs(num_tokens, ctx.bs, rows),
+            )
+        if self.drafter is not None:
+            self.drafter.warmup_extend(num_tokens)
 
     def _warmup_vocab_shard_sampling(self) -> None:
         """Compile the sampler's selection from vocabulary shards before serving.
@@ -2937,6 +2968,13 @@ class ModelExecutor:
                 runtime_states=self.runtime_states,
                 total_tokens=total_tokens,
             )
+            fresh_execution_slots = self.input_buffers.fresh_execution_slots()
+            if fresh_execution_slots.numel():
+                # Runs on execution_stream after any fold_deferred_state in this
+                # plan; clear workspace left behind by each slot's prior owner.
+                self.attn_backend.reset_execution_workspace(
+                    fresh_execution_slots, stream=self.execution_stream
+                )
             state_group_ids = self._state_group_ids()
             if (
                 self.config.overlap_schedule_depth > 0

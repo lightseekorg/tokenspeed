@@ -613,11 +613,12 @@ class DeviceHandle:
             if len(page_ids)
         }
         # A retraction victim's live blocks in groups that defer their decode
-        # state, as (request slot, page id), whether or not its image was taken.
+        # state, as (n, 2) rows of (page, execution_slot),
+        # ordered ahead of any fresh-slot reset on the execution stream.
         folds = {
-            group_id: torch.from_numpy(pairs.copy())
-            for group_id, pairs in execution_plan.state_folds_arrays().items()
-            if len(pairs)
+            group_id: torch.from_numpy(rows.copy())
+            for group_id, rows in execution_plan.state_folds_arrays().items()
+            if len(rows)
         }
         fence = execution_plan.state_commit_fence
         peer = self._kv_transfer

@@ -45,6 +45,34 @@ Forward resources belong to the request's current FSM state. Admission may
 reuse a reference to those resources within one attempt; the reference must
 not cross a state transition or outlive the request.
 
+### Execution slots
+
+Each forward row carries an **execution slot** (`ForwardBatch.execution_slots`,
+`Request::ExecutionSlot`) in `1..max_batch_size`, indexing per-slot execution
+workspace outside KV pages (e.g. KDA retained decode records) so it does not
+grow with `max_resident_requests`:
+
+- **D role:** the decode permit (`-1` on `plan.remote_prefill` before permit
+  acquisition).
+- **P / fused roles:** the request row (`-1` on `plan.remote_decode`, run by
+  the peer).
+
+Runtime contract (slot RAII lifetimes and in-flight guards are unchanged):
+
+- Rows in one batch hold distinct execution slots; a slot is released only once
+  no forward is in flight for its holder.
+- `execution_slot_fresh` is true only on a request's first forward under its
+  current `ForwardResources` (after admission, peer landing, or restore),
+  telling the runtime to clear that slot's workspace before the forward.
+- **Fold, then clear.** Retraction captures the victim's execution slot in
+  `state_folds` (column 1 of `state_folds_arrays()`) before releasing it, so a
+  later row in the same plan may take it fresh; the runtime runs folds ahead of
+  stores, copies, zeroing, fresh clears, and forward on the same stream.
+- **Only forwarded slots fold.** `liveDeferredStatePages` requires
+  `Request::ExecutionSlotForwarded()` (set on the first forward); a restored
+  victim retracted before its first resumed forward emits no fold, preventing
+  stale records from a prior owner overwriting its restored live block.
+
 ## 1. Admission is per chunk
 
 An optional `--chunk-prefill-kv-size` also bounds the KV read by a local
@@ -1335,7 +1363,7 @@ A State group may defer its decode state
 (`CacheGroupConfig::deferred_decode_state`: the runtime commits a decoding
 request's state to slot 1 only at its end or at this retraction, first thing
 in the plan). The retraction lists a decoded victim's slot-1 block in each
-such group in the plan's `state_folds`, as (request pool index, page id),
+such group in the plan's `state_folds`, as (page id, execution slot),
 once its publication is done and before the split: a victim whose image the
 split then refuses is aborted, but the publication stands and still needs
 the fold. A block the publication swapped for another request's equal entry

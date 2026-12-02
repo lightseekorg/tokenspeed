@@ -134,10 +134,7 @@ def test_failed_bootstrap_serialization_leaves_no_child(tmp_path):
     assert len(list(Path("/proc/self/fd").iterdir())) == before
 
 
-def _check_bootstrap_peer_exit():
-    args = ServerArgs(model="unused", device="cpu")
-    args.mapping.rank = 0
-    ports = PortArgs.init_new(args)
+def _check_bootstrap_peer_exit(args, ports):
     before = len(list(Path("/proc/self/fd").iterdir()))
     children = {p.pid for p in psutil.Process().children()}
     with pytest.raises(BrokenPipeError):
@@ -153,10 +150,7 @@ def _check_bootstrap_peer_exit():
     assert len(list(Path("/proc/self/fd").iterdir())) == before
 
 
-def _check_sentinel_pipe_exhaustion():
-    args = ServerArgs(model="unused", device="cpu")
-    args.mapping.rank = 0
-    ports = PortArgs.init_new(args)
+def _check_sentinel_pipe_exhaustion(args, ports):
     before = len(list(Path("/proc/self/fd").iterdir()))
     limits = resource.getrlimit(resource.RLIMIT_NOFILE)
     limit = max(int(p.name) for p in Path("/proc/self/fd").iterdir()) + 32
@@ -194,7 +188,14 @@ def _check_sentinel_pipe_exhaustion():
 def test_bootstrap_failures_are_bounded_and_release_resources(check):
     # Isolate the descriptor limit and bound a regression that blocks send().
     # These checks use only real CPU processes/pipes and never initialize CUDA.
-    child = multiprocessing.get_context("fork").Process(target=check)
+    # Build the arguments before forking: ServerArgs may query GPU memory
+    # through torch, which fails in a child forked after CUDA init.
+    args = ServerArgs(model="unused", device="cpu")
+    args.mapping.rank = 0
+    ports = PortArgs.init_new(args)
+    child = multiprocessing.get_context("fork").Process(
+        target=check, args=(args, ports)
+    )
     child.start()
     try:
         child.join(timeout=10)
