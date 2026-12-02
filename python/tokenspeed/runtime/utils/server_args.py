@@ -1041,6 +1041,8 @@ class ServerArgs:
 
     # For PD/EPD disaggregation: "null", "prefill", "decode", or "encode" (vision-tower-only).
     enable_external_encoder: bool = False
+    epd_admission_max_waiting: int | None = None
+    epd_embedding_budget_mib: int | None = None
     disaggregation_mode: str = "null"
     # Prefill role only; None resolves to "early" there (resolve_disaggregation).
     disaggregation_decode_allocation_policy: str | None = None
@@ -2929,6 +2931,28 @@ class ServerArgs:
         elif self.pp_layer_partition is not None:
             raise ValueError(
                 "--pp-layer-partition requires --pipeline-parallel-size > 1"
+            )
+        if self.epd_admission_max_waiting is not None:
+            if not 0 < self.epd_admission_max_waiting <= 65536:
+                raise ValueError("--epd-admission-max-waiting must be in [1, 65536]")
+            if self.disaggregation_mode not in ("prefill", "decode"):
+                raise ValueError("EPD admission requires a prefill or decode worker")
+            if self.disaggregation_decode_allocation_policy == "deferred":
+                raise ValueError("EPD admission requires early PD")
+            if (
+                self.disaggregation_mode == "prefill"
+                and not self.epd_embedding_budget_mib
+            ):
+                raise ValueError(
+                    "EPD admission on prefill requires --epd-embedding-budget-mib"
+                )
+        if self.epd_embedding_budget_mib is not None and (
+            self.epd_admission_max_waiting is None
+            or self.disaggregation_mode != "prefill"
+            or self.epd_embedding_budget_mib <= 0
+        ):
+            raise ValueError(
+                "--epd-embedding-budget-mib requires EPD admission on prefill"
             )
         if self.enable_external_encoder and self.disaggregation_mode not in (
             "null",
@@ -5958,12 +5982,11 @@ class ServerArgs:
             nargs="+",
             help="Request capacities for inline prefill attention capture; "
             "replay rounds up to the smallest fitting captured batch size. "
-            "Unset: 4, capped by --max-num-seqs per data-parallel rank and the "
-            "token bucket, and at least the request count that fits each token "
-            "bucket within the model context. KDA captures a fixed request count, "
-            "so each token bucket needs one inline variant per request count. "
-            "Adding request counts increases capture time and memory. "
-            "This does not replace the scheduler's --max-num-seqs limit. "
+            "Indexed GDN captures one capacity per token bucket, capped by its "
+            "token count. It uses the largest configured capacity or defaults to "
+            "--max-num-seqs per data-parallel rank. Empty slots consume zero tokens. "
+            "Other recurrent scans capture one variant per compatible count and "
+            "default to 4 within the bucket's valid range. "
             "Batches without a fitting capacity retain the ordinary attention breaks.",
         )
         parser.add_argument(
@@ -6513,6 +6536,18 @@ class ServerArgs:
             help="Decode only: seconds to wait for a failed receive's remote-write "
             "fence before failing the engine. Does not release unfenced KV pages. "
             "Requires an external restart supervisor. Omitted: keep waiting.",
+        )
+        parser.add_argument(
+            "--epd-admission-max-waiting",
+            type=int,
+            help="Enable embedding-gated admission for an external encoder pool using early PD. "
+            "Maximum waiting requests per replica. Configure on both P and D.",
+        )
+        parser.add_argument(
+            "--epd-embedding-budget-mib",
+            type=int,
+            help="Per-prefill-rank MiB available for outstanding embedding tensors, "
+            "in addition to the fixed receive pool.",
         )
         parser.add_argument(
             "--disaggregation-decode-allocation-policy",

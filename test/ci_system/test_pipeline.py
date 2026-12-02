@@ -1957,7 +1957,15 @@ def test_execute_task_retries_eval_after_command_failure(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     ("group", "expected"),
     [
-        ("npu", ["tokenspeed-npu-arm64"]),
+        (
+            "npu",
+            [
+                "tokenspeed-npu-arm64-1npu",
+                "tokenspeed-npu-arm64-2npu",
+                "tokenspeed-npu-arm64-4npu",
+                "tokenspeed-npu-arm64-8npu",
+            ],
+        ),
         ("amd-mi350", ["amd-mi35x-1gpu-test"]),
         ("amd-mi450", ["amd-mi450-1gpu", "amd-mi45x-cpu-test"]),
         ("amd", ["amd-mi35x-1gpu-test", "amd-mi450-1gpu", "amd-mi45x-cpu-test"]),
@@ -1976,7 +1984,10 @@ def test_build_matrix_keeps_npu_separate_from_gpu_groups(
         _default_body(
             "ut-vendors",
             [
-                "tokenspeed-npu-arm64",
+                "tokenspeed-npu-arm64-1npu",
+                "tokenspeed-npu-arm64-2npu",
+                "tokenspeed-npu-arm64-4npu",
+                "tokenspeed-npu-arm64-8npu",
                 "amd-mi35x-1gpu-test",
                 "amd-mi450-1gpu",
                 "amd-mi45x-cpu-test",

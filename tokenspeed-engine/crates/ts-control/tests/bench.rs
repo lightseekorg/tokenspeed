@@ -476,6 +476,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
             log_spec_accept_lengths: false,
         },
         kv_events: false,
+        epd_admission: None,
         epd_receive_enabled: false,
         eager_grammar: false,
     }
