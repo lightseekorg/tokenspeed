@@ -52,6 +52,7 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from tokenspeed.runtime.epd.recv_pool import (
     is_epd_receive_node,
@@ -199,6 +200,13 @@ class ShardGroup:
                 )
 
 
+@dataclass
+class EmbeddingReservation:
+    size: int
+    # A detached tensor can retain the allocation after the published tensor dies.
+    storages: list[StorageWeakRef]
+
+
 class EmbeddingPublisher:
     """The data plane's side of the receive: publishing landed rows onto
     their items, and reporting the slots whose rows were copied out."""
@@ -212,6 +220,7 @@ class EmbeddingPublisher:
         dtype: torch.dtype,
         device: Any,
         shards: ShardGroup | None,
+        budget_bytes: int | None,
     ) -> None:
         self._pools = pools
         self._hidden = hidden
@@ -219,6 +228,10 @@ class EmbeddingPublisher:
         self._dtype = dtype
         self._device = torch.device(device)
         self._shards = shards
+        self._budget_bytes = budget_bytes
+        self._reserved: dict[int, EmbeddingReservation] = {}
+        self._retired: list[tuple[EmbeddingReservation, list[Any]]] = []
+        self._charged_bytes = 0
         # (the event after a publish's copies, their slots), in publish
         # order: appended by the forward thread, read by the control thread.
         self._copies: list[tuple[Any | None, list[int]]] = []
@@ -229,9 +242,64 @@ class EmbeddingPublisher:
         self._rebuilt: dict[int, Any] = {}
         self._lock = threading.Lock()
 
+    def reserve(self, admission: int, rows: Sequence[int]) -> bool:
+        """Charge the full request, including empty local shards and deepstack."""
+        if self._budget_bytes is None:
+            raise RuntimeError("EPD admission requires a configured embedding budget")
+        if any(count <= 0 for count in rows):
+            return False
+        size = (
+            sum(rows) * self._hidden * self._dtype.itemsize * (1 + self._num_deepstack)
+        )
+        with self._lock:
+            remaining = []
+            for charge, fences in self._retired:
+                if all(fence.query() for fence in fences) and all(
+                    storage.expired() for storage in charge.storages
+                ):
+                    self._charged_bytes -= charge.size
+                else:
+                    remaining.append((charge, fences))
+            self._retired = remaining
+            if (
+                admission in self._reserved
+                or self._charged_bytes + size > self._budget_bytes
+            ):
+                return False
+            self._reserved[admission] = EmbeddingReservation(size, [])
+            self._charged_bytes += size
+            return True
+
+    def rollback(self, admission: int) -> None:
+        """Return credit for a replica veto before the first write is advertised."""
+        with self._lock:
+            charge = self._reserved.pop(admission)
+            assert not charge.storages
+            self._charged_bytes -= charge.size
+
+    def retire(
+        self, admission: int, read_fence: Callable[[], Any] | None = None
+    ) -> None:
+        """Fence both copy-out and model reads before credit can be reused."""
+        with self._lock:
+            charge = self._reserved.pop(admission, None)
+            if charge is None:
+                return
+            fences = []
+            if charge.storages and self._device.type in ("cuda", "npu"):
+                copied = torch.get_device_module(self._device.type).Event()
+                copied.record()
+                if read_fence is None:
+                    raise RuntimeError(
+                        "device embedding retirement requires an execution fence"
+                    )
+                fences = [copied, read_fence()]
+            self._retired.append((charge, fences))
+
     def publish(
         self,
         landed: Sequence[tuple[Sequence[MultimodalDataItem], Sequence[LandedItem]]],
+        admissions: Sequence[int] | None = None,
     ) -> None:
         """Copy each landed item's rows out of its slot onto it: ``landed``
         holds one request's multimodal items and the items that landed since
@@ -240,7 +308,15 @@ class EmbeddingPublisher:
         receiver once this copy finished. A sharded item holds only this
         rank's rows until ``rebuild`` fills the rest."""
         slots = []
-        for items, landed_items in landed:
+        for batch, (items, landed_items) in enumerate(landed):
+            charge = None
+            if self._budget_bytes is not None:
+                if admissions is None:
+                    raise RuntimeError(
+                        "EPD publication requires an embedding reservation"
+                    )
+                with self._lock:
+                    charge = self._reserved[admissions[batch]]
             for index, slot, row_start, row_count, rows in landed_items:
                 item = items[index]
                 item.encoded = self._take(
@@ -258,6 +334,14 @@ class EmbeddingPublisher:
                     if self._num_deepstack
                     else None
                 )
+                if charge is not None:
+                    charge.storages.append(
+                        StorageWeakRef(item.encoded.untyped_storage())
+                    )
+                    if item.encoded_deepstack is not None:
+                        charge.storages.append(
+                            StorageWeakRef(item.encoded_deepstack.untyped_storage())
+                        )
                 if slot is not None:
                     slots.append(slot)
         if slots:
@@ -294,13 +378,21 @@ class EmbeddingPublisher:
             tensor, lambda _ref, key=key: self._rebuilt.pop(key, None)
         )
 
+    def propagate_rebuild(
+        self, item: MultimodalDataItem, derived: torch.Tensor
+    ) -> None:
+        """A local model projection inherits only a complete source's proof."""
+        if self._shards is not None and item.encode_handshake is not None:
+            if not self.rebuilt(item):
+                raise RuntimeError("EPD projection requires a rebuilt source tensor")
+            self._mark_rebuilt(derived)
+
     def rebuilt(self, item: MultimodalDataItem) -> bool:
         """Whether ``item``'s other ranks' shards were rebuilt; always true
         when this rank receives no shard. The marker follows the encoded
         tensor's lifetime, so an item that reuses a freed address is not
-        mistaken for a rebuilt one. It keys that tensor's identity: nothing
-        may replace ``item.encoded`` after ``publish`` installed it, or the
-        forward's invariant reads the item as un-rebuilt and fails loud."""
+        mistaken for a rebuilt one. It keys that tensor's identity: model
+        projections use ``propagate_rebuild`` before replacing that tensor."""
         if self._shards is None:
             return True
         tensor = item.encoded
@@ -452,6 +544,11 @@ def build_epd_receive(
         dtype=facts.dtype,
         device=facts.device,
         shards=shards,
+        budget_bytes=(
+            (server_args.epd_embedding_budget_mib << 20)
+            if server_args.epd_embedding_budget_mib is not None
+            else None
+        ),
     )
     return EpdReceive(settings=settings, publisher=publisher)
 

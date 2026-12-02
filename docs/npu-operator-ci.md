@@ -29,7 +29,7 @@ Any matching path selects every registered operator. Unrelated changes emit `sho
 The workflow has no top-level path filter, so unrelated changes still produce a selection result.
 The caller passes the selected `test/ci/ut/npu-operators.yaml` task to `.github/workflows/run-ci-task-matrix.yml`, using the dedicated NPU runner label. This shared workflow invokes `test/ci_system/pipeline.py` in the existing NPU environment; the task has no dependency-install stage or Docker requirement.
 NPU CI implementation and operator tests live under `test/ci_system/npu/` and `test/ci/npu/`; new operators do not require changes to GPU task lists.
-The dedicated `npu` matrix group selects only `tokenspeed-npu-arm64`; AMD MI350, AMD MI450, and NVIDIA groups exclude that runner. GPU path selection also ignores NPU-only task YAML changes.
+The dedicated `npu` matrix group selects the `tokenspeed-npu-arm64-` runner family; AMD MI350, AMD MI450, and NVIDIA groups exclude that runner. GPU path selection also ignores NPU-only task YAML changes.
 
 ## Components and execution order
 
@@ -82,7 +82,7 @@ Source recording, artifact upload, and work-directory cleanup use the shared wor
 
 ## Runner deployment contract and evidence locations
 
-`runs-on` uses only the dedicated `tokenspeed-npu-arm64` label, without adding the default `self-hosted` label.
+`runs-on` uses only the dedicated `tokenspeed-npu-arm64-1npu` label, without adding the default `self-hosted` label.
 The hardware job is disabled by default. These are deployment requirements, not assertions that upstream already has a runner, NPU, or configured runtime.
 From the repository home page, open **Settings > Secrets and variables > Actions > Variables** and configure these repository variables:
 
@@ -91,7 +91,9 @@ From the repository home page, open **Settings > Secrets and variables > Actions
 | `TOKENSPEED_NPU_CI_REPOSITORY` | Forks set their full `owner/repository`; the official `lightseekorg/tokenspeed` repository is already allowlisted |
 | `TOKENSPEED_NPU_ARM_CI_ENABLED` | Set to `true` only after deployment requirements are met; leave unset to disable the hardware job |
 
-Assign the dedicated label to an ephemeral Linux ARM64 NPU runner running as a non-root user.
+Assign `tokenspeed-npu-arm64-{1,2,4,8}npu` labels to ephemeral Linux ARM64 NPU runners with the corresponding exclusive device allocation, running as non-root users.
+The current operator task selects `tokenspeed-npu-arm64-1npu`; it does not duplicate its single-device cases across the larger allocations.
+Before checkout, the workflow requires the visible NPU count to match the selected label.
 Runner names are dynamic; no fixed runner-name variable or username is required.
 For an organization runner scale set, register at organization scope and grant the repository access through its runner group.
 If no available runner has the required label, the job waits for scheduling and cannot execute runtime checks.

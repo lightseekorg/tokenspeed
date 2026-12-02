@@ -539,11 +539,20 @@ TokenSpeed does not temporarily override the user's registration or thread
 settings. With no registration option set, NVIDIA uses the original serial
 path. On ROCm the launcher instead defaults to parallel registration
 (`pinned_use_hip_host_register:True,pinned_num_register_threads:64`), which
-page-locks large buffers faster than serial `hipHostMalloc`: about 3x on bare
-metal with the GPUs in IOMMU passthrough, and orders of magnitude on cloud VMs
-behind a virtualizing IOMMU, where serial allocation of a large Host L2 can hold
-startup for tens of minutes. Setting any registration
+page-locks large buffers faster than serial `hipHostMalloc`, most of all on
+cloud VMs behind a virtualizing IOMMU, where serial allocation of a large Host
+L2 can hold startup for a long time. Setting any registration
 option, in either the `cuda` or `hip` spelling, keeps your choice.
+
+On hosts with kernel NUMA balancing enabled (`/proc/sys/kernel/numa_balancing`
+nonzero), ROCm keeps the serial `hipHostMalloc` default instead. Registered
+buffers are private anonymous memory that NUMA balancing migrates between NUMA
+nodes, and each migration makes the GPU driver suspend the process's queues
+while it revalidates the registered range, which stalls decoding requests;
+`hipHostMalloc` memory is a shared mapping that NUMA balancing skips. To keep
+parallel registration on such a host, disable NUMA balancing
+(`sysctl kernel.numa_balancing=0`); setting the registration options explicitly
+on a host that keeps NUMA balancing brings the stalls back.
 To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
 startup:
 
@@ -1736,15 +1745,29 @@ The ZMQ publisher sends three frames: topic bytes, an 8-byte big-endian sequence
 number, and a msgpack payload. The payload is an array-like `KVEventBatch`:
 
 ```python
-[timestamp, [["BlockStored", [block_hash], parent_hash, token_ids, block_size, None, medium]], attn_dp_rank]
-[timestamp, [["BlockRemoved", [block_hash], medium]], attn_dp_rank]
+[timestamp, [["BlockStored", [block_hash, ...], parent_hash, token_ids, block_size, None, medium]], attn_dp_rank]
+[timestamp, [["BlockRemoved", [block_hash, ...], medium]], attn_dp_rank]
 ```
 
 This is vLLM's layout: the `None` is `lora_id`, and `medium` is `None` for
-the GPU cache or `"CPU_PINNED"` for the Host cache.
+the GPU cache, `"CPU_PINNED"` for the Host cache, or `"DISK"` for the Disk
+tier. Each `BlockStored` or `BlockRemoved` event may carry multiple block
+hashes (for `BlockStored`, `block_hashes` forms a linear `parent -> child`
+chain whose first block's parent is `parent_hash`, and `token_ids` is the
+concatenated token list across those blocks).
 
 With attention data parallelism, each attention DP rank publishes on an offset
 port from the configured endpoint.
+
+By default, the publisher coalesces single-round `BlockStored` linear
+`parent -> child` chains and contiguous same-medium `BlockRemoved` runs into
+multi-block wire events without adding cross-round batching delay, preserving
+phase boundaries and cross-medium parent-first / leaf-first ordering.
+`TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS` sets the maximum blocks per merged
+wire event (default `128`, valid range `0..=1024`). Subscribers that assume
+one block per event can roll back to byte-identical single-block payloads by
+setting `TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS=1` (or `0`). Malformed or
+out-of-range values fail startup.
 
 ### PD KV transfer metrics
 

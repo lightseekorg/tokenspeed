@@ -117,11 +117,10 @@ void holdCopyInBlocks(std::vector<std::vector<CacheBlockRef>>& held, std::vector
 }
 
 bool canConsumeReservedTokensInPlace(const CacheCoordinator& coordinator, std::span<const BlockTable> tables,
-                                     std::int32_t num_tokens, std::int32_t num_computed_tokens) {
+                                     std::int32_t num_tokens) {
     for (std::int32_t i = 0; i < coordinator.NumGroups(); ++i) {
         const BlockTable& table = tables[static_cast<std::size_t>(i)];
-        if (coordinator.GroupBlocksNeededFor(i, table, num_tokens) != 0 ||
-            coordinator.GroupHasReclaimableBlocksAt(i, table, num_computed_tokens)) {
+        if (coordinator.GroupBlocksNeededFor(i, table, num_tokens) != 0) {
             return false;
         }
     }
@@ -229,9 +228,18 @@ RequestProgress AdvanceRequestProgress(const Request& request, fsm::CacheProgres
 
 namespace {
 
+// Stamp the row's execution slot and mark the first forward under this
+// ForwardResources fresh (rows without a slot leave execution_slot_forwarded unset).
+void assignExecutionSlot(ForwardOperationBase& operation, Request& request, Role role) {
+    operation.execution_slot = request.ExecutionSlot(role);
+    if (operation.execution_slot != -1) {
+        operation.execution_slot_fresh = !std::exchange(request.ForwardResourcesRef().execution_slot_forwarded, true);
+    }
+}
+
 template <typename Event>
     requires(std::same_as<Event, fsm::SchedulePrefillFirstChunkEvent> || std::same_as<Event, fsm::SchedulePrefillEvent>)
-PrefillOperation applyPrefillEvent(Request& request, Event& event, const CacheCoordinator& coordinator,
+PrefillOperation applyPrefillEvent(Request& request, Event& event, Role role, const CacheCoordinator& coordinator,
                                    std::span<const std::string> group_ids) {
     request.Apply(event);
     const PrefillInfo info = request.CurrentPrefillInfo();
@@ -239,6 +247,7 @@ PrefillOperation applyPrefillEvent(Request& request, Event& event, const CacheCo
     PrefillOperation operation;
     operation.request_id = request.Id();
     operation.request_pool_index = request.RequestPoolIndex();
+    assignExecutionSlot(operation, request, role);
     operation.input_length = info.extend_len;
     operation.prefill_length = request.PrefillSize();
     operation.input_ids = info.input_ids;
@@ -262,8 +271,9 @@ PrefillOperation applyPrefillEvent(Request& request, Event& event, const CacheCo
     return operation;
 }
 
-DecodeOperation applyDecodeEvent(Request& request, fsm::ScheduleDecodeEvent event, std::int32_t decode_input_tokens,
-                                 const CacheCoordinator& coordinator, std::span<const std::string> group_ids) {
+DecodeOperation applyDecodeEvent(Request& request, fsm::ScheduleDecodeEvent event, Role role,
+                                 std::int32_t decode_input_tokens, const CacheCoordinator& coordinator,
+                                 std::span<const std::string> group_ids) {
     request.Apply(std::move(event));
 
     DecodeOperation operation{{
@@ -272,6 +282,7 @@ DecodeOperation applyDecodeEvent(Request& request, fsm::ScheduleDecodeEvent even
         .input_length = decode_input_tokens,
         .prefill_length = request.PrefillSize(),
     }};
+    assignExecutionSlot(operation, request, role);
     fillBlockTables(operation, request, coordinator, group_ids);
     return operation;
 }
@@ -596,7 +607,10 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                       .checkpoint = false});
         materialization.ApplyOutputDemand(demands);
         ReservePrefillDemands(demands, config_.cache_groups, reserve);
-        if (source != fsm::PrefillSource::kLocal) {
+        if (source == fsm::PrefillSource::kLocal) {
+            ShapeReplayablePrefillDemands(demands, config_.cache_groups,
+                                          CheckedInt32(std::int64_t{hit_tokens} + tokens));
+        } else {
             // A full-history group's blocks up to the landing's end land
             // whole and are not zeroed (GroupDemand::landed_tokens). Cached
             // windows already own the hit's blocks, including a fresh partial
@@ -853,6 +867,7 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
                                   .completes_prefill = tokens == unscheduled,
                                   .prompt_headroom_tokens = 0,
                               });
+        ShapeReplayablePrefillDemands(demands, config_.cache_groups, CheckedInt32(std::int64_t{first_pos} + tokens));
         return demands;
     };
     // The prompt end's copy-in blocks of the slots this chunk allocates.
@@ -970,9 +985,11 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
     const bool completed_checkpoint =
         cache_progress.state_checkpoint_tokens > 0 && num_computed_tokens >= cache_progress.state_checkpoint_tokens;
     // Between publication points, consuming an existing reserve cannot fail
-    // and does not change the hash chain, so it needs no admission.
+    // and does not change the hash chain, so it needs no admission. Reclaim any
+    // newly expired sliding-window blocks in place before advancing the frontier.
     if (!completed_page && !completed_checkpoint && state_step.kind != StateStep::Kind::kRotate &&
-        canConsumeReservedTokensInPlace(coordinator_, tables, reserve_tokens, num_computed_tokens)) {
+        canConsumeReservedTokensInPlace(coordinator_, tables, reserve_tokens)) {
+        coordinator_.ReclaimExpired(tables, num_computed_tokens);
         coordinator_.ConsumeReservedTokens(tables, reserve_tokens);
         if (state_step.kind == StateStep::Kind::kRelease) {
             coordinator_.ReleaseStateInputs(tables);
@@ -1047,7 +1064,7 @@ PrefillOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::S
     // The event consumes the Submitted state and with it any L3 Ready hold:
     // the admission's load pairs, and then the ordinary H2D ticket, own the
     // Host sources.
-    PrefillOperation operation = applyPrefillEvent(*request, event, coordinator_, cache_group_ids_);
+    PrefillOperation operation = applyPrefillEvent(*request, event, config_.role, coordinator_, cache_group_ids_);
     std::vector<BlockTransfer> load_pairs = event.TakeLoadPairs();
     if (!load_pairs.empty()) {
         load_back_operations.push_back(startPrefixLoad(*request, std::move(load_pairs)));
@@ -1056,7 +1073,7 @@ PrefillOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::S
 }
 
 PrefillOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::SchedulePrefillEvent event) {
-    return applyPrefillEvent(*request, event, coordinator_, cache_group_ids_);
+    return applyPrefillEvent(*request, event, config_.role, coordinator_, cache_group_ids_);
 }
 
 DecodeOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::ScheduleDecodeEvent event) {
@@ -1076,8 +1093,8 @@ DecodeOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::Sc
     std::vector<std::int32_t> spec_candidate_ids =
         config_.role == Role::kP && needs_bootstrap_token ? request->TakeSpecCandidates() : std::vector<std::int32_t>{};
     // The event builds a fresh Decoding, so the restore marker is consumed here.
-    DecodeOperation operation =
-        applyDecodeEvent(*request, std::move(event), config_.decode_input_tokens, coordinator_, cache_group_ids_);
+    DecodeOperation operation = applyDecodeEvent(*request, std::move(event), config_.role, config_.decode_input_tokens,
+                                                 coordinator_, cache_group_ids_);
     if (needs_explicit_token) {
         operation.decode_input_id = explicit_token;
         operation.spec_candidate_ids = std::move(spec_candidate_ids);
@@ -1260,6 +1277,11 @@ Scheduler::StateCommitPages Scheduler::liveDeferredStatePages(const Request& req
     if (request.NumComputedTokens() <= request.PrefillSize()) {
         return pages;  // no decode step has run, so no record has
     }
+    // Skip folding if no forward ran on this execution slot yet (e.g. restored
+    // and retracted before resuming; its live block is already folded).
+    if (!request.ExecutionSlotForwarded()) {
+        return pages;
+    }
     const std::vector<BlockTable>& tables = request.BlockTablesRef();
     for (std::uint32_t group = 0; group < tables.size(); ++group) {
         const std::span<const std::int32_t> page_ids = tables[group].PageIds();
@@ -1275,7 +1297,10 @@ void Scheduler::planStateFolds(const Request& victim, const StateCommitPages& li
     const std::vector<BlockTable>& tables = victim.BlockTablesRef();
     for (const auto& [group, page] : live_state) {
         if (tables[group].PageIds()[kLiveStateSlot] == page) {
-            plan.state_folds[cache_group_ids_[group]].emplace_back(victim.RequestPoolIndex(), page);
+            plan.state_folds[cache_group_ids_[group]].push_back(StateFold{
+                .page = page,
+                .execution_slot = victim.ExecutionSlot(config_.role),
+            });
         }
     }
 }
@@ -2006,7 +2031,11 @@ void Scheduler::buildPrefillWorkerPlan(AdmissionFeedback& feedback, PlanBuild& b
         if (request->Is<fsm::PrefillDone>()) {
             if (auto event = scheduleDecode(build.plan, feedback, request)) {
                 build.scheduled.insert(request);
-                build.remote_decode.emplace_back(applyEventAndBuildOperation(request, std::move(*event)));
+                DecodeOperation operation = applyEventAndBuildOperation(request, std::move(*event));
+                // The peer decodes it on an execution slot of its own.
+                operation.execution_slot = -1;
+                operation.execution_slot_fresh = false;
+                build.remote_decode.emplace_back(std::move(operation));
             }
         }
     }
@@ -2014,8 +2043,9 @@ void Scheduler::buildPrefillWorkerPlan(AdmissionFeedback& feedback, PlanBuild& b
     schedulePrefillWork(feedback, build, candidates, /*new_prompts_sealed=*/false);
 }
 
-// D role: decode worker. One restore rides beside the decode batch, then at
-// most ONE remote admission rides plan.remote_prefill beside it too.
+// D role: decode worker. One restore rides beside the decode batch, then up to
+// SchedulerConfig::max_remote_admissions_per_round (default 1) remote
+// admissions ride plan.remote_prefill beside it too.
 // Retraction picks decode victims and retries the blocked admission in the
 // same round. Nothing on this role is ever Prefilling: a prompt is the peer's
 // work, and a retracted request comes back by restore, never by a local
@@ -2038,18 +2068,19 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
     // prefills use only the remaining execution capacity.
     scheduleDecodeBatch(feedback, build, candidates);
 
-    // Phase 3: at most one remote admission -- the whole prompt reserves at
-    // once, so admitting a queue's worth in one round would drain the pool
-    // before any of their KV arrives. It rides plan.remote_prefill beside
-    // the decode batch: no token budget, no batch slot. No
-    // TrackScheduledForward: the peer runs this prefill, so no forward of
-    // this engine's is out against the pages; the RemotePrefilling state it
-    // enters is what holds them (pdTransferInFlight). As in
-    // scheduleLocalPrefillWork, nothing is admitted after a lone-request
-    // compaction in the plan.
+    // Phase 3: bounded remote admissions (SchedulerConfig::max_remote_admissions_per_round)
+    // -- the whole prompt reserves at once, so capping per-round admissions prevents a
+    // queue burst from draining the pool before any of their KV arrives. It rides
+    // plan.remote_prefill beside the decode batch: no token budget, no batch slot.
+    // No TrackScheduledForward: the peer runs this prefill, so no forward of this
+    // engine's is out against the pages; the RemotePrefilling state it enters is what
+    // holds them (pdTransferInFlight). As in scheduleLocalPrefillWork, nothing is
+    // admitted after a lone-request compaction in the plan.
     if (!new_prompts_sealed) {
+        std::int32_t admitted_remote = 0;
         for (Request* request : candidates) {
-            if (lone_requests_.ActedInPlan()) {
+            if (lone_requests_.ActedInPlan() || admitted_remote >= config_.max_remote_admissions_per_round ||
+                req_pool_allocator_.AvailableSlots() == 0) {
                 break;
             }
             if (!request->Is<fsm::Submitted>()) {
@@ -2062,9 +2093,8 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
                                                          /*must_complete=*/false)) {
                 build.scheduled.insert(request);
                 build.remote_prefill.emplace_back(std::move(*admitted));
-                break;
-            }
-            if (feedback.admission_failed) {
+                ++admitted_remote;
+            } else if (feedback.admission_failed) {
                 spdlog::debug("[Scheduler] decode preallocation blocked: rid={} prompt_tokens={}", request->Id(),
                               request->PrefillSize());
                 feedback.NoteCapacityBlocked(request);

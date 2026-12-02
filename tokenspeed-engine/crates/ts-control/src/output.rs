@@ -1277,6 +1277,10 @@ impl OutputProcessor {
             .push_back((rid.to_owned(), Instant::now()));
     }
 
+    pub(crate) fn has_pending_abort(&self, rid: &str) -> bool {
+        self.pending_aborts.iter().any(|(id, _)| id == rid)
+    }
+
     /// Drop aborts that waited too long for their request.
     pub fn sweep_pending_aborts(&mut self) {
         while let Some((_, at)) = self.pending_aborts.front() {

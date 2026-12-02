@@ -31,6 +31,76 @@ mod support;
 use support::*;
 
 #[test]
+fn a_slow_embedding_can_land_after_the_unclaimed_room_timeout() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0u8; BYTES];
+    let bootstrap_timeout = Duration::from_millis(600);
+    let mut pair = pair_configured(
+        library.path().to_path_buf(),
+        &source,
+        &destination,
+        bootstrap_timeout,
+        None,
+        0,
+        "early",
+        None,
+        Duration::from_secs(10),
+        true,
+    );
+    let (mut mesh, group) = single_rank();
+    let rid = "slow-embedding";
+    let b = &pair.bootstrap;
+    let q = ts_pd::readiness::Queries::start(1).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let _ticket = q.watch(9, b.clone(), deadline).unwrap();
+    // Observe the real P endpoint before starting the simulated encoder delay.
+    let (_, groups): (String, Vec<Vec<(String, String)>>) =
+        ureq::get(&format!("http://127.0.0.1:{}/epd-route", b.port))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+    let (addr, nonce) = &groups[0][0];
+    let url = format!("http://{addr}/ready?instance={nonce}&rooms={}", b.room);
+    let pending_until = Instant::now() + bootstrap_timeout * 3;
+    while Instant::now() < pending_until {
+        let state: Vec<i8> = ureq::get(&url).call().unwrap().into_json().unwrap();
+        assert_eq!(state, [0]);
+        assert!(q.decisions().next().is_none());
+        assert!(!pair.decode.has_in_flight());
+        thread::sleep(Duration::from_millis(50));
+    }
+    pair.prefill.register(rid, b).unwrap();
+    let version = loop {
+        if let Some((id, room, status)) = q.decisions().next() {
+            assert_eq!((id, room), (9, b.room));
+            break status.unwrap();
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    };
+    pair.decode
+        .register_at_route(rid, b, Some(version))
+        .unwrap();
+    assert_eq!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.into())
+    );
+    pair.admit(rid);
+    assert_eq!(
+        next_event(&mut pair.prefill, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.into())
+    );
+    pair.send(rid, 777, vec![]).unwrap();
+    assert!(matches!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::RemotePrefillDone(_)
+    ));
+    assert!(landed(&destination, &source));
+}
+
+#[test]
 fn expired_prefill_rejects_late_decode_manifest_promptly() {
     let library = native::NativeLibrary::new();
     let source = pattern();

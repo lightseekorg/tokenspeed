@@ -151,7 +151,7 @@ def is_amd_runner(runner: str) -> bool:
 
 
 def is_npu_runner(runner: str) -> bool:
-    return runner == "tokenspeed-npu-arm64"
+    return runner.startswith("tokenspeed-npu-arm64-")
 
 
 def is_cpu_only_runner(runner: str) -> bool:

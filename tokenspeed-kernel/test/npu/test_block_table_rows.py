@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Exact NPU parity for the compact-row expansion Torch fallback."""
+"""Exact NPU parity for compact-row expansion against the Torch reference."""
 
 import pytest
 import torch

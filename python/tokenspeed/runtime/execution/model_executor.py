@@ -48,7 +48,12 @@ from tokenspeed_kernel.ops.tuning import (
     set_autotune_process_group,
 )
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.workspace import set_zeroed_state_region
+from tokenspeed_kernel.workspace import (
+    register_workspace_region as register_kernel_workspace_region,
+)
+from tokenspeed_kernel.workspace import (
+    set_zeroed_state_region,
+)
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.configs.utils import get_rope_parameters
@@ -672,6 +677,9 @@ class ModelExecutor:
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=config.enable_memory_saver, device=config.device
         )
+        register_kernel_workspace_region(
+            partial(self.memory_saver_adapter.named_region, "workspace")
+        )
         register_hc_workspace_region(self.memory_saver_adapter)
         # Split-K and arrival counters (eager buffers and capture arenas) keep
         # their zeros and addresses across a release.
@@ -889,6 +897,8 @@ class ModelExecutor:
         self.attn_backend.bind_request_stop_flags(
             self.runtime_states.stopped, self.request_ends
         )
+        # Each forward row's execution slot; padding rows hold max_bs + 1.
+        self.attn_backend.bind_execution_slots(self.input_buffers.execution_slots_buf)
         self._configure_for_pools()
 
         # Backend-declared CUDA-graph support, AND-composed over the target
@@ -1063,6 +1073,12 @@ class ModelExecutor:
         self.runtime_states.reset_states(
             slots, torch.zeros_like(slots, dtype=torch.int32)
         )
+        # Reset execution slots after the last fill so capture dummy forwards
+        # never read served slots.
+        self.device_module.current_stream(self.device).wait_stream(
+            self.execution_stream
+        )
+        self.input_buffers.reset_row_slots()
 
     def release_graphs(self) -> None:
         """Drop the captured graphs and unfreeze the workspace they pinned.
@@ -2960,6 +2976,13 @@ class ModelExecutor:
                 runtime_states=self.runtime_states,
                 total_tokens=total_tokens,
             )
+            fresh_execution_slots = self.input_buffers.fresh_execution_slots()
+            if fresh_execution_slots.numel():
+                # Runs on execution_stream after any fold_deferred_state in this
+                # plan; clear workspace left behind by each slot's prior owner.
+                self.attn_backend.reset_execution_workspace(
+                    fresh_execution_slots, stream=self.execution_stream
+                )
             state_group_ids = self._state_group_ids()
             if (
                 self.config.overlap_schedule_depth > 0

@@ -340,6 +340,7 @@ struct HostConfig {
     /// An EPD prefill node: it receives image embeddings from encode
     /// workers.
     epd_receive_enabled: bool,
+    epd_admission: Option<(usize, std::time::Duration)>,
     /// Grammar-constrained decoding's settings, if it is on.
     grammar: Option<GrammarConfig>,
     /// The data plane fills bitmasks from the matchers' committed state.
@@ -638,6 +639,16 @@ impl HostConfig {
             l3,
             disk: disk_settings(&config.getattr("disk")?)?,
             eplb: Eplb::from_python(&config.getattr("eplb")?)?,
+            epd_admission: config
+                .getattr("epd_admission_max_waiting")?
+                .extract::<Option<usize>>()?
+                .map(|limit| -> PyResult<_> {
+                    let secs: f64 = config.getattr("epd_admission_timeout_s")?.extract()?;
+                    let timeout = std::time::Duration::try_from_secs_f64(secs)
+                        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+                    Ok((limit, timeout))
+                })
+                .transpose()?,
             epd_receive_enabled: config.getattr("epd_receive_enabled")?.extract()?,
             grammar: {
                 let grammar = config.getattr("grammar")?;
@@ -1031,6 +1042,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         batch_log: config.batch_log.clone(),
         kv_events: config.kv_events,
         epd_receive_enabled: config.epd_receive_enabled,
+        epd_admission: config.epd_admission,
         eager_grammar: config.eager_grammar,
         prefill_delay: config.prefill_delay,
     };
