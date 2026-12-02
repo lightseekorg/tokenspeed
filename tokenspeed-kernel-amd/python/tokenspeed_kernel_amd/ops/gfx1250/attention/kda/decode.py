@@ -113,6 +113,33 @@ def _kda_qkvd_indices(head_idx, H: gl.constexpr, D: gl.constexpr):
 
 
 @gluon.jit
+def _kda_step_inputs(
+    token,
+    normalized_q,
+    normalized_k,
+    decays,
+    vectors,
+    scalars,
+    DECAY_COLUMN: gl.constexpr,
+    ROW: gl.constexpr,
+    PANEL: gl.constexpr,
+    D: gl.constexpr,
+    TOKEN_WIDTH: gl.constexpr,
+    KEY_LAYOUT: gl.constexpr,
+    VALUE_LAYOUT: gl.constexpr,
+):
+    """Load one step's key vectors and its value, beta and K.Q panel rows."""
+    return (
+        normalized_q.index(token).load(KEY_LAYOUT),
+        normalized_k.index(token).load(KEY_LAYOUT),
+        decays.index(token).slice(DECAY_COLUMN, D, dim=0).load(KEY_LAYOUT),
+        vectors.index(token).slice(2 * D + ROW, PANEL, dim=0).load(VALUE_LAYOUT),
+        scalars.index(token).slice(ROW, PANEL, dim=0).load(VALUE_LAYOUT),
+        scalars.index(TOKEN_WIDTH + token).slice(ROW, PANEL, dim=0).load(VALUE_LAYOUT),
+    )
+
+
+@gluon.jit
 def _kda_staged_replay(
     running,
     staged_u,
@@ -611,20 +638,12 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
         broadcast + gl.sum(k_rows * q_rows, axis=1)[:, None]
     )
 
-    q_values = ()
-    k_values = ()
-    decay_values = ()
-    for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
-        q_values += (normalized_q.index(token_offset).load(key_layout),)
-        k_values += (normalized_k.index(token_offset).load(key_layout),)
-        if raw_g is None:
-            decay_values += (projected_decay.index(token_offset).load(key_layout),)
-        else:
-            decay_values += (
-                shared_vectors.index(token_offset)
-                .slice(3 * D, D, dim=0)
-                .load(key_layout),
-            )
+    if raw_g is None:
+        decays = projected_decay
+        decay_column: gl.constexpr = 0
+    else:
+        decays = shared_vectors
+        decay_column: gl.constexpr = 3 * D
 
     # Steps leave outputs and corrections in LDS and the global stores wait
     # for the last step: a store between dependent steps stalls the next.
@@ -664,25 +683,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
                 ) * D + key_offsets[None, :]
                 running = gl.load(state_pool + read_base + panel_offsets).to(gl.float32)
 
-            value_panels = ()
-            beta_panels = ()
-            key_query_panels = ()
-            for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
-                value_panels += (
-                    shared_vectors.index(token_offset)
-                    .slice(2 * D + panel_idx * PANEL, PANEL, dim=0)
-                    .load(value_layout),
-                )
-                beta_panels += (
-                    token_scalars.index(token_offset)
-                    .slice(panel_idx * PANEL, PANEL, dim=0)
-                    .load(value_layout),
-                )
-                key_query_panels += (
-                    token_scalars.index(TOKEN_WIDTH + token_offset)
-                    .slice(panel_idx * PANEL, PANEL, dim=0)
-                    .load(value_layout),
-                )
             if STAGED_RECORDS > 0:
                 running = _kda_staged_replay(
                     running,
@@ -721,22 +721,60 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
                     STAGED_RECORDS,
                 )
 
-            for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
-                running *= decay_values[token_offset][None, :]
-                running, panel_out, delta = _kda_recurrent_step(
-                    running,
-                    k_values[token_offset],
-                    q_values[token_offset],
-                    value_panels[token_offset],
-                    beta_panels[token_offset],
-                    key_query_panels[token_offset],
+            # Cold instruction fetch costs far more than the steps' LDS reads,
+            # so the steps run as a loop over the live tokens, each reading
+            # the next step's rows ahead of its own update.
+            q_value, k_value, decay, value_panel, beta_panel, key_query_panel = (
+                _kda_step_inputs(
+                    0,
+                    normalized_q,
+                    normalized_k,
+                    decays,
+                    shared_vectors,
+                    token_scalars,
+                    decay_column,
+                    panel_idx * PANEL,
+                    PANEL,
+                    D,
+                    TOKEN_WIDTH,
+                    key_layout,
+                    value_layout,
                 )
-                output_rows.index(token_offset).slice(
+            )
+            for step in range(token_count.to(gl.int32)):
+                next_q, next_k, next_decay, next_value, next_beta, next_key_query = (
+                    _kda_step_inputs(
+                        gl.minimum(step + 1, TOKEN_WIDTH - 1),
+                        normalized_q,
+                        normalized_k,
+                        decays,
+                        shared_vectors,
+                        token_scalars,
+                        decay_column,
+                        panel_idx * PANEL,
+                        PANEL,
+                        D,
+                        TOKEN_WIDTH,
+                        key_layout,
+                        value_layout,
+                    )
+                )
+                running *= decay[None, :]
+                running, panel_out, delta = _kda_recurrent_step(
+                    running, k_value, q_value, value_panel, beta_panel, key_query_panel
+                )
+                output_rows.index(step).slice(
                     panel_idx * PANEL, PANEL, dim=0
                 ).store(panel_out.to(output.dtype.element_ty))
-                delta_rows.index(token_offset).slice(
+                delta_rows.index(step).slice(
                     panel_idx * PANEL, PANEL, dim=0
                 ).store(delta)
+                q_value = next_q
+                k_value = next_k
+                decay = next_decay
+                value_panel = next_value
+                beta_panel = next_beta
+                key_query_panel = next_key_query
 
     # Each store is one wide tile per program. Buffer stores drop masked
     # lanes by offset rather than branching around the store.
