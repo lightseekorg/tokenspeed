@@ -597,6 +597,19 @@ with (live rows, stage bucket): each physical row is one counted token.
 Only padded stages update the pair and restore (1, 1) in a `finally`
 before eager narrowing or the next forward. Exact fits use (1, 1) directly.
 
+Fused `bf16_mega_gate` routing follows the same workspace and stream rules:
+each CUDA stream's first non-empty uncaptured launch runs under the `workspace`
+named region (`set_mega_gate_workspace_region`) so DeepGEMM's persistent
+per-stream barrier stays off the ordinary allocator pool, and capturing on an
+uninitialized stream fails closed. Inputs are padded to canonical warmed power-of-two
+buckets (`1`, `16..65536`, warmed upfront via `mega_gate_warmup_token_counts` up
+to `65536`; unchunked batches above `65536` fall back cleanly to the unfused
+router) so arbitrary serving batch sizes never compile new `bf16_mega_gate` cubins. Direct
+`mega_mhc -> symm_buffer` activation staging only fires on uncaptured forwards
+(eager prefill); captured `PrefillGraph` (`BreakableCapture`) segments and
+decode CUDA graphs skip direct staging and continue staging activations through
+`stage_mxfp4_mega_moe_inputs`.
+
 For full decode the pair counts requests, so one pair serves the replay's forwards
 of different rows per request, such as the DeepSeek V4.1 target's rows and
 its DSpark drafter's block rows, where a row mask would need one per row
