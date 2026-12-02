@@ -445,7 +445,7 @@ class DeepseekV4MoE(nn.Module):
         return self.config.norm_topk_prob
 
     def get_moe_routed_weights(self) -> list[torch.Tensor]:
-        """Return routed experts' physical slot tensors, ``[num_local, ...]`` each."""
+        """Returns each routed expert parameter's physical slot tensor."""
         return [
             param.data
             for name, param in self.experts.named_parameters()

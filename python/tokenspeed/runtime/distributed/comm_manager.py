@@ -121,12 +121,27 @@ def local_moe_input_row_segment(
     padded_global_num_tokens: Sequence[int],
     live_global_num_tokens: Sequence[int],
 ) -> tuple[int, int]:
-    """``(rows, live_rows)`` of this rank's own local rows before all-to-all EP.
+    """Return ``(rows, live_rows)`` for this rank before all-to-all EP.
 
-    Under all-to-all EP (MegaMoE, DeepEP, Gluon Petit), the router sees only the
-    rows produced on this rank by ``post_attn_comm`` rather than the all-gather
-    across the MoE TP-EP group: either the whole attention-DP group when
-    attention TP equals MoE TPxEP, or this rank's scattered shard otherwise.
+    Under all-to-all EP (MegaMoE, DeepEP, Gluon Petit), the router sees only
+    the rows produced on this rank by ``post_attn_comm`` rather than the
+    all-gather across the MoE TP-EP group: either the whole attention-DP group
+    when attention TP equals MoE TPxEP, or this rank's scattered shard
+    otherwise.
+
+    Args:
+        mapping: Parallel layout describing attention and MoE groups.
+        padded_global_num_tokens: Padded token counts indexed by global rank.
+        live_global_num_tokens: Real token counts indexed by global rank; a
+            rank's live rows occupy the prefix of its padded rows.
+
+    Returns:
+        ``(rows, live_rows)`` with ``live_rows <= rows`` for this rank's local
+        router input.
+
+    Raises:
+        ValueError: If either token-count sequence does not have
+            ``mapping.world_size`` entries.
     """
     if (
         len(padded_global_num_tokens) != mapping.world_size
@@ -156,7 +171,7 @@ def moe_input_row_segments(
     padded_global_num_tokens: Sequence[int],
     live_global_num_tokens: Sequence[int],
 ) -> list[tuple[int, int]]:
-    """``(rows, live_rows)`` of each segment of the MoE layers' input, in row order.
+    """Return ``(rows, live_rows)`` for each MoE input segment, in row order.
 
     Mirrors the row layout ``CommManager.post_attn_comm`` and ``pre_moe_comm``
     produce for a padded forward (a decode graph replayed at a ladder batch

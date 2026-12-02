@@ -118,15 +118,15 @@ class ExpertLoadRowMask:
         return mask[:num_rows]
 
     def rows(self, num_rows: int) -> torch.Tensor:
-        """The ``[num_rows]`` view the router reads for a forward of that many rows."""
+        """Returns the ``[num_rows]`` live-row mask view for a forward."""
         return self._slice_mask(self.mask, num_rows)
 
     def local_rows(self, num_rows: int) -> torch.Tensor:
-        """The ``[num_rows]`` local-rank mask for routers running before all-to-all."""
+        """Returns the ``[num_rows]`` local-rank mask before all-to-all EP."""
         return self._slice_mask(self.local_mask, num_rows)
 
     def local_view(self) -> _LocalExpertLoadRowMask:
-        """Adapter exposing ``local_rows`` through ``.rows(num_rows)``."""
+        """Returns an adapter exposing ``local_rows`` as ``.rows``."""
         return _LocalExpertLoadRowMask(self)
 
     def mark_padded(
@@ -191,7 +191,11 @@ class LayerExpertLoad:
         rows: The model-wide live-row mask.
     """
 
-    def __init__(self, physical_load: torch.Tensor, rows: ExpertLoadRowMask) -> None:
+    def __init__(
+        self,
+        physical_load: torch.Tensor,
+        rows: ExpertLoadRowMask | _LocalExpertLoadRowMask,
+    ) -> None:
         self.physical_load = physical_load
         self.rows = rows
 

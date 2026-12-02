@@ -3340,7 +3340,8 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         )
 
     @property
-    def routed_experts_weights_of_layer(self):
+    def routed_experts_weights_of_layer(self) -> dict[int, list[torch.Tensor]]:
+        """Returns per-layer physical slot tensors of routed MoE experts."""
         return self._routed_experts_weights_of_layer.value
 
     def __init__(

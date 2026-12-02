@@ -5133,8 +5133,9 @@ def test_expert_placement_flags_and_replicated_checkpoint_load(monkeypatch, tmp_
 
     config = _loader_config()
     config.moe_intermediate_size = 2304
-    # 3 layers x 4 logical experts -> 8 physical slots (2 local slots per EP4 rank),
-    # with rank 1 holding replicas of logical expert 3 in both local slots on layer 0.
+    # 3 layers x 4 logical experts -> 8 physical slots (2 local slots per EP4
+    # rank), with rank 1 holding replicas of logical expert 3 in both local
+    # slots on layer 0.
     placement_map = torch.tensor(
         [
             [0, 1, 3, 3, 2, 0, 1, 2],
@@ -5152,6 +5153,12 @@ def test_expert_placement_flags_and_replicated_checkpoint_load(monkeypatch, tmp_
     )
     mapping = _mapping(1, 4, 4)
     _mock_loader_hardware(monkeypatch, mapping)
+    # Pin SM10 so MegaMoE keeps moe_intermediate_size=2304 across all runners
+    # (H100 and MI355 otherwise pad FP4 intermediates to 2560).
+    platform = replace(
+        current_platform(), vendor="nvidia", arch_version=ArchVersion(10, 0)
+    )
+    monkeypatch.setattr(v41, "current_platform", lambda: platform)
     monkeypatch.setitem(global_server_args_dict, "enable_eplb", True)
     monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 4)
     monkeypatch.setitem(global_server_args_dict, "ep_dispatch_algorithm", "static")
@@ -5172,12 +5179,12 @@ def test_expert_placement_flags_and_replicated_checkpoint_load(monkeypatch, tmp_
         rest = _bind_engram_tables(model, _checkpoint(config), tmp_path)
         model.load_weights(rest.items())
 
-        # Layer 0 rank 1 holds logical expert 3 in both physical slots (2 and 3).
+        # Layer 0 rank 1 holds logical expert 3 in physical slots 2 and 3.
         w13_l0 = model.model.layers[0].ffn.experts.w13_weight
         assert w13_l0.shape[0] == 2
         assert w13_l0.shape[1] == 2 * 2304
         assert torch.equal(w13_l0[0], w13_l0[1])
-        # Unpadded lanes keep the distinct value encoded for logical expert 3 (w1=1 -> 128+3*3+1=138).
+        # Unpadded lanes keep logical expert 3's encoded value (128+3*3+1=138).
         assert (w13_l0[0, : config.moe_intermediate_size] == 138).all()
         assert (w13_l0[0, config.moe_intermediate_size : 2304] == 0).all()
 
@@ -5252,26 +5259,25 @@ def test_v41_moe_placement_dispatch_and_load_recording(monkeypatch):
 
     x = torch.randn(2, 256, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
 
-    # All-to-all static EP maps logical 0->4 and 1->5 (rank 1's own nearest slots)
+    # All-to-all static EP maps logical 0->4 and 1->5 (rank 1's nearest slots)
     # and records only local_view rows when enabled.
     res_static = _make_moe("static", True)._compute_topk_output(x, None)
     assert isinstance(res_static, StandardTopKOutput)
+    assert res_static.router_logits is None
     assert res_static.topk_ids.tolist() == [[4, 5], [5, 4]]
     assert placement.physical_load[0].tolist() == [0, 0, 0, 0, 2, 2]
 
-    # ep_dispatch_algorithm == "fake" bypasses the fused gate and maps through physical replicas.
+    # ep_dispatch_algorithm == "fake" bypasses the fused gate and maps through
+    # physical replicas.
     placement.reset_load()
-    routing_inputs_called = []
     monkeypatch.setattr(
         v41.DeepseekV4MoE,
         "_routing_inputs",
-        lambda self, h, ids: (
-            routing_inputs_called.append(True)
-            or (torch.zeros(2, 4), torch.zeros(4), None, None)
-        ),
+        lambda self, h, ids: (torch.zeros(2, 4), torch.zeros(4), None, None),
     )
     res_fake = _make_moe("fake", True)._compute_topk_output(x, None)
-    assert routing_inputs_called == [True]
+    assert res_fake.router_logits is not None
+    assert res_fake.router_logits.shape == (2, 4)
     assert placement.physical_to_logical_map[0, res_fake.topk_ids].tolist() == [
         [0, 1],
         [1, 0],
@@ -5294,7 +5300,8 @@ def test_v41_moe_static_placement_and_slot_swap_parity(monkeypatch):
     config.n_routed_experts = 8
     config.num_experts_per_tok = 2
     config.moe_intermediate_size = 128
-    # 8 logical experts mapped across 12 physical slots (4 replicated experts across 2 EP ranks).
+    # 8 logical experts mapped across 12 physical slots (4 replicated across 2
+    # EP ranks).
     placement_row = torch.tensor(
         [[0, 1, 2, 3, 0, 1, 4, 5, 6, 7, 2, 3]], dtype=torch.int64, device=device
     )
@@ -5364,8 +5371,8 @@ def test_v41_moe_static_placement_and_slot_swap_parity(monkeypatch):
                 rtol=2e-3,
             )
 
-        # Verify EPLB slot-swap parity: swap physical slots 6 <-> 7 together with
-        # their physical slot weights and verify routed output invariance.
+        # Verify EPLB slot-swap parity: swap physical slots 6 <-> 7 with their
+        # physical slot weights and verify routed output invariance.
         slot_weights = torch.randn(
             placement_row.shape[1],
             config.hidden_size,
