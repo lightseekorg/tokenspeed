@@ -31,8 +31,9 @@ trtllm-gen's dynamic persistent scheduler. Such a kernel can retire one CTA of
 a cluster while its peer still signals it, which faults with "Cluster target
 block not present" (CUDA_EXCEPTION_17) every few million launches under steady
 decode (flashinfer-ai/flashinfer#6298). The cache key carries this policy, so
-tactics tuned before it re-tune. MXFP8 x MXFP4 tuning on SM107 keeps them: with
-FlashInfer 0.7.6's sm107a cubins, every such tactic ran without a fault and
+tactics tuned before it re-tune. Only MXFP8 x MXFP4 tuning on SM107 keeps them,
+the one combination verified so far rather than the only one the fault spares:
+with FlashInfer 0.7.6's sm107a cubins, every such tactic ran without a fault and
 within the reference tolerance at Kimi-K3.1 TP8 shapes from 1 to 16384 tokens,
 including CUDA-graph replay stress loops, and a sampled subset is clean under
 compute-sanitizer memcheck.
@@ -177,6 +178,22 @@ def _prefer_tile_32(tactics):
 _DYNAMIC_PERSISTENT_SCHEDULER = 1
 _CLUSTER_POLICY_TAG = "tokenspeed-no-cluster-persistent-v1"
 _SM107_MXFP4_CLUSTER_POLICY_TAG = "tokenspeed-sm107-mxfp4-cluster-persistent-v1"
+
+
+def _cluster_persistent_verified(
+    dtype_act: str, dtype_weights: str, capability: tuple[int, int]
+) -> bool:
+    """Whether tuning keeps cluster-persistent tactics for these dtypes and device.
+
+    Args:
+        dtype_act: ``DtypeTrtllmGen`` name of the activations.
+        dtype_weights: ``DtypeTrtllmGen`` name of the weights.
+        capability: CUDA compute capability of the device.
+
+    Returns:
+        True only for MXFP8 x MXFP4 on SM107, the verified combination.
+    """
+    return (dtype_act, dtype_weights, capability) == ("MxE4m3", "MxE2m1", (10, 7))
 
 
 def _cluster_persistent_configs(metainfo: str) -> frozenset[int]:
@@ -351,12 +368,10 @@ def _entrypoints():
                 return "tokenspeed-kimi-k3-tile32-v1"
             return None
 
-        def _keeps_cluster_persistent(self) -> bool:
-            """Whether tuning keeps cluster-persistent tactics: MXFP8 x MXFP4 on SM107."""
-            return (
-                self.dtype_act == DtypeTrtllmGen.MxE4m3
-                and self.dtype_weights == DtypeTrtllmGen.MxE2m1
-                and torch.cuda.get_device_capability() == (10, 7)
+        def _keeps_cluster_persistent(self, capability: tuple[int, int]) -> bool:
+            """Whether tuning keeps cluster-persistent tactics on this device."""
+            return _cluster_persistent_verified(
+                self.dtype_act.name, self.dtype_weights.name, capability
             )
 
         def cache_key_for_profile(self, key):
@@ -364,7 +379,7 @@ def _entrypoints():
             tag = self._tile_32_tag(key.nearest_profile[hidden_index][0])
             policy = (
                 _SM107_MXFP4_CLUSTER_POLICY_TAG
-                if self._keeps_cluster_persistent()
+                if self._keeps_cluster_persistent(torch.cuda.get_device_capability())
                 else _CLUSTER_POLICY_TAG
             )
             extras = (*key.extras, policy)
@@ -374,13 +389,13 @@ def _entrypoints():
 
         def get_valid_tactics(self, inputs, profile):
             tactics = super().get_valid_tactics(inputs, profile)
-            if tactics and not self._keeps_cluster_persistent():
+            capability = torch.cuda.get_device_capability()
+            if tactics and not self._keeps_cluster_persistent(capability):
                 # Same module choice as FlashInfer's get_trtllm_moe_sm100_module.
-                enable_rubin = torch.cuda.get_device_capability() == (10, 7)
                 tactics = _without_cluster_persistent(
                     tactics,
                     self.get_factorized_tactic_space(inputs),
-                    _module_cluster_persistent_configs(enable_rubin),
+                    _module_cluster_persistent_configs(capability == (10, 7)),
                 )
             num_tokens = MoeRunnerInputs.from_list(inputs).hidden_states.shape[0]
             if self._tile_32_tag(num_tokens) is not None:

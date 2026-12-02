@@ -30,6 +30,7 @@ from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
     _SM107_MXFP4_CLUSTER_POLICY_TAG,
     _clone,
     _cluster_persistent_configs,
+    _cluster_persistent_verified,
     _entrypoints,
     _module_cluster_persistent_configs,
     _prefer_tile_32,
@@ -106,7 +107,7 @@ def _moe_runner_and_inputs(
             return tactics
 
         def trtllm_get_valid_moe_factorizations(self, *query_key):
-            # No batched-GEMM config has index -1, so the cluster filter keeps all.
+            # Config -1 is never cluster-persistent; first_fc1_config may name one.
             return [
                 [8, 1, first_fc1_config, -1, 1],
                 [32, 2, -1, -1, 1],
@@ -282,6 +283,23 @@ def test_kimi_k3_decode_valid_tactics_keep_tile_32(num_tokens, targeted):
     assert runner.get_valid_tactics(inputs, None) == expected
 
 
+@pytest.mark.parametrize(
+    ("dtype_act", "dtype_weights", "capability", "kept"),
+    [
+        ("MxE4m3", "MxE2m1", (10, 7), True),
+        ("MxE4m3", "MxE2m1", (10, 3), False),
+        ("MxE4m3", "MxE2m1", (10, 0), False),
+        ("MxE4m3", "E2m1", (10, 7), False),
+        ("Bfloat16", "MxE2m1", (10, 7), False),
+        ("E2m1", "E2m1", (10, 7), False),
+    ],
+)
+def test_cluster_persistent_tactics_are_kept_only_where_verified(
+    dtype_act, dtype_weights, capability, kept
+):
+    assert _cluster_persistent_verified(dtype_act, dtype_weights, capability) is kept
+
+
 def _is_sm107():
     return torch.cuda.get_device_capability() == (10, 7)
 
@@ -319,6 +337,7 @@ def test_sm107_mxfp4_policy_keeps_cluster_persistent_tactics(
     if kept_on_sm107 and _is_sm107():
         assert runner.get_valid_tactics(inputs, None) == tactics
         assert key.extras == (*extras, _SM107_MXFP4_CLUSTER_POLICY_TAG)
+        assert key.extras != (*extras, _CLUSTER_POLICY_TAG)
     else:
         assert runner.get_valid_tactics(inputs, None) == [tactics[1]]
         assert key.extras == (*extras, _CLUSTER_POLICY_TAG)
