@@ -128,6 +128,7 @@ class SamplingBackendConfig:
     # Attention TP group for sampler-output broadcast (rank 0 wins).
     tp_group: tuple[int, ...] | None = None
     enable_tp_sync: bool = True
+    global_decode_graph_dp_size: int = 1
 
     @classmethod
     def from_server_args(
@@ -174,6 +175,12 @@ class SamplingBackendConfig:
             random_seed=random_seed,
             tp_group=tp_group,
             enable_tp_sync=not server_args.disable_sampling_tp_sync,
+            global_decode_graph_dp_size=(
+                server_args.mapping.attn.dp_size
+                if server_args.mapping is not None
+                and not server_args.enable_dp_local_cuda_graph
+                else 1
+            ),
         )
 
 

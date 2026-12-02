@@ -31,9 +31,9 @@ Design constraints (all hold by construction):
 - **Graph-safe / no sync.** Fixed-shape device ops on a persistent flag
   buffer; flags OR in-graph and are zeroed once per step outside it, so
   multi-cycle decode graphs accumulate correctly.
-- **Near-zero cost.** Detection is one fused ``amax`` reduction over the
-  logits (NaN propagates through ``amax``; no ``[rows, vocab]`` mask) plus
-  ops on ``[bs]``-sized vectors; sanitize is one ``nan_to_num_``.
+- **Low overhead.** Ascend fixed-width decode fuses audit and sanitation.
+  Other layouts use an ``amax`` reduction (NaN propagates through it) plus
+  ops on ``[bs]``-sized vectors and one ``nan_to_num_`` pass.
 - **Rank-consistent.** OOV flags derive from already-broadcast token ids;
   logits flags rely on the bit-identical-logits-per-rank assumption the
   conditional sampling broadcast already depends on.
@@ -100,7 +100,31 @@ class NanGuard:
         logits = logits_output.next_token_logits
         if logits.shape[0] == 0:
             return
-        if logits_output.logits_layout_plan is None:
+        plan = logits_output.logits_layout_plan
+        if (
+            logits.device.type == "npu"
+            and logits.dtype in (torch.float32, torch.bfloat16)
+            and logits.shape[1] > 0
+            and logits.stride(-1) == 1
+            and ctx.decode_query_indptr is None
+            and ctx.num_extends == 0
+            and ctx.bs > 0
+        ):
+            if plan is None:
+                audit_bs, width = ctx.bs, ctx.output_layout.decode_width
+            else:
+                width = plan.num_tokens_per_req
+                audit_bs = logits.shape[0] // width
+            if logits.shape[0] == audit_bs * width:
+                # This NPU-only diagnostic keeps its decode geometry and
+                # scratch local to the fused audit. Other layouts use Torch.
+                from tokenspeed_kernel_npu.ops.sampling import nan_audit_decode_npu
+
+                nan_audit_decode_npu(
+                    logits, self.flags, audit_bs, width, record_flags=plan is None
+                )
+                return
+        if plan is None:
             rows = torch.isnan(logits.amax(dim=-1))
             if ctx.decode_query_indptr is None:
                 self._or_per_request(rows, ctx)
@@ -131,6 +155,22 @@ class NanGuard:
         Catches corruption past the logits (sampler/verify kernel output) and
         covers DP-sharded steps. Token ids are already rank-synced here.
         """
+        layout = ctx.output_layout
+        if (
+            output_tokens.device.type == "npu"
+            and ctx.num_extends == 0
+            and ctx.bs > 0
+            and layout.num_decodes == ctx.bs
+            and output_tokens.ndim == 1
+            and output_tokens.numel() >= layout.num_output_tokens
+        ):
+            # The NPU-only diagnostic above and this check share the flags.
+            from tokenspeed_kernel_npu.ops.sampling import nan_merge_oov_decode_npu
+
+            nan_merge_oov_decode_npu(
+                output_tokens, self.flags, ctx.bs, layout.decode_width, vocab_size
+            )
+            return
         self._or_per_request((output_tokens < 0) | (output_tokens >= vocab_size), ctx)
 
     def audit_input_logprob_targets(

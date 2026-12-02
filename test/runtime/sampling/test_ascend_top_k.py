@@ -75,8 +75,9 @@ def test_finite_top_k_cap_and_disabled_survive_graph_replay(top_p, implicit_cap)
         assert [p.top_k for p in params] == [k if k != -1 else 1 << 30 for k in ks]
 
     def probabilities():
-        scalars = backend._gather_sampling_scalars(indices)
-        return backend._sampling_probs(logits, *scalars)
+        scaled_logits = backend._prepare_scaled_logits(logits, indices, 1, "nonfinite")
+        _, top_ks, top_ps, min_ps = backend._gather_sampling_scalars(indices)
+        return backend._sampling_probs(scaled_logits, top_ks, top_ps, min_ps)
 
     def check(probs, ks):
         actual = probs.cpu()

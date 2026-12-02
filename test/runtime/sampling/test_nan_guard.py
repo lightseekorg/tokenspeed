@@ -18,10 +18,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""CPU unit tests for the executor NaN guard (execution/nan_guard.py)."""
+"""Unit tests and Ascend decode parity for the executor NaN guard."""
 
 from __future__ import annotations
 
+import os
+
+import pytest
 import torch
 
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -29,6 +32,7 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.nan_guard import NanGuard
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+from tokenspeed.runtime.sampling.logits_layout import LogitsLayoutPlan
 
 NAN = float("nan")
 
@@ -165,3 +169,127 @@ def test_flags_cpu_returns_this_steps_flags():
 
     assert flags.device.type == "cpu"
     assert flags.tolist() == [0, 1]
+
+
+@pytest.fixture
+def npu_device():
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("requires Ascend NPU")
+    return torch.device("npu", torch.npu.current_device())
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("sharded", [False, True])
+def test_npu_decode_audit_and_oov_match_torch(npu_device, dtype, sharded):
+    bs, width, vocab_size = 4, 3, 4099
+    ctx = _ctx(bs=bs, width=width)
+    plan = LogitsLayoutPlan(bs, bs, bs, width) if sharded else None
+    rows = width if sharded else bs * width
+    logits = torch.full((rows, vocab_size + 5), 17.0, dtype=dtype)
+    logits[-1, vocab_size - 1] = NAN
+    logits[0, 0] = float("inf")
+    logits[1, 1] = float("-inf")
+
+    token_storage = torch.full((bs * width + 1, 2), -1, dtype=torch.int32)
+    tokens = token_storage[:, 0]
+    tokens.copy_(torch.arange(tokens.shape[0], dtype=torch.int32))
+    tokens[width - 1] = -1
+    tokens[3 * width - 1] = vocab_size
+    tokens[-1] = -1  # Outside the logical output span.
+
+    cpu_storage, npu_storage = logits.clone(), logits.to(npu_device)
+    cpu_guard, npu_guard = NanGuard(bs + 1, "cpu"), NanGuard(bs + 1, npu_device)
+    for guard in (cpu_guard, npu_guard):
+        guard.flags[1] = 1  # Retain flags from an earlier cycle.
+    for guard, storage in ((cpu_guard, cpu_storage), (npu_guard, npu_storage)):
+        guard.audit_logits(_logits_output(storage[:, :vocab_size], plan), ctx)
+
+    assert cpu_guard.flags.tolist() == [0, 1, 0, int(not sharded), 0]
+    assert torch.equal(npu_guard.flags.cpu(), cpu_guard.flags)
+    assert torch.equal(npu_storage.cpu(), cpu_storage)
+    assert torch.all(cpu_storage[:, vocab_size:] == 17)
+
+    cpu_guard.merge_oov(tokens, ctx, vocab_size)
+    npu_guard.merge_oov(token_storage.to(npu_device)[:, 0], ctx, vocab_size)
+    assert cpu_guard.flags.tolist() == [1, 1, 1, int(not sharded), 0]
+    assert torch.equal(npu_guard.flags.cpu(), cpu_guard.flags)
+
+
+def test_npu_decode_audit_uses_64_bit_row_offsets(npu_device):
+    if torch.npu.mem_get_info()[0] < 10 * 1024**3:
+        pytest.skip("requires 10 GiB of free device memory")
+    row_stride = (1 << 31) + 64
+    storage = torch.empty(row_stride + 64, dtype=torch.float32, device=npu_device)
+    logits = storage.as_strided((2, 64), (row_stride, 1))
+    logits[0].fill_(1)
+    logits[1].fill_(NAN)
+    guard = NanGuard(2, npu_device)
+
+    guard.audit_logits(_logits_output(logits), _ctx(bs=2))
+
+    assert guard.flags.cpu().tolist() == [0, 1]
+    assert torch.equal(logits[0].cpu(), torch.ones(64))
+    assert torch.equal(logits[1].cpu(), torch.full((64,), -1e30))
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1",
+    reason="requires RUN_NPU_MEMORY_SAVER_TESTS=1 and an exclusively assigned NPU",
+)
+def test_npu_decode_audit_replays_after_repeated_release(npu_device):
+    pytest.importorskip("torch_npu_memory_saver")
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    saver = TorchMemorySaverAdapter.create(enable=True, device=str(npu_device))
+    ctx = _ctx(bs=2, width=3)
+    with saver.named_region("runtime_states"):
+        guard = NanGuard(2, npu_device)
+        logits = torch.zeros((6, 4099), device=npu_device)
+    output = _logits_output(logits)
+    ptr = guard.flags.data_ptr()
+    saver.validate_allocations(
+        [("weights", "NaN flags", ptr, guard.flags.untyped_storage().nbytes())],
+        graphs=[],
+    )
+
+    guard.audit_logits(output, ctx)
+    torch.npu.synchronize(npu_device)
+    torch.npu.empty_cache()
+    ordinary_bytes = torch.npu.memory_reserved(npu_device)
+    graph = torch.npu.NPUGraph()
+    try:
+        with saver.npu_graph(
+            graph,
+            pool=None,
+            stream=torch.npu.Stream(device=npu_device),
+            tag="acl_graph",
+            policy="discard",
+            pool_scope="decode",
+            auto_dispatch_capture=True,
+        ):
+            guard.audit_logits(output, ctx)
+        for row in (2, 5, 2):
+            guard.reset(2)
+            logits.zero_()
+            logits[row, -1] = NAN
+            graph.replay()
+            torch.npu.synchronize(npu_device)
+            expected = [int(row < 3), int(row >= 3)]
+            assert guard.flags.cpu().tolist() == expected
+            assert logits[row, -1].item() == torch.tensor(-1e30).item()
+
+            saver.pause("acl_graph")
+            saver.pause("weights")
+            torch.npu.empty_cache()
+            assert torch.npu.memory_reserved(npu_device) <= ordinary_bytes
+            saver.resume("weights")
+            saver.resume("acl_graph")
+            assert guard.flags.data_ptr() == ptr
+            assert guard.flags.cpu().tolist() == expected
+    finally:
+        saver.resume()
+        graph.reset()
+        torch.npu.synchronize(npu_device)

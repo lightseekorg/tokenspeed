@@ -607,9 +607,19 @@ class RuntimeStates:
     def mark_spec_candidates_drafted(self, req_pool_indices: torch.Tensor) -> None:
         """The drafter wrote these slots' next-step rows: their candidates are real.
 
-        Tensor-only (``index_fill_``), so it records into a decode graph with
-        the row writes it follows.
+        Tensor-only, so it records into a decode graph with the row writes
+        it follows.
         """
+        if self.spec_candidates_ready.device.type == "npu":
+            # A direct NPU scatter avoids the transposes in aclnnInplaceIndexFill.
+            from tokenspeed_kernel_npu.ops.sampling import (
+                mark_spec_candidates_drafted_npu,
+            )
+
+            mark_spec_candidates_drafted_npu(
+                self.spec_candidates_ready, req_pool_indices
+            )
+            return
         self.spec_candidates_ready.index_fill_(0, req_pool_indices, True)
 
     def write_remote_spec_candidate_ids(

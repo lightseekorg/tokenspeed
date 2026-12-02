@@ -1146,6 +1146,15 @@ spell that `block_size` differently:
 
 A checkpoint that declares no `block_size` leaves both flags as given.
 
+`ascend_full` uses fused argmax for eager batches whose requests all have
+`top_k=1`, including `temperature=0`. Set
+`TOKENSPEED_ASCEND_SAMPLING_GREEDY_GRAPH=1` to capture and replay the
+`ascend_greedy` variant for those batches. The toggle defaults to `0`.
+With the variant enabled, multi-rank attention TP and globally padded
+attention DP require `top_k=1` on every request so all participating ranks,
+including idle ranks, select the same graph. Enabling output logprobs
+keeps Ascend sampling on the dense path.
+
 A checkpoint whose architecture is `DFlash2DraftModel` uses the same `DFLASH`
 launch method. TokenSpeed selects its grouped-convolution and candidate-selector
 runtime from the checkpoint architecture, so you need no separate algorithm

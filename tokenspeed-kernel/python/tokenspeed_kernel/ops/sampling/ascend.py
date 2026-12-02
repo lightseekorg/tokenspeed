@@ -24,7 +24,11 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import ErrorClass, error_fn
 
 SamplingWorkspace = ErrorClass
+accumulate_accepted_prefix_npu = error_fn
+accumulate_counts_single_npu = error_fn
 chain_speculative_sampling_target_only = error_fn
+fused_nan_penalties_bias_argmax_npu = error_fn
+fused_nan_penalties_bias_temp = error_fn
 fused_topk_topp_renorm = error_fn
 min_p_renorm_prob = error_fn
 sample_from_probs = error_fn
@@ -33,7 +37,11 @@ verify_chain_greedy = error_fn
 if current_platform().is_npu:
     from tokenspeed_kernel_npu.ops.sampling import (
         SamplingWorkspace,
+        accumulate_accepted_prefix_npu,
+        accumulate_counts_single_npu,
         chain_speculative_sampling_target_only,
+        fused_nan_penalties_bias_argmax_npu,
+        fused_nan_penalties_bias_temp,
         fused_topk_topp_renorm,
         min_p_renorm_prob,
         sample_from_probs,
@@ -42,7 +50,11 @@ if current_platform().is_npu:
 
 __all__ = [
     "SamplingWorkspace",
+    "accumulate_accepted_prefix_npu",
+    "accumulate_counts_single_npu",
     "chain_speculative_sampling_target_only",
+    "fused_nan_penalties_bias_argmax_npu",
+    "fused_nan_penalties_bias_temp",
     "fused_topk_topp_renorm",
     "min_p_renorm_prob",
     "sample_from_probs",

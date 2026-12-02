@@ -91,6 +91,9 @@ class FullSamplingBackendBase(PooledSamplingBackend):
         self._rep_pen_pool = torch.ones(
             (pool_rows,), dtype=torch.bfloat16, device=config.device
         )
+        self._has_logit_bias_pool = torch.zeros(
+            (pool_rows,), dtype=torch.int8, device=config.device
+        )
 
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         super()._reset_slot(pool_idx, sp)
@@ -100,6 +103,7 @@ class FullSamplingBackendBase(PooledSamplingBackend):
         self._rep_pen_pool[pool_idx].fill_(float(sp.repetition_penalty))
         self._counts[pool_idx].fill_(0)
         self._logit_bias[pool_idx].fill_(0.0)
+        self._has_logit_bias_pool[pool_idx].fill_(0)
 
         bias_map = getattr(sp, "logit_bias", None)
         if not bias_map:
@@ -120,9 +124,26 @@ class FullSamplingBackendBase(PooledSamplingBackend):
             dtype=self._logit_bias.dtype,
         )
         self._logit_bias[pool_idx, token_ids] = bias_values
+        self._has_logit_bias_pool[pool_idx].fill_(1)
 
     def reset_capture_state(self) -> None:
         self._counts[0].fill_(0)
+        self._has_logit_bias_pool[0].fill_(0)
+
+    def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
+        return [
+            self._temperature_pool[slot],
+            self._top_k_pool[slot],
+            self._top_p_pool[slot],
+            self._seed_pool[slot],
+            self._counts[slot],
+            self._logit_bias[slot],
+            self._min_p_pool[slot],
+            self._freq_pen_pool[slot],
+            self._pres_pen_pool[slot],
+            self._rep_pen_pool[slot],
+            self._has_logit_bias_pool[slot],
+        ]
 
     @nvtx_range("sampling:penalties", color="yellow")
     def _apply_penalties_and_bias_for_indices(
