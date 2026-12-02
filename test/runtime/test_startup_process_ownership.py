@@ -260,6 +260,7 @@ def _run_launcher(
             )
             if exit_grace_s is not None:
                 patch.setattr(engine_module, "_SCHEDULER_EXIT_GRACE_S", exit_grace_s)
+                patch.setattr(engine_module, "_SCHEDULER_CLEANUP_JOIN_S", exit_grace_s)
             status = 0
             try:
                 engine_module.launch_scheduler_headless(
