@@ -32,7 +32,7 @@ from tokenspeed.runtime.utils.triton import tl, triton
 logger = get_colorful_logger(__name__)
 
 
-@triton.jit(do_not_specialize=["max_pages", "uniform_input_length"])
+@triton.jit(do_not_specialize=["max_pages", "uniform_input_length", "row_stride"])
 def compute_out_cache_loc_kernel(
     # Input pointers
     input_lengths_ptr,  # [batch_size] or None for uniform mode
@@ -45,6 +45,10 @@ def compute_out_cache_loc_kernel(
     uniform_input_length,  # used when input_lengths_ptr is None
     page_size: tl.constexpr,
     max_pages,  # runtime: constexpr here recompiles per page-table width
+    row_stride,
+    column_stride,
+    start_stride,
+    out_stride,
     BLOCK_SIZE: tl.constexpr,
 ):
     """
@@ -71,20 +75,20 @@ def compute_out_cache_loc_kernel(
 
     ``max_pages`` is a runtime scalar: the page table's width grows with
     context, so specializing on it recompiles the kernel once per distinct
-    width. It only feeds the overflow test, the clamp and the row stride,
-    none of which need a compile-time constant.
+    width. The logical width bounds the lookup; the row and column strides
+    address the underlying storage.
     """
     tl.static_assert(out_cache_loc_ptr.dtype.element_ty == tl.int64)
     # Program ID represents which request we're processing
     req_idx = tl.program_id(0).to(tl.int64)
 
-    valid_cache_len = tl.load(cache_start_ptr + req_idx).to(tl.int64)
+    valid_cache_len = tl.load(cache_start_ptr + req_idx * start_stride).to(tl.int64)
 
     if input_lengths_ptr is not None:
         input_length = tl.load(input_lengths_ptr + req_idx)
         # Always load from cumsum, use 0 index for first request to ensure type consistency
         offset_idx = tl.where(req_idx > 0, req_idx - 1, 0)
-        output_offset = tl.load(cumsum_lengths_ptr + offset_idx)
+        output_offset = tl.load(cumsum_lengths_ptr + offset_idx).to(tl.int64)
         # Zero out offset for first request
         output_offset = tl.where(req_idx > 0, output_offset, 0)
     else:
@@ -111,7 +115,7 @@ def compute_out_cache_loc_kernel(
         offsets_in_page = positions % page_size
 
         # Load page IDs from the batch-ordered page table.
-        page_ptrs = page_table_ptr + req_idx * max_pages + page_indices
+        page_ptrs = page_table_ptr + req_idx * row_stride + page_indices * column_stride
         page_ids = tl.load(page_ptrs, mask=mask, other=0).to(tl.int64)
 
         # Compute physical cache locations
@@ -124,7 +128,7 @@ def compute_out_cache_loc_kernel(
         cache_locs = tl.where(overflow | (page_ids <= 0), 0, cache_locs)
 
         # Store to output
-        output_ptrs = out_cache_loc_ptr + output_offset + token_offsets
+        output_ptrs = out_cache_loc_ptr + (output_offset + token_offsets) * out_stride
         tl.store(output_ptrs, cache_locs, mask=mask)
 
 
@@ -293,6 +297,12 @@ def compute_out_cache_loc_uniform(
     """
     batch_size = cache_start.shape[0]
     max_pages = page_table.shape[1]
+    num_tokens = batch_size * uniform_input_length
+    if out_cache_loc_ptr.shape[0] < num_tokens:
+        raise RuntimeError(
+            f"uniform write-location buffer holds {out_cache_loc_ptr.shape[0]} slots, "
+            f"need {num_tokens}"
+        )
 
     BLOCK_SIZE = 128
     grid = (batch_size,)
@@ -306,5 +316,9 @@ def compute_out_cache_loc_uniform(
         uniform_input_length,
         page_size=page_size,
         max_pages=max_pages,
+        row_stride=page_table.stride(0),
+        column_stride=page_table.stride(1),
+        start_stride=cache_start.stride(0),
+        out_stride=out_cache_loc_ptr.stride(0),
         BLOCK_SIZE=BLOCK_SIZE,
     )
