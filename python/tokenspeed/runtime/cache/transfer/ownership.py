@@ -207,12 +207,25 @@ class BlockOwnerTranslation:
         device_blocks: Sequence[int] | np.ndarray,
         host_blocks: Sequence[int] | np.ndarray,
     ) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...]]:
-        """Translate columnar ``(group_ids, device_blocks, host_blocks)`` in bulk.
+        """Translate columnar transfer block IDs into per-group arrays.
 
-        Returns ``(device_groups, host_groups)`` where each entry ``g`` is a
-        1-D ``int64`` NumPy array of this rank's owned local block IDs for group
-        ``g`` in input order, preserving the validation guarantees of
-        :meth:`owned_positions` without per-row Python tuple boxing.
+        Preserves the validation guarantees of :meth:`owned_positions` without
+        per-row Python tuple boxing.
+
+        Args:
+            group_ids: Cache group index for each transfer row.
+            device_blocks: 1-based virtual device block ID for each row.
+            host_blocks: 1-based virtual host block ID for each row.
+
+        Returns:
+            A ``(device_groups, host_groups)`` pair of tuples whose ``g``-th
+            entry is a 1-D ``int64`` NumPy array of this rank's owned local
+            block IDs for group ``g`` in input order.
+
+        Raises:
+            ValueError: If input lengths differ, a null block (``<= 0``) is
+                passed, or a device/host pair belongs to different ranks.
+            IndexError: If a group index or block ID is out of range.
         """
         groups_arr = np.asarray(group_ids, dtype=np.int64).reshape(-1)
         dev_arr = np.asarray(device_blocks, dtype=np.int64).reshape(-1)

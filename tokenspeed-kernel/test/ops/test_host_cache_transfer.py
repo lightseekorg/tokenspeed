@@ -1743,6 +1743,9 @@ def test_load_block_transfers_columnar_matches_legacy_and_validates(
     assert len(batch) == 5
     assert bool(batch)
     assert batch == [(0, 3, 2), (0, 64, 8), (0, 5, 4), (1, 2, 1), (1, 16, 2)]
+    assert BlockTransferBatch.__hash__ is None
+    with pytest.raises(TypeError, match="unhashable"):
+        hash(batch)
 
     n_col, off_col = workspace_col.load_block_transfers(batch, geometry=geometry)
     n_ref, off_ref = workspace_ref.load_block_transfers(legacy, geometry=geometry)
@@ -1791,14 +1794,18 @@ def test_load_block_transfers_columnar_matches_legacy_and_validates(
         (0, 0, 0),
     )
 
-    # Scale check over 12,000 blocks.
+    # Scale check over 12,000 blocks (median of 5 runs to avoid CI jitter).
     n = 12_000
     g0 = np.full(n // 2, 1, dtype=np.int64)
     g1 = np.full(n // 2, 2, dtype=np.int64)
     large_batch = BlockTransferBatch.from_group_pairs((g0, g1), (g0, g1))
     workspace_col.load_block_transfers(large_batch, geometry=geometry)
-    t0 = time.perf_counter()
-    count, offsets = workspace_col.load_block_transfers(large_batch, geometry=geometry)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    samples_ms = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        count, offsets = workspace_col.load_block_transfers(
+            large_batch, geometry=geometry
+        )
+        samples_ms.append((time.perf_counter() - t0) * 1000.0)
     assert (count, offsets) == (n, (0, n // 2, n))
-    assert elapsed_ms < 25.0
+    assert sorted(samples_ms)[2] < 25.0

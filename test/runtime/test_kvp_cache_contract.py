@@ -163,11 +163,10 @@ def test_owned_group_pairs_matches_owned_positions_and_validates(rank):
         d_col = [r[1] for r in rows]
         h_col = [r[2] for r in rows]
         d_groups, h_groups = owners.owned_group_pairs(g_col, d_col, h_col)
-        flattened = [
-            (g, int(d), int(h))
-            for g, (da, ha) in enumerate(zip(d_groups, h_groups, strict=True))
-            for d, h in zip(da.tolist(), ha.tolist(), strict=True)
-        ]
+        flattened = []
+        for g, (da, ha) in enumerate(zip(d_groups, h_groups, strict=True)):
+            for d, h in zip(da.tolist(), ha.tolist(), strict=True):
+                flattened.append((g, int(d), int(h)))
         assert flattened == [row for _, row in owners.owned_positions(rows)]
 
     with pytest.raises(ValueError, match="null block"):
@@ -217,7 +216,8 @@ def test_owned_group_pairs_handles_12k_blocks_in_sublinear_python_time():
     assert d_groups[1].size == n // 3
     assert np.array_equal(d_groups[1], np.arange(3, n + 1, 3, dtype=np.int64))
     assert np.array_equal(h_groups[1], d_groups[1])
-    # Typically <0.5ms; 25ms ceiling catches O(N) Python regression without CI flakiness.
+    # Typically <0.5ms; 25ms ceiling catches O(N) Python regressions without
+    # CI flakiness.
     assert sorted(samples_ms)[2] < 25.0
 
 

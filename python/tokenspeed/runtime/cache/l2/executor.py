@@ -169,6 +169,12 @@ class _BlockTransferAccumulator:
         device_groups: tuple[np.ndarray, ...],
         host_groups: tuple[np.ndarray, ...],
     ) -> None:
+        """Append per-group local block-ID arrays into the accumulator.
+
+        Args:
+            device_groups: Per-group 1-D ``int64`` device block-ID arrays.
+            host_groups: Per-group 1-D ``int64`` host block-ID arrays.
+        """
         if self._device_chunks is None:
             self._device_chunks = [[] for _ in range(self._num_groups)]
             self._host_chunks = [[] for _ in range(self._num_groups)]
@@ -179,6 +185,11 @@ class _BlockTransferAccumulator:
                 self._host_chunks[group].append(host_ids)
 
     def build(self) -> BlockTransferBatch:
+        """Materialize accumulated per-group chunks as a batch.
+
+        Returns:
+            A :class:`BlockTransferBatch` with concatenated arrays per group.
+        """
         if self._device_chunks is None or self._host_chunks is None:
             empty = (_EMPTY_BLOCK_ARRAY,) * self._num_groups
             return BlockTransferBatch(

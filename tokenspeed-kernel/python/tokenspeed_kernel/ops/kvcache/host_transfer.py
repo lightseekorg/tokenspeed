@@ -130,15 +130,24 @@ class HostTransferMode:
         return self.backend in ("triton", "staged_dma")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class BlockTransferBatch:
-    """Bucketed columnar block pairs ``(device_groups, host_groups)`` by cache group.
+    """Bucketed columnar block pairs grouped by cache group.
 
-    Each entry in ``device_groups`` and ``host_groups`` is a 1-D ``int64`` NumPy
-    array of 1-based local block IDs for that group. Implements ``__len__``,
-    ``__bool__``, and ``__iter__`` so existing inspection/mock consumers continue
-    to see ``(group_index, device_block_id, host_block_id)`` triples lazily while
-    workspace staging copies directly without Python tuple boxing.
+    Each entry in ``device_groups`` and ``host_groups`` is a 1-D ``int64``
+    NumPy array of 1-based local block IDs for that group. Implements
+    ``__len__``, ``__bool__``, and ``__iter__`` so existing inspection/mock
+    consumers continue to see ``(group_index, device_block_id, host_block_id)``
+    triples lazily while workspace staging copies directly without Python tuple
+    boxing.
+
+    Attributes:
+        device_groups: Per-group 1-D ``int64`` NumPy arrays of 1-based local
+            device block IDs.
+        host_groups: Per-group 1-D ``int64`` NumPy arrays of 1-based local host
+            block IDs matching ``device_groups`` elementwise.
+        group_counts: Number of block pairs in each cache group.
+        total_blocks: Total number of block pairs across all cache groups.
     """
 
     device_groups: tuple[np.ndarray, ...]
@@ -152,6 +161,23 @@ class BlockTransferBatch:
         device_groups: Sequence[np.ndarray],
         host_groups: Sequence[np.ndarray],
     ) -> BlockTransferBatch:
+        """Build a validated batch from per-group block-ID sequences.
+
+        Args:
+            device_groups: Per-group 1-D sequences of 1-based local device
+                block IDs, normalized to ``int64`` NumPy arrays.
+            host_groups: Per-group 1-D sequences of 1-based local host block
+                IDs, normalized to ``int64`` NumPy arrays.
+
+        Returns:
+            A :class:`BlockTransferBatch` containing normalized per-group
+            ``int64`` arrays, per-group counts, and total block count.
+
+        Raises:
+            ValueError: If ``device_groups`` and ``host_groups`` cover
+                different numbers of groups, or if any group entry is not a
+                matching pair of 1-D arrays.
+        """
         if len(device_groups) != len(host_groups):
             raise ValueError("device_groups and host_groups must cover the same groups")
         norm_device: list[np.ndarray] = []

@@ -776,6 +776,72 @@ def test_copy_batch_timing_is_shared_and_reports_unsupported_device():
     assert sample.complete(ObservationBatch((), 1)).dropped == 2
 
 
+def test_copy_batch_timing_validates_block_transfer_batch_group_count():
+    import numpy as np
+    from tokenspeed_kernel.ops.kvcache.host_transfer import BlockTransferBatch
+
+    from tokenspeed.runtime.cache.transfer.layout import CacheField, CacheGroupLayout
+    from tokenspeed.runtime.cache.transfer.observations import PendingCopyTiming
+
+    groups = (
+        CacheGroupLayout("history", 1, (CacheField("kv", 0, 0, 32, 32),)),
+        CacheGroupLayout("state", 1, (CacheField("state", 0, 0, 16, 16),)),
+    )
+    matching = BlockTransferBatch.from_group_pairs(
+        (np.array([1, 2], dtype=np.int64), np.array([3], dtype=np.int64)),
+        (np.array([4, 5], dtype=np.int64), np.array([6], dtype=np.int64)),
+    )
+    sample = PendingCopyTiming(
+        batch_id=13,
+        backend="dma",
+        groups=groups,
+        rows=matching,
+        device_kind="cpu",
+        device_module=Device(),
+        stream=Stream(),
+    )
+    assert sample.rows_by_group == (2, 1)
+    assert sample.bytes == 80
+
+    too_few = BlockTransferBatch.from_group_pairs(
+        (np.array([1], dtype=np.int64),),
+        (np.array([2], dtype=np.int64),),
+    )
+    with pytest.raises(ValueError, match="expected 2"):
+        PendingCopyTiming(
+            batch_id=14,
+            backend="dma",
+            groups=groups,
+            rows=too_few,
+            device_kind="cpu",
+            device_module=Device(),
+            stream=Stream(),
+        )
+
+    too_many = BlockTransferBatch.from_group_pairs(
+        (
+            np.array([1], dtype=np.int64),
+            np.array([2], dtype=np.int64),
+            np.array([3], dtype=np.int64),
+        ),
+        (
+            np.array([4], dtype=np.int64),
+            np.array([5], dtype=np.int64),
+            np.array([6], dtype=np.int64),
+        ),
+    )
+    with pytest.raises(ValueError, match="expected 2"):
+        PendingCopyTiming(
+            batch_id=15,
+            backend="dma",
+            groups=groups,
+            rows=too_many,
+            device_kind="cpu",
+            device_module=Device(),
+            stream=Stream(),
+        )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA copy stream")
 def test_copy_batch_timing_measures_completed_h2d_on_a_real_stream():
     from tokenspeed.runtime.cache.transfer.layout import CacheField, CacheGroupLayout

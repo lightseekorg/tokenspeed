@@ -111,9 +111,12 @@ class PendingCopyTiming:
         self, *, batch_id, backend, groups, rows, device_kind, device_module, stream
     ):
         if isinstance(rows, BlockTransferBatch):
+            if len(rows.group_counts) != len(groups):
+                raise ValueError(
+                    f"BlockTransferBatch has {len(rows.group_counts)} groups, "
+                    f"expected {len(groups)}"
+                )
             counts = list(rows.group_counts)
-            if len(counts) < len(groups):
-                counts.extend([0] * (len(groups) - len(counts)))
         else:
             counts = [0] * len(groups)
             for group, _device, _host in rows:
