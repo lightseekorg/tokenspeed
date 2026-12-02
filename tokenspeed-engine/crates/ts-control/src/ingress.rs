@@ -28,14 +28,14 @@
 use std::collections::BTreeSet;
 
 use ts_pd::{BootstrapInfo, EmbeddingItem};
-use ts_scheduler::{RequestSpec, profile};
+use ts_scheduler::{profile, RequestSpec};
 use ts_wire::{SamplingParams, StrOrList, TokenizedGenerateReqInput};
 
 use crate::{
     grammar::{ReasoningGrammar, ThinkingBudgetTokens},
     request::{
-        LogprobRequest, MAX_CACHE_SESSION_ID_BYTES, MAX_STOP_TOKEN_IDS, ReasoningTokens,
-        RequestState,
+        LogprobRequest, ReasoningTokens, RequestState, MAX_CACHE_SESSION_ID_BYTES,
+        MAX_STOP_TOKEN_IDS,
     },
     sampling,
 };
@@ -247,17 +247,17 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         use ts_metrics::RequestMedia;
         match request.multimodal_inputs.as_ref() {
             Some(inputs)
-                if inputs
-                    .mm_items
-                    .iter()
-                    .any(|item| {
-                        item.modality == ts_wire::Modality::Video
-                            || item.model_specific_data.get("metric_has_video").is_some_and(|flag| {
+                if inputs.mm_items.iter().any(|item| {
+                    item.modality == ts_wire::Modality::Video
+                        || item
+                            .model_specific_data
+                            .get("metric_has_video")
+                            .is_some_and(|flag| {
                                 matches!(flag.dtype.as_str(), "int64" | "<i8")
                                     && flag.shape == [1]
                                     && flag.data.as_ref() == 1i64.to_le_bytes()
                             })
-                    }) =>
+                }) =>
             {
                 RequestMedia::Video
             }
@@ -1580,7 +1580,11 @@ mod tests {
         let mut mixed = img.clone();
         mixed.model_specific_data = ts_wire::Dict(vec![(
             "metric_has_video".to_owned(),
-            ts_wire::Tensor { dtype: "int64".to_owned(), shape: vec![1], data: 1i64.to_le_bytes().to_vec().into() },
+            ts_wire::Tensor {
+                dtype: "int64".to_owned(),
+                shape: vec![1],
+                data: 1i64.to_le_bytes().to_vec().into(),
+            },
         )]);
         for (items, expected) in [
             (vec![mixed], RequestMedia::Video),

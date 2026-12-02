@@ -27,14 +27,14 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use ts_scheduler::{ForwardBatchView, ForwardEvent, ForwardEventKind, SchedulerAbortView, profile};
+use ts_scheduler::{profile, ForwardBatchView, ForwardEvent, ForwardEventKind, SchedulerAbortView};
 
 use ts_wire::output::FinishDetails;
 
 use crate::{
     codec::{Reader, Writer},
     request::{AbortCode, FinishReason, InputLogprobs, RequestState},
-    request_stats::{self, RequestTimings, wall_seconds},
+    request_stats::{self, wall_seconds, RequestTimings},
     request_timing::EventStamp,
 };
 

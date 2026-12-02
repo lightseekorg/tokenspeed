@@ -989,12 +989,26 @@ fn classified_samples_keep_video_separate_from_images_and_text() {
     let exporter = Exporter::new(&MetricsConfig {
         prometheus_dir: Some(directory.clone()),
         relay_endpoint: None,
-    }).unwrap();
-    let engine = EngineMetrics::new(&exporter, &EngineLabels {
-        model_name: "m".to_owned(), app_key: String::new(), dp_rank: 0,
-    });
-    for (media, value) in [(RequestMedia::Text, 1.0), (RequestMedia::Multimodal, 2.0), (RequestMedia::Video, 3.0)] {
-        for kind in [RequestMetricKind::Ttft, RequestMetricKind::Tpot, RequestMetricKind::PromptTokens] {
+    })
+    .unwrap();
+    let engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    for (media, value) in [
+        (RequestMedia::Text, 1.0),
+        (RequestMedia::Multimodal, 2.0),
+        (RequestMedia::Video, 3.0),
+    ] {
+        for kind in [
+            RequestMetricKind::Ttft,
+            RequestMetricKind::Tpot,
+            RequestMetricKind::PromptTokens,
+        ] {
             engine.observe_classified_request(kind, value, media);
         }
     }
