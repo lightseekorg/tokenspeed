@@ -694,6 +694,7 @@ def _check_prefill_count_weights_on_cuda():
     from tokenspeed.runtime.sampling.backends.flashinfer_full import (
         FlashInferFullSamplingBackend,
     )
+    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
     from tokenspeed.runtime.sampling.backends.triton_full import (
         TritonFullSamplingBackend,
     )
@@ -711,7 +712,11 @@ def _check_prefill_count_weights_on_cuda():
         logprob_order="torch",
     )
     params = [SamplingParams(seed=3), SamplingParams(seed=4)]
-    for backend_type in (FlashInferFullSamplingBackend, TritonFullSamplingBackend):
+    for backend_type in (
+        FlashInferFullSamplingBackend,
+        TritonFullSamplingBackend,
+        SonicSamplingBackend,
+    ):
         with saver.named_region("runtime_states"):
             backend = backend_type(config)
         weights = backend._sample_count_weights

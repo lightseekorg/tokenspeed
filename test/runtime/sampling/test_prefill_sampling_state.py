@@ -58,7 +58,9 @@ def test_provisional_draws_preserve_the_next_emitted_draw(width):
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires NVIDIA CUDA",
 )
-@pytest.mark.parametrize("name", ["flashinfer", "flashinfer_full", "triton_full"])
+@pytest.mark.parametrize(
+    "name", ["flashinfer", "flashinfer_full", "triton_full", "sonic"]
+)
 def test_cuda_chunk_preserves_request_state(name, monkeypatch):
     from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
@@ -68,6 +70,7 @@ def test_cuda_chunk_preserves_request_state(name, monkeypatch):
     from tokenspeed.runtime.sampling.backends.flashinfer_full import (
         FlashInferFullSamplingBackend,
     )
+    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
     from tokenspeed.runtime.sampling.backends.triton_full import (
         TritonFullSamplingBackend,
     )
@@ -76,6 +79,7 @@ def test_cuda_chunk_preserves_request_state(name, monkeypatch):
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     backend_type = {
+        "sonic": SonicSamplingBackend,
         "flashinfer": FlashInferSamplingBackend,
         "flashinfer_full": FlashInferFullSamplingBackend,
         "triton_full": TritonFullSamplingBackend,
@@ -112,9 +116,14 @@ def test_cuda_chunk_preserves_request_state(name, monkeypatch):
     split.prepare_step([10, 11], slots, params, 4)
     whole.prepare_step([10], slots[:1], params[:1], 4)
     assert torch.equal(draw(split, info, logits)[:1], draw(whole, info[:1], logits[:1]))
-    if name.endswith("_full"):
-        assert split._counts[1].sum().item() == 0
-        assert split._counts[3].sum().item() == 1
+    if name != "flashinfer":
+        split_counts, whole_counts = (
+            (split.state.decode_counts, whole.state.decode_counts)
+            if name == "sonic"
+            else (split._counts, whole._counts)
+        )
+        assert split_counts[1].sum().item() == 0
+        assert split_counts[3].sum().item() == 1
 
     # Both runs sample at the same final position for slot 1.
     def finish(backend, prefix):
@@ -136,5 +145,6 @@ def test_cuda_chunk_preserves_request_state(name, monkeypatch):
                 split._cpu_generator_per_slot[slot].get_state(),
                 whole._cpu_generator_per_slot[slot].get_state(),
             )
-    if name.endswith("_full"):
-        assert torch.equal(split._counts, whole._counts)
+    if name != "flashinfer":
+        # Slot zero is scratch for warmup, not a live request.
+        assert torch.equal(split_counts[slots], whole_counts[slots])
