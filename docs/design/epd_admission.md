@@ -43,7 +43,7 @@ a send-ring slot is available. Advertising P's staging addresses promptly
 lets ViT overlap with text execution. Running a native cache miss before P
 has any address would require E to compute into its own bounded cache
 independently of the send ring.
-[Native encode scheduling](../../tokenspeed-engine/crates/ts-control/src/encode.rs) · [Encoder embedding cache](../../python/tokenspeed/runtime/epd/encode_host.py)
+[Native encode scheduling][encode-scheduling] · [Encoder embedding cache][encoder-cache]
 
 ## 1. What a slow encoder costs text today
 
@@ -107,7 +107,7 @@ it on a subsequent reservation once the published storage and both copy-out
 and model-read fences have retired, including on cancellation. A detached
 tensor may still hold the same storage after the original tensor is gone. Returning its receive slot or receiving
 a PD manifest does not release that charge.
-[Receive pool geometry](../../python/tokenspeed/runtime/epd/recv_pool.py) · [Publication, shard rebuild and slot release](../../python/tokenspeed/runtime/epd/prefill_receive.py)
+[Receive pool geometry][receive-pool] · [Publication, shard rebuild and slot release][embedding-publisher]
 
 **P-ready is a property of one live PD attempt.** All required E writes have
 landed, their local publications are ordered, the P scheduler has accepted
@@ -117,7 +117,7 @@ Include ranks that receive only an empty manifest. The selected P DP group
 may confirm as a whole. An encoder acceptance ACK, one completed item or P's
 staging reduction alone is too early. Waiting for the first P forward would
 deadlock early PD because that forward requires D's manifest.
-[EPD staging and scheduler submission](../../tokenspeed-engine/crates/ts-control/src/event_loop.rs)
+[EPD staging and scheduler submission][event-loop-source]
 
 ## 3. Strict isolation on P and D
 
@@ -247,7 +247,7 @@ D runs with PP=1 in supported PD deployments, so this is attention-TP rank
 0 of the serving group. Separate attention-DP replicas admit their own
 requests independently. On P, the required manifest targets may span
 pipeline stages.
-[Event-loop rank groups](event-loop.md#the-process) · [PD topology validation](../../python/tokenspeed/runtime/utils/server_args.py)
+[Event-loop rank groups](event-loop.md#the-process) · [PD topology validation][server-args]
 
 The owner batches reads by P endpoint off the scheduling thread. For the
 first implementation it queries every rank of the P DP group selected by
@@ -262,7 +262,7 @@ route before using the policy. With N waiting rooms, F outstanding P ranks
 per room and polling period T, the uncapped rate is N × F / T query items
 per second. Rate-limit these reads separately from transfer and retirement
 traffic. KV completion keeps its existing set of expected P ranks.
-[Prefill peer](../../tokenspeed-engine/crates/ts-pd/src/prefill.rs) · [Decode peer](../../tokenspeed-engine/crates/ts-pd/src/decode.rs)
+[Prefill peer][prefill-peer] · [Decode peer][decode-peer]
 
 **One ordered decision on D.** At a round boundary the owner checks the
 deadline and route generation, then broadcasts a bounded list of
@@ -275,7 +275,7 @@ results for a cancelled or replaced attempt are ignored. If A is pending
 while B and C are ready, the owner can release B and C. If it relays B then
 C, every member submits B then C. The query thread performs no collective,
 and pending rooms add no per-request broadcast or reduction.
-[Replica control relay](../../tokenspeed-engine/crates/ts-control/src/event_loop.rs)
+[Replica control relay][event-loop-source]
 
 ### Deployment and bounds
 
@@ -323,7 +323,7 @@ route generation with Ready. The normal decode peer checks it again during
 KV bootstrap, including rank lookups, before advertising a manifest.
 Set `TS_HOST_LOG=info,ts_control::epd_admission=debug` to log a waiting
 attempt and its promotion by request ID and PD room.
-[Admission gate](../../tokenspeed-engine/crates/ts-control/src/epd_admission.rs) · [Rank readiness protocol](../../tokenspeed-engine/crates/ts-pd/src/readiness.rs)
+[Admission gate][admission-gate] · [Rank readiness protocol][readiness-protocol]
 
 ## 5. Deadlines, retirement and verification
 
@@ -356,3 +356,14 @@ generation. A timeout alone cannot establish safe reuse.
 | Let the last item land at 150 s with D already present and other time budgets available | Status reads create no unclaimed PD room. D promotes once after P-ready and early prefill starts after the complete manifest. |
 | Fill D and repeatedly reuse a small P receive pool, including a request with more items than slots | Reserved plus live tensor bytes stay within each rank's limit. An over-limit attempt exposes no address, rolls back on every rank and leaves text admissible. Record P round time, publish work, query rate, peak bytes and time waiting for D. |
 | Race a cancel or restart with partial item publication, a late rank reply or partial manifest fanout | One terminal result per attempt, no reuse before the applicable write fence, and no promotion from another generation or DP group. |
+
+[encode-scheduling]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/tokenspeed-engine/crates/ts-control/src/encode.rs
+[encoder-cache]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/python/tokenspeed/runtime/epd/encode_host.py
+[receive-pool]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/python/tokenspeed/runtime/epd/recv_pool.py
+[embedding-publisher]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/python/tokenspeed/runtime/epd/prefill_receive.py
+[event-loop-source]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/tokenspeed-engine/crates/ts-control/src/event_loop.rs
+[server-args]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/python/tokenspeed/runtime/utils/server_args.py
+[prefill-peer]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/tokenspeed-engine/crates/ts-pd/src/prefill.rs
+[decode-peer]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/tokenspeed-engine/crates/ts-pd/src/decode.rs
+[admission-gate]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/tokenspeed-engine/crates/ts-control/src/epd_admission.rs
+[readiness-protocol]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/tokenspeed-engine/crates/ts-pd/src/readiness.rs
