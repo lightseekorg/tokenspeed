@@ -19,8 +19,8 @@
 # SOFTWARE.
 
 """AMD DCP selection: the row-bounded logical top-k over owned rows of a
-table-wide buffer and the merge of every rank's candidates (GFX950), and each
-rank's owned share of the merged selection (GFX950 and GFX1250)."""
+table-wide buffer and each rank's owned share of the merged selection (GFX950
+and GFX1250), and the merge of every rank's candidates (GFX950)."""
 
 from __future__ import annotations
 
@@ -61,11 +61,14 @@ if is_cdna4():
         _select_owned_from_gathered_kernel,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (  # isort: skip
-        gluon_dsa_row_bounded_logical_topk_gfx950,
+        gluon_dsa_row_bounded_logical_topk_gfx950 as row_bounded_logical_topk,
     )
 else:
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_selection import (  # isort: skip
         _select_owned_from_gathered_kernel,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (  # isort: skip
+        gluon_dsa_row_bounded_logical_topk_gfx1250 as row_bounded_logical_topk,
     )
 
 gfx950_only = pytest.mark.skipif(not is_cdna4(), reason="a GFX950 Gluon kernel")
@@ -87,7 +90,6 @@ def _assert_row_topk(logits, offsets, counts, lengths, row, topk):
     )
 
 
-@gfx950_only
 @pytest.mark.parametrize(
     "topk,width",
     [
@@ -114,15 +116,12 @@ def test_row_bounded_topk_selects_each_rows_largest_owned_scores(topk, width):
     for row in range(rows):
         logits[row, int(lengths[row]) :] += 2.0
 
-    offsets, counts = gluon_dsa_row_bounded_logical_topk_gfx950(
-        logits, None, lengths, topk=topk
-    )
+    offsets, counts = row_bounded_logical_topk(logits, None, lengths, topk=topk)
 
     for row in range(rows):
         _assert_row_topk(logits, offsets, counts, lengths, row, topk)
 
 
-@gfx950_only
 def test_row_bounded_topk_reads_rows_past_int32_offsets():
     # A max-model-len-wide buffer whose last rows start past 2**31 logits;
     # the rows before them are empty and never read.
@@ -135,9 +134,7 @@ def test_row_bounded_topk_reads_rows_past_int32_offsets():
     starts = torch.zeros_like(lengths)
     assert (rows - tail) * logits.stride(0) > 2**31
 
-    offsets, counts = gluon_dsa_row_bounded_logical_topk_gfx950(
-        logits, starts, lengths, topk=topk
-    )
+    offsets, counts = row_bounded_logical_topk(logits, starts, lengths, topk=topk)
 
     assert (counts[:-tail] == 0).all()
     for row in range(rows - tail, rows):
