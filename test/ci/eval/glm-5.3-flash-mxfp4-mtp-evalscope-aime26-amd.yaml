@@ -1,5 +1,5 @@
 api_version: ci.tokenspeed.io/v1
-name: eval-glm-5.3-flash-fp8-mtp-aime26-amd
+name: eval-glm-5.3-flash-mxfp4-mtp-aime26-amd
 type: eval
 workflow_stage: model-test
 triggers:
@@ -20,14 +20,15 @@ install:
 server:
   command: >-
     ts serve
-    --model zai-org/GLM-5.3-Flash
-    --served-model-name glm-5.3-flash-fp8-mtp
+    --model amd/GLM-5.3-Flash-Quark-MXFP4
+    --served-model-name glm-5.3-flash-mxfp4-mtp
+    --quantization mxfp4
     --attn-tp-size 4
     --ep-size 1
     --language-model-only
-    --max-model-len 65536
+    --max-model-len 98304
     --max-num-seqs 16
-    --max-total-tokens 524288
+    --max-total-tokens 1572864
     --max-prefill-tokens 8192
     --chunked-prefill-size 8192
     --max-cudagraph-capture-size 16
@@ -58,7 +59,7 @@ eval:
   command: >-
     HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
     /tmp/evalscope-perf/bin/evalscope eval
-    --model glm-5.3-flash-fp8-mtp
+    --model glm-5.3-flash-mxfp4-mtp
     --api-url http://127.0.0.1:8000/v1
     --api-key EMPTY_TOKEN
     --datasets aime26
@@ -66,7 +67,7 @@ eval:
     --dataset-args '{"aime26":{"dataset_id":"math-ai/aime26"}}'
     --eval-batch-size 16
     --stream
-    --generation-config '{"do_sample":true,"temperature":1.0,"top_p":0.95,"seed":42,"max_tokens":65000,"extra_body":{"reasoning_effort":"max"}}'
+    --generation-config '{"do_sample":true,"temperature":1.0,"top_p":0.95,"seed":42,"max_tokens":96000,"extra_body":{"reasoning_effort":"max"}}'
 report:
   github_step_summary: true
-score_threshold: 0.75
+score_threshold: 0.83
