@@ -184,7 +184,7 @@ def _mxfp4_sparse_decode_kernel(
     stride_lse_h: tl.int64,
     stride_lse_s: tl.int64,
     stride_topk_t: tl.int64,
-    page_size: tl.int32,
+    page_size: gl.constexpr,
     page_stride: tl.int64,
     scale: tl.float32,
     num_heads: tl.int32,
