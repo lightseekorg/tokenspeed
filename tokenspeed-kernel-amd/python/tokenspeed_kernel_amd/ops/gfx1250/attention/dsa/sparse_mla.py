@@ -45,6 +45,7 @@ __all__ = [
     "gluon_dsa_kpool_prefill_logits_gfx1250",
     "gluon_dsa_kpool_prefill_plan_logits_gfx1250",
     "gluon_dsa_logical_topk_gfx1250",
+    "gluon_dsa_row_bounded_logical_topk_gfx1250",
     "launch_gluon_dsa_prefill_topk_fp8_gfx1250",
     "launch_gluon_dsa_prefill_topk_standard_gfx1250",
 ]
@@ -56,6 +57,12 @@ _RADIX2_BITS = gl.constexpr(_RADIX_BITS[2])
 _MAX_BUCKETS = gl.constexpr(1 << max(_RADIX_BITS))
 _TOPK_BLOCK_N = 4096
 _TOPK_NUM_WARPS = 16
+# Row-bounded selection plans for its rows' lengths, not the buffer's width:
+# KVP owned rows hold a few thousand columns of a table-wide buffer, so every
+# pass streams the row instead of compacting the first pass's bucket, over
+# tiles and warps twice the wide plan's, halving the dependent loads per pass.
+_ROW_BOUNDED_TOPK_BLOCK_N = 8192
+_ROW_BOUNDED_TOPK_NUM_WARPS = 32
 _TOPK_WAVES_PER_EU = 1
 _TOPK_HIST_REPLICAS = 4
 _TOPK_SHORT_HIST_REPLICAS = 2
@@ -729,7 +736,10 @@ def _dsa_wave32_radix_topk_kernel(
             candidate_end = candidate_end - (q_len_per_req - 1) + q_offset
     else:
         req = row
-        candidate_start = gl.load(row_starts + row).to(gl.int32)
+        if row_starts is None:
+            candidate_start = gl.full([], 0, gl.int32)
+        else:
+            candidate_start = gl.load(row_starts + row).to(gl.int32)
         candidate_end = gl.load(row_ends + row).to(gl.int32)
 
     candidate_len = gl.maximum(candidate_end - candidate_start, 0)
@@ -1618,7 +1628,7 @@ def _dsa_split_topk(
 
 def _dsa_topk_indices(
     logits: torch.Tensor,
-    row_starts: torch.Tensor,
+    row_starts: torch.Tensor | None,
     row_ends: torch.Tensor,
     *,
     topk: int,
@@ -1627,10 +1637,12 @@ def _dsa_topk_indices(
     block_table: torch.Tensor | None = None,
     page_size: int = 1,
     q_len_per_req: int = 1,
+    row_bounded: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if block_table is None:
         is_decode = False
-        block_table = row_starts
+        # No block table outside decode; any int32 pointer stands in.
+        block_table = row_ends
         block_table_cols = 0
     else:
         is_decode = True
@@ -1658,6 +1670,12 @@ def _dsa_topk_indices(
         num_warps = min(_DECODE_TOPK_NUM_WARPS, topk // 32)
         waves_per_eu = _DECODE_TOPK_WAVES_PER_EU
         hist_replicas = _DECODE_TOPK_HIST_REPLICAS
+        compact_cap = 0
+    elif row_bounded:
+        block_n = _ROW_BOUNDED_TOPK_BLOCK_N
+        num_warps = min(_ROW_BOUNDED_TOPK_NUM_WARPS, topk // 32)
+        waves_per_eu = _TOPK_WAVES_PER_EU
+        hist_replicas = _TOPK_SHORT_HIST_REPLICAS
         compact_cap = 0
     else:
         block_n = _TOPK_BLOCK_N
@@ -1722,6 +1740,72 @@ def gluon_dsa_logical_topk_gfx1250(
         Selected logical columns padded with ``-1`` and their valid counts.
     """
     topk = int(topk)
+    out, lens_out = _check_logical_topk_args(
+        logits, row_starts, row_ends, topk=topk, out=out, lens_out=lens_out
+    )
+    if logits.shape[0] == 0:
+        return out, lens_out
+    return _dsa_topk_indices(
+        logits,
+        row_starts,
+        row_ends,
+        topk=topk,
+        out=out,
+        lens_out=lens_out,
+    )
+
+
+def gluon_dsa_row_bounded_logical_topk_gfx1250(
+    logits: torch.Tensor,
+    row_starts: torch.Tensor | None,
+    row_ends: torch.Tensor,
+    *,
+    topk: int,
+    out: torch.Tensor | None = None,
+    lens_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`gluon_dsa_logical_topk_gfx1250` for rows whose ranges are far
+    narrower than ``logits``, such as KVP ranks' owned candidates in a
+    max-model-len-wide buffer.
+
+    Its plan follows the rows' lengths, not the buffer's width: every radix
+    pass streams the row, without the wide plan's compacted first-pass bucket.
+
+    Args and returns as :func:`gluon_dsa_logical_topk_gfx1250`, except that
+    ``row_starts`` may be None: every row then starts at column 0, without
+    a launch filling zeros to say so.
+    """
+    topk = int(topk)
+    out, lens_out = _check_logical_topk_args(
+        logits,
+        row_ends if row_starts is None else row_starts,
+        row_ends,
+        topk=topk,
+        out=out,
+        lens_out=lens_out,
+    )
+    if logits.shape[0] == 0:
+        return out, lens_out
+    return _dsa_topk_indices(
+        logits,
+        row_starts,
+        row_ends,
+        topk=topk,
+        out=out,
+        lens_out=lens_out,
+        row_bounded=True,
+    )
+
+
+def _check_logical_topk_args(
+    logits: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    *,
+    topk: int,
+    out: torch.Tensor | None,
+    lens_out: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     _check_topk_contract(topk)
     if logits.dim() != 2:
         raise ValueError(f"logits must be 2-D, got shape={tuple(logits.shape)}")
@@ -1771,17 +1855,7 @@ def gluon_dsa_logical_topk_gfx1250(
             "lens_out must be contiguous int32 on logits.device with shape "
             f"{(rows,)}"
         )
-
-    if rows == 0:
-        return out, lens_out
-    return _dsa_topk_indices(
-        logits,
-        row_starts,
-        row_ends,
-        topk=topk,
-        out=out,
-        lens_out=lens_out,
-    )
+    return out, lens_out
 
 
 def _check_kpool_score_inputs(

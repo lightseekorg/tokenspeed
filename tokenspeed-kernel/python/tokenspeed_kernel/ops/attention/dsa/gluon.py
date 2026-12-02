@@ -1235,7 +1235,7 @@ if current_platform().is_amd:
             owned_rows_logits_supported,
         )
         from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
-            gluon_dsa_logical_topk_gfx1250,
+            gluon_dsa_row_bounded_logical_topk_gfx1250,
             launch_gluon_dsa_owned_page_logits_gfx1250,
         )
 
@@ -1294,13 +1294,9 @@ if current_platform().is_amd:
                 mask_tail=False,
             )
         select_width = next(width for width in (512, 1024, 2048) if width >= topk)
-        offsets, _ = gluon_dsa_logical_topk_gfx1250(
-            scores,
-            torch.zeros_like(lengths),
-            lengths,
-            topk=select_width,
-            out=None,
-            lens_out=None,
+        # Owned rows are a fraction of the table-wide scores buffer.
+        offsets, _ = gluon_dsa_row_bounded_logical_topk_gfx1250(
+            scores, None, lengths, topk=select_width
         )
         if select_width != topk:
             selected = scores.gather(1, offsets.clamp_min(0).long())
