@@ -24,6 +24,7 @@ gate_up GEMM + SwiGLU + FP8 requant stage 1, and the split-K stage 2."""
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel_amd._extern import wait_vmem
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
     _extract_gluon_raw_s,
@@ -34,7 +35,6 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._layouts import (
     _load_layout,
     _situ_reduce,
     _swiglu_reduce,
-    _xcd_chiplet_swizzle,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.pipelined_program import (
     AsyncCopyDescriptor,
@@ -50,7 +50,10 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.routing import (
     _route_next_pow2,
     gluon_route_supported,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import _n16_weight_offset
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
+    _n16_weight_offset,
+    _n32_scale_offset,
+)
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage2 import (
     gluon_mxfp4_moe_stage2_reduce_kernel,
 )
@@ -369,6 +372,7 @@ def _warp_decode_stage1_coop_compute(
     SWIGLU_BETA: gl.constexpr,
     DO_SITU: gl.constexpr,
     PACKED_ROUTES: gl.constexpr,
+    Y_CACHE: gl.constexpr = "",
 ):
     """Cooperative gate_up GEMM + bias + SwiGLU + fp8-quant + store for one
     (token, slot, expert).  N runs over the INTERLEAVED gate_up rows (2*I);
@@ -611,7 +615,7 @@ def _warp_decode_stage1_coop_compute(
         mask_y = store_valid[:, None] & (offs_y_n[None, :] < i_dim)
     else:
         mask_y = (offs_y_m[:, None] == 0) & valid & (offs_y_n[None, :] < i_dim)
-    gl.store(Y + y_offs, out, mask=mask_y)
+    gl.store(Y + y_offs, out, mask=mask_y, cache_modifier=Y_CACHE)
 
 
 @gluon.jit
@@ -965,6 +969,21 @@ def _warp_decode_precomputed_situ_dedup_stage1_kernel(
         )
 
 
+@gluon.jit
+def _valid_xcd_tile(rel, base, valid, XCDS: gl.constexpr):
+    """Tile of program ``rel`` (absolute id ``base + rel``) when the first
+    ``valid`` tiles go to the XCDs in contiguous runs.
+
+    The dispatcher deals programs round-robin over ``XCDS`` XCDs; the grid is
+    sized for the largest batch, so only the valid tiles are permuted (a
+    bijection on the first multiple of ``XCDS``). Neighbouring tiles of a
+    16-row block then share one XCD's L2.
+    """
+    span = valid // XCDS
+    xcd = (base + rel) % XCDS
+    return gl.where(rel < span * XCDS, xcd * span + rel // XCDS, rel)
+
+
 @gluon.jit(launch_metadata=_sorted_stage1_launch_metadata, do_not_specialize=("M",))
 def _warp_decode_precomputed_situ_sorted_stage1_kernel(
     X,
@@ -1003,16 +1022,19 @@ def _warp_decode_precomputed_situ_sorted_stage1_kernel(
     SITU_LINEAR_BETA: gl.constexpr,
     EXPERT_START: gl.constexpr,
     NUM_LOCAL_EXPERTS: gl.constexpr,
-    XCD_SWIZZLE: gl.constexpr,
+    VALID_XCDS: gl.constexpr,
 ):
     """Expert-sorted W13/SiTU; one CTA reuses W across 16 routed rows."""
-    pid = _xcd_chiplet_swizzle(
-        gl.program_id(axis=0), gl.num_programs(axis=0), XCD_SWIZZLE
-    )
     num_pid_n = gl.cdiv(2 * i_dim, BLOCK_N)
+    num_valid = gl.load(NumValidIds)
+    pid = _valid_xcd_tile(
+        gl.program_id(axis=0),
+        0,
+        gl.cdiv(num_valid, BLOCK_M) * num_pid_n,
+        VALID_XCDS,
+    )
     pid_m = pid // num_pid_n
     pid_n = pid % num_pid_n
-    num_valid = gl.load(NumValidIds)
     if pid_m * BLOCK_M < num_valid:
         expert = gl.load(SortedExpertIds + pid_m).to(gl.int32)
         expert -= EXPERT_START
@@ -1067,6 +1089,246 @@ def _warp_decode_precomputed_situ_sorted_stage1_kernel(
             DO_SITU=True,
             PACKED_ROUTES=True,
         )
+
+
+@gluon.jit
+def _splitk_stage1_load(
+    it,
+    X,
+    W,
+    WScale,
+    x_off,
+    w_off,
+    s_off,
+    SPLIT_K: gl.constexpr,
+):
+    """Operands of K step ``it * SPLIT_K + warp`` (128 K values per warp)."""
+    a = gl.amd.cdna4.buffer_load(ptr=X, offsets=x_off + it * (SPLIT_K * 128))
+    b = gl.amd.cdna4.buffer_load(
+        ptr=W, offsets=w_off + it * (SPLIT_K * 1024), cache=".cs"
+    )
+    # An even SPLIT_K keeps a step's scale byte lane; 8 groups span 256 bytes.
+    s_it = s_off + it * (SPLIT_K * 128)
+    word = gl.amd.cdna4.buffer_load(
+        ptr=WScale.to(gl.pointer_type(gl.int32), bitcast=True), offsets=s_it >> 2
+    )
+    s = ((word >> ((s_it & 3) * 8)) & 0xFF).to(gl.uint8)
+    return a, b, s
+
+
+@gluon.jit
+def _sorted_stage1_splitk_tile(
+    pid_m,
+    pid_n,
+    X,
+    W,
+    WScale,
+    SortedIds,
+    SortedExpertIds,
+    Y,
+    M,
+    D,
+    stride_xm,
+    stride_we,
+    stride_wse,
+    stride_ym,
+    x_global_scale_ptr,
+    out_quant_scale_ptr,
+    K_ITERS: gl.constexpr,
+    SPLIT_K: gl.constexpr,
+    PREFETCH: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    SITU_BETA: gl.constexpr,
+    SITU_LINEAR_BETA: gl.constexpr,
+    EXPERT_START: gl.constexpr,
+    NUM_LOCAL_EXPERTS: gl.constexpr,
+    Y_CACHE: gl.constexpr,
+):
+    """Expert-sorted N16 W13/SiTU with K split across the CTA's warps.
+
+    A CTA owns ``BLOCK_N // 2`` SiTU columns (their gate/up rows come from
+    ``BLOCK_N // 16`` N16 row groups) of one 16-row expert block. Warp ``w``
+    multiplies 128-wide K steps ``w``, ``w + SPLIT_K``, ... straight from
+    global memory into registers, PREFETCH steps ahead, so W13 streams with
+    ``SPLIT_K`` times the parallelism of one K chain and no LDS staging; one
+    LDS reduction joins the partial sums before SiTU. The summation order
+    differs from the K-sequential decode kernels, so results match them to
+    rounding, not bitwise. ``D == K_ITERS * SPLIT_K * 128``.
+    """
+    BLOCK_M: gl.constexpr = 16
+    OUT_BLOCK_N: gl.constexpr = BLOCK_N // 2
+    gl.static_assert(BLOCK_N == 32 or BLOCK_N == 64)
+    expert = gl.load(SortedExpertIds + pid_m).to(gl.int32) - EXPERT_START
+    if (expert >= 0) & (expert < NUM_LOCAL_EXPERTS):
+        mfma: gl.constexpr = gl.amd.AMDMFMALayout(
+            version=4,
+            instr_shape=[16, 16, 128],
+            transposed=True,
+            warps_per_cta=[SPLIT_K, 1, 1],
+        )
+        dot_a: gl.constexpr = gl.DotOperandLayout(
+            operand_index=0, parent=mfma, k_width=16
+        )
+        dot_b: gl.constexpr = gl.DotOperandLayout(
+            operand_index=1, parent=mfma, k_width=16
+        )
+        a_scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
+            dot_a, [SPLIT_K, BLOCK_M, 4]
+        )
+        b_scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
+            dot_b, [SPLIT_K, BLOCK_N, 4]
+        )
+        packed_k = D // 2
+        groups = D // 32
+
+        aw = gl.arange(0, SPLIT_K, layout=gl.SliceLayout(1, gl.SliceLayout(2, dot_a)))
+        am = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(0, gl.SliceLayout(2, dot_a)))
+        ak = gl.arange(0, 128, layout=gl.SliceLayout(0, gl.SliceLayout(1, dot_a)))
+        token = gl.load(SortedIds + pid_m * BLOCK_M + am) & 0xFFFFFF
+        token = gl.where(token < M, token, 0)
+        x_off = (
+            token[None, :, None] * stride_xm
+            + aw[:, None, None] * 128
+            + ak[None, None, :]
+        )
+
+        # Logical column n = 2 * j + (0 gate | 1 up) of SiTU column
+        # pid_n * 32 + j, which N16 keeps in row j % 16 of row group
+        # 2 * (j // 16) + (n % 2).
+        bw = gl.arange(0, SPLIT_K, layout=gl.SliceLayout(1, gl.SliceLayout(2, dot_b)))
+        bk = gl.arange(0, 64, layout=gl.SliceLayout(0, gl.SliceLayout(2, dot_b)))
+        bn = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, gl.SliceLayout(1, dot_b)))
+        bj = pid_n * OUT_BLOCK_N + bn // 2
+        b_rows = (2 * (bj // 16) + bn % 2) * 16 + bj % 16
+        w_off = _n16_weight_offset(
+            b_rows[None, None, :], bw[:, None, None] * 64 + bk[None, :, None], packed_k
+        )
+
+        sw = gl.arange(
+            0, SPLIT_K, layout=gl.SliceLayout(1, gl.SliceLayout(2, b_scale_layout))
+        )
+        sn = gl.arange(
+            0, BLOCK_N, layout=gl.SliceLayout(0, gl.SliceLayout(2, b_scale_layout))
+        )
+        sg = gl.arange(
+            0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, b_scale_layout))
+        )
+        sj = pid_n * OUT_BLOCK_N + sn // 2
+        s_rows = (2 * (sj // 16) + sn % 2) * 16 + sj % 16
+        s_off = _n32_scale_offset(
+            s_rows[None, :, None], sw[:, None, None] * 4 + sg[None, None, :], groups
+        )
+
+        W_e = W + expert.to(gl.int64) * stride_we
+        WS_e = WScale + expert.to(gl.int64) * stride_wse
+        gl.static_assert(SPLIT_K % 2 == 0 and K_ITERS >= PREFETCH)
+        gl.static_assert(PREFETCH == 1 or PREFETCH == 2)
+        a_scale = gl.full((SPLIT_K, BLOCK_M, 4), 127, gl.uint8, layout=a_scale_layout)
+        acc = gl.zeros((SPLIT_K, BLOCK_M, BLOCK_N), gl.float32, layout=mfma)
+        a0, b0, s0 = _splitk_stage1_load(0, X, W_e, WS_e, x_off, w_off, s_off, SPLIT_K)
+        if PREFETCH == 2:
+            a1, b1, s1 = _splitk_stage1_load(
+                1, X, W_e, WS_e, x_off, w_off, s_off, SPLIT_K
+            )
+        for it in range(PREFETCH, K_ITERS):
+            a_n, b_n, s_n = _splitk_stage1_load(
+                it, X, W_e, WS_e, x_off, w_off, s_off, SPLIT_K
+            )
+            acc = gl.amd.cdna4.mfma_scaled(
+                a0.to(gl.float8e4nv, bitcast=True), a_scale, "e4m3", b0, s0, "e2m1", acc
+            )
+            if PREFETCH == 2:
+                a0 = a1
+                b0 = b1
+                s0 = s1
+                a1 = a_n
+                b1 = b_n
+                s1 = s_n
+            else:
+                a0 = a_n
+                b0 = b_n
+                s0 = s_n
+        acc = gl.amd.cdna4.mfma_scaled(
+            a0.to(gl.float8e4nv, bitcast=True), a_scale, "e4m3", b0, s0, "e2m1", acc
+        )
+        if PREFETCH == 2:
+            acc = gl.amd.cdna4.mfma_scaled(
+                a1.to(gl.float8e4nv, bitcast=True), a_scale, "e4m3", b1, s1, "e2m1", acc
+            )
+
+        out = gl.sum(acc, axis=0) * gl.load(x_global_scale_ptr).to(gl.float32)
+        out = _situ_reduce(out, SITU_BETA, SITU_LINEAR_BETA, OUT_BLOCK_N)
+        out_inv_scale = 1.0 / gl.load(out_quant_scale_ptr).to(gl.float32)
+        out = (out * out_inv_scale).to(Y.dtype.element_ty)
+        # Eight contiguous bytes per lane, so write-through stores reach
+        # memory as dwordx2 writes rather than single bytes.
+        store_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 8], [64 // (OUT_BLOCK_N // 8), OUT_BLOCK_N // 8], [SPLIT_K, 1], [1, 0]
+        )
+        out = gl.convert_layout(out, store_layout)
+        ym = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, store_layout))
+        yn = gl.arange(0, OUT_BLOCK_N, layout=gl.SliceLayout(0, store_layout))
+        y_token = gl.load(SortedIds + pid_m * BLOCK_M + ym) & 0xFFFFFF
+        y_offs = (pid_m * BLOCK_M + ym)[:, None] * stride_ym + (
+            pid_n * OUT_BLOCK_N + yn
+        )[None, :]
+        # A write-through gl.store lowers to a volatile store, which the
+        # backend splits into single bytes; buffer_store keeps the vector.
+        gl.amd.cdna4.buffer_store(
+            out,
+            Y,
+            y_offs,
+            mask=gl.broadcast(y_token[:, None] < M, out)[0],
+            cache=Y_CACHE,
+        )
+
+
+@gluon.jit(launch_metadata=_sorted_stage1_launch_metadata, do_not_specialize=("M",))
+def _warp_decode_sorted_stage1_splitk_kernel(
+    X,
+    W,
+    WScale,
+    SortedIds,
+    SortedExpertIds,
+    NumValidIds,
+    Y,
+    M,
+    D,
+    i_dim,
+    stride_xm,
+    stride_we,
+    stride_wse,
+    stride_ym,
+    x_global_scale_ptr,
+    out_quant_scale_ptr,
+    TOPK: gl.constexpr,
+    K_ITERS: gl.constexpr,
+    SPLIT_K: gl.constexpr,
+    PREFETCH: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    SITU_BETA: gl.constexpr,
+    SITU_LINEAR_BETA: gl.constexpr,
+    EXPERT_START: gl.constexpr,
+    NUM_LOCAL_EXPERTS: gl.constexpr,
+    VALID_XCDS: gl.constexpr,
+):
+    """Expert-sorted N16 W13/SiTU, K split across warps (``_sorted_stage1_splitk_tile``)."""
+    num_pid_n = 2 * i_dim // BLOCK_N
+    num_valid = gl.load(NumValidIds)
+    pid = _valid_xcd_tile(
+        gl.program_id(axis=0), 0, gl.cdiv(num_valid, 16) * num_pid_n, VALID_XCDS
+    )
+    pid_m = pid // num_pid_n
+    if pid_m * 16 < num_valid:
+        # fmt: off
+        _sorted_stage1_splitk_tile(
+            pid_m, pid % num_pid_n, X, W, WScale, SortedIds, SortedExpertIds, Y,
+            M, D, stride_xm, stride_we, stride_wse, stride_ym,
+            x_global_scale_ptr, out_quant_scale_ptr, K_ITERS, SPLIT_K, PREFETCH,
+            BLOCK_N, SITU_BETA, SITU_LINEAR_BETA, EXPERT_START,
+            NUM_LOCAL_EXPERTS, "",
+        )
+        # fmt: on
 
 
 @gluon.jit
@@ -1446,8 +1708,34 @@ def _warp_decode_stage2_fp8_mxfp4_kernel(
     )
 
 
-@gluon.jit(launch_metadata=_sorted_stage2_launch_metadata, do_not_specialize=("M",))
-def _warp_decode_sorted_stage2_fp8_mxfp4_kernel(
+@gluon.jit
+def _sorted_sleep():
+    gl.inline_asm_elementwise(
+        asm="s_sleep 2",
+        constraints="=r,~{memory}",
+        args=[],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+# Every launch adds exactly this to each active block's ready counter, so the
+# low bits restart at zero without a reset and int32 wraparound is harmless.
+_SORTED_READY_PERIOD = gl.constexpr(1 << 16)
+
+
+@gluon.jit
+def _sorted_poll(counter):
+    """Producer arrivals of this launch at ``counter``, read by every lane
+    with a device-coherent load: no LDS broadcast."""
+    word = gl.load(counter, cache_modifier=".cv", volatile=True)
+    return word & (_SORTED_READY_PERIOD - 1)
+
+
+@gluon.jit
+def _sorted_stage2_tile(
+    pid,
     X,
     W,
     WScale,
@@ -1456,6 +1744,7 @@ def _warp_decode_sorted_stage2_fp8_mxfp4_kernel(
     SortedExpertIds,
     NumValidIds,
     Out,
+    Ready,
     M,
     N,
     N_PHYS,
@@ -1480,18 +1769,26 @@ def _warp_decode_sorted_stage2_fp8_mxfp4_kernel(
     W_LAYOUT: gl.constexpr,
     EXPERT_START: gl.constexpr,
     NUM_LOCAL_EXPERTS: gl.constexpr,
-    XCD_SWIZZLE: gl.constexpr,
+    DIRECT_STORE: gl.constexpr,
+    WAIT_FOR: gl.constexpr,
+    READY_STRIDE: gl.constexpr,
 ):
-    """Expert-sorted W2 with deterministic BF16 route-partial scatter."""
+    """One BLOCK_N slice of W2 for 16 expert-sorted rows.
+
+    ``WAIT_FOR`` > 0: the rows' intermediate comes from stage-1 programs of
+    the same launch. The tile waits until ``WAIT_FOR`` of them counted in its
+    block's ``Ready`` word, then loads the rows and its W2 slice. Plain loads
+    see the producers' write-through stores: each 128-byte line of the
+    intermediate belongs to one block, nothing reads it in this launch before
+    the block's producers count in, and the dispatch invalidates L2 at kernel
+    start, so no stale copy can be cached.
+    """
     BLOCK_K_PACKED: gl.constexpr = BLOCK_K // 2
     BLOCK_K_SCALE: gl.constexpr = BLOCK_K // 32
     gl.static_assert(BLOCK_M == 16, "sorted W2 requires one MFMA row tile")
     gl.static_assert(BLOCK_N % (64 * NUM_WARPS_N) == 0)
     gl.static_assert(BLOCK_K_PACKED == 64)
 
-    pid = _xcd_chiplet_swizzle(
-        gl.program_id(axis=0), gl.num_programs(axis=0), XCD_SWIZZLE
-    )
     num_n = gl.cdiv(N, BLOCK_N)
     pid_m = pid // num_n
     pid_n = pid % num_n
@@ -1551,34 +1848,92 @@ def _warp_decode_sorted_stage2_fp8_mxfp4_kernel(
         ).to(gl.int64) * stride_wsk
 
         gl.static_assert(I_PACKED == 192, "sorted W2 is specialized for K=384")
-        # K3 has exactly three BK128 tiles. Load all three before issuing the
-        # MFMAs so the final tile's VMEM latency overlaps the first pair.
-        # fmt: off
-        (a_even, b_even, s_even,
-         a_odd, b_odd, s_odd) = _warp_decode_stage2_load_pair(
-            0, ak, bk, bsk, am, X, W, WScale,
-            x_row_off, w_expert_off, w_n_off, ws_expert_off, scale_row_off,
-            n_cols, stride_xk, stride_wk, stride_wsk, N_PHYS, i_dim,
-            BLOCK_K, BLOCK_K_PACKED, BLOCK_K_SCALE, I_PACKED, W_LAYOUT,
-        )
-        tail_a, tail_b, tail_scale = _warp_decode_stage2_load_tile(
-            2, ak, bk, bsk, am, X, W, WScale,
-            x_row_off, w_expert_off, w_n_off, ws_expert_off, scale_row_off,
-            n_cols, stride_xk, stride_wk, stride_wsk, N_PHYS, i_dim,
-            BLOCK_K, BLOCK_K_PACKED, BLOCK_K_SCALE, I_PACKED, W_LAYOUT,
-        )
-        acc = _warp_decode_stage2_mfma_pair(
-            acc, a_even, b_even, s_even, a_odd, b_odd, s_odd, a_scale
-        )
-        acc = gl.amd.cdna4.mfma_scaled(
-            a=tail_a, a_scale=a_scale, a_format="e4m3",
-            b=tail_b, b_scale=tail_scale, b_format="e2m1", acc=acc,
-        )
-        # fmt: on
+        if W_LAYOUT == W_LAYOUT_N16:
+            if WAIT_FOR > 0:
+                counter = Ready + pid_m * READY_STRIDE
+                arrived = _sorted_poll(counter)
+            # fmt: off
+            if WAIT_FOR == 0:
+                b0, r0, h0 = _sorted_stage2_load_w(
+                    0, bk, bsk, W, WScale, w_expert_off, ws_expert_off,
+                    scale_row_off, n_cols, stride_wsk, I_PACKED)
+                b1, r1, h1 = _sorted_stage2_load_w(
+                    1, bk, bsk, W, WScale, w_expert_off, ws_expert_off,
+                    scale_row_off, n_cols, stride_wsk, I_PACKED)
+                b2, r2, h2 = _sorted_stage2_load_w(
+                    2, bk, bsk, W, WScale, w_expert_off, ws_expert_off,
+                    scale_row_off, n_cols, stride_wsk, I_PACKED)
+            else:
+                while arrived < WAIT_FOR:
+                    _sorted_sleep()
+                    arrived = _sorted_poll(counter)
+            # fmt: on
+            a_off = (x_row_off + ak.to(gl.int64) * stride_xk + am.to(gl.int64) * 0).to(
+                gl.int32
+            )
+            a0 = gl.amd.cdna4.buffer_load(ptr=X, offsets=a_off)
+            a1 = gl.amd.cdna4.buffer_load(ptr=X, offsets=a_off + BLOCK_K * stride_xk)
+            a2 = gl.amd.cdna4.buffer_load(
+                ptr=X, offsets=a_off + 2 * BLOCK_K * stride_xk
+            )
+            # W2 streamed before the wait would stay live across the wait loop
+            # and cost occupancy; after it, W2 queues behind the A rows.
+            # fmt: off
+            if WAIT_FOR > 0:
+                b0, r0, h0 = _sorted_stage2_load_w(
+                    0, bk, bsk, W, WScale, w_expert_off, ws_expert_off,
+                    scale_row_off, n_cols, stride_wsk, I_PACKED)
+                b1, r1, h1 = _sorted_stage2_load_w(
+                    1, bk, bsk, W, WScale, w_expert_off, ws_expert_off,
+                    scale_row_off, n_cols, stride_wsk, I_PACKED)
+                b2, r2, h2 = _sorted_stage2_load_w(
+                    2, bk, bsk, W, WScale, w_expert_off, ws_expert_off,
+                    scale_row_off, n_cols, stride_wsk, I_PACKED)
+            # fmt: on
+            s0 = _sorted_stage2_scale(r0, h0)
+            s1 = _sorted_stage2_scale(r1, h1)
+            s2 = _sorted_stage2_scale(r2, h2)
+            acc = _warp_decode_stage2_mfma_pair(acc, a0, b0, s0, a1, b1, s1, a_scale)
+            acc = gl.amd.cdna4.mfma_scaled(
+                a=a2,
+                a_scale=a_scale,
+                a_format="e4m3",
+                b=b2,
+                b_scale=s2,
+                b_format="e2m1",
+                acc=acc,
+            )
+        else:
+            gl.static_assert(WAIT_FOR == 0)
+            # K3 has exactly three BK128 tiles. Load all three before issuing the
+            # MFMAs so the final tile's VMEM latency overlaps the first pair.
+            # fmt: off
+            (a_even, b_even, s_even,
+             a_odd, b_odd, s_odd) = _warp_decode_stage2_load_pair(
+                0, ak, bk, bsk, am, X, W, WScale,
+                x_row_off, w_expert_off, w_n_off, ws_expert_off, scale_row_off,
+                n_cols, stride_xk, stride_wk, stride_wsk, N_PHYS, i_dim,
+                BLOCK_K, BLOCK_K_PACKED, BLOCK_K_SCALE, I_PACKED, W_LAYOUT,
+            )
+            tail_a, tail_b, tail_scale = _warp_decode_stage2_load_tile(
+                2, ak, bk, bsk, am, X, W, WScale,
+                x_row_off, w_expert_off, w_n_off, ws_expert_off, scale_row_off,
+                n_cols, stride_xk, stride_wk, stride_wsk, N_PHYS, i_dim,
+                BLOCK_K, BLOCK_K_PACKED, BLOCK_K_SCALE, I_PACKED, W_LAYOUT,
+            )
+            acc = _warp_decode_stage2_mfma_pair(
+                acc, a_even, b_even, s_even, a_odd, b_odd, s_odd, a_scale
+            )
+            acc = gl.amd.cdna4.mfma_scaled(
+                a=tail_a, a_scale=a_scale, a_format="e4m3",
+                b=tail_b, b_scale=tail_scale, b_format="e2m1", acc=acc,
+            )
+            # fmt: on
 
         acc *= gl.load(x_global_scale_ptr).to(gl.float32)
+        epi_layout: gl.constexpr = mfma_layout if DIRECT_STORE else store_layout
         store_row = pid_m * BLOCK_M + gl.arange(
-            0, BLOCK_M, layout=gl.SliceLayout(1, store_layout)
+            0, BLOCK_M, layout=gl.SliceLayout(1, epi_layout)
         )
         encoded = gl.load(SortedIds + store_row)
         token = encoded & 0xFFFFFF
@@ -1587,13 +1942,13 @@ def _warp_decode_sorted_stage2_fp8_mxfp4_kernel(
         gate = gl.load(SortedWeights + store_row, mask=route_valid, other=0.0).to(
             gl.float32
         )
-        weighted = (gate[:, None] * gl.convert_layout(acc, store_layout)).to(
+        weighted = (gate[:, None] * gl.convert_layout(acc, epi_layout)).to(
             Out.dtype.element_ty
         )
         out_row = token * TOPK + slot
         out_col = (
             pid_n * BLOCK_N
-            + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, store_layout))[None, :]
+            + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, epi_layout))[None, :]
         )
         out_offset = (
             out_row[:, None].to(gl.int64) * stride_om + out_col.to(gl.int64) * stride_on
@@ -1603,3 +1958,251 @@ def _warp_decode_sorted_stage2_fp8_mxfp4_kernel(
             weighted,
             mask=route_valid[:, None] & (out_col < N),
         )
+        if WAIT_FOR > 0:
+            # Consumers top the counter up to the next period: one adds the
+            # balance, the rest add one. Only after every wave of the CTA is
+            # past its wait, as the low bits return to zero with the last add.
+            gl.barrier()
+            top_up = gl.where(
+                pid_n == 0, _SORTED_READY_PERIOD - WAIT_FOR - (num_n - 1), 1
+            )
+            gl.atomic_add(counter, top_up, sem="relaxed", scope="gpu")
+
+
+@gluon.jit
+def _sorted_stage2_load_w(
+    kt,
+    bk,
+    bsk,
+    W,
+    WScale,
+    w_expert_off,
+    ws_expert_off,
+    scale_row_off,
+    n_cols,
+    stride_wsk,
+    I_PACKED: gl.constexpr,
+):
+    """N16 W2 codes and e8m0 scales of BK128 tile ``kt``.
+
+    Each scale is read as a byte of its aligned 32-bit word. A word holds two
+    N16 tiles' scales of two K tiles, so the compiler merges their loads.
+    """
+    k_pack = kt * 64 + bk
+    b_off = (
+        w_expert_off + _n16_weight_offset(n_cols, k_pack, I_PACKED).to(gl.int64)
+    ).to(gl.int32)
+    scale_k_lin = (kt // 2) * 256 + (kt % 2) * 2 + bsk * 64
+    s_off = (ws_expert_off + scale_row_off + scale_k_lin.to(gl.int64) * stride_wsk).to(
+        gl.int32
+    )
+    b = gl.amd.cdna4.buffer_load(ptr=W, offsets=b_off, cache=".cs")
+    raw = gl.amd.cdna4.buffer_load(
+        ptr=WScale.to(gl.pointer_type(gl.int32), bitcast=True), offsets=s_off >> 2
+    )
+    return b, raw, (s_off & 3) * 8
+
+
+@gluon.jit
+def _sorted_stage2_scale(raw, shift):
+    return ((raw >> shift) & 0xFF).to(gl.uint8)
+
+
+@gluon.jit(launch_metadata=_sorted_stage2_launch_metadata, do_not_specialize=("M",))
+def _warp_decode_sorted_stage2_fp8_mxfp4_kernel(
+    X,
+    W,
+    WScale,
+    SortedIds,
+    SortedWeights,
+    SortedExpertIds,
+    NumValidIds,
+    Out,
+    M,
+    N,
+    N_PHYS,
+    i_dim,
+    stride_xm,
+    stride_xk,
+    stride_we,
+    stride_wk,
+    stride_wn,
+    stride_wse,
+    stride_wsk,
+    stride_wsn,
+    stride_om,
+    stride_on,
+    x_global_scale_ptr,
+    I_PACKED: gl.constexpr,
+    TOPK: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    NUM_WARPS_N: gl.constexpr,
+    W_LAYOUT: gl.constexpr,
+    EXPERT_START: gl.constexpr,
+    NUM_LOCAL_EXPERTS: gl.constexpr,
+    VALID_XCDS: gl.constexpr,
+):
+    """Expert-sorted W2 with deterministic BF16 route-partial scatter."""
+    pid = _valid_xcd_tile(
+        gl.program_id(axis=0),
+        0,
+        gl.cdiv(gl.load(NumValidIds), BLOCK_M) * gl.cdiv(N, BLOCK_N),
+        VALID_XCDS,
+    )
+    # fmt: off
+    _sorted_stage2_tile(
+        pid, X, W, WScale, SortedIds, SortedWeights, SortedExpertIds,
+        NumValidIds, Out, NumValidIds, M, N, N_PHYS, i_dim,
+        stride_xm, stride_xk, stride_we, stride_wk, stride_wn,
+        stride_wse, stride_wsk, stride_wsn, stride_om, stride_on,
+        x_global_scale_ptr, I_PACKED, TOPK, BLOCK_M, BLOCK_K, BLOCK_N,
+        NUM_WARPS_N, W_LAYOUT, EXPERT_START, NUM_LOCAL_EXPERTS, False,
+        0, 0,
+    )
+    # fmt: on
+
+
+def _sorted_fused_launch_metadata(grid, kernel, args):
+    """Report algorithmic W13 + W2 work for the one-launch sorted decode."""
+    routed_rows = args["M"] * args["TOPK"]
+    return {
+        "name": kernel.name,
+        "flops8": 2 * routed_rows * args["i_dim"] * (2 * args["D"] + args["N"]),
+    }
+
+
+@gluon.jit(launch_metadata=_sorted_fused_launch_metadata, do_not_specialize=("M",))
+def _warp_decode_sorted_fused_kernel(
+    X,
+    W13,
+    W13Scale,
+    W2,
+    W2Scale,
+    SortedIds,
+    SortedWeights,
+    SortedExpertIds,
+    NumValidIds,
+    Inter,
+    Out,
+    Ready,
+    M,
+    D,
+    N,
+    i_dim,
+    num_blocks,
+    stride_xm,
+    stride_xk,
+    stride_w13e,
+    stride_w13k,
+    stride_w13n,
+    stride_w13se,
+    stride_w13sk,
+    stride_w13sn,
+    stride_im,
+    stride_in,
+    stride_w2e,
+    stride_w2k,
+    stride_w2n,
+    stride_w2se,
+    stride_w2sk,
+    stride_w2sn,
+    stride_om,
+    stride_on,
+    x_global_scale_ptr,
+    inter_scale_ptr,
+    w13_bias,
+    TOPK: gl.constexpr,
+    BLOCK_K1: gl.constexpr,
+    BLOCK_N1: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    BLOCK_N2: gl.constexpr,
+    EVEN_K: gl.constexpr,
+    SITU_BETA: gl.constexpr,
+    SITU_LINEAR_BETA: gl.constexpr,
+    EXPERT_START: gl.constexpr,
+    NUM_LOCAL_EXPERTS: gl.constexpr,
+    DIRECT_STORE: gl.constexpr,
+    READY_STRIDE: gl.constexpr,
+    I_PACKED: gl.constexpr,
+    NUM_N1: gl.constexpr,
+    STAGE1_SPLITK: gl.constexpr,
+    K_ITERS: gl.constexpr,
+    PREFETCH: gl.constexpr,
+    VALID_XCDS: gl.constexpr,
+):
+    """Expert-sorted W13/SiTU and W2 in one launch.
+
+    Programs [0, num_blocks * stage-1 tiles) are stage-1 tiles, then the
+    stage-2 tiles. The dispatcher issues programs in id order, so a stage-2
+    tile only waits for stage-1 tiles issued before it. Each stage-1 tile
+    writes its intermediate through to memory and counts itself in its
+    block's ready word; each intermediate element still has one writer.
+    """
+    BLOCK_M: gl.constexpr = 16
+    raw = gl.program_id(axis=0)
+    num_valid = gl.load(NumValidIds)
+    stage1_programs = num_blocks * NUM_N1
+    if raw < stage1_programs:
+        pid = _valid_xcd_tile(raw, 0, gl.cdiv(num_valid, BLOCK_M) * NUM_N1, VALID_XCDS)
+        pid_m = pid // NUM_N1
+        pid_n = pid % NUM_N1
+        if pid_m * BLOCK_M < num_valid:
+            if STAGE1_SPLITK:
+                # fmt: off
+                _sorted_stage1_splitk_tile(
+                    pid_m, pid_n, X, W13, W13Scale, SortedIds, SortedExpertIds,
+                    Inter, M, D, stride_xm, stride_w13e, stride_w13se, stride_im,
+                    x_global_scale_ptr, inter_scale_ptr, K_ITERS, NUM_WARPS,
+                    PREFETCH, BLOCK_N1, SITU_BETA, SITU_LINEAR_BETA,
+                    EXPERT_START, NUM_LOCAL_EXPERTS, ".wt",
+                )
+                # fmt: on
+            else:
+                expert = gl.load(SortedExpertIds + pid_m).to(gl.int32)
+                expert -= EXPERT_START
+                expert = gl.where(
+                    (expert >= 0) & (expert < NUM_LOCAL_EXPERTS), expert, -1
+                )
+                load_x_layout: gl.constexpr = _load_layout(
+                    BLOCK_K1, BLOCK_M, NUM_WARPS, [1, 0], 8
+                )
+                row = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, load_x_layout))
+                encoded = gl.load(SortedIds + pid_m * BLOCK_M + row)
+                # fmt: off
+                _warp_decode_stage1_coop_compute(
+                    encoded & 0xFFFFFF, encoded >> 24, pid_m * BLOCK_M + row,
+                    expert, pid_n, X, W13, W13Scale, Inter, M, D, i_dim,
+                    stride_xm, stride_xk, stride_w13e, stride_w13k, stride_w13n,
+                    stride_w13se, stride_w13sk, stride_w13sn, stride_im,
+                    stride_in, x_global_scale_ptr, inter_scale_ptr, w13_bias,
+                    TOPK, BLOCK_M, BLOCK_N1, BLOCK_K1, NUM_BUFFERS, NUM_WARPS,
+                    W_LAYOUT_N16, EVEN_K, False, SITU_BETA, SITU_LINEAR_BETA,
+                    0.0, DO_SITU=True, PACKED_ROUTES=True, Y_CACHE=".wt",
+                )
+                # fmt: on
+            # The barrier before the one-thread arrival does not wait for
+            # memory, so every wave first waits for its stores to land.
+            wait_vmem()
+            gl.barrier()
+            gl.atomic_add(Ready + pid_m * READY_STRIDE, 1, sem="relaxed", scope="gpu")
+    else:
+        # fmt: off
+        pid2 = _valid_xcd_tile(
+            raw - stage1_programs,
+            stage1_programs,
+            gl.cdiv(num_valid, BLOCK_M) * gl.cdiv(N, BLOCK_N2),
+            VALID_XCDS,
+        )
+        _sorted_stage2_tile(
+            pid2, Inter, W2, W2Scale, SortedIds,
+            SortedWeights, SortedExpertIds, NumValidIds, Out, Ready, M, N, N,
+            i_dim, stride_im, stride_in, stride_w2e, stride_w2k, stride_w2n,
+            stride_w2se, stride_w2sk, stride_w2sn, stride_om, stride_on,
+            inter_scale_ptr, I_PACKED, TOPK, BLOCK_M, 128, BLOCK_N2,
+            NUM_WARPS, W_LAYOUT_N16, EXPERT_START, NUM_LOCAL_EXPERTS,
+            DIRECT_STORE, NUM_N1, READY_STRIDE,
+        )
+        # fmt: on

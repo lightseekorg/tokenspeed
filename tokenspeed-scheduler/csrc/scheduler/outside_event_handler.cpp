@@ -71,9 +71,12 @@ void Scheduler::handleEvent(const pd::FailedEvent& event) {
 }
 
 void Scheduler::handleEvent(const pd::TransferStoppedEvent& event) {
-    Request* request = findRequest(event.request_id);
+    retireStoppedTransfer(findRequest(event.request_id), fsm::PdTransferring::Owner::Pd);
+}
+
+void Scheduler::retireStoppedTransfer(Request* request, fsm::PdTransferring::Owner owner) {
     fsm::PdTransferring* transferring = request == nullptr ? nullptr : request->GetIf<fsm::PdTransferring>();
-    if (transferring == nullptr) {
+    if (transferring == nullptr || transferring->owner != owner) {
         return;
     }
     // Transport retirement does not fence this engine's queued forwards.

@@ -40,7 +40,7 @@ use ts_control::{
         push::{EngineWriter, PushEndpoint, PushSource},
         read::EngineReader,
         registered::{Member, Replica},
-        Peer, PeerFence, PeerListener, PeerProgress, PeerSettings, PeerTransfers,
+        Peer, PeerFence, PeerListener, PeerSettings, PeerTransfers,
     },
 };
 use ts_scheduler::Scheduler;
@@ -239,22 +239,14 @@ pub fn start(
         host: settings.host,
         push: Some(push.name().to_owned()),
     };
-    let gathered = mesh
-        .all_gather(replica, &local.encode())
-        .map_err(|error| error.to_string())?;
-    let geometries = gathered
-        .iter()
-        .map(|bytes| RankGeometry::decode(bytes))
-        .collect::<Option<Vec<_>>>()
-        .ok_or("a replica member's peer geometry does not decode")?;
     // Agree capability and rank-independent contract before any conditional
     // collective. All ranks participate even when one lacks a pinned identity.
     let mut capability = Vec::new();
     if !settings.contract.is_empty()
         && settings.semantic_id.len() == 32
         && matches!(
-            (settings.source_role.as_str(), geometries.len()),
-            ("prefill", 8) | ("decode", 1)
+            (settings.source_role.as_str(), replica.size()),
+            ("prefill" | "null", 1..=256) | ("decode", 1..=256)
         )
     {
         capability.extend_from_slice(&settings.semantic_id);
@@ -300,30 +292,33 @@ pub fn start(
                 .try_into()
                 .map_err(|_| "invalid peer semantic digest")?;
             Some(Arc::new(
-                Replica::register(digest, &settings.contract, &members)
-                    .ok_or("invalid registered peer layout")?,
+                Replica::register(
+                    digest,
+                    &settings.contract,
+                    &members,
+                    settings.source_role != "decode",
+                )
+                .ok_or("invalid registered peer layout")?,
             ))
         } else {
             None
         };
-    if !settings.contract.is_empty()
-        && settings.source_role == "prefill"
-        && geometries.len() == 8
-        && registered.is_none()
-    {
-        return Err(
-            "TP8/KVP8 peer reader requires a pinned weight identity and a common registered layout"
-                .into(),
-        );
-    }
+    let layout = registered.ok_or(
+        "peer sharing requires a common identity and registered layout on every replica member",
+    )?;
+    let retirement_bound_ms =
+        resolve_retirement_bound_ms(std::env::var("TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS"))?;
     if let Some((executor, disk_layout, ring, slot_bytes)) = push_source {
-        push.serve(PushSource {
-            executor,
-            disk_layout,
-            ring,
-            slot_bytes,
-            writer: Arc::new(EngineWriter(engine.clone())),
-        })
+        push.serve_bounded(
+            PushSource {
+                executor,
+                disk_layout,
+                ring,
+                slot_bytes,
+                writer: Arc::new(EngineWriter(engine.clone())),
+            },
+            std::time::Duration::from_millis(retirement_bound_ms.into()),
+        )
         .map_err(|error| error.to_string())?;
     }
     tracing::debug!(
@@ -339,13 +334,10 @@ pub fn start(
             .collect::<Vec<_>>(),
         "peer geometry"
     );
-    let progress = PeerProgress::for_replica(geometries.len(), &mut scheduler.lock())
-        .map_err(|error| error.to_string())?;
     // Replicas read only holders of the same namespace; a mismatch answers
     // as a miss, so the namespace is worth seeing in the log.
     tracing::info!(
-        ?progress,
-        members = geometries.len(),
+        members = replica.size(),
         name = settings.peer.name,
         session = engine.session_id(),
         incarnation = settings.peer.incarnation,
@@ -353,7 +345,7 @@ pub fn start(
         weight_version = settings.peer.weight_version,
         "peer prefix sharing up"
     );
-    let mut listener = if replica.index() == 0 {
+    let listener = if replica.index() == 0 {
         Some(
             PeerListener::bind_node(
                 mesh,
@@ -367,69 +359,42 @@ pub fn start(
     } else {
         None
     };
-    if let (Some(listener), Some(layout)) = (listener.as_mut(), registered.as_ref()) {
-        listener.set_registered_layout(layout.clone());
-    }
-    let channel = listener.as_ref().map(PeerListener::versioned_channel);
-    let name = settings.peer.name.clone();
-    let incarnation = settings.peer.incarnation;
     let mut peer = Peer::start(
         settings.peer,
-        progress,
         replica.index(),
-        geometries,
+        layout,
         listener,
         scheduler,
         PeerTransfers {
             reader: Arc::new(EngineReader(engine)),
             pusher: Arc::new(push),
         },
+        retirement_bound_ms,
     )
     .map_err(|error| error.to_string())?;
-    if let Some(layout) = registered {
-        let retirement_env = std::env::var("TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS");
-        let retirement_env_unset = matches!(retirement_env, Err(std::env::VarError::NotPresent));
-        let retirement_bound_ms =
-            resolve_retirement_bound_ms(retirement_env, layout.can_push_disk())?;
-        if replica.index() == 0 {
-            if retirement_bound_ms == 0 {
-                tracing::warn!(
-                    disk_push = layout.can_push_disk(),
-                    "TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS is unset (0); orphaned grants from crashed readers retain holder pins until restart"
-                );
-            } else if layout.can_push_disk() && retirement_env_unset {
-                tracing::info!(
-                    retirement_bound_ms,
-                    "TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS unset on Disk-push holder; defaulting to bounded orphan-grant reclamation"
-                );
-            }
-        }
-        let progress_mesh = if replica.size() > 1 {
-            let listener =
-                ts_collective::Listener::bind(&settings.bind_host).map_err(|e| e.to_string())?;
-            let port = listener.port().map_err(|e| e.to_string())?;
-            let address = format!("{}:{port}", settings.push_host);
-            let addresses = mesh
-                .all_gather(replica, address.as_bytes())
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(String::from_utf8)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            let rank = replica.index();
-            let group =
-                Group::new(0, (0..addresses.len()).collect(), rank).map_err(|e| e.to_string())?;
-            let transport = Mesh::connect(rank, listener, &addresses, Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-            Some((transport, group))
-        } else {
-            None
-        };
-        peer.enable_versioned(layout, name, incarnation, channel, retirement_bound_ms)
+    let progress_mesh = if replica.size() > 1 {
+        let listener =
+            ts_collective::Listener::bind(&settings.bind_host).map_err(|e| e.to_string())?;
+        let port = listener.port().map_err(|e| e.to_string())?;
+        let address = format!("{}:{port}", settings.push_host);
+        let addresses = mesh
+            .all_gather(replica, address.as_bytes())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(String::from_utf8)
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        peer.start_versioned_progress(progress_mesh)
+        let rank = replica.index();
+        let group =
+            Group::new(0, (0..addresses.len()).collect(), rank).map_err(|e| e.to_string())?;
+        let transport = Mesh::connect(rank, listener, &addresses, Duration::from_secs(60))
             .map_err(|e| e.to_string())?;
-    }
+        Some((transport, group))
+    } else {
+        None
+    };
+    peer.start_versioned_progress(progress_mesh)
+        .map_err(|e| e.to_string())?;
     // A second start would be a second peer; there is one per process.
     if outbox.fence.set(peer.fence()).is_err() {
         return Err("the host's peer started twice".to_owned());
@@ -437,26 +402,13 @@ pub fn start(
     Ok(peer)
 }
 
-/// Default orphan-grant reclamation bound (ms past `SUBMIT_WINDOW`) for v1
-/// holders that can push Disk pages when `TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS`
-/// is unset. Leaves ~2x headroom past the ~65s cancel+quarantine window while
-/// ensuring crashed readers cannot permanently pin Disk/Device/Host blocks.
-const DEFAULT_DISK_PUSH_RETIREMENT_BOUND_MS: u32 = 90_000;
-
-fn resolve_retirement_bound_ms(
-    env_var: Result<String, std::env::VarError>,
-    can_push_disk: bool,
-) -> Result<u32, String> {
+fn resolve_retirement_bound_ms(env_var: Result<String, std::env::VarError>) -> Result<u32, String> {
     match env_var {
         Ok(s) => Ok(s
             .parse::<std::num::NonZeroU32>()
             .map_err(|_| "TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS must be a positive u32")?
             .get()),
-        Err(std::env::VarError::NotPresent) => Ok(if can_push_disk {
-            DEFAULT_DISK_PUSH_RETIREMENT_BOUND_MS
-        } else {
-            0
-        }),
+        Err(std::env::VarError::NotPresent) => Ok(ts_control::peer::DEFAULT_RETIREMENT_BOUND_MS),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -466,19 +418,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retirement_bound_defaults_for_disk_holders_and_preserves_explicit_and_non_disk() {
+    fn retirement_bound_is_shared_by_readers_and_holders() {
         assert_eq!(
-            resolve_retirement_bound_ms(Err(std::env::VarError::NotPresent), true),
-            Ok(DEFAULT_DISK_PUSH_RETIREMENT_BOUND_MS)
+            resolve_retirement_bound_ms(Err(std::env::VarError::NotPresent)),
+            Ok(300_000)
         );
-        assert_eq!(
-            resolve_retirement_bound_ms(Err(std::env::VarError::NotPresent), false),
-            Ok(0)
-        );
-        assert_eq!(
-            resolve_retirement_bound_ms(Ok("45000".into()), true),
-            Ok(45_000)
-        );
-        assert!(resolve_retirement_bound_ms(Ok("0".into()), true).is_err());
+        assert_eq!(resolve_retirement_bound_ms(Ok("45000".into())), Ok(45_000));
+        assert!(resolve_retirement_bound_ms(Ok("0".into())).is_err());
     }
 }

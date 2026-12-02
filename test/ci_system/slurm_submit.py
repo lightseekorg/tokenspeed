@@ -30,7 +30,7 @@ from pipeline import (
 )
 
 GPU_RE = re.compile(r"(?:^|-)([1-9]\d*)gpu(?:-|$)")
-TASK_TYPES = {"ut", "server_smoke", "eval", "perf"}
+TASK_TYPES = {"ut", "eval", "perf"}
 DEFAULT_TASK_TYPES = {"eval", "perf"}
 PR_RE = re.compile(
     r"^(?:https://github\.com/"
@@ -181,7 +181,7 @@ def task_matches(repo: Path, task: Task, patterns: list[str]) -> bool:
     data = normalize_task(repo / task.config, repo)
     commands = [
         str(data.get(stage, {}).get("command", ""))
-        for stage in ("server", "ut", "server_smoke", "eval", "perf")
+        for stage in ("server", "ut", "eval", "perf")
     ]
     haystack = "\n".join([task.config, task.name, *commands]).lower()
     return any(pattern.lower() in haystack for pattern in patterns)
@@ -470,6 +470,7 @@ def render_script(
         "--container-remap-root",
         "--container-env=SLURM_JOB_ID,RUNNER_NAME,HF_TOKEN,"
         "HUGGING_FACE_HUB_TOKEN,HF_HOME,XDG_CACHE_HOME,FLASHINFER_WORKSPACE_BASE,"
+        "TRITON_CACHE_DIR,"
         "INSTALL_TOKENSPEED_MLA_FROM_SOURCE,TOKENSPEED_CI_SOURCE_SHA,"
         "TOKENSPEED_KERNEL_TEST_PART,"
         "TOKENSPEED_CI_CHANGED_PATHS,MAX_JOBS,CMAKE_BUILD_PARALLEL_LEVEL,CARGO_BUILD_JOBS,"
@@ -534,6 +535,8 @@ export HF_HOME=/home/runner/.cache/huggingface
 export XDG_CACHE_HOME=/home/runner/.cache
 # FlashInfer appends .cache/flashinfer to this base, ignoring XDG_CACHE_HOME.
 export FLASHINFER_WORKSPACE_BASE=/home/runner
+# Triton otherwise caches in the discarded container home.
+export TRITON_CACHE_DIR=/home/runner/.cache/triton
 # Slurm uses declared task labels, not the ARC runner family alias.
 unset TOKENSPEED_B200_RUNNER_LABEL
 unset GITHUB_STEP_SUMMARY GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STATE \

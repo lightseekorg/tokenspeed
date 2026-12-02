@@ -62,7 +62,6 @@ on:
           - test/ci/ut/deepseek-v4.1-flash-pd-1p1d.yaml
           - test/ci/ut/qwen3.5-122b-a10b-nvfp4-epd-1e1p2d.yaml
           - test/ci/ut/qwen3.5-397b-a17b-nvfp4-pd-1p1d.yaml
-          - test/ci/ut/server-smoke-qwen3.8-27b-eagle4-mi355.yaml
           - test/ci/ut/ut-runtime-1gpu-part-i.yaml
           - test/ci/ut/ut-runtime-1gpu-part-ii.yaml
           - test/ci/ut/ut-runtime-2gpu.yaml
@@ -295,7 +294,7 @@ jobs:
           for task in matrix["include"]:
               searchable = f"{task['name']} {task['config']}".lower()
               runner = task["runner"]
-              if runner.startswith("slurm-") or runner == "tokenspeed-npu-arm64":
+              if runner.startswith("slurm-") or runner.startswith("tokenspeed-npu-arm64-"):
                   continue
               if os.environ["EXACT_RUNNER"] and runner != os.environ["EXACT_RUNNER"]:
                   continue

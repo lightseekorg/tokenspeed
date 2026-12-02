@@ -295,10 +295,14 @@ class HistoryPrefillPlan:
             numbered request-major over every extend request's prefix and
             chunk (``dsa_prefill_topk``'s workspace rows); a group's rows
             map into its own gathered pages.
+        page_table: ``[requests, pages]`` int32 gathered page of every
+            history page, which ``slots`` expands at ``page_size``.
     """
 
     groups: tuple[HistoryPrefillGroup, ...]
     slots: torch.Tensor
+    page_table: torch.Tensor
+    page_size: int
 
 
 def _make_dense_leaf(
@@ -1640,8 +1644,9 @@ class DSABackend(PagedAttentionBackend):
             )
             query_start += query_rows
             first = last + 1
+        page_table = self._upload_history_plan(table)
         slots = build_prefill_kv_workspace_slots(
-            page_table=self._upload_history_plan(table),
+            page_table=page_table,
             seq_lens=self._upload_history_plan(
                 torch.tensor(history_lens, dtype=torch.int64)
             ),
@@ -1650,7 +1655,9 @@ class DSABackend(PagedAttentionBackend):
             device=torch.device(self.device),
             num_tokens=sum(history_lens),
         )
-        return HistoryPrefillPlan(groups=tuple(groups), slots=slots)
+        return HistoryPrefillPlan(
+            groups=tuple(groups), slots=slots, page_table=page_table, page_size=page
+        )
 
     def _upload_history_plan(self, host: torch.Tensor) -> torch.Tensor:
         """A pageable upload blocks the host until the stream drains the

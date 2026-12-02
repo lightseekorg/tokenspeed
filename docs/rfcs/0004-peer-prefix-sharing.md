@@ -1,6 +1,10 @@
 # RFC 0004: Sharing cached prefixes between engines
 
-Status: Draft for discussion.
+Historical proposal. The original same-layout wire protocol and its independent
+Host and Device drivers have been retired. Current deployments use registered
+peer reads on both single-member and sharded replicas. The current wire,
+publication and DMA retirement rules are documented in
+[Registered peer prefix reads](../design/cache-concepts.md#registered-peer-prefix-reads).
 
 ## Summary
 
@@ -288,7 +292,10 @@ Device cache arena and its Host pool once at startup.
 Each reader rank runs at most four reads concurrently through the engine's
 thread-safe entry points. Workers share a queue and report each job only
 after its synchronous read returns; queued jobs retain their landing's pages
-too. Shutdown drains the queue and joins every worker before the transfer
+too. If a request is cancelled while a prefix is landing, stopping its P/D
+room does not retire the prefix read. The reader keeps the destination pages
+until the peer read finishes; a frozen versioned target stays pinned until its
+lease retires. A cancelled prefix is never published. Shutdown drains the queue and joins every worker before the transfer
 engine can unregister its memory.
 
 - Across nodes: RDMA, GPUDirect where the NIC and GPU allow it.

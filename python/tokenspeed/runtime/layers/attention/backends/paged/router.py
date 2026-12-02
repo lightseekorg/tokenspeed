@@ -1217,6 +1217,14 @@ class CacheGroupRouter(AttentionBackend):
         )
 
     @property
+    def supports_draft_forward_batch_invariance(self) -> bool:
+        # A leaf that never reads the flag leaves its groups batch-dependent.
+        return bool(self.leaves) and all(
+            leaf.supports_draft_forward_batch_invariance
+            for leaf in self.leaves.values()
+        )
+
+    @property
     def data_type(self):
         return self._sole_leaf("data_type").data_type
 

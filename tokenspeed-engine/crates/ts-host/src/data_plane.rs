@@ -642,6 +642,18 @@ impl DataPlane for PythonDataPlane {
         self.queue(Op::AttachGrammars(grammars.to_vec()))
     }
 
+    fn epd_reserve(&mut self, admission: u64, rows: &[i64]) -> Result<bool, DataPlaneError> {
+        self.query(|plane| {
+            plane
+                .call_method1("epd_reserve", (admission, rows.to_vec()))?
+                .extract()
+        })
+    }
+
+    fn epd_rollback(&mut self, admission: u64) -> Result<(), DataPlaneError> {
+        self.query(|plane| plane.call_method1("epd_rollback", (admission,)).map(|_| ()))
+    }
+
     fn epd_publish(&mut self, landed: &[LandedItems]) -> Result<(), DataPlaneError> {
         self.queue(Op::EpdPublish(landed.to_vec()))
     }

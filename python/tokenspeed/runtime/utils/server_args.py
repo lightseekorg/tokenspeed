@@ -872,6 +872,11 @@ class ServerArgs:
     # target distribution; this one trades a sampled proposal for a higher
     # acceptance rate under sampling temperatures.
     enable_speculative_sampling: bool = False
+    # DFLASH draft whose rows do not move with the batch: the draft's GQA
+    # decode takes a leaf with no key split and its context K|V write takes a
+    # batch-invariant GEMM plan. Off: the draft keeps the adaptive leaf and the
+    # library GEMM.
+    enable_draft_forward_batch_invariant: bool = False
     # Verify rule, named as vLLM's rejection_sample_method. "standard" is the
     # existing token-wise rule; "block" is block verification of a sampled
     # DSpark or EAGLE3 topk=1 chain; "synthetic" forces benchmark acceptance
@@ -1039,6 +1044,8 @@ class ServerArgs:
 
     # For PD/EPD disaggregation: "null", "prefill", "decode", or "encode" (vision-tower-only).
     enable_external_encoder: bool = False
+    epd_admission_max_waiting: int | None = None
+    epd_embedding_budget_mib: int | None = None
     disaggregation_mode: str = "null"
     # Prefill role only; None resolves to "early" there (resolve_disaggregation).
     disaggregation_decode_allocation_policy: str | None = None
@@ -1972,15 +1979,16 @@ class ServerArgs:
         resolved_quantization: str | None,
         disable_quant_module: Sequence[str],
     ) -> None:
-        """``--tp-batch-invariant`` needs an unquantized ``o_proj`` (and
-        ``down_proj`` for ``attn+dense``): the column-parallel GEMM's full-K
-        result is the point, and the quantized layouts do not offer it.
+        """``--tp-batch-invariant`` needs an unquantized ``o_proj`` and, for
+        ``attn+dense``, an unquantized or weight-only block FP8 ``down_proj``.
+        Both dense layouts preserve the full-K reduction with BF16 activations;
+        activation-quantized layouts do not.
 
         ``resolved_quantization`` is the checkpoint's method after
         ``ModelConfig`` has merged ``--quantization`` with the checkpoint's own
-        declaration; a quantized checkpoint passes only when its
-        ``disable_quant_module`` keeps those modules in the loading dtype
-        (``self_attn`` for o_proj; ``dense_mlp`` or ``mlps`` for down_proj).
+        declaration. A quantized checkpoint must exclude ``self_attn`` in
+        ``disable_quant_module``; ``attn+dense`` also requires ``dense_mlp`` or
+        ``mlps`` there unless the resolved method is ``w8a16_fp8_block``.
         The layers check their own ``quant_config`` once built; this is the
         early, whole-deployment form of that check.
         """
@@ -1993,8 +2001,10 @@ class ServerArgs:
                 f"unquantized o_proj, but the {resolved_quantization} checkpoint "
                 "quantizes attention (disable_quant_module lacks 'self_attn')"
             )
-        if self.tp_batch_invariant == "attn+dense" and not (
-            {"dense_mlp", "mlps"} & excluded
+        if (
+            self.tp_batch_invariant == "attn+dense"
+            and resolved_quantization != "w8a16_fp8_block"
+            and not ({"dense_mlp", "mlps"} & excluded)
         ):
             raise ValueError(
                 "--tp-batch-invariant attn+dense needs an unquantized dense "
@@ -2696,6 +2706,29 @@ class ServerArgs:
                 "numerics; --numerics rl-bitwise needs bf16"
             )
         resolve_numerics_envelope(self)
+        if (
+            self.enable_draft_forward_batch_invariant
+            and self.speculative_algorithm != "DFLASH"
+        ):
+            raise ValueError(
+                "--enable-draft-forward-batch-invariant applies to --speculative-algorithm "
+                f"DFLASH, not {self.speculative_algorithm!r}"
+            )
+        if (
+            self.enable_draft_forward_batch_invariant
+            and self.numerics not in BITWISE_ENVELOPES
+        ):
+            # The flag replaces the draft's decode attention and context K|V
+            # slice. The draft's other GEMMs (fc, the query side of qkv_proj,
+            # o_proj, the MLP, the head projection) plan batch-invariantly only
+            # under a bitwise envelope, and a library GEMM's row bits follow the
+            # batch's row count, so the drafted tokens would still depend on it.
+            raise ValueError(
+                "--enable-draft-forward-batch-invariant needs a bitwise numerics "
+                f"envelope ({', '.join(sorted(BITWISE_ENVELOPES))}), not "
+                f"--numerics {self.numerics}: the draft's other GEMMs are "
+                "batch-invariant only under one"
+            )
         _require_choice(
             "--speculative-draft-lm-head-quantization",
             self.speculative_draft_lm_head_quantization,
@@ -2927,6 +2960,28 @@ class ServerArgs:
         elif self.pp_layer_partition is not None:
             raise ValueError(
                 "--pp-layer-partition requires --pipeline-parallel-size > 1"
+            )
+        if self.epd_admission_max_waiting is not None:
+            if not 0 < self.epd_admission_max_waiting <= 65536:
+                raise ValueError("--epd-admission-max-waiting must be in [1, 65536]")
+            if self.disaggregation_mode not in ("prefill", "decode"):
+                raise ValueError("EPD admission requires a prefill or decode worker")
+            if self.disaggregation_decode_allocation_policy == "deferred":
+                raise ValueError("EPD admission requires early PD")
+            if (
+                self.disaggregation_mode == "prefill"
+                and not self.epd_embedding_budget_mib
+            ):
+                raise ValueError(
+                    "EPD admission on prefill requires --epd-embedding-budget-mib"
+                )
+        if self.epd_embedding_budget_mib is not None and (
+            self.epd_admission_max_waiting is None
+            or self.disaggregation_mode != "prefill"
+            or self.epd_embedding_budget_mib <= 0
+        ):
+            raise ValueError(
+                "--epd-embedding-budget-mib requires EPD admission on prefill"
             )
         if self.enable_external_encoder and self.disaggregation_mode not in (
             "null",
@@ -5135,14 +5190,15 @@ class ServerArgs:
         parser.add_argument(
             "--kda-backend",
             type=str,
-            choices=["auto", "fla", "flashkda", "cutedsl_kda", "cudnn"],
+            choices=["auto", "triton", "flashkda", "cutedsl_kda", "cudnn"],
             default=ServerArgs.kda_backend,
             help="KDA (Kimi Delta Attention) prefill kernel policy. On AMD, "
             "this setting is ignored and compatible kernels are selected using "
             "registry priority. On NVIDIA, 'auto' selects the fastest available "
             "backend "
-            "(cutedsl_kda > flashkda > fla). Named backends are NVIDIA-specific: "
-            "'fla' uses the portable FLA scan, 'flashkda' uses the optional "
+            "(cutedsl_kda > flashkda > triton). Named backends are NVIDIA-specific: "
+            "'triton' uses the portable Triton scan from flash-linear-attention "
+            "(fla), 'flashkda' uses the optional "
             "FlashKDA library (source build, SM90+), and 'cutedsl_kda' uses the "
             "FlashInfer CuTe DSL KDA prefill kernel on SM100/SM103/SM107. 'cudnn' uses FlashInfer's "
             "cuDNN KDA prefill engine on SM100/SM103. Decode is unaffected.",
@@ -5699,6 +5755,22 @@ class ServerArgs:
             "docs/configuration/server.md.",
         )
         parser.add_argument(
+            "--enable-draft-forward-batch-invariant",
+            action="store_true",
+            default=ServerArgs.enable_draft_forward_batch_invariant,
+            help="Make a DFLASH draft's rows independent of the batch they run "
+            "in: its decode attention folds a row's keys in index order (the "
+            "default leaf splits them by batch size and SM count) and its "
+            "context K|V write uses a batch-invariant GEMM plan. Supported and "
+            "verified only for a DFLASH GQA draft whose layers all use a "
+            "sliding window, unquantized; any other draft "
+            "fails at startup. Requires a bitwise --numerics envelope "
+            "(rl-bitwise): the draft's other GEMMs are batch-invariant only "
+            "under one. The attention leaf costs time where the batch "
+            "leaves the device underfilled. Off by default, also under "
+            "--numerics rl-bitwise.",
+        )
+        parser.add_argument(
             "--speculative-rejection-sample-method",
             type=str,
             choices=REJECTION_SAMPLE_METHODS,
@@ -5933,12 +6005,11 @@ class ServerArgs:
             nargs="+",
             help="Request capacities for inline prefill attention capture; "
             "replay rounds up to the smallest fitting captured batch size. "
-            "Unset: 4, capped by --max-num-seqs per data-parallel rank and the "
-            "token bucket, and at least the request count that fits each token "
-            "bucket within the model context. KDA captures a fixed request count, "
-            "so each token bucket needs one inline variant per request count. "
-            "Adding request counts increases capture time and memory. "
-            "This does not replace the scheduler's --max-num-seqs limit. "
+            "Indexed GDN captures one capacity per token bucket, capped by its "
+            "token count. It uses the largest configured capacity or defaults to "
+            "--max-num-seqs per data-parallel rank. Empty slots consume zero tokens. "
+            "Other recurrent scans capture one variant per compatible count and "
+            "default to 4 within the bucket's valid range. "
             "Batches without a fitting capacity retain the ordinary attention breaks.",
         )
         parser.add_argument(
@@ -6488,6 +6559,18 @@ class ServerArgs:
             help="Decode only: seconds to wait for a failed receive's remote-write "
             "fence before failing the engine. Does not release unfenced KV pages. "
             "Requires an external restart supervisor. Omitted: keep waiting.",
+        )
+        parser.add_argument(
+            "--epd-admission-max-waiting",
+            type=int,
+            help="Enable embedding-gated admission for an external encoder pool using early PD. "
+            "Maximum waiting requests per replica. Configure on both P and D.",
+        )
+        parser.add_argument(
+            "--epd-embedding-budget-mib",
+            type=int,
+            help="Per-prefill-rank MiB available for outstanding embedding tensors, "
+            "in addition to the fixed receive pool.",
         )
         parser.add_argument(
             "--disaggregation-decode-allocation-policy",

@@ -20,7 +20,7 @@
 
 from __future__ import annotations
 
-from itertools import accumulate
+from itertools import accumulate, compress
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_
 
 from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_prep
 from tokenspeed.runtime.execution.forward_batch_info import compute_position_triton
+from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.types import NGramInputs
 from tokenspeed.runtime.multimodal.inputs import Modality, substitute_mm_pad_
 from tokenspeed.runtime.utils import get_colorful_logger
@@ -85,8 +86,9 @@ class InputBuffers:
         with torch.device(device):
             # Initialise buffers to the *padding* values the captured graph
             # expects for padded rows (input_ids=1, positions=0, req_pool=0,
-            # seq_lens=1). Each iteration overwrites the active prefix
-            # [:total_tokens]; fill_input_buffers refreshes the padding tail
+            # seq_lens=1, execution slot=max_bs + 1). Each iteration
+            # overwrites the active prefix [:total_tokens];
+            # fill_input_buffers refreshes the padding tail
             # [total_tokens:] back to these defaults every step, because a
             # larger prior iter can leave stale values past the current
             # prefix. KV write locations are backend-owned (write_locations);
@@ -108,7 +110,16 @@ class InputBuffers:
             self.mrope_positions_buf = torch.zeros(
                 (3, max_num_tokens), dtype=torch.int64
             )
-            self.req_pool_indices_buf = torch.zeros((max_bs,), dtype=torch.int64)
+            # Stacked (3, max_bs) slot vectors for single-H2D staging:
+            # [0]=fresh execution slots, [1]=execution slots (tail padded to
+            # max_bs + 1), [2]=request-pool rows (tail 0).
+            self.execution_slot_padding = RequestSlotLayout(max_bs).padding
+            self._row_slots = torch.zeros((3, max_bs), dtype=torch.int64)
+            self._row_slots[1].fill_(self.execution_slot_padding)
+            self._fresh_execution_slots = self._row_slots[0, :0]
+            self.execution_slots_buf = self._row_slots[1]
+            self.req_pool_indices_buf = self._row_slots[2]
+            self._dummy_row_slots = self._row_slots[1:].clone()
             self.state_write_req_pool_indices_buf = torch.full(
                 (max_bs,), state_write_padding_pool_index, dtype=torch.int64
             )
@@ -379,6 +390,36 @@ class InputBuffers:
         bulk = torch.empty(off, dtype=torch.int8, pin_memory=True)
         return [bulk[o : o + n * dt.itemsize].view(dt) for o, n, dt in offsets]
 
+    def _stage_row_slots(
+        self,
+        staging: torch.Tensor,
+        fresh_execution_slots: list[int],
+        execution_slots: list[int],
+        req_pool_indices: list[int],
+    ) -> torch.Tensor:
+        """Pack [fresh slots, execution slots + pad, req rows + 0] and upload in one H2D."""
+        num_fresh = len(fresh_execution_slots)
+        batch_size = len(req_pool_indices)
+        staged = staging.view(3, self.max_bs)
+        rows = staged.numpy()
+        rows[0, :num_fresh] = fresh_execution_slots
+        rows[1, :batch_size] = execution_slots
+        rows[1, batch_size:] = self.execution_slot_padding
+        rows[2, :batch_size] = req_pool_indices
+        rows[2, batch_size:] = 0
+        self._row_slots.copy_(staged, non_blocking=True)
+        self._fresh_execution_slots = self._row_slots[0, :num_fresh]
+        return staged[2, :batch_size]
+
+    def reset_row_slots(self) -> None:
+        """Restore execution slots to padding, request rows to 0, and clear fresh slots."""
+        self._fresh_execution_slots = self._row_slots[0, :0]
+        self._row_slots[1:].copy_(self._dummy_row_slots)
+
+    def fresh_execution_slots(self) -> torch.Tensor:
+        """Device execution slots of the last filled forward's fresh rows (empty if none)."""
+        return self._fresh_execution_slots
+
     def set_mm_pad_substitute_ids(
         self, substitute_ids: dict[Modality, int], vocab_size: int
     ) -> None:
@@ -421,15 +462,21 @@ class InputBuffers:
         decode_input_ids = forward_op.decode_input_ids
         if decode_input_ids is not None and all(x == -1 for x in decode_input_ids):
             decode_input_ids = None
-        req_pool_indices_cpu, input_lengths_cpu = self._bulk_pinned(
-            (len(req_pool_indices), torch.int64), (len(input_lengths), torch.int32)
+        execution_slots = forward_op.execution_slots
+        fresh_execution_slots = list(
+            compress(execution_slots, forward_op.execution_slot_fresh)
         )
-        req_pool_indices_cpu.copy_(torch.as_tensor(req_pool_indices, dtype=torch.int64))
+        row_slots_cpu, input_lengths_cpu = self._bulk_pinned(
+            (3 * self.max_bs, torch.int64),
+            (len(input_lengths), torch.int32),
+        )
+        req_pool_indices_cpu = self._stage_row_slots(
+            row_slots_cpu,
+            fresh_execution_slots,
+            execution_slots,
+            req_pool_indices,
+        )
         input_lengths_cpu.copy_(torch.as_tensor(input_lengths, dtype=torch.int32))
-        self.req_pool_indices_buf[:batch_size].copy_(
-            req_pool_indices_cpu,
-            non_blocking=True,
-        )
         self.state_write_req_pool_indices_buf[:batch_size].copy_(
             req_pool_indices_cpu,
             non_blocking=True,
@@ -579,7 +626,8 @@ class InputBuffers:
         # tears the server down. The __init__ safe defaults (input_ids=1,
         # req_pool=0, positions=0) are not enough on their own once a larger
         # iter has overwritten the tail, so scrub it back here (cheap
-        # tail-only fills; the active prefix was written above).
+        # tail-only fills; the active prefix was written above). The
+        # execution-slot tail needs none: _stage_row_slots uploads it.
         if self._pad_tape is not None:
             self._pad_tape.run({Reg.TOKENS: total_tokens, Reg.BS: batch_size})
         else:
@@ -787,9 +835,9 @@ class InputBuffers:
             self.input_ids_buf[:total_tokens].fill_(1)
             self.positions_buf[:total_tokens].fill_(0)
             self.mrope_positions_buf[:, :total_tokens].zero_()
+        self.reset_row_slots()
         if batch_size > 0:
             self.input_lengths_buf[:batch_size].zero_()
-            self.req_pool_indices_buf[:batch_size].fill_(0)
             self.state_write_req_pool_indices_buf[:batch_size].fill_(
                 self.state_write_padding_pool_index
             )

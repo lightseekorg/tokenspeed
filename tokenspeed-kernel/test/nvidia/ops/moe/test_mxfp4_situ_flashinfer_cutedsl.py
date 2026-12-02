@@ -50,7 +50,6 @@ class Experts(torch.nn.Module):
         self.activation_situ_beta = 4.0
         self.activation_situ_linear_beta = 25.0
         self._moe_backend_state = None
-        self._situ_output_buffer = None
         self.w13_weight = torch.nn.Parameter(
             raw["w13_weight"].clone(), requires_grad=False
         )
