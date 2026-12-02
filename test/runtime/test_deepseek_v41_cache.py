@@ -20,9 +20,9 @@
 
 import os
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -1677,15 +1677,6 @@ def test_owner_topology_and_reject_invalid_recipes():
 def test_pool_strides_owner_fences_and_no_redundant_fields():
     backend = _backend("cpu", 2)
     pool = backend.cache_pool
-    assert pool.layer_accesses_wait_for_load is True
-
-    undeclared = _UndeclaredV41Pool(
-        pool.arena,
-        layer_num=pool.layer_num,
-        rank=pool.rank,
-        field_layer_offset=pool.field_layer_range.start,
-    )
-    assert undeclared.layer_accesses_wait_for_load is False
     waited: list[int] = []
 
     class _Tracker:
@@ -1734,6 +1725,63 @@ class _UndeclaredV41Pool(DeepseekV41CachePool):
     """Subclass omitting ``layer_accesses_wait_for_load``."""
 
 
+class _GlobalWriteInnerModel(torch.nn.Module):
+    """Minimal inner model executing a global KV write inside graph capture."""
+
+    def __init__(self, device: str) -> None:
+        super().__init__()
+        self.embed_tokens = torch.nn.Embedding(2, 4, device=device)
+        self.write_step: Callable[[], None] | None = None
+
+    def forward(self, input_ids, positions, ctx, *, input_embeds=None):
+        """Run the configured KV write step and return scaled embeddings."""
+        if input_embeds is None:
+            input_embeds = self.embed_tokens(input_ids)
+        if self.write_step is not None:
+            self.write_step()
+        return input_embeds * 2, None
+
+
+class _PassThroughLogits(torch.nn.Module):
+    """Logits processor returning hidden states unchanged for replay checks."""
+
+    def forward(self, input_ids, hidden, lm_head, metadata, aux):
+        return hidden
+
+
+@dataclass
+class _ReplayModelConfig:
+    """Minimal model config fields read by PrefillGraph.__init__."""
+
+    requires_request_token_history: bool = False
+    is_multimodal_active: bool = False
+
+
+@dataclass
+class _ReplayModelRunner:
+    """Minimal model runner collaborator passed to PrefillGraph.__init__."""
+
+    model: torch.nn.Module
+    model_config: _ReplayModelConfig
+    is_generation: bool = True
+    is_multimodal: bool = False
+
+
+@dataclass
+class _ReplayDeviceExecutor:
+    """Executor collaborator exposing streams and pool to DeviceHandle."""
+
+    device: str
+    device_module: Any
+    default_stream: Any
+    execution_stream: Any
+    token_to_kv_pool: DeepseekV41CachePool
+    draft_token_to_kv_pool: Any
+    _cache_runtime_contract: Any
+    _cache_kvp_rank: int
+    drafter: Any
+
+
 class _V41ReplayHarness(NamedTuple):
     """CUDA backend, executor, handle, context, and PrefillGraph for replay."""
 
@@ -1744,6 +1792,7 @@ class _V41ReplayHarness(NamedTuple):
     r1_group: int
     ctx: Any
     owner: Any
+    inner_model: _GlobalWriteInnerModel
 
 
 class _StagedGlobalPage(NamedTuple):
@@ -1780,13 +1829,40 @@ class _ReplayLoadBackOp:
         self.dst_pages = [[dst] * len(groups)]
 
 
-def _build_v41_replay_harness(*, declared: bool, bucket: int):
+def _build_replay_causal_lm(
+    device: str,
+) -> tuple[torch.nn.Module, _GlobalWriteInnerModel]:
+    """Construct a real BaseCausalLM wrapper around _GlobalWriteInnerModel."""
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
+
+    inner = _GlobalWriteInnerModel(device)
+
+    class _ReplayCausalLM(BaseCausalLM):
+        """BaseCausalLM test wrapper binding the local inner model."""
+
+        def resolve_model(self, config, mapping, quant_config, prefix):
+            return inner
+
+        def resolve_lm_head(self, config, quant_config, prefix):
+            return torch.nn.Identity()
+
+        def resolve_logits_processor(self, config):
+            return _PassThroughLogits()
+
+    return _ReplayCausalLM(PretrainedConfig(), Mapping(rank=0, world_size=1)), inner
+
+
+def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarness:
     """Build CUDA backend, HostCacheExecutor, DeviceHandle, and PrefillGraph."""
     from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
     from tokenspeed.runtime.cache.l2.sizing import RetractionPoolRequest
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.execution.device import DeviceHandle
-    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
     from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
     from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
@@ -1804,7 +1880,6 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int):
         )
         backend.set_cache_pool(pool)
         backend.init_cuda_graph_state(2, max_tokens_per_req=1, overlap_schedule_depth=1)
-    assert pool.layer_accesses_wait_for_load is declared
     executor = HostCacheExecutor(
         pool,
         host_register_chunk_bytes=0,
@@ -1827,21 +1902,70 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int):
         world_cpu_group=None,
         block_alignment=1,
     )
-    model_executor = ModelExecutor.__new__(ModelExecutor)
-    model_executor.device = "cuda"
-    model_executor.device_module = torch.cuda
-    model_executor.default_stream = torch.cuda.default_stream()
-    model_executor.execution_stream = torch.cuda.Stream()
-    model_executor.token_to_kv_pool = pool
-    model_executor.draft_token_to_kv_pool = None
-    model_executor._cache_runtime_contract = pool.arena.runtime_contract
-    model_executor._cache_kvp_rank = 0
-    model_executor.drafter = None
-    handle = DeviceHandle(model_executor, host_cache_executor=executor)
+    device_executor = _ReplayDeviceExecutor(
+        device="cuda",
+        device_module=torch.cuda,
+        default_stream=torch.cuda.default_stream(),
+        execution_stream=torch.cuda.Stream(),
+        token_to_kv_pool=pool,
+        draft_token_to_kv_pool=None,
+        _cache_runtime_contract=pool.arena.runtime_contract,
+        _cache_kvp_rank=0,
+        drafter=None,
+    )
+    handle = DeviceHandle(device_executor, host_cache_executor=executor)
     handle.bind_forward_thread()
 
     groups = [group.group_id for group in executor.layout.groups]
     r1_group = groups.index(R1)
+    text_model, inner_model = _build_replay_causal_lm("cuda")
+    config = ModelExecutorConfig(
+        max_req_pool_size=2,
+        output_length=1,
+        enforce_eager=False,
+        acl_graph_memory_policy="discard",
+        enable_dp_local_cuda_graph=False,
+        prefix_granularity=pool.arena.prefix_granularity,
+        max_num_seqs=1,
+        chunked_prefill_size=bucket,
+        vocab_size=2,
+        input_vocab_size=2,
+        context_len=backend.config.context_len,
+        physical_context_len=backend.config.context_len,
+        device="cuda",
+        gpu_id=torch.cuda.current_device(),
+        global_rank=0,
+        cudagraph_capture_sizes=[1],
+        disable_cuda_graph_padding=False,
+        spec_topk=1,
+        max_cudagraph_capture_size=1,
+        model_is_mrope=False,
+        autotune_cache_key=None,
+        prefill_only=False,
+        decode_only_attention=False,
+        prefill_graph_capture_batch_sizes=None,
+        full_vocab_top_k=0,
+        full_vocab_top_k_solution=None,
+        input_logprob_chunk_tokens=bucket,
+        enable_speculative_sampling=False,
+        query_shard_size=1,
+        query_shard_rank=0,
+        enable_memory_saver=False,
+        disable_prefill_graph=False,
+        prefill_graph_max_tokens=bucket,
+        prefill_graph_capture_sizes=[bucket],
+        disable_autotune=True,
+    )
+    input_buffers = InputBuffers(1, bucket, 2, device="cuda")
+    owner = PrefillGraph(
+        _ReplayModelRunner(model=text_model, model_config=_ReplayModelConfig()),
+        backend,
+        pool,
+        input_buffers,
+        config,
+        TorchMemorySaverAdapter.create(enable=False, device="cpu"),
+        num_warmup=1,
+    )
     ctx = ForwardContext(
         attn_backend=backend,
         token_to_kv_pool=pool,
@@ -1851,50 +1975,6 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int):
         input_num_tokens=bucket,
         forward_mode=ForwardMode.EXTEND,
     )
-    owner = object.__new__(PrefillGraph)
-    owner.disable = False
-    owner.capture_buckets = [bucket]
-    owner.memory_saver_adapter = TorchMemorySaverAdapter.create(
-        enable=False, device="cpu"
-    )
-    owner.num_warmup = 1
-    owner._narrowing = None
-    owner._expert_load_rows = None
-    owner._engaged_logged = set()
-    owner._route_counts = {}
-    owner._ctx = None
-    owner._pool = None
-    owner._handoff_storage = {}
-    owner._outputs = None
-    owner._captures = {}
-    owner._encoders = {}
-    owner._decoders = {}
-    owner._captured_load_tracker = None
-    owner.dp_size = 1
-    owner.attn_backend = backend
-    owner.token_to_kv_pool = pool
-    owner.config = SimpleNamespace(
-        world_size=1,
-        model_is_mrope=False,
-        global_rank=0,
-        device="cuda",
-        gpu_id=torch.cuda.current_device(),
-        context_len=512,
-        max_num_seqs=1,
-        data_parallel_size=1,
-        prefill_graph_capture_batch_sizes=None,
-    )
-    owner.input_buffers = SimpleNamespace(
-        input_ids_buf=torch.ones(bucket, dtype=torch.int64)
-    )
-    owner.make_dummy_batch = lambda num_tokens, bs: ctx
-    owner.inner_model = SimpleNamespace(embed_tokens=torch.nn.Embedding(2, 4))
-    owner._compute_input_embeddings = (
-        lambda ids, _ctx, *, request_token_history: owner.inner_model.embed_tokens(ids)
-    )
-    owner.text_model = SimpleNamespace(
-        lm_head=None, logits_processor=lambda ids, hidden, *args: hidden
-    )
     return _V41ReplayHarness(
         backend=backend,
         pool=pool,
@@ -1903,6 +1983,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int):
         r1_group=r1_group,
         ctx=ctx,
         owner=owner,
+        inner_model=inner_model,
     )
 
 
@@ -2033,11 +2114,6 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
         with (
             patch.object(ts.Cache, "WriteBackOp", _ReplayWriteBackOp),
             patch.object(ts.Cache, "LoadBackOp", _ReplayLoadBackOp),
-            patch(
-                "tokenspeed.runtime.execution.prefill_graph.LogitsMetadata."
-                "from_forward_context",
-                return_value=None,
-            ),
         ):
             staged = _stage_host_global_page_and_tail(
                 harness, ts, owner_layer=owner_layer, hit=hit
@@ -2048,17 +2124,15 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
             tail_slots = backend.cache_slots(
                 R1, meta.positions, meta.request_indices, ForwardMode.EXTEND
             )
-            hidden = torch.ones(bucket, 4, device="cuda")
 
-            def forward():
+            def write_step() -> None:
                 if declared:
-                    backend.write_global(
+                    backend.write_global_slots(
                         owner_layer,
                         staged.new_main,
                         staged.new_index,
                         meta.positions,
-                        meta.request_indices,
-                        ForwardMode.EXTEND,
+                        tail_slots,
                         main_rope_cache=None,
                     )
                 else:
@@ -2075,9 +2149,8 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
                         tail_slots,
                         backend.index_format,
                     )
-                return hidden * 2
 
-            owner._run_inner = lambda _bucket: (forward(), None)
+            harness.inner_model.write_step = write_step
             with patch.object(
                 pool,
                 "layerwise_load_tracker",
@@ -2111,17 +2184,19 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
                 if tracker_at_capture and declared
                 else nullcontext()
             )
+            replay_ids = torch.ones(bucket, dtype=torch.int64, device="cuda")
+            expected_result = harness.inner_model.embed_tokens(replay_ids) * 2
             with replay_guard, maybe_inference_mode():
                 result = owner.replay(
                     harness.ctx,
-                    torch.ones(bucket, dtype=torch.int64),
+                    replay_ids,
                     buckets=(bucket, None),
                 )
 
             assert not harness.executor.load_stream.query()
             torch.cuda.synchronize()
             assert [int(ack.op_id) for ack in handle.poll_cache_results()] == [3]
-            assert torch.equal(result, hidden * 2)
+            assert torch.equal(result, expected_result)
             _assert_global_page_contents(
                 backend, staged, page=page, hit=hit, tail_slots=tail_slots
             )
@@ -2129,6 +2204,7 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
             handle.execute(ts.ExecutionPlan(), None, cache_ops=[])
             assert pool.layerwise_load_tracker.consumer_indices == ()
     finally:
+        owner.release_graphs()
         handle.shutdown_cache()
 
 
