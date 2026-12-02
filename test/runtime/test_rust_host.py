@@ -689,20 +689,23 @@ def test_the_data_plane_runs_a_plan_with_the_admitted_requests(
 
 
 class _RecordingEpd:
-    """Records what the data plane hands the EPD publisher."""
+    """Records landed items and their admission identities for embedding accounting."""
 
     def __init__(self) -> None:
         self.published = []
+        self.admissions = []
         self.rebuilt = []
 
-    def publish(self, landed) -> None:
+    def publish(self, landed, admissions) -> None:
         self.published.extend(landed)
+        self.admissions.extend(admissions)
 
     def rebuild(self, requests) -> None:
         self.rebuilt.extend(requests)
 
 
-def test_epd_publish_and_rebuild_forward_each_requests_items():
+@pytest.mark.parametrize("admission_id", [1, 42])
+def test_epd_publish_and_rebuild_forward_each_requests_items(admission_id):
     executor = _CpuExecutor(output_token_cumulative_probs=None)
     epd = _RecordingEpd()
     plane = _data_plane(DeviceHandle(executor), epd_publisher=epd)
@@ -723,7 +726,7 @@ def test_epd_publish_and_rebuild_forward_each_requests_items():
             )
         ),
     ]
-    plane.admit([("r1", 1, msgspec.msgpack.encode(params), [], 8, frames)])
+    plane.admit([("r1", admission_id, msgspec.msgpack.encode(params), [], 8, frames)])
 
     landed = [(0, 3, 0, 2, 4), (1, None, 0, 0, 2)]
     plane.epd_publish([("r1", landed)])
@@ -736,6 +739,7 @@ def test_epd_publish_and_rebuild_forward_each_requests_items():
     [(forwarded, published)] = epd.published
     assert [item.offsets for item in forwarded] == [[(0, 1)], [(2, 3)]]
     assert published == landed
+    assert epd.admissions == [admission_id]
     [(forwarded, indices)] = epd.rebuilt
     assert [item.offsets for item in forwarded] == [[(0, 1)], [(2, 3)]]
     assert indices == [1, 0]
@@ -746,6 +750,7 @@ def test_epd_publish_and_rebuild_forward_each_requests_items():
     plane.epd_publish([])
     assert executor.settles == 4
     assert len(epd.published) == 1
+    assert epd.admissions == [admission_id]
 
 
 def test_epd_batches_name_a_request_the_plane_holds():
