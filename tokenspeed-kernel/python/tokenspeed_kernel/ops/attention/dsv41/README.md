@@ -1,5 +1,11 @@
 # DeepSeek V4.1 indexer scores
 
+Staged prefill prepares index Q and head weights before `index_topk`, while
+decode can pass `IndexQueryInput` to defer preparation to the scorer. The
+native Blackwell kernel applies RoPE to Q, packs it as MXFP4 and rounds the
+scaled head weights once to BF16. A Reindex window can use the same rounded
+values for Full or native sparse scoring.
+
 The native Blackwell DeepGEMM indexer writes BF16 logits and passes BF16 rows
 through masking, alignment, candidate gathering, and DeepSelect. Full dense and
 paged scoring reduce heads in FP32 by default. Set
