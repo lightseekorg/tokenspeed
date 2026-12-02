@@ -28,6 +28,7 @@ if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
 
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+    _dense_m16_tiles,
     _dense_m64_tiles,
     _dense_mid_m_tiles,
     _dense_num_buffers,
@@ -161,11 +162,44 @@ def test_dense_m64_tiles():
     assert _dense_m64_tiles(7168, 6288)[::3] == (32, None)
 
 
-# K3.1 TP8 shared gate/up, MLA qkv_a and DSA projections on split 64 x 64
-# tiles: partial and whole row tiles, and a half-filled last column tile.
+def test_dense_m16_tiles():
+    def tiles(k, n):
+        block_n, block_k, _, split = _dense_m16_tiles(k, n)
+        return block_n, block_k, split
+
+    # 16 x 64 tiles split 7168-deep K the same way, on 256-deep K tiles when
+    # each split keeps seven of them.
+    assert tiles(7168, 1536) == (64, 128, 8)
+    assert tiles(7168, 2112) == (64, 256, 4)
+    assert tiles(7168, 3808) == (64, 256, 4)
+    # Wider outputs take 32 columns from 6144 (ragged 6288 too), and shallow
+    # K 128-deep tiles.
+    assert tiles(7168, 6288) == (32, 256, None)
+    assert tiles(768, 7168) == (32, 128, None)
+    assert tiles(1536, 2304) == (16, 256, None)
+
+
+# 16-row tiles on the ragged qkvfab, the 768-deep shared down and the
+# 512-deep MLA kv_b.
+@pytest.mark.parametrize("n,k", [(6288, 7168), (7168, 768), (3072, 512)])
+@pytest.mark.parametrize("m", [1, 6, 16])
+def test_dense_m16_rows_match_torch(m, n, k):
+    torch.manual_seed(m + n)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    storage = torch.full((m, n + 16), float("nan"), device="cuda", dtype=a.dtype)
+    out = storage[:, :n]
+    gluon_wmma_tdm_dense_gfx1250(a, b, out=out, split_k=None)
+    torch.testing.assert_close(out, a @ b.T, atol=1e-2, rtol=1e-2)
+    assert torch.isnan(storage[:, n:]).all()
+
+
+# K3.1 TP8 shared gate/up, MLA qkv_a and DSA projections on split 16 x 64 and
+# 64 x 64 tiles: partial and whole row tiles, and a half-filled last column
+# tile.
 @pytest.mark.parametrize("n", [1536, 2112, 3808])
-@pytest.mark.parametrize("m", [17, 32, 64])
-def test_dense_m64_split_tiles_match_torch(m, n):
+@pytest.mark.parametrize("m", [1, 6, 16, 17, 32, 64])
+def test_dense_split_64_column_tiles_match_torch(m, n):
     k = 7168
     torch.manual_seed(m + n)
     a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5

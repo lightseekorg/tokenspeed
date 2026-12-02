@@ -52,6 +52,14 @@ _DENSE_M64_SPLIT_MAX_N = 4096
 # Seven keeps the shared gate/up's split 8; the 1536-deep 2304-column
 # projection, which a split slows, stays whole.
 _DENSE_M64_SPLIT_MIN_K_TILES = 7
+# 1-16 rows run one 16-row tile per program, and through this many columns
+# 16 x 64 tiles split K by the same rule, on 256-deep K tiles when each split
+# still gets _DENSE_M64_SPLIT_MIN_K_TILES of them (6-12 rows: shared gate/up
+# 5.7-6.2 -> 5.2-5.4 us split 8, MLA qkv_a 6.7 -> 5.8-6.0 us split 4).
+_DENSE_M16_SPLIT_MAX_N = 4096
+# Shallower K pipelines too few 256-deep tiles (768-deep shared down at 6-12
+# rows: 3.5 -> 3.2 us on 128-deep tiles).
+_DENSE_M16_MIN_K_256 = 1536
 # Mid-M (65-511 row) tiles as (block_m, block_n, block_k), in preference
 # order; the first whose grid fits one wave over the CUs with at least the
 # listed programs runs, on four warps and the deepest ring LDS allows. Through
@@ -86,6 +94,7 @@ _LDS_BYTES = 320 * 1024
 _DENSE_BUFFERS = 8
 _WARP_BASES_1 = ()
 _WARP_BASES_2 = ((0, 1),)
+_WARP_BASES_N4 = ((0, 1), (0, 2))
 _WARP_BASES_M2 = ((1, 0),)
 _WARP_BASES_M4 = ((1, 0), (2, 0))
 _WARP_BASES_M8 = ((1, 0), (2, 0), (4, 0))
@@ -707,6 +716,34 @@ def _dense_m64_tiles(
     return 32, 256 if k % 256 == 0 else 128, _WARP_BASES_4, None
 
 
+def _dense_m16_tiles(
+    k: int, n: int
+) -> tuple[int, int, tuple[tuple[int, int], ...], int | None]:
+    """Return ``(block_n, block_k, warp_bases, split_k)`` for 1-16 rows.
+
+    A ``split_k`` of None leaves the split to ``_dense_split_k``.
+    """
+    if n <= _DENSE_M16_SPLIT_MAX_N:
+        k_tiles = k // 128
+        for split in (8, 4, 2):
+            per_split = k_tiles // split
+            if (
+                k_tiles % split == 0
+                and per_split >= _DENSE_M64_SPLIT_MIN_K_TILES
+                and triton.cdiv(n, 64) * split <= _NUM_CUS
+            ):
+                deep = (
+                    per_split % 2 == 0
+                    and per_split // 2 >= _DENSE_M64_SPLIT_MIN_K_TILES
+                )
+                return 64, 256 if deep else 128, _WARP_BASES_N4, split
+    block_k = 256 if k % 256 == 0 and k >= _DENSE_M16_MIN_K_256 else 128
+    # One warp per 16-column WMMA tile along N.
+    if n // 32 >= 192:
+        return 32, block_k, _WARP_BASES_2, None
+    return 16, block_k, _WARP_BASES_1, None
+
+
 def _dense_mid_m_tiles(
     m: int, k: int, n: int
 ) -> tuple[int, int, int, tuple[tuple[int, int], ...], int]:
@@ -859,7 +896,6 @@ def gluon_wmma_tdm_dense_gfx1250(
             num_buffers=_DENSE_BUFFERS,
         )
         return out
-    block_k = 256 if k % 256 == 0 else 128
     if _use_128_column_tiles(16, n):
         _launch_wmma_tdm_dense_tiles(
             A,
@@ -873,8 +909,7 @@ def gluon_wmma_tdm_dense_gfx1250(
             num_buffers=6,
         )
         return out
-    # One warp per 16-column WMMA tile along N.
-    block_n = 32 if n % 32 == 0 and n // 32 >= 192 else 16
+    block_n, block_k, warp_bases, m16_split = _dense_m16_tiles(k, n)
     _launch_wmma_tdm_dense_tiles(
         A,
         B,
@@ -882,8 +917,8 @@ def gluon_wmma_tdm_dense_gfx1250(
         block_m=16,
         block_n=block_n,
         block_k=block_k,
-        warp_bases=_WARP_BASES_2 if block_n == 32 else _WARP_BASES_1,
-        split_k=split_k,
+        warp_bases=warp_bases,
+        split_k=m16_split if split_k is None else split_k,
         num_buffers=_DENSE_BUFFERS,
     )
     return out
@@ -912,28 +947,20 @@ def gluon_wmma_tdm_mla_qkv_gate_gfx1250(
 
     out = A.new_empty((A.shape[0], 3648))
     if _use_dense_m64_tile(A.shape[0]):
+        block_m = 64
         block_n, block_k, warp_bases, split_k = _dense_m64_tiles(7168, 3648)
-        _launch_wmma_tdm_dense_tiles(
-            A,
-            B,
-            out,
-            block_m=64,
-            block_n=block_n,
-            block_k=block_k,
-            warp_bases=warp_bases,
-            split_k=split_k,
-            num_buffers=_DENSE_BUFFERS,
-        )
-        return out
+    else:
+        block_m = 16
+        block_n, block_k, warp_bases, split_k = _dense_m16_tiles(7168, 3648)
     _launch_wmma_tdm_dense_tiles(
         A,
         B,
         out,
-        block_m=16,
-        block_n=16,
-        block_k=256,
-        warp_bases=_WARP_BASES_1,
-        split_k=None,
+        block_m=block_m,
+        block_n=block_n,
+        block_k=block_k,
+        warp_bases=warp_bases,
+        split_k=split_k,
         num_buffers=_DENSE_BUFFERS,
     )
     return out
@@ -988,15 +1015,16 @@ def gluon_wmma_tdm_kda_qkvfab_gfx1250(
             num_buffers=_DENSE_BUFFERS,
         )
         return out
+    block_n, block_k, warp_bases, split_k = _dense_m16_tiles(7168, 6288)
     _launch_wmma_tdm_dense_tiles(
         A,
         B,
         out,
         block_m=16,
-        block_n=16,
-        block_k=256,
-        warp_bases=_WARP_BASES_1,
-        split_k=None,
+        block_n=block_n,
+        block_k=block_k,
+        warp_bases=warp_bases,
+        split_k=split_k,
         num_buffers=_DENSE_BUFFERS,
     )
     return out
