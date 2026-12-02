@@ -110,6 +110,11 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
     # degrades to plain sliding-window attention: no error, only a quality
     # loss. Declared alongside the window flag for the same reason.
     supports_layer_window_sink: bool = False
+    # This leaf reads --enable-draft-forward-batch-invariant and then decodes
+    # a draft's rows independently of the batch. Left False, the flag is
+    # never read: the launch would look right while the draft's decode
+    # attention stays batch-dependent, so a drafter refuses the pairing.
+    supports_draft_forward_batch_invariance: bool = False
     supports_mla_dcp: bool = False
     prefill_needs_host_page_table: bool = False
 

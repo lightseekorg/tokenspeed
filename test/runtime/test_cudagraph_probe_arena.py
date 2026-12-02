@@ -361,11 +361,56 @@ def test_the_boot_floor_reads_both_knobs(
     )
     floor = device.probe_arena_floor(
         server_args,
-        SimpleNamespace(context_len=context),
+        SimpleNamespace(
+            context_len=context,
+            hf_config=SimpleNamespace(architectures=[]),
+            model_profile=None,
+        ),
         8192,
         decoder_rows_per_request=rows_per_request,
     )
     assert floor == expected
+
+
+@pytest.mark.parametrize(
+    "chunked_prefill_size,capture_batch_sizes,expected",
+    [(2048, None, 64), (32, None, 32), (2048, [1, 8], 8)],
+)
+def test_gdn_probe_floor_covers_its_default_inline_capacity(
+    tmp_path, chunked_prefill_size, capture_batch_sizes, expected
+) -> None:
+    from tokenspeed.runtime.configs import Qwen3_5MoeConfig
+    from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    Qwen3_5MoeConfig(
+        architectures=["Qwen3_5MoeForConditionalGeneration"],
+    ).save_pretrained(tmp_path)
+    server_args = ServerArgs(
+        model=str(tmp_path),
+        device="cpu",
+        max_num_seqs=64,
+        chunked_prefill_size=chunked_prefill_size,
+        prefill_graph_max_tokens=2048,
+        prefill_graph_capture_batch_sizes=capture_batch_sizes,
+        disable_kvstore=True,
+    )
+    model_config = ModelConfig(
+        str(tmp_path),
+        trust_remote_code=False,
+        model_override_args="{}",
+        context_length=8192,
+        server_args=server_args,
+    )
+    assert (
+        device.probe_arena_floor(
+            server_args,
+            model_config,
+            chunked_prefill_size,
+            decoder_rows_per_request=None,
+        )
+        == expected
+    )
 
 
 def _callee(node: ast.Call) -> str | None:

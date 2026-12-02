@@ -55,6 +55,7 @@ from tokenspeed.runtime.sampling.backends.flashinfer import (
     canonical_greedy_verify,
 )
 from tokenspeed.runtime.sampling.backends.full_base import counts_for_sampling_rows
+from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 from tokenspeed.runtime.sampling.utils import gather_token_logprobs
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
@@ -118,6 +119,8 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         # Valid pool indices run 0..max_req_pool_size inclusive.
         pool_rows = config.max_req_pool_size + 1
 
+        self._sample_count_weights = torch.ones_like(self._ones_buf)
+        self._prefill_state = PrefillSamplingState(self._sample_count_weights)
         self._counts = torch.zeros(
             (pool_rows, config.vocab_size),
             dtype=torch.int32,
@@ -361,10 +364,11 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
 
         # Accumulate sampled tokens into counts (greedy path accumulates too
         # so mixed later batches see the correct history).
+        row0 = sampling_info.batch_row_offset
         self._accumulate_counts(
             sampling_info.req_pool_indices,
             sampled,
-            torch.ones_like(sampled, dtype=torch.int32),
+            self._sample_count_weights[row0 : row0 + sampled.numel()],
         )
 
         bs = logits.shape[0]

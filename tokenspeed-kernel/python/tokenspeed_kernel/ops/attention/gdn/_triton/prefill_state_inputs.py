@@ -22,12 +22,13 @@
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.attention.gdn import GdnPrefillStatePages
 
 
-# Pool block counts change with the pool size and the index vectors are often
-# offset slices of larger buffers, so neither may key a new specialization.
+# Pool sizes and the output index row stride vary at runtime. The input
+# index vectors can be offset slices with different pointer alignment.
 @triton.jit(
-    do_not_specialize=["conv_num_blocks", "ssm_num_blocks"],
+    do_not_specialize=["conv_num_blocks", "ssm_num_blocks", "state_index_row_stride"],
     do_not_specialize_on_alignment=["state_in", "state_out"],
 )
 def _prepare_prefill_state_inputs_kernel(
@@ -37,6 +38,8 @@ def _prepare_prefill_state_inputs_kernel(
     state_out,
     recurrent,
     has_initial_state,
+    state_indices,
+    state_index_row_stride,
     conv_num_blocks,
     ssm_num_blocks,
     conv_width: tl.constexpr,
@@ -67,6 +70,13 @@ def _prepare_prefill_state_inputs_kernel(
     valid_ssm_src = (source > 0) & (source < ssm_num_blocks)
     if tile == 0:
         tl.store(has_initial_state + row, valid_ssm_src)
+        if state_indices is not None:
+            valid_ssm_dst = (destination > 0) & (destination < ssm_num_blocks)
+            tl.store(state_indices + row, tl.where(valid_ssm_src, source, -1))
+            tl.store(
+                state_indices + row + state_index_row_stride,
+                tl.where(valid_ssm_dst, destination, -1),
+            )
     tile_start = tile * BLOCK
     offsets = tile_start + tl.arange(0, BLOCK)
 
@@ -96,8 +106,9 @@ def _prepare_prefill_state_inputs_kernel(
             mask=copy_conv,
         )
 
-    if tile_start < recurrent_width:
+    if recurrent is not None and tile_start < recurrent_width:
         in_state = offsets < recurrent_width
+        recurrent_row = recurrent + row * recurrent_width
         if valid_ssm_src:
             state_offset = (
                 offsets // (key_dim * value_dim) * ssm_head_stride
@@ -109,13 +120,13 @@ def _prepare_prefill_state_inputs_kernel(
                 mask=in_state,
                 other=0,
             )
-            tl.store(recurrent + row * recurrent_width + offsets, state, mask=in_state)
+            tl.store(recurrent_row + offsets, state, mask=in_state)
         else:
             # Never read the null block, stale working-block bytes, or memory
             # past the pool for a row without history, even if they contain
             # NaNs. Materialize its logical zero directly.
             tl.store(
-                recurrent + row * recurrent_width + offsets,
+                recurrent_row + offsets,
                 tl.zeros((BLOCK,), dtype=recurrent.dtype.element_ty),
                 mask=in_state,
             )
@@ -127,8 +138,8 @@ def prepare_prefill_state_inputs(
     state_in_blocks: torch.Tensor,
     state_out_blocks: torch.Tensor,
     *,
-    dtype: torch.dtype,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    dtype: torch.dtype | None,
+) -> tuple[torch.Tensor | GdnPrefillStatePages, torch.Tensor]:
     """Copy resumed conv windows and gather/zero recurrent inputs in one launch.
 
     Block ids are pages of each cache pool. Only ids in the open interval
@@ -150,14 +161,18 @@ def prepare_prefill_state_inputs(
             input snapshot; source==destination is allowed for that request's
             private in-place evolution.
         dtype: Recurrent input dtype; conversion is fused into the gather.
+            ``None`` prepares read and write indices instead of gathering.
 
     Returns:
-        Contiguous [requests, heads, key, value] recurrent inputs and bool
-        [requests] history flags. Rows without history are exactly zero; conv
-        windows of rows without a copy are unchanged. The recurrent cache, the
-        null block of each cache, and memory outside both caches are untouched.
-        CUDA, ROCm, and Ascend support arbitrary cache strides without index
-        casts or scratch gathers; CPU retains the PyTorch reference.
+        Contiguous [requests, heads, key, value] recurrent inputs or indexed
+        state pages, and bool [requests] history flags. Indexed state uses
+        contiguous int32 or int64 read and write vectors. The fused device
+        path uses the promoted dtype of the input block vectors for both.
+        Invalid block ids map to ``-1``. Gathered recurrent rows without
+        history are exactly zero. Conv windows of rows without a copy are
+        unchanged. The recurrent cache, both null blocks, and memory outside
+        the caches are untouched. CUDA, ROCm, and Ascend handle strided cache
+        views in the fused kernel. CPU uses the PyTorch reference.
     """
     if conv_states.ndim != 3 or ssm_states.ndim != 4:
         raise ValueError("prefill caches must be 3D conv and 4D recurrent tensors")
@@ -185,6 +200,14 @@ def prepare_prefill_state_inputs(
             & (source != destination)
         )
         conv_states[destination[copy_conv]] = conv_states[source[copy_conv]]
+        if dtype is None:
+            valid_destination = (destination > 0) & (destination < ssm_states.shape[0])
+            pages = GdnPrefillStatePages(
+                ssm_states,
+                torch.where(has_initial_state, state_in_blocks, -1),
+                torch.where(valid_destination, state_out_blocks, -1),
+            )
+            return pages, has_initial_state
         recurrent = torch.zeros(
             (source.numel(), *ssm_states.shape[1:]),
             device=ssm_states.device,
@@ -194,11 +217,20 @@ def prepare_prefill_state_inputs(
         return recurrent, has_initial_state
 
     rows = state_in_blocks.numel()
-    recurrent = torch.empty(
-        (rows, *ssm_states.shape[1:]),
-        device=ssm_states.device,
-        dtype=dtype,
+    recurrent = (
+        torch.empty(
+            (rows, *ssm_states.shape[1:]), device=ssm_states.device, dtype=dtype
+        )
+        if dtype is not None
+        else None
     )
+    state_indices = None
+    if recurrent is None:
+        state_indices = torch.empty(
+            (2, rows),
+            device=ssm_states.device,
+            dtype=torch.promote_types(state_in_blocks.dtype, state_out_blocks.dtype),
+        )
     has_initial_state = torch.empty(
         rows, dtype=torch.bool, device=state_in_blocks.device
     )
@@ -206,6 +238,8 @@ def prepare_prefill_state_inputs(
         conv_width = conv_states.shape[1] * conv_states.shape[2]
         recurrent_width = (
             ssm_states.shape[1] * ssm_states.shape[2] * ssm_states.shape[3]
+            if recurrent is not None
+            else 0
         )
         _prepare_prefill_state_inputs_kernel[
             (rows, triton.cdiv(max(conv_width, recurrent_width), 512))
@@ -216,6 +250,8 @@ def prepare_prefill_state_inputs(
             state_out_blocks,
             recurrent,
             has_initial_state,
+            state_indices,
+            state_indices.stride(0) if state_indices is not None else 0,
             conv_states.shape[0],
             ssm_states.shape[0],
             conv_width,
@@ -228,5 +264,11 @@ def prepare_prefill_state_inputs(
             state_in_blocks.stride(0),
             state_out_blocks.stride(0),
             BLOCK=512,
+        )
+    if recurrent is None:
+        read_indices, write_indices = state_indices.unbind(0)
+        return (
+            GdnPrefillStatePages(ssm_states, read_indices, write_indices),
+            has_initial_state,
         )
     return recurrent, has_initial_state

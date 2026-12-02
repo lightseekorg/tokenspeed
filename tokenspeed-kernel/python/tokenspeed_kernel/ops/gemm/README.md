@@ -446,3 +446,48 @@ to BF16.
 The router keeps cuBLASLt: its FP32 logits choose the top-16 experts, and
 another summation order changes the choice on near-ties (7 of 268,800 tokens
 with real router weights).
+
+## Weight-only block FP8 with BF16 activations
+
+`plan_w8a16_fp8_block_mm` binds the `gemm/w8a16_fp8_block_mm` operation
+once for a layer's input/output dimensions and numerical envelope. Its leaf
+accepts contiguous E4M3 `[N, K]` codes, FP32 `[ceil(N/128), ceil(K/128)]`
+scales and BF16 `[M, K]` input rows, and writes BF16 `[M, N]` output.
+It must compute with weights rounded as `BF16(FP32(code) * scale)` and
+preserve the selected envelope, without quantizing activations or retaining
+a decoded weight copy. A fused provider may use a different reduction order
+from a dense BF16 GEMM; bitwise equality across providers is not required.
+A provider declaring `batch_invariant` must preserve each row's result when
+the batch changes.
+
+The leaf calling convention is positional: `leaf(x_contiguous, codes, scales,
+out)`. All four tensors are contiguous with 16-byte-aligned base pointers;
+`out` is a preallocated BF16 `[M, N]` tensor that the leaf must write in place.
+Its return value is ignored. The wrapper skips the leaf for `M == 0` and
+returns an empty output. Optional bias
+is added in place by the wrapper after the projection and is never passed to
+the leaf; the wrapper returns the same output storage.
+
+The `operands_aligned_16`, `scales_aligned_16` and `out_aligned_16` traits
+guarantee base-pointer alignment only. A provider requiring aligned row starts
+must constrain the static `n`/`k` traits so its row byte widths, including
+`4 * ceil(K / 128)` for scales, satisfy that requirement.
+
+The fixed plan includes operand, scale and output base-pointer alignment. For
+fused dispatch, canonical codes and scales must already have 16-byte-aligned
+base pointers. The runtime validates this when processing loaded weights so
+misaligned storage fails before serving. Loading and dispatch share
+`validate_w8a16_fused_weight_alignment` from this kernel module.
+The wrapper also rejects unaligned
+weight views instead of copying the full weight on every forward. It normalizes
+only activation rows into aligned contiguous storage and validates the actual
+pointers before dispatch.
+Already aligned contiguous inputs pass through without a copy. The composite
+decoder keeps accepting unaligned weight views.
+
+Providers declare hardware, alignment and batch-invariance requirements in
+the registry. When no fused leaf supports the layer, the planner retains
+the existing block decoder plus planned BF16 GEMM, including partial blocks.
+This compatibility choice does not depend on the serving batch size; an
+explicit unavailable kernel override still fails. Both paths read canonical
+codes and scales on every forward, including after in-place weight updates.

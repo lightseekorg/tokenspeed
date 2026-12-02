@@ -29,14 +29,14 @@ Any matching path selects every registered operator. Unrelated changes emit `sho
 The workflow has no top-level path filter, so unrelated changes still produce a selection result.
 The caller passes the selected `test/ci/ut/npu-operators.yaml` task to `.github/workflows/run-ci-task-matrix.yml`, using the dedicated NPU runner label. This shared workflow invokes `test/ci_system/pipeline.py` in the existing NPU environment; the task has no dependency-install stage or Docker requirement.
 NPU CI implementation and operator tests live under `test/ci_system/npu/` and `test/ci/npu/`; new operators do not require changes to GPU task lists.
-The dedicated `npu` matrix group selects only `tokenspeed-npu-arm64`; AMD MI350, AMD MI450, and NVIDIA groups exclude that runner. GPU path selection also ignores NPU-only task YAML changes.
+The dedicated `npu` matrix group selects the `tokenspeed-npu-arm64-` runner family; AMD MI350, AMD MI450, and NVIDIA groups exclude that runner. GPU path selection also ignores NPU-only task YAML changes.
 
 ## Components and execution order
 
 - `test/ci_system/npu/changes.py`: validates the manifest and event identity, then selects relevant changes.
 - `test/ci/npu/manifest.json`: schema version 3; defines watched paths, operator order, one `script` path per operator, and expected counts.
 - `test/ci/npu/expected-plans.json`: retains schema version 2; records accuracy cases, performance configurations, sampling parameters, and associated hashes.
-- `test/ci_system/npu/run_step.sh`: checks ARM/Linux after checkout and prepares the host lock, environment, and caches.
+- `test/ci_system/npu/run_step.sh`: checks ARM/Linux and the checkout identity, then prepares per-run caches.
 - `test/ci_system/npu/run_phase.py`: executes one phase in order, supervises child processes and timeouts, saves evidence, and returns an exit code.
 - `test/ci_system/npu/reporting.py`: validates structured logs and generates JSON reports and English Markdown summaries.
 - `test/ci/npu/tests/<operator>-test.py`: combines numerical checks and performance sampling in one script with a required `--mode` argument.
@@ -48,9 +48,9 @@ The task has exactly two sequential commands: `bash test/ci_system/npu/run_step.
 The executor starts each manifest `script` with `--mode accuracy` or `--mode performance`; it has no operator-name branches.
 The standalone `--mode all` option is a convenience for one operator only. CI does not use it: CI preserves the global ordering of all accuracy tests before any performance test.
 Before invoking the pipeline, the shared workflow validates NPU deployment, platform, and event inputs, creates an isolated run/attempt directory, and checks out the requested SHA. `NPU_CI_WORK` identifies that directory; commands run from its `checkout/` directory.
-Performance reuses the directory only after accuracy succeeds. Both commands retain the existing Linux, ARM64, SHA, and clean-checkout checks, host lock, fixed environment, and cache preparation in `run_step.sh`.
+Performance reuses the directory only after accuracy succeeds. Both commands retain the existing Linux, ARM64, SHA, and clean-checkout checks and cache preparation in `run_step.sh`. The runner image supplies the environment and the scheduler owns the exclusive NPU allocation.
 The shared workflow checks out the requested SHA with `actions/checkout` and does not persist checkout credentials for NPU tasks.
-The interpreter path is fixed. Scripts use that interpreter with `-B -u`, and the two kernel package directories in the checkout precede other entries in `PYTHONPATH`.
+Scripts use the image-provided `python3` from `PATH` with `-B -u`, and the two kernel package directories in the checkout precede other entries in `PYTHONPATH`.
 
 | Operator | Accuracy cases | Performance configurations | Performance samples |
 | --- | --- | --- | --- |
@@ -77,28 +77,30 @@ Executor exceptions also include a traceback.
 
 Test subprocesses run in private process groups. Completion, nonzero exit, timeout, SIGINT, and SIGTERM all attempt to terminate remaining processes in that group.
 Test processes must not escape supervision by starting a new session. SIGKILL or host failure may leave partial logs without a final summary.
-The host lock covers environment preparation and execution within each phase and is released when the executor exits after child-process cleanup.
+The scheduler retains the NPU allocation for the lifetime of the ephemeral runner, including both phases and cleanup.
 Source recording, artifact upload, and work-directory cleanup use the shared workflow. Cleanup runs even after a task failure; phase process cleanup remains in the existing executor.
 
 ## Runner deployment contract and evidence locations
 
-`runs-on` uses only the dedicated `tokenspeed-npu-arm64` label, without adding the default `self-hosted` label.
+`runs-on` uses only the dedicated `tokenspeed-npu-arm64-1npu` label, without adding the default `self-hosted` label.
 The hardware job is disabled by default. These are deployment requirements, not assertions that upstream already has a runner, NPU, or configured runtime.
 From the repository home page, open **Settings > Secrets and variables > Actions > Variables** and configure these repository variables:
 
 | Variable | Purpose |
 | --- | --- |
 | `TOKENSPEED_NPU_CI_REPOSITORY` | Forks set their full `owner/repository`; the official `lightseekorg/tokenspeed` repository is already allowlisted |
-| `TOKENSPEED_NPU_ARM_RUNNER_NAME` | Must match the registered runner name and runtime `RUNNER_NAME`; there is no default |
 | `TOKENSPEED_NPU_ARM_CI_ENABLED` | Set to `true` only after deployment requirements are met; leave unset to disable the hardware job |
 
-Assign the dedicated label to an online Linux ARM64 NPU runner running under the `ci-npu` service account.
-Once enabled, a missing or mismatched runner-name variable fails the step before checkout.
-If no online runner has the required label, the job waits for scheduling and cannot execute runtime checks.
-The environment entry point is `/srv/tokenspeed-npu/cann9-torch29-py312-root/env.sh`, and the interpreter is `venv/bin/python` under the same directory.
-Working CANN, torch, torch_npu, and Triton Ascend dependencies and NPU device access for that account are required. Installing the runner alone is insufficient.
-The account must have read/write access to `/srv/npu-ci/locks/host-all.lock`. An occupied lock fails immediately without starting tests.
-The runner account must be able to create and remove job directories under `GITHUB_WORKSPACE`. The existing environment and lock paths remain deployment requirements.
+Assign `tokenspeed-npu-arm64-{1,2,4,8}npu` labels to ephemeral Linux ARM64 NPU runners with the corresponding exclusive device allocation, running as non-root users.
+The current operator task selects `tokenspeed-npu-arm64-1npu`; it does not duplicate its single-device cases across the larger allocations.
+Before checkout, the workflow requires the visible NPU count to match the selected label.
+Runner names are dynamic; no fixed runner-name variable or username is required.
+For an organization runner scale set, register at organization scope and grant the repository access through its runner group.
+If no available runner has the required label, the job waits for scheduling and cannot execute runtime checks.
+The image must provide Python, PyYAML, PyTorch, TorchNPU, Triton Ascend, and a compatible CANN environment on `PATH` before the runner starts.
+The workflow checks NPU availability before checkout. Installing the runner alone is insufficient.
+The deployment must provide an exclusive NPU allocation for the entire job and account for workloads outside its scheduler; do not use unreserved host devices.
+The runner account must be able to create and remove job directories under `GITHUB_WORKSPACE`. No fixed host environment path or host-wide lock is used.
 PRs execute repository test code. Use a dedicated isolated runner, preserve GitHub's external-contributor approval policy, and do not inject deployment credentials into test processes.
 
 The shared workflow creates `GITHUB_WORKSPACE/run-<run_id>-<attempt>-<task>-<runner>/`, with `checkout/`, separate `accuracy/` and `performance/` result directories, and caches.
@@ -150,25 +152,53 @@ After loading the environment on an ARM runner, each operator has three standalo
 
 ```bash
 export PYTHONPATH="$PWD/tokenspeed-kernel/python:$PWD/tokenspeed-kernel-npu/python${PYTHONPATH:+:$PYTHONPATH}"
-/srv/tokenspeed-npu/cann9-torch29-py312-root/venv/bin/python -B -u \
+python3 -B -u \
   test/ci/npu/tests/scatter-test.py --mode accuracy
-/srv/tokenspeed-npu/cann9-torch29-py312-root/venv/bin/python -B -u \
+python3 -B -u \
   test/ci/npu/tests/scatter-test.py --mode performance
-/srv/tokenspeed-npu/cann9-torch29-py312-root/venv/bin/python -B -u \
+python3 -B -u \
   test/ci/npu/tests/scatter-test.py --mode all
 ```
 
 Use `tests/virtual_slots_to_local-test.py` in place of `tests/scatter-test.py` for the other operator. There is no default mode.
 `all` performs accuracy and then performance for that operator, preserving distinct `phase=accuracy` and `phase=performance` structured events. Any accuracy failure prevents performance from starting.
-Standalone scripts print results but do not acquire the workflow host lock or save phase reports. They are not a replacement for the CI entry point.
+Standalone scripts print results but do not allocate an NPU or save phase reports. Run them only inside an existing exclusive allocation. They are not a replacement for the CI entry point.
 
 To invoke the common phase executor directly with a new output directory:
 
 ```bash
-/srv/tokenspeed-npu/cann9-torch29-py312-root/venv/bin/python -B -u \
+python3 -B -u \
   test/ci_system/npu/run_phase.py --repo-root "$PWD" --phase accuracy \
   --output-dir /tmp/npu-accuracy-unique --timeout-seconds 600
 ```
 
-Direct executor invocation does not include the workflow's host lock or deployment checks. Prefer the workflow entry point for acceptance and use an output directory that does not already exist.
+Direct executor invocation does not allocate an NPU or include the workflow deployment checks. Prefer the workflow entry point for acceptance and use an output directory that does not already exist.
 Final acceptance requires real Actions runs demonstrating success, unrelated-change skipping, accuracy failure with performance skipped, and agreement between Actions summaries and VM evidence.
+
+## Qwen3 model evaluation
+
+`ascend-npu-model-tests.yml` runs the separate
+`test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml` task on one NPU. It uses
+`/data/weights/Qwen3-0.6B` from the runner's read-only mount and fails if that
+checkpoint is absent; it does not download model weights. GSM8K data is fetched
+separately. The task evaluates the first 100 GSM8K examples with greedy decoding,
+thinking disabled, four concurrent requests and a 1,024-token generation limit.
+The accuracy floor is 0.30; this is a bounded regression check, not a full
+benchmark result.
+
+The native engine is installed from the checked-out source; the Python runtime
+and NPU kernel modules are imported from that same checkout via `PYTHONPATH`. Installation retains
+the image's torch, TorchNPU, Triton, Triton-Ascend and CANN-compatible dependency
+versions, including protobuf and the pytest version required by Triton-Ascend.
+Torchvision uses the matching CPU wheel to avoid CUDA-linked operators in the
+NPU environment; installation checks the Transformers model import before serving.
+The model task keeps the image pytest instead of the runtime project's
+development-test pin. Its image must provide protobuf compatible with the SMG
+protocol package. Native engine
+installation uses the existing engine build helper.
+The shared CI executor owns server readiness, score checking, process cleanup
+and result artifacts. The operator suite and its manifest are unchanged.
+
+The model workflow uses the same repository allowlist, enable variable and
+non-draft PR gate as operator CI. It runs for runtime/kernel/CI changes and on
+manual dispatch, with a 60-minute job timeout.

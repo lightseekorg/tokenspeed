@@ -389,10 +389,18 @@ def test_deleted_kernel_solution_file_keeps_its_vendor(tmp_path):
     [
         (["amd-mi35x-1gpu-test", "amd-mi355-1gpu-bench"], {"amd-mi350"}),
         (["amd-mi450-1gpu", "amd-mi45x-cpu-test"], {"amd-mi450"}),
-        (["tokenspeed-npu-arm64"], set()),
-        (["tokenspeed-npu-arm64", "b200-1gpu"], {"nvidia-x86"}),
         (
-            ["tokenspeed-npu-arm64", "amd-mi35x-1gpu-test", "amd-mi450-1gpu"],
+            [
+                "tokenspeed-npu-arm64-1npu",
+                "tokenspeed-npu-arm64-2npu",
+                "tokenspeed-npu-arm64-4npu",
+                "tokenspeed-npu-arm64-8npu",
+            ],
+            set(),
+        ),
+        (["tokenspeed-npu-arm64-1npu", "b200-1gpu"], {"nvidia-x86"}),
+        (
+            ["tokenspeed-npu-arm64-1npu", "amd-mi35x-1gpu-test", "amd-mi450-1gpu"],
             {"amd-mi350", "amd-mi450"},
         ),
         (["b200-4gpu", "h100-1gpu"], {"nvidia-x86"}),
@@ -443,9 +451,9 @@ def test_unreadable_task_yaml_requires_every_group(tmp_path, text):
     [
         ["b200-1gpu"],
         ["gb200-4gpu"],
-        ["tokenspeed-npu-arm64"],
+        ["tokenspeed-npu-arm64-1npu"],
         ["amd-mi355-1gpu", "b200-1gpu"],
-        ["amd-mi45x-cpu-test", "tokenspeed-npu-arm64"],
+        ["amd-mi45x-cpu-test", "tokenspeed-npu-arm64-1npu"],
     ],
 )
 def test_unsupported_import_runners_fail_matrix_validation(tmp_path, labels):
