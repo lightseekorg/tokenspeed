@@ -49,7 +49,6 @@ def _worker(
         cute_dsl_fused_bf16_dp_row_linear,
         cute_dsl_fused_fp8_dp_column_linear,
         cute_dsl_fused_fp8_dp_row_linear,
-        fused_tp_column_input_buffer,
     )
 
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
@@ -240,31 +239,19 @@ def _worker(
 
         def project(x, counts, out):
             if kind == "column":
-                if not x.is_contiguous():
-                    backend.try_fused_dp_column_linear(
-                        x, weight, weight_scales, counts, workspace
-                    )
-                destination = backend.dp_column_input_buffer(counts, workspace)
-                if destination is not None:
-                    destination.copy_(x)
-                    x = destination
                 result = backend.try_fused_dp_column_linear(
                     x, weight, weight_scales, counts, workspace
                 )
                 selected = result is not None
                 assert selected == (max(counts) >= dispatch_rows), (kind, counts)
                 if result is None:
-                    destination = fused_tp_column_input_buffer(state, counts)
-                    if destination is not None:
-                        destination.copy_(x)
-                        x = destination
                     result = run(
                         state,
                         x,
                         weight,
                         weight_scales,
                         counts,
-                        None if destination is not None else out,
+                        out if quantized else None,
                     )
                 out.copy_(result)
             else:
@@ -380,12 +367,6 @@ def _worker(
         x = values((counts[rank], input_size))
         ref = reference(x, counts)
         out = torch.full_like(ref, float("nan"))
-        destination = (
-            fused_tp_column_input_buffer(state, counts) if kind == "column" else None
-        )
-        if destination is not None:
-            destination.copy_(x)
-            x = destination
         torch.testing.assert_close(
             run(
                 state,
@@ -393,7 +374,7 @@ def _worker(
                 weight,
                 weight_scales,
                 counts,
-                None if destination is not None else out,
+                None if kind == "column" and not quantized else out,
             ),
             ref,
             rtol=0,

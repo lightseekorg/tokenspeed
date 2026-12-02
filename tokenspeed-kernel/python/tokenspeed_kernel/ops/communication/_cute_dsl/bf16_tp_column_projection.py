@@ -35,8 +35,8 @@ from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_column_projection_ker
     CHUNK_K,
     CONTROL_WORDS,
     GROUP_K,
+    INPUT_MULTICAST,
     MAX_GROUPS,
-    PEER_INPUTS,
     RANK,
     ROW_ALIGN,
     TP_SIZE,
@@ -82,7 +82,7 @@ def bf16_tp_column_projection_supported(
 class Bf16TPColumnProjectionState:
     """Collectively prepared BF16 TP4 column projection, before graph capture.
 
-    The caller writes this rank's input rows into ``input_view(owner_rows)``;
+    The caller supplies this rank's ordinary contiguous input rows;
     ``run`` returns this rank's rows of the receive buffer. That output stays
     valid until the next ``run`` on this state; the next call's input
     publication orders every peer's writes after the current consumers.
@@ -116,11 +116,8 @@ class Bf16TPColumnProjectionState:
             )
         capacity = _aligned_rows(max_rows)
         groups = (input_size // CHUNK_K + GROUP_K - 1) // GROUP_K
-        if (
-            TP_SIZE * capacity > 2**31 - 1
-            or (TP_SIZE - 1) * max_rows * groups > 2**31 - 1
-        ):
-            raise ValueError("BF16 TP4 packed rows and pull-unit counts must fit int32")
+        if TP_SIZE * capacity > 2**31 - 1 or max_rows * groups > 2**31 - 1:
+            raise ValueError("BF16 TP4 packed rows and transfer counts must fit int32")
         self.group = group
         self.device = device
         self.rank = group.rank()
@@ -143,23 +140,19 @@ class Bf16TPColumnProjectionState:
         tensors = (self.inputs, self.receive, self.control)
         self.handles = [symm_mem.rendezvous(t, group) for t in tensors]
         multicast = int(self.handles[2].multicast_ptr or 0)
-        if not multicast:
+        input_multicast = int(self.handles[0].multicast_ptr or 0)
+        if not multicast or not input_multicast:
             raise ValueError("BF16 TP4 column projection requires NVLink multicast")
-        peer_inputs = [
-            self.handles[0].get_buffer(p, self.inputs.shape, self.inputs.dtype)
-            for p in range(TP_SIZE)
-        ]
         peer_receives = [
             self.handles[1].get_buffer(p, self.receive.shape, self.receive.dtype)
             for p in range(TP_SIZE)
         ]
         pointers = torch.tensor(
-            [t.data_ptr() for t in peer_inputs]
-            + [multicast, self.control.data_ptr(), self.rank],
+            [input_multicast, multicast, self.control.data_ptr(), self.rank],
             dtype=torch.int64,
             device=device,
         )
-        self.control[PEER_INPUTS : RANK + 1].copy_(pointers)
+        self.control[INPUT_MULTICAST : RANK + 1].copy_(pointers)
         # Each owner's receive rows at this rank's columns, M-major for TMA stores.
         columns = slice(self.rank * self.shard_size, (self.rank + 1) * self.shard_size)
         self.receive_views = tuple(
@@ -185,12 +178,13 @@ class Bf16TPColumnProjectionState:
             (self.shard_size, input_size), dtype=torch.bfloat16, device=device
         )
         warm_rows = (min(self.capacity, ROW_ALIGN),) * TP_SIZE
+        warm_inputs = self.inputs[self.rank * ROW_ALIGN : (self.rank + 1) * ROW_ALIGN]
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
         self.compiled = {}
         for tile_n in tiles:
             kernel = Bf16TPColumnProjectionKernel(self.capacity, self.num_ctas, tile_n)
-            args = self._arguments(weight, warm_rows)
+            args = self._arguments(warm_inputs, weight, warm_rows)
             self.compiled[tile_n] = cute.compile(kernel, *args, options="--opt-level=2")
             # Warm every launch before capture; the call also advances epochs
             # identically on every rank.
@@ -198,12 +192,17 @@ class Bf16TPColumnProjectionState:
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
-    def _arguments(self, weight: torch.Tensor, owner_rows: tuple[int, ...]) -> tuple:
+    def _arguments(
+        self, inputs: torch.Tensor, weight: torch.Tensor, owner_rows: tuple[int, ...]
+    ) -> tuple:
         return (
             from_dlpack(weight.unsqueeze(-1), assumed_align=16),
             self.inputs_cute,
             *self.receive_views,
             self.control_cute,
+            from_dlpack(
+                inputs.view(-1).view(inputs.shape), assumed_align=16
+            ).mark_compact_shape_dynamic(mode=0, stride_order=(0, 1)),
             *(cutlass.Int32(rows) for rows in owner_rows),
             cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream),
         )
@@ -218,16 +217,6 @@ class Bf16TPColumnProjectionState:
         ):
             raise ValueError("BF16 TP4 column projection counts exceed capacity")
 
-    def input_view(self, owner_rows: tuple[int, ...]) -> torch.Tensor:
-        """This rank's input rows [owner_rows[rank], K] for the next ``run``.
-
-        Owners are packed in rank order at 32-row aligned offsets, so the view
-        depends on every owner's count; pass the same counts to ``run``.
-        """
-        self._check_rows(owner_rows)
-        offset = sum(_aligned_rows(rows) for rows in owner_rows[: self.rank])
-        return self.inputs[offset : offset + owner_rows[self.rank]]
-
     def run(
         self,
         inputs: torch.Tensor,
@@ -237,7 +226,7 @@ class Bf16TPColumnProjectionState:
         """Project every owner's rows by this rank's weight shard.
 
         Args:
-            inputs: ``input_view(owner_rows)``, already written by the caller.
+            inputs: Contiguous BF16 [owner_rows[rank], K] local input rows.
             weight: Contiguous BF16 [N/4, K] output-channel shard.
             owner_rows: Rows per owner in group-rank order, identical on every
                 rank; counts may differ or be zero.
@@ -246,24 +235,16 @@ class Bf16TPColumnProjectionState:
             BF16 [owner_rows[rank], N] view of the receive buffer, valid until
             the next ``run`` on this state.
         """
+        self._check_rows(owner_rows)
         if (
             inputs.dtype != torch.bfloat16
             or inputs.device != self.device
             or not inputs.is_contiguous()
+            or inputs.data_ptr() % 16
+            or inputs.shape != (owner_rows[self.rank], self.input_size)
         ):
             raise ValueError(
-                "BF16 TP4 column projection inputs must be contiguous BF16 on the state device"
-            )
-        expected = self.input_view(owner_rows)
-        if inputs.shape != expected.shape or (
-            owner_rows[self.rank]
-            and (
-                inputs.data_ptr() != expected.data_ptr()
-                or inputs.stride() != expected.stride()
-            )
-        ):
-            raise ValueError(
-                "BF16 TP4 column projection inputs must be input_view(owner_rows)"
+                "BF16 TP4 column projection inputs must be contiguous, 16-byte-aligned BF16 local rows on the state device"
             )
         if (
             weight.shape != (self.shard_size, self.input_size)
@@ -281,7 +262,7 @@ class Bf16TPColumnProjectionState:
             return output
         packed = sum(_aligned_rows(rows) for rows in owner_rows)
         tile_n = pick_tile_n(self.shard_size, packed, self.num_ctas // 2)
-        self.compiled[tile_n](*self._arguments(weight, owner_rows))
+        self.compiled[tile_n](*self._arguments(inputs, weight, owner_rows))
         return output
 
     def close(self) -> None:

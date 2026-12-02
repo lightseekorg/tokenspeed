@@ -333,7 +333,6 @@ def attn_res_rmsnorm_gfx1250(
     num_valid_blocks: int,
     delta: torch.Tensor | None = None,
     block_write_idx: int = -1,
-    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Mix AttnRes candidates and apply the following RMSNorm in one launch."""
     tokens, hidden = layer_residual.shape
@@ -387,16 +386,7 @@ def attn_res_rmsnorm_gfx1250(
     ):
         raise ValueError("gfx1250 AttnRes reads BF16 rows as 4-byte pairs")
 
-    if out is not None and (
-        out.shape != layer_residual.shape
-        or out.dtype != layer_residual.dtype
-        or out.device != layer_residual.device
-        or out.stride(1) != 1
-    ):
-        raise ValueError(
-            "AttnRes out must match layer_residual with a contiguous hidden dimension"
-        )
-    output = torch.empty_like(layer_residual) if out is None else out
+    output = torch.empty_like(layer_residual)
     num_warps = _num_warps(tokens, num_valid_blocks)
     gluon_attn_res_fwd_gfx1250[(tokens,)](
         layer_residual,

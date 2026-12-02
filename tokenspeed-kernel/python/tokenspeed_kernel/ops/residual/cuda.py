@@ -80,7 +80,6 @@ if _HAS_CUDA_KERNEL:
         delta=None,
         num_valid_blocks=None,
         block_write_idx=-1,
-        out=None,
     ) -> torch.Tensor:
         if block_write_idx >= 0:
             raise ValueError("CUDA AttnRes does not write snapshots")
@@ -90,7 +89,7 @@ if _HAS_CUDA_KERNEL:
             and out_norm_eps != eps
         ):
             raise ValueError("CUDA AttnRes requires matching RMSNorm epsilons")
-        output = attn_res_fwd_packed(
+        out = attn_res_fwd_packed(
             layer_residual.unsqueeze(1).contiguous(),
             block_residual.unsqueeze(2).contiguous(),
             res_weight.contiguous(),
@@ -101,6 +100,5 @@ if _HAS_CUDA_KERNEL:
             ),
             delta=None if delta is None else delta.unsqueeze(1).contiguous(),
             num_blocks=num_valid_blocks,
-            out=None if out is None else out.unsqueeze(1),
         )
-        return output.squeeze(1)  # [T, H]
+        return out.squeeze(1)  # [T, H]

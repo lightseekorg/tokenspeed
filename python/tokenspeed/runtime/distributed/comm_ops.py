@@ -146,21 +146,6 @@ def prepare_projection_collectives(
     return backend.prepare_projection(spec, scratch_pool)
 
 
-def dp_column_input_buffer(
-    owner_rows: tuple[int, ...],
-    workspace: ProjectionWorkspace,
-    backend: CommBackend | None,
-) -> torch.Tensor | None:
-    """Return the selected column projection's input view for its producer.
-
-    None means the selected path accepts ordinary producer-owned inputs.
-    Use the same counts and backend for the subsequent projection.
-    """
-    if backend is None:
-        backend = get_global_backend()
-    return backend.dp_column_input_buffer(owner_rows, workspace)
-
-
 def try_fused_dp_column_linear(
     tensor: torch.Tensor,
     weight: torch.Tensor,

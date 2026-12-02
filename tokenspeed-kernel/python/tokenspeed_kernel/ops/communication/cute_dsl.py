@@ -90,8 +90,8 @@ def create_fused_tp_column_projection_state(
 ) -> "FusedTPProjectionState | Bf16TPColumnProjectionState":
     """Allocate and compile column-projection state before graph capture.
 
-    BF16 TP4 groups get the pull-overlapped kernel, whose callers write their
-    rows into ``state.input_view`` and receive a view of its receive buffer.
+    BF16 TP4 groups push their local input rows while GEMM runs and return
+    a view of their receive buffer.
 
     Args:
         group: Two, four, or eight NVLink-connected peers, in output-shard order.
@@ -125,21 +125,6 @@ def create_fused_tp_column_projection_state(
         output_size,
         row_parallel=False,
         quantized=weight_dtype == torch.float8_e4m3fn,
-    )
-
-
-def fused_tp_column_input_buffer(
-    state, owner_rows: tuple[int, ...]
-) -> torch.Tensor | None:
-    """Return the selected column kernel's producer destination, when required."""
-    from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_column_projection import (
-        Bf16TPColumnProjectionState,
-    )
-
-    return (
-        state.input_view(owner_rows)
-        if isinstance(state, Bf16TPColumnProjectionState)
-        else None
     )
 
 
@@ -759,19 +744,18 @@ if current_platform().is_nvidia:
     ) -> torch.Tensor:
         """Run BF16 all-gather, column GEMM and inverse all-to-all together.
 
-        A TP4 state (``Bf16TPColumnProjectionState``) pulls inputs inside its
+        A TP4 state (``Bf16TPColumnProjectionState``) pushes inputs inside its
         GEMM and returns its receive buffer; other states write ``out``.
 
         Args:
             state: Collectively prepared BF16 state, used serially on one stream.
-            inputs: Contiguous BF16 [R, K] rows owned by this rank; for a TP4
-                state, ``state.input_view(owner_rows)`` written by the caller.
+            inputs: Contiguous BF16 [R, K] rows owned by this rank.
             weight: Contiguous BF16 [N/P, K] output-channel shard.
             weight_scales: Explicit None; BF16 operands are not quantized.
             owner_rows: Physical row counts in group-rank order on every peer;
                 counts may differ or be zero.
-            out: Caller-owned contiguous BF16 [R, N] destination; None for a
-                TP4 state.
+            out: Caller-owned contiguous BF16 [R, N] destination, or None to
+                return the TP4 receive view or allocate an ordinary destination.
 
         Returns:
             For a TP4 state, a [R, N] view of its receive buffer, valid until
@@ -791,7 +775,7 @@ if current_platform().is_nvidia:
                 )
             return state.run(inputs, weight, owner_rows)
         if out is None:
-            raise ValueError("BF16 column projection requires out")
+            out = inputs.new_empty((inputs.shape[0], state.output_size))
         return state.run(inputs, weight, weight_scales, owner_rows, out)
 
     @register_kernel(

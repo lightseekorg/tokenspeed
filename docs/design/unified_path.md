@@ -505,15 +505,14 @@ including fused BF16 TP4 column outputs, before the next projection reuses
 the workspace. Caller-owned outputs remain valid across later forwards.
 Destroy graphs that reference a workspace before releasing it.
 
-A fused BF16 TP4 column projection exposes its input storage through
-`DPColumnParallelLinear.projection_input`. The preceding producer writes there
-through its ordinary output argument, as routing and quantization producers do
-for MegaMoE. A None view selects the ordinary producer allocation. Input counts
-and projection counts must match; execution never inserts a staging copy.
+A fused BF16 TP4 column projection accepts ordinary contiguous local inputs.
+Its communication warps multicast input chunks to the peers' gathered buffers
+while the GEMM consumes completed chunks in the same launch. Completion is
+aggregated locally before a ready epoch is published for each input group.
 The projection returns its symmetric receive view directly. That view expires
 when the same workspace is used again, including by another layer. The
 in-kernel exit barrier completes every peer's output stores before consumers
-run, and the next input publication orders receive reuse after those consumers.
+run, and the next entry barrier orders receive reuse after those consumers.
 Other column kernels return the tensor they write; callers consume the
 returned tensor without a separate borrowed-output request.
 

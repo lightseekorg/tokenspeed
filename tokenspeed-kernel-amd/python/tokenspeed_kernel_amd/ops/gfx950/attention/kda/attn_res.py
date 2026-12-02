@@ -422,7 +422,6 @@ def attn_res_rmsnorm_gfx950(
     warmup: bool,
     delta: torch.Tensor | None = None,
     block_write_idx: int = -1,
-    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Mix AttnRes candidates and apply the following RMSNorm in one launch.
 
@@ -468,16 +467,7 @@ def attn_res_rmsnorm_gfx950(
     if layer_residual.stride(1) != 1 or block_residual.stride(2) != 1:
         raise ValueError("gfx950 AttnRes requires a contiguous hidden dimension")
 
-    if out is not None and (
-        out.shape != layer_residual.shape
-        or out.dtype != layer_residual.dtype
-        or out.device != layer_residual.device
-        or out.stride(1) != 1
-    ):
-        raise ValueError(
-            "AttnRes out must match layer_residual with a contiguous hidden dimension"
-        )
-    output = torch.empty_like(layer_residual) if out is None else out
+    output = torch.empty_like(layer_residual)
     chunked = (
         tokens <= _DECODE_CHUNK_MAX_TOKENS
         and num_valid_blocks >= _DECODE_CHUNK_MIN_BLOCKS

@@ -37,7 +37,6 @@ from tokenspeed.runtime.distributed.comm_ops import (
     acquire_projection_output,
     all_gather,
     all_reduce,
-    dp_column_input_buffer,
     prepare_projection_collectives,
     projection_all_gather,
     projection_all_to_all,
@@ -1497,17 +1496,6 @@ class DPColumnParallelLinear(ColumnParallelLinear):
     ) -> tuple[torch.Tensor, None]:
         output = self._forward_projection(inputs, ctx=ctx)
         return output, None
-
-    def projection_input(
-        self, inputs: torch.Tensor, *, ctx: "ForwardContext"
-    ) -> torch.Tensor | None:
-        """Expose the selected kernel's input storage to the preceding producer."""
-        _, owner_rows = _projection_rows(
-            inputs, ctx, self.parallel, self.projection_workspace, None
-        )
-        return dp_column_input_buffer(
-            owner_rows, self.projection_workspace, self.comm_backend
-        )
 
     def _forward_projection(
         self,

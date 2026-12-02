@@ -871,22 +871,6 @@ class ProjectionBackend:
         _warmup_projection(workspace)
         return workspace
 
-    def column_input_buffer(
-        self, owner_rows: tuple[int, ...], workspace: ProjectionWorkspace
-    ) -> torch.Tensor | None:
-        """The selected fused kernel's destination for the input producer."""
-        if (
-            workspace.fused_column is None
-            or workspace.spec.weight_dtype != torch.bfloat16
-            or max(owner_rows) < _fused_min_rows("column", True)
-        ):
-            return None
-        from tokenspeed_kernel.ops.communication.cute_dsl import (
-            fused_tp_column_input_buffer,
-        )
-
-        return fused_tp_column_input_buffer(workspace.fused_column, owner_rows)
-
     def try_fused_dp_column_linear(
         self,
         inputs: torch.Tensor,
@@ -928,10 +912,9 @@ class ProjectionBackend:
             )
 
         _check_workspace(rows, workspace, self._fallback)
-        direct_input = self.column_input_buffer(owner_rows, workspace)
         out = (
             None
-            if direct_input is not None
+            if bf16
             else inputs.new_empty((inputs.shape[0], workspace.spec.output_size))
         )
         return fused(

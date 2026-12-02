@@ -321,18 +321,21 @@ per-rank gather of 120 KiB takes 6.7 us (NCCL 23.6 us), 944 KiB 18.1 us
 ## BF16 TP4 column projection
 
 `create_fused_tp_column_projection_state` prepares the BF16 TP4 implementation
-on SM100/SM103 with NVLink multicast. Its producer writes into
-`fused_tp_column_input_buffer(state, owner_rows)`; the projection returns the
-owner's receive-buffer view. Every rank supplies the same physical row counts,
-including empty owners. Calls are serialized on one stream, and consumers must
-finish before that workspace is reused. There is no input staging or output
-copy. Other weight formats and group sizes retain the existing implementation.
+on SM100/SM103 with NVLink multicast. It accepts ordinary contiguous local
+inputs and returns the owner's receive-buffer view. Every rank supplies the
+same physical row counts, including empty owners. Calls are serialized on one
+stream, and consumers must finish before that workspace is reused. Input
+exchange runs inside the GEMM launch; there is no separate input or output copy
+kernel. Other weight formats
+and group sizes retain the existing implementation.
 
-Dedicated warps pull peer input rows in K groups while a persistent two-CTA
-BF16 GEMM computes. Output subtiles go directly to each owner's receive buffer;
-a local-grid join and cross-rank exit barrier complete the peer stores before
-return. Pull counters reset only after all local work retires, so row counts
-may change between calls and CUDA graphs. Owner offsets align to 32 rows.
+Dedicated warps multicast local input rows in K groups while a
+persistent two-CTA BF16 GEMM computes. Output subtiles go directly to each
+owner's receive buffer. Each K group's completion is aggregated locally; its
+last sender publishes a ready epoch to peers. A local-grid join and cross-rank
+exit barrier complete the output stores before return. Local row counters reset
+only after all local work retires; ready epochs advance across calls and graph
+replays. Owner offsets align to 32 rows.
 
 A shape-derived wave rule picks the smallest token tile whose GEMM wave count
 equals that of the largest supported tile. All reachable tile variants compile

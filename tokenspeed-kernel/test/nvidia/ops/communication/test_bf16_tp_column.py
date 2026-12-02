@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Pull-overlapped BF16 TP4 projection with changing rows and graph replay."""
+"""Push-overlapped BF16 TP4 projection with changing rows and graph replay."""
 
 import importlib.util
 from datetime import timedelta
@@ -82,8 +82,7 @@ def _worker(rank, rendezvous, input_size, output_size, capacity):
         (16,) * 4,
     ]
     for counts in patterns:
-        x = state.input_view(counts)
-        x.copy_(source[: counts[rank]])
+        x = source[: counts[rank]]
         expected = (source[: counts[rank]].float() @ full_weight.T).to(torch.bfloat16)
 
         def forward():

@@ -172,16 +172,9 @@ def _worker(rank, rendezvous):
     first_columns = (logical_indices * weights[0]) % k
     second_columns = (logical_indices * weights[1]) % k
 
-    def input_for(layer, values, context):
-        destination = layer.projection_input(values, ctx=context)
-        if destination is not None:
-            torch.mul(values, 1, out=destination)
-            return destination
-        return values
-
     def project(layer, values, context):
         return layer._project_qkv_gate_a(
-            input_for(layer, values, context),
+            values,
             context,
             comm_manager=None,
             block_scale=None,
@@ -189,7 +182,7 @@ def _worker(rank, rendezvous):
         )
 
     # A consumer explicitly retains results needed after workspace reuse.
-    retained, _ = modules[0](input_for(attention[0], x, ctx), ctx=ctx)
+    retained, _ = modules[0](x, ctx=ctx)
     assert retained.data_ptr() == native.receive.data_ptr()
     retained = retained.clone()
     expected_retained = x[:, first_columns]
@@ -228,9 +221,7 @@ def _worker(rank, rendezvous):
             first = project(attention[0], x, ctx)
             torch.cuda._sleep(75000 * ((rank + 2) % world))
             torch.cat(first, dim=1, out=saved)
-            short, _ = modules[0](
-                input_for(attention[0], x[:short_rows], short_ctx), ctx=short_ctx
-            )
+            short, _ = modules[0](x[:short_rows], ctx=short_ctx)
             assert short.data_ptr() == native.receive.data_ptr()
             short = short.clone()
             second = project(attention[1], other, ctx)
