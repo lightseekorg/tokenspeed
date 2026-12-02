@@ -21,7 +21,7 @@
 """Lamport all-reduce MAX of one int64 word per row, in one launch."""
 
 import torch
-from tokenspeed_kernel._triton import gl, gluon
+from tokenspeed_kernel._triton import gl, gluon, triton
 from tokenspeed_kernel.ops.communication._iris import IrisGroup, allocation_bytes
 from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_peer_pointers,
@@ -29,6 +29,8 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     iris_arch_policy,
 )
 from tokenspeed_kernel.platform import current_platform
+
+hip_utils = triton.language.extra.hip.utils
 
 
 class LamportWordMax:
@@ -53,7 +55,8 @@ class LamportWordMax:
     @staticmethod
     def supported(world_size: int) -> bool:
         """Whether the kernel serves a group of ``world_size`` ranks."""
-        return current_platform().is_cdna4 and world_size in (4, 8)
+        platform = current_platform()
+        return (platform.is_cdna4 or platform.is_cdna5) and world_size in (4, 8)
 
     @staticmethod
     def heap_bytes(max_rows: int, world_size: int) -> int:
@@ -126,10 +129,13 @@ def iris_lamport_word_max(
     these cache modifiers each wait for completion before the next issues.
     """
     WORLD_SIZE: gl.constexpr = len(heaps)
-    BLOCK: gl.constexpr = 64 * NUM_WARPS
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    BLOCK: gl.constexpr = SUBGROUP_SIZE * NUM_WARPS
     SLOT: gl.constexpr = MAX_ROWS * 4
     empty: gl.constexpr = 0x80000000
-    layout: gl.constexpr = gl.BlockedLayout([1, 4], [64, 1], [NUM_WARPS, 1], [1, 0])
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 4], [SUBGROUP_SIZE, 1], [NUM_WARPS, 1], [1, 0]
+    )
     lane = gl.arange(0, BLOCK, layout=gl.SliceLayout(1, layout))
     piece = gl.arange(0, 4, layout=gl.SliceLayout(0, layout))
     shift = (16 * piece).to(gl.int64)[None, :]
