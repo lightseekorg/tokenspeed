@@ -415,6 +415,60 @@ impl Executor {
         job: Job,
         done: impl FnOnce(JobReport) + Send + 'static,
     ) -> Result<JobId, SubmitError> {
+        let chunks = self.split_job(&job)?;
+        let mut queues = self.shared.queues.lock();
+        if queues.closing() {
+            drop(queues);
+            return Err(SubmitError::Closed);
+        }
+        let id = queues.admit(job.direction, chunks, Box::new(done), Instant::now());
+        drop(queues);
+        self.shared.wake();
+        Ok(JobId(id))
+    }
+
+    /// Validate every job before changing the queue. Assign contiguous job IDs
+    /// in input order under one queue lock, then notify the backend once via
+    /// `wake()`.
+    /// An empty batch succeeds without locking or notifying, even after closing.
+    ///
+    /// On `Ok(ids)`, each callback runs once after its issued requests retire.
+    /// Callbacks can run on an executor thread or during [`Self::cancel`] or
+    /// [`Self::close`], so they must be quick. On `Err`, no jobs are queued
+    /// and the callbacks are dropped without being invoked.
+    pub fn submit_batch<F>(
+        &self,
+        jobs: impl IntoIterator<Item = (Job, F)>,
+    ) -> Result<Vec<JobId>, SubmitError>
+    where
+        F: FnOnce(JobReport) + Send + 'static,
+    {
+        let prepared = jobs
+            .into_iter()
+            .map(|(job, done)| {
+                let chunks = self.split_job(&job)?;
+                Ok((job.direction, chunks, Box::new(done) as dispatch::Done))
+            })
+            .collect::<Result<Vec<_>, SubmitError>>()?;
+        if prepared.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut submitted = Vec::with_capacity(prepared.len());
+        let mut queues = self.shared.queues.lock();
+        if queues.closing() {
+            drop(queues);
+            return Err(SubmitError::Closed);
+        }
+        let now = Instant::now();
+        for (direction, chunks, done) in prepared {
+            submitted.push(JobId(queues.admit(direction, chunks, done, now)));
+        }
+        drop(queues);
+        self.shared.wake();
+        Ok(submitted)
+    }
+
+    fn split_job(&self, job: &Job) -> Result<Vec<Chunk>, SubmitError> {
         if job.ios.is_empty() {
             return Err(SubmitError::Empty);
         }
@@ -440,14 +494,7 @@ impl Executor {
                 .ok_or(SubmitError::Unregistered(io))?;
             chunks.extend(split);
         }
-        let mut queues = self.shared.queues.lock();
-        if queues.closing() {
-            return Err(SubmitError::Closed);
-        }
-        let id = queues.admit(job.direction, chunks, Box::new(done), Instant::now());
-        drop(queues);
-        self.shared.wake();
-        Ok(JobId(id))
+        Ok(chunks)
     }
 
     /// Issue no more of `job`. It still reports, with
@@ -534,6 +581,558 @@ fn new_eventfd() -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Memory;
+    use parking_lot::Condvar;
+    use std::os::fd::AsRawFd;
+
+    // Drive the real queues explicitly so wake counts and cancellation do not
+    // depend on a backend thread winning a race with the test.
+    fn idle_executor(memory: &Memory) -> Executor {
+        let (_, exited) = mpsc::channel();
+        Executor {
+            shared: Arc::new(Shared::new(
+                Limits {
+                    depth: 8,
+                    write_depth: 4,
+                },
+                Some(new_eventfd().unwrap()),
+            )),
+            pieces: Pieces::new(&[(memory.address(), memory.size())]).unwrap(),
+            file_size: memory.size() as u64,
+            max_io_bytes: ALIGNMENT,
+            lifecycle: Mutex::new(Lifecycle {
+                threads: Vec::new(),
+                exited,
+                closed: false,
+            }),
+        }
+    }
+
+    fn wake_count(executor: &Executor) -> u64 {
+        let fd = executor.shared.eventfd.as_ref().unwrap().as_raw_fd();
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll receives one live descriptor and a writable pollfd.
+        let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+        assert!(ready >= 0);
+        if ready == 0 {
+            return 0;
+        }
+        let mut count = 0u64;
+        // SAFETY: this eventfd is readable and count is an eight-byte buffer.
+        assert_eq!(
+            unsafe { libc::read(fd, (&mut count as *mut u64).cast(), 8) },
+            8
+        );
+        count
+    }
+
+    fn page_job(memory: &Memory, page: usize, direction: Direction) -> Job {
+        Job {
+            direction,
+            ios: vec![Io {
+                file_offset: (page * ALIGNMENT) as u64,
+                address: memory.address() + page * ALIGNMENT,
+                len: ALIGNMENT,
+            }],
+        }
+    }
+
+    struct LockQueuesOnDrop {
+        shared: Arc<Shared>,
+        returned: mpsc::Sender<(usize, bool)>,
+        slot: usize,
+    }
+
+    impl Drop for LockQueuesOnDrop {
+        fn drop(&mut self) {
+            let queues = self.shared.queues.try_lock();
+            let _ = self.returned.send((self.slot, queues.is_some()));
+        }
+    }
+
+    fn guarded_callback(
+        executor: &Executor,
+        returned: &mpsc::Sender<(usize, bool)>,
+        slot: usize,
+    ) -> impl FnOnce(JobReport) + Send + 'static {
+        let guard = LockQueuesOnDrop {
+            shared: executor.shared.clone(),
+            returned: returned.clone(),
+            slot,
+        };
+        move |_: JobReport| {
+            drop(guard);
+            panic!("a rejected callback ran");
+        }
+    }
+
+    #[test]
+    fn shutdown_submissions_drop_callbacks_outside_the_lock() {
+        let memory = Memory::map(2 * ALIGNMENT).unwrap();
+        for broken in [false, true] {
+            let executor = idle_executor(&memory);
+            let issued = if broken {
+                let finished = executor.shared.queues.lock().break_down();
+                dispatch::report(finished);
+                None
+            } else {
+                // Begin shutdown while an issued read still has to retire.
+                let id = executor
+                    .submit(page_job(&memory, 0, Direction::Read), |report| {
+                        assert_eq!(report.outcome, Err(IoError::Cancelled));
+                    })
+                    .unwrap();
+                assert_eq!(id, JobId(1));
+                assert_eq!(wake_count(&executor), 1);
+                let mut queues = executor.shared.queues.lock();
+                let chunk = queues.next(executor.shared.limits).unwrap();
+                assert!(queues.close().is_empty());
+                Some(chunk)
+            };
+            let before = executor.pressure();
+            let (returned, slots) = mpsc::channel();
+            let job = page_job(&memory, 1, Direction::Read);
+            assert_eq!(
+                executor.submit(job.clone(), guarded_callback(&executor, &returned, 0)),
+                Err(SubmitError::Closed)
+            );
+            assert_eq!(
+                executor.submit_batch([
+                    (job.clone(), guarded_callback(&executor, &returned, 1)),
+                    (job.clone(), guarded_callback(&executor, &returned, 2)),
+                ]),
+                Err(SubmitError::Closed)
+            );
+            assert_eq!(executor.pressure().jobs, before.jobs);
+            assert_eq!(executor.pressure().queued_read_bytes, 0);
+            assert_eq!(wake_count(&executor), 0);
+            let mut returned_slots: Vec<_> = slots.try_iter().collect();
+            returned_slots.sort_unstable();
+            assert_eq!(returned_slots, [(0, true), (1, true), (2, true)]);
+            if let Some(chunk) = issued {
+                let finished = executor.shared.queues.lock().finish(chunk, Ok(()));
+                dispatch::report(finished.into_iter().collect());
+            }
+            executor.close(Duration::from_secs(1)).unwrap();
+            assert_eq!(wake_count(&executor), 1);
+            assert_eq!(
+                executor.submit_batch([(job, guarded_callback(&executor, &returned, 3))]),
+                Err(SubmitError::Closed)
+            );
+            assert_eq!(slots.try_recv().unwrap(), (3, true));
+            assert_eq!(executor.pressure(), Pressure::default());
+            assert_eq!(wake_count(&executor), 0);
+        }
+    }
+
+    #[test]
+    fn submit_batch_notifies_eventfd_once_and_wakes_all_waiters_for_one_job() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let memory = Memory::map(ALIGNMENT).unwrap();
+        let executor = idle_executor(&memory);
+        let (tx, rx) = mpsc::channel();
+        let ids = thread::scope(|scope| {
+            let (parked_tx, parked) = mpsc::channel();
+            let shared = &executor.shared;
+            for _ in 0..2 {
+                let parked_tx = parked_tx.clone();
+                scope.spawn(move || {
+                    let mut queues = shared.queues.lock();
+                    // Submission takes this lock after both waiters release it.
+                    parked_tx.send(()).unwrap();
+                    let wake = shared.work.wait_for(&mut queues, TIMEOUT);
+                    assert!(!wake.timed_out(), "batch submission must wake both waiters");
+                    assert!(!queues.drained());
+                });
+            }
+            for _ in 0..2 {
+                parked.recv_timeout(TIMEOUT).unwrap();
+            }
+            executor
+                .submit_batch([(
+                    page_job(&memory, 0, Direction::Read),
+                    move |report: JobReport| {
+                        tx.send(report.outcome).unwrap();
+                    },
+                )])
+                .unwrap()
+        });
+        assert_eq!(ids, [JobId(1)]);
+        assert_eq!(wake_count(&executor), 1);
+        executor.cancel(ids[0]);
+        assert_eq!(rx.try_recv().unwrap(), Err(IoError::Cancelled));
+    }
+
+    #[test]
+    fn submit_batch_wakes_once_and_cancels_jobs_independently() {
+        let memory = Memory::map(4 * ALIGNMENT).unwrap();
+        let executor = idle_executor(&memory);
+        let (tx, rx) = mpsc::channel();
+        let jobs = (0..3).map(|page| {
+            let tx = tx.clone();
+            (
+                page_job(&memory, page, Direction::Read),
+                move |report: JobReport| {
+                    tx.send((page, report.outcome)).unwrap();
+                },
+            )
+        });
+        let ids = executor.submit_batch(jobs).unwrap();
+        assert_eq!(ids, vec![JobId(1), JobId(2), JobId(3)]);
+        assert_eq!(wake_count(&executor), 1);
+        assert_eq!(executor.pressure().jobs, 3);
+        executor.cancel(ids[1]);
+        assert_eq!(rx.try_recv().unwrap(), (1, Err(IoError::Cancelled)));
+        let mut finished = Vec::new();
+        {
+            let mut queues = executor.shared.queues.lock();
+            while let Some(chunk) = queues.next(executor.shared.limits) {
+                finished.extend(queues.finish(chunk, Ok(())));
+            }
+        }
+        dispatch::report(finished);
+        assert_eq!(rx.try_recv().unwrap(), (0, Ok(())));
+        assert_eq!(rx.try_recv().unwrap(), (2, Ok(())));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(executor.pressure().jobs, 0);
+        assert_eq!(executor.stats().read_jobs, 2);
+        assert_eq!(executor.stats().cancelled_jobs, 1);
+    }
+
+    #[test]
+    fn submit_batch_rejects_invalid_middle_job_atomically() {
+        let memory = Memory::map(4 * ALIGNMENT).unwrap();
+        let executor = idle_executor(&memory);
+        let valid = page_job(&memory, 0, Direction::Read);
+        let io = valid.ios[0];
+        let invalid = [
+            (
+                Job {
+                    direction: Direction::Read,
+                    ios: Vec::new(),
+                },
+                SubmitError::Empty,
+            ),
+            (
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![Io { len: 1, ..io }],
+                },
+                SubmitError::Misaligned(Io { len: 1, ..io }),
+            ),
+            (
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![Io {
+                        file_offset: memory.size() as u64,
+                        ..io
+                    }],
+                },
+                SubmitError::PastFile(Io {
+                    file_offset: memory.size() as u64,
+                    ..io
+                }),
+            ),
+            (
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![Io {
+                        address: memory.address() + memory.size(),
+                        ..io
+                    }],
+                },
+                SubmitError::Unregistered(Io {
+                    address: memory.address() + memory.size(),
+                    ..io
+                }),
+            ),
+        ];
+        for (invalid, error) in invalid {
+            let (returned, slots) = mpsc::channel();
+            let jobs: Vec<_> = [valid.clone(), invalid, valid.clone()]
+                .into_iter()
+                .enumerate()
+                .map(|(slot, job)| (job, guarded_callback(&executor, &returned, slot)))
+                .collect();
+            assert_eq!(executor.submit_batch(jobs), Err(error));
+            assert_eq!(executor.pressure().jobs, 0);
+            assert_eq!(executor.pressure().queued_read_bytes, 0);
+            assert_eq!(wake_count(&executor), 0);
+            let mut returned: Vec<_> = slots.try_iter().collect();
+            returned.sort_unstable();
+            assert_eq!(returned, vec![(0, true), (1, true), (2, true)]);
+        }
+    }
+
+    #[test]
+    fn submit_batch_shutdown_reports_every_queued_job() {
+        let memory = Memory::map(3 * ALIGNMENT).unwrap();
+        for broken in [false, true] {
+            let executor = idle_executor(&memory);
+            let (tx, rx) = mpsc::channel();
+            let jobs = (0..3).map(|page| {
+                let tx = tx.clone();
+                (
+                    page_job(&memory, page, Direction::Read),
+                    move |report: JobReport| {
+                        tx.send((page, report.outcome)).unwrap();
+                    },
+                )
+            });
+            executor.submit_batch(jobs).unwrap();
+            assert_eq!(wake_count(&executor), 1);
+            if broken {
+                let finished = executor.shared.queues.lock().break_down();
+                dispatch::report(finished);
+            } else {
+                executor.close(Duration::from_secs(1)).unwrap();
+            }
+            for page in 0..3 {
+                assert_eq!(rx.try_recv().unwrap(), (page, Err(IoError::Cancelled)));
+            }
+            assert!(rx.try_recv().is_err());
+            assert_eq!(executor.pressure().jobs, 0);
+            assert_eq!(executor.stats().cancelled_jobs, 3);
+        }
+    }
+
+    #[test]
+    fn submit_batch_empty_closed_and_broken() {
+        let empty_jobs = std::iter::empty::<(Job, fn(JobReport))>;
+        let memory = Memory::map(ALIGNMENT).unwrap();
+        for broken in [false, true] {
+            let executor = Arc::new(idle_executor(&memory));
+            let queues = executor.shared.queues.lock();
+            let (tx, rx) = mpsc::channel();
+            let submitter = executor.clone();
+            let thread = thread::spawn(move || {
+                tx.send(submitter.submit_batch(empty_jobs())).unwrap();
+            });
+            // Empty submission must finish while another thread owns the lock.
+            let empty = rx.recv_timeout(Duration::from_secs(2));
+            drop(queues);
+            thread.join().unwrap();
+            assert_eq!(empty.unwrap(), Ok(Vec::new()));
+            assert_eq!(wake_count(&executor), 0);
+            if broken {
+                dispatch::report(executor.shared.queues.lock().break_down());
+            } else {
+                executor.close(Duration::from_secs(1)).unwrap();
+                assert_eq!(wake_count(&executor), 1);
+            }
+            assert_eq!(
+                executor.submit_batch([(page_job(&memory, 0, Direction::Read), |_: JobReport| {})]),
+                Err(SubmitError::Closed)
+            );
+            assert_eq!(executor.submit_batch(empty_jobs()), Ok(Vec::new()));
+            assert_eq!(wake_count(&executor), 0);
+        }
+    }
+
+    struct TempFile(std::path::PathBuf);
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn batch_file(name: &str) -> TempFile {
+        let dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        TempFile(dir.join(format!("ts-disk-batch-{}-{name}", std::process::id())))
+    }
+
+    #[derive(Default)]
+    struct TwoWorkerRendezvous {
+        arrivals: Mutex<usize>,
+        ready: Condvar,
+    }
+
+    impl TwoWorkerRendezvous {
+        fn meet(&self, timeout: Duration) -> bool {
+            let mut arrivals = self.arrivals.lock();
+            *arrivals += 1;
+            self.ready.notify_all();
+            !self
+                .ready
+                .wait_while_for(&mut arrivals, |count| *count < 2, timeout)
+                .timed_out()
+        }
+    }
+
+    #[test]
+    fn submit_batch_wakes_both_parked_psync_workers() {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let temp = batch_file("wake-psync");
+        let memory = Memory::map(2 * ALIGNMENT).unwrap();
+        let file = Arc::new(DiskFile::create(&temp.0, memory.size() as u64).unwrap());
+        let (exit_tx, exited) = mpsc::channel();
+        let executor = Executor {
+            shared: Arc::new(Shared::new(
+                Limits {
+                    depth: 2,
+                    write_depth: 1,
+                },
+                None,
+            )),
+            pieces: Pieces::new(&[(memory.address(), memory.size())]).unwrap(),
+            file_size: file.size(),
+            max_io_bytes: ALIGNMENT,
+            lifecycle: Mutex::new(Lifecycle {
+                threads: Vec::new(),
+                exited,
+                closed: false,
+            }),
+        };
+
+        let (parked_tx, parked) = mpsc::channel();
+        let woken = Arc::new(TwoWorkerRendezvous::default());
+        for _ in 0..2 {
+            let (shared, file) = (executor.shared.clone(), file.clone());
+            let (parked_tx, woken) = (parked_tx.clone(), woken.clone());
+            let exit = ExitNotice(exit_tx.clone());
+            executor
+                .lifecycle
+                .lock()
+                .threads
+                .push(thread::spawn(move || {
+                    let _exit = exit;
+                    {
+                        let mut queues = shared.queues.lock();
+                        // Submit needs this lock, so both workers are in the
+                        // condvar wait by the time it can admit the batch.
+                        let _ = parked_tx.send(());
+                        let timed_out = shared
+                            .work
+                            .wait_while_for(
+                                &mut queues,
+                                |queues| queues.drained() && !queues.closing(),
+                                TIMEOUT,
+                            )
+                            .timed_out();
+                        if timed_out || queues.closing() {
+                            return;
+                        }
+                    }
+                    // A retiring I/O also wakes waiters. Hold both workers here
+                    // until the batch submission itself has woken both of them.
+                    if woken.meet(TIMEOUT) {
+                        psync::run(&shared, &file, ALIGNMENT);
+                    }
+                }));
+        }
+        drop(parked_tx);
+        for _ in 0..2 {
+            parked.recv_timeout(TIMEOUT).expect("read worker parked");
+        }
+
+        let (done, reports) = mpsc::channel();
+        let completed = Arc::new(TwoWorkerRendezvous::default());
+        let ids = executor
+            .submit_batch((0..2).map(|page| {
+                let (done, completed) = (done.clone(), completed.clone());
+                (
+                    page_job(&memory, page, Direction::Read),
+                    move |report: JobReport| {
+                        // Psync runs done before dequeuing again, so this can
+                        // succeed only if distinct workers issued the two reads.
+                        let concurrent = report.queued.is_some() && completed.meet(TIMEOUT);
+                        let _ = done.send((page, thread::current().id(), concurrent, report));
+                    },
+                )
+            }))
+            .unwrap();
+        drop(done);
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+
+        let mut results = [
+            reports.recv_timeout(TIMEOUT).expect("first read completed"),
+            reports
+                .recv_timeout(TIMEOUT)
+                .expect("second read completed"),
+        ];
+        results.sort_unstable_by_key(|(page, _, _, _)| *page);
+        assert_ne!(results[0].1, results[1].1);
+        for (expected_page, (page, _, concurrent, report)) in results.into_iter().enumerate() {
+            assert_eq!(page, expected_page);
+            assert!(concurrent, "both read callbacks met before either returned");
+            assert_eq!(report.outcome, Ok(()));
+            assert!(report.queued.is_some_and(|queued| queued <= report.elapsed));
+        }
+        assert_eq!(executor.pressure(), Pressure::default());
+        executor.close(TIMEOUT).unwrap();
+    }
+
+    fn batch_round_trip(backend: Backend) {
+        let temp = batch_file(&format!("{backend:?}"));
+        let mut memory = Memory::map(12 * ALIGNMENT).unwrap();
+        let expected: Vec<u8> = (0..6 * ALIGNMENT)
+            .map(|i| (i / ALIGNMENT * 17 + i % 251) as u8)
+            .collect();
+        memory.write_at(0, &expected);
+        let executor = Executor::start(
+            DiskFile::create(&temp.0, memory.size() as u64).unwrap(),
+            &[(memory.address(), memory.size())],
+            ExecutorConfig {
+                backend,
+                queue_depth: 2,
+                write_queue_depth: 1,
+                max_io_bytes: ALIGNMENT,
+                write_bytes_per_second: 1 << 30,
+            },
+        )
+        .unwrap();
+        for direction in [Direction::Write, Direction::Read] {
+            let (tx, rx) = mpsc::channel();
+            let jobs = (0..3).map(|page| {
+                let mut job = page_job(&memory, 2 * page, direction);
+                job.ios[0].len = 2 * ALIGNMENT;
+                if direction == Direction::Read {
+                    job.ios[0].address += 6 * ALIGNMENT;
+                }
+                let tx = tx.clone();
+                (job, move |report: JobReport| {
+                    tx.send((page, report)).unwrap();
+                })
+            });
+            let ids = executor.submit_batch(jobs).unwrap();
+            assert_eq!(ids.len(), 3);
+            assert!(ids.windows(2).all(|pair| pair[0] != pair[1]));
+            let mut seen = [false; 3];
+            for _ in 0..3 {
+                let (page, report) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(report.outcome, Ok(()));
+                assert!(!seen[page]);
+                seen[page] = true;
+            }
+            assert!(seen.into_iter().all(|seen| seen));
+        }
+        let mut actual = vec![0; expected.len()];
+        memory.read_at(6 * ALIGNMENT, &mut actual);
+        assert_eq!(actual, expected);
+        assert_eq!(executor.stats().read_jobs, 3);
+        assert_eq!(executor.stats().write_jobs, 3);
+        assert_eq!(executor.stats().read_bytes, (6 * ALIGNMENT) as u64);
+        assert_eq!(executor.stats().write_bytes, (6 * ALIGNMENT) as u64);
+        executor.close(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn submit_batch_round_trips_psync() {
+        batch_round_trip(Backend::Psync);
+    }
+
+    #[test]
+    fn submit_batch_round_trips_uring() {
+        batch_round_trip(Backend::IoUring);
+    }
 
     #[test]
     fn pieces_cut_regions_and_requests_stay_inside_one() {

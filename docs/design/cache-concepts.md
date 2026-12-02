@@ -89,16 +89,45 @@ release that owner's slot. Underlying registrations and backing allocations
 must remain valid until the last access. Process death and address reuse
 across runtime instances require a device/registration isolation guarantee.
 
-For Disk-tier peer pushes, the holder coalesces consecutive strided slices
-targeting contiguous remote addresses inside the same reader registered memory
-region (for example, head-sharded sliding-window draft slices pushed from TP1
-to TP8) into its own already-registered staging memory before issuing the RDMA
-WRITE, without changing the wire protocol. Reader planning partitions push
-items by destination memory region so a coalesced WRITE never crosses adjacent
-reader registrations. `TOKENSPEED_PEER_PUSH_COALESCE` controls this kill switch
-on the holder (enabled by default; set to `0` or `false` to emit uncoalesced
-spans). It is read once per process via `OnceLock`, so toggling it requires a
-process restart.
+For Disk-tier peer pushes, the holder coalesces consecutive slices targeting
+contiguous remote addresses inside the same reader registered memory region
+(for example, head-sharded sliding-window draft slices pushed from TP1 to TP8).
+The holder first merges spans adjacent in both source and destination into
+one RDMA WRITE. These merges survive even when packing space is exhausted.
+Only fragmented runs are packed when using the slot's unused tail or a spare
+slot. In-place compaction moves all runs in a single batch when the source
+spans are ordered and non-overlapping. Multiple batches for a block share
+the original read contents. Reader planning partitions push items by
+destination memory region so a coalesced WRITE stays inside one registration.
+Set `TOKENSPEED_PEER_PUSH_COALESCE` to `0` or `false` (case-insensitive)
+to emit uncoalesced spans. Coalescing is enabled by default, and changes take
+effect on process restart.
+
+The holder submits block reads through `ts-disk::Executor::submit_batch`.
+It fills the available per-push window when no reads are outstanding. While
+reads are in flight, it refills when the available capacity reaches
+`refill_min = max(1, max_per_job / 2)` or can fit all remaining blocks.
+Each submission is bounded by the available staging slots. The holder
+processes the first completion and drains other ready completions before
+checking the refill threshold again. Each completed block uses the same
+RDMA WRITE coalescing within its destination registration.
+
+The holder checks cancellation and the job deadline before arming the
+acquired slots' reuse cutoffs and submitting the batch. The executor
+validates and splits the batch before taking the queue lock. Admission
+assigns contiguous job IDs and notifies the backend once. If the executor
+rejects the batch, the holder clears the cutoffs and releases the slots for
+immediate reuse. On completion it checks slot ownership before touching the
+bytes.
+
+The holder checks the same job deadline before each RDMA WRITE. A failed read,
+cancellation, or deadline expiry stops new I/O. The holder cancels outstanding
+reads and drains their completions. If the disk executor fails or the
+completion channel disconnects with reads still in flight, the holder
+quarantines their staging slots. A final WRITE started before the deadline
+can finish after it and still land the push if all blocks land and the job
+is still live. A write with unknown retirement follows the same fencing rules
+whether it reads from the original slot, its tail, or a spare slot.
 
 After all reader members have retired their reads (or finished quarantining an
 unknown retirement), a missing RELEASE reply
