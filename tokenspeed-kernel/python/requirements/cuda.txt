@@ -10,6 +10,7 @@ tokenspeed-proton>=3.9.10.post20261028
 tokenspeed-triton>=3.9.10.post20261028
 nvidia-cutlass-dsl[cu13]==4.8.0
 nvidia-cutlass-dsl-libs-cu13==4.8.0
+# Keep trtllm-gen BMM cubins at e28a3f0+: their cluster kernels drain (flashinfer#6298).
 flashinfer-python==0.7.6
 # FlashInfer tactic-cache metadata includes the frontend version; keep it stable.
 nvidia-cudnn-frontend==1.33.0
