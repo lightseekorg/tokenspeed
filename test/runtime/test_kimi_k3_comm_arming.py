@@ -737,7 +737,9 @@ def _staged_projection_comm(monkeypatch, staged):
     comm.mapping = SimpleNamespace(attn=SimpleNamespace(tp_size=8, tp_group=(0, 1)))
     monkeypatch.setattr(module.K3AttnComm, "staged_projection", staged)
     monkeypatch.setattr(
-        module, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
+        module,
+        "current_platform",
+        lambda: SimpleNamespace(is_cdna4=False, is_cdna5=False),
     )
     return module, comm
 
