@@ -850,6 +850,40 @@ def test_triton_fp8_token_group_tiles_match_one_group_per_program(
     assert (steps[finite].abs() <= 1).all()
 
 
+# A DSA index query arrives as a column slice of a wider projection: its rows
+# are read in place and give the bits of the same rows made contiguous.
+@pytest.mark.parametrize(
+    "granularity,group_size",
+    [("token_group", 128), ("token_group", 32), ("token", None)],
+)
+@pytest.mark.parametrize("rows", [2, 8, 129])
+def test_triton_fp8_quantizes_row_strided_views_in_place(
+    device: str,
+    rows: int,
+    granularity: str,
+    group_size: int | None,
+    require,
+) -> None:
+    require("quantization", "fp8_with_scale", "triton", torch.bfloat16, "x")
+    torch.manual_seed(7)
+    storage = torch.randn(rows, 2432, device=device, dtype=torch.bfloat16) * 10
+    x = storage[:, 384:]
+    width = x.shape[1] if group_size is None else group_size
+
+    in_place = quant_triton._fp8_token_group_quantize(x, width)
+    public = quantize_fp8(
+        x,
+        granularity=granularity,
+        group_size=group_size,
+        override="triton_quantize_fp8_with_scale",
+    )
+    expected = quant_triton._fp8_token_group_quantize(x.contiguous(), width)
+    for result in (in_place, public):
+        assert result[0].is_contiguous()
+        assert _bitwise_equal(result[0], expected[0])
+        assert _bitwise_equal(result[1].view_as(expected[1]), expected[1])
+
+
 def _quantize_fp8_native_scales(
     x: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
