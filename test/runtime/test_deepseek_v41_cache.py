@@ -22,6 +22,7 @@ import os
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any, NamedTuple
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -1736,6 +1737,31 @@ class _UndeclaredV41Pool(DeepseekV41CachePool):
     """Subclass omitting ``layer_accesses_wait_for_load``."""
 
 
+class _V41ReplayHarness(NamedTuple):
+    """CUDA backend, executor, handle, context, and PrefillGraph for replay."""
+
+    backend: DeepseekV41AttentionBackend
+    pool: DeepseekV41CachePool
+    executor: Any
+    handle: Any
+    r1_group: int
+    ctx: Any
+    owner: Any
+
+
+class _StagedGlobalPage(NamedTuple):
+    """Staged Host-L2 global page fields and expected hit/tail tensors."""
+
+    raw_global: torch.Tensor
+    raw_index: torch.Tensor
+    new_main: torch.Tensor
+    new_index: torch.Tensor
+    expected_hit_main: torch.Tensor
+    expected_hit_index: torch.Tensor
+    expected_tail_main: torch.Tensor
+    expected_tail_index: torch.Tensor
+
+
 class _ReplayWriteBackOp:
     """Minimal WriteBackOp stand-in for Host-L2 replay tests."""
 
@@ -1872,7 +1898,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int):
     owner.text_model = SimpleNamespace(
         lm_head=None, logits_processor=lambda ids, hidden, *args: hidden
     )
-    return SimpleNamespace(
+    return _V41ReplayHarness(
         backend=backend,
         pool=pool,
         executor=executor,
@@ -1936,7 +1962,7 @@ def _stage_host_global_page_and_tail(harness, ts, *, owner_layer: int, hit: int)
     )
     torch.cuda.synchronize()
     assert sorted(int(ack.op_id) for ack in handle.poll_cache_results()) == [1, 2]
-    return SimpleNamespace(
+    return _StagedGlobalPage(
         raw_global=raw_global,
         raw_index=raw_index,
         new_main=new_main,
