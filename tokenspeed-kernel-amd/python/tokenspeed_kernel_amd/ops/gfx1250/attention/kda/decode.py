@@ -32,6 +32,9 @@ from tokenspeed_kernel_amd.ops._kda_records import (
 
 cdna5 = gl.amd.cdna5
 _NUM_XCDS = gl.constexpr(8)
+# Accepted records the verify replays from LDS (1.5 KB each per program); a
+# multiple of the replay's four-record groups.
+_KDA_STAGED_RECORDS = 16
 
 
 def _kda_value_splits(batch: int) -> int:
@@ -110,16 +113,29 @@ def _kda_qkvd_indices(head_idx, H: gl.constexpr, D: gl.constexpr):
 
 
 @gluon.jit
-def _kda_value_panels(
-    vectors, D: gl.constexpr, PANEL: gl.constexpr, VALUE_LAYOUT: gl.constexpr
+def _kda_staged_replay(
+    running,
+    staged_u,
+    staged_k,
+    staged_d,
+    count,
+    ROW: gl.constexpr,
+    PANEL: gl.constexpr,
+    VALUE_LAYOUT: gl.constexpr,
+    KEY_LAYOUT: gl.constexpr,
 ):
-    """Load the ``PANEL``-wide value panels from a packed Q/K/V/decay row."""
-    panels = ()
-    for panel_idx in gl.static_range(D // PANEL):
-        panels = panels + (
-            vectors.slice(2 * D + panel_idx * PANEL, PANEL, dim=0).load(VALUE_LAYOUT),
-        )
-    return panels
+    """Apply the first ``count`` LDS-staged records to one panel, four at a time.
+
+    Rows past the records hold the identity record, so a group may overrun.
+    """
+    for first in range(0, count, 4):
+        for offset in gl.static_range(4):
+            position = first + offset
+            u = staged_u.index(position).slice(ROW, PANEL, dim=0).load(VALUE_LAYOUT)
+            k = staged_k.index(position).load(KEY_LAYOUT)
+            d = staged_d.index(position).load(KEY_LAYOUT)
+            running = running * d[None, :] + u[:, None] * k[None, :]
+    return running
 
 
 @gluon.jit(
@@ -145,12 +161,9 @@ def _kda_value_panels(
         "slot_count",
         "slot_stride",
         "stamp_slots",
-        "u_channel_stride",
-        "k_channel_stride",
         "d_page_stride",
         "d_head_stride",
         "d_pos_stride",
-        "d_channel_stride",
         "length_stride",
         "live_stride",
         "total_rows",
@@ -217,6 +230,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     F_A_ROW_STRIDE,
     BETA_ROW_STRIDE,
     CAPACITY: gl.constexpr,
+    STAGED_RECORDS: gl.constexpr,
     STAMP_CAPACITY: gl.constexpr,
     STATE_POOL_PAGE_STRIDE,
     NUM_POOL_SLOTS,
@@ -224,7 +238,13 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     LOWER_BOUND,
     EARLY_GATE_ROWS: gl.constexpr,
 ):
-    """Verify candidates into request-slot U, normalized K and decay history."""
+    """Verify candidates into request-slot U, normalized K and decay history.
+
+    One WMMA tile projects the window's inline gates and one pass over the
+    token rows normalizes Q and K, instead of every lane repeating each token.
+    The first STAGED_RECORDS accepted records are replayed from LDS, any later
+    ones from global memory.
+    """
     head_program_idx = gl.program_id(0)
     if VALUE_SPLITS > 1:
         # Workgroups go round-robin over the XCDs; keep every split of a head
@@ -254,40 +274,54 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     compact_layout: gl.constexpr = gl.BlockedLayout([1], [32], [8], [0])
     output_offsets = gl.arange(0, D, layout=compact_layout)
     shared_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
+    # The same unswizzled rows, viewed whole for the passes over every token.
+    rows_shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
+    # Token rows reduce in key_layout's in-lane order and lane tree.
+    rows_layout: gl.constexpr = gl.BlockedLayout([1, 8], [2, 16], [8, 1], [1, 0])
+    token_rows = gl.arange(0, TOKEN_WIDTH, layout=gl.SliceLayout(1, rows_layout))
+    row_channels = gl.arange(0, D, layout=gl.SliceLayout(0, rows_layout))
     shared_vectors = gl.allocate_shared_memory(
-        gl.float32, [TOKENS_PER_SEQUENCE, 4 * D], shared_layout
+        gl.float32, [TOKEN_WIDTH, 4 * D], shared_layout
     )
     if raw_g is None:
-        # Four lanes share a weight row, so the reduction leaves each thread
-        # only two decay channels to finish.
-        projection_layout: gl.constexpr = gl.BlockedLayout(
-            [1, 8], [8, 4], [8, 1], [1, 0]
+        # Tokens are the tile's rows and this head's gate channels its
+        # columns, 16 per wave; rows past the window only feed unused LDS rows.
+        GATE_ROWS: gl.constexpr = 16 if TOKEN_WIDTH <= 16 else TOKEN_WIDTH
+        gate_layout: gl.constexpr = gl.amd.AMDWMMALayout(
+            version=3,
+            transposed=True,
+            warp_bases=[[0, 1], [0, 2], [0, 4]],
+            reg_bases=[],
+            instr_shape=[16, 16, 32],
         )
-        gate_rows = gl.arange(0, D, layout=gl.SliceLayout(1, projection_layout))
-        f_a_offsets = gl.arange(0, F_A, layout=gl.SliceLayout(0, projection_layout))
+        gate_lhs: gl.constexpr = gl.DotOperandLayout(0, gate_layout, k_width=8)
+        gate_rhs: gl.constexpr = gl.DotOperandLayout(1, gate_layout, k_width=8)
+        rhs_k = gl.arange(0, F_A, layout=gl.SliceLayout(1, gate_rhs))
+        rhs_n = gl.arange(0, D, layout=gl.SliceLayout(0, gate_rhs))
         f_b_tile = gl.load(
-            f_b_weight
-            + (head_idx * D + gate_rows)[:, None] * F_A
-            + f_a_offsets[None, :]
+            f_b_weight + (head_idx * D + rhs_n)[None, :] * F_A + rhs_k[:, None]
         )
-        gate_bias = gl.load(dt_bias + head_idx * D + gate_rows).to(gl.float32)
+        gate_tokens = gl.arange(0, GATE_ROWS, layout=gl.SliceLayout(1, gate_layout))
+        gate_channels = gl.arange(0, D, layout=gl.SliceLayout(0, gate_layout))
+        gate_bias = gl.load(dt_bias + head_idx * D + gate_channels).to(gl.float32)
+        lhs_tokens = gl.arange(0, GATE_ROWS, layout=gl.SliceLayout(1, gate_lhs))
+        lhs_k = gl.arange(0, F_A, layout=gl.SliceLayout(0, gate_lhs))
         projected_decay = gl.allocate_shared_memory(
-            gl.float32, [TOKENS_PER_SEQUENCE, D], shared_layout
+            gl.float32, [GATE_ROWS, D], shared_layout
         )
         # Serving packs fixed-width windows, so a request's rows normally start
         # at sequence_idx * TOKENS_PER_SEQUENCE. Split programs load those gate
         # inputs with the weights, before the boundaries arrive, so the
         # projection runs under the state loads; other boundaries reload.
-        # f_a_out is not tl.const: invariant loads are reissued next to each
-        # use, which would wait on them one token at a time.
         dense_base = sequence_idx.to(gl.int64) * TOKENS_PER_SEQUENCE
-        dense_f_a = ()
         if EARLY_GATE_ROWS:
-            for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
-                dense_row = gl.minimum(dense_base + token_offset, total_rows - 1)
-                dense_f_a += (
-                    gl.load(f_a_out + dense_row * F_A_ROW_STRIDE + f_a_offsets),
-                )
+            dense_rows = gl.minimum(
+                dense_base + gl.minimum(lhs_tokens, TOKENS_PER_SEQUENCE - 1),
+                total_rows - 1,
+            )
+            f_a_tile = gl.load(
+                f_a_out + dense_rows[:, None] * F_A_ROW_STRIDE + lhs_k[None, :]
+            )
             gl.amd.hint.sched_barrier()
     token_base = gl.load(query_start_loc + sequence_idx * query_stride).to(gl.int64)
     token_count = (
@@ -380,6 +414,35 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
         ) * D + key_offsets[None, :]
         first_raw = gl.load(state_pool + read_base + first_offsets).to(gl.float32)
 
+    record_head = head_idx.to(gl.int64)
+    if STAGED_RECORDS > 0:
+        # Fetch the accepted records in one round trip rather than one
+        # dependent round trip per record. Rows past them read as the
+        # identity record (zero U and K, unit decay).
+        staged_positions = gl.arange(
+            0, STAGED_RECORDS, layout=gl.SliceLayout(1, rows_layout)
+        )[:, None]
+        staged_live = staged_positions < start
+        staged_u = cdna5.buffer_load(
+            correction + slot * u_slot_stride + record_head * u_head_stride,
+            staged_positions * u_pos_stride + row_channels[None, :] * u_channel_stride,
+            mask=staged_live,
+            other=0.0,
+        )
+        staged_k = cdna5.buffer_load(
+            retained_key + slot * kg_slot_stride + record_head * kg_head_stride,
+            staged_positions * kg_pos_stride
+            + row_channels[None, :] * k_channel_stride,
+            mask=staged_live,
+            other=0.0,
+        )
+        staged_d = cdna5.buffer_load(
+            retained_decay + slot * d_page_stride + record_head * d_head_stride,
+            staged_positions * d_pos_stride + row_channels[None, :] * d_channel_stride,
+            mask=staged_live,
+            other=1.0,
+        )
+
     # Process Q/K/V/decay together so Q/K/V share convolution loads.
     # Decay lanes use Q as an in-bounds dummy address and skip state writes.
     qkv_channel, slot_id, local_offset, is_decay = _kda_qkvd_indices(head_idx, H, D)
@@ -412,25 +475,25 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     # Issue every token's inputs before the first record store so their
     # latencies overlap instead of trailing each token's stores.
     qkv_inputs = ()
-    f_a_values = ()
     raw_gate_values = ()
     beta_inputs = ()
     for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
         load_idx = gl.minimum(token_base + token_offset, last_row)
         qkv_inputs += (gl.load(mixed_qkv + load_idx * MIXED_ROW_STRIDE + qkv_channel),)
-        if raw_g is None:
-            if not EARLY_GATE_ROWS:
-                f_a_values += (
-                    gl.load(f_a_out + load_idx * F_A_ROW_STRIDE + f_a_offsets),
-                )
-        else:
+        if raw_g is not None:
             raw_gate_values += (
                 gl.load(raw_g + load_idx * GATE_ROW_STRIDE + decay_channel).to(
                     gl.float32
                 ),
             )
         beta_inputs += (gl.load(beta_logits + load_idx * BETA_ROW_STRIDE + head_idx),)
-    if raw_g is not None:
+    if raw_g is None:
+        gate_rows = gl.minimum(token_base + lhs_tokens, last_row)
+        if not EARLY_GATE_ROWS:
+            f_a_tile = gl.load(
+                f_a_out + gate_rows[:, None] * F_A_ROW_STRIDE + lhs_k[None, :]
+            )
+    else:
         decay_bias = gl.load(dt_bias + decay_channel).to(gl.float32)
     # Keep the scheduler from sinking later tokens' loads below the earlier
     # tokens' projections, which would wait on each in turn.
@@ -440,29 +503,34 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     if raw_g is None:
         # The projection needs neither the state nor the convolution history,
         # so it runs while their loads are in flight.
-        for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
-            if EARLY_GATE_ROWS:
-                f_a_value = dense_f_a[token_offset]
-                if token_base != dense_base:
-                    f_a_value = gl.load(
-                        f_a_out
-                        + gl.minimum(token_base + token_offset, last_row)
-                        * F_A_ROW_STRIDE
-                        + f_a_offsets
-                    )
-            else:
-                f_a_value = f_a_values[token_offset]
-            projected_gate = (
-                gl.sum(
-                    f_b_tile.to(gl.float32) * f_a_value.to(gl.float32)[None, :], axis=1
+        if EARLY_GATE_ROWS:
+            if token_base != dense_base:
+                f_a_tile = gl.load(
+                    f_a_out + gate_rows[:, None] * F_A_ROW_STRIDE + lhs_k[None, :]
                 )
-                .to(mixed_qkv.dtype.element_ty)
-                .to(gl.float32)
-            )
-            decay_value = _kda_decay(
-                projected_gate, gate_bias, a_value, HAS_LOWER_BOUND, LOWER_BOUND
-            )
-            projected_decay.index(token_offset).store(decay_value)
+        projected_gate = (
+            cdna5.wmma(f_a_tile, f_b_tile, gl.zeros([GATE_ROWS, D], gl.float32, gate_layout))
+            .to(mixed_qkv.dtype.element_ty)
+            .to(gl.float32)
+        )
+        decay_tile = _kda_decay(
+            projected_gate, gate_bias[None, :], a_value, HAS_LOWER_BOUND, LOWER_BOUND
+        )
+        projected_decay.reinterpret(gl.float32, [GATE_ROWS, D], rows_shared).store(
+            decay_tile
+        )
+        # Buffer stores drop masked lanes by offset rather than branching, and
+        # a branch around a store waits for its address translation.
+        cdna5.buffer_store(
+            decay_tile,
+            retained_decay
+            + slot * d_page_stride
+            + record_head * d_head_stride
+            + start * d_pos_stride,
+            gate_tokens[:, None] * d_pos_stride
+            + gate_channels[None, :] * d_channel_stride,
+            mask=(gate_tokens[:, None] < token_count) & owner_split,
+        )
 
     for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
         token_idx = token_base + token_offset
@@ -522,50 +590,86 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
         gl.store(stamp, stamp_positions, mask=stamp_live)
         gl.store(stamp + 1, stamp_positions * 0 + generation, mask=stamp_live)
 
+    if STAGED_RECORDS > 0:
+        retained_u = gl.allocate_shared_memory(
+            gl.float32, [STAGED_RECORDS, D], shared_layout
+        )
+        retained_k = gl.allocate_shared_memory(
+            gl.float32, [STAGED_RECORDS, D], shared_layout
+        )
+        retained_d = gl.allocate_shared_memory(
+            gl.float32, [STAGED_RECORDS, D], shared_layout
+        )
+        retained_u.reinterpret(gl.float32, [STAGED_RECORDS, D], rows_shared).store(
+            staged_u
+        )
+        retained_k.reinterpret(gl.float32, [STAGED_RECORDS, D], rows_shared).store(
+            staged_k
+        )
+        retained_d.reinterpret(gl.float32, [STAGED_RECORDS, D], rows_shared).store(
+            staged_d
+        )
+
+    vector_rows = shared_vectors.reinterpret(
+        gl.float32, [TOKEN_WIDTH, 4 * D], rows_shared
+    )
+    q_rows = vector_rows.slice(0, D, dim=1).load(rows_layout)
+    k_rows = vector_rows.slice(D, D, dim=1).load(rows_layout)
+    q_rows *= gl.rsqrt(gl.sum(q_rows * q_rows, axis=1) + 1e-6)[:, None] * (D**-0.5)
+    k_rows *= gl.rsqrt(gl.sum(k_rows * k_rows, axis=1) + 1e-6)[:, None]
+    normalized_q = gl.allocate_shared_memory(
+        gl.float32, [TOKEN_WIDTH, D], shared_layout
+    )
+    normalized_k = gl.allocate_shared_memory(
+        gl.float32, [TOKEN_WIDTH, D], shared_layout
+    )
+    normalized_q.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared).store(q_rows)
+    normalized_k.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared).store(k_rows)
+    rows_owned = (token_rows[:, None] < token_count) & owner_split
+    cdna5.buffer_store(
+        k_rows,
+        retained_key
+        + slot * kg_slot_stride
+        + record_head * kg_head_stride
+        + start * kg_pos_stride,
+        token_rows[:, None] * kg_pos_stride + row_channels[None, :] * k_channel_stride,
+        mask=rows_owned,
+    )
+    if raw_g is not None:
+        cdna5.buffer_store(
+            vector_rows.slice(3 * D, D, dim=1).load(rows_layout),
+            retained_decay
+            + slot * d_page_stride
+            + record_head * d_head_stride
+            + start * d_pos_stride,
+            token_rows[:, None] * d_pos_stride
+            + row_channels[None, :] * d_channel_stride,
+            mask=rows_owned,
+        )
+
     q_values = ()
     k_values = ()
     decay_values = ()
     beta_values = ()
     key_queries = ()
-    value_panels_by_token = ()
     for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
-        vectors = shared_vectors.index(token_offset)
-        q_value = vectors.slice(0, D, dim=0).load(key_layout)
-        k_value = vectors.slice(D, D, dim=0).load(key_layout)
-        q_value *= gl.rsqrt(gl.sum(q_value * q_value, axis=0) + 1e-6) * (D**-0.5)
-        k_value *= gl.rsqrt(gl.sum(k_value * k_value, axis=0) + 1e-6)
+        q_value = normalized_q.index(token_offset).load(key_layout)
+        k_value = normalized_k.index(token_offset).load(key_layout)
         if raw_g is None:
             decay = projected_decay.index(token_offset).load(key_layout)
         else:
-            decay = vectors.slice(3 * D, D, dim=0).load(key_layout)
-        owner = (value_split_idx == 0) & (token_offset < token_count)
-        gl.store(
-            retained_key
-            + slot * kg_slot_stride
-            + head_idx.to(gl.int64) * kg_head_stride
-            + (start + token_offset) * kg_pos_stride
-            + key_offsets.to(gl.int64) * k_channel_stride,
-            k_value,
-            mask=owner,
-        )
-        gl.store(
-            retained_decay
-            + slot * d_page_stride
-            + head_idx.to(gl.int64) * d_head_stride
-            + (start + token_offset) * d_pos_stride
-            + key_offsets.to(gl.int64) * d_channel_stride,
-            decay,
-            mask=owner,
-        )
+            decay = (
+                shared_vectors.index(token_offset)
+                .slice(3 * D, D, dim=0)
+                .load(key_layout)
+            )
         beta_value = beta_inputs[token_offset].to(gl.float32)
         beta_value = 1.0 / (1.0 + gl.exp(-beta_value))
-        value_panels = _kda_value_panels(vectors, D, PANEL, value_layout)
         q_values = q_values + (q_value,)
         k_values = k_values + (k_value,)
         decay_values = decay_values + (decay,)
         beta_values = beta_values + (beta_value,)
         key_queries = key_queries + (gl.sum(k_value * q_value, axis=0),)
-        value_panels_by_token = value_panels_by_token + (value_panels,)
 
     # Assign each panel to one value split. With one split, the same program
     # owns every panel and the pipeline window carries loads between iterations.
@@ -598,35 +702,56 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
                 ) * D + key_offsets[None, :]
                 running = gl.load(state_pool + read_base + panel_offsets).to(gl.float32)
 
-            running = kda_retained_panel(
-                running,
-                correction,
-                retained_key,
-                retained_decay,
-                slot,
-                head_idx,
-                start,
-                u_slot_stride,
-                u_head_stride,
-                u_pos_stride,
-                u_channel_stride,
-                kg_slot_stride,
-                kg_head_stride,
-                kg_pos_stride,
-                k_channel_stride,
-                d_page_stride,
-                d_head_stride,
-                d_pos_stride,
-                d_channel_stride,
-                panel_idx * PANEL + panel_value_offsets,
-                key_offsets,
-            )
+            value_panels = ()
+            for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+                value_panels += (
+                    shared_vectors.index(token_offset)
+                    .slice(2 * D + panel_idx * PANEL, PANEL, dim=0)
+                    .load(value_layout),
+                )
+            if STAGED_RECORDS > 0:
+                running = _kda_staged_replay(
+                    running,
+                    retained_u,
+                    retained_k,
+                    retained_d,
+                    gl.minimum(start, STAGED_RECORDS).to(gl.int32),
+                    panel_idx * PANEL,
+                    PANEL,
+                    value_layout,
+                    key_layout,
+                )
+            if STAGED_RECORDS < CAPACITY:
+                running = kda_retained_panel(
+                    running,
+                    correction,
+                    retained_key,
+                    retained_decay,
+                    slot,
+                    head_idx,
+                    start,
+                    u_slot_stride,
+                    u_head_stride,
+                    u_pos_stride,
+                    u_channel_stride,
+                    kg_slot_stride,
+                    kg_head_stride,
+                    kg_pos_stride,
+                    k_channel_stride,
+                    d_page_stride,
+                    d_head_stride,
+                    d_pos_stride,
+                    d_channel_stride,
+                    panel_idx * PANEL + panel_value_offsets,
+                    key_offsets,
+                    STAGED_RECORDS,
+                )
 
             for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
                 q_value = q_values[token_offset]
                 k_value = k_values[token_offset]
                 decay = decay_values[token_offset]
-                value_panel = value_panels_by_token[token_offset][panel_idx]
+                value_panel = value_panels[token_offset]
                 beta_value = beta_values[token_offset]
 
                 running *= decay[None, :]
@@ -647,14 +772,13 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
                     panel_value_offsets,
                     mask=store_live,
                 )
-                gl.store(
+                cdna5.buffer_store(
+                    delta,
                     correction
                     + slot * u_slot_stride
-                    + head_idx.to(gl.int64) * u_head_stride
-                    + (start + token_offset) * u_pos_stride
-                    + (panel_idx * PANEL + panel_value_offsets).to(gl.int64)
-                    * u_channel_stride,
-                    delta,
+                    + record_head * u_head_stride
+                    + (start + token_offset) * u_pos_stride,
+                    (panel_idx * PANEL + panel_value_offsets) * u_channel_stride,
                     mask=store_live,
                 )
 
@@ -773,6 +897,7 @@ def _launch_kda_verify_gfx1250(
         F_A_ROW_STRIDE=0 if f_a_out is None else f_a_out.stride(0),
         BETA_ROW_STRIDE=beta_logits.stride(0),
         CAPACITY=correction.shape[2],
+        STAGED_RECORDS=_KDA_STAGED_RECORDS,
         STAMP_CAPACITY=(
             correction.shape[2] if record_stamps is None else record_stamps.shape[1]
         ),
