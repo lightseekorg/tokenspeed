@@ -135,6 +135,23 @@ std::int32_t PrefillChunkTokens(const CacheCoordinator& coordinator, std::int32_
     return ChunkKeepingFinalWindow(plain, unscheduled, window);
 }
 
+std::int32_t PageAlignedChunkTokens(const CacheCoordinator& coordinator, std::int32_t first_pos, std::int32_t tokens,
+                                    std::int32_t unscheduled, std::int32_t junction_tokens) {
+    _assert(first_pos >= 0 && 0 <= tokens && tokens <= unscheduled, "a chunk lies inside the unscheduled prompt");
+    const std::int64_t end = std::int64_t{first_pos} + tokens;
+    if (tokens == 0 || tokens == unscheduled || end == junction_tokens) {
+        return tokens;
+    }
+    const std::int32_t page = coordinator.PrefixGranularity();
+    const std::int64_t page_end = end / page * page;
+    if (page_end <= first_pos) {
+        return tokens;
+    }
+    // Shortening only lengthens the remainder, so a chunk PrefillChunkTokens
+    // shaped still leaves no final chunk shorter than the replay window.
+    return static_cast<std::int32_t>(page_end - first_pos);
+}
+
 std::int32_t YieldingChunkBudget(const CacheCoordinator& coordinator, std::int32_t first_pos, bool resumes_hit,
                                  std::int32_t unscheduled, std::int32_t token_budget, std::int32_t yield_tokens) {
     if (yield_tokens <= 0) {

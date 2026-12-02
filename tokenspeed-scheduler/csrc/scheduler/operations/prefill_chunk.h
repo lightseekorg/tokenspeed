@@ -115,6 +115,15 @@ std::int32_t ChunkKeepingFinalWindow(std::int32_t prefill_tokens, std::int32_t u
 std::int32_t PrefillChunkTokens(const CacheCoordinator& coordinator, std::int32_t first_pos, bool resumes_hit,
                                 std::int32_t unscheduled, std::int32_t token_budget, std::int32_t junction_tokens);
 
+// A local prefill chunk of `tokens` starting at first_pos, cut down to end
+// on a prefix page boundary (SchedulerConfig::state_checkpoint_chunk_interval:
+// the next chunk's admission may publish its live State there). A chunk that
+// completes its prompt, one that ends at its junction and one without a page
+// boundary past its start keep their end. Shortening a chunk only lengthens
+// the remainder, so the final-window rule (ChunkKeepingFinalWindow) holds.
+std::int32_t PageAlignedChunkTokens(const CacheCoordinator& coordinator, std::int32_t first_pos, std::int32_t tokens,
+                                    std::int32_t unscheduled, std::int32_t junction_tokens);
+
 // The round budget a local prefill chunk starting at first_pos takes when it
 // gives way to whole prompts (SchedulerConfig::prefill_chunk_yield_tokens):
 // `yield_tokens` is what those prompts take, replay included. A chunk that

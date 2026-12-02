@@ -792,6 +792,91 @@ TEST_F(LoneRequestCompactionSuite, MovesPublishedPagesByCopyAndKeepsTheirKeys) {
               (std::vector<std::int32_t>{14, 20, 26, 32, 38, 13, 49, 50, 51, 52, 53, 54, 55, 56, 7}));
 }
 
+// The fragmented layout above with a State group, and a periodic chunk-end
+// State checkpoint due at the end of a 64-token first chunk
+// (SchedulerConfig::state_checkpoint_chunk_interval).
+class LoneChunkCheckpointSuite : public LoneRequestCompactionSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig cfg = LoneRequestCompactionSuite::MakeConfig();
+        cfg.cache_groups.push_back(CacheGroupConfig{
+            .group_id = "state", .block_granularity = 0, .total_pages = kParents + 1, .attn_kind = AttnKind::kState});
+        cfg.state_checkpoint_chunk_interval = 64;
+        return cfg;
+    }
+};
+
+// With the cached history pages held, a 90-token prompt's second chunk does
+// not fit, and the first chunk's pages are published first, without the State
+// due at 64, while the step waits (LoneRequestRecovery::
+// publishCompletedPagesFirst). Once the held pages go, the step runs and still
+// publishes that checkpoint, so a fork sharing 70 tokens resumes at 64 rather
+// than replaying from the start.
+TEST_F(LoneChunkCheckpointSuite, PublishesTheDueCheckpointWhenTheStepRunsAfterItsPagesWentFirst) {
+    std::vector<RequestSpec> prompts;
+    for (std::int32_t k = 0; k < 8; ++k) {
+        prompts.push_back(RequestSpec{
+            .request_id = "a" + std::to_string(k), .tokens = MakeTokens(kP, 100 + 50 * k), .max_new_tokens = 1});
+    }
+    Submit(prompts);
+    for (int plan = 0; plan < 4 && scheduler_->RequestTokenSize("a7") != -1; ++plan) {
+        Land(PlanOnce());
+    }
+    ASSERT_EQ(scheduler_->RequestTokenSize("a7"), -1);
+    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
+    const BlockPool& pool = SchedulerTestAccess::Pool(*scheduler_);
+    std::vector<CacheBlockRef> held;
+    for (std::int32_t k = 0; k < 8; ++k) {
+        for (const CacheKey& key :
+             scheduler_->ExpandPrefixKeys(scheduler_->PrefixHashesForTokens(MakeTokens(kP + 1, 100 + 50 * k)))) {
+            // As above: the history pages, and every sliding page but a0's.
+            if (key.group_id == 0 || (key.group_id == 1 && k > 0)) {
+                held.push_back(coordinator.GroupPrefixIndex(static_cast<std::int32_t>(key.group_id)).Find(pool, key));
+            }
+        }
+    }
+    ASSERT_EQ(held.size(), 15u);
+
+    const std::vector<std::int32_t> prompt = MakeTokens(90, 3000);
+    Submit(RequestSpec{.request_id = "R", .tokens = prompt, .max_new_tokens = 1});
+    const ExecutionPlan first = PlanOnce();
+    const ForwardBatch* batch = FindForwardBatch(first);
+    ASSERT_NE(batch, nullptr);
+    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"R"});
+    EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>{64});
+    Land(first);
+
+    const std::vector<CacheKey> keys = scheduler_->ExpandPrefixKeys(scheduler_->PrefixHashesForTokens(prompt));
+    const ExecutionPlan waits = PlanOnce();
+    ASSERT_NE(FindForwardBatch(waits), nullptr);
+    EXPECT_TRUE(FindForwardBatch(waits)->request_ids.empty()) << "the second chunk does not fit";
+    EXPECT_TRUE(waits.aborts.empty());
+    for (std::size_t i = 0; i < 11; ++i) {
+        EXPECT_EQ(CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, keys[i]).has_value(), i < 8) << i;
+    }
+
+    held.erase(held.begin() + 1, held.end());  // a0's history page stays held
+    const ExecutionPlan second = PlanOnce();
+    batch = FindForwardBatch(second);
+    ASSERT_NE(batch, nullptr);
+    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"R"});
+    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{64});
+    Land(second);
+    PlanOnce();
+    ASSERT_EQ(scheduler_->RequestTokenSize("R"), -1);
+
+    std::vector<std::int32_t> fork(prompt.begin(), prompt.begin() + 70);
+    for (std::int32_t i = 0; i < 6; ++i) {
+        fork.push_back(9000 + i);
+    }
+    Submit(RequestSpec{.request_id = "F", .tokens = fork, .max_new_tokens = 1});
+    const ExecutionPlan hit = PlanOnce();
+    batch = FindForwardBatch(hit);
+    ASSERT_NE(batch, nullptr);
+    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"F"});
+    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{64}) << "the State checkpoint at 64";
+}
+
 // With a shared L2 pool a publication beyond the write limits waits in the
 // store queue and pins nothing, and the pool's client reads a write's Device
 // blocks over RDMA, outside the device's streams: a compaction moving such a

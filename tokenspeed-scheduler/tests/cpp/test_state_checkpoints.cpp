@@ -35,6 +35,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <variant>
@@ -793,6 +794,149 @@ TEST_F(StateCheckpointInForwardSuite, ALongPromptWritesItsCheckpointInsideTheFor
                 << "every block is cache-only or free";
         }
     }
+}
+
+// Periodic chunk-end State checkpoints
+// (SchedulerConfig::state_checkpoint_chunk_interval).
+class ChunkStateCheckpointSuite : public StateCheckpointInForwardSuite {
+protected:
+    std::int32_t interval_{2 * kP};
+
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig cfg = StateCheckpointInForwardSuite::MakeConfig();
+        cfg.state_checkpoint_chunk_interval = interval_;
+        return cfg;
+    }
+
+    // A prompt that shares `shared` tokens of `tokens`, then diverges.
+    static std::vector<std::int32_t> Fork(const std::vector<std::int32_t>& tokens, std::int32_t shared) {
+        std::vector<std::int32_t> fork(tokens.begin(), tokens.begin() + shared);
+        for (std::int32_t i = 0; i < 6; ++i) {
+            fork.push_back(800 + i);
+        }
+        return fork;
+    }
+};
+
+// Under the 8-token budget a 26-token prompt runs chunks 8, 8, 8 and 2; its
+// only State checkpoints are the pre-tail one at 24 and none below it, so a
+// prompt that shares 18 or 10 of its tokens starts over at 0 (with a
+// junction at its KV reach). With an 8-token interval the chunk ends at 8
+// and 16 publish their live slots too, and those forks resume at 16 and 8.
+TEST_F(ChunkStateCheckpointSuite, AForkOfALongPromptResumesAtTheLastChunkEndBeforeItDiverges) {
+    for (const std::int32_t interval : {0, 2 * kP}) {
+        SCOPED_TRACE(interval);
+        interval_ = interval;
+        Reset(/*host_cache=*/false, /*decode_width=*/1);
+        const std::vector<std::int32_t> tokens = MakeTokens(26);
+        Submit(RequestWithTokens("seed", tokens));
+        const std::vector<Chunk> chunks = RunPrefill("seed", 26);
+        ASSERT_EQ(chunks.size(), 4u) << "no extra chunk";
+        SendFinish("seed");
+        AckWriteBacks(PlanOnce());
+
+        const Resume late = Probe("late", Fork(tokens, 18));
+        const Resume early = Probe("early", Fork(tokens, 10));
+        if (interval == 0) {
+            EXPECT_EQ(late.prefix_tokens, 0);
+            EXPECT_EQ(early.prefix_tokens, 0);
+            continue;
+        }
+        EXPECT_EQ(late.prefix_tokens, 16);
+        EXPECT_EQ(late.state_row.at(0), chunks[1].state_rows[0][1]) << "the live slot of the chunk ending at 16";
+        EXPECT_EQ(early.prefix_tokens, 8);
+        EXPECT_EQ(early.state_row.at(0), chunks[0].state_rows[0][1]) << "the live slot of the chunk ending at 8";
+        const Resume resent = Probe("resent", tokens);
+        EXPECT_EQ(resent.prefix_tokens, 24) << "the pre-tail checkpoint is unchanged";
+        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks())
+            << "every block is cache-only or free";
+    }
+}
+
+// A request resuming at the 6-token seed's prompt-end tail starts inside a
+// page. Its chunks are cut down to pages (12, 20, 28) rather than ending
+// where the budget does (14, 22, 30), and only chunk ends at least the
+// interval past the resume point publish their state: 20 and 28, not 12.
+TEST_F(ChunkStateCheckpointSuite, ChunksFromATailEndOnPagesAndPublishOnlyPastTheInterval) {
+    Reset(/*host_cache=*/false, /*decode_width=*/1);
+    std::vector<std::int32_t> tokens = MakeTokens(6);
+    Submit(RequestWithTokens("seed", tokens));
+    RunPrefill("seed", 6);
+    SendFinish("seed");
+    AckWriteBacks(PlanOnce());
+
+    for (std::int32_t i = 6; i < 34; ++i) {
+        tokens.push_back(300 + i);
+    }
+    Submit(RequestWithTokens("long", tokens));
+    const std::vector<Chunk> chunks = RunPrefill("long", 34);
+    ASSERT_GE(chunks.size(), 4u);
+    EXPECT_EQ(chunks[0].prefix_tokens, 6) << "resumes at the seed's prompt end";
+    for (std::size_t i = 0; i + 1 < chunks.size(); ++i) {
+        EXPECT_EQ((chunks[i].prefix_tokens + chunks[i].tokens) % kP, 0) << "chunk " << i << " ends on a page";
+    }
+    SendFinish("long");
+    AckWriteBacks(PlanOnce());
+
+    EXPECT_EQ(Probe("at14", Fork(tokens, 14)).prefix_tokens, 6) << "nothing published at 12";
+    EXPECT_EQ(Probe("at22", Fork(tokens, 22)).prefix_tokens, 20);
+}
+
+TEST_F(ChunkStateCheckpointSuite, RejectsConfigurationsItCannotServe) {
+    SchedulerConfig negative = MakeConfig();
+    negative.state_checkpoint_chunk_interval = -1;
+    EXPECT_THROW(negative.Validate(), std::invalid_argument);
+    SchedulerConfig no_prefix_cache = MakeConfig();
+    no_prefix_cache.disable_prefix_cache = true;
+    no_prefix_cache.state_checkpoint_in_forward = false;
+    EXPECT_THROW(no_prefix_cache.Validate(), std::invalid_argument);
+    SchedulerConfig full_only = MakeConfig();
+    std::erase_if(full_only.cache_groups,
+                  [](const CacheGroupConfig& group) { return group.attn_kind == AttnKind::kState; });
+    full_only.state_checkpoint_in_forward = false;
+    EXPECT_THROW(full_only.Validate(), std::invalid_argument);
+    // Aligned State groups shape chunks themselves: the same config is valid
+    // without the interval and refused with it.
+    SchedulerConfig aligned = WithHostPackingFromDevice(MakeConfig());
+    for (CacheGroupConfig& group : aligned.cache_groups) {
+        if (group.attn_kind == AttnKind::kState) {
+            group.checkpoint_granularity = 2 * kP;
+        }
+    }
+    aligned.state_checkpoint_chunk_interval = 0;
+    EXPECT_NO_THROW(aligned.Validate());
+    aligned.state_checkpoint_chunk_interval = interval_;
+    EXPECT_THROW(aligned.Validate(), std::invalid_argument);
+}
+
+// A decode server's prompts land from its prefill peer, so it accepts the
+// interval it ignores, as it does state_checkpoint_in_forward, where a
+// prefill server refuses it: a flag template shared with the peer must not
+// stop it from starting. A negative interval is still refused.
+TEST_F(ChunkStateCheckpointSuite, ADecodeServerAcceptsTheIntervalItIgnores) {
+    const auto decode_config = [&] {
+        SchedulerConfig cfg = WithHostPackingFromDevice(MakeConfig());
+        cfg.role = Role::kD;
+        for (CacheGroupConfig& group : cfg.cache_groups) {
+            group.transfer_policy = group.attn_kind == AttnKind::kState ? CacheTransferPolicy::LatestSnapshot
+                                                                        : CacheTransferPolicy::FullSuffix;
+        }
+        return cfg;
+    };
+    SchedulerConfig no_prefix_cache = decode_config();
+    no_prefix_cache.disable_prefix_cache = true;
+    EXPECT_NO_THROW(no_prefix_cache.Validate());
+    SchedulerConfig aligned = decode_config();
+    aligned.state_checkpoint_in_forward = false;
+    for (CacheGroupConfig& group : aligned.cache_groups) {
+        if (group.attn_kind == AttnKind::kState) {
+            group.checkpoint_granularity = 2 * kP;
+        }
+    }
+    EXPECT_NO_THROW(aligned.Validate());
+    SchedulerConfig negative = decode_config();
+    negative.state_checkpoint_chunk_interval = -1;
+    EXPECT_THROW(negative.Validate(), std::invalid_argument);
 }
 
 class RetainedCheckpointRetrySuite : public StateCheckpointInForwardSuite {

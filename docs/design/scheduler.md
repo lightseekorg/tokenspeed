@@ -818,6 +818,29 @@ a demotion marks an entry demoted
 (`DemoteSessions`) and superseded inputs sit at epoch 0 too, but keep their own
 rules with the flag on or off.
 
+**Periodic chunk-end checkpoints (opt-in).** A long prompt prefilled from
+scratch otherwise leaves State checkpoints only at its pre-tail boundary and
+its prompt end, so a later prompt that diverges inside it -- an agent fork that
+shares a long context, a next turn that rewrites the end of the previous
+prompt more than a page back -- finds the KV cached but no state below the
+divergence and starts over, cutting a junction at its KV reach. With
+`state_checkpoint_chunk_interval` (`--state-checkpoint-chunk-interval N`) a
+chunk end on a page boundary at least `N` tokens past the request's previous
+State checkpoint (its resume point, or the last chunk end whose admission
+published it, `CacheProgress::chunk_state_checkpoint_tokens`) is a publication
+point like a junction (`PublicationPoint::kStateCheckpoint`): the next chunk's
+admission publishes the live slot there under the page's chain hash, with the
+sliding windows behind it, instead of releasing it. A chunk that does not
+complete its prompt is cut down to a page boundary so that it can be one
+(`PageAlignedChunkTokens`; a junction cut keeps its end). Nothing extra is
+computed or copied; each published state holds one block per State group until
+eviction takes it like any cached entry, and none of them is a demoted
+in-forward checkpoint. A step that does not fit and publishes only its completed
+pages (`LoneRequestRecovery::publishCompletedPagesFirst`) leaves the checkpoint
+due, so the retry at the same chunk end publishes it. Refused with
+`checkpoint_granularity > 1`, which shapes chunks itself; a decode server, which
+computes no prompt, ignores it.
+
 **Aligned state checkpoints.** A State group can declare
 `checkpoint_granularity`, a multiple of the prefix-hash grain. Its published
 and matched states must end on that boundary. Intermediate prefill forwards
