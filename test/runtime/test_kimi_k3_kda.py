@@ -385,7 +385,7 @@ def test_execution_slots_bind_once_and_survive_a_pool_rebind() -> None:
         config,
         spec,
         enable_prefill_graph=False,
-        kda_backend="auto" if current_platform().is_amd else "fla",
+        kda_backend="auto" if current_platform().is_amd else "triton",
     )
     backend.set_kv_pool(_make_kimi_pool("cpu"))
     with pytest.raises(ValueError, match="INT64"):
