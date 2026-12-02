@@ -1639,6 +1639,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             for (expected, actual, outcome) in request.peer_usage {
                 metrics.peer.usage(expected, actual, outcome);
             }
+            for (kind, value, multimodal) in request.classified_samples {
+                metrics.observe_classified_request(kind, value, multimodal);
+            }
             for seconds in request.ttft_seconds {
                 metrics.observe_time_to_first_token(seconds);
             }

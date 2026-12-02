@@ -67,6 +67,7 @@ from tokenspeed.runtime.sampling.dp_sampling_config import (
     DpSamplingRuntimeConfig,
     slice_dp_vocab_mask,
 )
+from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 from tokenspeed.runtime.sampling.tree_verify import (
     accepted_path_rows,
 )
@@ -222,6 +223,8 @@ class FlashInferSamplingBackend(SamplingBackend):
         self._uses_legacy_coins = not self._dspark_sampling and (
             config.sampling_stream != "per-request" or config.draft_tree
         )
+        if self._uses_legacy_coins:
+            self._prefill_state = PrefillSamplingState(count_weights=None)
         self._init_dp_sampling(config)
         self._init_shared_buffers(config)
         self._init_pool_scalars(config)
@@ -599,6 +602,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         cpu_coins = torch.empty((bs, n), dtype=torch.float32, pin_memory=True)
         cpu_final = torch.empty((bs,), dtype=torch.float32, pin_memory=True)
 
+        assert self._prefill_state is not None
         for i, pool_idx in enumerate(request_pool_indices):
             gen = self._cpu_generator_per_slot[pool_idx]
             if gen is None:
@@ -606,6 +610,7 @@ class FlashInferSamplingBackend(SamplingBackend):
                     f"sampling slot {pool_idx} was not initialized before "
                     "coin-buffer refill"
                 )
+            gen = self._prefill_state.generator_for_row(i, gen)
             cpu_coins[i, :n].uniform_(lo, 1.0, generator=gen)
             cpu_final[i].uniform_(lo, 1.0, generator=gen)
 

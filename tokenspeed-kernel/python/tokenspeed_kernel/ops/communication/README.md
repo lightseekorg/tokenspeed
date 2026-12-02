@@ -242,8 +242,8 @@ concurrent compute and collectives, on GB300).
 
 `multimem.py` keeps one symmetric BF16 buffer per row width and group.
 `multimem_stage` copies a tensor into it; a producer that can write in place
-(the Kimi-K3 o-projection GEMM) takes `multimem_view` instead and skips the
-copy. `multimem_all_reduce_staged` then sums the rows in one Triton kernel:
+(the Kimi-K3 o-projection and shared-expert GEMMs) takes `multimem_view`
+instead. `multimem_all_reduce_staged` then sums the rows in one Triton kernel:
 each rank sums a contiguous share of the 16-byte vectors with
 `multimem.ld_reduce` and stores the sum to every copy with `multimem.st`,
 between two CTA barriers on the handle's signal pads. Up to 32 CTAs run it;
