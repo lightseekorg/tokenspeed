@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Immutable peer weights with composite views and two asynchronous copy slots.
+"""Peer-resident expert weights with composite views and two asynchronous copy slots.
 
 The composite mapping follows TensorRT-LLM DWDP. Peer mappings are grouped by
 owner so the number of access regions does not grow as layers × peers.
@@ -57,6 +57,7 @@ class _Field:
     handle: int | None
     address: int | None
     replica: torch.Tensor | None
+    view_address: int | None = None
 
 
 @dataclass
@@ -181,14 +182,22 @@ class CudaPeerWeightStore:
         self._copy_engine = CopyEngineWorker(device, self._stream, BATCH_COPIES)
         self._layers: dict[int, _Layer] = {}
         self._views: dict[int, dict[str, torch.Tensor]] = {}
+        self._owned_views: dict[int, dict[str, torch.Tensor]] = {}
+        self._peer_arenas: dict[int, tuple[int, int]] = {}
+        self._peer_addresses: dict[tuple[int, int, str], int] = {}
+        self._slot_pages: list[int] = [0, 0]
+        self._staging_pools: list[list[int]] = [[], []]
+        self._cpu_backup: dict[tuple[int, str], torch.Tensor] = {}
         self._mappings: list[tuple[int, int]] = []
         self._reservations: list[tuple[int, int]] = []
         self._handles: list[int] = []
         self._physical_bytes = 0
+        self._replicated_bytes = 0
         self._staging_bytes = 0
         self._reader: int | None = None
         self._reader_stream: int | None = None
         self._finalized = False
+        self._released = False
         self._closed = False
         self._view_owner = object()
 
@@ -283,6 +292,7 @@ class CudaPeerWeightStore:
             owned.copy_(value)
             self._published.record(torch.cuda.current_stream(self.device))
             result[shard.name] = owned
+            self._owned_views.setdefault(layer, {})[shard.name] = owned
             fields.append(
                 _Field(
                     shard.name,
@@ -348,8 +358,11 @@ class CudaPeerWeightStore:
                         cleanup.callback(os.close, fd)
                     yield dict(zip(keys, fds, strict=True))
 
-    def _peer_sources(
-        self, handles: Iterable[dict[tuple[int, str], bytes | int]]
+    def _map_peer_sources(
+        self,
+        handles: Iterable[dict[tuple[int, str], bytes | int]],
+        *,
+        reserve_arenas: bool,
     ) -> dict[tuple[int, int, str], int]:
         addresses = {}
         for peer, peer_handles in enumerate(handles):
@@ -366,7 +379,13 @@ class CudaPeerWeightStore:
             size = sum(geometry.source_bytes for _, _, geometry in streamed)
             if not size:
                 continue
-            arena = self._reserve(size)
+            if reserve_arenas:
+                arena = self._reserve(size)
+                self._peer_arenas[peer] = (arena, size)
+            else:
+                arena, reserved_size = self._peer_arenas[peer]
+                if reserved_size != size:
+                    raise RuntimeError("Peer arena size changed across resume")
             offset = 0
             for index, field, geometry in streamed:
                 shared = peer_handles[index, field.name]
@@ -379,38 +398,33 @@ class CudaPeerWeightStore:
             vmm.set_access(arena, size, self.device.index)
         return addresses
 
-    def _copies(
-        self,
-        layer: _Layer,
-        field: _Field,
-        intervals: tuple[tuple[int, int], ...],
-        destination: int,
-        peer_addresses: dict[tuple[int, int, str], int],
-    ) -> list[tuple[int, int, int, int]]:
-        """(peer, destination, source, bytes) copies of ``intervals`` from every peer."""
-        copies = []
-        for step in range(1, self.partition.size):
-            peer = (self.partition.rank + step) % self.partition.size
-            geometry = self._layout(field.expert_bytes, peer)
-            source = peer_addresses[peer, layer.index, field.name]
-            for begin, end in intervals:
-                begin = max(begin, geometry.local_begin)
-                end = min(end, geometry.local_end)
-                if begin < end:
-                    copies.append(
-                        (
-                            peer,
-                            destination + begin,
-                            source + begin - geometry.page_begin,
-                            end - begin,
-                        )
-                    )
-        return copies
+    def _barrier(self) -> None:
+        # ProcessGroupGloo inherits bound_device_id when the default NCCL group
+        # was initialized with device_id=..., making dist.barrier() allocate a
+        # 1-byte CUDA tensor that pins an ordinary caching-allocator segment
+        # across sleep. Synchronize with a pure-CPU Gloo all-reduce instead.
+        dist.all_reduce(
+            torch.zeros(1, dtype=torch.int8, device="cpu"), group=self.group
+        )
 
-    def finalize(self) -> None:
-        if self._closed or self._finalized or not self._layers:
-            raise RuntimeError("A nonempty unpublished store is required for finalize")
-        self._published.synchronize()
+    def _copy_edge_intervals(self, stream: torch.cuda.Stream) -> None:
+        for layer in self._layers.values():
+            for field in layer.fields:
+                if field.layout is None:
+                    continue
+                # Only boundary bytes share the owner's physical pages.
+                for _, dst, src, size in self._copies(
+                    layer,
+                    field,
+                    field.layout.edge_intervals(),
+                    field.address - field.layout.page_begin,
+                    self._peer_addresses,
+                ):
+                    vmm.copy(dst, src, size, stream)
+
+    def _exchange_and_import_peers(
+        self, *, include_replicas: bool
+    ) -> list[dict] | None:
         keys = [
             (layer.index, f.name)
             for layer in self._layers.values()
@@ -446,12 +460,16 @@ class CudaPeerWeightStore:
                 "descriptor": self._descriptors(),
                 "handles": exported if self.handle_type == "fabric" else None,
                 "address": address,
-                "replicas": {
-                    (layer.index, f.name): f.replica
-                    for layer in self._layers.values()
-                    for f in layer.fields
-                    if f.replica is not None
-                },
+                "replicas": (
+                    {
+                        (layer.index, f.name): f.replica
+                        for layer in self._layers.values()
+                        for f in layer.fields
+                        if f.replica is not None
+                    }
+                    if include_replicas
+                    else None
+                ),
             }
             payloads = [None] * self.partition.size
             dist.all_gather_object(payloads, payload, group=self.group)
@@ -470,23 +488,49 @@ class CudaPeerWeightStore:
                     )
                 )
             # Imported CUDA handles hold their own allocation references.
-            peers = self._peer_sources(peer_handles)
+            self._peer_addresses = self._map_peer_sources(
+                peer_handles, reserve_arenas=include_replicas
+            )
+            return payloads if include_replicas else None
+
+    def _copies(
+        self,
+        layer: _Layer,
+        field: _Field,
+        intervals: tuple[tuple[int, int], ...],
+        destination: int,
+        peer_addresses: dict[tuple[int, int, str], int],
+    ) -> list[tuple[int, int, int, int]]:
+        """(peer, destination, source, bytes) copies of ``intervals`` from every peer."""
+        copies = []
+        for step in range(1, self.partition.size):
+            peer = (self.partition.rank + step) % self.partition.size
+            geometry = self._layout(field.expert_bytes, peer)
+            source = peer_addresses[peer, layer.index, field.name]
+            for begin, end in intervals:
+                begin = max(begin, geometry.local_begin)
+                end = min(end, geometry.local_end)
+                if begin < end:
+                    copies.append(
+                        (
+                            peer,
+                            destination + begin,
+                            source + begin - geometry.page_begin,
+                            end - begin,
+                        )
+                    )
+        return copies
+
+    def finalize(self) -> None:
+        if self._closed or self._finalized or not self._layers:
+            raise RuntimeError("A nonempty unpublished store is required for finalize")
+        self._published.synchronize()
+        payloads = self._exchange_and_import_peers(include_replicas=True)
+        assert payloads is not None
         stream = torch.cuda.current_stream(self.device)
-        for layer in self._layers.values():
-            for field in layer.fields:
-                if field.layout is None:
-                    continue
-                # Only immutable boundary bytes share the owner's physical pages.
-                for _, dst, src, size in self._copies(
-                    layer,
-                    field,
-                    field.layout.edge_intervals(),
-                    field.address - field.layout.page_begin,
-                    peers,
-                ):
-                    vmm.copy(dst, src, size, stream)
+        self._copy_edge_intervals(stream)
         stream.synchronize()
-        dist.barrier(group=self.group)
+        self._barrier()
         slot_pages = [0, 0]
         for layer in self._layers.values():
             slot_pages[layer.slot] = max(
@@ -495,7 +539,8 @@ class CudaPeerWeightStore:
                     f.layout.staging_pages for f in layer.fields if f.layout is not None
                 ),
             )
-        pools = [
+        self._slot_pages = slot_pages
+        self._staging_pools = [
             [self._allocate(self.pool_page_bytes, shared=False) for _ in range(n)]
             for n in slot_pages
         ]
@@ -511,11 +556,14 @@ class CudaPeerWeightStore:
                         [p["replicas"][layer.index, field.name] for p in payloads]
                     ).to(self.device)
                     views[field.name] = value
-                    self._physical_bytes += value.numel() * value.element_size()
+                    nbytes = value.numel() * value.element_size()
+                    self._physical_bytes += nbytes
+                    self._replicated_bytes += nbytes
                     field.replica = None
                     continue
                 geometry = field.layout
                 address = self._reserve(geometry.virtual_bytes)
+                field.view_address = address
                 for begin, length in (
                     (0, geometry.pre_bytes),
                     (geometry.pre_bytes + geometry.source_bytes, geometry.post_bytes),
@@ -524,7 +572,7 @@ class CudaPeerWeightStore:
                         self._map(
                             address + offset,
                             self.pool_page_bytes,
-                            pools[layer.slot][page_index],
+                            self._staging_pools[layer.slot][page_index],
                         )
                         page_index += 1
                 self._map(
@@ -537,7 +585,11 @@ class CudaPeerWeightStore:
                 )
                 plan.extend(
                     self._copies(
-                        layer, field, geometry.remote_intervals(), pointer, peers
+                        layer,
+                        field,
+                        geometry.remote_intervals(),
+                        pointer,
+                        self._peer_addresses,
                     )
                 )
             self._views[layer.index] = views
@@ -554,13 +606,13 @@ class CudaPeerWeightStore:
         self._finalized = True
 
     def _require_ready(self) -> None:
-        if not self._finalized or self._closed:
+        if not self._finalized or self._released or self._closed:
             raise RuntimeError("Peer weights are not available")
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Peer-weight fetches must be outside CUDA graph capture")
 
     def weights(self, layer: int) -> dict[str, torch.Tensor]:
-        if not self._finalized or self._closed:
+        if not self._finalized or self._released or self._closed:
             raise RuntimeError("Peer weights are not available")
         return self._views[layer]
 
@@ -621,10 +673,18 @@ class CudaPeerWeightStore:
 
     @property
     def released(self) -> bool:
-        return False
+        return self._released
 
     def owned_weights(self, layer: int) -> dict[str, torch.Tensor]:
-        raise NotImplementedError("CUDA peer weight stores are immutable")
+        if not self._finalized or self._released or self._closed:
+            raise RuntimeError("Peer weights are not available")
+        result = dict(self._owned_views[layer])
+        first = self.partition.first
+        end = first + self.partition.count
+        for field in self._layers[layer].fields:
+            if field.layout is None:
+                result[field.name] = self._views[layer][field.name][first:end]
+        return result
 
     def vmm_managed_tensors(self) -> tuple[torch.Tensor, ...]:
         return tuple(
@@ -635,18 +695,171 @@ class CudaPeerWeightStore:
         )
 
     def prepare_weight_update(self) -> None:
-        raise NotImplementedError("CUDA peer weight stores are immutable")
+        if not self._finalized or self._released or self._closed:
+            raise RuntimeError("Peer weights are not available")
+        if self._reader is not None:
+            raise RuntimeError(
+                "Release the final weight reader before updating weights"
+            )
+        self._copy_engine.drain()
+        torch.cuda.synchronize(self.device)
+        self._barrier()
+        for slot in self._slots:
+            slot.layer = None
 
     def refresh_weights(self) -> None:
-        raise NotImplementedError("CUDA peer weight stores are immutable")
+        if not self._finalized or self._released or self._closed:
+            raise RuntimeError("Peer weights are not available")
+        if self._reader is not None:
+            raise RuntimeError(
+                "Release the final weight reader before refreshing weights"
+            )
+        torch.cuda.synchronize(self.device)
+        self._barrier()
+        stream = torch.cuda.current_stream(self.device)
+        self._copy_edge_intervals(stream)
+        first = self.partition.first
+        end = first + self.partition.count
+        local_replicas = {
+            (layer.index, field.name): self._views[layer.index][field.name][first:end]
+            .detach()
+            .cpu()
+            for layer in self._layers.values()
+            for field in layer.fields
+            if field.layout is None
+        }
+        if local_replicas:
+            gathered: list[dict[tuple[int, str], torch.Tensor] | None] = [
+                None
+            ] * self.partition.size
+            dist.all_gather_object(gathered, local_replicas, group=self.group)
+            for key in local_replicas:
+                layer_idx, field_name = key
+                self._views[layer_idx][field_name].copy_(
+                    torch.cat([item[key] for item in gathered]).to(self.device)
+                )
+        stream.synchronize()
+        self._barrier()
+        for slot in self._slots:
+            slot.layer = None
 
     def release_storage(self, *, backup: bool) -> None:
-        del backup
-        raise NotImplementedError("CUDA peer weight stores do not support release")
+        if not self._finalized or self._closed:
+            raise RuntimeError("Peer weights must be finalized before release")
+        if self._reader is not None:
+            raise RuntimeError(
+                "Release the final weight reader before releasing storage"
+            )
+        if self._released:
+            return
+        self._copy_engine.drain()
+        torch.cuda.synchronize(self.device)
+        self._barrier()
+        if backup:
+            self._cpu_backup = {
+                (layer.index, field.name): vmm.tensor_view(
+                    field.address,
+                    (field.layout.source_bytes,),
+                    torch.uint8,
+                    self.device,
+                    self._view_owner,
+                ).cpu()
+                for layer in self._layers.values()
+                for field in layer.fields
+                if field.layout is not None
+            }
+        else:
+            self._cpu_backup.clear()
+        for address, size in reversed(self._mappings):
+            vmm.unmap(address, size)
+        self._mappings.clear()
+        for handle in reversed(self._handles):
+            vmm.release_handle(handle)
+        self._handles.clear()
+        self._staging_pools = [[], []]
+        self._peer_addresses.clear()
+        for layer in self._layers.values():
+            for field in layer.fields:
+                field.handle = None
+        self._physical_bytes = self._replicated_bytes
+        self._staging_bytes = 0
+        for slot in self._slots:
+            slot.layer = None
+        self._released = True
+        self._barrier()
 
     def resume_storage(self, *, backup: bool) -> None:
-        del backup
-        raise NotImplementedError("CUDA peer weight stores do not support resume")
+        if not self._finalized or self._closed:
+            raise RuntimeError("Peer weights must be finalized before resume")
+        if not self._released:
+            return
+        stream = torch.cuda.current_stream(self.device)
+        for layer in self._layers.values():
+            for field in layer.fields:
+                if field.layout is None:
+                    continue
+                handle = self._allocate(field.layout.source_bytes, shared=True)
+                field.handle = handle
+                self._map(field.address, field.layout.source_bytes, handle)
+                vmm.set_access(
+                    field.address, field.layout.source_bytes, self.device.index
+                )
+                if backup:
+                    saved = self._cpu_backup.get((layer.index, field.name))
+                    if saved is None:
+                        raise RuntimeError(
+                            f"Missing CPU backup for peer layer {layer.index} {field.name}"
+                        )
+                    vmm.tensor_view(
+                        field.address,
+                        (field.layout.source_bytes,),
+                        torch.uint8,
+                        self.device,
+                        self._view_owner,
+                    ).copy_(saved)
+        if backup:
+            stream.synchronize()
+        self._cpu_backup.clear()
+        self._exchange_and_import_peers(include_replicas=False)
+        self._staging_pools = [
+            [self._allocate(self.pool_page_bytes, shared=False) for _ in range(n)]
+            for n in self._slot_pages
+        ]
+        self._staging_bytes = sum(self._slot_pages) * self.pool_page_bytes
+        for layer in self._layers.values():
+            page_index = 0
+            for field in layer.fields:
+                if field.layout is None:
+                    continue
+                geometry = field.layout
+                address = field.view_address
+                for begin, length in (
+                    (0, geometry.pre_bytes),
+                    (geometry.pre_bytes + geometry.source_bytes, geometry.post_bytes),
+                ):
+                    for offset in range(begin, begin + length, self.pool_page_bytes):
+                        self._map(
+                            address + offset,
+                            self.pool_page_bytes,
+                            self._staging_pools[layer.slot][page_index],
+                        )
+                        page_index += 1
+                self._map(
+                    address + geometry.pre_bytes, geometry.source_bytes, field.handle
+                )
+                vmm.set_access(address, geometry.virtual_bytes, self.device.index)
+        if backup:
+            self._copy_edge_intervals(stream)
+        self._flags.values.zero_()
+        stream.synchronize()
+        for slot in self._slots:
+            slot.fetched = 0
+            slot.released = 0
+            slot.job = 0
+            slot.layer = None
+            slot.last_reader_stream = None
+        self._released = False
+        self._barrier()
 
     def close(self) -> None:
         if self._closed:
@@ -660,12 +873,17 @@ class CudaPeerWeightStore:
         # Readers release on their own streams through device flags.
         torch.cuda.synchronize(self.device)
         if self._finalized:
-            dist.barrier(group=self.group)
+            self._barrier()
         self._views.clear()
+        self._owned_views.clear()
+        self._cpu_backup.clear()
         for address, size in reversed(self._mappings):
             vmm.unmap(address, size)
+        self._mappings.clear()
         for address, size in reversed(self._reservations):
             vmm.free_address(address, size)
+        self._reservations.clear()
         for handle in reversed(self._handles):
             vmm.release_handle(handle)
+        self._handles.clear()
         self._closed = True

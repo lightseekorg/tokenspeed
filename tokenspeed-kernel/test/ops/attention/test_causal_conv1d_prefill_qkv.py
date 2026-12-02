@@ -35,7 +35,7 @@ from tokenspeed_kernel.ops.conv import (
     causal_conv1d_qkv_l2norm_supported,
 )
 from tokenspeed_kernel.ops.conv import cute_dsl as conv_cute_dsl
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.selection import NoKernelFoundError, kernel_override
 from utils import assert_no_cute_compile
 
@@ -45,6 +45,12 @@ _cute = pytest.mark.skipif(
     or not current_platform().is_nvidia
     or current_platform().arch_version.major < 9,
     reason="the CuTe DSL convolution needs an NVIDIA GPU from Hopper on",
+)
+_gfx950 = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not current_platform().is_amd
+    or current_platform().arch_version != ArchVersion(9, 5),
+    reason="the row-load convolution is selected on gfx950",
 )
 
 HEAD = 128
@@ -203,6 +209,51 @@ def test_nvidia_selects_the_cute_qkv_conv(monkeypatch):
     assert launches == [True]
 
 
+@_gfx950
+def test_row_qkv_conv_matches_conv_then_split_at_extreme_values():
+    """Products below the normal range or near overflow, signed zeros, inf and
+    NaN inputs leave the packed convolution's bits, and the same states."""
+    x, weight, boundaries, metadata, slots, states, key_dim = _inputs(
+        [64, 13], 2, 4, row_pad=0
+    )
+    gen = torch.Generator(device="cuda").manual_seed(1)
+    pick = torch.rand(x.shape, device="cuda", generator=gen)
+    x[pick < 0.1] *= 1e-20
+    x[(pick >= 0.1) & (pick < 0.2)] *= 1e19
+    x[(pick >= 0.2) & (pick < 0.25)] = 0.0
+    x[(pick >= 0.25) & (pick < 0.3)] = -0.0
+    x[(pick >= 0.3) & (pick < 0.31)] = float("inf")
+    x[(pick >= 0.31) & (pick < 0.32)] = float("nan")
+    weight[::7] *= 1e-20
+    ref_states, qkv_states = states.clone(), states.clone()
+    kwargs = dict(
+        query_start_loc=boundaries,
+        cache_indices=slots,
+        has_initial_state=torch.tensor([True, False], device="cuda"),
+        activation="silu",
+        prefill_metadata=metadata,
+    )
+    packed = causal_conv1d_fn(x, weight, None, conv_states=ref_states, **kwargs)
+    expected = fused_qkv_split_gdn_prefill(
+        packed.transpose(0, 1), 2, 2, 4, HEAD, HEAD, HEAD
+    )
+    actual = causal_conv1d_qkv_fn(
+        x,
+        weight,
+        None,
+        conv_states=qkv_states,
+        key_dim=key_dim,
+        l2norm_head_dim=None,
+        **kwargs,
+    )
+    for rows, ref in zip(actual, expected, strict=True):
+        ref = ref.view(rows.shape)
+        nan = ref.isnan()
+        assert torch.equal(rows.isnan(), nan)
+        assert torch.equal(rows.view(torch.int16)[~nan], ref.view(torch.int16)[~nan])
+    assert torch.equal(qkv_states.view(torch.int16), ref_states.view(torch.int16))
+
+
 @pytest.mark.parametrize("l2norm_head_dim", _L2NORM)
 @pytest.mark.parametrize("first", [3, 8, 13])
 def test_qkv_conv_carries_the_window_across_prefill_chunks(first, l2norm_head_dim):
@@ -351,7 +402,9 @@ def test_qkv_conv_l2norm_probe_follows_a_kernel_override():
     """A kernel override decides which kernel runs, so with the portable kernel
     forced the probe turns the q/k L2 norm down on every device."""
     x, weight, _, metadata, _, states, _ = _inputs([16], 2, 4, row_pad=0)
-    with kernel_override("conv", "causal_conv1d_prefill_qkv", "triton"):
+    with kernel_override(
+        "conv", "causal_conv1d_prefill_qkv", "triton_causal_conv1d_prefill_qkv"
+    ):
         assert not causal_conv1d_qkv_l2norm_supported(
             x, weight, None, states, l2norm_head_dim=HEAD, prefill_metadata=metadata
         )
@@ -364,7 +417,9 @@ def test_forced_triton_qkv_conv_rejects_the_l2norm():
         [16], 2, 4, row_pad=0
     )
     with (
-        kernel_override("conv", "causal_conv1d_prefill_qkv", "triton"),
+        kernel_override(
+            "conv", "causal_conv1d_prefill_qkv", "triton_causal_conv1d_prefill_qkv"
+        ),
         pytest.raises(ValueError, match="no q/k L2 norm"),
     ):
         _qkv(x, weight, states, boundaries, slots, [True], metadata, key_dim, HEAD)
@@ -461,8 +516,7 @@ def test_qkv_conv_outside_the_cute_traits_matches_conv_then_split(variant):
     assert torch.equal(qkv_states, ref_states)
 
 
-@_cute
-def test_cute_qkv_conv_writes_rows_past_int32_offsets():
+def _assert_qkv_conv_writes_rows_past_int32_offsets():
     """The last v rows of a request whose element offsets pass 2**31 equal a
     short run of the same rows; only the tail is live, so only it is touched."""
     key_dim, value_dim, tail = 256, 8192, 40
@@ -504,3 +558,13 @@ def test_cute_qkv_conv_writes_rows_past_int32_offsets():
     for actual, expected in zip(far, near, strict=True):
         assert torch.equal(actual, expected)
     assert torch.equal(far_states, near_states)
+
+
+@_cute
+def test_cute_qkv_conv_writes_rows_past_int32_offsets():
+    _assert_qkv_conv_writes_rows_past_int32_offsets()
+
+
+@_gfx950
+def test_row_qkv_conv_writes_rows_past_int32_offsets():
+    _assert_qkv_conv_writes_rows_past_int32_offsets()

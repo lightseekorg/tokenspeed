@@ -411,12 +411,23 @@ fn reasoning_grammar(reasoning: &Bound<'_, PyAny>) -> PyResult<Option<ReasoningG
         return Ok(None);
     }
     let boundary = reasoning.getattr("boundary")?;
+    let markers: Option<(i32, i32)> = reasoning.getattr("markers")?.extract()?;
+    let bounded: Option<String> = reasoning.getattr("bounded")?.extract()?;
+    if markers.is_some() != bounded.is_some() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "ReasoningGrammar needs a bounded tag exactly when it has block markers",
+        ));
+    }
     Ok(Some(ReasoningGrammar {
         continues: reasoning.getattr("continues")?.extract()?,
         may_open: reasoning.getattr("may_open")?.extract()?,
         schema_slot: reasoning.getattr("schema_slot")?.extract()?,
-        markers: reasoning.getattr("markers")?.extract()?,
-        implicit_closer: reasoning.getattr("implicit_closer")?.extract()?,
+        bounded,
+        budget_slot: reasoning.getattr("budget_slot")?.extract()?,
+        markers,
+        implicit_closer: reasoning
+            .getattr("implicit_closer")?
+            .extract::<Vec<i32>>()?,
         boundary: if boundary.is_none() {
             None
         } else {

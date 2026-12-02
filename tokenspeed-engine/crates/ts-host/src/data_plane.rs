@@ -58,7 +58,7 @@ use ts_control::{
     ingress::Admission,
     output::{ForwardResult, HistorySeeds, LogprobPlan, NgramWindows},
 };
-use ts_pd::LandedRequest;
+use ts_pd::LandedItems;
 use ts_scheduler::{profile, CacheEvent, CacheEventKind, ExecutionPlan};
 use ts_wire::{control::ProfileReq, ControlRequest, Wire};
 
@@ -83,9 +83,13 @@ struct Execution {
 }
 
 /// EPD: one landed item as the data plane's `epd_publish` takes it: the
-/// item's index, its slot or None, the first row received, how many, the
-/// image's rows, and whether they are this rank's shard.
-type PyLandedItem = (usize, Option<usize>, i64, i64, i64, bool);
+/// item's index, its slot or None, the first row received, how many, and the
+/// image's rows.
+type PyLandedItem = (usize, Option<usize>, i64, i64, i64);
+
+/// EPD: an admitted request's items whose rows to rebuild, as the data
+/// plane's `epd_rebuild` takes it: the request and its items' indices.
+type PyRebuild = (String, Vec<usize>);
 
 /// An operation for the forward thread.
 enum Op {
@@ -152,8 +156,10 @@ enum Op {
         reply: mpsc::SyncSender<Result<ExpertLoad, String>>,
     },
     SetExpertRecording(bool),
-    /// EPD: landed embeddings to publish onto their items.
-    EpdPublish(Vec<LandedRequest>),
+    /// EPD: landed rows to copy out of their slots onto their items.
+    EpdPublish(Vec<LandedItems>),
+    /// EPD: an admitted request's shard rows to rebuild from the replica.
+    EpdRebuild(Vec<PyRebuild>),
     ApplyExpertPlacement {
         layer_ids: Vec<usize>,
         rows: Vec<Vec<i32>>,
@@ -186,6 +192,7 @@ impl Op {
             Op::SnapshotExpertLoad { .. } => "Op::SnapshotExpertLoad",
             Op::SetExpertRecording(_) => "Op::SetExpertRecording",
             Op::EpdPublish(_) => "Op::EpdPublish",
+            Op::EpdRebuild(_) => "Op::EpdRebuild",
             Op::ApplyExpertPlacement { .. } => "Op::ApplyExpertPlacement",
         }
     }
@@ -633,8 +640,12 @@ impl DataPlane for PythonDataPlane {
         self.queue(Op::AttachGrammars(grammars.to_vec()))
     }
 
-    fn epd_publish(&mut self, landed: &[LandedRequest]) -> Result<(), DataPlaneError> {
+    fn epd_publish(&mut self, landed: &[LandedItems]) -> Result<(), DataPlaneError> {
         self.queue(Op::EpdPublish(landed.to_vec()))
+    }
+
+    fn epd_rebuild(&mut self, requests: &[(String, Vec<usize>)]) -> Result<(), DataPlaneError> {
+        self.queue(Op::EpdRebuild(requests.to_vec()))
     }
 
     /// A completion query: the copies' events, read on this thread.
@@ -781,6 +792,7 @@ fn forward_loop(
                 | Op::Release(..)
                 | Op::Land { .. }
                 | Op::EpdPublish(_)
+                | Op::EpdRebuild(_)
                 | Op::AttachGrammars(_) => {}
             }
             continue;
@@ -1039,7 +1051,6 @@ fn run(
                                 item.row_start,
                                 item.row_count,
                                 item.rows,
-                                item.sharded,
                             )
                         })
                         .collect();
@@ -1053,6 +1064,11 @@ fn run(
         Op::SetExpertRecording(enabled) => {
             plane
                 .call_method1("set_expert_recording", (enabled,))
+                .map_err(python)?;
+        }
+        Op::EpdRebuild(requests) => {
+            plane
+                .call_method1("epd_rebuild", (requests,))
                 .map_err(python)?;
         }
         Op::SnapshotExpertLoad { reply } => {

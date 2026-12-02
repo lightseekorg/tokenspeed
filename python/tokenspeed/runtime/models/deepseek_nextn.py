@@ -97,6 +97,10 @@ class DeepseekV3DraftDecoderLayer(DeepseekV3DecoderLayer):
 class DeepseekModelNextN(nn.Module):
     # The draft's decoder layer; a backbone variant swaps in its own.
     decoder_cls: type[nn.Module] = DeepseekV3DraftDecoderLayer
+    # Whether the draft layer's modules are named after its checkpoint layer
+    # (``model.layers.<num_hidden_layers>``), so per-module quantization
+    # entries resolve for it, or keep unprefixed names.
+    decoder_named_after_checkpoint_layer: bool = False
 
     def __init__(
         self,
@@ -127,6 +131,11 @@ class DeepseekModelNextN(nn.Module):
             mapping=self.mapping,
             quant_config=quant_config,
             is_nextn=True,
+            prefix=(
+                f"model.layers.{config.num_hidden_layers}"
+                if self.decoder_named_after_checkpoint_layer
+                else ""
+            ),
             alt_stream=self.alt_stream,
         )
 

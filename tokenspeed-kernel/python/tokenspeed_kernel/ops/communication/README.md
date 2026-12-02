@@ -69,19 +69,33 @@ Kimi-K3's BF16 routed latent (width 3584, top-k 16) over 4, 8 or 16 ranks,
 optionally finalizing deferred expert rows first, and applies the latent
 RMSNorm. `allreduce_fusion_config` routes up to 32 rows to FlashInfer LL, up
 to 1024 to BT, and more to the GB300 H3584 HT presets, except on SM107, where
-BT serves every M above 32. Measured on 2 nodes of 4 SM107 GPUs (TP8 across two
-NVLink trays), CUDA graph of 10 back-to-back calls, us, deferred / finalized
-input:
+BT serves every M above 32 and its finalize loads four elements per thread over
+128 threads with all 16 expert rows in flight (two elements, 256 threads and
+one row elsewhere). Measured on 2 nodes of 4 SM107 GPUs (TP8 across two NVLink
+trays), CUDA graph of 10 back-to-back calls, us, deferred / finalized input:
 
 | rows | HT (GB300 presets) | BT |
 |-----:|-------------------:|---:|
-| 1025 | 45.6 / 38.1        | 29.3 / 18.5 |
-| 2048 | 64.5 / 56.7        | 54.0 / 33.4 |
-| 4096 | 103.8 / 97.7       | 98.2 / 60.0 |
-| 8192 | 188.2 / 182.9      | 179.5 / 105.9 |
+| 1025 | 45.6 / 38.1        | 24.1 / 18.5 |
+| 2048 | 64.5 / 56.7        | 44.2 / 33.4 |
+| 4096 | 103.8 / 97.7       | 78.7 / 60.0 |
+| 8192 | 188.2 / 182.9      | 138.4 / 105.9 |
 
-TP4 on one tray orders the protocols the same way. TP16 and more than 8192
-rows are unmeasured. BT keeps three Lamport generations of a publish and a
+The following table shows decode-width latency in microseconds for deferred
+input, measured over a CUDA graph of 40 calls that each read a scaled copy of
+the previous result, with the scaling kernel's time subtracted:
+
+| rows | LL   | BT, two elements, one row | BT, SM107 tuning |
+|-----:|-----:|--------------------------:|-----------------:|
+| 32   | 5.6  | 6.4                       | 6.2              |
+| 64   | 7.4  | 6.8                       | 6.5              |
+| 128  | 10.9 | 7.8                       | 7.1              |
+| 256  | 17.7 | 10.1                      | 8.8              |
+| 512  | 31.2 | 15.8                      | 12.7             |
+| 1024 | 57.3 | 28.6                      | 23.3             |
+
+From 1025 rows, TP4 on one tray orders HT and BT the same way. TP16 and more
+than 8192 rows are unmeasured. BT keeps three Lamport generations of a publish and a
 result mailbox, about 43 KB of symmetric memory per row of capacity against
 14 KB for HT: at 8192 rows the SM107 workspace holds 352 MB per rank, against
 117 MB for HT plus 44 MB for BT's 1024 rows elsewhere.

@@ -32,6 +32,7 @@ workspace reservation agreeing with the recipe's plan in either format.
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from itertools import product
 from pathlib import Path
 from test.runtime.dsa_index_k_test_utils import (
@@ -47,8 +48,10 @@ import torch
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.layers.attention.backends.paged import dsa
+from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.dsa import (
     INDEX_K_FORMATS,
+    DSAConfig,
     dsa_history_gather_workspace_bytes,
     dsa_index_k_row_bytes,
     index_k_row_bytes,
@@ -81,6 +84,42 @@ HISTORY = [p + e for p, e in zip(PREFIX, EXTEND)]  # [6, 5, 5]
 ROW_INDEX_K_FORMATS = ("fp8_scaled", "bf16")
 
 
+def _attn_config(index_k_format: str, *, qcp: bool, context_len: int) -> AttnConfig:
+    spec = DSAConfig(
+        backend_name="dsa",
+        num_attention_heads=2,
+        num_kv_heads=1,
+        head_dim=KV_DIM,
+        attn_tp_size=WORLD,
+        kv_lora_rank=KV_DIM - 2,
+        qk_nope_head_dim=4,
+        qk_rope_head_dim=2,
+        v_head_dim=KV_DIM - 2,
+        scaling=0.5,
+        kv_cache_dim=KV_DIM,
+        index_topk=4,
+        index_head_dim=INDEX_HEAD_DIM,
+        index_n_heads=2,
+        index_k_format=index_k_format,
+        indexer_logits_dtype=torch.float32,
+    )
+    return AttnConfig(
+        device="cuda",
+        dtype=torch.bfloat16,
+        qcp_size=WORLD if qcp else 1,
+        qcp_group=tuple(range(WORLD)) if qcp else (0,),
+        kvp_size=WORLD,
+        kvp_group=tuple(range(WORLD)),
+        context_len=context_len,
+        max_bs=4,
+        max_resident_requests=4,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_quant_method="none",
+        kernel_page_size=PAGE,
+        components=(spec,),
+    )
+
+
 def _backend(
     rank: int,
     *,
@@ -99,7 +138,7 @@ def _backend(
     backend.kv_lora_rank = KV_DIM - 2
     backend.qk_nope_head_dim = 4
     backend.qk_rope_head_dim = 2
-    backend.kv_cache_dim = KV_DIM
+    backend.kv_row_elements = KV_DIM
     backend.index_head_dim = INDEX_HEAD_DIM
     backend.index_k_format = index_k_format
     backend.indexer_logits_dtype = torch.float32
@@ -953,14 +992,8 @@ def test_the_workspace_reservation_matches_the_recipe_plan(
     backend._history_prefill = history_prefill
     max_model_len = 37
     allocated = backend.preallocate_history_gather_workspace(max_model_len)
-    config = SimpleNamespace(
-        kv_cache_dtype=torch.bfloat16,
-        kernel_page_size=PAGE,
-        component=lambda cls: SimpleNamespace(
-            kv_cache_dim=KV_DIM,
-            index_head_dim=INDEX_HEAD_DIM,
-            index_k_format=index_k_format,
-        ),
+    config = _attn_config(
+        index_k_format, qcp=not history_prefill, context_len=max_model_len
     )
     assert allocated == dsa_history_gather_workspace_bytes(
         config, max_model_len=max_model_len
@@ -984,7 +1017,7 @@ def test_the_workspace_reservation_matches_the_recipe_plan(
     assert workspace.index_k.dtype == torch.uint8
     assert workspace.index_k_format == index_k_format
     # Without an override the plan follows the sparse kernels' fixed page.
-    config.kernel_page_size = None
+    config = replace(config, kernel_page_size=None)
     assert dsa_history_gather_workspace_bytes(
         config, max_model_len=max_model_len
     ) == planned(64)
@@ -1037,8 +1070,6 @@ def test_the_registry_allocates_the_workspace_once_and_the_draft_shares_it():
     gather workspace on the target tree against the recipe's plan and the
     draft tree gathers into the same buffers, so a sharded draft extend finds
     its workspace without a second reservation."""
-    from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
-    from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
     from tokenspeed.runtime.layers.attention.registry import _prepare_fixed_workspaces
 
     target = _backend(0, workspace_rows=0, index_k_format="fp8_scaled")
@@ -1047,39 +1078,7 @@ def test_the_registry_allocates_the_workspace_once_and_the_draft_shares_it():
     target_router = _router(target, is_draft=False)
     draft_router = _router(draft, is_draft=True)
     max_model_len = 37
-    spec = DSAConfig(
-        backend_name="dsa",
-        num_attention_heads=2,
-        num_kv_heads=1,
-        head_dim=KV_DIM,
-        attn_tp_size=WORLD,
-        kv_lora_rank=KV_DIM - 2,
-        qk_nope_head_dim=4,
-        qk_rope_head_dim=2,
-        v_head_dim=KV_DIM - 2,
-        scaling=0.5,
-        kv_cache_dim=KV_DIM,
-        index_topk=4,
-        index_head_dim=INDEX_HEAD_DIM,
-        index_n_heads=2,
-        index_k_format="fp8_scaled",
-        indexer_logits_dtype=torch.float32,
-    )
-    config = AttnConfig(
-        device="cuda",
-        dtype=torch.bfloat16,
-        qcp_size=WORLD,
-        qcp_group=tuple(range(WORLD)),
-        kvp_size=WORLD,
-        kvp_group=tuple(range(WORLD)),
-        context_len=max_model_len,
-        max_bs=4,
-        max_resident_requests=4,
-        kv_cache_dtype=torch.bfloat16,
-        kv_cache_quant_method="none",
-        kernel_page_size=PAGE,
-        components=(spec,),
-    )
+    config = _attn_config("fp8_scaled", qcp=True, context_len=max_model_len)
     planned = dsa_history_gather_workspace_bytes(config, max_model_len=max_model_len)
     kwargs = dict(
         server_args=SimpleNamespace(speculative_num_draft_tokens=2),
@@ -1126,20 +1125,7 @@ def test_the_registry_allocates_the_history_workspace_for_the_target(monkeypatch
         dsa_configs, "current_platform", lambda: SimpleNamespace(is_amd=True)
     )
     monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
-    config = SimpleNamespace(
-        qcp_size=1,
-        kvp_size=WORLD,
-        is_draft=False,
-        context_len=37,
-        max_bs=4,
-        kv_cache_dtype=torch.bfloat16,
-        kernel_page_size=PAGE,
-        component=lambda cls: SimpleNamespace(
-            kv_cache_dim=KV_DIM,
-            index_head_dim=INDEX_HEAD_DIM,
-            index_k_format="fp8_scaled",
-        ),
-    )
+    config = _attn_config("fp8_scaled", qcp=False, context_len=37)
     planned = dsa_history_gather_workspace_bytes(config, max_model_len=37)
     # Kimi-K3.1: the hybrid wrapper hands the workspace to its DSA child,
     # beside the KDA verify staging of its linear child.
@@ -1170,10 +1156,10 @@ def test_the_draft_refuses_a_workspace_of_another_geometry():
     target = _backend(0, workspace_rows=11, index_k_format="fp8_scaled")
     workspace = target.history_gather_workspace()
     draft = _backend(0, workspace_rows=0, index_k_format="fp8_scaled")
-    draft.kv_cache_dim = KV_DIM + 2
+    draft.kv_row_elements = KV_DIM + 2
     with pytest.raises(ValueError, match="geometry mismatch"):
         draft.adopt_history_gather_workspace(workspace)
-    draft.kv_cache_dim = KV_DIM
+    draft.kv_row_elements = KV_DIM
     draft.kernel_page_size = 5  # 12 rows are not whole pages of five
     with pytest.raises(ValueError, match="geometry mismatch"):
         draft.adopt_history_gather_workspace(workspace)
