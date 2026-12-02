@@ -1059,7 +1059,7 @@ prefill and decode, and greedy sampling. Use the prepared ARM64/Python 3.12
 stack described in the [NPU kernel setup](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel-npu/README.md#development-environment).
 The source installer builds the native engine and installs the runtime's
 pinned dependencies, including SMG, while preserving the image's accelerator
-packages. The older `install_triton_ascend.sh` helper is not the model-CI setup.
+packages.
 
 From the repository root, with the CANN environment already loaded and one NPU
 allocated to the process:
