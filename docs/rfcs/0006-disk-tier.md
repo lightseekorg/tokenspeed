@@ -13,8 +13,9 @@ need no special case. The Host tier writes back to the Disk tier in the
 background; a request whose prefix sits on Disk has it read into Host before
 admission and then admits as an ordinary Host hit. Peer prefix sharing
 extends to Disk: a holder pushes Disk pages straight into the reader's memory,
-reading them with io_uring into a fixed staging ring and writing each chunk
-over RDMA as soon as it is read.
+reading them with io_uring into a staging ring and writing each chunk over
+RDMA as soon as it is read. Staging and Host pool pieces are probed
+individually for fixed-buffer registration when needed.
 
 The Disk tier never outlives its process: a restart reuses the file and
 ignores its contents.
@@ -91,10 +92,9 @@ Two properties make an external store a poor fit:
 ```
 
 The Disk tier requires Host write-back (`host_write_policy = kWriteBack`) and
-excludes L3. Its `BlockPool` uses the Host packing, so a Disk block id maps to
-a file offset exactly as a Host block id maps to a Host pool offset
-(`parent * parent_bytes + child * block_bytes`): one block is one I/O and
-nothing is repacked.
+excludes L3. Its `BlockPool` uses the Host packing. Each logical block maps to
+a contiguous file range starting at `parent * parent_bytes + child * block_bytes`,
+the same offset it occupies in the Host pool.
 
 ### Storage and I/O
 
@@ -105,18 +105,38 @@ Host layout rounds every group's block and the parent up to 4 KiB, the
 direct-I/O alignment.
 
 The engine host's Rust executor (`ts-disk`) moves aligned ranges between the
-file and registered memory. It has two backends, chosen explicitly:
+file and registered memory. With either backend, it can split a range at
+memory piece boundaries or at the configured `max_io_bytes` limit. Both
+backends reject an empty piece table, more than 16,384 pieces, or any piece
+with an unmapped address or a hole in its mapping. The backend is chosen
+explicitly.
 
-- **io_uring**: one thread owns a ring with the Host pool (and the push ring)
-  registered as fixed buffers, in pieces of at most 1 GiB; no request crosses
-  a piece. When a platform disallows `O_DIRECT` DMA directly against device-pinned
-  host memory (`EFAULT`), `ts-disk` falls back to registered bounce buffers for
-  those chunks. If the bounce pool itself cannot be registered (for example a
-  low `RLIMIT_MEMLOCK`), it is still used, with non-fixed reads and writes, and
-  a warning names the error. The file is not registered and SQPOLL is not used: the kernels and
-  container policies in use refuse fixed files and unprivileged SQPOLL.
-- **psync**: a pool of threads calling `pread`/`pwrite`, for hosts whose
+- **io_uring** uses one thread and registers the Host pool and peer push ring
+  as fixed buffers in pieces of at most 1 GiB. Each request stays within one
+  piece. If bulk registration returns `EFAULT`, `ENOMEM`, `EINVAL`, `E2BIG`, or
+  `EPERM`, the executor probes the first 4 KiB of each piece. A piece that returns
+  `EFAULT` uses a shared anonymous bounce pool. If combined registration of the
+  remaining candidates and the pool returns `EFAULT`, the executor probes the
+  partially checked pieces in full to detect mapping boundaries beyond the
+  first page. A probe that returns `ENOMEM`, `EINVAL`, `E2BIG`, or `EPERM` leaves
+  its piece out of fixed registration. If combined registration returns any of
+  those four errors, the executor searches for the largest prefix the kernel
+  accepts, ordered by ascending buffer size. The shared bounce pool wins size
+  ties, and direct pieces of equal size are ordered by piece index. Fixed
+  indices follow piece order with the bounce pool last if selected. Other
+  direct pieces use non-fixed `O_DIRECT`. Bounce I/O also uses non-fixed
+  requests when its pool is unselected or exceeds 1 GiB. Other registration
+  errors stop startup. The ring uses an ordinary file descriptor and a
+  dedicated submission thread without SQPOLL.
+- **psync** uses a pool of threads calling `pread`/`pwrite` for hosts whose
   policy refuses io_uring.
+
+For non-fixed direct I/O, both backends confirm a piece after the first full
+chunk transfer succeeds. Psync tracks confirmation per worker. On an
+`EFAULT` before confirmation, the backend checks that the entire chunk is
+still mapped before switching the piece to bounce I/O and retrying from the
+completed offset. It allocates a bounce pool on demand if needed. An `EFAULT`
+on an unmapped chunk or after confirmation propagates `IoError::Os(EFAULT)`.
 
 Reads go ahead of writes; on `io_uring`, read SQEs are tagged best-effort
 priority 0 (`IOPRIO_CLASS_BE`, level 0) and write SQEs best-effort priority 7
@@ -125,7 +145,33 @@ mq-deadline). Writes pass a token bucket set to the configured byte budget,
 which protects the drive's endurance, and take at most a bounded share of the
 requests in flight. A job reports once, after every request it issued retired;
 neither backend can stop a request the kernel already has, so a job's blocks
-stay held until it reports.
+stay held until it reports. Cancellation drops queued chunks, and io_uring
+skips further attempts once an issued request completes. If `cancel` retires
+the job immediately, it runs the completion callback synchronously on the
+calling thread.
+
+`Executor::close(timeout)` immediately closes queue admission and cancels
+queued work. Each caller's deadline starts on entry and includes time spent
+in cancellation callbacks, which the first closer delivers synchronously.
+Worker joins run in the background. A cancellation callback on the closing
+thread can call `close` again to wait for the workers. A close from an
+executor worker returns `CloseError` without waiting for its own exit. A wait
+deadline that expires before shutdown completes also returns `CloseError`
+to that caller. A subsequent close can succeed after clean shutdown.
+Unretired I/O, a worker or cancellation callback panic, backend breakdown,
+or reaper start failure persists across calls. After a wake poll fails, the
+io_uring worker reaps available data completions without issuing new work
+or retries. Ring teardown unregisters fixed buffers when registration
+succeeded. If unregistering fails or data requests remain unretired, the
+ring, its bounce pool, and the backing file descriptor stay alive for the
+life of the process. Active psync workers hold their bounce buffers until
+their transfers return. Callers pass buffer addresses as integers and keep
+the registered regions mapped until close succeeds, or for the life of
+the process if shutdown fails permanently.
+From submission until the job's completion callback runs or close succeeds,
+a disk read requires a writable buffer with exclusive access for the
+executor. A disk write requires readable memory whose contents stay
+unchanged and can be shared with other readers.
 
 ### Cleaning
 

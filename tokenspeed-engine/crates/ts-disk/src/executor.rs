@@ -24,28 +24,32 @@
 use std::{
     io,
     os::fd::{FromRawFd, OwnedFd},
-    sync::{mpsc, Arc},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::{
     dispatch::{self, Chunk, Limits, Shared},
     file::{DiskFile, ALIGNMENT},
+    memory::is_range_mapped,
     psync, uring,
 };
 
 /// The largest fixed buffer io_uring registers; memory is registered in
 /// pieces of at most this size, and no request crosses a piece.
 pub(crate) const PIECE_BYTES: usize = 1 << 30;
+// Apply io_uring's fixed-buffer limit at startup so both backends accept
+// the same piece tables.
+const MAX_PIECES: usize = 16_384;
 
 /// How jobs reach the device. Chosen explicitly: io_uring needs a kernel and
 /// a seccomp policy that allow it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
-    /// io_uring with the file and the memory registered.
+    /// io_uring with per-piece fixed buffers where supported.
     IoUring,
     /// A pool of threads calling `pread`/`pwrite`.
     Psync,
@@ -62,6 +66,11 @@ pub enum Direction {
 
 /// One range of a job: `len` bytes between `file_offset` in the file and
 /// `address` in registered memory, each a multiple of [`ALIGNMENT`].
+/// From submission until the job's completion callback runs or
+/// [`Executor::close`] returns `Ok(())`, the address range must remain valid
+/// and CPU-accessible. A read needs writable memory with exclusive access
+/// for the executor. A write needs readable memory whose contents stay
+/// unchanged and can be shared with other readers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Io {
     /// Where in the file.
@@ -202,11 +211,15 @@ pub enum SubmitError {
     Closed,
 }
 
-/// The executor did not stop in time: some request never retired, so the
-/// memory it names may still be written.
-#[derive(Debug, thiserror::Error)]
-#[error("disk I/O did not retire before the deadline; its memory must stay mapped")]
+/// Shutdown failed because of a timeout, unretired I/O, a worker or callback
+/// failure, or a close call from a worker. The registered memory must stay
+/// mapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("disk executor shutdown failed")]
 pub struct CloseError;
+
+/// Default budget for draining kernel I/O during shutdown.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The registered memory, cut into fixed-buffer pieces, by address.
 #[derive(Debug, Clone)]
@@ -216,7 +229,10 @@ pub(crate) struct Pieces {
 }
 
 impl Pieces {
-    fn new(memory: &[(usize, usize)]) -> Result<Self, StartError> {
+    pub(crate) fn new(memory: &[(usize, usize)]) -> Result<Self, StartError> {
+        if memory.is_empty() {
+            return Err(StartError::Memory("at least one region is required"));
+        }
         let mut regions = memory.to_vec();
         regions.sort_unstable();
         let mut pieces = Vec::new();
@@ -236,24 +252,19 @@ impl Pieces {
             previous_end = end;
             let mut start = address;
             while start < end {
+                if pieces.len() == MAX_PIECES {
+                    return Err(StartError::Memory("too many fixed-buffer pieces"));
+                }
                 let piece_end = start + (end - start).min(PIECE_BYTES);
                 pieces.push((start, piece_end));
                 start = piece_end;
             }
-        }
-        if pieces.len() > usize::from(u16::MAX) {
-            return Err(StartError::Memory("too many fixed-buffer pieces"));
         }
         Ok(Self { pieces })
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.pieces.iter().copied()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_raw_for_test(pieces: Vec<(usize, usize)>) -> Self {
-        Self { pieces }
     }
 
     /// The piece holding `address`: its index and end.
@@ -268,7 +279,12 @@ impl Pieces {
 
     /// Cut `io` into requests of at most `max_io_bytes` that each stay in
     /// one piece; None when part of it is not registered.
-    fn split(&self, io: Io, direction: Direction, max_io_bytes: usize) -> Option<Vec<Chunk>> {
+    pub(crate) fn split(
+        &self,
+        io: Io,
+        direction: Direction,
+        max_io_bytes: usize,
+    ) -> Option<Vec<Chunk>> {
         let mut chunks = Vec::new();
         let (mut file_offset, mut address, mut remaining) = (io.file_offset, io.address, io.len);
         while remaining > 0 {
@@ -280,7 +296,7 @@ impl Pieces {
                 file_offset,
                 address,
                 len,
-                buffer: u16::try_from(index).expect("pieces fit u16"),
+                piece: u16::try_from(index).expect("pieces fit u16"),
             });
             file_offset += len as u64;
             address += len;
@@ -296,23 +312,60 @@ pub struct Executor {
     pieces: Pieces,
     file_size: u64,
     max_io_bytes: usize,
-    /// The threads and their exit notices; `close` takes them once. The
-    /// executor is shared (a Disk tier and its peer pushes submit to it), so
-    /// closing takes `&self`.
-    lifecycle: Mutex<Lifecycle>,
+    lifecycle: Arc<Lifecycle>,
 }
 
+#[derive(Default)]
 struct Lifecycle {
+    state: Mutex<LifecycleState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct LifecycleState {
+    shutdown: Shutdown,
     threads: Vec<thread::JoinHandle<()>>,
-    exited: mpsc::Receiver<()>,
-    closed: bool,
+    worker_ids: Vec<thread::ThreadId>,
+    callbacks_done: bool,
+    closer: Option<thread::ThreadId>,
+    failure: Option<CloseFailure>,
+    #[cfg(test)]
+    reaper_spawn_error: Option<io::Error>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Shutdown {
+    #[default]
+    Open,
+    Closing,
+    Closed,
+    ReaperFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(super) enum CloseFailure {
+    #[error("kernel I/O remains unretired")]
+    Unretired,
+    #[error("a disk worker panicked")]
+    WorkerPanic,
+    #[error("a cancellation callback panicked")]
+    CallbackPanic,
+    #[error("the disk backend stopped after a failure")]
+    BackendBreakdown,
+    #[error("the disk thread reaper could not start")]
+    ReaperStart,
 }
 
 impl Executor {
     /// Start running jobs between `file` and `memory`, a list of `(address,
-    /// size)` regions. The regions must stay mapped until [`Executor::close`]
-    /// returns `Ok`, or for the process if it fails; jobs may write any of
-    /// them.
+    /// size)` regions. Keep the registered regions valid and mapped until
+    /// [`Executor::close`] returns `Ok(())`. After a timeout, close can be
+    /// called again to confirm shutdown. A permanent failure requires the
+    /// regions to stay mapped for the life of the process. Until a job's
+    /// completion callback runs or close succeeds,
+    /// each submitted [`Io`] needs matching CPU permissions and access:
+    /// writable and exclusive for reads from disk, readable and unchanged
+    /// for writes to disk.
     pub fn start(
         file: DiskFile,
         memory: &[(usize, usize)],
@@ -340,6 +393,12 @@ impl Executor {
             ));
         }
         let pieces = Pieces::new(memory)?;
+        if pieces
+            .iter()
+            .any(|(start, end)| !is_range_mapped(start, end - start))
+        {
+            return Err(StartError::Memory("region is not mapped"));
+        }
         let file = Arc::new(file);
         let limits = Limits {
             depth: config.queue_depth,
@@ -349,67 +408,97 @@ impl Executor {
             Backend::IoUring => Some(new_eventfd().map_err(StartError::Ring)?),
             Backend::Psync => None,
         };
-        let shared = Arc::new(Shared::new(limits, eventfd));
-        let (exit_tx, exited) = mpsc::channel();
-        let executor = Self {
-            shared: shared.clone(),
-            pieces: pieces.clone(),
-            file_size: file.size(),
-            max_io_bytes: config.max_io_bytes,
-            lifecycle: Mutex::new(Lifecycle {
-                threads: Vec::new(),
-                exited,
-                closed: false,
-            }),
-        };
+        let executor = Self::new(
+            Arc::new(Shared::new(limits, eventfd)),
+            pieces,
+            file.size(),
+            config.max_io_bytes,
+        );
         // From here on, a failed start closes what already runs.
-        let spawn = |name: String, body: Box<dyn FnOnce() + Send>| {
-            let notice = ExitNotice(exit_tx.clone());
-            thread::Builder::new()
-                .name(name)
-                .spawn(move || {
-                    let _notice = notice;
-                    body();
-                })
-                .map_err(StartError::Thread)
-        };
         match config.backend {
             Backend::IoUring => {
-                let ring =
-                    uring::Ring::new(&file, &pieces, config.queue_depth, config.max_io_bytes)
-                        .map_err(StartError::Ring)?;
-                let (shared, file) = (shared.clone(), file.clone());
-                executor.lifecycle.lock().threads.push(spawn(
-                    "ts-disk-uring".to_owned(),
-                    Box::new(move || {
-                        ring.run(&shared);
-                        // The file stays open while the ring has it.
-                        drop(file);
-                    }),
-                )?);
+                let ring = uring::Ring::new(
+                    &file,
+                    &executor.pieces,
+                    config.queue_depth,
+                    config.max_io_bytes,
+                )
+                .map_err(StartError::Ring)?;
+                executor.spawn_ring(file, ring)?;
             }
             Backend::Psync => {
                 let max_io_bytes = config.max_io_bytes;
                 for index in 0..config.queue_depth {
-                    let (shared, file) = (shared.clone(), file.clone());
-                    executor.lifecycle.lock().threads.push(spawn(
-                        format!("ts-disk-io-{index}"),
-                        Box::new(move || psync::run(&shared, &file, max_io_bytes)),
-                    )?);
+                    let file = file.clone();
+                    executor.spawn(format!("ts-disk-io-{index}"), move |shared| {
+                        psync::run(shared, &file, max_io_bytes);
+                    })?;
                 }
             }
         }
         let rate = config.write_bytes_per_second;
         let max_io_bytes = config.max_io_bytes;
-        executor.lifecycle.lock().threads.push(spawn(
-            "ts-disk-pacer".to_owned(),
-            Box::new(move || dispatch::pace(&shared, rate, max_io_bytes)),
-        )?);
+        executor.spawn("ts-disk-pacer".to_owned(), move |shared| {
+            dispatch::pace(shared, rate, max_io_bytes);
+        })?;
         Ok(executor)
     }
 
+    pub(super) fn new(
+        shared: Arc<Shared>,
+        pieces: Pieces,
+        file_size: u64,
+        max_io_bytes: usize,
+    ) -> Self {
+        Self {
+            shared,
+            pieces,
+            file_size,
+            max_io_bytes,
+            lifecycle: Arc::new(Lifecycle::default()),
+        }
+    }
+
+    pub(super) fn spawn_ring(
+        &self,
+        file: Arc<DiskFile>,
+        ring: uring::Ring,
+    ) -> Result<(), StartError> {
+        self.spawn("ts-disk-uring".to_owned(), move |shared| {
+            let _file = RingFile {
+                file: Some(file),
+                shared,
+            };
+            ring.run(shared);
+        })
+    }
+
+    pub(crate) fn spawn(
+        &self,
+        name: String,
+        run: impl FnOnce(&Arc<Shared>) + Send + 'static,
+    ) -> Result<(), StartError> {
+        let shared = self.shared.clone();
+        let lifecycle = self.lifecycle.clone();
+        let mut state = self.lifecycle.state.lock();
+        let worker = thread::Builder::new()
+            .name(name)
+            .spawn(move || {
+                let _notice = ExitNotice {
+                    lifecycle: &lifecycle,
+                    shared: &shared,
+                };
+                run(&shared);
+            })
+            .map_err(StartError::Thread)?;
+        state.worker_ids.push(worker.thread().id());
+        state.threads.push(worker);
+        Ok(())
+    }
+
     /// Queue `job`; `done` runs once with its report, after every request
-    /// it issued retired, on an executor thread, so it must be quick.
+    /// it issued retired. It can run on an executor thread or in a call to
+    /// [`Self::cancel`] or [`Self::close`], so it must be quick.
     pub fn submit(
         &self,
         job: Job,
@@ -469,61 +558,201 @@ impl Executor {
         self.shared.queues.lock().stats()
     }
 
-    /// Whether the backend broke down: it can no longer reap what it issued,
-    /// so those jobs never report and their memory stays held.
+    /// Whether the backend broke down and stopped admitting work.
     pub fn broken(&self) -> bool {
         self.shared.queues.lock().broken()
     }
 
-    /// Cancel what is queued, wait up to `timeout` for what is in flight to
-    /// retire, and stop the threads. On failure the threads are left
-    /// running and the memory must stay mapped.
+    /// Cancel queued work and wait for the threads to stop. The caller runs
+    /// callbacks for jobs it cancels. Other callers wait for those callbacks
+    /// and for worker joins within their own timeout. A callback on the
+    /// closing thread can re-enter and wait for the workers.
+    /// A caller whose deadline expires before shutdown completes receives
+    /// [`CloseError`] and can call close again. An executor worker can initiate
+    /// shutdown and receives [`CloseError`] because it cannot wait for itself.
+    /// Permanent shutdown failures are reported to subsequent callers.
     pub fn close(&self, timeout: Duration) -> Result<(), CloseError> {
-        let mut lifecycle = self.lifecycle.lock();
-        if lifecycle.closed {
-            return Ok(());
+        let start = Instant::now();
+        let current = thread::current().id();
+        let mut state = self.lifecycle.state.lock();
+        if state.shutdown == Shutdown::Open {
+            let finished = self.shared.queues.lock().close();
+            state.shutdown = Shutdown::Closing;
+            state.closer = Some(current);
+            self.start_reaper(&mut state);
+            drop(state);
+            // A cancellation callback may call close while we report it.
+            self.shared.wake();
+            {
+                let mut notice = CancellationNotice {
+                    lifecycle: &self.lifecycle,
+                    completed: false,
+                    callback_panicked: false,
+                };
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    dispatch::report(finished)
+                })) {
+                    Ok(callback_panicked) => {
+                        notice.completed = true;
+                        notice.callback_panicked = callback_panicked;
+                    }
+                    Err(payload) => {
+                        dispatch::discard_panic(payload);
+                    }
+                }
+            }
+            state = self.lifecycle.state.lock();
         }
-        let finished = self.shared.queues.lock().close();
-        self.shared.wake();
-        dispatch::report(finished);
-        let deadline = Instant::now() + timeout;
-        lifecycle.closed = true;
-        for _ in 0..lifecycle.threads.len() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if lifecycle.exited.recv_timeout(remaining).is_err() {
-                // Leave the threads: they hold the file and finish when the
-                // kernel retires their requests.
-                lifecycle.threads.clear();
+        if state.worker_ids.contains(&current) || state.shutdown == Shutdown::ReaperFailed {
+            return Err(CloseError);
+        }
+        loop {
+            if state.shutdown == Shutdown::Closed
+                && (state.callbacks_done || state.closer == Some(current))
+            {
+                return state.failure.map_or(Ok(()), |_| Err(CloseError));
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
                 return Err(CloseError);
             }
+            self.lifecycle.changed.wait_for(&mut state, remaining);
         }
-        for thread in lifecycle.threads.drain(..) {
-            let _ = thread.join();
+    }
+
+    fn start_reaper(&self, state: &mut LifecycleState) {
+        if state.threads.is_empty() {
+            state.shutdown = Shutdown::Closed;
+            return;
         }
-        Ok(())
+        let lifecycle = self.lifecycle.clone();
+        let shared = self.shared.clone();
+        // The reaper joins workers through thread-local teardown so the
+        // closing thread can enforce its timeout. It takes ownership of the
+        // handles only after startup succeeds.
+        let spawn = || {
+            thread::Builder::new()
+                .name("ts-disk-reaper".to_owned())
+                .spawn(move || {
+                    let threads = std::mem::take(&mut lifecycle.state.lock().threads);
+                    for worker in threads {
+                        if let Err(payload) = worker.join() {
+                            lifecycle
+                                .state
+                                .lock()
+                                .failure
+                                .get_or_insert(CloseFailure::WorkerPanic);
+                            lifecycle.changed.notify_all();
+                            dispatch::discard_panic(payload);
+                        }
+                    }
+                    let queues = shared.queues.lock();
+                    let abandoned = queues.has_inflight();
+                    let broken = queues.broken();
+                    drop(queues);
+                    let mut state = lifecycle.state.lock();
+                    if abandoned || shared.unretired() {
+                        shared.mark_unretired();
+                        state.failure = Some(CloseFailure::Unretired);
+                    } else if broken {
+                        state.failure.get_or_insert(CloseFailure::BackendBreakdown);
+                    }
+                    state.worker_ids.clear();
+                    state.shutdown = Shutdown::Closed;
+                    lifecycle.changed.notify_all();
+                })
+        };
+        #[cfg(test)]
+        let result = state.reaper_spawn_error.take().map_or_else(spawn, Err);
+        #[cfg(not(test))]
+        let result = spawn();
+        if let Err(error) = result {
+            tracing::error!(%error, "starting the disk thread reaper failed");
+            state.failure.get_or_insert(CloseFailure::ReaperStart);
+            state.shutdown = Shutdown::ReaperFailed;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn close_failure(&self) -> Option<CloseFailure> {
+        self.lifecycle.state.lock().failure
     }
 }
 
-/// Tells `close` a thread ended, however it ended.
-struct ExitNotice(mpsc::Sender<()>);
+struct RingFile<'a> {
+    file: Option<Arc<DiskFile>>,
+    shared: &'a Shared,
+}
 
-impl Drop for ExitNotice {
+impl Drop for RingFile<'_> {
     fn drop(&mut self) {
-        let _ = self.0.send(());
+        if self.shared.unretired() {
+            // The retained ring still refers to this file descriptor.
+            std::mem::forget(self.file.take());
+        }
+    }
+}
+
+struct CancellationNotice<'a> {
+    lifecycle: &'a Lifecycle,
+    completed: bool,
+    callback_panicked: bool,
+}
+
+impl Drop for CancellationNotice<'_> {
+    fn drop(&mut self) {
+        let mut state = self.lifecycle.state.lock();
+        if !self.completed || self.callback_panicked {
+            state.failure.get_or_insert(CloseFailure::CallbackPanic);
+        }
+        state.callbacks_done = true;
+        state.closer = None;
+        self.lifecycle.changed.notify_all();
+    }
+}
+
+/// Publishes unretired I/O or a panic when a worker exits.
+struct ExitNotice<'a> {
+    lifecycle: &'a Lifecycle,
+    shared: &'a Shared,
+}
+
+impl Drop for ExitNotice<'_> {
+    fn drop(&mut self) {
+        let panicking = thread::panicking();
+        if panicking {
+            dispatch::report(self.shared.break_down([], []));
+        }
+        let unretired = self.shared.unretired();
+        if unretired || panicking {
+            let mut state = self.lifecycle.state.lock();
+            if unretired {
+                state.failure = Some(CloseFailure::Unretired);
+            } else {
+                state.failure.get_or_insert(CloseFailure::WorkerPanic);
+            }
+            self.lifecycle.changed.notify_all();
+        }
     }
 }
 
 impl Drop for Executor {
+    /// Attempt bounded shutdown. Failure leaves any unretired resources
+    /// retained and requires the registered memory to stay mapped.
     fn drop(&mut self) {
-        if self.close(Duration::from_secs(60)).is_err() {
-            tracing::error!("disk I/O did not retire; leaving its threads and memory");
+        if self.close(CLOSE_TIMEOUT).is_err() {
+            let failure = self.lifecycle.state.lock().failure;
+            tracing::error!(
+                ?failure,
+                "disk executor shutdown did not confirm it is safe to unmap memory"
+            );
         }
     }
 }
 
-fn new_eventfd() -> io::Result<OwnedFd> {
+pub(crate) fn new_eventfd() -> io::Result<OwnedFd> {
     // SAFETY: eventfd returns a fresh descriptor or -1.
-    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -550,7 +779,7 @@ mod tests {
             .expect("registered");
         let cut: Vec<_> = chunks
             .iter()
-            .map(|chunk| (chunk.buffer, chunk.file_offset, chunk.len))
+            .map(|chunk| (chunk.piece, chunk.file_offset, chunk.len))
             .collect();
         assert_eq!(
             cut,
@@ -587,5 +816,526 @@ mod tests {
         assert!(Pieces::new(&[(4096, 8192), (8192, 4096)]).is_err());
         assert!(Pieces::new(&[(4097, 4096)]).is_err());
         assert!(Pieces::new(&[(4096, 0)]).is_err());
+    }
+
+    #[test]
+    fn an_empty_or_oversized_piece_table_is_refused() {
+        assert!(Pieces::new(&[]).is_err());
+        let regions: Vec<_> = (1..=MAX_PIECES + 1)
+            .map(|piece| (piece * ALIGNMENT, ALIGNMENT))
+            .collect();
+        assert!(Pieces::new(&regions).is_err());
+        assert_eq!(
+            Pieces::new(&regions[..MAX_PIECES]).unwrap().iter().count(),
+            MAX_PIECES
+        );
+    }
+
+    use std::{
+        cell::RefCell,
+        panic::{self, AssertUnwindSafe},
+        sync::mpsc,
+    };
+
+    fn executor_with_worker(
+        run: impl FnOnce(&Shared) + Send + 'static,
+    ) -> (Executor, mpsc::Receiver<()>) {
+        let shared = Arc::new(Shared::new(
+            Limits {
+                depth: 1,
+                write_depth: 1,
+            },
+            None,
+        ));
+        let (done_tx, done) = mpsc::channel();
+        let executor = Executor::new(
+            shared,
+            Pieces::new(&[(ALIGNMENT, ALIGNMENT)]).unwrap(),
+            ALIGNMENT as u64,
+            ALIGNMENT,
+        );
+        executor
+            .spawn("test-disk-worker".to_owned(), move |shared| {
+                run(shared);
+                let _ = done_tx.send(());
+            })
+            .unwrap();
+        (executor, done)
+    }
+
+    #[test]
+    fn worker_panic_is_reported_before_close() {
+        let (executor, _) = executor_with_worker(|_| panic!("worker panic"));
+        let lifecycle = &executor.lifecycle;
+        let mut state = lifecycle.state.lock();
+        let wait = lifecycle.changed.wait_while_for(
+            &mut state,
+            |state| state.failure.is_none(),
+            Duration::from_secs(10),
+        );
+        assert!(!wait.timed_out());
+        assert_eq!(state.failure, Some(CloseFailure::WorkerPanic));
+    }
+
+    #[test]
+    fn close_reports_unretired_io_after_the_worker_breaks_down_and_exits() {
+        let (start_tx, start) = mpsc::channel();
+        let (executor, done) = executor_with_worker(move |shared| {
+            start.recv().unwrap();
+            assert!(shared.queues.lock().next(shared.limits).is_some());
+            dispatch::report(shared.break_down([], []));
+        });
+        let (report_tx, report) = mpsc::channel();
+        executor
+            .submit(
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![Io {
+                        file_offset: 0,
+                        address: ALIGNMENT,
+                        len: ALIGNMENT,
+                    }],
+                },
+                move |outcome| report_tx.send(outcome).unwrap(),
+            )
+            .unwrap();
+        start_tx.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(executor.broken());
+        assert!(matches!(report.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(executor.close(Duration::from_secs(10)), Err(CloseError));
+        assert!(executor.shared.unretired());
+        assert_eq!(executor.close_failure(), Some(CloseFailure::Unretired));
+        for _ in 0..2 {
+            assert_eq!(executor.close(Duration::ZERO), Err(CloseError));
+        }
+    }
+
+    #[test]
+    fn close_timeout_is_local_to_the_caller() {
+        let (release_tx, release) = mpsc::channel();
+        let (executor, done) = executor_with_worker(move |_| release.recv().unwrap());
+        let first_close = executor.close(Duration::ZERO);
+        let second_close = executor.close(Duration::ZERO);
+        release_tx.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first_close, Err(CloseError));
+        assert_eq!(second_close, Err(CloseError));
+        assert_eq!(executor.close(Duration::from_secs(5)), Ok(()));
+        assert_eq!(executor.close(Duration::ZERO), Ok(()));
+    }
+
+    fn write_job() -> Job {
+        Job {
+            direction: Direction::Write,
+            ios: vec![Io {
+                file_offset: 0,
+                address: ALIGNMENT,
+                len: ALIGNMENT,
+            }],
+        }
+    }
+
+    fn queue_write(executor: &Executor, done: impl FnOnce(JobReport) + Send + 'static) {
+        executor.submit(write_job(), done).unwrap();
+    }
+
+    #[test]
+    fn worker_completion_can_close_without_waiting_for_itself() {
+        let timeout = Duration::from_secs(5);
+        for already_closing in [false, true] {
+            let (start_tx, start) = mpsc::channel();
+            let (ready_tx, ready) = mpsc::channel();
+            let (report_tx, report) = mpsc::channel();
+            let (executor, exited) = executor_with_worker(move |shared| {
+                start.recv_timeout(timeout).unwrap();
+                let finished = {
+                    let mut queues = shared.queues.lock();
+                    queues.release_write();
+                    let chunk = queues.next(shared.limits).unwrap();
+                    queues.finish(chunk, Ok(())).unwrap()
+                };
+                ready_tx.send(()).unwrap();
+                report.recv_timeout(timeout).unwrap();
+                dispatch::report(vec![finished]);
+            });
+            let executor = Arc::new(executor);
+            let callback_executor = executor.clone();
+            let (inner_tx, inner) = mpsc::channel();
+            queue_write(&executor, move |report| {
+                assert_eq!(report.outcome, Ok(()));
+                let started = Instant::now();
+                let result = callback_executor.close(timeout);
+                inner_tx.send((result, started.elapsed())).unwrap();
+            });
+            start_tx.send(()).unwrap();
+            ready.recv_timeout(timeout).unwrap();
+
+            let (cancelled_tx, cancelled) = mpsc::channel();
+            queue_write(&executor, move |report| {
+                cancelled_tx.send(report.outcome).unwrap();
+            });
+            let closer = already_closing.then(|| {
+                let executor = executor.clone();
+                thread::spawn(move || executor.close(timeout))
+            });
+            if already_closing {
+                assert_eq!(
+                    cancelled.recv_timeout(timeout).unwrap(),
+                    Err(IoError::Cancelled)
+                );
+            }
+
+            report_tx.send(()).unwrap();
+            let (result, elapsed) = inner.recv_timeout(timeout + timeout).unwrap();
+            assert_eq!(result, Err(CloseError));
+            assert!(elapsed < timeout / 2, "{elapsed:?}");
+            if !already_closing {
+                assert_eq!(
+                    cancelled.recv_timeout(timeout).unwrap(),
+                    Err(IoError::Cancelled)
+                );
+            }
+            assert_eq!(
+                executor.submit(write_job(), |_| {}),
+                Err(SubmitError::Closed)
+            );
+            exited.recv_timeout(timeout).unwrap();
+            if let Some(closer) = closer {
+                assert_eq!(closer.join().unwrap(), Ok(()));
+            }
+            assert_eq!(executor.close(timeout), Ok(()));
+        }
+    }
+
+    struct PanicOnDrop(mpsc::Sender<()>);
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+            panic!("cancellation panic payload panicked in Drop");
+        }
+    }
+
+    #[test]
+    fn close_contains_cancellation_panics_and_still_waits_for_workers() {
+        let timeout = Duration::from_secs(10);
+        let (release_tx, release) = mpsc::channel();
+        let (executor, exited) =
+            executor_with_worker(move |_| release.recv_timeout(timeout).unwrap());
+        let executor = Arc::new(executor);
+        let (dropped_tx, dropped) = mpsc::channel();
+        queue_write(&executor, move |_| {
+            panic::panic_any(PanicOnDrop(dropped_tx))
+        });
+        let (cancelled_tx, cancelled) = mpsc::channel();
+        queue_write(&executor, move |report| {
+            cancelled_tx.send(report.outcome).unwrap();
+        });
+
+        let closer = executor.clone();
+        let (closed_tx, closed) = mpsc::channel();
+        let closer = thread::spawn(move || closed_tx.send(closer.close(timeout)).unwrap());
+        assert_eq!(
+            cancelled.recv_timeout(timeout).unwrap(),
+            Err(IoError::Cancelled)
+        );
+        dropped.recv_timeout(timeout).unwrap();
+        assert_eq!(
+            closed.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        release_tx.send(()).unwrap();
+        exited.recv_timeout(timeout).unwrap();
+        assert_eq!(closed.recv_timeout(timeout).unwrap(), Err(CloseError));
+        closer.join().unwrap();
+        assert_eq!(executor.close(Duration::ZERO), Err(CloseError));
+    }
+
+    #[test]
+    fn close_returns_promptly_if_reaper_spawn_fails_and_a_callback_panics() {
+        let (executor, _) = executor_with_worker(|_| {});
+        executor.lifecycle.state.lock().reaper_spawn_error =
+            Some(io::Error::from_raw_os_error(libc::EAGAIN));
+        let (cancelled_tx, cancelled) = mpsc::channel();
+        queue_write(&executor, move |report| {
+            cancelled_tx.send(report.outcome).unwrap();
+            panic!("cancellation callback panic");
+        });
+
+        let timeout = Duration::from_secs(10);
+        let started = Instant::now();
+        assert_eq!(executor.close(timeout), Err(CloseError));
+        let elapsed = started.elapsed();
+        assert!(elapsed < timeout / 2, "{elapsed:?}");
+        assert_eq!(cancelled.try_recv().unwrap(), Err(IoError::Cancelled));
+        assert!(!executor.lifecycle.state.lock().threads.is_empty());
+        assert_eq!(executor.close(Duration::ZERO), Err(CloseError));
+    }
+
+    #[test]
+    fn dropping_executor_during_unwind_contains_cancellation_panics() {
+        let (executor, _) = executor_with_worker(|shared| dispatch::pace(shared, 1, ALIGNMENT));
+        let lifecycle = executor.lifecycle.clone();
+        let (dropped_tx, dropped) = mpsc::channel();
+        queue_write(&executor, move |_| {
+            panic::panic_any(PanicOnDrop(dropped_tx))
+        });
+
+        let payload = panic::catch_unwind(AssertUnwindSafe(move || {
+            let _executor = executor;
+            panic!("outer panic");
+        }))
+        .unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"outer panic"));
+        dropped.try_recv().unwrap();
+        assert_eq!(
+            lifecycle.state.lock().failure,
+            Some(CloseFailure::CallbackPanic)
+        );
+    }
+
+    #[test]
+    fn cancelled_callback_can_close_reentrantly() {
+        let (executor, exited) = executor_with_worker(|_| {});
+        exited.recv_timeout(Duration::from_secs(10)).unwrap();
+        let executor = Arc::new(executor);
+        let callback_executor = executor.clone();
+        let (inner_tx, inner) = mpsc::channel();
+        queue_write(&executor, move |report| {
+            assert_eq!(report.outcome, Err(IoError::Cancelled));
+            let started = Instant::now();
+            let result = callback_executor.close(Duration::from_secs(2));
+            inner_tx.send((result, started.elapsed())).unwrap();
+        });
+        let (outer_tx, outer) = mpsc::channel();
+        let closer = executor.clone();
+        let thread = thread::spawn(move || {
+            outer_tx
+                .send(closer.close(Duration::from_secs(10)))
+                .unwrap();
+        });
+        let (result, elapsed) = inner.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(result, Ok(()));
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        assert_eq!(outer.recv_timeout(Duration::from_secs(10)).unwrap(), Ok(()));
+        thread.join().unwrap();
+        assert_eq!(executor.close(Duration::ZERO), Ok(()));
+    }
+
+    #[test]
+    fn concurrent_close_times_out_while_cancellation_callbacks_are_running() {
+        let (executor, exited) = executor_with_worker(|_| {});
+        exited.recv_timeout(Duration::from_secs(10)).unwrap();
+        let executor = Arc::new(executor);
+        let (entered_tx, entered) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        queue_write(&executor, move |_| {
+            entered_tx.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        let closer = executor.clone();
+        let thread = thread::spawn(move || closer.close(Duration::from_secs(10)));
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(executor.close(Duration::from_millis(10)), Err(CloseError));
+        assert_eq!(
+            executor.submit(write_job(), |_| {}),
+            Err(SubmitError::Closed)
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(thread.join().unwrap(), Ok(()));
+        assert_eq!(executor.close(Duration::ZERO), Ok(()));
+    }
+
+    #[test]
+    fn a_close_caller_counts_time_spent_in_its_cancellation_callbacks() {
+        let (release_tx, release) = mpsc::channel();
+        let (executor, _) = executor_with_worker(move |_| release.recv().unwrap());
+        let timeout = Duration::from_millis(5);
+        queue_write(&executor, move |_| thread::sleep(timeout));
+        let result = executor.close(timeout);
+        release_tx.send(()).unwrap();
+        assert_eq!(result, Err(CloseError));
+        assert_eq!(executor.close(Duration::from_secs(5)), Ok(()));
+    }
+
+    #[test]
+    fn an_idle_executor_closes_cleanly_during_an_outer_unwind() {
+        struct CloseOnDrop(Executor, mpsc::Sender<Result<(), CloseError>>);
+
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                self.1.send(self.0.close(Duration::from_secs(10))).unwrap();
+            }
+        }
+
+        let (executor, _) = executor_with_worker(|shared| dispatch::pace(shared, 1, ALIGNMENT));
+        let (closed_tx, closed) = mpsc::channel();
+        let payload = panic::catch_unwind(AssertUnwindSafe(move || {
+            let _executor = CloseOnDrop(executor, closed_tx);
+            panic!("outer panic");
+        }))
+        .unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"outer panic"));
+        assert_eq!(closed.recv().unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn close_can_time_out_after_worker_body_exits_but_before_thread_teardown() {
+        struct BlockOnDrop {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+            exited: mpsc::Sender<()>,
+        }
+
+        impl Drop for BlockOnDrop {
+            fn drop(&mut self) {
+                let _ = self.entered.send(());
+                let _ = self.release.recv();
+                let _ = self.exited.send(());
+            }
+        }
+
+        thread_local! {
+            static THREAD_TEARDOWN: RefCell<Option<BlockOnDrop>> = const { RefCell::new(None) };
+        }
+
+        let (entered_tx, entered) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        let (exited_tx, exited) = mpsc::channel();
+        let (executor, _) = executor_with_worker(move |_| {
+            THREAD_TEARDOWN.with(|state| {
+                state.replace(Some(BlockOnDrop {
+                    entered: entered_tx,
+                    release,
+                    exited: exited_tx,
+                }));
+            });
+        });
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (result_tx, result) = mpsc::channel();
+        let closer = thread::spawn(move || {
+            result_tx
+                .send(executor.close(Duration::from_millis(50)))
+                .unwrap();
+        });
+        let result = result.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        exited.recv_timeout(Duration::from_secs(10)).unwrap();
+        closer.join().unwrap();
+        assert_eq!(result.unwrap(), Err(CloseError));
+    }
+
+    #[test]
+    fn start_rejects_unmapped_memory_for_both_backends() {
+        let dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!("ts-disk-start-unmapped-{}", std::process::id()));
+        for backend in [Backend::IoUring, Backend::Psync] {
+            let file = DiskFile::create(&path, ALIGNMENT as u64).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert!(matches!(
+                Executor::start(file, &[(0, ALIGNMENT)], start_config(backend)),
+                Err(StartError::Memory("region is not mapped"))
+            ));
+        }
+    }
+
+    #[test]
+    fn start_rejects_a_region_with_an_unmapped_suffix_for_both_backends() {
+        // Reserve enough address space that parallel tests are unlikely to
+        // fill the hole. Keep ownership of only the half that stays mapped.
+        const HALF: usize = 32 * 1024 * 1024;
+        struct Mapping {
+            base: *mut libc::c_void,
+            len: usize,
+        }
+        impl Drop for Mapping {
+            fn drop(&mut self) {
+                // SAFETY: this range is still owned by this mapping.
+                unsafe { libc::munmap(self.base, self.len) };
+            }
+        }
+        // SAFETY: mmap creates a new anonymous reservation.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 * HALF,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let mut mapping = Mapping {
+            base,
+            len: 2 * HALF,
+        };
+        let dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!("ts-disk-start-hole-{}", std::process::id()));
+        let files = [Backend::IoUring, Backend::Psync]
+            .map(|backend| (backend, DiskFile::create(&path, ALIGNMENT as u64).unwrap()));
+        std::fs::remove_file(&path).unwrap();
+        // SAFETY: this is the upper half of the reservation we own.
+        assert_eq!(
+            unsafe { libc::munmap(base.cast::<u8>().add(HALF).cast(), HALF) },
+            0
+        );
+        mapping.len = HALF;
+        for (backend, file) in files {
+            assert!(matches!(
+                Executor::start(file, &[(base as usize, 2 * HALF)], start_config(backend)),
+                Err(StartError::Memory("region is not mapped"))
+            ));
+        }
+    }
+
+    fn start_config(backend: Backend) -> ExecutorConfig {
+        ExecutorConfig {
+            backend,
+            queue_depth: 1,
+            write_queue_depth: 1,
+            max_io_bytes: ALIGNMENT,
+            write_bytes_per_second: ALIGNMENT as u64,
+        }
+    }
+
+    #[test]
+    fn reaper_spawn_failure_preserves_an_earlier_unretired_failure() {
+        let (executor, _) = executor_with_worker(|_| panic!("first worker panic"));
+        let timeout = Duration::from_secs(10);
+        let lifecycle = &executor.lifecycle;
+        let mut state = lifecycle.state.lock();
+        let wait =
+            lifecycle
+                .changed
+                .wait_while_for(&mut state, |state| state.failure.is_none(), timeout);
+        assert!(!wait.timed_out());
+        assert_eq!(state.failure, Some(CloseFailure::WorkerPanic));
+        drop(state);
+        executor
+            .spawn("test-unretired-worker".to_owned(), |shared| {
+                shared.mark_unretired();
+            })
+            .unwrap();
+        let mut state = lifecycle.state.lock();
+        let wait = lifecycle.changed.wait_while_for(
+            &mut state,
+            |state| state.failure == Some(CloseFailure::WorkerPanic),
+            timeout,
+        );
+        assert!(!wait.timed_out());
+        assert_eq!(state.failure, Some(CloseFailure::Unretired));
+        state.reaper_spawn_error = Some(io::Error::from_raw_os_error(libc::EAGAIN));
+        drop(state);
+
+        let started = Instant::now();
+        assert_eq!(executor.close(timeout), Err(CloseError));
+        assert!(started.elapsed() < timeout / 2);
+        assert_eq!(executor.close_failure(), Some(CloseFailure::Unretired));
     }
 }

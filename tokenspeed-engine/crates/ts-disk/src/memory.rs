@@ -23,6 +23,32 @@
 
 use std::{io, ptr::NonNull};
 
+/// Whether Linux VMAs cover the entire range, regardless of access permissions.
+pub(crate) fn is_range_mapped(address: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    // SAFETY: sysconf takes a constant and does not dereference a pointer.
+    let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .expect("sysconf(_SC_PAGESIZE)");
+    assert!(
+        page_size.is_power_of_two(),
+        "page size must be a power of two"
+    );
+    let page_mask = page_size - 1;
+    let page_start = address & !page_mask;
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    let Some(aligned_end) = end.checked_add(page_mask).map(|end| end & !page_mask) else {
+        return false;
+    };
+    let aligned_len = aligned_end - page_start;
+    // SAFETY: msync takes a virtual address and length, which need not be mapped.
+    // With flags 0 it checks VMA coverage without accessing pages or syncing data.
+    unsafe { libc::msync(page_start as *mut libc::c_void, aligned_len, 0) == 0 }
+}
+
 /// An anonymous private mapping, unmapped on drop.
 #[derive(Debug)]
 pub struct Memory {

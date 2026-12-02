@@ -28,7 +28,11 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    os::fd::{AsRawFd, OwnedFd},
+    io,
+    os::fd::{AsRawFd, OwnedFd, RawFd},
+    panic::{self, AssertUnwindSafe},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -42,14 +46,38 @@ pub(crate) type Done = Box<dyn FnOnce(JobReport) + Send>;
 /// Jobs that ended under the lock, reported after it is released.
 pub(crate) type Finished = Vec<(Done, JobReport)>;
 
-pub(crate) fn report(finished: Finished) {
+/// Deliver the whole batch before propagating a callback panic. Returns true
+/// if a panic was caught while the reporting thread was already unwinding.
+pub(crate) fn report(finished: Finished) -> bool {
+    let mut first_panic = None;
     for (done, report) in finished {
-        done(report);
+        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| done(report))) {
+            if first_panic.is_none() {
+                first_panic = Some(payload);
+            } else {
+                discard_panic(payload);
+            }
+        }
+    }
+    let Some(payload) = first_panic else {
+        return false;
+    };
+    if !thread::panicking() {
+        panic::resume_unwind(payload);
+    }
+    discard_panic(payload);
+    true
+}
+
+pub(crate) fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
+    // A panic payload can have a destructor that panics as well.
+    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(payload);
     }
 }
 
 /// One request to the kernel: `len` bytes between `file_offset` and
-/// `address`, all inside the fixed buffer `buffer`.
+/// `address`, all inside the registered memory piece indexed by `piece`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Chunk {
     pub job: u64,
@@ -57,7 +85,7 @@ pub(crate) struct Chunk {
     pub file_offset: u64,
     pub address: usize,
     pub len: usize,
-    pub buffer: u16,
+    pub piece: u16,
 }
 
 struct JobEntry {
@@ -184,8 +212,13 @@ impl Queues {
             .expect("an issued chunk's job");
         entry.inflight -= 1;
         if let Err(error) = result {
-            entry.error.get_or_insert(error);
-            // Its other chunks are not issued: the job failed already.
+            match error {
+                IoError::Cancelled => entry.cancelled = true,
+                error => {
+                    entry.error.get_or_insert(error);
+                }
+            }
+            // An error or cancellation stops the job's remaining queued chunks.
             if entry.queued > 0 {
                 entry.queued = 0;
                 self.drop_queued(chunk.job);
@@ -205,21 +238,43 @@ impl Queues {
         self.end_if_retired(job)
     }
 
+    pub(crate) fn cancelled(&self, job: u64) -> bool {
+        self.jobs
+            .get(&job)
+            .expect("an issued chunk's job")
+            .cancelled
+    }
+
     /// Refuse new jobs and cancel every queued chunk; what is in flight
     /// still retires.
     pub(crate) fn close(&mut self) -> Finished {
         self.closing = true;
-        let jobs: Vec<u64> = self.jobs.keys().copied().collect();
+        self.reads.clear();
+        self.writes.clear();
+        self.backlog.clear();
+        let jobs: Vec<u64> = self
+            .jobs
+            .iter_mut()
+            .filter_map(|(&job, entry)| {
+                entry.cancelled = true;
+                entry.queued = 0;
+                (entry.inflight == 0).then_some(job)
+            })
+            .collect();
         jobs.into_iter()
-            .filter_map(|job| self.cancel(job))
+            .filter_map(|job| self.end_if_retired(job))
             .collect()
     }
 
-    /// The backend can no longer reap what it issued: issue nothing more.
-    /// The jobs in flight never report, so whatever they name stays held.
-    pub(crate) fn break_down(&mut self) -> Finished {
+    /// Stop issuing work. Live sibling workers can still retire the chunks
+    /// they are handling and report their jobs.
+    fn break_down(&mut self) -> Finished {
         self.broken = true;
         self.close()
+    }
+
+    pub(crate) fn has_inflight(&self) -> bool {
+        self.inflight_reads != 0 || self.inflight_writes != 0
     }
 
     pub(crate) fn closing(&self) -> bool {
@@ -312,6 +367,8 @@ pub(crate) struct Shared {
     pub(crate) limits: Limits,
     /// The io_uring thread's wake-up: it waits in the kernel, not on `work`.
     pub(crate) eventfd: Option<OwnedFd>,
+    /// Set once the executor can no longer prove kernel I/O retired.
+    unretired: AtomicBool,
 }
 
 impl Shared {
@@ -321,24 +378,67 @@ impl Shared {
             work: Condvar::new(),
             limits,
             eventfd,
+            unretired: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn break_down(
+        &self,
+        completed: impl IntoIterator<Item = (Chunk, Result<(), IoError>)>,
+        unsubmitted: impl IntoIterator<Item = Chunk>,
+    ) -> Finished {
+        let mut queues = self.queues.lock();
+        let mut finished = Vec::new();
+        for (chunk, outcome) in completed {
+            finished.extend(queues.finish(chunk, outcome));
+        }
+        finished.extend(queues.break_down());
+        // The worker can still retire chunks that no kernel request owns.
+        for chunk in unsubmitted {
+            finished.extend(queues.finish(chunk, Ok(())));
+        }
+        drop(queues);
+        self.wake();
+        finished
+    }
+
+    pub(crate) fn mark_unretired(&self) {
+        self.unretired.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn unretired(&self) -> bool {
+        self.unretired.load(Ordering::Acquire)
     }
 
     /// Tell every thread the queues changed.
     pub(crate) fn wake(&self) {
         self.work.notify_all();
         if let Some(eventfd) = &self.eventfd {
-            let one = 1u64;
-            // SAFETY: writes eight bytes from a local into an eventfd this
-            // value owns. A failure only means the counter is saturated, so
-            // a wake-up is pending anyway.
-            unsafe {
-                libc::write(
-                    eventfd.as_raw_fd(),
-                    (&one as *const u64).cast(),
-                    std::mem::size_of::<u64>(),
-                );
+            if let Err(error) = notify_eventfd(eventfd.as_raw_fd()) {
+                tracing::error!(%error, "signalling the disk executor eventfd failed");
             }
+        }
+    }
+}
+
+fn notify_eventfd(fd: RawFd) -> io::Result<()> {
+    let one = 1u64.to_ne_bytes();
+    loop {
+        // SAFETY: the fd is owned by Shared and the stack array holds eight bytes.
+        let written = unsafe { libc::write(fd, one.as_ptr().cast(), one.len()) };
+        if written == one.len() as isize {
+            return Ok(());
+        }
+        let error = if written < 0 {
+            io::Error::last_os_error()
+        } else {
+            io::Error::new(io::ErrorKind::InvalidData, "short eventfd transfer")
+        };
+        match error.kind() {
+            io::ErrorKind::Interrupted => continue,
+            // A saturated counter already has a wake-up pending.
+            io::ErrorKind::WouldBlock => return Ok(()),
+            _ => return Err(error),
         }
     }
 }
@@ -416,7 +516,7 @@ mod tests {
             file_offset: 0,
             address: 0,
             len,
-            buffer: 0,
+            piece: 0,
         }
     }
 
@@ -503,6 +603,34 @@ mod tests {
     }
 
     #[test]
+    fn a_chunk_error_takes_precedence_over_a_cancelled_chunk() {
+        let cancelled = Err(IoError::Cancelled);
+        let failed = Err(IoError::Os(libc::EIO));
+        for (first_result, second_result) in [
+            (cancelled.clone(), failed.clone()),
+            (failed.clone(), cancelled),
+        ] {
+            let mut queues = Queues::default();
+            let (done, seen) = recorder();
+            admit_chunks(
+                &mut queues,
+                Direction::Read,
+                [chunk(Direction::Read, 1), chunk(Direction::Read, 1)],
+                done,
+                Instant::now(),
+            );
+            let first = queues.next(LIMITS).unwrap();
+            let second = queues.next(LIMITS).unwrap();
+            assert!(queues.finish(first, first_result).is_none());
+            let (done, report) = queues.finish(second, second_result).unwrap();
+            done(report);
+            assert_eq!(*seen.lock(), [Err(IoError::Os(libc::EIO))]);
+            assert_eq!(queues.stats().failed_jobs, 1);
+            assert_eq!(queues.stats().cancelled_jobs, 0);
+        }
+    }
+
+    #[test]
     fn a_cancelled_job_waits_for_its_chunks_in_flight() {
         let mut queues = Queues::default();
         let (done, _) = recorder();
@@ -538,6 +666,29 @@ mod tests {
         // Nothing of it reached the kernel.
         assert_eq!(finished[0].1.queued, None);
         assert!(queues.closing() && queues.drained());
+    }
+
+    #[test]
+    fn report_delivers_the_batch_before_resuming_the_first_panic() {
+        let mut queues = Queues::default();
+        let (done, seen) = recorder();
+        let callbacks: [Done; 3] = [
+            Box::new(|_| panic!("first callback")),
+            done,
+            Box::new(|_| panic!("last callback")),
+        ];
+        for done in callbacks {
+            queues.admit(
+                Direction::Read,
+                [chunk(Direction::Read, 1)],
+                done,
+                Instant::now(),
+            );
+        }
+        let finished = queues.close();
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| report(finished))).unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"first callback"));
+        assert_eq!(*seen.lock(), vec![Err(IoError::Cancelled)]);
     }
 
     #[test]
