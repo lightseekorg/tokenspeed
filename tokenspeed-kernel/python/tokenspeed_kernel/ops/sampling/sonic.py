@@ -566,6 +566,7 @@ def _draw(
     shard: VocabShard | None,
     ancestors: Tensor | None = None,
     steps: Tensor | None = None,
+    count_weights: Tensor | None = None,
 ) -> Tensor:
     """One token per logits row: the draw of ``sample``, or of ``tree_targets`` with ``ancestors`` and ``steps``."""
     _check_offsets(logits, scratchpad)
@@ -666,6 +667,7 @@ def _draw(
         **merged,
         whole=True,
         u_ptr=steps,
+        count_weights=count_weights,
         num_warps=config.second_warps,
     )
     return tokens
@@ -681,8 +683,10 @@ def sample(
     config: SonicConfig,
     enable_pdl: bool,
     shard: VocabShard | None = None,
+    *,
+    count_weights: Tensor | None = None,
 ) -> Tensor:
-    """Draw one token per logits row from its slot's distribution, counting it in the slot's decode counts.
+    """Draw one token per logits row from its slot's distribution, counting emitted tokens in the slot's decode counts.
 
     Args:
         logits: ``[B, V]`` bf16 or fp32 logits, or this rank's ``[B, V_s]``
@@ -691,6 +695,7 @@ def sample(
         slots: ``[B]`` int64 slot of each row.
         offsets: ``[P]`` int64 Philox offset of each slot (the drawn token's position).
         tokens: ``[B, 1]`` int32 output.
+        count_weights: Optional contiguous ``[B]`` emission mask. Omit to count every draw.
         scratchpad: ``[B, >= scratchpad_columns(V)]`` uint32 keys.
         config: The launch config (``pick``, over the shard's columns with ``shard``).
         enable_pdl: Launch with programmatic dependent launch.
@@ -704,8 +709,26 @@ def sample(
         ValueError: The logits are neither bf16 nor fp32, or a row offset
             would pass ``MAX_OFFSET``.
     """
+    if count_weights is not None and (
+        count_weights.shape != (logits.shape[0],)
+        or not count_weights.is_contiguous()
+        or count_weights.dtype != torch.int32
+        or count_weights.device != logits.device
+    ):
+        raise ValueError(
+            "count_weights must be one contiguous int32 per logits row on the same device"
+        )
     return _draw(
-        logits, state, slots, offsets, tokens, scratchpad, config, enable_pdl, shard
+        logits,
+        state,
+        slots,
+        offsets,
+        tokens,
+        scratchpad,
+        config,
+        enable_pdl,
+        shard,
+        count_weights=count_weights,
     )
 
 

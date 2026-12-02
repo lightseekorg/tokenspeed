@@ -1854,6 +1854,13 @@ For orientation, one `EventLoop::round`:
    ended, send the round's outputs with the scheduler's load, resolve any
    pending pause or release drain, and send the control replies.
 
+On a D node, attention backends that validate landed cache pages can opt in to
+remote admission metadata. Before the pull, the executor copies each admitted
+slot's request ID, absolute prompt length and raw destination rows for every
+cache group. A hybrid backend forwards the same snapshot to its children;
+slot-only children still receive their slot indices. After the transfer succeeds,
+the backend receives that slot's readiness hook before its first decode.
+
 ## Startup process ownership
 
 The launcher starts every local rank before waiting for readiness, and
