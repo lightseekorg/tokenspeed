@@ -214,3 +214,93 @@ def test_w8a16_explicit_unavailable_kernel_is_not_replaced():
             plan_w8a16_fp8_block_mm(
                 input_size=256, output_size=256, batch_invariant=False
             )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("offset_input", [None, "codes", "scales"])
+def test_weight_loading_validates_alignment_for_selected_plan(
+    monkeypatch, fused, offset_input
+):
+    from tokenspeed_kernel.ops.gemm import plan_dense_gemm
+    from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
+    from tokenspeed_kernel.selection import kernel_override
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+
+    def reference_projection(x, codes, scales, out):
+        weight = (
+            codes.float() * scales.repeat_interleave(128, 0).repeat_interleave(128, 1)
+        ).bfloat16()
+        out.copy_((x.float() @ weight.float().T).bfloat16())
+
+    # Bind a real reference provider without requiring an optional fused library.
+    registry = KernelRegistry.get()
+    snapshot = registry.snapshot()
+    try:
+        registry.register(
+            KernelSpec(
+                name="reference_w8a16_load_alignment",
+                family="gemm",
+                mode="w8a16_fp8_block_mm",
+                solution="reference",
+                format_signatures=frozenset(
+                    {
+                        format_signature(
+                            a=dense_tensor_format(torch.bfloat16),
+                            b=dense_tensor_format(torch.float8_e4m3fn),
+                            scales=dense_tensor_format(torch.float32),
+                        )
+                    }
+                ),
+            ),
+            reference_projection,
+        )
+        with torch.device("cuda"), kernel_override(
+            "gemm", "w8a16_fp8_block_mm", "reference_w8a16_load_alignment"
+        ):
+            layer = ReplicatedLinear(
+                256,
+                256,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=W8A16Fp8BlockConfig(ignored_layers=[]),
+                prefix="ffn",
+            )
+    finally:
+        registry.restore(snapshot)
+    if not fused:
+        # Explicitly cover the composite even when a fused provider is installed.
+        layer.quant_method.kernel_plan = plan_dense_gemm(
+            mode="mm",
+            input_size=256,
+            output_size=256,
+            dtype=torch.bfloat16,
+            batch_size=None,
+            batch_invariant=False,
+        )
+    layer.weight.data.copy_(
+        torch.randn(256, 256, device="cuda").to(torch.float8_e4m3fn)
+    )
+    layer.weight_scale_inv.data.fill_(0.125)
+    if offset_input is not None:
+        tensor = layer.weight if offset_input == "codes" else layer.weight_scale_inv
+        storage = tensor.new_empty(tensor.numel() + 1)
+        view = storage[1:].view(tensor.shape)
+        view.copy_(tensor)
+        tensor.data = view
+        assert tensor.is_contiguous() and tensor.data_ptr() % 16 != 0
+    addresses = [p.data_ptr() for p in layer.parameters()]
+    if fused and offset_input is not None:
+        # Loading must fail before the first forward, without replacing storage.
+        with pytest.raises(ValueError, match=f"16-byte-aligned {offset_input}"):
+            layer.quant_method.process_weights_after_loading(layer)
+    else:
+        layer.quant_method.process_weights_after_loading(layer)
+        x = torch.randn(3, 256, dtype=torch.bfloat16, device="cuda")
+        weight = (layer.weight.float() * 0.125).bfloat16()
+        expected = (x.float() @ weight.float().T).bfloat16()
+        actual, _ = layer(x)
+        torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+    assert [p.data_ptr() for p in layer.parameters()] == addresses

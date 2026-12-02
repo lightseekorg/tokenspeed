@@ -437,9 +437,11 @@ must constrain the static `n`/`k` traits so its row byte widths, including
 
 The fixed plan includes operand, scale and output base-pointer alignment. For
 fused dispatch, canonical codes and scales must already have 16-byte-aligned
-base pointers. The wrapper rejects unaligned weight views instead of copying
-the full weight on every forward. It normalizes only activation rows into
-aligned contiguous storage and validates the actual pointers before dispatch.
+base pointers. The runtime validates this when processing loaded weights so
+misaligned storage fails before serving. The wrapper also rejects unaligned
+weight views instead of copying the full weight on every forward. It normalizes
+only activation rows into aligned contiguous storage and validates the actual
+pointers before dispatch.
 Already aligned contiguous inputs pass through without a copy. The composite
 decoder keeps accepting unaligned weight views.
 

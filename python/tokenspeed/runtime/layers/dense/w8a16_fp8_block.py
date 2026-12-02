@@ -46,7 +46,7 @@ class W8A16Fp8BlockLinearMethod(LinearMethodBase):
         input_size,
         output_size,
         params_dtype,
-        **extra_weight_attrs
+        **extra_weight_attrs,
     ):
         if params_dtype != torch.bfloat16:
             raise ValueError("W8A16 block computation requires BF16 activations")
@@ -57,7 +57,7 @@ class W8A16Fp8BlockLinearMethod(LinearMethodBase):
             input_size,
             output_size,
             params_dtype,
-            **extra_weight_attrs
+            **extra_weight_attrs,
         )
         self.kernel_plan = plan_w8a16_fp8_block_mm(
             input_size=input_size_per_partition,
@@ -71,6 +71,15 @@ class W8A16Fp8BlockLinearMethod(LinearMethodBase):
         )
 
         validate_w8a16_weights(layer.weight, layer.weight_scale_inv)
+        if self.kernel_plan.mode != "mm":
+            for name, tensor in (
+                ("codes", layer.weight),
+                ("scales", layer.weight_scale_inv),
+            ):
+                if tensor.data_ptr() % 16:
+                    raise ValueError(
+                        f"W8A16 fused projection requires a 16-byte-aligned {name} base pointer"
+                    )
 
     def apply(self, layer, x, bias=None):
         if x.dtype != torch.bfloat16:
