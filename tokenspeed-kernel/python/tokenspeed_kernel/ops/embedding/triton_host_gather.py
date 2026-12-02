@@ -68,6 +68,12 @@ _SORT_MIN_ROWS = 32768
 # so more of them are in flight while each waits on the host link. Unsorted
 # lookups are small and run one row per program.
 _ROWS_PER_PROGRAM = 4
+# Canonical UE8M0 exponent for an all-zero / invalid row under the 1e-4 amax
+# floor: ceil_log2(1e-4 / 448.0) + 127 = 105 (2^-22).
+_FLOOR_EXPONENT = 105
+# Bound per-launch row span during in-place table canonicalization so a 100+ GB
+# host table completes in short kernels without tripping GPU watchdogs.
+_CANONICALIZE_CHUNK_ROWS = 4_194_304
 
 
 # Entry counts and tensor strides vary across batches and tables; keep them out
@@ -102,20 +108,27 @@ def _host_mxfp8_row_gather_kernel(
     index_stride_token,
     index_stride_column,
     table_stride,
-    DIM: tl.constexpr,
-    ROWS: tl.constexpr,
-    SORTED: tl.constexpr,
+    dim: tl.constexpr,
+    rows_per_program: tl.constexpr,
+    is_sorted: tl.constexpr,
+    canonical: tl.constexpr,
+    floor_exponent: tl.constexpr,
 ):
-    # Each program handles ROWS lookup entries. An entry loads a packed
-    # [codes | scales] row, rebuilds its FP32 values and quantizes them again
-    # with the group-32 UE8M0 rule (1e-4 amax floor), as quantizing the
-    # dequantized BF16 row would. SORTED entries come in table-row order and
-    # only the first entry of each run of equal ids (head[e] == e) reads the
-    # host; it writes its output row dst[e], which
+    # Each program handles rows_per_program lookup entries. When canonical is
+    # False, an entry loads a packed [codes | scales] row, rebuilds its FP32
+    # values and quantizes them again with the group-32 UE8M0 rule (1e-4 amax
+    # floor), as quantizing the dequantized BF16 row would. When canonical is
+    # True, the table was already canonicalized in place once after load, so
+    # valid rows copy their bytes directly and invalid ids emit zero codes
+    # with floor_exponent. When is_sorted is True, entries come in table-row
+    # order and only the first entry of each run of equal ids (head[e] == e)
+    # reads the host; it writes its output row dst[e], which
     # _copy_duplicate_rows_kernel then copies to the rest of the run.
-    entry = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    entry = tl.program_id(0).to(tl.int64) * rows_per_program + tl.arange(
+        0, rows_per_program
+    )
     live = entry < n_entries
-    if SORTED:
+    if is_sorted:
         idx = tl.load(ids_ptr + entry, mask=live, other=-1).to(tl.int64)
         dst = tl.load(dst_ptr + entry, mask=live, other=0).to(tl.int64)
         live = live & (tl.load(head_ptr + entry, mask=live, other=-1) == entry)
@@ -132,15 +145,83 @@ def _host_mxfp8_row_gather_kernel(
     host_rows = tl.cast(
         table_ptr + tl.where(valid, idx, 0) * table_stride, tl.pointer_type(tl.uint8)
     )
-    cols = tl.arange(0, DIM)
-    groups = tl.arange(0, DIM // 32)
+    cols = tl.arange(0, dim)
+    groups = tl.arange(0, dim // 32)
     codes = tl.load(host_rows[:, None] + cols[None, :], mask=valid[:, None], other=0)
+    if canonical:
+        exponents = tl.load(
+            host_rows[:, None] + dim + groups[None, :],
+            mask=valid[:, None],
+            other=floor_exponent,
+        )
+        tl.store(
+            codes_ptr + dst[:, None] * dim + cols[None, :],
+            codes,
+            mask=live[:, None],
+        )
+        tl.store(
+            scales_ptr + dst[:, None] * (dim // 32) + groups[None, :],
+            exponents,
+            mask=live[:, None],
+        )
+    else:
+        exponents = tl.load(
+            host_rows[:, None] + dim + groups[None, :], mask=valid[:, None], other=0
+        )
+        scale = (exponents.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+        values = tl.reshape(
+            codes.to(tl.float8e4nv, bitcast=True).to(tl.float32),
+            (rows_per_program, dim // 32, 32),
+        ) * tl.expand_dims(scale, 2)
+        amax = tl.maximum(tl.max(tl.abs(values), 2), 1.0e-4)
+        bits = (amax * (1.0 / 448.0)).to(tl.int32, bitcast=True)
+        exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+        inverse_scale = 1.0 / (exponent << 23).to(tl.float32, bitcast=True)
+        quantized = (values * tl.expand_dims(inverse_scale, 2)).to(tl.float8e4nv)
+        tl.store(
+            codes_ptr + dst[:, None] * dim + cols[None, :],
+            tl.reshape(quantized.to(tl.uint8, bitcast=True), (rows_per_program, dim)),
+            mask=live[:, None],
+        )
+        tl.store(
+            scales_ptr + dst[:, None] * (dim // 32) + groups[None, :],
+            exponent.to(tl.uint8),
+            mask=live[:, None],
+        )
+
+
+# Row bounds vary per table and chunk; keep them out of the compile key.
+@triton.jit(do_not_specialize=["start_row", "end_row"])
+def _canonicalize_mxfp8_table_kernel(
+    table_ptr,
+    start_row,
+    end_row,
+    table_stride,
+    dim: tl.constexpr,
+    rows_per_program: tl.constexpr,
+):
+    # Canonicalize [codes | scales] rows in place to the group-32 UE8M0
+    # activation rule (1e-4 amax floor), matching _host_mxfp8_row_gather_kernel
+    # bit for bit so canonical_mxfp8_row_gather needs no runtime requantization.
+    row = (
+        tl.program_id(0).to(tl.int64) * rows_per_program
+        + tl.arange(0, rows_per_program)
+        + start_row
+    )
+    live = row < end_row
+    host_rows = tl.cast(
+        table_ptr + tl.where(live, row, 0) * table_stride, tl.pointer_type(tl.uint8)
+    )
+    cols = tl.arange(0, dim)
+    groups = tl.arange(0, dim // 32)
+    codes = tl.load(host_rows[:, None] + cols[None, :], mask=live[:, None], other=0)
     exponents = tl.load(
-        host_rows[:, None] + DIM + groups[None, :], mask=valid[:, None], other=0
+        host_rows[:, None] + dim + groups[None, :], mask=live[:, None], other=0
     )
     scale = (exponents.to(tl.int32) << 23).to(tl.float32, bitcast=True)
     values = tl.reshape(
-        codes.to(tl.float8e4nv, bitcast=True).to(tl.float32), (ROWS, DIM // 32, 32)
+        codes.to(tl.float8e4nv, bitcast=True).to(tl.float32),
+        (rows_per_program, dim // 32, 32),
     ) * tl.expand_dims(scale, 2)
     amax = tl.maximum(tl.max(tl.abs(values), 2), 1.0e-4)
     bits = (amax * (1.0 / 448.0)).to(tl.int32, bitcast=True)
@@ -148,12 +229,12 @@ def _host_mxfp8_row_gather_kernel(
     inverse_scale = 1.0 / (exponent << 23).to(tl.float32, bitcast=True)
     quantized = (values * tl.expand_dims(inverse_scale, 2)).to(tl.float8e4nv)
     tl.store(
-        codes_ptr + dst[:, None] * DIM + cols[None, :],
-        tl.reshape(quantized.to(tl.uint8, bitcast=True), (ROWS, DIM)),
+        host_rows[:, None] + cols[None, :],
+        tl.reshape(quantized.to(tl.uint8, bitcast=True), (rows_per_program, dim)),
         mask=live[:, None],
     )
     tl.store(
-        scales_ptr + dst[:, None] * (DIM // 32) + groups[None, :],
+        host_rows[:, None] + dim + groups[None, :],
         exponent.to(tl.uint8),
         mask=live[:, None],
     )
@@ -169,31 +250,33 @@ def _copy_duplicate_rows_kernel(
     codes_ptr,
     scales_ptr,
     n_entries,
-    DIM: tl.constexpr,
-    ROWS: tl.constexpr,
+    dim: tl.constexpr,
+    rows_per_program: tl.constexpr,
 ):
     # Copy each sorted run's output row, written by its first entry, to the
     # output rows of the run's other entries.
-    entry = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    entry = tl.program_id(0).to(tl.int64) * rows_per_program + tl.arange(
+        0, rows_per_program
+    )
     live = entry < n_entries
     head = tl.load(head_ptr + entry, mask=live, other=0).to(tl.int64)
     duplicate = live & (head != entry)
     src = tl.load(dst_ptr + head, mask=duplicate, other=0).to(tl.int64)
     dst = tl.load(dst_ptr + entry, mask=duplicate, other=0).to(tl.int64)
-    cols = tl.arange(0, DIM)
-    groups = tl.arange(0, DIM // 32)
+    cols = tl.arange(0, dim)
+    groups = tl.arange(0, dim // 32)
     codes = tl.load(
-        codes_ptr + src[:, None] * DIM + cols[None, :], mask=duplicate[:, None]
+        codes_ptr + src[:, None] * dim + cols[None, :], mask=duplicate[:, None]
     )
     tl.store(
-        codes_ptr + dst[:, None] * DIM + cols[None, :], codes, mask=duplicate[:, None]
+        codes_ptr + dst[:, None] * dim + cols[None, :], codes, mask=duplicate[:, None]
     )
     scales = tl.load(
-        scales_ptr + src[:, None] * (DIM // 32) + groups[None, :],
+        scales_ptr + src[:, None] * (dim // 32) + groups[None, :],
         mask=duplicate[:, None],
     )
     tl.store(
-        scales_ptr + dst[:, None] * (DIM // 32) + groups[None, :],
+        scales_ptr + dst[:, None] * (dim // 32) + groups[None, :],
         scales,
         mask=duplicate[:, None],
     )
@@ -205,20 +288,13 @@ def _warmup_compile(kernel, *args, **kwargs) -> None:
         compiled._init_handles()
 
 
-@register_kernel(
-    "embedding",
-    "host_mxfp8_row_gather",
-    name="triton_host_mxfp8_row_gather",
-    solution="triton",
-    capability=_CAPABILITY,
-    signatures=_SIGNATURES,
-    priority=Priority.PORTABLE,
-)
-def triton_host_mxfp8_row_gather(
+def _launch_mxfp8_row_gather(
     table: torch.Tensor,
     indices: torch.Tensor,
     codes: torch.Tensor,
     scales: torch.Tensor,
+    *,
+    canonical: bool,
 ) -> None:
     dim = table.shape[1] // 33 * 32
     entries = indices.shape[0] * indices.shape[1]
@@ -230,8 +306,8 @@ def triton_host_mxfp8_row_gather(
         _host_mxfp8_row_gather_kernel[(entries,)](
             table_ptr=table_ptr,
             ids_ptr=indices,
-            dst_ptr=indices,  # Unused when SORTED=False.
-            head_ptr=indices,  # Unused when SORTED=False.
+            dst_ptr=indices,  # Unused when is_sorted=False.
+            head_ptr=indices,  # Unused when is_sorted=False.
             codes_ptr=codes_bytes,
             scales_ptr=scales,
             n_entries=entries,
@@ -240,9 +316,11 @@ def triton_host_mxfp8_row_gather(
             index_stride_token=indices.stride(0),
             index_stride_column=indices.stride(1),
             table_stride=table.stride(0),
-            DIM=dim,
-            ROWS=1,
-            SORTED=False,
+            dim=dim,
+            rows_per_program=1,
+            is_sorted=False,
+            canonical=canonical,
+            floor_exponent=_FLOOR_EXPONENT,
         )
         if is_warming_up():
             # Startup dummy forwards rarely reach _SORT_MIN_ROWS; precompile
@@ -267,9 +345,11 @@ def triton_host_mxfp8_row_gather(
                 index_stride_token=1,
                 index_stride_column=0,
                 table_stride=table.stride(0),
-                DIM=dim,
-                ROWS=_ROWS_PER_PROGRAM,
-                SORTED=True,
+                dim=dim,
+                rows_per_program=_ROWS_PER_PROGRAM,
+                is_sorted=True,
+                canonical=canonical,
+                floor_exponent=_FLOOR_EXPONENT,
             )
             _warmup_compile(
                 _copy_duplicate_rows_kernel,
@@ -278,8 +358,8 @@ def triton_host_mxfp8_row_gather(
                 codes_bytes,
                 scales,
                 1,
-                DIM=dim,
-                ROWS=_ROWS_PER_PROGRAM,
+                dim=dim,
+                rows_per_program=_ROWS_PER_PROGRAM,
             )
         return
     # Everything below stays on the device: no host sync on the number of
@@ -303,9 +383,11 @@ def triton_host_mxfp8_row_gather(
         index_stride_token=1,
         index_stride_column=0,
         table_stride=table.stride(0),
-        DIM=dim,
-        ROWS=_ROWS_PER_PROGRAM,
-        SORTED=True,
+        dim=dim,
+        rows_per_program=_ROWS_PER_PROGRAM,
+        is_sorted=True,
+        canonical=canonical,
+        floor_exponent=_FLOOR_EXPONENT,
     )
     _copy_duplicate_rows_kernel[grid](
         dst,
@@ -313,8 +395,8 @@ def triton_host_mxfp8_row_gather(
         codes_bytes,
         scales,
         entries,
-        DIM=dim,
-        ROWS=_ROWS_PER_PROGRAM,
+        dim=dim,
+        rows_per_program=_ROWS_PER_PROGRAM,
     )
     if is_warming_up():
         _warmup_compile(
@@ -331,10 +413,107 @@ def triton_host_mxfp8_row_gather(
             index_stride_token=indices.stride(0),
             index_stride_column=indices.stride(1),
             table_stride=table.stride(0),
-            DIM=dim,
-            ROWS=1,
-            SORTED=False,
+            dim=dim,
+            rows_per_program=1,
+            is_sorted=False,
+            canonical=canonical,
+            floor_exponent=_FLOOR_EXPONENT,
         )
+
+
+@register_kernel(
+    "embedding",
+    "host_mxfp8_row_gather",
+    name="triton_host_mxfp8_row_gather",
+    solution="triton",
+    capability=_CAPABILITY,
+    signatures=_SIGNATURES,
+    priority=Priority.PORTABLE,
+)
+def triton_host_mxfp8_row_gather(
+    table: torch.Tensor,
+    indices: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+) -> None:
+    _launch_mxfp8_row_gather(table, indices, codes, scales, canonical=False)
+
+
+@register_kernel(
+    "embedding",
+    "host_canonical_mxfp8_row_gather",
+    name="triton_host_canonical_mxfp8_row_gather",
+    solution="triton",
+    capability=_CAPABILITY,
+    signatures=_SIGNATURES,
+    priority=Priority.PORTABLE,
+)
+def triton_host_canonical_mxfp8_row_gather(
+    table: torch.Tensor,
+    indices: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+) -> None:
+    """Gather pre-canonicalized packed MXFP8 rows via Triton UVA reads.
+
+    Args:
+        table: GPU-visible uint8 ``[rows, D + D / 32]`` canonicalized table.
+        indices: CUDA int32/int64 ``[tokens, columns]`` row IDs.
+        codes: Contiguous E4M3 ``[tokens, columns * D]`` output tensor.
+        scales: Contiguous uint8 ``[tokens, columns * D / 32]`` output tensor.
+
+    Returns:
+        None. Writes gathered codes and scales into ``codes`` and ``scales``.
+    """
+    _launch_mxfp8_row_gather(table, indices, codes, scales, canonical=True)
+
+
+@register_kernel(
+    "embedding",
+    "host_canonicalize_mxfp8_table",
+    name="triton_host_canonicalize_mxfp8_table",
+    solution="triton",
+    capability=_CAPABILITY,
+    signatures=_SIGNATURES,
+    priority=Priority.PORTABLE,
+)
+def triton_host_canonicalize_mxfp8_table(
+    table: torch.Tensor,
+    start_row: int,
+    end_row: int,
+    device: torch.device,
+) -> None:
+    """Canonicalize packed MXFP8 table rows in place with Triton on GPU.
+
+    Processes ``[start_row, end_row)`` in bounded row chunks so large host
+    tables complete without long-running kernel timeouts.
+
+    Args:
+        table: GPU-visible uint8 ``[rows, D + D / 32]`` packed MXFP8 table.
+        start_row: Inclusive first row index to canonicalize.
+        end_row: Exclusive last row index to canonicalize.
+        device: CUDA/ROCm device on which to launch the canonicalization kernel.
+
+    Returns:
+        None. Rewrites ``table[start_row:end_row]`` in place.
+    """
+    dim = table.shape[1] // 33 * 32
+    if start_row >= end_row:
+        return
+    table_ptr = current_platform().device_visible_data_ptr(table)
+    table_stride = table.stride(0)
+    with torch.cuda.device(device):
+        for chunk_start in range(start_row, end_row, _CANONICALIZE_CHUNK_ROWS):
+            chunk_end = min(chunk_start + _CANONICALIZE_CHUNK_ROWS, end_row)
+            grid = (triton.cdiv(chunk_end - chunk_start, _ROWS_PER_PROGRAM),)
+            _canonicalize_mxfp8_table_kernel[grid](
+                table_ptr=table_ptr,
+                start_row=chunk_start,
+                end_row=chunk_end,
+                table_stride=table_stride,
+                dim=dim,
+                rows_per_program=_ROWS_PER_PROGRAM,
+            )
 
 
 def _next_power_of_2(n: int) -> int:
