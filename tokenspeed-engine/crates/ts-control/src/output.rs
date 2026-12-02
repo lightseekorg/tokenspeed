@@ -1121,6 +1121,17 @@ impl OutputProcessor {
             trace.transfer_done_ms = Some(trace.ms());
         }
         state.cached_tokens = cached_tokens;
+        if state.max_new_tokens == 0 {
+            state.request_timing.kv_ready(
+                EventStamp::at(kv_ready_at.0, kv_ready_at.1),
+                state.output_ids.len(),
+            );
+            if let Some(timings) = state.timings.as_mut() {
+                timings.mark_prefill_done(wall_seconds());
+            }
+            state.check_finished(false);
+            return;
+        }
         if state.full_vocab_top_k > 0 {
             let packed =
                 bootstrap_topk_row
@@ -1275,6 +1286,10 @@ impl OutputProcessor {
         self.sweep_pending_aborts();
         self.pending_aborts
             .push_back((rid.to_owned(), Instant::now()));
+    }
+
+    pub(crate) fn has_pending_abort(&self, rid: &str) -> bool {
+        self.pending_aborts.iter().any(|(id, _)| id == rid)
     }
 
     /// Drop aborts that waited too long for their request.
@@ -1809,8 +1824,16 @@ impl OutputProcessor {
                 _ => -1,
             };
             let before = state.output_ids.len();
+            // Prefill may sample a token even with no generation budget.
+            // Keep it for scheduler feedback, but omit it from client output.
+            let output_ids = if state.max_new_tokens == 0 {
+                state.check_finished(hostfunc);
+                &model_ids[..0]
+            } else {
+                model_ids.as_slice()
+            };
             let mut invalid_full_vocab = false;
-            for (j, &token) in model_ids.iter().enumerate() {
+            for (j, &token) in output_ids.iter().enumerate() {
                 let full_logprob = if state.full_vocab_top_k > 0 {
                     match result
                         .full_vocab_topk
@@ -1920,7 +1943,10 @@ impl OutputProcessor {
                     break;
                 }
             }
-            if self.role == Role::Plain && !is_decode && !state.output_ids.is_empty() {
+            if self.role == Role::Plain
+                && !is_decode
+                && (state.max_new_tokens == 0 || !state.output_ids.is_empty())
+            {
                 state
                     .request_timing
                     .kv_ready(EventStamp::now(), state.output_ids.len());
@@ -4584,6 +4610,127 @@ mod tests {
             .unwrap();
         assert_eq!(c.outputs[0].finish_reason, Some("length"));
         assert_eq!(c.events[1].kind, ForwardEventKind::Finish);
+    }
+
+    #[test]
+    fn zero_budget_finishes_prefill_without_emitting_the_sample() {
+        let mut p = processor(None);
+        register(&mut p, "r", 2, 0, &[]);
+        let c = p
+            .commit(&batch(&[("r", 1, 0, 2)], 1), None, &result(&[3], &[1]))
+            .unwrap();
+        assert!(c.outputs.is_empty());
+        let partial_timing =
+            p.state("r")
+                .unwrap()
+                .request_timing
+                .finish("plain", None, 0.0, &EventStamp::now());
+        assert!(partial_timing.events.kv_ready.is_none());
+        assert!(partial_timing.kv_output_tokens.is_none());
+
+        let c = p
+            .commit(&batch(&[("r", 1, 1, 2)], 1), None, &result(&[4], &[1]))
+            .unwrap();
+        let timing = c.outputs[0].request_timing.as_ref().unwrap();
+        assert!(timing.events.kv_ready.is_some());
+        assert_eq!(timing.kv_output_tokens, Some(0));
+        assert!(c.outputs[0].output_ids.is_empty());
+        assert_eq!(c.outputs[0].finish_reason, Some("length"));
+        assert_eq!(c.events[1].kind, ForwardEventKind::Finish);
+        assert_eq!(c.released, ["r"]);
+    }
+
+    #[test]
+    fn zero_budget_omits_full_vocab_rows_for_unemitted_tokens() {
+        for role in [Role::Plain, Role::Decode] {
+            for has_row in [false, true] {
+                let mut p =
+                    OutputProcessor::new(None, 1, None, role, false, NO_FINISH_LOG, false, None);
+                register_full_vocab(&mut p, 0, &[]);
+                let done = if role == Role::Decode {
+                    p.remote_prefill_done(
+                        "binary",
+                        3,
+                        0,
+                        has_row.then_some(-0.5),
+                        has_row.then(|| full_vocab_row(3)),
+                        (SystemTime::now(), Instant::now()),
+                    );
+                    p.finish_remote_prefill_only("binary")
+                } else {
+                    let forward = if has_row {
+                        full_vocab_result(&[3], &[1])
+                    } else {
+                        result(&[3], &[1])
+                    };
+                    p.commit(&batch(&[("binary", 2, 0, 2)], 1), None, &forward)
+                        .unwrap()
+                };
+                let output = &done.outputs[0];
+                assert_eq!(output.finish_reason, Some("length"));
+                assert!(output.output_ids.is_empty());
+                assert!(output.output_full_vocab_topk.is_empty());
+                assert_eq!(
+                    output.request_timing.as_ref().unwrap().kv_output_tokens,
+                    Some(0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_budget_returns_prompt_scores_without_emitting_the_sample() {
+        let mut p = processor(None);
+        let mut state = RequestState::new(vec![5, 6, 7], 0, BTreeSet::new(), true, None, true);
+        state.set_logprobs(crate::request::LogprobRequest {
+            start: 0,
+            top_logprobs_num: 0,
+            computes_prompt_logprobs: true,
+        });
+        register_state(&mut p, "r".to_owned(), state);
+        let prefill = batch(&[("r", 3, 0, 3)], 1);
+        let plan = p.logprob_plan(&prefill).input.unwrap();
+        let c = p
+            .commit(&prefill, Some(&plan), &scored(&plan, &[9]))
+            .unwrap();
+        let output = &c.outputs[0];
+        assert!(output.output_ids.is_empty());
+        assert_eq!(output.finish_reason, Some("length"));
+        let scores = output.input_logprobs.as_ref().unwrap();
+        assert_eq!(scores.ids, [5, 6, 7]);
+        assert_eq!(scores.values, [None, Some(0.0), Some(-1.0)]);
+    }
+
+    #[test]
+    fn zero_budget_finishes_remote_prefill_without_emitting_the_bootstrap() {
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Decode,
+            false,
+            NO_FINISH_LOG,
+            false,
+            None,
+        );
+        register(&mut p, "r", 2, 0, &[]);
+        let observed = (SystemTime::now(), Instant::now());
+        p.remote_prefill_done("r", 4, 0, None, None, observed);
+        let c = p.finish_remote_prefill_only("r");
+        let timing = c.outputs[0].request_timing.as_ref().unwrap();
+        assert_eq!(timing.kv_output_tokens, Some(0));
+        assert_eq!(
+            timing.events.kv_ready.as_ref().unwrap().ts_unix_ns,
+            observed
+                .0
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                .to_string(),
+        );
+        assert!(c.outputs[0].output_ids.is_empty());
+        assert_eq!(c.outputs[0].finish_reason, Some("length"));
+        assert_eq!(c.released, ["r"]);
     }
 
     #[test]

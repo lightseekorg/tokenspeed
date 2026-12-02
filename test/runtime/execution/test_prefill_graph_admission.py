@@ -89,6 +89,7 @@ def _graph(buckets, *, sizes, query, command, dp_size=1, narrowing=False):
         return command(bucket, bs)
 
     graph.attn_backend = SimpleNamespace(
+        prefill_graph_allows_empty_slots=False,
         admits_prefill_graph=lambda bucket, bs, mode: (
             mode.is_extend() and query(bucket, bs)
         ),
