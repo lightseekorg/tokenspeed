@@ -120,7 +120,7 @@ def _row_kernel_args(blocks, eps):
     )
 
 
-@pytest.mark.skipif(not current_platform().is_amd, reason="64-lane waves only")
+@pytest.mark.skipif(not current_platform().is_cdna4, reason="64-lane waves only")
 @pytest.mark.parametrize("T,KB", [(1, 1), (4, 6), (16, 11), (32, 3)])
 def test_pair_tiles_match_row_kernels_bitwise(T, KB):
     """The AMD [2, 4096] tiles keep each half's summation tree."""

@@ -29,8 +29,10 @@ if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
 
 from tokenspeed_kernel_amd.ops.gfx1250.attention.kda.attn_res import (
+    attn_res_partial_dual_gfx1250,
     attn_res_rmsnorm_gfx1250,
     gluon_attn_res_fwd_gfx1250,
+    gluon_attn_res_partial_dual_gfx1250,
 )
 
 HIDDEN = 7168
@@ -129,6 +131,86 @@ def test_attn_res_token_counts_reuse_compilation():
             expected, _, _ = _reference(sliced, valid_blocks, False)
             actual = _run(sliced, valid_blocks, False)
             torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=1.6e-2)
+
+
+def _partial_inputs(tokens, valid_blocks, seed):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    # The model slices its [blocks, max_tokens, H] snapshot buffer.
+    stored = torch.randn(
+        max(valid_blocks, 1), tokens + 5, HIDDEN, device="cuda", generator=generator
+    ).to(torch.bfloat16)
+    weights = [
+        (torch.randn(HIDDEN, device="cuda", generator=generator) * 0.05).to(
+            torch.bfloat16
+        )
+        for _ in range(2)
+    ]
+    return stored[:valid_blocks, :tokens], weights
+
+
+def _partial_scratch(tokens):
+    return tuple(
+        (
+            torch.full((tokens,), float("nan"), device="cuda"),
+            torch.full((tokens,), float("nan"), device="cuda"),
+            torch.full((tokens, HIDDEN), float("nan"), device="cuda"),
+        )
+        for _ in range(2)
+    )
+
+
+@pytest.mark.parametrize("valid_blocks", [0, 1, 3, 4, 8, 11])
+@pytest.mark.parametrize("tokens", [1, 8, 300])
+def test_attn_res_partial_dual_matches_block_softmax(valid_blocks, tokens):
+    blocks, weights = _partial_inputs(tokens, valid_blocks, seed=valid_blocks)
+    scratch = _partial_scratch(tokens)
+    attn_res_partial_dual_gfx1250(blocks, *weights, 1e-6, *scratch)
+
+    values = blocks.float()
+    inverse_rms = torch.rsqrt(values.square().mean(dim=-1) + 1e-6)
+    for weight, (maxima, sums, accumulators) in zip(weights, scratch, strict=True):
+        if valid_blocks == 0:
+            expected = (
+                torch.full_like(maxima, float("-inf")),
+                torch.zeros_like(sums),
+                torch.zeros_like(accumulators),
+            )
+        else:
+            logits = torch.einsum("bth,h->bt", values, weight.float()) * inverse_rms
+            top = logits.max(dim=0).values
+            unnormalized = torch.exp(logits - top)
+            expected = (
+                top,
+                unnormalized.sum(dim=0),
+                torch.einsum("bt,bth->th", unnormalized, values),
+            )
+        for got, want in zip((maxima, sums, accumulators), expected, strict=True):
+            torch.testing.assert_close(got, want, atol=2e-4, rtol=2e-4)
+
+
+def test_attn_res_partial_dual_sides_are_interchangeable():
+    # The hoisted partial re-pairs side A with another side B, so a side's
+    # result must not depend on the slot it occupies.
+    blocks, (weight_a, weight_b) = _partial_inputs(8, 5, seed=3)
+    ab = _partial_scratch(8)
+    ba = _partial_scratch(8)
+    attn_res_partial_dual_gfx1250(blocks, weight_a, weight_b, 1e-6, *ab)
+    attn_res_partial_dual_gfx1250(blocks, weight_b, weight_a, 1e-6, *ba)
+    for got, want in zip(ab[0] + ab[1], ba[1] + ba[0], strict=True):
+        assert torch.equal(got, want)
+
+
+def test_attn_res_partial_dual_token_counts_reuse_compilation():
+    valid_blocks = 4
+    for tokens in (4, 64):
+        blocks, weights = _partial_inputs(tokens, valid_blocks, seed=tokens)
+        attn_res_partial_dual_gfx1250(blocks, *weights, 1e-6, *_partial_scratch(tokens))
+    with assert_no_triton_compile(gluon_attn_res_partial_dual_gfx1250):
+        for tokens in (1, 3, 16, 17, 33, 255):
+            blocks, weights = _partial_inputs(tokens, valid_blocks, seed=tokens)
+            attn_res_partial_dual_gfx1250(
+                blocks, *weights, 1e-6, *_partial_scratch(tokens)
+            )
 
 
 @pytest.mark.parametrize("weight_view", ["odd_offset", "strided"])

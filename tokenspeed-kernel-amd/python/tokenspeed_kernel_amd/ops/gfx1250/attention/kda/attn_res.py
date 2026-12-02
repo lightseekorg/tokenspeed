@@ -41,6 +41,11 @@ def _add_pair(a0, a1, b0, b1):
 
 
 @gluon.jit
+def _add_triple(a0, a1, a2, b0, b1, b2):
+    return a0 + b0, a1 + b1, a2 + b2
+
+
+@gluon.jit
 def _unpack(words):
     """Split BF16 pairs held in int32 words into (even, odd) FP32 values."""
     even = (words << 16).to(gl.float32, bitcast=True)
@@ -141,6 +146,36 @@ def _join_rows(
         return gl.join(low, high)
 
 
+@gluon.jit
+def _snapshot_tile(
+    block_residual,
+    token_pairs,
+    pair_mask,
+    stride_block_n,
+    NUM_BLOCKS: gl.constexpr,
+    BLOCK_ROWS: gl.constexpr,
+    tile_layout: gl.constexpr,
+):
+    """One token's snapshots as a [BLOCK_ROWS, H/2] tile of BF16-pair words
+    with every row of a column in the same lane; rows past NUM_BLOCKS are zero.
+    """
+    words = _join_rows(
+        block_residual.to(gl.pointer_type(gl.int32)),
+        token_pairs.to(gl.int32),
+        pair_mask,
+        stride_block_n.to(gl.int64) // 2,
+        NUM_BLOCKS,
+        BLOCK_ROWS,
+        0,
+        1,
+    )
+    if BLOCK_ROWS == 1:
+        words = gl.expand_dims(words, 0)
+    else:
+        words = gl.permute(gl.reshape(words, [_BLOCK_P, BLOCK_ROWS]), [1, 0])
+    return gl.convert_layout(words, tile_layout, assert_trivial=True)
+
+
 def _launch_metadata(grid, kernel, args):
     """Report the modeled HBM traffic of one AttnRes launch to Proton.
 
@@ -204,21 +239,15 @@ def gluon_attn_res_fwd_gfx1250(
     # costs a full memory latency in this latency-bound kernel.
     if NUM_BLOCKS > 0:
         rows = gl.arange(0, BLOCK_ROWS, layout=row_layout)
-        words = _join_rows(
-            block_residual.to(gl.pointer_type(gl.int32)),
-            (token * (stride_block_t // 2) + pairs).to(gl.int32),
+        words = _snapshot_tile(
+            block_residual,
+            token * (stride_block_t // 2) + pairs,
             pair_mask,
-            stride_block_n.to(gl.int64) // 2,
+            stride_block_n,
             NUM_BLOCKS,
             BLOCK_ROWS,
-            0,
-            1,
+            tile_layout,
         )
-        if BLOCK_ROWS == 1:
-            words = gl.expand_dims(words, 0)
-        else:
-            words = gl.permute(gl.reshape(words, [_BLOCK_P, BLOCK_ROWS]), [1, 0])
-        words = gl.convert_layout(words, tile_layout, assert_trivial=True)
         res_even, res_odd = _load_pairs(res_weight, pairs, pair_mask)
         score_even, score_odd = _load_pairs(score_rms_weight, pairs, pair_mask)
     prefix_words = cdna5.buffer_load(
@@ -415,6 +444,201 @@ def attn_res_rmsnorm_gfx1250(
     return output
 
 
+def _partial_launch_metadata(grid, kernel, args):
+    """Report the modeled HBM traffic of one dual-partial launch to Proton.
+
+    Every token reads its snapshots and writes two FP32 accumulator rows; the
+    two score vectors are read once.
+    """
+    tokens = grid[0]
+    hidden = args["H"]
+    blocks = args["NUM_BLOCKS"]
+    return {
+        "name": f"{kernel.name}_n{blocks}",
+        "flops": tokens * hidden * 10 * blocks,
+        "bytes": tokens * hidden * (2 * blocks + 8) + 4 * hidden,
+    }
+
+
+@gluon.jit
+def _store_partial(
+    scores, even, odd, max_ptr, sum_ptr, accumulator_ptr, token, offsets, mask
+):
+    """Store one side's unnormalized softmax partial over the tile rows."""
+    max_score = gl.max(scores, axis=0)
+    weights = gl.exp(scores - max_score)
+    lane_weights = gl.expand_dims(weights, 1)
+    accumulator = gl.join(
+        gl.sum(lane_weights * even, axis=0), gl.sum(lane_weights * odd, axis=0)
+    )
+    accumulator = gl.convert_layout(
+        gl.reshape(accumulator, [offsets.shape[0]]),
+        offsets.type.layout,
+        assert_trivial=True,
+    )
+    cdna5.buffer_store(accumulator, accumulator_ptr, offsets, mask=mask)
+    gl.store(max_ptr + token, max_score)
+    gl.store(sum_ptr + token, gl.sum(weights, axis=0))
+
+
+@gluon.jit(launch_metadata=_partial_launch_metadata)
+def gluon_attn_res_partial_dual_gfx1250(
+    block_residual,
+    score_weight_a,
+    score_weight_b,
+    max_a,
+    sum_a,
+    accumulator_a,
+    max_b,
+    sum_b,
+    accumulator_b,
+    eps,
+    stride_block_t: gl.constexpr,
+    stride_block_n: tl.int64,
+    H: gl.constexpr,
+    NUM_BLOCKS: gl.constexpr,
+    BLOCK_ROWS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    # Both block-side softmax partials of one token in the forward kernel's
+    # tile: every snapshot load issues up front, one reduction yields each
+    # row's square sum and both score dots, and both weighted sums are
+    # lane-local. Each side stores the unnormalized (max, sum, accumulator)
+    # that the AttnRes combine folds with the prefix candidate.
+    token = gl.program_id(0)
+    tile_layout: gl.constexpr = gl.BlockedLayout(
+        [BLOCK_ROWS, _WORDS], [1, 32], [1, NUM_WARPS], [1, 0]
+    )
+    pair_layout: gl.constexpr = gl.SliceLayout(0, tile_layout)
+    row_layout: gl.constexpr = gl.SliceLayout(1, tile_layout)
+    pairs = gl.arange(0, _BLOCK_P, layout=pair_layout)
+    pair_mask = pairs < H // 2
+    words = _snapshot_tile(
+        block_residual,
+        token * (stride_block_t // 2) + pairs,
+        pair_mask,
+        stride_block_n,
+        NUM_BLOCKS,
+        BLOCK_ROWS,
+        tile_layout,
+    )
+    a_even, a_odd = _load_pairs(score_weight_a, pairs, pair_mask)
+    b_even, b_odd = _load_pairs(score_weight_b, pairs, pair_mask)
+
+    even, odd = _unpack(words)
+    a_even = gl.expand_dims(a_even, 0)
+    a_odd = gl.expand_dims(a_odd, 0)
+    b_even = gl.expand_dims(b_even, 0)
+    b_odd = gl.expand_dims(b_odd, 0)
+    square_sums, dots_a, dots_b = gl.reduce(
+        (
+            even * even + odd * odd,
+            even * a_even + odd * a_odd,
+            even * b_even + odd * b_odd,
+        ),
+        1,
+        _add_triple,
+    )
+    inverse_rms = gl.rsqrt(square_sums * (1.0 / H) + eps)
+    valid = gl.arange(0, BLOCK_ROWS, layout=row_layout) < NUM_BLOCKS
+    # Pair p's FP32 results land at elements (2p, 2p + 1): interleaving the
+    # lane's 4 pairs gives 8 consecutive elements, which this layout states
+    # so the accumulator stores vectorize.
+    element_layout: gl.constexpr = gl.BlockedLayout(
+        [2 * _WORDS], [32], [NUM_WARPS], [0]
+    )
+    elements = gl.arange(0, 2 * _BLOCK_P, layout=element_layout)
+    offsets = token * H + elements
+    mask = elements < H
+    _store_partial(
+        gl.where(valid, dots_a * inverse_rms, -float("inf")),
+        even,
+        odd,
+        max_a,
+        sum_a,
+        accumulator_a,
+        token,
+        offsets,
+        mask,
+    )
+    _store_partial(
+        gl.where(valid, dots_b * inverse_rms, -float("inf")),
+        even,
+        odd,
+        max_b,
+        sum_b,
+        accumulator_b,
+        token,
+        offsets,
+        mask,
+    )
+
+
+def attn_res_partial_dual_gfx1250(
+    blocks: torch.Tensor,
+    score_weight_a: torch.Tensor,
+    score_weight_b: torch.Tensor,
+    eps: float,
+    scratch_a: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    scratch_b: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+) -> None:
+    """Both AttnRes block-side softmax partials over one snapshot set.
+
+    Args:
+        blocks: Block-major BF16 snapshots ``[KB, T, H]``, at most 11.
+        score_weight_a: Side A's ``rms_weight * res_weight``, BF16 ``[H]``.
+        score_weight_b: Side B's product, likewise.
+        eps: Score RMS epsilon.
+        scratch_a: Side A's FP32 ``(max [T], sum [T], accumulator [T, H])``,
+            overwritten with ``max_k s_k``, ``sum_k exp(s_k - max)`` and
+            ``sum_k exp(s_k - max) v_k`` over the snapshot scores ``s_k``.
+        scratch_b: Side B's outputs, likewise.
+    """
+    num_blocks, tokens, hidden = blocks.shape
+    if blocks.dtype != torch.bfloat16 or hidden not in {4096, 5120, 6144, 7168, 8192}:
+        raise ValueError(
+            "gfx1250 AttnRes partials require BF16 snapshots with "
+            "H in {4096, 5120, 6144, 7168, 8192}"
+        )
+    if num_blocks > 11:
+        raise ValueError("gfx1250 AttnRes supports at most 11 block snapshots")
+    if any(
+        w.dtype != torch.bfloat16 or w.shape != (hidden,) or w.stride(0) != 1
+        for w in (score_weight_a, score_weight_b)
+    ):
+        raise ValueError("gfx1250 AttnRes score weights must be contiguous BF16 [H]")
+    if (
+        blocks.stride(2) != 1
+        or any(t.data_ptr() % 4 for t in (blocks, score_weight_a, score_weight_b))
+        or any(stride % 2 for stride in blocks.stride()[:2])
+    ):
+        raise ValueError("gfx1250 AttnRes reads BF16 rows as 4-byte pairs")
+    if tokens == 0:
+        return
+    if num_blocks == 0:
+        for max_score, total, accumulator in (scratch_a, scratch_b):
+            max_score.fill_(-float("inf"))
+            total.zero_()
+            accumulator.zero_()
+        return
+    num_warps = _partial_num_warps(tokens, num_blocks)
+    gluon_attn_res_partial_dual_gfx1250[(tokens,)](
+        blocks,
+        score_weight_a,
+        score_weight_b,
+        *scratch_a,
+        *scratch_b,
+        float(eps),
+        stride_block_t=blocks.stride(1),
+        stride_block_n=blocks.stride(0),
+        H=hidden,
+        NUM_BLOCKS=num_blocks,
+        BLOCK_ROWS=triton.next_power_of_2(num_blocks),
+        NUM_WARPS=num_warps,
+        num_warps=num_warps,
+    )
+
+
 def _num_warps(tokens: int, num_valid_blocks: int) -> int:
     """Pick the workgroup size; every token runs on one workgroup.
 
@@ -431,4 +655,19 @@ def _num_warps(tokens: int, num_valid_blocks: int) -> int:
     return 16
 
 
-__all__ = ["attn_res_rmsnorm_gfx1250"]
+def _partial_num_warps(tokens: int, num_blocks: int) -> int:
+    """Pick the dual partial's workgroup size; every token runs on one.
+
+    Four warps are fastest through 256 tokens except where their tile spills
+    registers, at 7, 9 and 11 snapshots, and with at most two snapshots, where
+    sixteen warps spread the short reduction. Longer prefills take eight warps,
+    or sixteen with at most three snapshots.
+    """
+    if num_blocks <= 2:
+        return 16
+    if tokens > 256:
+        return 16 if num_blocks == 3 else 8
+    return 8 if num_blocks in (7, 9, 11) else 4
+
+
+__all__ = ["attn_res_partial_dual_gfx1250", "attn_res_rmsnorm_gfx1250"]

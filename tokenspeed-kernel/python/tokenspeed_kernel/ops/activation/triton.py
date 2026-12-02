@@ -2035,6 +2035,13 @@ def attnres_partial_dual(blocks, wp_a, wp_b, eps, scratch_a, scratch_b):
     KB, T, H = blocks.shape
     m_a, s_a, acc_a = scratch_a
     m_b, s_b, acc_b = scratch_b
+    if current_platform().is_cdna5:
+        from tokenspeed_kernel_amd.ops.gfx1250.attention.kda.attn_res import (
+            attn_res_partial_dual_gfx1250,
+        )
+
+        attn_res_partial_dual_gfx1250(blocks, wp_a, wp_b, eps, scratch_a, scratch_b)
+        return
     if current_platform().is_amd:
         _attnres_partial_dual_pair_kernel[(T,)](
             blocks,
