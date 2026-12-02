@@ -254,6 +254,7 @@ class DeepseekV4MoE(nn.Module):
                     placement.logical_to_all_physical_map_num_valid[layer_index],
                     placement.physical_load[layer_index],
                     row_mask.recording_enabled,
+                    mapping.moe.ep_rank,
                 )
                 self.eplb_routing = dispatch, row_mask
             else:

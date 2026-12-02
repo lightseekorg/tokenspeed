@@ -34,6 +34,7 @@ _DEEPSEEK_V4_MEGAMOE_FP8_BLOCK_SIZE = 128
 
 @triton.jit(
     do_not_specialize=[
+        "source_rank",
         "num_tokens",
         "shared_block_m",
         "topk_ids_stride_m",
@@ -55,6 +56,7 @@ def _stage_mxfp4_mega_moe_inputs_kernel(
     record_rows,
     physical_load,
     recording_enabled,
+    source_rank,
     NUM_EXPERTS: tl.constexpr,
     REPLICA_STRIDE: tl.constexpr,
     num_tokens,
@@ -185,7 +187,9 @@ def _stage_mxfp4_mega_moe_inputs_kernel(
             valid = topk_mask & (expert >= 0) & (expert < NUM_EXPERTS)
             tl.device_assert(~topk_mask | valid, "logical expert out of range")
             copies = tl.load(num_replicas + expert, valid, other=1).to(tl.uint32)
-            row_hash = (token_ids * 2654435769).to(tl.uint32)
+            # Rows are rank-local: without the rank, a small batch on every
+            # rank would send row 0's routes to the same replica.
+            row_hash = ((token_ids + source_rank) * 2654435769).to(tl.uint32)
             column = (row_hash[:, None] % copies).to(tl.int32)
             ids = tl.load(
                 replicas + expert.to(tl.int64) * REPLICA_STRIDE + column,
@@ -280,7 +284,7 @@ def stage_mxfp4_mega_moe_inputs(
         raise ValueError("live_requests must be an int32 (live, padded) pair")
 
     if routing_prepared is None:
-        eplb_args = (None, None, None, None, None, 0, 0)
+        eplb_args = (None, None, None, None, None, 0, 0, 0)
     else:
         dispatch, record_rows = routing_prepared
         if (
@@ -301,6 +305,7 @@ def stage_mxfp4_mega_moe_inputs(
             record_rows,
             dispatch.physical_load,
             dispatch.recording_enabled,
+            dispatch.source_rank,
             dispatch.replicas.shape[0],
             dispatch.replicas.stride(0),
         )

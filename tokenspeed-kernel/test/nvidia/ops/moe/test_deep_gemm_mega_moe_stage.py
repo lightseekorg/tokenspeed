@@ -57,6 +57,21 @@ def test_staging_maps_strided_ids_past_int32_offsets():
         assert load.tolist() == [1, 1, 1]
 
 
+def test_replica_choice_spreads_across_source_ranks():
+    # One live row per rank: every rank stages the hot expert at local row 0.
+    hidden = torch.zeros(1, 128, dtype=torch.bfloat16, device="cuda")
+    ids = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
+    weights = torch.ones(1, 1, device="cuda")
+    live = torch.ones(1, dtype=torch.bool, device="cuda")
+    replicas = torch.arange(4, dtype=torch.int32, device="cuda")[None, :]
+    counts = torch.tensor([4], dtype=torch.int32, device="cuda")
+    load = torch.zeros(4, dtype=torch.int64, device="cuda")
+    for rank in range(8):
+        dispatch = EplbDispatch(replicas, counts, load, None, rank)
+        _stage(hidden, weights, ids, routing_prepared=(dispatch, live))
+    assert load.tolist() == [2, 2, 2, 2]
+
+
 def _stage(hidden, weights, ids, *, live_requests=None, routing_prepared=None):
     tokens, size = hidden.shape
     out = (

@@ -307,10 +307,13 @@ class EplbDispatch(ExpertDispatch):
     physical_load holds one int64 count per physical slot. recording_enabled
     is a device boolean for a short sampling window, or None to count every
     forward. The caller supplies the live-row mask for each batch.
+    source_rank is the EP rank staging these rows; it offsets the replica
+    choice so ranks with the same local rows use different replicas.
     """
 
     physical_load: torch.Tensor
     recording_enabled: torch.Tensor | None
+    source_rank: int = 0
 
     def __post_init__(self) -> None:
         super().__post_init__()

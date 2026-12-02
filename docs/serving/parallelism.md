@@ -618,7 +618,7 @@ batches), balancing the rows changes little.
 
 ### DeepSeek V4.1 with DSpark
 
-With online EPLB, V4.1 hashes each local token row to a replica and counts live routes.
+With online EPLB, V4.1 hashes each local token row and its EP rank to a replica and counts live routes.
 When using its DSpark draft, choose explicitly whether to rebalance it.
 `--eplb-balance-draft` starts the draft with a trivial placement and gives it
 its own redundant slots, staging buffer and apply chunks.
