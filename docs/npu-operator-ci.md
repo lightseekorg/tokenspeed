@@ -183,7 +183,7 @@ Final acceptance requires real Actions runs demonstrating success, unrelated-cha
 checkpoint is absent; it does not download model weights. GSM8K data is fetched
 separately. The task evaluates the first 100 GSM8K examples with greedy decoding,
 thinking disabled, four concurrent requests and a 1,024-token generation limit.
-The accuracy floor is 0.30; this is a bounded regression check, not a full
+The accuracy floor is 0.60; this is a bounded regression check, not a full
 benchmark result.
 
 The native engine is installed from the checked-out source; the Python runtime
