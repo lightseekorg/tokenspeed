@@ -596,16 +596,18 @@ def _dsa_persistent_topk():
         "lens_out": "*i32",
         "logits_stride": "i32",
         "block_table_cols": "i32",
+        "groups_per_row": "i32",
     }
     constexprs = dict(
         out_stride=2048, page_size=64, q_len_per_req=1, IS_DECODE=True,
-        GROUPS_PER_ROW=4, TOPK=2048, BLOCK_N=sparse_mla._PERSISTENT_BLOCK_N,
+        TOPK=2048, BLOCK_N=sparse_mla._PERSISTENT_BLOCK_N,
     )  # fmt: skip
     return _compile_gfx950(
         sparse_mla._dsa_persistent_radix_topk_kernel,
         types,
         constexprs,
         sparse_mla._PERSISTENT_NUM_WARPS,
+        unspecialized=sparse_mla._dsa_persistent_radix_topk_kernel.do_not_specialize,
         options=_sched_options(),
     )
 

@@ -3876,6 +3876,44 @@ def test_gfx950_softmax_topk_selects_gluon(
     assert too_many_experts.name == "torch_softmax_topk"
 
 
+def test_gfx950_moe_finalize_selects_gluon_for_token_order_routes(
+    mi350_platform: PlatformInfo,
+) -> None:
+    registry = KernelRegistry.get()
+    gluon_spec = registry.get_by_name("gluon_moe_finalize_add_shared_gfx950")
+    if gluon_spec is None:
+        pytest.skip("gfx950 Gluon MoE finalize is unavailable")
+
+    def select(hidden: int, token_order: bool, topk: int) -> str:
+        return select_kernel(
+            "moe",
+            "finalize_add_shared",
+            format_signature(routes=dense_tensor_format(torch.bfloat16)),
+            traits={"hidden": hidden, "token_order": token_order, "topk": topk},
+        ).name
+
+    real_platform = Platform.get()
+    try:
+        Platform.override(mi350_platform)
+        registry.clear_cache()
+        # GLM-5.3's deferred routes (token order), a row map, a top-k and a
+        # width past the kernel's register budget, and an unaligned width.
+        glm = select(6144, True, 8)
+        row_map = select(6144, False, 8)
+        wide_topk = select(6144, True, 10)
+        too_wide = select(16384, True, 8)
+        unaligned = select(6148, True, 8)
+    finally:
+        Platform.override(real_platform)
+        registry.clear_cache()
+
+    assert gluon_spec.priority == Priority.SPECIALIZED
+    assert glm == "gluon_moe_finalize_add_shared_gfx950"
+    assert {row_map, wide_topk, too_wide, unaligned} == {
+        "triton_moe_finalize_add_shared"
+    }
+
+
 def test_gfx950_dynamic_mxfp4_moe_selects_gluon_a4w4(
     mi350_platform: PlatformInfo,
 ) -> None:
@@ -4484,7 +4522,7 @@ def test_kimi3_mxfp4_situ_selection_on_cdna4(
     # Only the TP applies read the fused router's expert sort, at the decode
     # widths it sorts itself.
     if ep_size == 1:
-        assert plan["sorted_route_rows"] == frozenset(range(8, 193))
+        assert plan["sorted_route_rows"] == frozenset(range(2, 289))
         assert plan["sorted_route_block_size"] == 16
     else:
         assert plan["sorted_route_rows"] == frozenset()

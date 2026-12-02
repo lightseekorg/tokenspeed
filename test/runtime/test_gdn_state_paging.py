@@ -952,7 +952,9 @@ class TestGDNStatePagingGPUTest:
                     assert torch.equal(slab[1], saved)
                     assert (slab[0].abs().max().item()) == (0.0)
 
-    @pytest.mark.parametrize("qkv_conv_override", [None, "triton"])
+    @pytest.mark.parametrize(
+        "qkv_conv_override", [None, "triton_causal_conv1d_prefill_qkv"]
+    )
     def test_prefill_conv_writing_qkv_matches_conv_then_split(
         self, monkeypatch, qkv_conv_override
     ):
@@ -1378,7 +1380,7 @@ def _same_bytes(torch, actual, expected):
     )
 
 
-@pytest.mark.parametrize("family", ["gdn", "kda-fla", "kda-cutedsl"])
+@pytest.mark.parametrize("family", ["gdn", "kda-triton", "kda-cutedsl"])
 class TestPrefillStateGuardPagesGPUTest:
     """GDN and KDA prefill over state slabs fenced by NaN guard blocks.
 
@@ -1473,7 +1475,7 @@ class TestPrefillStateGuardPagesGPUTest:
 
     def _kda(self, solution):
         """KDA: (heads, make_backend(conv, ssm), per-token inputs, kwargs)."""
-        if solution == "fla":
+        if solution == "triton":
             from importlib.util import find_spec
 
             if find_spec("fla") is None:
@@ -1524,6 +1526,9 @@ class TestPrefillStateGuardPagesGPUTest:
                 ),
                 torch.zeros(8, dtype=torch.int32, device="cuda"),
             )
+            backend.bind_execution_slots(
+                torch.arange(1, 9, dtype=torch.int64, device="cuda")
+            )
             backend.init_cuda_graph_state(max_bs=8)
             # Serving allocates the request-slot records up front, so the
             # prefill also folds them into the staged inputs.
@@ -1556,7 +1561,9 @@ class TestPrefillStateGuardPagesGPUTest:
         heads, make, tokens, fixed = (
             self._gdn()
             if family == "gdn"
-            else self._kda({"kda-fla": "fla", "kda-cutedsl": "cutedsl_kda"}[family])
+            else self._kda(
+                {"kda-triton": "triton", "kda-cutedsl": "cutedsl_kda"}[family]
+            )
         )
         channels = 3 * heads * 128
         fixed.update(

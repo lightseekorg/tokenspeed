@@ -1,5 +1,7 @@
 """Concrete cache-pool construction from a prepared cache spec."""
 
+import torch
+
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
     SoftmaxAttnConfig,
@@ -74,6 +76,18 @@ def _softmax_config(config: AttnConfig, family: str, expected: type):
             f"cache family {family!r} is incompatible with "
             f"{type(softmax_attn).__name__}"
         )
+    # This helper belongs to the built-in factories. Registered packed-aware
+    # factories own their layout and do not go through these native pools.
+    if (
+        softmax_attn.is_latent_kv
+        and config.kv_cache_dtype is torch.uint8
+        and config.kv_cache_mxfp8
+    ):
+        raise ValueError(
+            f"cache family {family!r} requires a packed MXFP8-aware pool for "
+            "uint8 latent rows; register a cache-pool factory with packed "
+            "read/write operations"
+        )
     return softmax_attn
 
 
@@ -96,9 +110,7 @@ def _glm53_flash_pool(
     options = spec.pool_options
     if not isinstance(options, Glm53FlashPoolOptions):
         raise TypeError("GLM-5.3-Flash cache spec is missing pool options")
-    softmax_attn = config.component(SoftmaxAttnConfig)
-    if not isinstance(softmax_attn, DSAConfig):
-        raise TypeError("GLM-5.3-Flash cache requires DSA attention")
+    softmax_attn = _softmax_config(config, spec.family, DSAConfig)
     if options.index_head_dim != softmax_attn.index_head_dim:
         raise ValueError("GLM-5.3-Flash cache spec and attention config disagree")
 

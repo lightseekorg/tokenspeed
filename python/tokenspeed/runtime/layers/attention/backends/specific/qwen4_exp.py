@@ -244,6 +244,7 @@ class Qwen4ExpBackend(AttentionBackend):
     # full-attention layers keep theirs (HybridLinearAttnBackend.forward).
     @property
     def prefill_graph_allows_empty_slots(self) -> bool:
+        """Whether the attention backend permits zero-token prefill slots."""
         return self.attention_backend.prefill_graph_allows_empty_slots
 
     def admits_prefill_graph(

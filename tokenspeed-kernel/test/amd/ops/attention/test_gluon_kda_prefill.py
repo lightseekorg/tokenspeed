@@ -25,6 +25,11 @@ from itertools import accumulate
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.kda import kda_delta_rule, kda_gate
+from tokenspeed_kernel.ops.attention.kda import (
+    KdaPrefillConv,
+    kda_paged_prefill,
+    kda_paged_prefill_fuses_conv,
+)
 from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4, is_cdna5
 
 if is_cdna4():
@@ -101,6 +106,10 @@ def test_kda_prefill_matches_packed_recurrent_reference(
     v = torch.randn_like(q)
     raw_g = torch.randn_like(q)
     beta = torch.randn(1, total_tokens, heads, device="cuda", dtype=dtype)
+    # Beta logits are columns of a wider projection output, as a model passes them.
+    beta = torch.zeros(1, total_tokens, heads + 6, device="cuda", dtype=dtype)[
+        ..., 3 : 3 + heads
+    ].copy_(beta)
     initial_state = torch.randn(
         len(lengths), heads, dim, dim, device="cuda", dtype=torch.float32
     )
@@ -176,6 +185,104 @@ def test_kda_prefill_matches_packed_recurrent_reference(
     assert actual_state.stride()[-2:] == (dim, 1)
 
 
+def _conv_reference(
+    rows: torch.Tensor, weight: torch.Tensor, window: torch.Tensor
+) -> torch.Tensor:
+    """SiLU of the causal convolution of ``rows`` [T, C] after ``window``
+    [C, width - 1], rounded once to the rows' dtype."""
+    inputs = torch.cat((window.t(), rows)).float()
+    out = sum(
+        inputs[tap : tap + rows.shape[0]] * weight[:, tap].float()
+        for tap in range(weight.shape[1])
+    )
+    return torch.nn.functional.silu(out).to(rows.dtype)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 applies the prefill convolution")
+@pytest.mark.parametrize(
+    ("lengths", "dtype"),
+    [
+        ([1, 2, 3, 64, 65, 130], torch.bfloat16),
+        ([1, 2, 3, 64, 65, 130], torch.float16),
+        ([1700, 1600], torch.bfloat16),
+    ],
+    ids=["chunk_edges", "chunk_edges_float16", "time_split"],
+)
+def test_kda_prefill_applies_conv(lengths: list[int], dtype: torch.dtype) -> None:
+    torch.manual_seed(47)
+    heads, dim, width = 2, 128, 4
+    channels = 3 * heads * dim
+    sequences = len(lengths)
+    total_tokens = sum(lengths)
+    # The q|k|v columns of a wider projection output, as a model passes them.
+    rows = torch.randn(total_tokens, channels + 64, device="cuda", dtype=dtype)[
+        :, :channels
+    ]
+    weight = torch.randn(channels, width, device="cuda", dtype=dtype)
+    states = torch.randn(sequences + 1, channels, width - 1, device="cuda", dtype=dtype)
+    # Blocks in reverse order; the last sequence has none.
+    blocks = torch.tensor(
+        [*range(sequences - 1, 0, -1), -1], device="cuda", dtype=torch.int32
+    )
+    has_history = torch.arange(sequences, device="cuda") % 2 == 0
+    raw_g = torch.randn(1, total_tokens, heads, dim, device="cuda", dtype=dtype)
+    beta = torch.randn(1, total_tokens, heads, device="cuda", dtype=dtype)
+    a_log = torch.randn(heads, device="cuda", dtype=torch.float32) * 0.1 - 2.0
+    dt_bias = torch.randn(heads, dim, device="cuda", dtype=torch.float32)
+    initial_state = torch.randn(
+        sequences, heads, dim, dim, device="cuda", dtype=torch.float32
+    )
+    cu_seqlens_cpu = torch.tensor([0, *accumulate(lengths)], dtype=torch.int64)
+    cu_seqlens = cu_seqlens_cpu.cuda()
+
+    expected_rows = torch.empty_like(rows)
+    expected_states = states.clone()
+    bounds = cu_seqlens_cpu.tolist()
+    for sequence, (begin, end) in enumerate(zip(bounds, bounds[1:])):
+        block = blocks[sequence].item()
+        window = torch.zeros_like(states[0])
+        if block >= 0 and has_history[sequence]:
+            window = states[block]
+        expected_rows[begin:end] = _conv_reference(rows[begin:end], weight, window)
+        if block >= 0:
+            inputs = torch.cat((window.t(), rows[begin:end]))
+            expected_states[block] = inputs[-(width - 1) :].t()
+
+    def prefill(q_rows: torch.Tensor, conv: KdaPrefillConv | None):
+        q, k, v = (
+            part.view(1, total_tokens, heads, dim)
+            for part in q_rows.split(heads * dim, dim=-1)
+        )
+        return kda_paged_prefill(
+            q,
+            k,
+            v,
+            raw_g,
+            beta,
+            a_log,
+            dt_bias,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            capacity=None,
+            plan=None,
+            plan_layer=0,
+            conv=conv,
+        )
+
+    expected = prefill(expected_rows, None)
+    assert kda_paged_prefill_fuses_conv(dtype)
+    actual = prefill(rows, KdaPrefillConv(weight, states, blocks, has_history))
+
+    torch.testing.assert_close(
+        actual.out.float(), expected.out.float(), atol=2e-3, rtol=2e-2
+    )
+    torch.testing.assert_close(
+        actual.final_state, expected.final_state, atol=4e-3, rtol=2e-2
+    )
+    torch.testing.assert_close(states, expected_states, atol=0, rtol=0)
+
+
 _KERNELS = [
     getattr(_prefill, f"gluon_kda_paged_prefill_{stage}_{_ARCH}")
     for stage in ("prepare", "state_walk", "group_summary", "chain_groups")
@@ -228,5 +335,5 @@ def test_kda_prefill_warmup_compiles_every_walk_configuration() -> None:
         _KERNELS,
         lambda: _run_prefill([64], warm_variants=True),
         _run_prefill,
-        ([16] * 40, [16] * 80, [1700, 1600], [20000], [4096] * 8),
+        ([16] * 40, [16] * 80, [1700, 1600], [20000], [4096] * 16),
     )

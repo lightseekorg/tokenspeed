@@ -213,6 +213,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
 
     @property
     def prefill_graph_allows_empty_slots(self) -> bool:
+        """Only capturable indexed scans support zero-token prefill slots."""
         # Indexed scans do no work and write no state for repeated boundaries.
         return self._prefill_capturable and self._prefill_uses_state_pages
 

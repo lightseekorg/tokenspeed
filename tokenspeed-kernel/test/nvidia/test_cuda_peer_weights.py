@@ -50,7 +50,7 @@ def peers():
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     torch.set_num_threads(2)
-    dist.init_process_group("gloo", timeout=timedelta(minutes=5))
+    dist.init_process_group("gloo", timeout=timedelta(minutes=5), device_id=device)
     partition = ExpertPartition(
         dist.get_world_size() * 2, dist.get_rank(), dist.get_world_size()
     )
@@ -411,5 +411,229 @@ def test_slot_reuse_waits_for_readers_across_streams(peers, make_store, switch_s
         torch.testing.assert_close(
             overwritten, torch.full_like(overwritten, 3), rtol=0, atol=0
         )
+    finally:
+        store.close()
+
+
+def _expected_full(partition, width, layer, *, bias: int, dtype, device):
+    return torch.cat(
+        [
+            _values(
+                rank * partition.count,
+                partition.count,
+                width,
+                layer + bias,
+                dtype,
+                device,
+            )
+            for rank in range(partition.size)
+        ],
+        dim=0,
+    )
+
+
+def test_online_weight_update_with_unaligned_edges_and_replicas(peers, make_store):
+    partition, device = peers
+    store = make_store()
+    # Unaligned expert byte size (not divisible by 2MB VMM granularity) exercises
+    # edge_intervals() alongside replicate=True scale tensors.
+    width = 1048585
+    try:
+        for layer in range(2):
+            store.publish_layer(
+                layer,
+                (
+                    ExpertWeightShard(
+                        "weight",
+                        _values(
+                            partition.first,
+                            partition.count,
+                            width,
+                            layer,
+                            torch.uint8,
+                            device,
+                        ),
+                        False,
+                    ),
+                    ExpertWeightShard(
+                        "scale",
+                        _values(
+                            partition.first,
+                            partition.count,
+                            8,
+                            layer,
+                            torch.float32,
+                            device,
+                        ),
+                        True,
+                    ),
+                ),
+                layout="online-update-test",
+            )
+        store.finalize()
+        weight_ptrs = [store.weights(l)["weight"].data_ptr() for l in range(2)]
+        scale_ptrs = [store.weights(l)["scale"].data_ptr() for l in range(2)]
+
+        store.prepare_weight_update()
+        for layer in range(2):
+            owned = store.owned_weights(layer)
+            owned["weight"].copy_(
+                _values(
+                    partition.first,
+                    partition.count,
+                    width,
+                    layer + 5,
+                    torch.uint8,
+                    device,
+                )
+            )
+            owned["scale"].copy_(
+                _values(
+                    partition.first,
+                    partition.count,
+                    8,
+                    layer + 5,
+                    torch.float32,
+                    device,
+                )
+            )
+        store.refresh_weights()
+
+        assert [store.weights(l)["weight"].data_ptr() for l in range(2)] == weight_ptrs
+        assert [store.weights(l)["scale"].data_ptr() for l in range(2)] == scale_ptrs
+
+        for layer in range(2):
+            store.acquire(layer)
+            torch.testing.assert_close(
+                store.weights(layer)["weight"],
+                _expected_full(
+                    partition, width, layer, bias=5, dtype=torch.uint8, device=device
+                ),
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(
+                store.weights(layer)["scale"],
+                _expected_full(
+                    partition, 8, layer, bias=5, dtype=torch.float32, device=device
+                ),
+                rtol=0,
+                atol=0,
+            )
+            store.release(layer)
+        torch.cuda.synchronize()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("backup", [True, False])
+def test_release_and_resume_storage_preserves_addresses(peers, make_store, backup):
+    partition, device = peers
+    store = make_store()
+    width = 1048585
+    try:
+        for layer in range(2):
+            store.publish_layer(
+                layer,
+                (
+                    ExpertWeightShard(
+                        "weight",
+                        _values(
+                            partition.first,
+                            partition.count,
+                            width,
+                            layer,
+                            torch.uint8,
+                            device,
+                        ),
+                        False,
+                    ),
+                ),
+                layout="sleep-wake-test",
+            )
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        # The first barrier runs in finalize(). With a device-bound Gloo group,
+        # a plain dist.barrier() allocates its CUDA dummy tensor there, so a
+        # baseline taken after finalize() would hide that allocation.
+        allocated_before_finalize = torch.cuda.memory_allocated(device)
+        store.finalize()
+        ptrs = [store.weights(l)["weight"].data_ptr() for l in range(2)]
+        assert not store.released
+
+        for layer in range(2):
+            store.acquire(layer)
+            torch.testing.assert_close(
+                store.weights(layer)["weight"],
+                _expected_full(
+                    partition, width, layer, bias=0, dtype=torch.uint8, device=device
+                ),
+                rtol=0,
+                atol=0,
+            )
+            store.release(layer)
+        torch.cuda.synchronize()
+
+        # ProcessGroup::barrier reuses a process-wide dummy tensor, so active
+        # bytes are order-dependent. The cumulative counter catches every
+        # fresh allocation even when the static already holds a block.
+        allocations_before = torch.cuda.memory_stats(device)[
+            "allocated_bytes.all.allocated"
+        ]
+        store.release_storage(backup=backup)
+        assert (
+            torch.cuda.memory_stats(device)["allocated_bytes.all.allocated"]
+            == allocations_before
+        )
+        torch.cuda.empty_cache()
+        assert torch.cuda.memory_allocated(device) <= allocated_before_finalize
+        assert store.released
+        assert store.physical_bytes == 0
+        assert store.staging_bytes == 0
+        if not backup:
+            # torch_memory_saver(discard) wipes device-side weight-region
+            # buffers before resume; verify resume_storage resets sequence flags.
+            store._flags.values.zero_()
+            torch.cuda.synchronize()
+
+        store.resume_storage(backup=backup)
+        assert not store.released
+        assert store.physical_bytes > 0
+        assert store.staging_bytes > 0
+        assert [store.weights(l)["weight"].data_ptr() for l in range(2)] == ptrs
+
+        bias = 0
+        if not backup:
+            bias = 9
+            store.prepare_weight_update()
+            for layer in range(2):
+                store.owned_weights(layer)["weight"].copy_(
+                    _values(
+                        partition.first,
+                        partition.count,
+                        width,
+                        layer + bias,
+                        torch.uint8,
+                        device,
+                    )
+                )
+            store.refresh_weights()
+
+        for layer in range(2):
+            store.acquire(layer)
+            torch.testing.assert_close(
+                store.weights(layer)["weight"],
+                _expected_full(
+                    partition, width, layer, bias=bias, dtype=torch.uint8, device=device
+                ),
+                rtol=0,
+                atol=0,
+            )
+            store.release(layer)
+        torch.cuda.synchronize()
+
+        # Closing while released must succeed cleanly.
+        store.release_storage(backup=False)
+        assert store.released
     finally:
         store.close()

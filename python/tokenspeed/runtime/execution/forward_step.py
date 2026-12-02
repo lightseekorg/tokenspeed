@@ -1038,7 +1038,9 @@ class ForwardStepRunner:
         else:
             # Only the graph's private pool joins the ``cuda_graph`` region:
             # capture_session's pre-zeroed kernel state is allocated before
-            # the capture starts and stays resident across a release.
+            # the capture starts, in the executor's workspace region
+            # (set_zeroed_state_region), so it keeps its zeros and addresses
+            # across a release.
             graph_capture = self.memory_saver_adapter.cuda_graph(
                 graph,
                 pool=global_graph_memory_pool,
@@ -1487,6 +1489,10 @@ class ForwardStepRunner:
             )
             self.input_buffers.seq_lens_buf[:padded_bs].copy_(seq_lens)
             self.input_buffers.req_pool_indices_buf[:padded_bs].copy_(req_pool_indices)
+            # Execution slots take no padding pass: the fill uploads every row
+            # past the batch as execution_slot_padding (max_bs + 1, never a
+            # request-pool padding row) with the rows themselves, so the eager
+            # and graph paths read one buffer and padding costs no launch.
         else:
             seq_lens = self.input_buffers.seq_lens_buf[:padded_bs]
             req_pool_indices = self.input_buffers.req_pool_indices_buf[:padded_bs]

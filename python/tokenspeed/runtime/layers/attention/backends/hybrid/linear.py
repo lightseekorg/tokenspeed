@@ -285,6 +285,7 @@ class HybridLinearAttnBackend(AttentionBackend):
 
     @property
     def prefill_graph_allows_empty_slots(self) -> bool:
+        """Whether the linear attention backend permits zero-token prefill slots."""
         return self.linear_attn_backend.prefill_graph_allows_empty_slots
 
     def admits_prefill_graph(
