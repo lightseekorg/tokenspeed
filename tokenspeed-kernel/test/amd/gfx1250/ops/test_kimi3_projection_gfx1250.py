@@ -50,8 +50,9 @@ if not is_cdna5():
 
 
 # 2 and 16 rows: a partial 16-row tile and the M=16 kernel; 32 and 64 rows: a
-# partial and a whole 64-row tile.
-@pytest.mark.parametrize("rows", [2, 16, 32, 64])
+# partial and a whole 64-row tile; 96 to 511 rows: the mid-M tiles, partial
+# and whole.
+@pytest.mark.parametrize("rows", [2, 16, 32, 64, 96, 192, 288, 511])
 def test_kimi3_add3_auto_fuses_matches_composed_and_captures(rows: int) -> None:
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16 import mm as dense_module
 
