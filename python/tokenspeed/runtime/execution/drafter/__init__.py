@@ -30,8 +30,12 @@ Inkling/DFlash2/DSpark cases do.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
+from types import ModuleType
 from typing import TYPE_CHECKING
+
+from tokenspeed_kernel.import_ref import ImportRef
 
 if TYPE_CHECKING:
     import torch
@@ -57,8 +61,10 @@ _IN_TREE_ALGORITHMS = frozenset(
 class _AlgorithmEntries:
     """Plugin entries for one algorithm: class-scoped first, then a default."""
 
-    scoped: list[tuple[type, type]] = field(default_factory=list)
-    default: type | None = None
+    scoped: list[tuple[type | ImportRef[type], type | ImportRef[type]]] = field(
+        default_factory=list
+    )
+    default: type | ImportRef[type] | None = None
     defaults_to_base_checkpoint: bool = False
 
 
@@ -67,9 +73,9 @@ _PLUGIN_DRAFTERS: dict[str, _AlgorithmEntries] = {}
 
 def register_drafter(
     algorithm: str,
-    drafter_cls: type,
+    drafter_cls: type | ImportRef[type],
     *,
-    model_cls: type | None = None,
+    model_cls: type | ImportRef[type] | None = None,
     defaults_to_base_checkpoint: bool = False,
     override: bool = False,
 ) -> None:
@@ -79,21 +85,25 @@ def register_drafter(
         algorithm: The ``--speculative-algorithm`` name. A new name adds an
             algorithm; an in-tree name may only be extended with a
             ``model_cls``-scoped entry (or replaced with ``override=True``).
-        drafter_cls: The ``BaseDrafter`` subclass to instantiate.
+        drafter_cls: The ``BaseDrafter`` subclass or its import reference.
         model_cls: When given, the entry applies only to draft models that
-            are instances of this class; scoped entries win over the
-            algorithm default, most recently registered first.
+            are instances of this class. A reference names the defining module
+            and qualified class name, or an already-loaded re-export. Scoped
+            entries win over the algorithm default, most recently registered first.
         defaults_to_base_checkpoint: Whether this algorithm's draft weights
-            live in the base checkpoint. Server-args resolution runs before
-            plugins load, so launches still pass ``--draft-model-path-use-base``;
+            live in the base checkpoint. Plugin launches explicitly select
+            this with ``--draft-model-path-use-base``;
             one that omits every draft path is refused with that instruction
             (``require_plugin_draft_checkpoint``).
         override: Allow replacing an existing default entry (in-tree or
             plugin). Overrides are logged by the plugin loader.
 
     Raises:
-        ValueError: An unscoped registration collides without ``override``.
+        ValueError: A reference omits its class name, or an unscoped entry
+            collides without ``override``.
     """
+    if isinstance(model_cls, ImportRef) and model_cls.qualname is None:
+        raise ValueError("A drafter model scope must name a class")
     existing = _PLUGIN_DRAFTERS.get(algorithm)
     if model_cls is None:
         taken = (existing is not None and existing.default is not None) or (
@@ -138,7 +148,11 @@ def register_drafter(
 
     plugin_registry.record_external(
         "drafter",
-        algorithm if model_cls is None else f"{algorithm}[{model_cls.__name__}]",
+        (
+            algorithm
+            if model_cls is None
+            else f"{algorithm}[{model_cls.qualname if isinstance(model_cls, ImportRef) else model_cls.__name__}]"
+        ),
         undo,
     )
 
@@ -170,10 +184,9 @@ def require_plugin_draft_checkpoint(server_args: ServerArgs) -> None:
     """Refuse a plugin speculative launch that names no draft checkpoint.
 
     Server-args resolution defaults the draft path for the in-tree algorithms
-    that read the base checkpoint, but it runs before plugins load, so a
-    plugin algorithm registered with ``defaults_to_base_checkpoint`` cannot
-    be defaulted there. Without a path the launch would build no draft model
-    and fail deep in the executor; say what to pass instead.
+    that read the base checkpoint. Plugin algorithms require an explicit draft
+    path or ``--draft-model-path-use-base``. Without a path the launch would build
+    no draft model and fail deep in the executor; say what to pass instead.
 
     Args:
         server_args: The launch's resolved server arguments.
@@ -190,13 +203,34 @@ def require_plugin_draft_checkpoint(server_args: ServerArgs) -> None:
     if entries.defaults_to_base_checkpoint:
         raise ValueError(
             f"--speculative-algorithm {name} reads its draft from the base "
-            "checkpoint; pass --draft-model-path-use-base (server arguments "
-            "resolve before plugins load, so the registration cannot default it)"
+            "checkpoint; pass --draft-model-path-use-base"
         )
     raise ValueError(
         f"--speculative-algorithm {name} needs a draft checkpoint: pass "
         "--speculative-draft-model-path or --draft-model-path-use-base"
     )
+
+
+def _matches_model_scope(
+    model: torch.nn.Module | None, scope: type | ImportRef[type]
+) -> bool:
+    if isinstance(scope, ImportRef):
+        for base in type(model).__mro__:
+            if (base.__module__, base.__qualname__) == (scope.module, scope.qualname):
+                if scope.resolve() is not base:
+                    raise ValueError(
+                        f"Drafter scope {scope} resolves to a different class than the loaded model's base {base!r}"
+                    )
+                return True
+        # A public re-export may already bind the model class. Inspect existing
+        # namespaces without invoking a lazy module __getattr__ for other models.
+        exported = sys.modules.get(scope.module)
+        for name in scope.qualname.split("."):
+            if not isinstance(exported, (ModuleType, type)):
+                return False
+            exported = vars(exported).get(name)
+        return isinstance(exported, type) and isinstance(model, exported)
+    return isinstance(model, scope)
 
 
 def get_drafter_impl(
@@ -230,10 +264,18 @@ def get_drafter_impl(
     plugin = _PLUGIN_DRAFTERS.get(spec_algo)
     if plugin is not None:
         for model_cls, drafter_cls in plugin.scoped:
-            if isinstance(model, model_cls):
-                return drafter_cls
+            if _matches_model_scope(model, model_cls):
+                return (
+                    drafter_cls.resolve()
+                    if isinstance(drafter_cls, ImportRef)
+                    else drafter_cls
+                )
         if plugin.default is not None:
-            return plugin.default
+            return (
+                plugin.default.resolve()
+                if isinstance(plugin.default, ImportRef)
+                else plugin.default
+            )
 
     validate_drafter_algorithm(spec_algo)
 

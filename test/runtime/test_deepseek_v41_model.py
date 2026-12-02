@@ -348,8 +348,10 @@ class _Backend:
         fused_decode_groups,
         out_rope_cache,
         key_rows=None,
+        fp8_out=None,
     ):
         assert key_rows is None
+        assert fp8_out is None
         self.calls.append(
             (
                 layer_id,
@@ -617,8 +619,6 @@ def test_empty_decoder_rows_complete_hc_and_preserve_ep_participation(
         "layers.0",
         None,
         None,
-        False,
-        "gpu",
         None,
     )
     _initialize(layer)
@@ -751,7 +751,7 @@ def ordinary_dp_model(monkeypatch):
     monkeypatch.setattr(torch.distributed, "all_gather_object", exchange)
     monkeypatch.setattr(comm_manager, "token_all_gather", gather)
     monkeypatch.setattr(comm_manager, "token_reduce_scatter", scatter)
-    return DeepseekV41Model(_config(), mapping, None, "model", False, "gpu", None)
+    return DeepseekV41Model(_config(), mapping, None, "model", host_table=False)
 
 
 @pytest.mark.parametrize("dense_tp_size", [1, 2])
@@ -773,7 +773,7 @@ def test_ordinary_dp_ep_rejects_tensor_parallel_layouts(
         NotImplementedError,
         match="ordinary attention DP/EP requires attention/dense/MoE TP1",
     ):
-        DeepseekV41Model(_config(), mapping, None, "model", False, "gpu", None)
+        DeepseekV41Model(_config(), mapping, None, "model", host_table=False)
 
 
 @pytest.mark.parametrize(
@@ -828,7 +828,18 @@ def test_model_constructor_accepts_supported_parallel_layouts(
     config.hidden_size = 256
     config.engram_layer_ids = []
     with torch.device("meta"):
-        DeepseekV41Model(config, mapping, _quant(), "model", False, "gpu", None)
+        model = DeepseekV41Model(config, mapping, _quant(), "model", host_table=False)
+    if backend.is_mega_moe():
+        # Isolate the meta-device count pair from other tests' CUDA graphs.
+        monkeypatch.setattr(v41.deep_gemm, "_live_requests", None)
+        counts = v41.deep_gemm.mega_moe_live_requests(model.embed_tokens.weight.device)
+        native_kernel = "deep_gemm_mxfp4_mega_moe_apply"
+        for layer in model.layers:
+            layer.ffn.experts.plan["apply_kernel_name"] = native_kernel
+        assert model.dp_prefill_graph_live_counts() is counts
+        last_plan = model.layers[-1].ffn.experts.plan
+        last_plan["apply_kernel_name"] = "trtllm_nvfp4_mega_moe_apply"
+    assert model.dp_prefill_graph_live_counts() is None
 
 
 def test_model_constructor_preserves_fused_ep_layout_requirement(monkeypatch):
@@ -842,7 +853,7 @@ def test_model_constructor_preserves_fused_ep_layout_requirement(monkeypatch):
         moe_ep_size=2,
     )
     with pytest.raises(NotImplementedError, match="requires attention TP == MoE TPxEP"):
-        DeepseekV41Model(_config(), mapping, None, "model", False, "gpu", None)
+        DeepseekV41Model(_config(), mapping, None, "model", host_table=False)
 
 
 def test_ordinary_dp_ep_requires_disabled_prefill_graph(monkeypatch):
@@ -857,7 +868,7 @@ def test_ordinary_dp_ep_requires_disabled_prefill_graph(monkeypatch):
         moe_ep_size=2,
     )
     with pytest.raises(ValueError, match="requires --disable-prefill-graph"):
-        DeepseekV41Model(_config(), mapping, None, "model", False, "gpu", None)
+        DeepseekV41Model(_config(), mapping, None, "model", host_table=False)
 
 
 def test_decoder_counts_preserve_decode_and_fused_ep_boundaries(
@@ -954,9 +965,7 @@ def test_idle_model_calls_every_ep_layer_with_completed_empty_state(monkeypatch)
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     config = _config()
     config.engram_layer_ids = []
-    model = DeepseekV41Model(
-        config, _mapping(0, 1, 1), None, "model", False, "gpu", None
-    )
+    model = DeepseekV41Model(config, _mapping(0, 1, 1), None, "model", host_table=False)
     model.mapping = SimpleNamespace(attn=SimpleNamespace(has_dp=True))
     calls = []
     for layer in model.layers:
@@ -1004,9 +1013,7 @@ def test_cache_only_narrowing_handoff_has_no_pending_hc(monkeypatch, attention_d
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     config = _config()
     config.engram_layer_ids = []
-    model = DeepseekV41Model(
-        config, _mapping(0, 1, 1), None, "model", False, "gpu", None
-    )
+    model = DeepseekV41Model(config, _mapping(0, 1, 1), None, "model", host_table=False)
     _initialize(model)
     model.mapping = SimpleNamespace(attn=SimpleNamespace(has_dp=attention_dp))
     model.dspark_capture_layers = (20, 21, 39)
@@ -1302,8 +1309,6 @@ def test_attention_reduction_precedes_hc_join_unless_fusible(
         "layers.0",
         None,
         None,
-        False,
-        "gpu",
         None,
     )
     _initialize(layer)
@@ -1417,8 +1422,6 @@ def test_shifted_mhc_consumes_reduced_rows_and_reuses_ffn_mixes(
         "layers.0",
         None,
         None,
-        False,
-        "gpu",
         None,
     )
     _initialize(layer)
@@ -1607,10 +1610,13 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
     pre = torch.rand(tokens, 4, device="cuda")
     args = (layer, residual, pre, positions, None, ctx)
     native = v41.try_mhc_shifted_post_pre_norm
+    captured_native = False
 
     def shifted(*args):
+        nonlocal captured_native
         result = native(*args)
         assert result is not None
+        captured_native |= torch.cuda.is_current_stream_capturing()
         return result
 
     calls = Mock(side_effect=shifted)
@@ -1665,7 +1671,7 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
         )
 
         monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", shifted)
-        cap = BreakableCapture()
+        cap = BreakableCapture(run_segments_while_capturing=True)
         with active_forward(ctx):
             cap.stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(cap.stream):
@@ -1675,8 +1681,8 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
             scopes.clear()
             with cap:
                 captured = _complete_layer(*args)
-            # Attention cannot fork across the eager break, and the FFN fork
-            # is also kept out of captured segments: MegaMHC is never captured.
+            # Attention stays at its eager break; its consumer captures the native join.
+            assert captured_native
             assert scopes == [False, False]
             for _ in range(3):
                 residual.normal_()
@@ -1705,8 +1711,6 @@ def test_single_pass_two_layer_chain_and_comb_orientation(monkeypatch):
             f"layers.{i}",
             None,
             None,
-            False,
-            "gpu",
             None,
         )
         for i in (0, 1)
@@ -1796,8 +1800,6 @@ def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode):
             f"layers.{i}",
             None,
             None,
-            False,
-            "gpu",
             None,
         )
         for i in range(2)
@@ -1907,7 +1909,7 @@ def test_cross_layer_chain_preserves_engram_taps_and_stage_handoffs(
     torch.manual_seed(91)
     config = _config()
     model = v41.DeepseekV41Model(
-        config, _mapping(0, 1, 1), None, "model", False, "gpu", None
+        config, _mapping(0, 1, 1), None, "model", host_table=False
     )
     _initialize(model)
     model.initialize_engram(_Tokenizer())
@@ -2187,9 +2189,7 @@ def test_decode_forward_builds_index_geometry_ahead_of_its_layers(monkeypatch, m
     torch.manual_seed(92)
     config = _config()
     config.engram_layer_ids = []
-    model = DeepseekV41Model(
-        config, _mapping(0, 1, 1), None, "model", False, "gpu", None
-    )
+    model = DeepseekV41Model(config, _mapping(0, 1, 1), None, "model", host_table=False)
     _initialize(model)
     positions = torch.arange(6)
 
@@ -2246,9 +2246,7 @@ def test_full_40_layer_backbone_engram_and_final_mix(monkeypatch):
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     torch.manual_seed(7)
     config = _config()
-    model = DeepseekV41Model(
-        config, _mapping(0, 1, 1), None, "model", False, "gpu", None
-    )
+    model = DeepseekV41Model(config, _mapping(0, 1, 1), None, "model", host_table=False)
     _initialize(model)
     model.initialize_engram(_Tokenizer())
     ids = torch.tensor([0, 3, 4, 6])
@@ -2328,7 +2326,7 @@ def test_decoder_narrowing_projects_global_from_all_rows_then_runs_the_tail(
         ordinary_dp_model
         if attention_dp
         else DeepseekV41Model(
-            config, _mapping(0, 1, 1), None, "model", False, "gpu", None
+            config, _mapping(0, 1, 1), None, "model", host_table=False
         )
     )
     _initialize(model)
@@ -2445,9 +2443,7 @@ def test_staged_forward_pads_like_the_prefill_graph(monkeypatch):
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     torch.manual_seed(7)
     config = _config()
-    model = DeepseekV41Model(
-        config, _mapping(0, 1, 1), None, "model", False, "gpu", None
-    )
+    model = DeepseekV41Model(config, _mapping(0, 1, 1), None, "model", host_table=False)
     _initialize(model)
     model.initialize_engram(_Tokenizer())
     model.dspark_capture_layers = (19, 20, 39)
@@ -2588,9 +2584,7 @@ def test_staged_forward_pads_like_the_prefill_graph(monkeypatch):
     draft.num_hidden_layers, draft.engram_layer_ids = 2, []
     draft.kv_source_layer_ids = draft.index_source_layer_ids = []
     draft.compress_ratios = [0, 0]
-    stack = DeepseekV41Model(
-        draft, _mapping(0, 1, 1), None, "draft", False, "gpu", None
-    )
+    stack = DeepseekV41Model(draft, _mapping(0, 1, 1), None, "draft", host_table=False)
     _initialize(stack)
     plain = _Backend(positions, requests)
     ctx = _ctx(plain, 6, ForwardMode.EXTEND)
@@ -3597,6 +3591,7 @@ def _assert_split_prefill_graph_matches_eager(adapter, backend, tables):
         encoder_capture = BreakableCapture()
         with encoder_capture:
             encoder_state = encoder(ctx)
+        encoder_state = encoder_state.encoder_replay_view()
         encoder_capture.replay()
     assert encoder_state.rows == bucket
     # Decoder capture: two completing requests of at most a window each, so
@@ -3737,6 +3732,30 @@ def _assert_split_prefill_graph_matches_eager(adapter, backend, tables):
             torch.testing.assert_close(
                 logits.argmax(-1), reference.argmax(-1), rtol=0, atol=0
             )
+
+    # An idle peer replays both common buckets after a populated round. Its
+    # empty metadata must prevent every attention break from writing live KV.
+    before_idle = arena.clone()
+    empty = ids_buf[:0]
+    backend.refresh_decode_metadata(
+        0,
+        0,
+        empty,
+        empty,
+        forward_mode=ForwardMode.IDLE,
+        block_tables={gid: table[:0] for gid, table in tables.items()},
+        for_graph_replay=True,
+    )
+    idle = context(0, 0, [], 0)
+    idle.forward_mode = ForwardMode.IDLE
+    assert model.decoder_rows(idle) == 0
+    with active_forward(idle), backend.prefill_graph_scope():
+        encoder_capture.replay(valid_rows=0)
+        narrowed = model.narrowing_forward(encoder_state, idle)
+        assert narrowed.rows == 0
+        narrowed.land_into(statics)
+        decoder_capture.replay(valid_rows=0)
+    assert torch.equal(arena, before_idle)
 
 
 def _assert_decode_graph_matches_eager(adapter, backend, tables, device, steps):
@@ -4012,6 +4031,33 @@ def _loader_model(monkeypatch, config, rank, device):
             is_multimodal_active=False,
             mm_attention_backend=None,
         )
+
+
+def test_engram_publication_follows_final_dummy_fill(monkeypatch):
+    mapping = _mapping(0, 1, 1)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 32)
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    model = DeepseekV41ForCausalLM(
+        SimpleNamespace(text_config=_loader_config()), mapping, None, False, None
+    )
+    # Snapshot the rows a peer may read at publication.
+    weight = model.model.layers[1].engram.embed.weight
+    published = []
+    model.model.engram_group = Mock(
+        spec=v41.EngramGroup,
+        publish_loaded=lambda: published.append(weight.view(torch.uint8).clone()),
+    )
+    monkeypatch.setattr(loader_module, "_initialize_model", lambda *_: model)
+    loader = loader_module.DummyModelLoader(LoadConfig(load_format="dummy"))
+    loaded = loader.load_model(
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        device_config=SimpleNamespace(device="cpu"),
+    )
+    assert not published
+    loaded.initialize_engram(_Tokenizer())
+    assert len(published) == 1
+    assert torch.equal(published[0], weight.view(torch.uint8))
 
 
 def _checkpoint(config):
@@ -4723,7 +4769,7 @@ def test_model_qcp_ced_communication_and_outputs(
         # stage layouts and output gathering, so allocate them on meta.
         with torch.device("meta"):
             model = DeepseekV41Model(
-                config, mapping, _quant(), "model", False, "gpu", None
+                config, mapping, _quant(), "model", host_table=False
             )
         backend = _backend("cpu", 2)
         plan = QueryShardPlan.from_forward(

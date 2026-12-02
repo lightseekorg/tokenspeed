@@ -1,32 +1,34 @@
 # KDA kernels
 
-Each physical checkpoint holds only a dense recurrent base. Each resident
-request slot holds every layer's FP32 correction U, normalized K and
-multiplicative decay records plus one INT32 accepted count that all its layers
-share: the number of records accepted since the dense base of the request's
-pages. The logical endpoint is the base followed by
+Each physical checkpoint holds only a dense recurrent base. Each record slot
+(keyed by execution slot in `1..max_bs`, with row `0` null and `max_bs + 1`
+padding) holds every layer's FP32 correction U, normalized K and multiplicative
+decay records plus one shared INT32 accepted count since the dense base. The
+logical endpoint is the base followed by
 `S = S * decay + outer(U, K)` in record order. The base follows
 `--mamba-ssm-dtype` (FP32 or BF16). Accumulation and history remain FP32.
 Materialization casts the result to the dense base dtype.
 
 ## CuTe prefill (`cutedsl_kda`)
 
-The backend selects FlashInfer's ordinary or persistent CuTe KDA scan, reading
-token-strided Q/K/V directly from convolution output. Persistent prefill admits
+On SM100, SM103 and SM107, the backend selects FlashInfer's ordinary or
+persistent CuTe KDA scan, reading token-strided Q/K/V directly from
+convolution output. Persistent prefill admits
 BF16 gates, head counts divisible by eight and gate bounds in `[-5, 0)`, and is
 selected when `2 * requests * heads > SM count`; smaller workloads retain the
 ordinary decomposed scan. FP32 initial and final states are
 separate; the runtime retains its LCM gather/writeback and checkpoint policy.
-Live device boundaries build the scan plan for both eager execution and
-capacity-based CUDA graphs. Inputs beyond the live total follow the runtime's
-zero-padding contract: native scans may load a full tile at the tail.
-Persistent planning distributes 32-token chunks
-over resident workers, with at most one exact FP32 handoff per request/head
-chain. Its metadata launch also resets the handoff flags on every replay.
-Scratch belongs to each invocation or its graph
-pool; only compiled code is cached. The FlashInfer adapter owns the pinned
-native launch ABI, avoiding the public wrapper's in-place state updates and
-persistent GPU scratch.
+Live device boundaries build the scan plan (`build_kda_prefill_plan`) for
+both eager execution and capacity-based CUDA graphs. Layers that scan the same
+batch share one plan, each launch reading its own `plan_layer` handoff-flag
+row; `refresh_kda_prefill_plan` rebuilds a retained plan in place before a
+replay, and a call without a plan builds its own. Inputs beyond the live total
+follow the runtime's zero-padding contract: native scans may load a full tile
+at the tail. Persistent planning distributes 32-token chunks over resident
+workers, with at most one exact FP32 handoff per request/head chain. Scratch
+belongs to the plan, each invocation or its graph pool; only compiled code is
+cached. The FlashInfer adapter owns the pinned native launch ABI, avoiding the
+public wrapper's in-place state updates and persistent GPU scratch.
 
 ## Verify and publication
 
@@ -43,7 +45,7 @@ lies outside [0, C - T]. Verify applies `eff` records to the live base: H, or
 0 for an overflowing H, whose records the prepare (below) folded into the live
 base. Each verify kernel derives `eff` itself, with one scalar select on its
 compile-time capacity and window. It writes candidate U/K/decay into the
-request slot after `eff` records and never changes the base or the count.
+record slot after `eff` records and never changes the base or the count.
 Rejected candidate suffixes need no clearing.
 
 Commit validates candidate stamps, updates convolution from original QKV, then
@@ -58,12 +60,17 @@ count once, to `eff` plus the acceptance, with no scratch and no cross-program
 reduction. A row is carried when its source and live pages lie in the pool in
 a State group a launched layer lists, its record slot is resident and its
 window is non-empty; a row no layer carries (graph padding, a masked overlap
-row, a row paged only in groups no launched layer lists) keeps its count. A
-request whose slot is set in `request_stopped` ended in this forward: the
-convolution launch also folds its records, through this round's acceptance,
-into its live page (each program of a row takes some heads), and the count
-launch clears its count instead of advancing it. Other commits read no record
-and write no dense state. Stamp-ring capacity is independent of
+row, a row paged only in groups no launched layer lists) keeps its count.
+Stop flags are per request row while records and counts are per record slot,
+so the commit takes both vectors: `request_slots` (INT32 or INT64
+`[requests]`, any stride) gives each row's request slot in `request_stopped`,
+and `record_slots` its records and count. A request slot outside
+`[0, request_stopped.numel())` reads as not ended. A request whose request
+slot is set in `request_stopped` ended in this forward: the convolution launch
+also folds its records, through this round's acceptance, into its live page
+(each program of a row takes some heads), and the count launch clears its
+record slot's count instead of advancing it. Other commits read no record and
+write no dense state. Stamp-ring capacity is independent of
 retained-history capacity.
 Padding rows (a page at or below 0, or one past the checkpoint pool) leave all
 pages and counts untouched.
@@ -75,8 +82,8 @@ The registry keeps the same split, one-token and multi-token producer choices:
 | Kernel | Selection |
 | --- | --- |
 | `vllm_triton_kda_recoverssm_verify` | FP16/BF16 activations and generic head geometry |
-| `cute_dsl_kda_recoverssm_verify` | SM100/103, BF16 activations, key dimensions aligned to 32 and at most 128, value dimensions aligned to 32, windows up to 16 |
-| `cute_dsl_kda_fused_paged_verify_step` | SM100/103, BF16, 128-wide heads/gate rank, one-token windows |
+| `cute_dsl_kda_recoverssm_verify` | SM100/103/107, BF16 activations, key dimensions aligned to 32 and at most 128, value dimensions aligned to 32, windows up to 16 |
+| `cute_dsl_kda_fused_paged_verify_step` | SM100/103/107, BF16, 128-wide heads/gate rank, one-token windows |
 | `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–16 and batches up to 16 |
 
 `kda_fused_paged_verify_fuses_producers` resolves the fixed window and padded
@@ -170,7 +177,8 @@ live page at or below 0, or at or past the pool's `page_count`) as the gather
 does. Final/checkpoint dense stores use the selected base dtype. Before a retraction stores its image or anything
 reads the endpoint it published, `kda_materialize_retained_pages` folds each
 victim's records into the live page the scheduler lists, layer by layer, and
-`kda_reset_retained_length` then clears the slots' counts once.
+`kda_reset_retained_length` then clears each victim's execution slot count
+once before any new owner in the same plan uses that slot.
 
 Retained numerical tests cover accepted-prefix rounds, boundary materialization,
 the fold at a request's end, private/shared pages, stale stamps, graph

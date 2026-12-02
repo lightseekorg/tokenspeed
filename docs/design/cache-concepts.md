@@ -259,7 +259,7 @@ through the rank's host memory. The pool's capacity follows from the same
 geometry: a State checkpoint costs one parent for each State group, and KV
 pages share parents by their group's packing.
 
-Host allocations follow PyTorch's existing allocator configuration, including
+By default, Host allocations follow PyTorch's existing allocator configuration, including
 `PYTORCH_ALLOC_CONF` and its legacy `PYTORCH_CUDA_ALLOC_CONF` name. TokenSpeed
 never overrides an explicit registration method or thread count. Without one,
 NVIDIA keeps the original serial allocation policy, and ROCm defaults to
@@ -279,8 +279,29 @@ at least one block remains. Ratio sizing is also capped to every rank's Host
 memory share; an explicit size that exceeds the Host memory budget is refused.
 When the buffer is aligned, block alignment must divide its 4 KiB alignment;
 unsupported alignments are rejected before allocation.
-Ranks agree on the resulting block count before allocation. Tensor ownership
-and asynchronous-copy lifetime tracking remain with PyTorch.
+Ranks agree on the resulting block count before allocation. In the default
+path, tensor ownership and asynchronous-copy lifetime tracking remain with PyTorch.
+
+NVIDIA L2 may instead use an explicitly configured registration chunk size.
+Its dedicated anonymous mapping remains continuous and OS-page aligned; chunks
+change registration calls only, never cache geometry or pointers. The pinned
+budget uses the page-rounded payload rather than PyTorch allocator buckets.
+Registration proceeds sequentially within each worker and concurrently across
+workers unless node-local serialization is requested. Tensor storage retains
+the mapping through all views; its owner waits for the allocating worker's
+CUDA device before unregistering and unmapping. A failed registration rolls
+back completed chunks. If CUDA refuses cleanup, the mapping is retained
+rather than unmapped while potentially in use. Snapshot and slot-state pools
+continue to use PyTorch. These buffers are owned and used by one worker's
+CUDA device; they must not be submitted to another device.
+
+Registration chunks are rounded down to multiples of both the Host LCM block
+and the OS page size; the requested limit must fit at least one such unit on every rank. Ranks
+collectively reject an insufficient limit before allocating Host storage,
+including when pipeline stages have different Host LCM block sizes.
+CUDA DMA may not span separate registrations. Keeping each LCM block within
+one registration preserves the existing per-field DMA and mapped-host kernel
+transfer paths without splitting their cache geometry.
 
 The pool knows which child slots are occupied, never who holds them. Whether a
 child is pinned by a request table, published by a prefix-cache entry, or held
@@ -590,7 +611,7 @@ prompt-end state onto another request's canonical checkpoint before the
 rotation; slot 0 then pins that equivalent checkpoint through the finish.
 
 KDA keeps its FP32 decode records and their accepted count, one for all its
-layers, in the active request slot, outside the LCM arena. The live State
+layers, in the request's execution slot, outside the LCM arena. The live State
 block holds only the dense base and the convolution state, exactly as without
 retained history; the scheduler and the cache see nothing else. Prefill writes complete
 checkpoints. The decode commit of the forward that ends a request (the
@@ -618,7 +639,7 @@ A retraction publishes and images the victim's computed frontier. The
 backend declares its State groups as deferring their decode state
 (`deferred_decode_state_groups`, set on the scheduler's `CacheGroupConfig`),
 and the scheduler lists a decoded victim's live block in each of them, the
-one its decode steps write in place, in the plan's `state_folds`, by request
+one its decode steps write in place, in the plan's `state_folds`, by execution
 slot. Before the plan's stores, copies, zeroing and forward, the data plane
 folds each listed slot's records into its block, layer by layer, then clears
 the slot's count once (`DeviceHandle.execute`, `fold_deferred_state`). The
@@ -744,11 +765,13 @@ axis in each layout, preserving its separate Q/K/V channel segments.
 
 KDA uses retained history for ordinary decode and speculative verification.
 Each KDA State page holds the convolution window and a dense recurrent base,
-and nothing else. Each resident request has a stable slot outside the LCM
-arena. For each KDA layer, the slot holds FP32 corrections (U), normalized
-keys (K) and per-token decays; one INT32 count, which every layer shares,
-counts the updates accepted since the dense base of the request's input page.
-Batch reordering changes the mapping from batch rows to request slots.
+and nothing else. Each executing request has a stable execution slot outside
+the LCM arena (`ForwardBatch.execution_slots`; see
+[Scheduler: execution slots](scheduler.md#execution-slots)). For each KDA
+layer, the slot holds FP32 corrections (U), normalized keys (K) and per-token
+decays; one INT32 count shared across layers tracks updates accepted since the
+dense base. Batch reordering changes the mapping from batch rows to execution
+slots, while decode commit still reads `RuntimeStates.stopped` by request row.
 
 Verify replays the accepted updates in order to reconstruct the current
 state. It appends candidates after that accepted prefix. Commit updates the
@@ -757,15 +780,17 @@ read plus the accepted count; it is the count's only writer in a decode round
 and writes it once, in a second launch after every layer has read it. For
 example, after four candidates and two acceptances, the next verify starts
 writing at index two. Generation stamps identify candidates from the current
-round. Eager execution and CUDA graphs use the same page and request-slot
-routing.
+round. Eager execution and CUDA graphs use the same page and execution-slot
+routing (`bind_execution_slots`): row 0 is the null slot and rows past the
+batch read the padding slot `max_bs + 1`, both with zero count.
 
 Each layer has room for `--kda-history-capacity` records per slot, 16 by
 default; it must be at least the effective verify width, so a window wider
 than 16 requires setting it. A verify reads at most the capacity minus its
-width in accepted records. A smaller capacity shrinks the request-slot
-workspace but folds more often. Every
-resident slot holds them, a decode role's extra slots included. When a whole
+width in accepted records. A smaller capacity shrinks the execution-slot
+workspace but folds more often. Only execution slots hold them: a decode
+role's extra resident slots wait for KV or for a decode permit without one
+and keep no records. When a whole
 candidate window will no longer fit, the accepted updates are folded into the
 dense base before the slot is reused, even for a request whose own window is
 shorter. A change of live page likewise starts from a copy of the dense base.
@@ -790,19 +815,21 @@ behind it. A decode commit only advances the count, except in the forward
 that ends the request, which folds the records into the live block; a
 retraction folds them before its image is stored (above). A published or imaged block is therefore a
 self-contained dense checkpoint, and prefill to decode transfer carries it
-unchanged. A recycled slot may still count records of an owner whose end the
-device did not see, so the runtime clears the count whenever a slot gets a
-new owner (`reset_request_workspace`): at its first forward
-(`RuntimeStates.bind_stop_criteria`) and, on a PD decode node, already at the
-landing of a prompt computed elsewhere, which a retraction may fold before
-any forward (`ModelExecutor.reset_remote_prefill_cache_lengths`). A restore
-starts the slot at zero itself (`import_slot_state`).
+unchanged.
 
-The cache recipes reserve the record and count storage by resident request
-capacity, including the reserved slots in `RequestSlotLayout`. They budget
-original QKV, routing and generation stamps separately by verify batch size.
-Adding LCM pages increases the space for dense checkpoints while the record
-budget stays fixed. Prefill-only engines allocate no decode records.
+Execution-slot lifecycle follows [Scheduler: execution slots](scheduler.md#execution-slots):
+the executor clears fresh slots' counts before forward
+(`reset_execution_workspace`), retraction folds and clears each victim's
+execution slot ahead of fresh resets (`fold_deferred_state`; every listed fold
+carries a valid slot), and an in-forward finish folds and clears in commit.
+Records never enter a retraction image and are untouched by PD landings,
+request-row rebinds, or restores.
+
+Cache recipes size record and count storage to `RequestSlotLayout(max_bs).capacity`
+rows (including null and padding), independent of `max_resident_requests`, so
+extra decode slots add no retained bytes. Original QKV, routing and generation
+stamps are budgeted separately by verify batch size; prefill-only engines
+allocate no decode records.
 
 ### Python runtime: maps logical to physical, perceives as little as possible
 
@@ -2503,20 +2530,20 @@ selected for padded state pages must declare
 `strided_state` support and address input and output pools with their own
 runtime page strides.
 
-Before building a group's kernel tables, the memory plan checks its largest
-translated atom-page ID against signed int32 and its largest token write slot
-against the integer type the table's consumer stores slots in: int32 for the
-router's group stacks, int64 for compressed QSA, whose metadata kernel emits
-int64 locations. These bounds include the stride-derived multiplier, every
-kernel subpage, and the null page in the group's capacity; overflowing
-geometry fails at startup before any table value is narrowed.
-The recipe also caps the agreed parent capacity at the largest count every
-target and draft field can address: K/V and recent-QSA write slots, and
-compressed-QSA atom-page IDs. This keeps a larger GPU
-memory budget from producing an unbindable pool; a smaller draft payload
-can set the limit. The bound is independent of the kernel page size and,
-for write slots, includes the final page's token span. The bind-time check remains in place
-for explicitly constructed plans.
+Before building a group's kernel tables, the memory plan checks that the
+largest translated atom-page ID fits signed int32 and the largest token
+write slot fits signed int64. The bounds include the null page, physical
+field stride, kernel subpages and virtual owners. The router publishes int64
+token write slots for every group; cache recipes and PD peers share the same
+page geometry regardless of local write buffers. DSA selection and the
+paged MLA prefill planners also flatten the virtual table into int32
+read indices; binding checks that limit for the group served by each leaf.
+V4.1 separately checks the 64-row SWA and global pages its readers use.
+
+Qwen4-Exp FlatKV also bounds parent capacity by the atom-page IDs each target
+and draft view can address. The sparse QSA reader has a separate signed int32
+limit on its selected full-KV rows. The binder checks that read limit for
+the QSA view.
 
 L3 compatibility follows the cache layout signature, including field strides,
 payloads and group packing. The FlatKV flag is not a separate KV-producer
@@ -2715,12 +2742,12 @@ The separate max_resident_requests sizes its request pool. A D role adds
 disaggregation-decode-extra-slots per attention DP rank to that pool so
 requests can receive KV while the model executes a full batch. Concurrent
 group sizing prices resident states, tails and protected windows against
-the resident capacity; execution scratch and checkpoint retention keep the
-execution bound. Neither value reserves enough history cache for that many
-maximum-length requests. Aggregate prompt and decode growth must
-still fit the recipe's reported token capacity. When that dynamic pool is
-overcommitted, admission can fail even though the batch still has a free
-sequence slot.
+the resident capacity; execution scratch, checkpoint retention and KDA
+retained history keep the execution bound. Neither value reserves enough
+history cache for that many maximum-length requests. Aggregate prompt and
+decode growth must still fit the recipe's reported token capacity. When that
+dynamic pool is overcommitted, admission can fail even though the batch still
+has a free sequence slot.
 
 When admission fails for capacity and no prefill can progress, the scheduler
 retracts a resident victim and grants the freed pages to the blocked request

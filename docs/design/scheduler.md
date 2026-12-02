@@ -45,6 +45,34 @@ Forward resources belong to the request's current FSM state. Admission may
 reuse a reference to those resources within one attempt; the reference must
 not cross a state transition or outlive the request.
 
+### Execution slots
+
+Each forward row carries an **execution slot** (`ForwardBatch.execution_slots`,
+`Request::ExecutionSlot`) in `1..max_batch_size`, indexing per-slot execution
+workspace outside KV pages (e.g. KDA retained decode records) so it does not
+grow with `max_resident_requests`:
+
+- **D role:** the decode permit (`-1` on `plan.remote_prefill` before permit
+  acquisition).
+- **P / fused roles:** the request row (`-1` on `plan.remote_decode`, run by
+  the peer).
+
+Runtime contract (slot RAII lifetimes and in-flight guards are unchanged):
+
+- Rows in one batch hold distinct execution slots; a slot is released only once
+  no forward is in flight for its holder.
+- `execution_slot_fresh` is true only on a request's first forward under its
+  current `ForwardResources` (after admission, peer landing, or restore),
+  telling the runtime to clear that slot's workspace before the forward.
+- **Fold, then clear.** Retraction captures the victim's execution slot in
+  `state_folds` (column 1 of `state_folds_arrays()`) before releasing it, so a
+  later row in the same plan may take it fresh; the runtime runs folds ahead of
+  stores, copies, zeroing, fresh clears, and forward on the same stream.
+- **Only forwarded slots fold.** `liveDeferredStatePages` requires
+  `Request::ExecutionSlotForwarded()` (set on the first forward); a restored
+  victim retracted before its first resumed forward emits no fold, preventing
+  stale records from a prior owner overwriting its restored live block.
+
 ## 1. Admission is per chunk
 
 An optional `--chunk-prefill-kv-size` also bounds the KV read by a local
@@ -158,7 +186,11 @@ pool* entry of `event-loop.md`.
   store queue (`TierTransferManager::StartSharedL2Writes`): at most
   `max_writes_in_flight` writes of `max_keys_per_write` blocks are in
   flight, and only those pin their Device sources, until the runtime reports
-  each one done; the rest wait as keys. A write carries each State
+  each one done; the rest wait as keys. A plan starts them after its
+  admissions; a request's finish starts them too, before its pages are
+  released, so that the next plan's admissions cannot evict the pages those
+  writes read, and the next plan carries those writes, even one that runs no
+  forward. A write carries each State
   checkpoint among its blocks (its tokens, page hashes and tail), which the
   owner's checkpoint retention ranks by. The runtime relays the plan's shared L2 ops (write, release,
   touch) to its pool client and none blocks it.
@@ -323,7 +355,26 @@ capacity model (§1.4) states the same split.
 
 ### 1.1 Head-of-line: an incomplete prefill holds the queue
 
-`holdsHeadOfLine` breaks the candidate loop after scheduling a chunk of a
+Local prefill scheduling is selected once when Scheduler is constructed.
+The PrefillPolicy factory selects fifo or short-prefill-first through
+`--prefill-scheduling-policy`. The `--enable-short-prefill-first` flag is
+temporarily retained for backward compatibility; use
+`--prefill-scheduling-policy short-prefill-first` for new configurations and
+migrate existing uses to it. Omitting both selectors preserves the existing
+default; supplying both is rejected.
+This controls local engine admission order; gateway routing is configured
+separately.
+These are the two production policies. Their Schedule methods
+run one shared serial template, and PrefillSchedulingContext reuses the
+scheduler's existing admission operations. Policies carry the request pointer
+and its position in the round's stable candidate span together. The context
+checks both in constant time before peer landing or admission, rejecting
+out-of-range positions and mismatched requests without rescanning the queue.
+Peer selection and the prefill
+gate run before carry probes, preserving the bounded probe window. Head-of-line stopping,
+oldest-request protection and P-role carry/fill retain the rules below.
+
+The serial policy stops selecting candidates after scheduling a chunk of a
 prefill that is still incomplete. Nothing behind it is scheduled that round
 (on the P role, whole prompts complete beside it in the budget its chunk
 leaves; see the end of this section). A resident chunk that fails
@@ -346,7 +397,7 @@ inside the same plan build (`SchedulePrefillEvent` picks the successor state
 by whether the window reaches `PrefillSize()`), so a prompt scheduled in full
 never holds the line. A round can therefore carry **several prefills that
 complete this round plus at most one truncated one — and the truncated one is
-necessarily last**, because `holdsHeadOfLine` seals the phase the moment it
+necessarily last**, because the serial policy seals the phase the moment it
 appears; a chunk that carries whole prompts (end of this section) is admitted
 before them, but its row moves behind theirs. The runtime relies on this order
 (`unified_path.md`, "Prefill requests without generated outputs"). With 6K of
@@ -392,8 +443,8 @@ keeps the prompts within N or the budget left, whichever is more: N bounds
 what the chunk gives way to, not what completes beside it. A prompt sharing
 the junction the chunk ends at is not filled — the State there is published
 only when the next chunk is admitted — and resumes there later. With
-`--enable-short-prefill-first` the fill takes the ranked prompts instead of
-the list (see the following paragraphs).
+`--prefill-scheduling-policy short-prefill-first` the fill takes the ranked
+prompts instead of the list (see the following paragraphs).
 No carried or filled prompt holds the head of line, so the round is still
 *completing prefills + at most one truncated prefill*, and the truncated one
 still runs last: `carryWholePrompts` then moves its row behind the carried
@@ -426,9 +477,10 @@ carried prompt could make the chunk's own request that victim.
 
 
 **New prompts retain submission order by default.**
-`--enable-short-prefill-first` opts in to ordering by prompt tokens minus
-currently reusable Device or Host prefixes, plus any tokens replayed to
-regenerate replayable groups; equal work preserves submission order. Resident chunks retain priority. The policy applies to P and fused
+`--prefill-scheduling-policy short-prefill-first` opts in to ordering by prompt
+tokens minus currently reusable Device or Host prefixes, plus any tokens
+replayed to regenerate replayable groups; equal work preserves submission
+order. Resident chunks retain priority. The policy applies to P and fused
 local prefill; D's remote admission and decode ordering are unchanged.
 
 Only the oldest waiting prompt counts successful later first admissions.
@@ -1311,7 +1363,7 @@ A State group may defer its decode state
 (`CacheGroupConfig::deferred_decode_state`: the runtime commits a decoding
 request's state to slot 1 only at its end or at this retraction, first thing
 in the plan). The retraction lists a decoded victim's slot-1 block in each
-such group in the plan's `state_folds`, as (request pool index, page id),
+such group in the plan's `state_folds`, as (page id, execution slot),
 once its publication is done and before the split: a victim whose image the
 split then refuses is aborted, but the publication stands and still needs
 the fold. A block the publication swapped for another request's equal entry

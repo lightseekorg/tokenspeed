@@ -97,6 +97,9 @@ pub struct DecodeConfig {
     /// retirement; a failed receive still unretired after another such wait
     /// revokes the transfer engine (`Shared::revoke`).
     pub waiting_timeout: Duration,
+    /// Optional deadline after a failed receive starts draining. Expiry
+    /// fails the engine; it never authorizes reuse of unfenced destination pages.
+    pub retirement_timeout: Option<Duration>,
     /// How often the Prefill nodes' health is checked.
     pub heartbeat_interval: Duration,
     /// Failed checks in a row after which a Prefill node counts as lost.
@@ -127,6 +130,7 @@ struct Landed {
     bootstrap_token: Option<i32>,
     spec_candidate_ids: Option<Vec<i32>>,
     bootstrap_logprob: Option<f64>,
+    bootstrap_topk_row: Option<Vec<u8>>,
 }
 
 /// What a route's registered targets are kept by: the bootstrap address,
@@ -279,6 +283,9 @@ impl State {
                 }
                 if let Some(logprob) = message.bootstrap_logprob {
                     pending.bootstrap_logprob.get_or_insert(logprob);
+                }
+                if let Some(row) = message.bootstrap_topk_row {
+                    pending.bootstrap_topk_row.get_or_insert(row);
                 }
                 if arrived.len() < expected.len() {
                     return;
@@ -1251,6 +1258,7 @@ pub struct DecodePeer {
     stop: Arc<AtomicBool>,
     _heartbeat_stop: mpsc::Sender<()>,
     waiting_timeout: Duration,
+    retirement_timeout: Option<Duration>,
     /// Tracked requests, in registration order (every replica member
     /// registers the same requests in the same order).
     order: Vec<String>,
@@ -1352,6 +1360,7 @@ impl DecodePeer {
                 stop,
                 _heartbeat_stop: heartbeat_stop,
                 waiting_timeout: config.waiting_timeout,
+                retirement_timeout: config.retirement_timeout,
                 order: Vec::new(),
                 receivers: HashMap::new(),
                 active_rooms: HashMap::new(),
@@ -1597,15 +1606,37 @@ impl TransferPeer for DecodePeer {
                 receiver.concluded = Some(TransferPoll::Failed);
                 self.shared.cancel(receiver.room);
             }
-            retired.push(i64::from(
-                !failed || self.shared.state().cancellation_retired(receiver.room),
-            ));
+            let safe = !failed || self.shared.state().cancellation_retired(receiver.room);
+            // Use the existing replica agreement: one rank timing out must
+            // stop every rank before any scheduler recycles these pages.
+            let expired = !safe
+                && self.retirement_timeout.is_some_and(|timeout| {
+                    receiver
+                        .draining
+                        .as_ref()
+                        .is_some_and(|drain| now - drain.since >= timeout)
+                });
+            retired.push(if expired { -1 } else { i64::from(safe) });
         }
         let retired = if replica.size() > 1 && has_failure {
             mesh.all_reduce(replica, &retired, Reduce::Min)?
         } else {
             retired
         };
+
+        if let Some(index) = retired.iter().position(|&status| status < 0) {
+            let rid = &self.order[index];
+            tracing::error!(
+                rid,
+                room = self.receivers[rid].room,
+                rank = self.shared.engine_rank,
+                "event=ts_decode_retirement_timeout destination pages remain pinned; stopping engine"
+            );
+            return Err(PdError::Peer(format!(
+                "Decode cancellation retirement timed out for request {rid}; \
+                 destination pages remain pinned; the engine must be restarted"
+            )));
+        }
 
         let mut events = Vec::new();
         let mut ended = Vec::new();
@@ -1679,6 +1710,7 @@ impl TransferPeer for DecodePeer {
                     bootstrap_token,
                     cached_tokens,
                     bootstrap_logprob: landed.bootstrap_logprob,
+                    bootstrap_topk_row: landed.bootstrap_topk_row,
                     spec_candidate_ids: landed.spec_candidate_ids,
                     request_pool_index,
                     kv_ready_at,
@@ -1708,7 +1740,14 @@ impl TransferPeer for DecodePeer {
         Ok(events)
     }
 
-    fn record_usage(&mut self, _rid: &str, _cached_tokens: i64, _bootstrap_logprob: Option<f64>) {}
+    fn record_usage(
+        &mut self,
+        _rid: &str,
+        _cached_tokens: i64,
+        _bootstrap_logprob: Option<f64>,
+        _bootstrap_topk_row: Option<&[u8]>,
+    ) {
+    }
 
     fn has_in_flight(&self) -> bool {
         !self.order.is_empty()
@@ -1742,6 +1781,7 @@ mod tests {
             spec_candidate_ids: None,
             cached_tokens: 0,
             bootstrap_logprob: None,
+            bootstrap_topk_row: None,
         }
     }
 

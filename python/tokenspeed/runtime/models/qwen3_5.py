@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
 from tokenspeed_kernel.ops.quantization import try_output_fp8_quant_pack
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.qwen3_5_config import (
     Qwen3_5Config,
@@ -61,7 +62,6 @@ from tokenspeed.runtime.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
 )
-from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
     MoECheckpointLoader,
@@ -1527,49 +1527,31 @@ class Qwen3_5ForConditionalGeneration(BaseCausalLM):
             layer_idx: i for i, layer_idx in enumerate(sorted_capture_layers)
         }
 
-    @torch.no_grad()
-    def forward(
-        self,
-        ctx: ForwardContext,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        **kwargs,
-    ) -> torch.Tensor:
-        multimodal_context = kwargs.pop("multimodal_context", None)
+    @override
+    def prepare_model_kwargs(
+        self, ctx: ForwardContext, input_ids: torch.Tensor, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        model_kwargs = super().prepare_model_kwargs(ctx, input_ids, kwargs)
+        multimodal_context = kwargs.get("multimodal_context")
         if (
             multimodal_context is None
             or not multimodal_context.has_extend_inputs()
             or ctx.forward_mode.is_decode_or_idle()
         ):
-            return super().forward(
-                ctx,
-                input_ids,
-                positions,
-                **kwargs,
+            return model_kwargs
+        if self.vision_embedder is None:
+            raise RuntimeError(
+                "Qwen3.5 received image or video input while its vision encoder "
+                "is disabled."
             )
-
-        input_embeds, model_kwargs = self.vision_embedder.apply(
+        input_embeds, embed_kwargs = self.vision_embedder.apply(
             input_ids=input_ids,
             text_embedding=self.model.get_input_embeddings(),
             ctx=multimodal_context,
             encoders=self.get_multimodal_encoder_specs(),
             multimodal_model=self,
         )
-        hidden_states, aux_hidden_states = self.model(
-            input_ids,
-            positions,
-            ctx,
-            input_embeds=input_embeds,
-            **model_kwargs,
-        )
-        logits_metadata = LogitsMetadata.from_forward_context(ctx)
-        return self.logits_processor(
-            input_ids,
-            hidden_states,
-            self.lm_head,
-            logits_metadata,
-            aux_hidden_states,
-        )
+        return {**model_kwargs, **embed_kwargs, "input_embeds": input_embeds}
 
     def resolve_model(
         self,

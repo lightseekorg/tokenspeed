@@ -269,8 +269,8 @@ def chain(request, moe_weights, decoders):
 def _revert(policy, patch):
     """Set one scheduling policy that only moves work back to its old tables.
 
-    late-release: the B5-8 routing kernel releases the experts at exit, and the
-    shared expert joins the main stream before the tail.
+    late-release: the routing kernel releases the experts at exit above two rows,
+    and the B5-8 shared expert joins the main stream before the tail.
     no-prefetch: no L2 prefetch, neither on the side stream nor in the experts.
     """
     from tokenspeed_kernel.ops.moe._cute_dsl import k3_decode_prefetch
@@ -278,6 +278,7 @@ def _revert(policy, patch):
 
     if policy == "late-release":
         patch.setitem(front.EARLY_ROUTE, TP, "")
+        patch.setitem(front.EARLY_RELEASE, TP, "")
     else:
         patch.setattr(k3_decode_prefetch, "OPROJ_DOWN", "")
         patch.setattr(k3_decode_prefetch, "NEXT_ATTENTION", "")
@@ -308,8 +309,14 @@ def _assert_arms_differ(reverted, chain, reverted_chain):
     """The default chain takes the policy where the reverted one does not."""
     (_, layers, _, owner), (_, other, _, other_owner) = chain, reverted_chain
     if reverted == "late-release":
-        gated = [b for b in BATCHES if layers[0].chain.front.gated(b)]
-        assert gated and not any(other[0].chain.front.gated(b) for b in BATCHES)
+        front, other_front = layers[0].chain.front, other[0].chain.front
+        gated = [b for b in BATCHES if front.gated(b)]
+        assert gated and not any(other_front.gated(b) for b in BATCHES)
+        # compile_route is cached: the batches that release early launch another kernel.
+        routes = {
+            b for b in BATCHES if front.plans[b][2] is not other_front.plans[b][2]
+        }
+        assert routes == front.released and routes - set(gated)
     else:
         assert owner.prefetch.launches and owner.prefetch.tables
         assert not other_owner.prefetch.launches and not other_owner.prefetch.tables

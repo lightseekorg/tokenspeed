@@ -49,7 +49,9 @@ Numerics match the portable Triton path: per-32 E8M0 scale
 ``2**(floor(log2(amax rounded to a power of two)) - 2)`` (the checkpoint's
 Quark "even" mode) with saturating round-to-nearest-even E2M1, gate and up
 rounded to BF16, ``SiLU(gate)`` rounded to BF16, the product rounded to BF16
-before requantization, and BF16 per-route outputs summed in FP32.
+before requantization, and BF16 per-route outputs summed in FP32. A positive
+``SWIGLU_LIMIT`` selects the clamped SwiGLU: the BF16 gate is capped at the
+limit and the BF16 up value clamped to ``[-limit, limit]`` before the SiLU.
 
 Weights use the N16 bank of ``n16_weights.py`` (shared with the MXFP8
 SiTU pipelines), so every wave reads its MFMA weight fragment as one
@@ -521,8 +523,14 @@ def gluon_mxfp4_a4w4_moe_apply_stage1_gfx950(
     A_VIA_LDS: gl.constexpr,
     PREFETCH: gl.constexpr,
     NUM_XCDS: gl.constexpr,
+    SWIGLU_LIMIT: gl.constexpr,
 ):
     """Gate/up GEMM + SiLU-and-mul + MXFP4 requant for one route block.
+
+    A positive ``SWIGLU_LIMIT`` clamps the BF16-rounded projections before
+    ``SiLU(gate) * up``: ``gate = min(gate, limit)`` and
+    ``up = clamp(up, -limit, limit)`` (GLM-5.3-Flash: 10.0); 0 keeps the
+    unclamped activation. The limit is fixed per model, so it is compiled in.
 
     Program ``(block, n)`` computes intermediate columns
     ``[n * BLOCK_N, (n + 1) * BLOCK_N)`` for the ``BLOCK_M`` sorted routes of
@@ -654,6 +662,9 @@ def gluon_mxfp4_a4w4_moe_apply_stage1_gfx950(
     # SiLU(gate) * up with the BF16 roundings of the portable reference.
     gate = gate.to(gl.bfloat16).to(gl.float32)
     up = up.to(gl.bfloat16).to(gl.float32)
+    if SWIGLU_LIMIT > 0.0:
+        gate = gl.minimum(gate, SWIGLU_LIMIT)
+        up = gl.clamp(up, -SWIGLU_LIMIT, SWIGLU_LIMIT)
     silu = (gate / (1.0 + gl.exp(-gate))).to(gl.bfloat16).to(gl.float32)
     act = (silu * up).to(gl.bfloat16).to(gl.float32)
     act = gl.convert_layout(
@@ -1018,11 +1029,13 @@ def _decode_stage1_tile(
     I: gl.constexpr,
     BLOCK_N: gl.constexpr,
     WARPS_N: gl.constexpr,
+    SWIGLU_LIMIT: gl.constexpr,
 ):
     """Gate/up GEMM, SiLU-and-mul and MXFP4 requant of one 16-route tile.
 
     ``a_smem`` holds the tile's activations over the whole K and ``w_bufs``
     the wave's W13 fragments, loaded once for all of the group's tiles.
+    ``SWIGLU_LIMIT`` is the block stage's SwiGLU clamp (0 for none).
     """
     NUM_K: gl.constexpr = H // 256
     layouts: gl.constexpr = _mfma_layouts(1, WARPS_N, 16, BLOCK_N)
@@ -1040,6 +1053,9 @@ def _decode_stage1_tile(
     # SiLU(gate) * up with the BF16 roundings of the portable reference.
     gate = gate.to(gl.bfloat16).to(gl.float32)
     up = up.to(gl.bfloat16).to(gl.float32)
+    if SWIGLU_LIMIT > 0.0:
+        gate = gl.minimum(gate, SWIGLU_LIMIT)
+        up = gl.clamp(up, -SWIGLU_LIMIT, SWIGLU_LIMIT)
     silu = (gate / (1.0 + gl.exp(-gate))).to(gl.bfloat16).to(gl.float32)
     act = (silu * up).to(gl.bfloat16).to(gl.float32)
     act = gl.convert_layout(act, scaled_downcast_layout(16, BLOCK_N, gl.num_warps()))
@@ -1076,8 +1092,12 @@ def gluon_mxfp4_a4w4_moe_apply_decode_stage1_gfx950(
     I: gl.constexpr,
     BLOCK_N: gl.constexpr,
     WARPS_N: gl.constexpr,
+    SWIGLU_LIMIT: gl.constexpr,
 ):
     """Gate/up GEMM + SiLU-and-mul + MXFP4 requant for one route group.
+
+    ``SWIGLU_LIMIT`` clamps the activation as in the block stage
+    (``gluon_mxfp4_a4w4_moe_apply_stage1_gfx950``); 0 keeps it unclamped.
 
     Program ``(group, n)`` computes intermediate columns
     ``[n * BLOCK_N, (n + 1) * BLOCK_N)`` for its group's routes, 16 at a
@@ -1159,6 +1179,7 @@ def gluon_mxfp4_a4w4_moe_apply_decode_stage1_gfx950(
         I,
         BLOCK_N,
         WARPS_N,
+        SWIGLU_LIMIT,
     )
     for tile in range(1, gl.cdiv(count, 16)):
         tok_a, tok_s = _decode_stage1_tokens(tile, sorted_ids_ptr, row0, count, WARPS_N)
@@ -1184,6 +1205,7 @@ def gluon_mxfp4_a4w4_moe_apply_decode_stage1_gfx950(
             I,
             BLOCK_N,
             WARPS_N,
+            SWIGLU_LIMIT,
         )
 
 
@@ -1548,6 +1570,8 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     do_finalize: bool,
+    *,
+    swiglu_limit: float,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, None]:
     """Run the dynamic-MXFP4 A4W4 SiLU MoE on N16-bank weights.
 
@@ -1560,6 +1584,11 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
         topk_ids: Expert ids ``[M, top_k]``; ids outside ``[0, E)`` add zero.
         do_finalize: Combine the routes into the token rows; otherwise
             return them for the caller's finalize.
+        swiglu_limit: The model's SwiGLU clamp: ``gate`` is capped at the
+            limit and ``up`` clamped to ``[-limit, limit]`` before
+            ``SiLU(gate) * up``. 0 runs the unclamped activation. Compiled
+            into the gate/up stages, so it must not vary between calls of
+            one model.
 
     Returns:
         With ``do_finalize``, the ``[M, H]`` BF16 output: each token's BF16
@@ -1570,6 +1599,8 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
         the FP32 ``[M, top_k]`` weights, the ``MoELayer`` deferred contract
         with every row defined.
     """
+    if swiglu_limit < 0.0:
+        raise ValueError("A4W4 MoE needs a non-negative SwiGLU clamp limit")
     num_tokens, hidden = x.shape
     num_experts, weight_hidden, inter = n16_mxfp4_shape(w13, w13_scale, w2, w2_scale)
     # The kernels index routes as token * top_k + slot without bounds checks.
@@ -1616,6 +1647,7 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
             num_experts,
             inter,
             route_out,
+            swiglu_limit,
         )
     else:
         _launch_block_stages(
@@ -1632,6 +1664,7 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
             inter,
             out,
             route_out,
+            swiglu_limit,
         )
     if not do_finalize:
         return route_out, topk_weights, None
@@ -1673,6 +1706,7 @@ def _launch_decode_stages(
     num_experts: int,
     inter: int,
     route_out: torch.Tensor,
+    swiglu_limit: float,
 ) -> None:
     """Quantize and group, then run the decode stages into ``route_out``."""
     num_tokens, hidden = x.shape
@@ -1745,6 +1779,7 @@ def _launch_decode_stages(
         I=inter,
         BLOCK_N=cfg.s1_block_n,
         WARPS_N=cfg.s1_warps_n,
+        SWIGLU_LIMIT=float(swiglu_limit),
         num_warps=cfg.s1_warps_n,
     )
 
@@ -1784,6 +1819,7 @@ def _launch_block_stages(
     inter: int,
     out: torch.Tensor,
     route_out: torch.Tensor,
+    swiglu_limit: float,
 ) -> None:
     """Sort, quantize and run the block-tiled stages into ``route_out``."""
     num_tokens, hidden = x.shape
@@ -1872,6 +1908,7 @@ def _launch_block_stages(
         A_VIA_LDS=cfg.s1_a_via_lds,
         PREFETCH=cfg.s1_prefetch,
         NUM_XCDS=cfg.num_xcds,
+        SWIGLU_LIMIT=float(swiglu_limit),
         num_warps=cfg.s1_warps_m * cfg.s1_warps_n,
     )
 

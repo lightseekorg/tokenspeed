@@ -363,6 +363,10 @@ pub fn start(
                 tp_size: role_settings.getattr("tp_size")?.extract()?,
                 tp_rank: role_settings.getattr("tp_rank")?.extract()?,
                 waiting_timeout: seconds(role_settings.getattr("waiting_timeout_s")?.extract()?),
+                retirement_timeout: role_settings
+                    .getattr("retirement_timeout_s")?
+                    .extract::<Option<f64>>()?
+                    .map(seconds),
                 heartbeat_interval: seconds(
                     role_settings.getattr("heartbeat_interval_s")?.extract()?,
                 ),

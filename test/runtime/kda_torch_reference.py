@@ -126,6 +126,7 @@ def kda_prefill_reference(
     dt_bias,
     lower_bound,
     solution,
+    fused_conv=False,
 ):
     """Isolate prefill page ownership using the selected unchanged scan.
 
@@ -133,16 +134,36 @@ def kda_prefill_reference(
     convolution and raw windows are independently checked above. This reference
     tests materialization/store/reset and graph routing, not the scan's internal
     BF16 chunk arithmetic; standalone kernel tests cover that numerical contract.
+    ``fused_conv`` mirrors a forward whose scan applies the convolution itself
+    where it can (``kda_paged_prefill_fuses_conv``), so the scan's own rounded
+    producer values feed the recurrence.
     """
-    from tokenspeed_kernel.ops.attention.kda import kda_paged_prefill
+    from tokenspeed_kernel.ops.attention.kda import (
+        KdaPrefillConv,
+        kda_paged_prefill,
+        kda_paged_prefill_fuses_conv,
+    )
 
     batch, width, _ = raw.shape
     heads, dim = state.shape[1:3]
     convolved, windows = checked_convolution(
         raw, conv, conv_weights=conv_weights, bias=bias, prefill=True
     )
+    scan_conv = None
+    if (
+        fused_conv
+        and bias is None
+        and kda_paged_prefill_fuses_conv(raw.dtype, solution=solution)
+    ):
+        scan_conv = KdaPrefillConv(
+            conv_weights,
+            torch.cat((torch.zeros_like(conv[:1]), conv)),
+            torch.arange(1, batch + 1, device=raw.device, dtype=torch.int32),
+            torch.ones(batch, device=raw.device, dtype=torch.bool),
+        )
     q, k, v = [
-        part.reshape(1, batch * width, heads, dim) for part in convolved.chunk(3, -1)
+        part.reshape(1, batch * width, heads, dim)
+        for part in (raw if scan_conv is not None else convolved).chunk(3, -1)
     ]
     bounds_cpu = torch.arange(batch + 1, dtype=torch.int64) * width
     result = kda_paged_prefill(
@@ -157,9 +178,12 @@ def kda_prefill_reference(
         cu_seqlens=bounds_cpu.to(raw.device),
         cu_seqlens_cpu=bounds_cpu,
         capacity=None,
+        plan=None,
+        plan_layer=0,
         lower_bound=lower_bound,
         solution=solution,
         recurrent_layout="v_major",
+        conv=scan_conv,
     )
     return (
         result.out.reshape(batch, width, heads, dim),

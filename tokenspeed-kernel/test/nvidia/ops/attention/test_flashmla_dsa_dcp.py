@@ -574,6 +574,7 @@ def test_deep_gemm_facade_selects_with_original_empty_lengths(monkeypatch, deep_
         initial_tokens=INITIAL_TOKENS,
         local_tokens=LOCAL_TOKENS,
         solution="deep_gemm",
+        logits_dtype=torch.float32,
     )
     assert calls == [True]
     assert set(logical[0, logical[0] >= 0].tolist()) == set(range(64)) | set(
@@ -641,15 +642,19 @@ def test_deep_gemm_leaf_fills_a_send_buffer_from_strided_queries(monkeypatch):
 
     args = (weights.to(torch.bfloat16), cache, table, requests, causal)
     logical, values = by_position(
-        *dsa_index_candidates(strided.contiguous(), *args, **kwargs)
+        *dsa_index_candidates(
+            strided.contiguous(), *args, **kwargs, logits_dtype=torch.float32
+        )
     )
     assert (logical >= 0).any() and (logical < 0).any()
-    from_columns = by_position(*dsa_index_candidates(strided, *args, **kwargs))
+    from_columns = by_position(
+        *dsa_index_candidates(strided, *args, **kwargs, logits_dtype=torch.float32)
+    )
     assert torch.equal(from_columns[0], logical)
     assert torch.equal(from_columns[1].view(torch.int32), values.view(torch.int32))
     buffer = torch.full((rows, topk + 2), 11.0, device="cuda")
     positions, sent = dsa_index_candidates(
-        strided, *args, scores_out=buffer[:, 1:-1], **kwargs
+        strided, *args, scores_out=buffer[:, 1:-1], **kwargs, logits_dtype=torch.float32
     )
     assert sent.data_ptr() == buffer[:, 1:-1].data_ptr()
     assert positions.is_contiguous()
@@ -1136,6 +1141,7 @@ def test_owned_width_candidates_match_full_width():
             page_size=PAGE_SIZE,
             solution="deep_gemm",
             columns=columns,
+            logits_dtype=torch.float32,
         )
 
     def candidates(start, end, pages):
@@ -1153,6 +1159,7 @@ def test_owned_width_candidates_match_full_width():
             local_tokens=LOCAL_TOKENS,
             solution="deep_gemm",
             pages=pages.rows(start, end),
+            logits_dtype=torch.float32,
         )
 
     full = plan()

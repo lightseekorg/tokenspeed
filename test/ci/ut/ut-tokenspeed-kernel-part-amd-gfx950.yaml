@@ -3,7 +3,8 @@ name: ut-tokenspeed-kernel-part-amd-gfx950
 type: ut
 workflow_stage: unit-test
 # AMD splits the kernel suite across ut-tokenspeed-kernel,
-# ut-tokenspeed-kernel-part-amd-gfx950 and ut-tokenspeed-kernel-part-amd-ops.
+# ut-tokenspeed-kernel-part-amd-gfx950, ut-tokenspeed-kernel-part-amd-monokernel
+# and ut-tokenspeed-kernel-part-amd-ops.
 triggers:
   - per-commit
   - manual
@@ -21,6 +22,6 @@ install:
   - bash test/ci_system/install_deps.sh
 ut:
   commands:
-    - python3 -m pytest tokenspeed-kernel/test/amd/gfx950/ -v
+    - python3 -m pytest tokenspeed-kernel/test/amd/gfx950/ -v --ignore=tokenspeed-kernel/test/amd/gfx950/ops/monokernel
 report:
   github_step_summary: true

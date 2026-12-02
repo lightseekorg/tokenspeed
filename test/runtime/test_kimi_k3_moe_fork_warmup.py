@@ -1074,8 +1074,9 @@ def test_fused_routing_carries_the_shared_down_projection(monkeypatch, rows):
             rows,
             rows,
         )
-    # 8 through 128 rows ride the routing launch; the rest project first.
-    carried = 8 <= rows <= 128
+    # Every row count the launch routes carries the projection; the rest
+    # project first.
+    carried = rows in _SORTED_ROUTE_ROWS
     assert order == (["experts"] if carried else ["shared_down", "experts"])
     assert shared_partial is shared_out
     torch.testing.assert_close(

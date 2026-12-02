@@ -84,6 +84,15 @@ def _agree_group_errors(
         raise local_error
 
 
+def _require_owned_updates(model: nn.Module, controller: MoEPeerWeights) -> None:
+    """Refuse a session whose model cannot write its owned peer shards."""
+    if not controller.owned_updates_enabled:
+        raise RuntimeError(
+            f"{type(model).__name__}: peer expert weights are immutable; "
+            "restart to change the checkpoint"
+        )
+
+
 @contextmanager
 def weight_update_session(
     models: Sequence[nn.Module],
@@ -128,8 +137,12 @@ def weight_update_session(
                     )
                 controller = peer_weights_controller_for(model)
                 if controller is not None:
+                    _require_owned_updates(model, controller)
                     peer_controllers.append(controller)
                 continue
+            controller = peer_weights_controller_for(model)
+            if controller is not None:
+                _require_owned_updates(model, controller)
             if model._weight_update_active:
                 raise RuntimeError(
                     f"{type(model).__name__}: a weight-update session is already active"
@@ -142,7 +155,6 @@ def weight_update_session(
                 model.abort_weight_update()
                 raise
             opened.append(model)
-            controller = peer_weights_controller_for(model)
             if controller is not None:
                 peer_controllers.append(controller)
             if require_complete:

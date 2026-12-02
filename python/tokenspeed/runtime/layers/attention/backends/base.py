@@ -361,19 +361,29 @@ class CachePoolBinding:
         for child in self.child_backends():
             child.bind_request_stop_flags(stopped, request_ends)
 
+    def bind_execution_slots(self, execution_slots: torch.Tensor) -> None:
+        """Bind the per-row device INT64 execution slots buffer; broadcast to children."""
+        for child in self.child_backends():
+            child.bind_execution_slots(execution_slots)
+
+    def reset_execution_workspace(
+        self, execution_slots: torch.Tensor, *, stream: torch.Stream
+    ) -> None:
+        """Clear execution-slot workspace for fresh rows on ``stream``; broadcast to children."""
+        for child in self.child_backends():
+            child.reset_execution_workspace(execution_slots, stream=stream)
+
     def fold_deferred_state(
         self, state_folds: Mapping[str, torch.Tensor], *, stream: torch.Stream
     ) -> None:
         """Fold retraction victims' deferred decode state into their live blocks.
 
-        ``state_folds`` is the plan's ``state_folds``: per State group id in
-        ``deferred_decode_state_groups``, an ``(n, 2)`` int32 CPU tensor of
-        (request slot, page id), each a victim's live block, which its image
-        and every reader of the endpoint its retraction published read. The
-        data plane calls this on ``stream`` ahead of the plan's stores, device
-        copies, zeroing and forward. Broadcast to child backends; a node whose
-        pages always hold complete state does nothing. KDA folds each slot's
-        accepted decode records into the block.
+        ``state_folds`` maps each State group id in
+        ``deferred_decode_state_groups`` to an ``(n, 2)`` int32 CPU tensor of
+        (page id, execution slot). The data plane calls this on
+        ``stream`` ahead of the plan's stores, device copies, zeroing and
+        forward. Broadcast to child backends; a node whose pages always hold
+        complete state does nothing.
         """
         for child in self.child_backends():
             child.fold_deferred_state(state_folds, stream=stream)
@@ -593,6 +603,11 @@ class AttentionBackend(CachePoolBinding, ABC):
     def configure_runtime(self, **kwargs) -> None:
         """Post-load configuration hook (information unavailable at
         construction, e.g. sliding window sizes). Default: no-op."""
+
+    @contextmanager
+    def prefill_graph_scope(self):
+        """Keep per-forward scratch alive across encoder/narrowing/decoder replay."""
+        yield
 
     def init_prefill_graph_state(self, max_num_tokens: int, max_bs: int) -> None:
         """Allocate static buffers the breakable prefill graphs bake.
