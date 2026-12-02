@@ -4354,6 +4354,34 @@ few WGPs and each token's workgroup is VALU-bound: 8 warps up to 16 tokens or
 4 snapshots, and 16 warps for larger tiles at larger batches. Startup prefill
 warmups and decode graph captures compile all three.
 
+#### Block-side partials
+
+K3 decode splits a layer's MLP-input mix and the next layer's attention-input
+mix, which read the same snapshots: the snapshot side of both is computed
+before the all-reduce that produces the current residual, and the AttnRes
+combine (alone or fused into the all-reduce) folds that residual in.
+`attn_res_partial_dual_gfx1250` takes snapshots `[KB, T, H]` (up to 11; the
+token stride is runtime, the hidden stride is 1) and the two operations'
+combined score weights, and writes each side's unnormalized softmax partial
+over the snapshots into FP32 scratch: the max score `[T]`, the sum of
+`exp(score - max)` `[T]`, and the weighted snapshot sum `[T, H]`. Scores use
+the same FP32 RMS scoring as the full kernel. With no snapshots, each side
+holds max `-inf` and zero sum and accumulator.
+
+The kernel reuses the full kernel's tile: one workgroup per token issues every
+snapshot load up front, and one three-operand reduction yields each row's
+square sum and both score dot products, so both sides cost one pass over the
+snapshots. Both weighted sums are lane-local. Each lane's four (even, odd)
+pairs interleave into eight consecutive FP32 elements, so accumulator rows
+leave in 128-bit stores.
+
+Warp counts follow MI455X measurements over 1 to 4096 tokens and 1 to 11
+snapshots: 4 warps through 256 tokens, except 8 where the 4-warp tile spills
+registers (7, 9 and 11 snapshots); 8 past 256 tokens; and 16 with at most two
+snapshots (three past 256 tokens). At 8 tokens a call takes 2.0 to 4.7 µs
+across 1 to 11 snapshots, against 2.7 to 10.9 µs for the generic Triton
+pair-tile kernel.
+
 ### gfx950 mHC pre-mapping
 
 The operation accepts BF16 residual streams shaped `[..., 4, hidden_size]`,
