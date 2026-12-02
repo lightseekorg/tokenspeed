@@ -259,3 +259,37 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     assert ib.execution_slots_buf.tolist() == [pad] * MAX_BS
     assert ib.req_pool_indices_buf.tolist() == [0] * MAX_BS
     assert ib.fresh_execution_slots().numel() == 0
+
+
+def test_model_uniform_decode_uses_staged_slots_and_preserves_live_ids(buffers):
+    ib, runtime = buffers
+    seen = torch.full((MAX_BS,), -1, dtype=torch.int64, device=ib.device)
+
+    def prepare(inputs, cache_lengths, batch, width, history_width):
+        assert history_width == 0
+        slots = inputs.req_pool_indices_buf[:batch]
+        starts = cache_lengths.index_select(0, slots)
+        seen[:batch].copy_(slots)
+        inputs.seq_lens_buf[:batch].copy_(starts + width)
+        inputs.positions_buf[: batch * width].copy_(
+            (starts[:, None] + torch.arange(width, device=inputs.device)).reshape(-1)
+        )
+
+    ib.prepare_uniform_decode = prepare
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    for rid in ("a", "b"):
+        _submit(scheduler, rid, [300, 301, 302, 303])
+    prefill = scheduler.next_execution_plan().forward[0]
+    _fill(ib, runtime, prefill)
+    assert seen.tolist() == [-1] * MAX_BS
+    op = scheduler.next_execution_plan().forward[0]
+    runtime.valid_cache_lengths.copy_(
+        torch.arange(runtime.valid_cache_lengths.numel(), device=ib.device) * 7
+    )
+    ib.input_ids_buf[:2].fill_(91)
+    _fill(ib, runtime, op)
+    slots = list(op.request_pool_indices)
+    assert seen.tolist() == slots + [-1] * (MAX_BS - len(slots))
+    assert ib.positions_buf[:2].tolist() == [7 * slot for slot in slots]
+    assert ib.seq_lens_buf[:2].tolist() == [7 * slot + 1 for slot in slots]
+    assert ib.input_ids_buf[:2].tolist() == [91, 91]

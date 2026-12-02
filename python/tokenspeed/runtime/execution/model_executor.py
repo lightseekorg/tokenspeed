@@ -85,7 +85,10 @@ from tokenspeed.runtime.execution.forward_batch_info import (
     ForwardMode,
 )
 from tokenspeed.runtime.execution.forward_step import ForwardStepRunner, freeze_gc
-from tokenspeed.runtime.execution.input_buffer import InputBuffers
+from tokenspeed.runtime.execution.input_buffer import (
+    InputBuffers,
+    UniformDecodePreparer,
+)
 from tokenspeed.runtime.execution.memory_delta import MemoryDeltaObserver
 from tokenspeed.runtime.execution.model_runner import ModelRunner
 from tokenspeed.runtime.execution.multimodal_runtime import MultimodalRuntime
@@ -355,6 +358,13 @@ def select_dspark_context_producer(
 class MoESourceRowsModel(Protocol):
     @property
     def moe_source_rows(self) -> MoESourceRows | None: ...
+
+
+@runtime_checkable
+class UniformDecodeModel(Protocol):
+    def get_uniform_decode_preparer(self) -> UniformDecodePreparer | None:
+        """Resolve the model's optional uniform decode input kernel at startup."""
+        ...
 
 
 @runtime_checkable
@@ -748,6 +758,11 @@ class ModelExecutor:
                 state_write_padding_pool_index=config.max_req_pool_size,
                 device=self.device,
                 reads_state_checkpoints=config.state_checkpoint_in_forward,
+                prepare_uniform_decode=(
+                    model_runner.model.get_uniform_decode_preparer()
+                    if isinstance(model_runner.model, UniformDecodeModel)
+                    else None
+                ),
             )
             # Group-keyed zeroing requests carry scheduler (virtual) block IDs; this
             # rank's position in the KVP group selects the pages it owns.

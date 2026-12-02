@@ -1850,6 +1850,15 @@ For orientation, one `EventLoop::round`:
    ended, send the round's outputs with the scheduler's load, resolve any
    pending pause or release drain, and send the control replies.
 
+A model may supply `get_uniform_decode_preparer()` at executor startup. The
+returned function receives the persistent input buffers, valid cache lengths,
+active request count, uniform token width and history width (zero when disabled).
+It runs after slot staging on a pure uniform decode. It fills positions, row
+lengths and state-write slots, restores the padding tails, and publishes active
+history lengths, offsets and masks when enabled. Active token IDs belong to
+`load_round_inputs`, after pending drafting completes. Other batch shapes use
+the ordinary preparation path.
+
 ## Startup process ownership
 
 The launcher starts every local rank before waiting for readiness, and

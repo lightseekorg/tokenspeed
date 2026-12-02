@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from itertools import accumulate, compress
 from typing import TYPE_CHECKING
 
@@ -40,6 +41,8 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 
 
+UniformDecodePreparer = Callable[["InputBuffers", torch.Tensor, int, int, int], None]
+
 logger = get_colorful_logger(__name__)
 
 
@@ -58,7 +61,9 @@ class InputBuffers:
         state_write_padding_pool_index: int,
         device: str = "cuda",
         reads_state_checkpoints: bool = False,
+        prepare_uniform_decode: UniformDecodePreparer | None = None,
     ):
+        self.prepare_uniform_decode = prepare_uniform_decode
         self.device = device
         # Whether the scheduler may give extend rows in-forward State
         # checkpoints (--enable-state-checkpoint-in-forward), so the batch
@@ -466,9 +471,17 @@ class InputBuffers:
         fresh_execution_slots = list(
             compress(execution_slots, forward_op.execution_slot_fresh)
         )
+        prepare_uniform = self.prepare_uniform_decode
+        width = input_lengths[0] if batch_size and not num_extends else 0
+        use_uniform = (
+            prepare_uniform is not None
+            and width > 0
+            and total_tokens == width * batch_size
+            and all(length == width for length in input_lengths)
+        )
         row_slots_cpu, input_lengths_cpu = self._bulk_pinned(
             (3 * self.max_bs, torch.int64),
-            (len(input_lengths), torch.int32),
+            (0 if use_uniform else len(input_lengths), torch.int32),
         )
         req_pool_indices_cpu = self._stage_row_slots(
             row_slots_cpu,
@@ -476,6 +489,22 @@ class InputBuffers:
             execution_slots,
             req_pool_indices,
         )
+        if use_uniform:
+            history_width = (
+                runtime_states.future_input_map.shape[1]
+                if runtime_states.has_request_token_history
+                else 0
+            )
+            prepare_uniform(
+                self,
+                runtime_states.valid_cache_lengths,
+                batch_size,
+                width,
+                history_width,
+            )
+            self.all_extends_mid_chunk = False
+            return decode_input_ids
+
         input_lengths_cpu.copy_(torch.as_tensor(input_lengths, dtype=torch.int32))
         self.state_write_req_pool_indices_buf[:batch_size].copy_(
             req_pool_indices_cpu,
