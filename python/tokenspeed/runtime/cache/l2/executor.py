@@ -820,7 +820,8 @@ class HostCacheExecutor:
                     grid_cap=None,
                 )
                 self.load_stream.synchronize()
-                # transfer_cache_blocks released every layer slot to 1; exit in one load.
+                # transfer_cache_blocks released every layer slot to 1, so this
+                # returns after one load.
                 wait_layer_ready(flags, 0)
                 device_module.current_stream().synchronize()
 

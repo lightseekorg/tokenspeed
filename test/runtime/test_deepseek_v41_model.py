@@ -5134,8 +5134,6 @@ class _TinyCompressorAndLayerWarmupModel(BaseCausalLM):
             "layers.0",
             None,
             None,
-            False,
-            "gpu",
             None,
         )
         _initialize(self)
@@ -5150,8 +5148,11 @@ class _TinyCompressorAndLayerWarmupModel(BaseCausalLM):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
 def test_post_quant_warmup_compiles_compressor_and_mhc_layers(monkeypatch):
-    """post_quant_warmup precompiles ratio-2 compressor dsv4_linear_fp32 and
-    MegaMHC kernels without leaving serving-time compilations behind."""
+    """Precompile ratio-2 compressor and MegaMHC kernels in warmup.
+
+    Verifies that ``post_quant_warmup`` compiles ``dsv4_linear_fp32`` and
+    MegaMHC variants without leaving serving-time compilations behind.
+    """
     import importlib.util
     from contextlib import nullcontext
 
@@ -5198,3 +5199,47 @@ def test_post_quant_warmup_compiles_compressor_and_mhc_layers(monkeypatch):
             out = dsv4_linear_fp32(x, weight, override=None, solution=None)
             ref = F.linear(x.float(), weight.float())
             torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+def test_mega_mhc_warmup_counts_cover_decode_and_dynamic_prefill_buckets():
+    """Verify MegaMHC warmup counts scale dynamically beyond 8192 tokens."""
+    assert v41._mega_mhc_warmup_counts(0) == []
+    assert v41._mega_mhc_warmup_counts(1) == [1]
+    assert v41._mega_mhc_warmup_counts(16) == list(range(1, 17))
+    assert v41._mega_mhc_warmup_counts(64) == [*range(1, 17), 24, 32, 48, 64]
+    counts_20k = v41._mega_mhc_warmup_counts(20000)
+    assert counts_20k == sorted(set(counts_20k))
+    assert counts_20k[0] == 1 and counts_20k[-1] == 20000
+    for expected in (
+        1,
+        16,
+        24,
+        32,
+        48,
+        64,
+        96,
+        128,
+        768,
+        4096,
+        6144,
+        8192,
+        12288,
+        16384,
+        20000,
+    ):
+        assert expected in counts_20k
+
+
+def test_warmup_mega_mhc_stops_after_ineligible_probe(monkeypatch):
+    """Stop MegaMHC warmup after m=1 when the kernel is ineligible."""
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    config = _config()
+    config.hidden_size = 1024
+    config.num_attention_heads = config.o_groups = 4
+    config.q_lora_rank = config.o_lora_rank = 64
+    config.moe_intermediate_size = 256
+    config.engram_layer_ids = []
+    model = _TinyCompressorAndLayerWarmupModel(config)
+    # CPU layers are ineligible for MegaMHC; a 10M-token limit would OOM if
+    # _warmup_mega_mhc allocated full buffers instead of probing m=1 first.
+    v41._warmup_mega_mhc([model.layer], max_tokens=10_000_000)

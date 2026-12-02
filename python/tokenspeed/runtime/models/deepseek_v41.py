@@ -804,28 +804,101 @@ def _warmup_compressors(
             warmed.add(key)
 
 
-def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> None:
-    """Precompile DeepGEMM MegaMHC BF16 and FP8-quantized shifted join kernels."""
+def _mega_mhc_warmup_counts(max_tokens: int) -> list[int]:
+    """Returns sorted MegaMHC warmup token counts up to max_tokens."""
     if max_tokens < 1:
-        return
-    raw_counts = (
-        *range(1, 17),
-        24,
-        32,
-        48,
-        64,
-        96,
-        128,
-        192,
-        256,
-        384,
-        512,
-        1024,
-        2048,
-        4096,
-        8192,
+        return []
+    counts = set(range(1, min(max_tokens, 16) + 1))
+    counts.add(max_tokens)
+    bucket = 16
+    while bucket <= max_tokens:
+        counts.add(bucket)
+        mid = bucket + (bucket // 2)
+        if mid <= max_tokens:
+            counts.add(mid)
+        bucket <<= 1
+    return sorted(counts)
+
+
+def _alloc_mega_mhc_warmup_inputs(
+    rows: int, hidden: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Returns zero/unit dummy MegaMHC warmup tensors for ``rows`` tokens."""
+    return (
+        torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device),
+        torch.zeros((rows, 4, hidden), dtype=torch.bfloat16, device=device),
+        torch.ones((rows, 4), dtype=torch.float32, device=device),
+        torch.ones((rows, 4), dtype=torch.float32, device=device),
+        torch.ones((rows, 4, 4), dtype=torch.float32, device=device),
     )
-    warm_counts = sorted({min(c, max_tokens) for c in raw_counts if c >= 1})
+
+
+def _try_warmup_mega_mhc_step(
+    module: DeepseekV41DecoderLayer,
+    inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    *,
+    run_attn: bool,
+    run_ffn: bool,
+) -> tuple[bool, bool]:
+    """Run one MegaMHC warmup token count for eligible sublayers.
+
+    Args:
+        module: Decoder layer providing MegaMHC weights and norm parameters.
+        inputs: Dummy ``(x, res, pre, post, comb)`` tensors for one batch size.
+        run_attn: Whether to launch the BF16 attention-side MegaMHC kernel.
+        run_ffn: Whether to launch the FP8-quantized FFN-side MegaMHC kernel.
+
+    Returns:
+        ``(attn_ok, ffn_ok)`` indicating whether each enabled kernel executed
+        rather than returning ``None``.
+    """
+    x, res, pre, post, comb = inputs
+    attn_ok = (
+        run_attn
+        and try_mhc_shifted_post_pre_norm(
+            x,
+            res,
+            pre,
+            post,
+            comb,
+            module.hc_attn_fn,
+            module.hc_attn_scale,
+            module.hc_attn_base,
+            module.norm_eps,
+            module.hc_eps,
+            module.hc_sinkhorn_iters,
+            module.attn_norm.weight,
+            module.attn_norm.variance_epsilon,
+        )
+        is not None
+    )
+    ffn_ok = (
+        run_ffn
+        and try_mhc_shifted_post_pre_norm_quantize_fp8(
+            x,
+            res,
+            pre,
+            post,
+            comb,
+            module.hc_ffn_fn,
+            module.hc_ffn_scale,
+            module.hc_ffn_base,
+            module.norm_eps,
+            module.hc_eps,
+            module.hc_sinkhorn_iters,
+            module.ffn_norm.weight,
+            module.ffn_norm.variance_epsilon,
+        )
+        is not None
+    )
+    return attn_ok, ffn_ok
+
+
+def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> None:
+    """Precompile MegaMHC BF16 and FP8-quantized shifted join kernels."""
+    warm_counts = _mega_mhc_warmup_counts(max_tokens)
+    if not warm_counts:
+        return
     max_m = warm_counts[-1]
     warmed: set[tuple[torch.device, int, int]] = set()
     for module in layers:
@@ -834,44 +907,38 @@ def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> 
         key = (dev, hidden, module.hc_sinkhorn_iters)
         if key in warmed:
             continue
-        buf_x = torch.zeros((max_m, hidden), dtype=torch.bfloat16, device=dev)
-        buf_res = torch.zeros((max_m, 4, hidden), dtype=torch.bfloat16, device=dev)
-        buf_pre = torch.ones((max_m, 4), dtype=torch.float32, device=dev)
-        buf_post = torch.ones((max_m, 4), dtype=torch.float32, device=dev)
-        buf_comb = torch.ones((max_m, 4, 4), dtype=torch.float32, device=dev)
-        with torch.inference_mode():
-            for m in warm_counts:
-                try_mhc_shifted_post_pre_norm(
-                    buf_x[:m],
-                    buf_res[:m],
-                    buf_pre[:m],
-                    buf_post[:m],
-                    buf_comb[:m],
-                    module.hc_attn_fn,
-                    module.hc_attn_scale,
-                    module.hc_attn_base,
-                    module.norm_eps,
-                    module.hc_eps,
-                    module.hc_sinkhorn_iters,
-                    module.attn_norm.weight,
-                    module.attn_norm.variance_epsilon,
-                )
-                try_mhc_shifted_post_pre_norm_quantize_fp8(
-                    buf_x[:m],
-                    buf_res[:m],
-                    buf_pre[:m],
-                    buf_post[:m],
-                    buf_comb[:m],
-                    module.hc_ffn_fn,
-                    module.hc_ffn_scale,
-                    module.hc_ffn_base,
-                    module.norm_eps,
-                    module.hc_eps,
-                    module.hc_sinkhorn_iters,
-                    module.ffn_norm.weight,
-                    module.ffn_norm.variance_epsilon,
-                )
         warmed.add(key)
+        with torch.inference_mode():
+            # Probe m=1 first so ineligible platforms skip the full warmup
+            # buffer allocation and count sweep.
+            probe = _alloc_mega_mhc_warmup_inputs(warm_counts[0], hidden, dev)
+            attn_ok, ffn_ok = _try_warmup_mega_mhc_step(
+                module, probe, run_attn=True, run_ffn=True
+            )
+            if not attn_ok and not ffn_ok:
+                logger.debug(
+                    f"Skipping MegaMHC warmup for hidden={hidden}, "
+                    f"sinkhorn_iters={module.hc_sinkhorn_iters} on {dev}: "
+                    "kernel unavailable or inputs ineligible"
+                )
+                continue
+            remaining = warm_counts[1:]
+            if not remaining:
+                continue
+            bufs = _alloc_mega_mhc_warmup_inputs(max_m, hidden, dev)
+            for m in remaining:
+                views = (
+                    bufs[0][:m],
+                    bufs[1][:m],
+                    bufs[2][:m],
+                    bufs[3][:m],
+                    bufs[4][:m],
+                )
+                attn_ok, ffn_ok = _try_warmup_mega_mhc_step(
+                    module, views, run_attn=attn_ok, run_ffn=ffn_ok
+                )
+                if not attn_ok and not ffn_ok:
+                    break
 
 
 def _all_reduce_output(
