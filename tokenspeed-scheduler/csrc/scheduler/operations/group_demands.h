@@ -36,7 +36,9 @@ namespace tokenspeed {
 // the reserve it holds beyond the tokens it computes. The forward planner
 // states the round once (tokens, PrefillReserve, the state step) and these
 // helpers derive each group's share by its kind (CacheGroupConfig::Kind);
-// replayable groups are shaped by CacheCoordinator::Admit itself.
+// local prefill chunks also shape replayable groups here to their trailing
+// retention window, while CacheCoordinator::Admit still expands dense demands
+// after a prefix hit when the suffix starts at block 0 or for direct callers.
 
 // One demand per table: a copy of `prototype` bound to each History table,
 // `state_step` for each State table (whose reserve is always 0).
@@ -72,12 +74,22 @@ struct PrefillReserve {
 
 // Sets every History group's reserve_tokens from the round's PrefillReserve,
 // by kind: full-history groups hold every token the round is accountable
-// for, including the prepaid prompt headroom; sliding-window groups recycle
-// slid-out pages and hold the decode slot, raised on a first chunk to the
-// growth recycling cannot fund (the swa_* terms, capped by the window's
-// lookback and the prompt headroom). A State group's two slots hold no
-// token reserve.
+// for, including the prepaid prompt headroom; non-replayable sliding-window
+// groups recycle slid-out pages and hold the decode slot, raised on a first
+// chunk to the growth recycling cannot fund (the swa_* terms, capped by the
+// window's lookback and the prompt headroom); replayable groups hold only the
+// decode slot because their sparse boundary suffixes skip interior slots; a
+// State group's two slots hold no token reserve.
 void ReservePrefillDemands(std::span<GroupDemand> demands, std::span<const CacheGroupConfig> cache_groups,
                            const PrefillReserve& reserve);
+
+// Shapes each replayable sliding-window group's local prefill demand to its
+// trailing retention window [max(0, extent_tokens - window + 1), extent_tokens)
+// as a SparseSuffix when that suffix starts strictly past the group's current
+// table, leaving interior chunk slots as null holes. Requires the replayable
+// prefill read contract (docs/design/scheduler.md §1.3): in prefill the
+// runtime reads nothing below the previous chunk's trailing window.
+void ShapeReplayablePrefillDemands(std::span<GroupDemand> demands, std::span<const CacheGroupConfig> cache_groups,
+                                   std::int32_t extent_tokens);
 
 }  // namespace tokenspeed

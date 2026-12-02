@@ -22,6 +22,12 @@
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_fp8_blocks,
+    dequantize_fp8_groups,
+    quantize_fp8_ue8m0_groups,
+    unpack_ue8m0_words,
+)
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.gemm.deepgemm import prepare_deepgemm_fp8_weight
 from tokenspeed_kernel.ops.quantization import quantize_fp8
@@ -32,27 +38,6 @@ pytestmark = pytest.mark.skipif(
     or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="requires SM100 or SM103",
 )
-
-
-def unpack(scales, groups):
-    shifts = torch.arange(4, device=scales.device) * 8
-    exponents = ((scales.to(torch.int64)[..., None] >> shifts) & 255).flatten(1)[
-        :, :groups
-    ]
-    return torch.exp2(exponents.float() - 127)
-
-
-def reference_quant(x):
-    m, k = x.shape
-    groups = x.float().view(m, k // 128, 128)
-    raw = groups.abs().amax(-1).clamp_min(1e-10) / 448
-    bits = raw.view(torch.int32)
-    exponent = (((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0)).clamp(1, 254)
-    scales = (exponent << 23).view(torch.float32)
-    codes = (
-        (groups / scales[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn).view(m, k)
-    )
-    return codes, scales, exponent
 
 
 @pytest.mark.parametrize(
@@ -76,12 +61,10 @@ def test_registered_deepgemm_values_out_graph(m, n, k, pdl):
     try:
         w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.03
         qw, sw = quantize_fp8(w, granularity="block", block_size=[128, 128])
-        original_weight = qw.float() * sw.repeat_interleave(128, 0)[
-            :n
-        ].repeat_interleave(128, 1)
+        original_weight = dequantize_fp8_blocks(qw, sw, 128, 128)
         qw, packed_w = prepare_deepgemm_fp8_weight(qw, sw)
-        prepared_weight = qw.float() * unpack(packed_w, k // 128).repeat_interleave(
-            128, 1
+        prepared_weight = dequantize_fp8_groups(
+            qw, unpack_ue8m0_words(packed_w, k // 128), 128
         )
         assert (
             prepared_weight - original_weight
@@ -101,9 +84,9 @@ def test_registered_deepgemm_values_out_graph(m, n, k, pdl):
             )
 
         def check():
-            qa, sa, _ = reference_quant(x)
-            dw = qw.float() * unpack(packed_w, k // 128).repeat_interleave(128, 1)
-            ref = (qa.float() * sa.repeat_interleave(128, 1)) @ dw.t()
+            qa, ea = quantize_fp8_ue8m0_groups(x, 128, min_amax=1e-10)
+            dw = dequantize_fp8_groups(qw, unpack_ue8m0_words(packed_w, k // 128), 128)
+            ref = dequantize_fp8_groups(qa, ea.to(torch.uint8), 128) @ dw.t()
             torch.testing.assert_close(out.float(), ref, rtol=0.01, atol=0.001)
 
         assert run().data_ptr() == out.data_ptr()

@@ -26,6 +26,8 @@ from cutlass import Int32, Int64, Uint32, cute, utils
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
+_MAX_I64 = (1 << 63) - 1
+
 
 @dsl_user_op
 def fail(*, loc=None, ip=None):
@@ -44,15 +46,15 @@ def fail(*, loc=None, ip=None):
 
 
 @cute.jit
-def bucket(key: Int32, size: cutlass.Constexpr):
-    x = Uint32(key)
+def bucket(key: Int64, size: cutlass.Constexpr):
+    x = Uint32(key) ^ Uint32(key >> 32)
     x = (x ^ (x >> 16)) * Uint32(0x7FEB352D)
     x = (x ^ (x >> 15)) * Uint32(0x846CA68B)
     return Int32((x ^ (x >> 16)) & Uint32(size - 1))
 
 
 @cute.jit
-def lookup(table: cute.Tensor, key: Int32, size: cutlass.Constexpr):
+def lookup(table: cute.Tensor, key: Int64, size: cutlass.Constexpr):
     pos = bucket(key, size)
     count = Int32(0)
     found = Int32(-1)
@@ -110,7 +112,7 @@ class HashResolve:
 
     @cute.jit
     def __call__(self, ptrs: tuple, batch: Int32, stream: cuda.CUstream):
-        arrays = tuple(cute.make_tensor(p, cute.make_layout(2147483647)) for p in ptrs)
+        arrays = tuple(cute.make_tensor(p, cute.make_layout(_MAX_I64)) for p in ptrs)
         self.hash_resolve_lru(arrays).launch(
             grid=(batch, 1, 1), block=(256, 1, 1), stream=stream
         )
@@ -133,14 +135,14 @@ class HashResolve:
             global_keys,
             global_owners,
         ) = arrays
-        b = cute.arch.block_idx()[0]
+        b = Int64(cute.arch.block_idx()[0])
         tid = cute.arch.thread_idx()[0]
-        r = Int32(rids[b])
+        r = Int64(rids[b])
         smem = utils.SmemAllocator()
         scan = smem.allocate_tensor(Int32, cute.make_layout(8), byte_alignment=16)
         if cutlass.const_expr(self.shared):
             table = smem.allocate_tensor(
-                Int32, cute.make_layout(self.t), byte_alignment=16
+                Int64, cute.make_layout(self.t), byte_alignment=16
             )
             owners = smem.allocate_tensor(
                 Int32, cute.make_layout(self.t), byte_alignment=16
@@ -156,7 +158,7 @@ class HashResolve:
             miss_ids[b * self.n + i] = -1
             miss_dst[b * self.n + i] = -1
             output[b * self.n + i] = -1
-            dest[b * self.n + i] = 2147483647
+            dest[b * self.n + i] = _MAX_I64
         if tid == 0:
             free_counts[b] = 0
             miss_counts[b] = 0
@@ -166,7 +168,7 @@ class HashResolve:
                 owners[i] = 2147483647
             cute.arch.sync_threads()
             for i in range(tid, self.n, 256):
-                g = selected[b * self.n + i]
+                g = Int64(selected[b * self.n + i])
                 if g > 0:
                     pos = bucket(g, self.t)
                     probes = Int32(0)
@@ -174,7 +176,7 @@ class HashResolve:
                     while active and probes < self.t:
                         old = cute.arch.atomic_cas(
                             table.iterator + pos,
-                            cmp=Int32(-1),
+                            cmp=Int64(-1),
                             val=g,
                             sem="relaxed",
                             scope="cta",
@@ -238,14 +240,14 @@ class HashResolve:
             misses = Int32(0)
             for start in range(0, self.n, 256):
                 i = start + tid
-                g = Int32(-1)
+                g = Int64(-1)
                 missing = False
                 if i < self.n:
-                    g = selected[b * self.n + i]
+                    g = Int64(selected[b * self.n + i])
                     if g > 0:
                         pos = lookup(table, g, self.t)
                         missing = (owners[pos] == i) and (
-                            dest[b * self.n + i] == 2147483647
+                            dest[b * self.n + i] == _MAX_I64
                         )
                 rank, total = block_prefix(Int32(missing), scan)
                 if missing:
@@ -270,10 +272,14 @@ class HashResolve:
                     dest[b * self.n + i] = d
             cute.arch.sync_threads()
             for i in range(tid, self.n, 256):
-                g = selected[b * self.n + i]
+                g = Int64(selected[b * self.n + i])
                 if g > 0:
                     pos = lookup(table, g, self.t)
-                    output[b * self.n + i] = dest[b * self.n + owners[pos]]
+                    # The bound runtime hot pool fits attention's int32 read ABI;
+                    # write destinations and replacement scratch remain int64.
+                    output[b * self.n + i] = output.element_type(
+                        dest[b * self.n + owners[pos]]
+                    )
             for j in range(tid, self.h, 256):
                 source = Int32(0)
                 if j < free - misses:
@@ -300,7 +306,7 @@ class CopyRows:
         stream: cuda.CUstream,
     ):
         args = tuple(
-            cute.make_tensor(p, cute.make_layout(9223372036854775807))
+            cute.make_tensor(p, cute.make_layout(_MAX_I64))
             for p in (host, device, src, dst)
         )
         self.copy_rows(args).launch(grid=(n, 1, 1), block=(128, 1, 1), stream=stream)
@@ -327,9 +333,9 @@ class RowMetadata:
 
     @cute.jit
     def __call__(self, ptrs: tuple, n: Int32, extra: tuple, stream: cuda.CUstream):
-        arrays = tuple(cute.make_tensor(p, cute.make_layout(2147483647)) for p in ptrs)
+        arrays = tuple(cute.make_tensor(p, cute.make_layout(_MAX_I64)) for p in ptrs)
         self.row_metadata(arrays, n, extra).launch(
-            grid=((n + 255) // 256, 1, 1), block=(256, 1, 1), stream=stream
+            grid=(n // 256 + (n % 256 != 0), 1, 1), block=(256, 1, 1), stream=stream
         )
 
     @cute.kernel
@@ -338,8 +344,8 @@ class RowMetadata:
         if i < n:
             if cutlass.const_expr(self.mode == "current"):
                 rids, positions, full, keys, out = arrays
-                r, p, g = Int32(rids[i // self.q]), Int32(positions[i]), Int32(full[i])
-                d = Int32(0)
+                r, p, g = Int64(rids[i // self.q]), Int32(positions[i]), Int64(full[i])
+                d = Int64(0)
                 if cutlass.const_expr(self.c > 0):
                     d = r * self.s + self.h + p % self.c
                 else:
@@ -354,7 +360,7 @@ class RowMetadata:
                     out[i] = 0
             elif cutlass.const_expr(self.mode == "accepted"):
                 full, accepted, out = arrays
-                g = Int32(-1)
+                g = Int64(-1)
                 if i % self.q < accepted[i // self.q]:
                     g = full[i]
                 out[i] = g
@@ -362,7 +368,7 @@ class RowMetadata:
                 arrays[0][i] = i % self.h
             elif cutlass.const_expr(self.mode == "reset"):
                 rids, lru = arrays
-                lru[rids[i // self.h] * self.h + i % self.h] = i % self.h
+                lru[Int64(rids[i // self.h]) * self.h + i % self.h] = i % self.h
             elif cutlass.const_expr(self.mode == "mark_seeded"):
                 rids, seeded = arrays
                 r = rids[i]
@@ -373,7 +379,7 @@ class RowMetadata:
                 table_stride, table_width, page_size = extra
                 b, index = i // (self.h + self.c), i % (self.h + self.c)
                 length = max(Int32(positions[b * self.q]), 0)
-                r = Int32(requests[b])
+                r = Int64(requests[b])
                 token, slot = Int32(index), Int32(index)
                 valid = False
                 if cutlass.const_expr(self.c > 0):
@@ -390,13 +396,13 @@ class RowMetadata:
                 else:
                     valid = (length < self.h) and (token < length)
                 page_index = token // page_size
-                full = Int32(-1)
+                full = Int64(-1)
                 if valid and (page_index >= 0) and (page_index < table_width):
-                    page = table[b * table_stride + page_index]
+                    page = table[Int64(b) * table_stride + page_index]
                     if page > 0:
-                        full = Int32(page * page_size + token % page_size)
+                        full = Int64(page) * page_size + token % page_size
                 history[i] = full
-                d = Int32(-1)
+                d = Int64(-1)
                 if full > 0:
                     d = r * self.s + slot
                 hot_rows[i] = d
@@ -408,9 +414,7 @@ class SeedRows:
 
     @cute.jit
     def __call__(self, ptrs: tuple, batch: Int32, width: Int32, stream: cuda.CUstream):
-        arrays = tuple(
-            cute.make_tensor(p, cute.make_layout(9223372036854775807)) for p in ptrs
-        )
+        arrays = tuple(cute.make_tensor(p, cute.make_layout(_MAX_I64)) for p in ptrs)
         self.seed_rows(arrays, width).launch(
             grid=(batch * width, 1, 1), block=(128, 1, 1), stream=stream
         )

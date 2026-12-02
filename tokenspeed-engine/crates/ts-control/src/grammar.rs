@@ -81,46 +81,115 @@ pub struct ReasoningGrammar {
     pub may_open: String,
     /// The JSON text in both tags that the schema replaces.
     pub schema_slot: String,
+    /// `continues` with the block held to `budget_slot` tokens; present
+    /// exactly when `markers` is.
+    pub bounded: Option<String>,
+    /// The number in `bounded` that the budget replaces.
+    pub budget_slot: String,
     /// The block's opener and closer token ids; `None` when they are not
     /// single tokens, and every prompt counts as having opened the block.
     pub markers: Option<(i32, i32)>,
-    /// A tool-block opener that ends reasoning without the closing marker;
-    /// excluded from reasoning usage like the explicit markers.
-    pub implicit_closer: Option<i32>,
+    /// The token ids, in order, of the text that opens a tool block and so ends
+    /// reasoning without the closing marker; empty when there is none. Only the
+    /// opener's inner tokens: the ones at its edges merge with the text beside
+    /// them, so they differ from one context to the next.
+    pub implicit_closer: Vec<i32>,
     /// For a model whose generated blocks carry their own message headers
     /// (Inkling2): where a prompt may end, in place of `markers`.
     pub boundary: Option<MessageBoundary>,
 }
 
 impl ReasoningGrammar {
+    /// The markers a thinking budget is enforced with.
+    pub fn thinking_tokens(&self) -> Option<ThinkingBudgetTokens> {
+        self.markers.map(|(open, close)| ThinkingBudgetTokens {
+            open,
+            close,
+            implicit_close: self.implicit_closer.clone(),
+        })
+    }
+
     /// Constrain only the answer after the reasoning block to the request's
     /// JSON schema, with the tag for how `prompt` leaves the block. A schema
     /// that is not JSON stays as it is, for the compiler to refuse. A prompt
     /// that ends where no answer can follow (`boundary`) is the request's
     /// error.
-    pub fn defer_schema(&self, params: &mut SamplingParams, prompt: &[i32]) -> Result<(), String> {
+    /// With a `budget` the tag also holds the block to it; the result says
+    /// whether it did.
+    pub fn defer_schema(
+        &self,
+        params: &mut SamplingParams,
+        prompt: &[i32],
+        budget: Option<u64>,
+    ) -> Result<bool, String> {
         let Some(schema) = params.json_schema.take() else {
-            return Ok(());
+            return Ok(false);
         };
         if serde_json::from_str::<serde_json::Value>(&schema).is_err() {
             params.json_schema = Some(schema);
-            return Ok(());
+            return Ok(false);
         }
         let opened = match &self.boundary {
             Some(boundary) => boundary.opens_answer(prompt)?,
-            // The prompt opened the block when the last marker in it is the
-            // opener.
             None => self.markers.is_none_or(|(open, close)| {
-                prompt.iter().rev().find(|&&id| id == open || id == close) == Some(&open)
+                prompt_ends_inside_block(prompt, open, close, &self.implicit_closer)
             }),
         };
-        let tag = if opened {
-            &self.continues
-        } else {
-            &self.may_open
+        let bounded = match (opened, budget) {
+            (true, Some(limit)) => {
+                let tag = self.bounded.as_ref().ok_or_else(|| {
+                    "internal error: the reasoning grammar has block markers but no bounded tag"
+                        .to_owned()
+                })?;
+                // Before the schema, which may contain the slot's text.
+                let limit = limit.min(i32::MAX as u64);
+                Some(tag.replacen(&self.budget_slot, &limit.to_string(), 1))
+            }
+            _ => None,
+        };
+        let tag = match &bounded {
+            Some(tag) => tag,
+            None if opened => &self.continues,
+            None => &self.may_open,
         };
         params.structural_tag = Some(tag.replacen(&self.schema_slot, &schema, 1));
-        Ok(())
+        Ok(bounded.is_some())
+    }
+}
+
+/// Whether `prompt` ends inside the block: after the opener, with neither the
+/// closer nor the implicit closer (a token sequence, or empty) following it.
+pub fn prompt_ends_inside_block(prompt: &[i32], open: i32, close: i32, implicit: &[i32]) -> bool {
+    let Some(opened) = prompt.iter().rposition(|&id| id == open || id == close) else {
+        return false;
+    };
+    prompt[opened] == open && !contains_sequence(&prompt[opened + 1..], implicit)
+}
+
+/// Whether `needle` (non-empty) occurs in `haystack` as consecutive tokens.
+fn contains_sequence(haystack: &[i32], needle: &[i32]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// The reasoning block's marker tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinkingBudgetTokens {
+    /// Opens the block.
+    pub open: i32,
+    /// Closes the block.
+    pub close: i32,
+    /// Ends the block without the closer (DeepSeek V4.1's tool-block opener);
+    /// empty when there is none.
+    pub implicit_close: Vec<i32>,
+}
+
+impl ThinkingBudgetTokens {
+    /// Whether `prompt` ends inside an open block.
+    pub fn prompt_opens_block(&self, prompt: &[i32]) -> bool {
+        prompt_ends_inside_block(prompt, self.open, self.close, &self.implicit_close)
     }
 }
 
@@ -584,11 +653,31 @@ impl Grammars {
             .matcher(MAX_ROLLBACK_TOKENS)
             .map_err(|error| error.to_string())
     }
+
+    /// A matcher that holds a request's thinking block to `budget` tokens.
+    pub fn thinking_matcher(tokens: &ThinkingBudgetTokens, budget: u64) -> Result<Matcher, String> {
+        Matcher::thinking_budget(tokens.close, &tokens.implicit_close, budget)
+            .map_err(|error| error.to_string())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_opens_the_thinking_block_only_when_its_last_marker_is_the_opener() {
+        let tokens = ThinkingBudgetTokens {
+            open: 36,
+            close: 37,
+            implicit_close: vec![],
+        };
+        assert!(tokens.prompt_opens_block(&[1, 2, 36]));
+        assert!(tokens.prompt_opens_block(&[36, 5, 37, 6, 36, 7]));
+        assert!(!tokens.prompt_opens_block(&[1, 36, 37, 9]));
+        assert!(!tokens.prompt_opens_block(&[1, 2, 3]));
+        assert!(!tokens.prompt_opens_block(&[]));
+    }
 
     /// The cache over the nine-token vocabulary of `ts-grammar`'s tests.
     fn grammars(compile_timeout: Duration, max_retries: u32) -> Grammars {

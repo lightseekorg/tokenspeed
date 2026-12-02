@@ -113,6 +113,29 @@ fn repeated_wakes_transfer_with_reused_addresses_and_reject_old_cache_messages()
 }
 
 #[test]
+fn a_decode_promoted_on_a_replaced_prefill_route_fails_before_publishing_pages() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let mut destination = vec![0u8; BYTES];
+    let mut pair = pair(
+        library.path().to_path_buf(),
+        &source,
+        &destination,
+        Duration::from_secs(60),
+    );
+    let (mut mesh, group) = single_rank();
+    transfer_one(&mut pair, "warm-route", 4243, &mut mesh, &group);
+    destination.fill(0);
+    pair.decode
+        .register_at_route("stale-ready", &pair.bootstrap, Some("retired:1".into()))
+        .unwrap();
+    expect_cancelled(&mut pair.decode, "stale-ready", &mut mesh, &group);
+    assert!(destination.iter().all(|&byte| byte == 0));
+    transfer_one(&mut pair, "fresh-room", 4244, &mut mesh, &group);
+    assert!(landed(&destination, &source));
+}
+
+#[test]
 fn replacing_a_cache_retires_queued_layerwise_reads_before_releasing_the_room() {
     let library = native::NativeLibrary::new();
     let source = pattern();
@@ -233,7 +256,7 @@ fn duplicate_active_room_is_rejected_without_disturbing_the_original_transfer() 
         next_event(&mut pair.prefill, &mut mesh, &group),
         PdEvent::Bootstrapped("original".to_owned())
     );
-    pair.prefill.record_usage("original", 128, Some(-0.5));
+    pair.prefill.record_usage("original", 128, Some(-0.5), None);
     pair.send("original", 777, vec![1, 2, 3]).unwrap();
     assert_eq!(
         next_event(&mut pair.prefill, &mut mesh, &group),
@@ -250,6 +273,7 @@ fn duplicate_active_room_is_rejected_without_disturbing_the_original_transfer() 
     assert_eq!(
         event,
         PdEvent::RemotePrefillDone(RemotePrefill {
+            bootstrap_topk_row: None,
             rid: "original".to_owned(),
             bootstrap_token: 777,
             cached_tokens: 128,
@@ -314,6 +338,7 @@ fn abort_room_ignores_a_room_owned_by_an_active_prefill_request() {
     assert_eq!(
         event,
         PdEvent::RemotePrefillDone(RemotePrefill {
+            bootstrap_topk_row: None,
             rid: "original".to_owned(),
             bootstrap_token: 555,
             cached_tokens: 0,

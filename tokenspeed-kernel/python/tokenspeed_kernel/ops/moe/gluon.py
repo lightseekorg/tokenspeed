@@ -46,6 +46,7 @@ from tokenspeed_kernel.signature import (
     format_signature,
     format_signatures,
 )
+from tokenspeed_kernel.workspace import add_state_region_setter
 
 platform = current_platform()
 
@@ -254,6 +255,55 @@ if platform.is_amd:
             # for every output tile, and streams
             # whole tiles of either format through its LDS ring.
             bf16_activations=True,
+        )
+
+
+# ===-----------------------------------------------------------------------===#
+# Deferred finalize: slot-sum of token-order routes (AMD gfx950)
+# ===-----------------------------------------------------------------------===#
+
+
+if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.moe import (
+        launch_gluon_moe_finalize_add_shared_gfx950,
+    )
+
+    @register_kernel(
+        "moe",
+        "finalize_add_shared",
+        name="gluon_moe_finalize_add_shared_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures("routes", "dense", {torch.bfloat16}),
+        traits={
+            # gluon_moe_finalize_add_shared_supported_gfx950: whole 16-byte
+            # lane pieces, a row's loads all in flight.
+            "hidden": frozenset(range(8, 8193, 8)),
+            "topk": frozenset(range(1, 9)),
+            "token_order": frozenset({True}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_moe_finalize_add_shared_gfx950(
+        route_outputs: torch.Tensor,
+        row_map: torch.Tensor | None,
+        route_weights: torch.Tensor,
+        shared_outputs: torch.Tensor | None,
+        hidden_size: int,
+    ) -> torch.Tensor:
+        """gfx950 kernel of :func:`tokenspeed_kernel.ops.moe.moe_finalize_add_shared`
+        for token-order routes."""
+        if row_map is not None:
+            raise ValueError("the gfx950 finalize takes token-order routes only")
+        return launch_gluon_moe_finalize_add_shared_gfx950(
+            route_outputs,
+            route_weights.to(torch.float32).contiguous(),
+            shared_outputs,
+            hidden_size,
         )
 
 
@@ -1497,6 +1547,7 @@ if platform.is_amd:
         gluon_mxfp_dynamic_mxfp4_fused_moe,
         gluon_mxfp_fused_moe,
         gluon_mxfp_precomputed_mxfp4_fused_moe,
+        set_sorted_ready_region,
         sorted_route_capacity,
         warm_gluon_mxfp4_situ_prefill_rows,
     )
@@ -1527,6 +1578,8 @@ if platform.is_amd:
         preprocess_gluon_mxfp4_gfx1250_moe_weights,
         preprocess_gluon_mxfp4_gfx1250_situ_moe_weights,
     )
+
+    add_state_region_setter(set_sorted_ready_region)
 
     def gluon_mxfp4_gfx950_moe_weights(plan: dict, w: torch.nn.Module):
         return preprocess_gluon_mxfp4_gfx950_moe_weights(plan, w, preshuffle=True)
@@ -2902,9 +2955,12 @@ if platform.is_amd:
             "weight_dtype": frozenset({"mxfp4"}),
             "activation": frozenset({"silu", "swiglu"}),
             "swiglu_form": frozenset({"standard"}),
-            "activation_clamped": frozenset({False}),
+            # The gate/up stages apply the SwiGLU clamp of clamped layers.
+            "activation_clamped": frozenset({False, True}),
             "routing_mode": frozenset({"precomputed_topk"}),
-            "supports_deferred_finalize": frozenset({False}),
+            "supports_deferred_finalize": frozenset({True}),
+            "deferred_output_is_token_order": frozenset({True}),
+            "deferred_finalize_is_slot_sum": frozenset({True}),
             "supports_ep": frozenset({False}),
             "supports_all_to_all_ep": frozenset({False}),
             "ispp_alignment": frozenset({64}),
@@ -2932,7 +2988,8 @@ if platform.is_amd:
 
         Both GEMMs are E2M1 x E2M1 scaled MFMAs; activations and the SiLU
         intermediate are quantized per 32 values like the portable Triton
-        path, so results match it up to FP32 accumulation order.
+        path, so results match it up to FP32 accumulation order. A layer
+        with a SwiGLU limit (``w.swiglu_arg.limit``) runs the clamped SwiGLU.
 
         Args:
             plan: MoE plan from ``moe_plan``.
@@ -2944,21 +3001,27 @@ if platform.is_amd:
             topk_ids: Expert ids ``[tokens, top_k]``; out-of-range ids add 0.
             num_tokens_global: Unused; expert parallelism is unsupported.
             max_num_tokens_per_gpu: Unused token-capacity hint.
-            do_finalize: Must be true.
+            do_finalize: Combine the routes; otherwise return them in token
+                order, every row defined, for the caller's finalize.
             enable_pdl: Unused launch hint.
 
         Returns:
-            BF16 output ``[tokens, hidden]``.
+            BF16 output ``[tokens, hidden]``, or with ``do_finalize=False``
+            ``(route_outputs [tokens * top_k, hidden], FP32 route weights,
+            None)``.
         """
         del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
         del enable_pdl
-        if not do_finalize:
-            raise ValueError("gfx950 A4W4 Gluon MoE cannot defer finalization")
         if topk_weights is None or topk_ids is None:
             raise ValueError("gfx950 A4W4 Gluon MoE requires precomputed top-k")
-        # The kernels compute SiLU(gate) * up: alpha 1, no clamp (limit 0), beta 0.
-        if _swiglu_args(w) != (1.0, 0.0, 0.0):
-            raise ValueError("gfx950 A4W4 Gluon MoE supports only standard SiLU")
+        # The kernels compute SiLU(gate) * up, clamped when the limit is
+        # positive: alpha 1, beta 0, limit 0 for no clamp.
+        swiglu_alpha, swiglu_limit, swiglu_beta = _swiglu_args(w)
+        if swiglu_alpha != 1.0 or swiglu_beta != 0.0:
+            raise ValueError(
+                "gfx950 A4W4 Gluon MoE supports only standard SiLU with an "
+                "optional clamp"
+            )
         return launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
             # Quantization reads rows by stride; only the inner stride must be 1.
             x if x.stride(1) == 1 else x.contiguous(),
@@ -2968,6 +3031,8 @@ if platform.is_amd:
             w.w2_weight_scale,
             topk_weights,
             topk_ids,
+            do_finalize,
+            swiglu_limit=swiglu_limit,
         )
 
     @register_kernel(

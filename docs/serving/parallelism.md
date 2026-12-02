@@ -1015,6 +1015,14 @@ pipeline, context or attention data parallelism, an MoE TP x EP size other
 than the attention TP size, `--mm-encoder-tp-mode data`, PD disaggregation,
 fused all-reduce, or an `--all2all-backend` transport.
 
+## Plugin registration at startup
+
+All launchers use the same plugin discovery and registration lifecycle before
+argument parsing. Plugins publish schemas, model profiles, reporter callbacks and
+execution references once. Ranks resolve model and kernel implementations during
+initialization; the launcher can prepare metrics without importing model code.
+See [plugin registration](../design/plugin-registration.md).
+
 ## Runtime notes
 
 Overlap scheduling can prepare the next forward on the CPU while the previous

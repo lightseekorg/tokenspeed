@@ -38,16 +38,29 @@ register_cuda_ci(est_time=240, suite="runtime-1gpu")
 KEYS = ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
 SETTING = "pinned_max_round_threshold_mb:1024"
 BACKGROUND = "pinned_use_background_threads:True"
+ROCM_REGISTRATION = ",".join(launcher.ROCM_HOST_REGISTRATION_DEFAULT)
 pytestmark = pytest.mark.skipif(
     torch.version.cuda is None and torch.version.hip is None,
     reason="Requires a CUDA or ROCm allocator",
 )
 
 
+# A fresh worker process reads this host's own NUMA balancing sysctl.
+HOST_NUMA_BALANCING = launcher.numa_balancing_enabled(launcher.NUMA_BALANCING_SYSCTL)
+
+
+def _set_numa_balancing(monkeypatch, tmp_path, mode):
+    sysctl = tmp_path / "numa_balancing"
+    sysctl.write_text(f"{mode}\n")
+    monkeypatch.setattr(launcher, "NUMA_BALANCING_SYSCTL", str(sysctl))
+
+
 @pytest.fixture(autouse=True)
-def allocator_environment(monkeypatch):
+def allocator_environment(monkeypatch, tmp_path):
     for key in KEYS:
         monkeypatch.delenv(key, raising=False)
+    # In-process calls see NUMA balancing off unless a test sets a mode.
+    _set_numa_balancing(monkeypatch, tmp_path, 0)
 
 
 def _native_supports(setting):
@@ -92,34 +105,55 @@ def background_suffix():
     return f",{BACKGROUND}" if _native_supports(BACKGROUND) else ""
 
 
+@pytest.fixture(scope="module")
+def rocm_suffix():
+    """What the launcher appends on ROCm for parallel page-locking, if supported."""
+    supported = torch.version.hip and _native_supports(
+        launcher.ROCM_HOST_REGISTRATION_DEFAULT[0]
+    )
+    return f",{ROCM_REGISTRATION}" if supported else ""
+
+
 @pytest.mark.parametrize("key", KEYS)
 @pytest.mark.parametrize("config", ["", "max_split_size_mb:64,"])
 def test_preserves_existing_options(
-    monkeypatch, native_supports_threshold, background_suffix, key, config
+    monkeypatch, native_supports_threshold, background_suffix, rocm_suffix, key, config
 ):
     monkeypatch.setenv(key, config)
     launcher.set_pinned_allocator_default()
-    added = (f",{SETTING}" if native_supports_threshold else "") + background_suffix
+    added = (
+        (f",{SETTING}" if native_supports_threshold else "")
+        + background_suffix
+        + rocm_suffix
+    )
     existing = config.rstrip(",")
     expected = f"{existing}{added}" if existing else added.lstrip(",")
     assert os.environ[key] == (expected if added else config)
     assert all(other not in os.environ for other in KEYS if other != key)
 
 
-def test_no_existing_variable(native_supports_threshold, background_suffix):
+def test_no_existing_variable(
+    native_supports_threshold, background_suffix, rocm_suffix
+):
     launcher.set_pinned_allocator_default()
-    added = (f",{SETTING}" if native_supports_threshold else "") + background_suffix
+    added = (
+        (f",{SETTING}" if native_supports_threshold else "")
+        + background_suffix
+        + rocm_suffix
+    )
     assert os.environ.get("PYTORCH_ALLOC_CONF") == (added.lstrip(",") or None)
     assert all(key not in os.environ for key in KEYS[:2])
 
 
-def test_explicit_settings_and_variable_precedence(monkeypatch, background_suffix):
+def test_explicit_settings_and_variable_precedence(
+    monkeypatch, background_suffix, rocm_suffix
+):
     monkeypatch.setenv(KEYS[0], "pinned_max_round_threshold_mb:256")
     monkeypatch.setenv(KEYS[1], "max_split_size_mb:64")
     monkeypatch.setenv(KEYS[2], "max_split_size_mb:128")
     before = {key: os.environ[key] for key in KEYS}
     launcher.set_pinned_allocator_default()
-    before[KEYS[0]] += background_suffix
+    before[KEYS[0]] += background_suffix + rocm_suffix
     assert {key: os.environ[key] for key in KEYS} == before
 
     monkeypatch.setenv(
@@ -129,17 +163,67 @@ def test_explicit_settings_and_variable_precedence(monkeypatch, background_suffi
     launcher.set_pinned_allocator_default()
     assert os.environ[KEYS[0]] == (
         "pinned_max_round_threshold_mb:256,pinned_use_background_threads:False"
+        + rocm_suffix
     )
 
 
+@pytest.mark.parametrize(
+    "registration",
+    [
+        "pinned_use_cuda_host_register:False",
+        "pinned_use_hip_host_register:False",
+        "pinned_num_register_threads:1",
+    ],
+)
+def test_explicit_registration_choice_is_kept(
+    monkeypatch, native_supports_threshold, background_suffix, registration
+):
+    # Any registration option, in either spelling, is the user's choice; ROCm
+    # then adds no registration default of its own.
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", registration)
+    launcher.set_pinned_allocator_default()
+    added = (f",{SETTING}" if native_supports_threshold else "") + background_suffix
+    assert os.environ["PYTORCH_ALLOC_CONF"] == f"{registration}{added}"
+
+
+@pytest.mark.parametrize("mode", [1, 2])
+def test_numa_balancing_keeps_rocm_default_allocation(
+    monkeypatch, tmp_path, native_supports_threshold, background_suffix, mode
+):
+    # NUMA balancing migrates registered (private anonymous) pinned pages, and
+    # each migration suspends the process's GPU queues, so ROCm keeps
+    # hipHostMalloc. Both balancing modes migrate pages.
+    _set_numa_balancing(monkeypatch, tmp_path, mode)
+    launcher.set_pinned_allocator_default()
+    added = (f",{SETTING}" if native_supports_threshold else "") + background_suffix
+    assert os.environ.get("PYTORCH_ALLOC_CONF") == (added.lstrip(",") or None)
+
+
+@pytest.mark.parametrize(
+    "content, enabled", [("0\n", False), ("1\n", True), ("2\n", True)]
+)
+def test_numa_balancing_sysctl_modes(tmp_path, content, enabled):
+    sysctl = tmp_path / "numa_balancing"
+    sysctl.write_text(content)
+    assert launcher.numa_balancing_enabled(str(sysctl)) is enabled
+
+
+def test_kernel_without_numa_balancing_has_no_sysctl(tmp_path):
+    assert launcher.numa_balancing_enabled(str(tmp_path / "missing")) is False
+
+
 def test_highest_precedence_variable_gets_default(
-    monkeypatch, native_supports_threshold, background_suffix
+    monkeypatch, native_supports_threshold, background_suffix, rocm_suffix
 ):
     monkeypatch.setenv(KEYS[0], "max_split_size_mb:64")
     monkeypatch.setenv(KEYS[1], "max_split_size_mb:128")
     monkeypatch.setenv(KEYS[2], "max_split_size_mb:256")
     launcher.set_pinned_allocator_default()
-    suffix = (f",{SETTING}" if native_supports_threshold else "") + background_suffix
+    suffix = (
+        (f",{SETTING}" if native_supports_threshold else "")
+        + background_suffix
+        + rocm_suffix
+    )
     assert os.environ[KEYS[0]] == f"max_split_size_mb:64{suffix}"
     assert os.environ[KEYS[1]] == "max_split_size_mb:128"
     assert os.environ[KEYS[2]] == "max_split_size_mb:256"
@@ -160,7 +244,9 @@ def test_probe_timeout_is_propagated(tmp_path, monkeypatch):
         launcher._supports_allocator_setting(SETTING)
 
 
-def test_fresh_workers_can_allocate_after_launcher_default(native_supports_threshold):
+def test_fresh_workers_can_allocate_after_launcher_default(
+    native_supports_threshold, rocm_suffix
+):
     # Load the standalone launcher directly to measure its CUDA initialization.
     # The legacy variable also reproduces the failure on older native parsers.
     code = '''
@@ -186,6 +272,9 @@ if pid == 0:
     assert settings["max_split_size"] == 64 * 1024 * 1024
     if os.environ["EXPECT_PINNED_THRESHOLD"] == "1":
         assert settings["max_round_threshold"] == 1024 * 1024 * 1024
+    if os.environ["EXPECT_HOST_REGISTER"] == "1":
+        assert settings.get("pinned_use_cuda_host_register", settings.get("pinned_use_hip_host_register"))
+        assert settings["pinned_num_register_threads"] == 64
     staged = tensor.to("cpu", non_blocking=True)
     torch.cuda.synchronize()
     assert staged.item() == 1
@@ -203,6 +292,9 @@ settings = torch.cuda.memory._snapshot()["allocator_settings"]
 assert settings["max_split_size"] == 64 * 1024 * 1024
 if os.environ["EXPECT_PINNED_THRESHOLD"] == "1":
     assert settings["max_round_threshold"] == 1024 * 1024 * 1024
+if os.environ["EXPECT_HOST_REGISTER"] == "1":
+    assert settings.get("pinned_use_cuda_host_register", settings.get("pinned_use_hip_host_register"))
+    assert settings["pinned_num_register_threads"] == 64
 staged = tensor.to("cpu", non_blocking=True)
 torch.cuda.synchronize()
 assert staged.item() == 1
@@ -218,7 +310,11 @@ print(json.dumps({"fork": "passed", "fresh_process": "passed"}))
     result = subprocess.run(
         [sys.executable, "-c", code, launcher.__file__],
         env=dict(
-            os.environ, EXPECT_PINNED_THRESHOLD=str(int(native_supports_threshold))
+            os.environ,
+            EXPECT_PINNED_THRESHOLD=str(int(native_supports_threshold)),
+            EXPECT_HOST_REGISTER=str(
+                int(bool(rocm_suffix) and not HOST_NUMA_BALANCING)
+            ),
         ),
         capture_output=True,
         text=True,

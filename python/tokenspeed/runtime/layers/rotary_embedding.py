@@ -606,6 +606,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         ramp_device: str,
         frequency_device: str,
         cache_position_limit: int | None = None,
+        cache_position_count: int | None = None,
     ) -> None:
         """
         Args:
@@ -617,9 +618,14 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
                 interpolation. The ramp is transferred here before combining.
             cache_position_limit: Maximum number of table rows to materialize.
                 The checkpoint context still determines the YaRN frequencies.
+            cache_position_count: Exact number of rows, resolved by get_rope.
         """
-        self.cache_position_limit = _effective_yarn_cache_limit(
-            max_position_embeddings, scaling_factor, cache_position_limit
+        self.cache_position_count = (
+            cache_position_count
+            if cache_position_count is not None
+            else _effective_yarn_cache_limit(
+                max_position_embeddings, scaling_factor, cache_position_limit
+            )
         )
         self.scaling_factor = scaling_factor
         self.extrapolation_factor = extrapolation_factor
@@ -682,8 +688,8 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         inv_freq = self._compute_inv_freq(self.scaling_factor)
         extent = self.max_position_embeddings * self.scaling_factor
-        if self.cache_position_limit is not None:
-            extent = min(extent, self.cache_position_limit)
+        if self.cache_position_count is not None:
+            extent = self.cache_position_count
         t = torch.arange(
             extent,
             device=self.device,
@@ -1132,6 +1138,17 @@ class RopeScaling:
         return scaling
 
 
+def deepseek_yarn_native_positions(rope_scaling: dict[str, Any] | None) -> int | None:
+    """Return the unpadded DeepSeek YaRN table size, if applicable."""
+    if (
+        rope_scaling is None
+        or RopeScaling.type_from_dict(rope_scaling) != "deepseek_yarn"
+    ):
+        return None
+    scaling = RopeScaling.from_dict(rope_scaling)
+    return math.ceil(scaling.original_max_position_embeddings * scaling.factor)
+
+
 @dataclasses.dataclass(frozen=True)
 class _RopeCommonArgs:
     """Constructor arguments every rotary embedding shares."""
@@ -1142,7 +1159,7 @@ class _RopeCommonArgs:
     base: int
     is_neox_style: bool
     dtype: torch.dtype
-    cache_position_limit: int | None = None
+    cache_position_count: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1263,7 +1280,7 @@ def _build_deepseek_yarn(
         args.dtype,
         ramp_device=yarn.ramp_device,
         frequency_device=yarn.frequency_device,
-        cache_position_limit=args.cache_position_limit,
+        cache_position_count=args.cache_position_count,
         extrapolation_factor=scaling.extrapolation_factor,
         attn_factor=scaling.attn_factor,
         beta_fast=scaling.beta_fast,
@@ -1318,20 +1335,28 @@ def get_rope(
     partial_rotary_factor: float = 1.0,
     *,
     cache_position_limit: int | None = None,
+    cache_position_count: int | None = None,
 ) -> RotaryEmbedding:
-    """Reuse a RoPE table, optionally capping the rows built for DeepSeek YaRN."""
+    """Reuse a RoPE table. DeepSeek YaRN accepts a cap or an exact row count."""
     scaling = None
-    if cache_position_limit is not None:
+    if cache_position_limit is not None or cache_position_count is not None:
         scaling = (
             RopeScaling.from_dict(rope_scaling) if rope_scaling is not None else None
         )
         if scaling is None or scaling.rope_type != "deepseek_yarn":
-            raise ValueError("cache_position_limit is only supported for deepseek_yarn")
-        cache_position_limit = _effective_yarn_cache_limit(
-            scaling.original_max_position_embeddings,
-            scaling.factor,
-            cache_position_limit,
-        )
+            raise ValueError(
+                "explicit RoPE cache sizing is only supported for deepseek_yarn"
+            )
+        if cache_position_count is None:
+            cache_position_count = _effective_yarn_cache_limit(
+                scaling.original_max_position_embeddings,
+                scaling.factor,
+                cache_position_limit,
+            )
+        elif cache_position_limit is not None:
+            raise ValueError("pass either cache_position_limit or cache_position_count")
+        elif type(cache_position_count) is not int or cache_position_count <= 0:
+            raise ValueError("cache_position_count must be a positive integer")
     if dtype is None:
         dtype = torch.get_default_dtype()
     if rope_scaling is not None:
@@ -1360,7 +1385,7 @@ def get_rope(
         dtype,
         yarn_ramp_mask_device,
         yarn_frequency_device,
-        cache_position_limit,
+        cache_position_count,
     )
     if key in _ROPE_DICT:
         return _ROPE_DICT[key]
@@ -1382,7 +1407,7 @@ def get_rope(
                 base,
                 is_neox_style,
                 dtype,
-                cache_position_limit,
+                cache_position_count,
             ),
             scaling,
             _YarnDevices(yarn_ramp_mask_device, yarn_frequency_device),

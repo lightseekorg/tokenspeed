@@ -389,6 +389,13 @@ def _kernel_handles_online_mxfp8(kernel_name: str) -> bool:
     return spec is not None and spec.solution == "torch"
 
 
+def _kernel_reads_16bit_rows(kernel_name: str) -> bool:
+    """Whether an FP8 kernel takes the 16-bit rows of an online-quantized
+    ``mm(quant="fp8")`` call as they are (feature ``a16_activations``)."""
+    spec = KernelRegistry.get().get_by_name(kernel_name)
+    return spec is not None and "a16_activations" in spec.features
+
+
 def _scales_major(scales: torch.Tensor | None) -> str | frozenset[str]:
     """Which axis of 2-D scales is contiguous; empty when both orders fit."""
     if scales is None or scales.dim() != 2:
@@ -662,6 +669,9 @@ def _mm_traits(
         # channel (B, [N], [N, 1] or [1, N]), and whether A's are contiguous.
         # An online-quantized call gets contiguous per-token scales from mm.
         online = _online_fp8_rows(A, A_scales, B_scales, quant)
+        # Whether A arrives as 16-bit rows mm quantizes (or, for a kernel with
+        # the a16_activations feature, hands over as they are).
+        traits["a_online_fp8"] = online
         traits["a_scales_per_row"] = online or (
             A_scales is not None and tuple(A_scales.shape) in ((M,), (M, 1))
         )
@@ -886,7 +896,10 @@ def mm(
         B: Weight matrix.
         A_scales: Activation scales. With ``quant="fp8"``, None for BF16/FP16
             ``A`` quantizes it per token here before the call (FP8 E4M3, one
-            FP32 scale per row, by ``quantize_fp8(granularity="token")``).
+            FP32 scale per row, by ``quantize_fp8(granularity="token")``),
+            unless the selected kernel has the ``a16_activations`` feature:
+            such a weight-streaming decode kernel multiplies the 16-bit rows
+            as they are (see the ops README, "Per-token/per-channel FP8").
         B_scales: Weight scales (layout depends on quant type).
         bias: Optional bias vector of shape ``[N]`` added to the
             output.  When the selected kernel supports a fused bias
@@ -1022,6 +1035,7 @@ def mm(
         if is_warming_up():
             warm_tgv_decode_gemm(A, B)
             warm_gluon_mm_a16w16_skinny(A, B)
+            warm_gluon_mm_a16w16_pipelined(A, B)
             warm_gluon_mm_a16w16_decode(A, B)
         # Let the registry check the small-N policy's layout/alignment traits.
         small_n = prefer_bf16_small_n_splitk(M, N, K, enable_pdl=enable_pdl)
@@ -1144,12 +1158,10 @@ def mm(
             # This kernel reads MN-major scales; the online quantizer writes K-major.
             A_scales = A_scales.t().contiguous().t()
 
-    # Online per-token FP8 quantization of 16-bit activations.
-    if (
-        quant == "fp8"
-        and A_scales is None
-        and A.dtype != _fp8_dtype
-        and B_scales is not None
+    # Online per-token FP8 quantization of 16-bit activations, unless the
+    # kernel reads the 16-bit rows itself.
+    if _online_fp8_rows(A, A_scales, B_scales, quant) and not _kernel_reads_16bit_rows(
+        kernel.name
     ):
         A, A_scales = quantize_fp8(A, granularity="token", enable_pdl=enable_pdl)
 
@@ -3185,6 +3197,10 @@ _KIMI3_SHAPES = {
     (KIMI3_HIDDEN_SIZE, KIMI3_LATENT_SIZE),
     (KIMI3_LATENT_SIZE, KIMI3_HIDDEN_SIZE),
 }
+# Through the decode-verify rows one CDNA4 GEMM over the packed QKV/gate
+# weight beats two over its halves: hipBLASLt runs each half no faster than
+# the whole. Larger prefill keeps the split, which gathers only QKV rows.
+_KIMI3_MLA_CDNA4_FUSED_MAX_M = 512
 
 
 @dataclass(frozen=True)
@@ -3536,7 +3552,9 @@ def kimi3_mla_qkv_gate_projection(
                 if gfx1250_largem
                 else (
                     "fused"
-                    if m <= 32 or _use_mv(hidden_states, weight, None)
+                    if m <= 32
+                    or (Platform.get().is_cdna4 and m <= _KIMI3_MLA_CDNA4_FUSED_MAX_M)
+                    or _use_mv(hidden_states, weight, None)
                     else "split"
                 )
             )
@@ -4662,6 +4680,7 @@ from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
     MXFP4_LINEAR_MFMA_LAYOUT,
     prepare_mxfp4_linear_mfma_weight,
     warm_gluon_mm_a16w16_decode,
+    warm_gluon_mm_a16w16_pipelined,
     warm_gluon_mm_a16w16_skinny,
 )
 from tokenspeed_kernel.ops.gemm.native import (  # noqa: E402

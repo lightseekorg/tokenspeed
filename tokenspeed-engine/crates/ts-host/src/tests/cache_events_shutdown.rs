@@ -105,6 +105,8 @@ class LogprobConfig:
     enable_output_logprobs: bool = False
     supports_prompt_logprobs: bool = False
     logprob_order: str = 'torch'
+    blockwise_logprob_order: bool = False
+    full_vocab_top_k: int = 0
     pipeline_parallel: bool = False
     disaggregated: bool = False
 
@@ -138,6 +140,7 @@ class CpuConfig:
     startup_requests: bool = False
     memory_saver: bool = False
     memory_regions: tuple = ()
+    backup_device_kv: bool = False
     allow_reload_forward: bool = False
     l3: object = None
     disk: object = None
@@ -145,6 +148,7 @@ class CpuConfig:
     grammar: object = None
     eplb: object = None
     epd_receive_enabled: bool = False
+    epd_admission_max_waiting = None
     eager_grammar: bool = False
     prefill_delay: object = None
     metrics_prometheus_dir: object = None
@@ -220,7 +224,10 @@ class CpuBootstrap:
 
 retained_schedulers = []
 
-def bootstrap(*args):
+def prepare_bootstrap(fd):
+    return False, start
+
+def start(outbox, protocol, spans, peer, shared):
     result = CpuBootstrap()
     if retain_owner:
         # Keep an explicit native owner as well as the frozen Python cycle:

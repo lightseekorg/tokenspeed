@@ -8,6 +8,13 @@ import pytest
 import torch
 
 import tokenspeed.runtime.layers.quantization.mxfp4 as mxfp4_module
+from tokenspeed.runtime.layers.dense import (
+    Fp8LinearMethod,
+    Mxfp4LinearMethod,
+    UnquantizedLinearMethod,
+)
+from tokenspeed.runtime.layers.linear import ReplicatedLinear
+from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
 from tokenspeed.runtime.layers.quantization.mxfp4 import (
     Mxfp4Config,
     dequantize_mxfp4_to_bf16,
@@ -219,6 +226,94 @@ def test_rejects_unsupported_layer_quant_config(monkeypatch) -> None:
         Mxfp4Config.from_config(config)
 
 
+def _fp8_per_tensor_table() -> dict:
+    """Per-layer FP8 embedding-table override (static per-tensor weight)."""
+    per_tensor = {
+        "dtype": "fp8_e4m3",
+        "is_dynamic": False,
+        "qscheme": "per_tensor",
+        "ch_axis": None,
+    }
+    return {
+        "input_tensors": dict(per_tensor),
+        "output_tensors": None,
+        "weight": per_tensor,
+    }
+
+
+def _fp8_attention_and_table_config(monkeypatch) -> Mxfp4Config:
+    # The layout of amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8: FP8
+    # attention and linear attention, a per-tensor FP8 PLE n-gram table.
+    _mock_platform(monkeypatch, is_amd=True)
+    config = _amd_quark_mxfp4_config(
+        _fp4_e8m0_per_group(is_dynamic=True),
+        exclude=["model.language_model.layers.0.linear_attn.conv1d"],
+    )
+    config["layer_quant_config"] = {
+        "*ple.ple_embedding.ngram_embedding*": _fp8_per_tensor_table(),
+        "*linear_attn.*": _fp8_per_channel_w8a8(),
+        "*self_attn.*": _fp8_per_channel_w8a8(),
+    }
+    return Mxfp4Config.from_config(config)
+
+
+def test_layer_quant_config_stores_per_tensor_fp8_tables(monkeypatch) -> None:
+    quant_config = _fp8_attention_and_table_config(monkeypatch)
+
+    table = "model.layers.1.ple.ple_embedding.ngram_embedding"
+    assert quant_config.stores_fp8_embedding(table)
+    assert not quant_config.stores_fp8_embedding("model.embed_tokens")
+    route = quant_config.fp8_override_route
+    assert route("model.layers.0.linear_attn.in_proj_qkvzba") == "w8a8"
+    assert route("model.layers.3.self_attn.indexer.index_qk_proj") == "w8a8"
+    assert route("mtp.layers.0.self_attn.o_proj") == "w8a8"
+    assert route("model.layers.0.linear_attn.conv1d") is None
+    # A linear under the table-only scheme fails instead of loading as MXFP4.
+    with pytest.raises(ValueError, match="embedding tables only"):
+        route(table)
+
+
+def test_rejects_dynamic_per_tensor_layer_quant_config(monkeypatch) -> None:
+    _mock_platform(monkeypatch, is_amd=True)
+    config = _amd_quark_mxfp4_config(_fp4_e8m0_per_group(is_dynamic=True))
+    dynamic_inputs = _fp8_per_tensor_table()
+    dynamic_inputs["input_tensors"]["is_dynamic"] = True
+    config["layer_quant_config"] = {"*ngram_embedding*": dynamic_inputs}
+
+    with pytest.raises(ValueError, match="Unsupported per-layer quantization scheme"):
+        Mxfp4Config.from_config(config)
+
+
+def test_preprocess_passes_per_tensor_fp8_tables_through(monkeypatch) -> None:
+    quant_config = _fp8_attention_and_table_config(monkeypatch)
+    rows = torch.ones(4, 2).to(torch.float8_e4m3fn)
+    table_scale = torch.tensor([0.5], dtype=torch.bfloat16)
+    codes = torch.ones(3, 2).to(torch.float8_e4m3fn)
+    channel_scale = torch.tensor([1.0, 2.0, 3.0])
+    prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+    stream = [
+        (f"{prefix}.shard_0.weight", rows),
+        (f"{prefix}.weight_scale", table_scale),
+        ("model.language_model.layers.0.linear_attn.out_proj.weight", codes),
+        (
+            "model.language_model.layers.0.linear_attn.out_proj.weight_scale",
+            channel_scale,
+        ),
+    ]
+
+    out = dict(
+        preprocess_mxfp4_checkpoint_weights(
+            stream, quant_config, dequantize_mxfp4_module=lambda module: False
+        )
+    )
+
+    assert out[f"{prefix}.shard_0.weight"] is rows
+    assert out[f"{prefix}.weight_scale"] is table_scale
+    assert out["model.language_model.layers.0.linear_attn.out_proj.weight"] is codes
+    scale = out["model.language_model.layers.0.linear_attn.out_proj.weight_scale"]
+    assert scale.shape == (3, 1)
+
+
 def test_dequantize_mxfp4_uses_low_nibble_first_and_e8m0_scale() -> None:
     # Codes 1 (0.5) in the low nibble and 0xA (-1.0) in the high nibble,
     # repeated over one 32-element group; scale 2^(128 - 127) = 2.
@@ -315,3 +410,194 @@ def test_preprocess_mxfp4_checkpoint_weights_reports_unpaired_dequant_modules(
                 stream, quant_config, dequantize_mxfp4_module=lambda module: False
             )
         )
+
+
+def _fp8_block_w8a8() -> dict:
+    """Per-layer block-FP8 override: 128x128 weight blocks, activations
+    quantized per token per 128 channels."""
+    return {
+        "input_tensors": {
+            "dtype": "fp8_e4m3",
+            "is_dynamic": True,
+            "qscheme": "per_group",
+            "ch_axis": -1,
+            "group_size": 128,
+            "symmetric": True,
+        },
+        "output_tensors": None,
+        "weight": {
+            "dtype": "fp8_e4m3",
+            "is_dynamic": False,
+            "qscheme": "per_block",
+            "block_size": [128, 128],
+            "symmetric": True,
+        },
+        "bias": None,
+    }
+
+
+def _fp8_block_override_config(
+    monkeypatch, modules: list[str], *, exclude: list[str] | None = None
+) -> Mxfp4Config:
+    _mock_platform(monkeypatch, is_amd=True)
+    config = _amd_quark_mxfp4_config(
+        _fp4_e8m0_per_group(is_dynamic=True), exclude=exclude
+    )
+    config["layer_quant_config"] = {module: _fp8_block_w8a8() for module in modules}
+    return Mxfp4Config.from_config(config)
+
+
+def _linear(quant_config: Mxfp4Config, prefix: str) -> ReplicatedLinear:
+    return ReplicatedLinear(
+        256,
+        384,
+        bias=False,
+        params_dtype=torch.bfloat16,
+        quant_config=quant_config,
+        prefix=prefix,
+    )
+
+
+# GLM-5.3 names its modules "model.layers.N"; GLM-5.3-Flash nests them under
+# "model.language_model" while the runtime builds "model.layers.N".
+@pytest.mark.parametrize("root", ["model", "model.language_model"])
+def test_block_fp8_overrides_build_block_fp8_linears(monkeypatch, root: str) -> None:
+    attn = f"{root}.layers.3.self_attn"
+    quant_config = _fp8_block_override_config(
+        monkeypatch,
+        [f"{attn}.o_proj", f"{attn}.q_a_proj", f"{attn}.kv_a_proj_with_mqa"],
+    )
+
+    assert quant_config.fp8_config is None
+    assert isinstance(quant_config.fp8_block_config, Fp8Config)
+    assert quant_config.weight_block_size == [128, 128]
+    route = quant_config.fp8_override_route
+    assert route("model.layers.3.self_attn.o_proj") == "block"
+    # A fused module follows its checkpoint components.
+    assert route("model.layers.3.self_attn.fused_qkv_a_proj_with_mqa") == "block"
+    assert route("model.layers.3.self_attn.q_b_proj") is None
+    assert route("model.layers.4.self_attn.o_proj") is None
+
+    block_fp8 = _linear(quant_config, "model.layers.3.self_attn.o_proj")
+    assert isinstance(block_fp8.quant_method, Fp8LinearMethod)
+    assert block_fp8.weight.dtype == torch.float8_e4m3fn
+    # One FP32 scale per 128x128 block of the [384, 256] weight.
+    assert block_fp8.weight_scale_inv.shape == (3, 2)
+    mxfp4 = _linear(quant_config, "model.layers.4.self_attn.o_proj")
+    assert isinstance(mxfp4.quant_method, Mxfp4LinearMethod)
+
+
+def test_fused_module_rejects_partial_block_fp8_components(monkeypatch) -> None:
+    quant_config = _fp8_block_override_config(
+        monkeypatch, ["model.layers.3.self_attn.q_a_proj"]
+    )
+
+    with pytest.raises(ValueError, match="mix block FP8 with another scheme"):
+        quant_config.fp8_override_route(
+            "model.layers.3.self_attn.fused_qkv_a_proj_with_mqa"
+        )
+
+
+@pytest.mark.parametrize(
+    "module, error",
+    [
+        ("*self_attn*", "must name each module exactly"),
+        ("model.layers.0.self_attn.f_b_proj", "consumed as a raw BF16 weight"),
+    ],
+)
+def test_rejects_block_fp8_overrides_it_cannot_place(
+    monkeypatch, module: str, error: str
+) -> None:
+    with pytest.raises(ValueError, match=error):
+        _fp8_block_override_config(monkeypatch, [module])
+
+
+def test_block_fp8_routed_experts_select_the_block_fp8_moe_config(monkeypatch) -> None:
+    experts = "model.language_model.layers.5.mlp.experts"
+    modules = [
+        f"{experts}.{expert}.{projection}"
+        for expert in range(2)
+        for projection in ("gate_proj", "up_proj", "down_proj")
+    ]
+    quant_config = _fp8_block_override_config(monkeypatch, modules)
+
+    moe_config = quant_config.get_moe_quant_config("model.layers.5.mlp")
+    assert moe_config is quant_config.fp8_block_config
+    assert moe_config.moe_weight_dtype("model.layers.5.mlp") == "fp8"
+    assert moe_config.weight_block_size == [128, 128]
+    # Layers without overrides keep MXFP4 experts.
+    other = quant_config.get_moe_quant_config("model.layers.4.mlp")
+    assert other is quant_config
+    assert other.moe_weight_dtype("model.layers.4.mlp") == "mxfp4"
+
+    uneven = _fp8_block_override_config(monkeypatch, modules[:-1])
+    with pytest.raises(ValueError, match="unevenly"):
+        uneven.get_moe_quant_config("model.layers.5.mlp")
+
+
+def test_excluded_kda_projections_exclude_their_fused_projection(monkeypatch) -> None:
+    attn = "model.language_model.layers.0.self_attn"
+    components = ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"]
+    _mock_platform(monkeypatch, is_amd=True)
+
+    def linear(excluded: list[str]) -> ReplicatedLinear:
+        config = _amd_quark_mxfp4_config(
+            _fp4_e8m0_per_group(is_dynamic=True),
+            exclude=[f"{attn}.{component}" for component in excluded],
+        )
+        return _linear(
+            Mxfp4Config.from_config(config),
+            "model.layers.0.self_attn.fused_qkvbfg_a_proj",
+        )
+
+    assert isinstance(linear(components).quant_method, UnquantizedLinearMethod)
+    # One quantized component keeps the fused projection quantized.
+    assert isinstance(linear(components[:-1]).quant_method, Mxfp4LinearMethod)
+
+
+def test_preprocess_renames_only_block_fp8_scales(monkeypatch) -> None:
+    block = "model.language_model.layers.3.self_attn.o_proj"
+    quant_config = _fp8_block_override_config(monkeypatch, [block])
+    codes = torch.zeros(384, 256).to(torch.float8_e4m3fn)
+    block_scale = torch.rand(3, 2)
+    mxfp4 = torch.zeros(384, 128, dtype=torch.uint8)
+    e8m0 = torch.full((384, 8), 127, dtype=torch.uint8)
+    stream = [
+        (f"{block}.weight", codes),
+        (f"{block}.weight_scale", block_scale),
+        ("model.language_model.layers.3.mlp.down_proj.weight", mxfp4),
+        ("model.language_model.layers.3.mlp.down_proj.weight_scale", e8m0),
+    ]
+
+    def preprocess(weights, dequantize_mxfp4: bool):
+        return list(
+            preprocess_mxfp4_checkpoint_weights(
+                weights,
+                quant_config,
+                dequantize_mxfp4_module=lambda module: dequantize_mxfp4,
+            )
+        )
+
+    renamed = preprocess(stream, False)
+
+    # Quark's ``weight_scale`` of a block-FP8 module is the runtime's
+    # ``weight_scale_inv``; the MXFP4 E8M0 scales keep their name.
+    assert [name for name, _ in renamed] == [
+        f"{block}.weight",
+        f"{block}.weight_scale_inv",
+        "model.language_model.layers.3.mlp.down_proj.weight",
+        "model.language_model.layers.3.mlp.down_proj.weight_scale",
+    ]
+    assert all(out is tensor for (_, out), (_, tensor) in zip(renamed, stream))
+    # The block scale loads into the linear layer under the runtime's name.
+    layer = _linear(quant_config, "model.layers.3.self_attn.o_proj")
+    layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, renamed[1][1])
+    torch.testing.assert_close(layer.weight_scale_inv, block_scale, rtol=0, atol=0)
+
+    # Block-FP8 modules stay FP8 where a model dequantizes its MXFP4 modules.
+    kept = dict(preprocess(stream[:2], True))
+    assert kept[f"{block}.weight"] is codes
+    assert kept[f"{block}.weight_scale_inv"] is block_scale
+
+    with pytest.raises(ValueError, match="2D float"):
+        preprocess([(f"{block}.weight_scale", torch.rand(3))], False)

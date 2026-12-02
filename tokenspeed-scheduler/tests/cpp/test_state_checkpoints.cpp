@@ -291,6 +291,20 @@ TEST_F(AlignedStateCheckpointSuite, A4097TokenRequestSavesItsInteriorCheckpointI
     EXPECT_EQ(hit.state_row.at(0), checkpoint);
 }
 
+TEST_F(AlignedStateCheckpointSuite, RejectsGdsWithoutPrefixCacheBeforeBuildingPools) {
+    auto cfg = MakeConfig();
+    cfg.state_checkpoint_in_forward = false;
+    cfg.disable_prefix_cache = true;
+    cfg.prefix_cache_evict_policy = "gds";
+    cfg.prefix_cache_gds_prefill_cost = std::array<double, 2>{1, 0};
+    try {
+        Scheduler scheduler{cfg};
+        FAIL() << "GDS cannot retain unpublished prefixes";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_NE(std::string{error.what()}.find("gds requires prefix caching"), std::string::npos);
+    }
+}
+
 TEST_F(AlignedStateCheckpointSuite, RejectsBudgetSmallerThanOneSegment) {
     auto cfg = MakeConfig();
     cfg.max_scheduled_tokens = 4095;
@@ -5903,7 +5917,7 @@ TEST(InputCheckpointRetention, RefreshPreservesSessionOwnershipAcrossTiers) {
 // the runtime folds them in where a plan says (ExecutionPlan::state_folds).
 class StateFoldSuite : public StateCheckpointSuite {
 protected:
-    using Folds = std::map<std::string, std::vector<std::pair<std::int32_t, std::int32_t>>>;
+    using Folds = std::map<std::string, std::vector<StateFold>>;
 
     // `snapshot_pages` 0 keeps the suite's pool, which holds any image.
     void Start(bool deferred, std::int32_t snapshot_pages, std::int32_t force_retraction_interval) {
@@ -5918,8 +5932,8 @@ protected:
         scheduler_ = std::make_unique<Scheduler>(config_);
     }
 
-    // Per deferred group, `id`'s request pool index and live block (slot 1)
-    // in `plan`'s batch: what its retraction lists for the fold.
+    // Per deferred group, `id`'s live block (slot 1) and execution slot in
+    // `plan`'s batch: what its retraction lists for the fold.
     Folds LiveBlocks(const ExecutionPlan& plan, const std::string& id) const {
         const ForwardBatch* batch = FindForwardBatch(plan);
         ASSERT_TRUE_OR_RETURN(batch != nullptr, {});
@@ -5930,8 +5944,10 @@ protected:
         Folds folds;
         for (const CacheGroupConfig& group : config_.cache_groups) {
             if (group.deferred_decode_state) {
-                folds[group.group_id].emplace_back(batch->request_pool_indices.at(row),
-                                                   tables.at(group.group_id).at(row).at(1));
+                folds[group.group_id].push_back(StateFold{
+                    .page = tables.at(group.group_id).at(row).at(1),
+                    .execution_slot = batch->execution_slots.at(row),
+                });
             }
         }
         return folds;
@@ -5981,7 +5997,7 @@ TEST_F(StateFoldSuite, ARefusedImageStillFoldsTheEndpointItsRetractionPublished)
 
     const Resume hit = Probe("hit", {1, 2, 3, 4, 5, 6, 101, 77});
     EXPECT_EQ(hit.prefix_tokens, 7);
-    EXPECT_EQ(hit.state_row.at(0), live.at("state0").front().second) << "the hit reads the folded block";
+    EXPECT_EQ(hit.state_row.at(0), live.at("state0").front().page) << "the hit reads the folded block";
 }
 
 // "a" finishes at 9 computed tokens and publishes that endpoint; "b" extends
@@ -6009,6 +6025,84 @@ TEST_F(StateFoldSuite, ABlockThePublicationSwappedForAnEqualEntryIsNotFolded) {
     ExecutionPlan plan;
     ASSERT_TRUE(SchedulerTestAccess::RetractVictim(*scheduler_, "b", plan).has_value());
     EXPECT_TRUE(plan.state_folds.empty());
+}
+
+// On Role::kD with extra residents, a victim's request row can differ from its
+// decode permit. Retraction folds the permit (column 3) and the same plan
+// regrants that permit to the waiting request as fresh.
+TEST_F(StateFoldSuite, ADecodeRoleRetractionFoldsThePermitAndRegrantsItFresh) {
+    config_ = MakeConfig();
+    config_.role = Role::kD;
+    config_.max_batch_size = 1;
+    config_.max_resident_requests = 2;
+    config_.debug_force_retraction_interval = 5;
+    for (CacheGroupConfig& group : config_.cache_groups) {
+        const bool stateful = group.attn_kind == AttnKind::kState;
+        group.deferred_decode_state = stateful;
+        group.transfer_policy = stateful ? CacheTransferPolicy::LatestSnapshot : CacheTransferPolicy::FullSuffix;
+    }
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+    Submit(RequestWithTokens("next", MakeTokens(4)));
+    Submit(RequestWithTokens("victim", MakeTokens(4, 100)));
+    for (const std::string& id : {"next", "victim"}) {
+        SendBootstrapped(id);
+        ASSERT_TRUE(PlanOnce().remote_prefill.has_value());  // plans 1, 2
+    }
+    auto send_ready = [&](const std::string& id) {
+        ExecutionEvent event;
+        event.With(pd::RemotePrefillDoneEvent{id, 42});
+        scheduler_->Advance(std::move(event));
+    };
+    send_ready("victim");
+    const ExecutionPlan first = PlanOnce();  // plan 3: victim gets permit 1
+    const ForwardBatch* first_batch = FindForwardBatch(first);
+    ASSERT_NE(first_batch, nullptr);
+    EXPECT_EQ(first_batch->request_ids, (std::vector<std::string>{"victim"}));
+    EXPECT_EQ(first_batch->request_pool_indices, (std::vector<std::int32_t>{2}));
+    EXPECT_EQ(first_batch->execution_slots, (std::vector<std::int32_t>{1}));
+    EXPECT_EQ(first_batch->execution_slot_fresh, (std::vector<bool>{true}));
+    SendForwardDone("victim", {43});
+    const Folds live = LiveBlocks(PlanOnce(), "victim");  // plan 4
+    ASSERT_EQ(live.size(), 3u);
+    SendForwardDone("victim", {44});
+    send_ready("next");
+
+    const ExecutionPlan retract = PlanOnce();  // plan 5
+    EXPECT_EQ(retract.state_folds, live);
+    const ForwardBatch* regranted = FindForwardBatch(retract);
+    ASSERT_NE(regranted, nullptr);
+    EXPECT_EQ(regranted->request_ids, (std::vector<std::string>{"next"}));
+    EXPECT_EQ(regranted->execution_slots, (std::vector<std::int32_t>{1}));
+    EXPECT_EQ(regranted->execution_slot_fresh, (std::vector<bool>{true}));
+}
+
+// A restored request's live block already holds its folded state, while its
+// execution slot has not run a forward for it yet (and may still hold another
+// owner's records). Retracting it before that first resumed forward must emit
+// no fold.
+TEST_F(StateFoldSuite, ARestoredVictimRetractedBeforeItsFirstResumedForwardIsNotFolded) {
+    Start(/*deferred=*/true, /*snapshot_pages=*/0, /*force_retraction_interval=*/1);
+    Submit(RequestWithTokens("r", MakeTokens(6)));
+    PlanOnce();
+    SendForwardDone("r", {101});
+    const Folds live = LiveBlocks(PlanOnce(), "r");
+    ASSERT_EQ(live.size(), 3u);
+    SendForwardDone("r", {102});
+    std::optional<ExecutionPlan> retraction;
+    for (int round = 0; round < 3 && scheduler_->RetractedSize() == 0; ++round) {
+        retraction = PlanOnce();
+    }
+    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    EXPECT_EQ(retraction->state_folds, live);
+    AckImageStores(*retraction);
+    const ExecutionPlan restore = PlanOnce();
+    ASSERT_NE(FindRestore(restore), nullptr);
+    AckRestores(restore);
+
+    ExecutionPlan before_forward;
+    ASSERT_FALSE(SchedulerTestAccess::RetractVictim(*scheduler_, "r", before_forward).has_value());
+    EXPECT_TRUE(before_forward.state_folds.empty());
 }
 
 }  // namespace tokenspeed::test

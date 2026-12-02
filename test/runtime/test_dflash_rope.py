@@ -21,6 +21,7 @@
 """DFlash table sizing and the executor's raw-position bound."""
 
 import functools
+import json
 from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 
@@ -29,28 +30,169 @@ import torch
 from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
-from tokenspeed.runtime.models.dflash import DFlashDraftModel, _draft_rope_cache_limit
+from tokenspeed.runtime.models.dflash import (
+    DFlashDraftModel,
+    _draft_rope_cache_positions,
+)
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
+
+_YARN = {"original_max_position_embeddings": 8192, "factor": 128.0}
 
 
 @pytest.mark.parametrize(
     ("scaling", "context", "width", "expected"),
     [
-        ({"rope_type": "deepseek_yarn"}, 512000, 8, 512032),
-        ({"type": "deepseek_yarn"}, 512000, 8, 512032),
+        ({"rope_type": "deepseek_yarn", **_YARN}, 512000, 8, 512032),
+        ({"type": "deepseek_yarn", **_YARN}, 1048576, 8, 1048608),
+        ({"rope_type": "deepseek_yarn", **_YARN, "factor": 120}, 1048576, 8, None),
+        ({"rope_type": "deepseek_yarn", **_YARN}, 1048544, 8, None),
         ({"rope_type": "default", "type": "deepseek_yarn"}, 512000, 8, None),
         (None, 512000, 8, None),
         ({"type": "deepseek_yarn"}, None, 8, None),
         ({"type": "deepseek_yarn"}, 512000, None, None),
     ],
 )
-def test_draft_rope_cache_limit(monkeypatch, scaling, context, width, expected):
+def test_draft_rope_cache_positions(monkeypatch, scaling, context, width, expected):
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     monkeypatch.setitem(global_server_args_dict, "max_model_len", context)
     monkeypatch.setitem(global_server_args_dict, "speculative_num_draft_tokens", width)
-    assert _draft_rope_cache_limit(scaling) == expected
+    assert _draft_rope_cache_positions(scaling) == expected
+
+
+@pytest.mark.parametrize(
+    ("target_positions", "draft_positions", "flags", "factor", "expected"),
+    [
+        (1048576, 1048576, [], 128.0, 1048608),
+        (
+            524288,
+            1048576,
+            ["--hf-overrides", '{"max_position_embeddings": 1048576}'],
+            128.0,
+            1048608,
+        ),
+        (524288, 1048576, [], 128.0, 524320),
+        (1048576, 524288, ["--max-model-len", "524288"], 128.0, 524320),
+        (1048576, 1048576, [], 120.0, "covers 983040 positions.*1048576 tokens"),
+        (1048576, 524288, [], 128.0, 1048608),
+        (1048576, 524288, ["--max-model-len", "1048576"], 128.0, 1048608),
+        (
+            524288,
+            524288,
+            ["--hf-overrides", '{"max_position_embeddings": 1048576}'],
+            128.0,
+            1048608,
+        ),
+        (1048576, 524288, [], None, "covers 524288 positions.*1048576 tokens"),
+    ],
+    ids=[
+        "checkpoint",
+        "hf-override",
+        "shorter-target",
+        "service-cap",
+        "short-yarn-table",
+        "short-yarn-draft-declaration",
+        "explicit-length-short-yarn-draft-declaration",
+        "target-override-short-yarn-draft-declaration",
+        "short-non-yarn-draft-declaration",
+    ],
+)
+def test_yarn_table_uses_resolved_target_context(
+    tmp_path, monkeypatch, target_positions, draft_positions, flags, factor, expected
+):
+    import tokenspeed.runtime.layers.rotary_embedding as rotary
+    from tokenspeed.runtime.engine.rank_setup import load_model_config
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+    from tokenspeed.runtime.utils.server_args import prepare_server_args
+
+    # Keep the synthetic checkpoints small while exercising the 1M boundary.
+    model_fields = dict(
+        hidden_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        intermediate_size=64,
+        vocab_size=128,
+    )
+    target_path = tmp_path / "target"
+    target_path.mkdir()
+    (target_path / "config.json").write_text(
+        json.dumps(
+            dict(
+                model_fields,
+                model_type="llama",
+                architectures=["LlamaForCausalLM"],
+                max_position_embeddings=target_positions,
+            )
+        )
+    )
+    draft_path = tmp_path / "draft"
+    draft_path.mkdir()
+    (draft_path / "config.json").write_text(
+        json.dumps(
+            dict(
+                model_fields,
+                model_type="qwen3",
+                architectures=["DFlashDraftModel"],
+                max_position_embeddings=draft_positions,
+                block_size=8,
+                dflash_config={"target_layer_ids": [0]},
+                rope_parameters=(
+                    {"rope_theta": 10000.0, "rope_type": "default"}
+                    if factor is None
+                    else {
+                        "rope_theta": 10000.0,
+                        "rope_type": "deepseek_yarn",
+                        "original_max_position_embeddings": 8192,
+                        "factor": factor,
+                    }
+                ),
+            )
+        )
+    )
+    args = prepare_server_args(
+        [
+            "--model",
+            str(target_path),
+            "--speculative-algorithm",
+            "DFLASH",
+            "--speculative-draft-model-path",
+            str(draft_path),
+            *flags,
+        ]
+    )
+    args.mapping.rank = 0
+    target = load_model_config(args, args.model, draft_of=None)
+
+    monkeypatch.setattr(rotary, "_ROPE_DICT", {})
+    if not torch.cuda.is_available():
+        monkeypatch.setattr(
+            rotary,
+            "DeepseekScalingRotaryEmbedding",
+            functools.partial(rotary.DeepseekScalingRotaryEmbedding, device="cpu"),
+        )
+    monkeypatch.setitem(global_server_args_dict, "yarn_ramp_mask_device", "cpu")
+    monkeypatch.setitem(global_server_args_dict, "yarn_frequency_device", "cpu")
+    monkeypatch.setitem(global_server_args_dict, "max_model_len", args.max_model_len)
+
+    def build_draft():
+        draft = load_model_config(
+            args, args.speculative_draft_model_path, draft_of=target
+        )
+        monkeypatch.setitem(
+            global_server_args_dict,
+            "speculative_num_draft_tokens",
+            args.speculative_num_draft_tokens,
+        )
+        return DFlashDraftModel(draft.hf_config, args.mapping)
+
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
+            build_draft()
+    else:
+        assert build_draft().rope_positions == expected
 
 
 def _draft(layers: int, rope_parameters: dict | None = None) -> DFlashDraftModel:
@@ -80,7 +222,9 @@ def test_layerless_draft_reports_no_rope_table():
     assert model.rope_positions is None
 
 
-@pytest.mark.parametrize(("context", "rows"), [(32, 64), (None, 128)])
+@pytest.mark.parametrize(
+    ("context", "rows"), [(32, 64), (128, 160), (129, 128), (None, 128)]
+)
 def test_draft_reports_its_yarn_table_to_the_executor(
     monkeypatch, caplog, context, rows
 ):

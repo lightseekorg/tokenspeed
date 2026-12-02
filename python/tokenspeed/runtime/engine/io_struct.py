@@ -155,6 +155,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     peer_holder: str | None = None
     # Router estimate of additional usable peer tokens beyond the local prefix.
     peer_expected_tokens: int | None = None
+    return_full_vocab_topk: bool = False
     # array_like declaration order is the wire contract; append new fields here.
 
 
@@ -231,6 +232,7 @@ class BatchTokenIDOutSlim(BaseBatchReq, kw_only=True):
     num_waiting_uncached_tokens: int | None = None
     # Request timing metadata: only terminal rows carry a map. Older producers omit it.
     request_timing: list[RequestTiming | None] = []
+    output_full_vocab_topk: list[bytes] = []
 
 
 class GetAdmissionReqInput(BaseReq, kw_only=True):
@@ -448,6 +450,7 @@ class RebalanceExpertsReqOutput(BaseReq, kw_only=True):
 class ReleaseMemoryOccupationReqInput(BaseReq, kw_only=True):
     # Memory regions to release. None ⇒ all ("weights" and "kv_cache").
     tags: list[str] | None = None
+    transition_id: str | None = None
 
 
 class ReleaseMemoryOccupationReqOutput(BaseReq, kw_only=True):
@@ -458,6 +461,7 @@ class ReleaseMemoryOccupationReqOutput(BaseReq, kw_only=True):
 class ResumeMemoryOccupationReqInput(BaseReq, kw_only=True):
     # Memory regions to resume. None ⇒ all previously released tags.
     tags: list[str] | None = None
+    transition_id: str | None = None
 
 
 class ResumeMemoryOccupationReqOutput(BaseReq, kw_only=True):

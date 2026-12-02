@@ -106,11 +106,13 @@ CacheStore::GroupMetadata CacheStore::buildGroupMetadata(std::span<const CacheGr
 CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool,
                        BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
                        std::int32_t checkpoint_retention_leaf_distance)
-    : pool_{pool},
+    : write_back_evictions_{write_back_evictions},
+      pool_{pool},
       host_pool_{host_pool},
       disk_pool_{disk_pool},
       snapshot_pool_{snapshot_pool},
       prefix_granularity_{prefix_granularity},
+      recovery_index_{*this},
       checkpoints_{prefix_granularity, checkpoint_retention_leaf_distance},
       boundary_tree_{boundaryTreeConfig(groups, prefix_granularity, write_back_evictions, host_pool != nullptr,
                                         disk_pool != nullptr),
@@ -211,7 +213,8 @@ std::vector<CacheStore::NodeEntry> CacheStore::NodeEntries(const BlockPool& pool
                 .pool = &pool, .group_id = groups_[i].Id(), .location = entry->location, .in_use = entry->pinned});
         }
     };
-    const auto tier = &pool == host_pool_ ? BoundaryTree::kHost : BoundaryTree::kDevice;
+    const auto tier =
+        &pool == disk_pool_ ? BoundaryTree::kDisk : (&pool == host_pool_ ? BoundaryTree::kHost : BoundaryTree::kDevice);
     // Preserve group and block order within each kind without a temporary
     // partition buffer for every inspected boundary.
     for (const bool state : {true, false}) {
@@ -386,8 +389,11 @@ std::vector<GroupDemand> CacheStore::ReplayedDemands(const PrefixProbe& prefix,
     // window's first token -- the slots below stay null holes, as
     // absolute-slot tables require -- and the model regenerates the rows.
     // Closed groups keep their dense demand beyond the hit. A demand that
-    // already names a sparse suffix is a remote landing (the peer's retained
-    // tail) and is left alone: nothing is regenerated here.
+    // already names a sparse suffix is either a remote landing (the peer's
+    // retained tail) or a local replayable prefill demand already shaped to its
+    // trailing retention window by ShapeReplayablePrefillDemands (whose
+    // interior chunk rows pass in activations/registers), and is left alone:
+    // nothing is regenerated here.
     std::vector<GroupDemand> replayed;
     const std::int32_t hit_tokens = std::max(prefix.device.num_common_tokens, prefix.host.num_common_tokens);
     if (metadata_.replay_window_tokens > 0 && hit_tokens > 0) {

@@ -227,7 +227,7 @@ Inkling 2 serves the original Thinking Machines checkpoint,
 (`mtp.safetensors`) ships in the same directory, so
 `--speculative-algorithm DSPARK` needs no draft path, and its widths (seven
 proposals per round) come from the checkpoint. `ts serve` selects the
-`inkling2` reasoning parser.
+`inkling2` reasoning and tool-call parsers.
 
 The commands set only what Inkling 2 needs:
 
@@ -810,6 +810,8 @@ Notes:
 
 Install `flash-linear-attention` for the KDA layers, as for
 [Kimi K3](#kimi-k3), then serve with the DSpark draft on 8 Blackwell GPUs.
+On 2 nodes of 4 Vera Rubin (SM107) GPUs it serves with
+`--kv-parallel-size 8 --decode-context-parallel-size 8` added.
 For a deployment on 2 nodes with 4 GPUs each, start each node with the command
 below plus
 `--nnodes 2 --node-rank <rank> --dist-init-addr <first-node>:<port>`, where
@@ -936,6 +938,8 @@ tokenspeed serve zai-org/GLM-5.2-FP8 \
 GLM-5.3 follows the GLM-5.2 DSA serving path. Its base checkpoint includes the
 NextN draft layer, so MTP does not require a separate draft checkpoint.
 
+### NVIDIA
+
 ```bash
 ts serve zai-org/GLM-5.3 \
   --served-model-name glm-5.3 \
@@ -946,6 +950,32 @@ ts serve zai-org/GLM-5.3 \
   --kv-cache-dtype fp8 \
   --max-model-len 262144 \
   --max-num-seqs 128 \
+  --draft-model-path-use-base \
+  --speculative-algorithm MTP \
+  --speculative-num-steps 3
+```
+
+### AMD
+
+On MI350X/MI355X (gfx950), serve the
+[AMD Quark MXFP4](https://huggingface.co/amd/GLM-5.3-Quark-MXFP4-AttnFP8)
+checkpoint. It stores the MLPs and experts in MXFP4 and the attention
+projections in block FP8. Pass `--quantization mxfp4` and disable expert
+parallelism with `--ep-size 1`. Pass `--sampling-backend triton`: without it
+AMD defaults to greedy sampling, which ignores per-request `temperature`,
+`top_p`, and `top_k`.
+
+```bash
+ts serve amd/GLM-5.3-Quark-MXFP4-AttnFP8 \
+  --served-model-name glm-5.3 \
+  --trust-remote-code \
+  --quantization mxfp4 \
+  --tensor-parallel-size 8 \
+  --ep-size 1 \
+  --kv-cache-dtype fp8 \
+  --max-model-len 262144 \
+  --max-num-seqs 128 \
+  --sampling-backend triton \
   --draft-model-path-use-base \
   --speculative-algorithm MTP \
   --speculative-num-steps 3
@@ -982,17 +1012,19 @@ ts serve zai-org/GLM-5.3-Flash \
 
 ### AMD
 
-On MI350X/MI355X (gfx950), use tensor parallel size 4 with expert parallelism
-disabled for the BF16 or block-FP8 checkpoints. The block-FP8 path retains
-compact expert weights for its decode-specialized Gluon kernel and
-materializes BF16 expert copies once at load time for prefill. Pass
+On MI350X/MI355X (gfx950), serve the
+[AMD Quark MXFP4](https://huggingface.co/amd/GLM-5.3-Flash-Quark-MXFP4)
+checkpoint with `--quantization mxfp4`, tensor parallel size 4, and expert
+parallelism disabled. The checkpoint mixes MXFP4 and block-FP8 layers; its
+MXFP4 routed experts run the clamped SwiGLU on the gfx950 Gluon kernel. Pass
 `--sampling-backend triton`: without it AMD defaults to greedy sampling, which
 ignores per-request `temperature`, `top_p`, and `top_k`.
 
 ```bash
 ts serve \
-  --model zai-org/GLM-5.3-Flash \
+  --model amd/GLM-5.3-Flash-Quark-MXFP4 \
   --trust-remote-code \
+  --quantization mxfp4 \
   --attn-tp-size 4 \
   --ep-size 1 \
   --kv-cache-dtype fp8 \
@@ -1335,7 +1367,72 @@ requires at least 96% accuracy on the GSM8K test split.
 On AMD MI350X/MI355X (gfx950), serve the
 [AMD Quark MXFP4](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4)
 checkpoint, which quantizes the routed and shared experts to MXFP4 and keeps
-the rest, including the MTP layer, in BF16:
+the rest, including the MTP layer, in BF16.
+
+#### One GPU
+
+For multi-turn agentic traffic (long, mostly reused prompts) serve one
+replica per GPU at TP1. The flags common to every concurrency:
+
+```bash
+ts serve \
+    --model amd/Qwen3.8-Flash-Next-Quark-MXFP4 \
+    --trust-remote-code \
+    --tensor-parallel-size 1 \
+    --quantization mxfp4 \
+    --max-model-len 262144 \
+    --max-num-seqs <N> \
+    --max-cudagraph-capture-size <N> \
+    --mamba-ssm-dtype bfloat16 \
+    --kvstore-size <host GB per GPU> \
+    --kvstore-write-policy write_back \
+    --enable-state-checkpoint-in-forward \
+    --checkpoint-retention-requests 0 \
+    --retraction-snapshot-host-gb 4 \
+    --speculative-algorithm MTP \
+    --speculative-num-steps 3 \
+    --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 4 \
+    <per-concurrency flags below>
+```
+
+- The Host KV cache, not device kernels, decides throughput here: the next
+  turn of a conversation reuses its earlier prompt after the Device cache has
+  evicted it. `write_back` copies only evicted pages to Host, and
+  `--enable-state-checkpoint-in-forward` keeps a GDN state at each prompt's
+  last page boundary so the next turn resumes there instead of recomputing
+  the prompt. Size `--kvstore-size` so that it, the retraction snapshot pool
+  (`--retraction-snapshot-host-gb`) and the offloaded PLE table fit in the
+  host memory per GPU with headroom; TokenSpeed's B300 AgentX recipe uses
+  236 GB with a 4 GB snapshot pool. See the compaction stalls under Two GPUs.
+- Set `--max-num-seqs` above the target concurrency; the settings below were
+  tuned with about twice the concurrency.
+
+| Concurrency | Per-concurrency flags |
+|---|---|
+| 1-2 | `--decode-monokernel --speculative-draft-lm-head-quantization fp8_weight_only --hf-overrides '{"ple_embed_dtype":"float8_e4m3fn","ple_offload_embedding":false}'` |
+| 4-16 | `--speculative-draft-lm-head-quantization fp8_weight_only --speculative-draft-moe-quantization mxfp4 --hf-overrides '{"ple_embed_dtype":"float8_e4m3fn","ple_offload_embedding":true}'` |
+| 24-32 | as 4-16, plus `--kv-cache-dtype fp8_e4m3` |
+| 48 and up | `--speculative-draft-moe-quantization mxfp4 --kv-cache-dtype fp8_e4m3 --hf-overrides '{"ple_embed_dtype":"float8_e4m3fn","ple_offload_embedding":true}'` |
+
+- At one or two requests the decode monokernel runs each layer of the verify
+  and draft steps in one launch. It reads the PLE table from device memory,
+  so keep the FP8 table on the GPU, and it refuses MXFP4 draft experts.
+- From four requests up, KV capacity bounds throughput, so keep other device
+  memory small: the FP8 PLE table stays in pinned host memory, and from 24
+  requests up the KV cache is FP8.
+- The FP8 draft LM head speeds up draft steps of up to 32 rows and slows
+  larger ones, so drop it from 48 requests up.
+- Prefill graphs cost device memory per capture bucket rather than per token,
+  mostly HIP driver memory held by each instantiated graph. Setting
+  `DEBUG_HIP_FORCE_GRAPH_QUEUES=0` in the server environment drops the graph
+  queues' per-graph kernel-argument pools and returns that memory to the KV
+  cache without a measured speed cost; it is a HIP runtime debug setting, so
+  recheck it after a ROCm upgrade. `--disable-prefill-graph` frees more but
+  costs prefill throughput; a shorter `--prefill-graph-capture-token-sizes`
+  ladder sits between the two.
+
+#### Two GPUs
 
 ```bash
 ts serve \
@@ -1494,17 +1591,16 @@ them into the request's own pages (SWA bounded replay,
 [`docs/design/scheduler.md` §1.3](../design/scheduler.md#13-bounded-replay)).
 The backend masks the global KV and index rows those replayed tokens
 recompute, so the shared rows stay exactly what the first computation
-produced. The CED decoder (layers 20–39) runs only on each prompt's
-last 128 positions (one row per chunk that does not complete its
-prompt), so the prefill row
-count changes at layer 20. The prefill CUDA graph therefore captures the
-model in two halves around that layer, which runs eager: encoder graphs per
-token bucket and decoder graphs per decoder-row bucket, the latter shared by
-every token bucket and capped at 128 rows per request
-(`--max-num-seqs` × 128, see
-[`docs/design/unified_path.md`](../design/unified_path.md#prefill-graphs-around-a-row-narrowing)).
-`--prefill-graph-capture-sizes` sets both ladders. `--disable-prefill-graph`
-turns both off. Decode CUDA graphs are unaffected.
+produced. The CED decoder (layers 20–39) keeps up to the last 128 positions
+of a completing prompt and at most one row from an unfinished chunk.
+The encoder and decoder use separate prefill graphs around the eager narrowing
+step. `--prefill-graph-capture-token-sizes` sets encoder buckets in input
+tokens. All encoder sizes share one set of decoder buckets. The default ladder
+doubles up to the 128-row window and then grows in steps of 128 or more. Its
+last bucket is the smaller of the encoder ceiling and the decoder's row capacity.
+Use `--prefill-graph-decoder-capture-token-sizes` to set exact retained-row
+capacities. `--disable-prefill-graph` disables both prefill graphs.
+See [prefill graphs around a row narrowing](../design/unified_path.md#prefill-graphs-around-a-row-narrowing).
 
 ```bash
 tokenspeed serve deepseek-ai/DeepSeek-V4.1-Flash \
@@ -1590,6 +1686,28 @@ The next step's kernel (or the final resolve) reduces them to the
 token ID. A five-token block is therefore six kernels and five all-gathers
 instead of a per-step chain of masked embedding lookups, GEMMs, reductions, and
 two all-gathers.
+
+V4.1 instances in one NVLink domain can share the two immutable Engram tables
+through CUDA FABRIC handles. All workers need access to the same IMEX channel.
+Start every instance with the same checkpoint, revision and Engram table layout,
+`--engram-group-size` (the total number of participating GPUs), and
+`--engram-group-store` (a fresh directory on a filesystem they all see).
+For example, two separately launched two-GPU instances both take
+`--engram-group-size 4 --engram-group-store /shared/run-42/engram`.
+The workers split the table into whole rows at CUDA allocation boundaries.
+Each GPU maps one contiguous view of all rows and loads only its own range
+from the checkpoint. A small table can have owners with empty ranges.
+By default the rows occupy HBM.
+Add `--engram-host-table` on every instance to place each slice in its GPU's
+host NUMA memory. Both placements use the same packed-row lookup as a shared
+host table and read the rank's local query IDs directly.
+
+The store exchanges raw CUDA FABRIC handles at startup. Exporters keep their
+allocations alive through a single model-wide wait for all mappings and
+checkpoint writes.
+Each instance then reads the rows it needs independently. Restart
+the whole group with a fresh store to replace a worker or reload weights. This
+placement requires PP1 and resident weights throughout the group's lifetime.
 
 Before each forward, one pinned upload carries every request's Engram history
 snapshot. `prepare_ngram_inputs` resolves the previous-three tokens and validity

@@ -206,6 +206,7 @@ def test_qcp_reserves_one_shared_workspace_before_sizing(qcp, draft):
                 index_head_dim=128,
                 index_n_heads=16,
                 index_k_format="bf16",
+                indexer_logits_dtype=torch.float32,
             ),
         ),
     )

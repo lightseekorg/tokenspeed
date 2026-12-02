@@ -113,6 +113,13 @@ zeros absent routes. A kernel declaring `deferred_output_is_token_order` writes
 each route it owns to row `token * topk + slot`; with EP > 1 the other rows are
 stale, so `gather_moe_routes` still zeros them.
 
+`moe_finalize_add_shared` finalizes the routes of a kernel declaring
+`deferred_finalize_is_slot_sum`: one FMA per route in FP32 slot order, one BF16
+rounding, then an optional shared-expert row added and rounded again. Every
+provider computes the same bits. The portable Triton kernel takes a row map or
+token order; on gfx950 token-order routes up to 8192 columns and top-8 take
+`gluon_moe_finalize_add_shared_gfx950`.
+
 The solution modules register these operations. Shared Triton helpers live in
 `_triton/`, and the CuTe DSL routed reduction lives in `_cute_dsl/`. They use
 the same registry and public dispatchers as the other MoE operations.
@@ -156,6 +163,11 @@ FlashInfer TRT-LLM MXFP4 defaults to standard SwiGLU (`silu(gate) * up`)
 when the layer supplies no activation parameters. Explicit SwiGLU and SiTU
 parameters come from the model.
 
+The SiTU kernel (`flashinfer_trtllm_mxfp4_situ_moe_apply`) serves SM100
+through SM107: on SM107 FlashInfer builds `fused_moe_trtllm_sm107`, whose
+MXFP8 x MXFP4 SiTU cubins cover the same tile configurations as SM100's. The
+SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply`) stay on SM100 and SM103.
+
 ### Opt-in SM90 block-FP8 grouped MoE
 
 `prepare_sm90_fp8_moe(mode=...)` prepares a callable before warmup and graph
@@ -177,7 +189,7 @@ expert_apply = prepare_sm90_fp8_moe(
 ```
 
 Private modes apply `sm90_moe.patch` to a cached source copy of FlashInfer
-0.7.5 and compile isolated modules, operators, and tuning caches. They require
+0.7.6 and compile isolated modules, operators, and tuning caches. They require
 matching upstream sources, JIT enabled, and both CUDA toolkit and runtime
 12.8 or newer. Initialization reports unsupported sources or build settings.
 Private cold JIT compilations bind their include path to that versioned source
@@ -252,7 +264,7 @@ replay. Performance depends on routing; benchmark the intended workload.
 
 ### NVFP4 routing-map padding
 
-The pinned FlashInfer version (0.7.5) initializes unused rows inside active
+The pinned FlashInfer version (0.7.6) initializes unused rows inside active
 expert tiles of `permuted_idx_to_token_idx` to `-1` in its routing producers.
 This prevents unnecessary activation loads in the first GEMM without a separate
 fill-kernel launch. Routing refreshes live mappings and tile padding on every
@@ -500,6 +512,120 @@ the fused, atomic finalize; it always finalizes. On GB300 at K3 prefill shapes
 (896 experts, top-16, uniform routing) the routed MoE layer is 5-6% faster than
 TRT-LLM-Gen at 16K rows and 11% faster at 24K rows beside a peer weight copy.
 
+## CuTe DSL MXFP4 SiTU (`flashinfer_cutedsl.py`)
+
+With MXFP4 expert weights, `--moe-backend flashinfer_cutedsl` selects the
+in-repo TensorRT-LLM grouped-GEMM port (`thirdparty/cute_dsl/mxfp4_grouped_moe.py`,
+launched from `_cute_dsl/mxfp4_moe.py`), not FlashInfer's NVFP4 kernel. AUTO
+continues to select TRT-LLM-Gen. Both GEMMs use native MXFP8 activations x MXFP4
+weights, E8M0 scales per 32 values and FP32 accumulators; TMA unpacks FP4 into
+byte containers in shared memory for the MXF8F6F4 instruction. The preprocessor
+converts W13 `[gate | up]` rows into interleaved group-32 `[up | gate]` rows
+for the fused FC1 epilogue and puts each expert's block scales in the MMA atom
+layout, independently per expert so the peer-weight store can stream them.
+
+One invocation runs these kernels, all with invocation-owned scratch:
+
+1. `_quantize_and_count_routes` quantizes each token to MXFP8 once and counts
+   its routes in eight sharded counters, which avoid contended atomics.
+2. `sort_routes` scans the shards into padded per-expert offsets, then scatters
+   source-token gather indices and inverse output indices. Padding rows hold -1.
+3. `_expand_fc1` (swapped FC1 only) expands the quantized inputs and their
+   scales to the padded route rows.
+4. FC1 grouped GEMM gathers input rows (CP-async in the original-operand
+   geometries) and fuses SiTU and E8M0 requantization into its epilogue,
+   storing MXFP8 directly: no global FP32 intermediate.
+5. FC2 grouped GEMM with swapped operands writes one BF16 row per route.
+6. `_finalize` sums the weighted routes in FP32 slot order and stores BF16,
+   which keeps TRT-LLM-Gen's rounding boundaries.
+
+A route-density bucket (routes per expert, rounded up to 32) selects a bounded
+set of tile geometries. FC1 uses a swapped 256-by-192 two-CTA MMA through 384
+routes per expert; above that it keeps the original operands with 128-row
+single-CTA tiles, or 256-row two-CTA tiles when the bucket rounds to an even
+number of 128-row tiles. FC2 uses 64-row groups with at most 64 routes in the
+whole batch (an expert cannot need more tiles, even with repeated ids or fully
+skewed routing), 192-row groups through 384 routes per expert, and 256-row
+groups above that. Swapped 192/256-row GEMMs round each tile's live rows up to
+a native MMA width in 16-row steps (minimum 64), carried in a runtime MMA
+instruction descriptor so one load loop and one MMA loop serve every width.
+
+FC2's 256-row geometry stores 64 route rows per epilogue subtile. Its first
+TMEM load reads the overlapping accumulator columns, releasing them to MMA
+before conversion and the first TMA store. The 192-row geometry retains
+32-row subtiles when masking padding to avoid extra tail work. Shared-memory
+sizing reserves the one output buffer FC2 actually uses, preserving A/B
+pipeline depth with the wider subtile. Per-route BF16 rounding is unchanged.
+When a store subtile is at least as wide as the minimum native MMA width,
+the scheduler's native width also identifies its occupied store subtiles;
+the epilogue reuses that metadata instead of probing the route map again.
+Native-width probes treat rows beyond source storage as padding. Finer store
+subtiles retain their padding probes.
+
+Model dimensions, SiTU constants and the tile geometries specialize
+compilation; token, padded-row and expert counts stay runtime arguments, so
+changing counts inside a density bucket reuses the compiled functions.
+Compilation caches retain no tensors.
+
+The plan requires 128-aligned hidden and per-rank intermediate sizes, all
+experts local (expert TP is supported), and precomputed top-k with BF16 route
+weights. An expert ID of `-1` masks the slot. Only live slots enter the grouped
+GEMMs. The kernel always finalizes the weighted sum, returning a zero BF16
+row for a fully masked token.
+
+GPU regressions compare BF16 outputs bit for bit with the TRT-LLM-Gen cubins:
+random and skewed routing, every tile geometry, repeated expert ids, CUDA
+graphs with changing inputs, JIT reuse, offsets above 2^31 and repeated memory
+release/resume.
+
+The routed-layer measurements use identical inputs and checkpoint weights for
+both backends. TRT-LLM-Gen is autotuned at each token count, with PDL disabled
+for both backends. Timing covers input quantization, routing of preselected
+experts, FC1, SiTU/requantization, FC2 and finalization. Router/top-k, shared
+experts and collectives are outside the measured layer.
+
+Results use H=3584, 896 experts, top-16 and uniform random routing, with
+medians of 32 alternating rounds of CUDA-graph replays and bit-identical outputs.
+These qualify the listed shapes only; other token counts and routing
+distributions need separate measurements.
+
+| GPU | Intermediate | Tokens | CuTe DSL (ms) | TRT-LLM-Gen (ms) | Latency reduction |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B300 | 3072 | 8192 | 5.3032 | 5.9963 | 11.56% |
+| B300 | 3072 | 16384 | 10.1984 | 11.2407 | 9.27% |
+| B300 | 3072 | 24576 | 12.9676 | 13.8292 | 6.23% |
+| GB300 | 256 (TP8 shard) | 8192 | 0.6916 | 0.7237 | 4.43% |
+| GB300 | 2048 | 8192 | 3.0259 | 3.3533 | 9.76% |
+| GB300 | 256 (TP8 shard) | 16384 | 1.2331 | 1.3084 | 5.75% |
+| GB300 | 2048 | 16384 | 5.8947 | 6.3542 | 7.23% |
+| GB300 | 256 (TP8 shard) | 24576 | 1.6385 | 1.7339 | 5.50% |
+| GB300 | 2048 | 24576 | 7.1892 | 7.9832 | 9.95% |
+
+## FlashInfer Cake MXFP4 SiTU (`flashinfer_cake.py`)
+
+`flashinfer_cake_mxfp4_situ_routed_moe_apply` runs Kimi-K3 MXFP4 SiTU experts on
+FlashInfer's Cake dense grouped-GEMM kernels (`--moe-backend flashinfer_cake`);
+`auto` keeps the TRT-LLM-Gen kernel. Both take MXFP8 activations on MXFP4
+weights. Cake is the faster of the two on prefill-sized batches (one K3.1 MoE
+layer of 24,576 rows on one GB300 GPU holding all 896 experts: 9.8 ms against
+11.4 ms) and the slower one at a couple of thousand rows, so it is meant for
+prefill ranks.
+
+- SM103 (B300/GB300) only: FlashInfer builds the Cake kernels for `sm_103a`,
+  which SM100 cannot load, so the plan is not selected elsewhere.
+- Routing is precomputed top-k; the kernel always finalizes.
+- One rank holds every expert it routes to (`supports_ep` is false); DWDP prefill
+  ranks qualify, and the preprocessor returns expert-major weights for the
+  peer-weight store.
+- The dense chain serves 1025..7168 rows and 8192 rows upward. Other counts are
+  padded up to the next served count with rows whose output is dropped.
+- Each call takes its scratch from the CUDA caching allocator (1.8 GiB at 24,576
+  rows) and keeps nothing afterwards.
+- The chain rounds every expert's output to BF16 and adds the top-k of them in
+  BF16 in no fixed order, where TRT-LLM-Gen sums in FP32 and rounds once. The
+  result differs from TRT-LLM-Gen by about one BF16 ulp per element and is not
+  bit-reproducible between runs.
+
 ## FP8 per-channel experts
 
 Per-channel FP8 experts store weights in FP8 E4M3 with FP32 scales per output
@@ -630,6 +756,15 @@ hidden width. Some kernels (Triton MXFP4) return no weights; `MoELayer` then
 returns the precomputed route weights it passed in. FP16 inputs, ROCm builds
 without the fused finalizer, and kernels without deferred finalize keep the
 kernel's own finalized output.
+
+Qwen3.5-style shared experts with a sigmoid gate fold the routed finalize into
+the gate add (`moe_finalize_gate_add`, portable Triton) when the selected
+kernel declares `deferred_finalize_is_slot_sum`: its own finalize is the FP32
+top-k slot-order sum, one FMA per route, rounded to BF16 once, so the fold is
+bit-identical to the kernel's finalize followed by the gate add. The TRT-LLM
+NVFP4 kernels and the gfx950 A4W4 kernel declare it; the A4W4 kernel defers
+with token-order rows (zero for experts outside `[0, E)`) and no row map,
+which `moe_finalize_gate_add` takes as `None`.
 
 ## Kimi-K3 router
 
@@ -862,10 +997,12 @@ CUDA graph. Every rank must run the same batches, since each mailbox is shared
 by the group. Other row counts and every non-decode forward keep the TRT-LLM
 MoE.
 
-At 5-8 rows the routing kernel lets the experts launch as it starts, and the
-shared expert runs on a highest-priority side stream that the tail never waits
-for: the tail polls the shared rows from their mailbox. Those tails keep their
-release after the output multicast: a release at entry lets kernels in that can
+The routing kernel lets the experts launch as it starts at 1-2, 5-8, 16, and 64
+rows. At 32 rows the experts also wait for the shared expert's gate/up half, so
+the release stays at the routing kernel's end. At 5-8 rows the shared expert
+runs on a highest-priority side stream that the tail never waits for: the tail
+polls the shared rows from their mailbox. Those tails keep their release after
+the output multicast: a release at entry lets kernels in that can
 hold the SMs the side stream still needs. The forward rejoins that side stream once
 at its end (`KimiK3DecodeMoE.join`), since a CUDA graph capture fails while a
 forked stream is not joined. These only reorder work; the outputs are the same

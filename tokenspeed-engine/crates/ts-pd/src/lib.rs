@@ -33,6 +33,12 @@
 //! rendezvous through is here too ([`bootstrap`]). Cache registrations carry
 //! an independent cache identity as well as a transport address; both P/D
 //! nodes must use this protocol version.
+//!
+//! Completion metadata carries the prefill's first-token logprob and optional
+//! packed full-vocabulary Top-K row beside the token and draft candidates. The
+//! row is owned CPU bytes, retained for the room's lifetime and copied into the
+//! completion frame. Decode moves it into the request's output; the transfer
+//! peer does not normalize scores or publish application-owned blobs.
 
 mod batch;
 pub mod bootstrap;
@@ -43,6 +49,7 @@ mod http;
 pub mod layout;
 mod net;
 mod prefill;
+pub mod readiness;
 mod status;
 mod wire;
 
@@ -60,7 +67,7 @@ pub use batch::BatchRows;
 pub use bootstrap::{BootstrapServer, Registry};
 pub use control::{
     BootstrapInfo, EmbeddingChunk, EmbeddingItem, EmbeddingReceiver, EmbeddingSender, LandedItem,
-    LandedRequest, PdError, PdEvent, RemotePrefill, TransferPeer,
+    LandedItems, PdError, PdEvent, Readiness, Received, RemotePrefill, TransferPeer,
 };
 pub use decode::{DecodeConfig, DecodeOutbox, DecodePeer};
 pub use layout::{
@@ -164,6 +171,8 @@ struct Transport {
     library: Arc<ts_mooncake::Library>,
     local_ip: String,
     protocol: String,
+    engine_rank: i64,
+    metrics: Option<Arc<ts_metrics::KvTransferMetrics>>,
     ib_device: String,
     /// The device ranges registered with the engine.
     regions: Vec<(usize, usize)>,
@@ -208,6 +217,8 @@ impl Transport {
             library,
             local_ip: config.local_ip.clone(),
             protocol: config.protocol.clone(),
+            engine_rank: config.engine_rank,
+            metrics: config.metrics.clone(),
             ib_device: config.ib_device.clone(),
             regions: config.regions.clone(),
             engine: RwLock::new(engine.clone()),
@@ -239,24 +250,11 @@ impl Transport {
             .cache_sender
             .lock()
             .expect("the cache sender lock is poisoned");
-        let mut failed = self
-            .regions
-            .iter()
-            .filter(|&&(addr, _)| engine.unregister(addr).is_err())
-            .count();
+        let mut engines = vec![engine.clone()];
         if !Arc::ptr_eq(&engine, &sender.engine) {
-            failed += self
-                .regions
-                .iter()
-                .filter(|&&(addr, _)| sender.engine.unregister(addr).is_err())
-                .count();
+            engines.push(sender.engine.clone());
         }
-        if failed > 0 {
-            return Err(format!(
-                "Mooncake failed to deregister {failed} cache region(s) before the memory release"
-            ));
-        }
-        Ok(())
+        self.unregister_regions(&engines, "memory_release")
     }
 
     /// Register the re-mapped cache after a wake; with `fresh_session`
@@ -360,21 +358,54 @@ impl Transport {
     /// replaced. On success no peer write through their keys lands any more
     /// where [`Transport::deregistration_fences_writes`].
     fn deregister(&self, engines: &[Arc<Engine>]) -> Result<(), String> {
-        let failed: usize = engines
-            .iter()
-            .map(|engine| {
-                self.regions
-                    .iter()
-                    .filter(|&&(addr, _)| engine.unregister(addr).is_err())
-                    .count()
-            })
-            .sum();
-        if failed > 0 {
-            return Err(format!(
-                "Mooncake failed to deregister {failed} cache region(s) from a replaced engine"
-            ));
+        self.unregister_regions(engines, "revocation")
+    }
+
+    fn unregister_regions(&self, engines: &[Arc<Engine>], stage: &str) -> Result<(), String> {
+        let mut failed = 0;
+        let mut errors = Vec::new();
+        for engine in engines {
+            for &(addr, _) in &self.regions {
+                if let Err(error) = engine.unregister(addr) {
+                    failed += 1;
+                    if errors.len() < 8 {
+                        errors.push(format!("session={} {error}", engine.session_id()));
+                    }
+                }
+            }
         }
-        Ok(())
+        if failed == 0 {
+            return Ok(());
+        }
+        let error = format!("Mooncake failed to deregister {failed} cache region(s) during {stage}; memory must remain allocated");
+        tracing::error!(
+            rank = self.engine_rank,
+            protocol = self.protocol,
+            stage,
+            failed_regions = failed,
+            ?errors,
+            %error,
+            "event=ts_transfer_deregistration_failed"
+        );
+        if let Some(metrics) = &self.metrics {
+            metrics.record_retirement_error(&self.protocol, stage, self.engine_rank);
+        }
+        Err(error)
+    }
+
+    /// Called only by each owner's throttled drain diagnostic. A stall
+    /// is not an attempted deregistration or a safe memory-release fence.
+    fn report_retirement_stall(&self, stage: &str, stalled: impl std::fmt::Debug) {
+        tracing::error!(
+            rank = self.engine_rank,
+            protocol = self.protocol,
+            stage,
+            ?stalled,
+            "event=ts_transfer_retirement_stalled memory remains pinned; no write-retirement fence"
+        );
+        if let Some(metrics) = &self.metrics {
+            metrics.record_retirement_error(&self.protocol, stage, self.engine_rank);
+        }
     }
 
     /// Run one transfer's copies to `session`.

@@ -19,9 +19,9 @@ that defers decode state raises a row whose state it could not complete to
 `expand_block_table_rows` rebuilds the scheduler's block-table rows on the
 device from the span each row uploads: null holes (0) before it, its entries,
 and -1 padding after. A sliding-window row at a long context is mostly holes,
-so the bridge uploads spans instead of whole rows. CUDA runs the Triton kernel,
-whose programs stride over a row's tiles; other devices run the same fill in
-tensor ops. The reference is `torch_expand_block_table_rows` in
+so the bridge uploads spans instead of whole rows. CUDA and Ascend run the
+Triton kernel, whose programs stride over a row's tiles; other devices run
+the same fill in tensor ops. The reference is `torch_expand_block_table_rows` in
 `numerics/torch/metadata.py`.
 
 # Last accepted rows
@@ -42,6 +42,11 @@ length repeated `k` times) and the sparse decode core's causal KV rows (row
 runs the Triton kernel; other devices run the same integer arithmetic as
 tensor ops.
 
+`expand_k_row_requests` writes the same verify's rows for a KV parallelism
+(KVP) indexer in one launch: every row's request and its causal end
+`length + t - (k - 1)`, not clamped, so a row past a short request keeps a
+non-positive end.
+
 # Block-end lengths
 
 `broadcast_block_lengths` serves a block drafter's draft decode, where every
@@ -50,3 +55,12 @@ block-end length to `[low, high]` and writes it to the per-request row and to
 each of the request's entries; a block-causal draft's entry `e` of `n` gets
 `n - 1 - e` fewer tokens. CUDA runs one Triton launch for both; other devices
 run a clamp and a copy or subtraction.
+
+# Decode tables and write locations
+
+`prepare_decode_tables` refreshes page tables and write locations once per batch.
+The Torch implementation gathers each request's pages along its own table row,
+keeping page holes and padded requests zero. Positions and physical-slot
+arithmetic use int64; destinations retain their existing integer dtypes and
+storage addresses. Query width changes the columns gathered for each row and
+does not introduce per-request Python work.

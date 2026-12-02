@@ -733,7 +733,8 @@ class MoELayer(torch.nn.Module):
         """The selected kernel's activation, scale, ID and routing-weight views."""
         if self._input_buffer_factory is None:
             saver = TorchMemorySaverAdapter.create(
-                enable=global_server_args_dict["enable_memory_saver"]
+                enable=global_server_args_dict["enable_memory_saver"],
+                device=global_server_args_dict["device"],
             )
             with saver.named_region("workspace"):
                 self._input_buffer_factory = kernel_moe_prepare_input_buffers(
@@ -764,6 +765,16 @@ class MoELayer(torch.nn.Module):
     @property
     def supports_deferred_finalize(self) -> bool:
         return self.plan["supports_deferred_finalize"]
+
+    @property
+    def deferred_finalize_is_slot_sum(self) -> bool:
+        """Whether a deferred call's routes finalize to the kernel's own result
+        under ``moe_finalize_gate_add``'s arithmetic (FP32 slot-order sum of
+        BF16 route rows times weights, one BF16 rounding)."""
+        return (
+            self.supports_deferred_finalize
+            and self.plan["deferred_finalize_is_slot_sum"]
+        )
 
     @property
     def deferred_output_is_token_order(self) -> bool:

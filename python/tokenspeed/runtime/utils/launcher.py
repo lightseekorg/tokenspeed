@@ -79,6 +79,48 @@ def _supports_allocator_setting(setting: str) -> bool:
     )
 
 
+# Pinned-allocator options that choose how a buffer is page-locked; either
+# spelling of the registration switch counts as an explicit choice.
+_HOST_REGISTRATION_OPTIONS = (
+    "pinned_use_cuda_host_register",
+    "pinned_use_hip_host_register",
+    "pinned_num_register_threads",
+)
+# hipHostMalloc page-locks a large buffer serially; malloc plus parallel
+# hipHostRegister is faster, most of all on cloud VMs behind a virtualizing
+# IOMMU, where serial allocation of a large Host L2 can hold startup for a long
+# time.
+ROCM_HOST_REGISTRATION_DEFAULT = (
+    "pinned_use_hip_host_register:True",
+    "pinned_num_register_threads:64",
+)
+# Kernel NUMA balancing migrates private anonymous pages between NUMA nodes.
+# Registered pinned buffers (malloc plus hipHostRegister) are such pages, and
+# each migration makes the GPU driver suspend all of the process's queues while
+# it revalidates the registered range, stalling the forward pass. hipHostMalloc
+# memory is a shared mapping that NUMA balancing skips, so ROCm keeps it while
+# balancing is on.
+NUMA_BALANCING_SYSCTL = "/proc/sys/kernel/numa_balancing"
+
+
+def numa_balancing_enabled(sysctl_path: str) -> bool:
+    """Return whether kernel NUMA balancing is on.
+
+    Args:
+        sysctl_path: The ``kernel.numa_balancing`` sysctl file. Any nonzero
+            mode (1 balances, 2 tiers memory) migrates pages. A kernel built
+            without NUMA balancing has no such file.
+
+    Returns:
+        True when the sysctl holds a nonzero mode.
+    """
+    try:
+        with open(sysctl_path) as sysctl:
+            return sysctl.read().strip() != "0"
+    except FileNotFoundError:
+        return False
+
+
 def set_pinned_allocator_default() -> None:
     """Default the pinned host allocator for fresh worker processes.
 
@@ -86,8 +128,13 @@ def set_pinned_allocator_default() -> None:
     blocks' events: when the forward thread checks them itself, for its
     per-step staging copies, a CUDA host function in flight (the captured
     grammar fill) can hold its ``cudaEventQuery`` for tens of milliseconds.
-    Each setting applies only where the native allocator parses it.
+    On ROCm, buffers are also page-locked by parallel registration
+    (``ROCM_HOST_REGISTRATION_DEFAULT``) unless any registration option is
+    set or kernel NUMA balancing is on (see ``NUMA_BALANCING_SYSCTL``). Each
+    setting applies only where the native allocator parses it.
     """
+    import torch
+
     # PyTorch reads the first defined variable in this order.
     key = next(
         (
@@ -112,6 +159,14 @@ def set_pinned_allocator_default() -> None:
         ):
             config = f"{config},{default}" if config else default
             added = True
+    if (
+        torch.version.hip
+        and not any(option in config for option in _HOST_REGISTRATION_OPTIONS)
+        and not numa_balancing_enabled(NUMA_BALANCING_SYSCTL)
+        and _supports_allocator_setting(ROCM_HOST_REGISTRATION_DEFAULT[0])
+    ):
+        config = ",".join(filter(None, (config, *ROCM_HOST_REGISTRATION_DEFAULT)))
+        added = True
     if added:
         os.environ[key] = config
 

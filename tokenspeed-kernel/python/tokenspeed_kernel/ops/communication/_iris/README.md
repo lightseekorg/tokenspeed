@@ -62,6 +62,17 @@ reduce-scatter slots, and other workgroups reduce, all-gather and finish the
 attention boundary. The tail uses its own region, with each workgroup's epoch
 as the stage.
 
+Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
+output and mix AttnRes in one launch (`iris_k3attn_bank_twoshot`): the
+partials reduce into the bank's own Lamport mailbox, and per-row finishers
+wait for their row's reduced blocks, score the block snapshots, fold the mix
+and apply the output norm, writing the residual and the MoE input. It serves
+up to 288 rows, as far as the producer-direct heap allows, and stays off from
+192 rows with ten or more valid blocks, where the separate reduce and mix are
+faster. The gathered MoE tail's finishers likewise mix the next layer's
+attention input over its snapshots and store the residual into the snapshot a
+block-write layer owes, so that layer skips its own mix.
+
 `residual_rmsnorm.py` reduces BF16 rows fused with the residual add and
 RMSNorm, for callers that prepare it per group and width (draft layers). Each
 row has an owner that receives the partials, reduces, and pushes the reduced
@@ -69,6 +80,43 @@ row to every rank. It owns its mailboxes and needs no stage counters: an owner
 restores its scatter markers before it publishes the reduced row, and no rank
 starts its next launch before it has every reduced row, so row counts may
 change between launches.
+The generic fused all-reduce + residual + RMSNorm
+(`IrisAllReduceResidualRMSNorm`, behind `allreduce_residual_rmsnorm`) runs
+it wherever it serves the group and width, one launch per window of up to
+`MAX_ROWS` rows: each window is a complete exchange, so windows need nothing
+between them, and the caller's partial is read in place, with no staging copy
+or device barrier. A row's owner sums the partials in FP32 in rank order and
+rounds once to BF16, as the unfused path does, then adds the residual and
+normalizes before pushing the row. Other groups and widths keep the sentinel
+mailbox for decode rows and the staged pull between two device barriers.
+
+`run_moe_combine` (behind `moe_combine_allreduce_residual_rmsnorm`) is the
+same exchange on a MoE layer's deferred route outputs: each chunk workgroup
+computes its rank's partial as it reads it, the slot-sum finalize of a MoE
+kernel declaring `deferred_finalize_is_slot_sum` (token-order BF16 route rows,
+every row defined, times their FP32 weights, summed with FMAs in top-k slot
+order and rounded, then the shared expert's row of the routed launch added),
+so the partial is bitwise the kernel's own combine and no separate finalize
+launch runs. GLM-5's DeepSeek-V3 layers defer their MoE finalize to the next
+input norm (or the final norm) this way where the fused all-reduce runs.
+Because every route row is defined, the folded finalize needs no expert ids to
+mask dropped routes, so a workgroup issues its weight and route-row loads
+together.
+
+Both variants can also write the norm output quantized to FP8 for a
+following block-scale FP8 GEMM (`fp8_out`, `fp8_scales_out` on
+`allreduce_residual_rmsnorm` and `moe_combine_allreduce_residual_rmsnorm`):
+E4M3 codes and an FP32 scale per row and 128-column group. The normalizing
+workgroup quantizes the BF16 row it has just stored: each wave holds whole
+groups, so the group max is a cross-lane reduction, and the arithmetic is
+the standalone token-group quantizer's reciprocal form (`scale = max(amax,
+1e-10) / 448`, `code = e4m3(clamp(y * (1 / scale), -448, 448))`), so codes
+and scales are bitwise that quantizer's on the BF16 output, which is itself
+unchanged. The epilogue uses no shared memory and replaces the quantizer's
+separate launch. Routes without the row-owned kernel (the sentinel mailbox,
+the staged pull, the symmetric-memory Triton fallback) run that quantizer
+after their launches instead.
+
 
 Muse Spark prepares its collectives for TP4/EP4 or TP8/EP8 on gfx950; its own
 ordinary all-reduces use the same `reduce_ordinary` policy. Its pre-expert

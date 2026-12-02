@@ -346,6 +346,7 @@ if platform.is_npu:
             }
         ),
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "index_heads": frozenset({16}),
             "head_dim": frozenset({128}),
             "topk": frozenset({2048}),
@@ -374,6 +375,8 @@ if platform.is_npu:
         block_table_base_offsets: torch.Tensor | None,
         initial_tokens: int,
         local_tokens: int,
+        *,
+        logits_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         del softmax_scale, seq_lens_2d, plan, block_table_base_offsets
         if index_k_cache is None:

@@ -18,9 +18,20 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Pinned Host buffers honoring the user's PyTorch allocator policy."""
+"""Pinned Host buffers with PyTorch or explicit chunked CUDA registration."""
+
+import ctypes
+import logging
+import mmap
+import os
+import stat
+from contextlib import contextmanager, nullcontext
 
 HOST_BUFFER_ALIGNMENT_BYTES = 4096
+logger = logging.getLogger(__name__)
+
+# Keep mappings alive if CUDA refuses to release their registrations.
+_failed_registrations: list[mmap.mmap] = []
 
 
 def host_register_enabled() -> bool:
@@ -34,19 +45,157 @@ def host_register_enabled() -> bool:
     ]
 
 
-def allocate_host_buffer(nbytes: int, *, align: bool):
+def allocate_host_buffer(
+    nbytes: int, *, align: bool, register_chunk_bytes: int, serialize: bool
+):
     """Allocate pinned uint8 storage, optionally returning a 4 KiB-aligned view.
 
-    Allocation, registration and freeing always follow PyTorch's current policy.
-    The aligned view retains its backing allocation.
+    Zero chunk bytes use PyTorch's current policy. Positive chunk bytes use
+    a dedicated page-aligned mapping whose Tensor storage owns registration.
+    Chunked buffers must be used on the allocating worker's CUDA device.
     """
     import torch
 
     if nbytes <= 0:
         raise ValueError("Host buffer size must be positive")
+    if register_chunk_bytes < 0:
+        raise ValueError("Host registration chunk size must be nonnegative")
+    if serialize and not register_chunk_bytes:
+        raise ValueError("Serialized registration requires a positive chunk size")
+    if register_chunk_bytes:
+        if torch.version.cuda is None:
+            raise ValueError("Chunked Host registration requires NVIDIA CUDA")
+        if register_chunk_bytes % mmap.PAGESIZE:
+            raise ValueError("Host registration chunks must be OS-page aligned")
+        backing = _RegisteredHostBuffer(registered_host_bytes(nbytes))
+        backing.register(register_chunk_bytes, serialize=serialize)
+        return torch.frombuffer(backing, dtype=torch.uint8, count=nbytes)
     padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align else 0
     backing = torch.empty(nbytes + padding, dtype=torch.uint8, pin_memory=True)
     if not align:
         return backing
     offset = (-backing.data_ptr()) % HOST_BUFFER_ALIGNMENT_BYTES
     return backing[offset : offset + nbytes]
+
+
+def registered_host_bytes(nbytes: int) -> int:
+    """Actual pinned bytes of a dedicated, page-aligned registered mapping."""
+    return ((nbytes + mmap.PAGESIZE - 1) // mmap.PAGESIZE) * mmap.PAGESIZE
+
+
+@contextmanager
+def _host_register_lock():
+    """Keep one lock inode in a private directory shared by local workers."""
+    import fcntl
+
+    uid = os.getuid()
+    directory = (
+        os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/tokenspeed-host-register-{uid}"
+    )
+    try:
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        pass
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory_fd)
+        if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+            raise PermissionError(
+                f"Host registration lock directory must be owned by UID {uid} with mode 0700: {directory}. "
+                "Check the process umask: it must preserve owner read, write, and search permissions."
+            )
+        fd = os.open(
+            "tokenspeed-host-register.lock",
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=directory_fd,
+        )
+    finally:
+        os.close(directory_fd)
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != uid
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1
+        ):
+            raise PermissionError(
+                "Host registration lock must be a private, singly linked regular file owned by the current user. "
+                "Check the process umask: it must preserve owner read and write permissions."
+            )
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        # Closing releases flock; do not unlink and allow a second lock inode.
+        os.close(fd)
+
+
+class _RegisteredHostBuffer(mmap.mmap):
+    """A mapping retained by Tensor storage, including every derived view.
+
+    Each worker uses this buffer on its current CUDA device. Synchronizing that
+    device before unregistering protects outstanding DMA and mapped-host kernels;
+    PyTorch's caching host allocator cannot track these external registrations.
+    """
+
+    def __new__(cls, nbytes: int):
+        return super().__new__(
+            cls, -1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+        )
+
+    def __init__(self, nbytes: int):
+        import torch
+
+        self._registered: list[int] = []
+        self._torch = torch
+        self._runtime = torch.cuda.cudart()
+        self._device = torch.cuda.current_device()
+
+    def register(self, chunk_bytes: int, *, serialize: bool) -> None:
+        pointer = ctypes.addressof(ctypes.c_char.from_buffer(self))
+        # This is host-memory lifetime management, not a kernel dispatch. The
+        # CUDA-only option deliberately bypasses the caching host allocator.
+        with _host_register_lock() if serialize else nullcontext():
+            try:
+                for offset in range(0, len(self), chunk_bytes):
+                    size = min(chunk_bytes, len(self) - offset)
+                    result = self._runtime.cudaHostRegister(pointer + offset, size, 0)
+                    if int(result):
+                        raise RuntimeError(
+                            f"cudaHostRegister failed: offset={offset}, bytes={size}, "
+                            f"total={len(self)}, status={result}"
+                        )
+                    self._registered.append(pointer + offset)
+            except BaseException:
+                self._unregister()
+                raise
+        logger.info(
+            f"Registered Host buffer: bytes={len(self)}, "
+            f"chunk_bytes={chunk_bytes}, chunks={len(self._registered)}, "
+            f"serialize={serialize}"
+        )
+
+    def _unregister(self) -> None:
+        if not self._registered:
+            return
+        with self._torch.cuda.device(self._device):
+            self._torch.cuda.synchronize(self._device)
+            while self._registered:
+                pointer = self._registered[-1]
+                result = self._runtime.cudaHostUnregister(pointer)
+                if int(result):
+                    raise RuntimeError(f"cudaHostUnregister failed: status={result}")
+                self._registered.pop()
+
+    def close(self) -> None:
+        self._unregister()
+        super().close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except BaseException:
+            # Never unmap memory that CUDA may still access after an error.
+            _failed_registrations.append(self)
+            logger.exception("Could not release registered Host mapping")

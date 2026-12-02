@@ -15,11 +15,10 @@ Current trigger values:
 Supported task types:
 
 - `ut`
-- `server_smoke`
 - `eval`
 - `perf`
 
-Task types that start a server (`server_smoke`, `eval`, `perf`) run with
+Task types that start a server (`eval`, `perf`) run with
 `TOKENSPEED_JIT_COMPILE_CHECK=error` unless the task's `env` sets it: a
 compile-time kernel parameter that keeps taking new values after startup
 (a per-batch `tl.constexpr` or static CuTe DSL dimension), a call site that
@@ -54,17 +53,27 @@ concurrently with unit tests. Matrix entries within
 each stage run in parallel. The workflow treats a stage with no matching tasks
 as satisfied.
 
-On NVIDIA runners, `ut-tokenspeed-kernel-part-i` runs tests outside
-`tokenspeed-kernel/test/ops/` and `tokenspeed-kernel/test/nvidia/thirdparty/`,
-keeping the numerics suite in a separate process. `ut-tokenspeed-kernel-part-ii`
-runs those two directories, keeping the TRT-LLM communication and CUDA suites in
-separate processes. `ut-tokenspeed-kernel-post-submit` runs the slow files that
-`ut-tokenspeed-kernel-part-i` ignores (the non-FP8 GEMM autotune capacity test)
-on pushes to `main` only. Together the three tasks cover the kernel suite once.
-On AMD runners, `ut-tokenspeed-kernel-part-amd-gfx950` runs
-`tokenspeed-kernel/test/amd/gfx950/` and `ut-tokenspeed-kernel-part-amd-ops`
-runs `tokenspeed-kernel/test/ops/`; `ut-tokenspeed-kernel` runs the rest, with
-the numerics, TRT-LLM communication, and CUDA suites in separate processes.
+NVIDIA kernel unit tests are split by path to keep individual jobs around
+30 minutes including setup; compilation caches and hardware affect actual time:
+
+| Task suffix | Coverage |
+| --- | --- |
+| `part-i` | Core tests, NVIDIA third-party tests, and portable DSV4.1 attention |
+| `part-ii` | Remaining portable `test/ops/` tests |
+| `part-iii` | NVIDIA `ops/attention/` and `ops/moe/` |
+| `part-iv` | NVIDIA `ops/test_qsa*.py` and `ops/test_gdn*.py` |
+| `part-v` | Remaining NVIDIA `ops/` tests |
+
+Numerics, TRT-LLM communication, and CUDA suites keep separate processes.
+`ut-tokenspeed-kernel-post-submit` retains the non-FP8 GEMM autotune capacity
+test on pushes to `main` only. The five partitions plus post-submit cover the
+kernel suite once. New files enter the corresponding remainder partition.
+
+On AMD runners, `ut-tokenspeed-kernel-part-amd-monokernel` runs
+`test/amd/gfx950/ops/monokernel/`; `ut-tokenspeed-kernel-part-amd-gfx950` runs
+the rest of `test/amd/gfx950/`. `ut-tokenspeed-kernel-part-amd-ops` runs
+`test/ops/`, and `ut-tokenspeed-kernel` runs the rest, preserving its separate
+numerics, TRT-LLM communication, and CUDA processes.
 
 All runners split the `runtime-1gpu` suite across `ut-runtime-1gpu-part-i` and
 `ut-runtime-1gpu-part-ii`, which balance test files by their registered
@@ -99,11 +108,21 @@ one request, so the decode monokernel serves every step. The batched GSM8K
 eval runs more than four token rows per step, so it keeps the regular path.
 One server start gates two things. The benchmark exits with status 1 when
 accuracy is below 0.88. `perf_reference` gates the per-request decode rate,
-which leaves out time to first token. The reference is the median of three
-runs on that runner, rounded down. The task stays optional until later runs
-confirm it. The benchmark
+which leaves out time to first token. The reference comes from main runs on
+that runner and sits just below the latest of them, with a threshold of 0.95.
+A failure blocks the pull request. The benchmark
 writes per-request records under
 `.ci-artifacts/published/gsm8k-single-request`.
+
+EAGLE-4 serving has no model task. The runtime test
+`test/runtime/models/test_eagle4_serving_dummy.py` (suite `runtime-1gpu`)
+serves the Qwen3.8-27B and Qwen3.8-27B-EAGLE4 configs, shrunk and with dummy
+weights, so it downloads nothing. It covers a static chain (top-k 1, 7 steps,
+8 draft tokens, a forced acceptance length of 4 so rounds commit several draft
+tokens), a static tree (top-k 4, 5 steps, 16 draft tokens) and
+EAGLE-Harness (`--speculative-exec-mode 0`, top-k 4, 12 steps, 16 draft tokens,
+on synthetic cost data), and fails when an engine does not start or a request
+does not finish through speculative verify rounds.
 
 The long-context performance report accepts both current EvalScope metrics
 (`Avg TPOT (ms)`, `Avg Decoded Tok/Iter`) and their older names. Missing or
@@ -245,6 +264,16 @@ test files:
 
 Any other change runs every test.
 
+The scan makes the same plan before any runner starts
+(`test/ci_system/runtime_suite.py`, which `run_ci_suite.py` uses too): for
+each runner of a task, it narrows the suite as above, drops the files disabled
+on that runner, and takes the partition. It drops the entries that would run no
+test file, so a pull request that changes only kernel tests starts no runtime
+suite, and one that reaches a single runtime test file starts only the
+partition that holds it. The scan reads only tasks whose every command is a
+plain `python3 test/runtime/run_ci_suite.py ...`; any other command, such as
+`pytest test/cli` in `ut-runtime-1gpu-part-i`, keeps the task.
+
 A reviewer can widen a pull request's tests. The `ci-full-tests` label turns
 off every changed-path narrowing (vendor path filtering, `ignore_changes`,
 and `changed_paths`), and each `CI-Extra-Changes: <path>` line in the description
@@ -258,6 +287,33 @@ The NVIDIA PR workflow routes `b200-<Ngpu>` task labels to
 variable in GitHub Actions (`Settings` -> `Secrets and variables` -> `Actions`
 -> `Variables`) to a non-empty runner family, such as `b200`, to override the
 default without editing task YAML.
+Slurm submissions clear this ARC-only mapping and use the declared task labels,
+including when the NVIDIA workflow routes single-GPU tests to GB200.
+
+To move only B200 1-GPU unit tests to GB200, set the Actions repository
+variable `TOKENSPEED_CI_1GPU_UT_BACKEND` to `gb200`. Set it to `b200`, or
+remove it, to restore B200. New workflow runs read this setting; changing it
+does not move jobs already queued or running. The NVIDIA B200 Tests manual
+workflow also accepts a `ut_1gpu_backend` override for that run.
+
+Two-GPU unit tests have an independent `TOKENSPEED_CI_2GPU_UT_BACKEND` variable
+with the same `b200` default and `gb200` option. The manual workflow accepts
+`ut_2gpu_backend` for that run. Changing either setting leaves the other unchanged.
+
+The GB200 route packs up to four single-GPU tests or two two-GPU tests into
+one four-GPU Slurm allocation, keeping the two sizes in separate packs. Each
+test runs concurrently in its own container and exclusive step, with separate
+scratch space, logs, results, and a task timeout. CPU and memory shares follow
+the GPU count: one quarter for a single-GPU task, one half for a two-GPU task.
+Each container sees its assigned GPUs starting at logical `cuda:0`; concurrent
+steps use disjoint physical GPUs. A final incomplete pack runs without waiting
+for more work. A required failure fails the pack after the other tasks
+finish. Missing results fail the task. The workflow retains changed-path
+selection and waits for both unit-test routes before model tests.
+
+Tests using four or more GPUs, model tests, and other vendors retain their existing routes.
+Fork pull requests retain the B200 route. The GB200 route uses the existing
+Slurm dispatcher, independently of exclusions for legacy GB200 GitHub runners.
 
 Only `b200v2-*` jobs enable a persistent, node-local package cache. They reuse
 pip downloads from `/raid/cache/pip` and explicitly downloaded release wheels
@@ -513,6 +569,23 @@ Harness, suite, correctness, timing, and local reproduction details are in the
 [kernel benchmark documentation](../../tokenspeed-kernel/benchmarks/README.md).
 
 ## Slurm with Pyxis/Enroot
+
+`NVIDIA Kernel Library Tests` runs parts i and ii in parallel by default,
+each with its own four-GPU allocation. Part i runs the DeepGEMM and MLA checks;
+part ii runs the remaining kernel and distributed runtime tests. Both parts
+use the same resolved commit and share the existing installation recipe, but
+each allocation performs its own setup. Scheduled and manual runs remain
+serialized. Same-repository PRs whose titles contain `sm107` (case-insensitive)
+also run both parts, including draft PRs. Opening, updating, reopening, editing,
+or marking a PR ready for review rechecks the title. PR runs test the event's
+merge commit, with independent concurrency per PR; newer runs supersede that
+PR's previous run, and closing the PR cancels it. Fork PRs remain manual-only
+after review, matching the other Slurm workflows.
+Turn off `split_tests` in the Actions UI to run the original combined suite in
+one allocation, or pass `-f split_tests=false` to `gh workflow run`. Scheduled
+runs and matching PRs use the split mode. Each part uploads its own report artifact.
+Direct dispatch of `ut-tokenspeed-kernel-nvidia-arm.yaml` keeps the combined
+suite unless `TOKENSPEED_KERNEL_TEST_PART` is explicitly set to `i` or `ii`.
 
 `slurm_submit.py` submits an existing task YAML without copying its server,
 evaluation, performance, or threshold configuration into a second format. It
@@ -786,12 +859,16 @@ This is a manual launcher, not a GitHub Actions runner. Override its defaults
 with `TS_CI_ARTIFACT_ROOT`, `TS_CI_CACHE_DIR`, or
 `TS_CI_CONTAINER_IMAGE`.
 
+Slurm containers set `FLASHINFER_WORKSPACE_BASE` so FlashInfer's C++ and
+CuTe-DSL JIT artifacts use the shared cache. FlashInfer appends
+`.cache/flashinfer` to this base; `XDG_CACHE_HOME` alone does not redirect it.
+
 The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.5 by image digest.
-When upgrading, keep the FlashInfer Python requirement, release cubin checksum,
-and runner JIT-cache version aligned. FlashInfer 0.7.5 also requires
-cuDNN frontend 1.32.0 or newer and splits its JIT cache into provider packages.
-GB200/B200 setup resolves those providers from the matching FlashInfer CUDA
-index and checks their installed versions again after dependency installation.
+CUDA job setup installs FlashInfer 0.7.6 and cuDNN Frontend 1.33.0 from
+the checkout's CUDA requirements. Keep the FlashInfer Python pin, release
+cubin checksum, and JIT-cache version aligned. Blackwell job setup resolves
+the JIT-cache providers from the matching FlashInfer CUDA index and verifies
+their installed versions after dependency installation.
 
 `--pr` accepts a pull request number or GitHub URL. It fetches the PR head and
 merges it into the launcher's committed `HEAD` in an isolated temporary
@@ -809,7 +886,7 @@ fetches nor merges, and is for callers that already checked out the pull
 request's merge commit.
 
 Repeat `--runner` to select multiple exact labels. Repeat `--type` to select
-from `ut`, `server_smoke`, `eval`, and `perf`. Without `--type`, the
+from `ut`, `eval`, and `perf`. Without `--type`, the
 backward-compatible default is `eval` plus `perf`. Repeat `--match` to select
 tasks whose name, YAML path, server command, or selected task command contains
 any supplied substring (case-insensitive). `--list` prints the final matrix
