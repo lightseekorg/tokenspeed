@@ -389,9 +389,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     # loads: a uniform mask becomes a branch with a memory wait per load. Only
     # masked stores consume those rows.
     last_row = gl.minimum(
-        token_base
-        + gl.minimum(gl.maximum(token_count, 1), TOKENS_PER_SEQUENCE)
-        - 1,
+        token_base + gl.minimum(gl.maximum(token_count, 1), TOKENS_PER_SEQUENCE) - 1,
         total_rows - 1,
     )
     read_page_offset = gl.where(valid_read, read_idx, 0).to(gl.int64)
@@ -520,8 +518,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
         )
         staged_k = cdna5.buffer_load(
             retained_key + slot * kg_slot_stride + record_head * kg_head_stride,
-            staged_positions * kg_pos_stride
-            + row_channels[None, :] * k_channel_stride,
+            staged_positions * kg_pos_stride + row_channels[None, :] * k_channel_stride,
             mask=staged_live,
             other=0.0,
         )
@@ -670,7 +667,10 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     ]
     step_live = step_columns < token_count
     correction_base = (
-        correction + slot * u_slot_stride + record_head * u_head_stride + start * u_pos_stride
+        correction
+        + slot * u_slot_stride
+        + record_head * u_head_stride
+        + start * u_pos_stride
     )
 
     # Assign each panel to one value split. With one split, the same program
