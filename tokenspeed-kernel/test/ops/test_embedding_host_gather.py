@@ -247,6 +247,10 @@ def test_cuda_mxfp8_row_gather_warmup_covers_sorted_threshold_and_strides():
     strided_small = torch.randint(
         0, 53, (5, 3, 6), generator=generator, dtype=torch.int64
     ).to(device="cuda:0")[:, 1]
+    # Shift by one int64 element (8 bytes) so ids_ptr/dst_ptr/head_ptr are not
+    # 16-byte aligned on the unsorted path.
+    odd_small = strided_small[:, 1:]
+    assert odd_small.data_ptr() % 16 == 8
     large_cols = 8
     large_tokens = triton_host_gather._SORT_MIN_ROWS // large_cols + 2
     large_ids = torch.randint(
@@ -260,12 +264,18 @@ def test_cuda_mxfp8_row_gather_warmup_covers_sorted_threshold_and_strides():
         small_codes, small_scales = host_gather.mxfp8_row_gather(
             small_table, strided_small, None, None
         )
+        odd_codes, odd_scales = host_gather.mxfp8_row_gather(
+            small_table, odd_small, None, None
+        )
         large_codes, large_scales = host_gather.mxfp8_row_gather(
             small_table, large_ids, None, None
         )
     exp_small_c, exp_small_s = _quantized_rows(small_table, strided_small)
     assert torch.equal(small_codes.view(torch.uint8).cpu(), exp_small_c)
     assert torch.equal(small_scales.cpu(), exp_small_s)
+    exp_odd_c, exp_odd_s = _quantized_rows(small_table, odd_small)
+    assert torch.equal(odd_codes.view(torch.uint8).cpu(), exp_odd_c)
+    assert torch.equal(odd_scales.cpu(), exp_odd_s)
     exp_large_c, exp_large_s = _quantized_rows(small_table, large_ids)
     assert torch.equal(large_codes.view(torch.uint8).cpu(), exp_large_c)
     assert torch.equal(large_scales.cpu(), exp_large_s)

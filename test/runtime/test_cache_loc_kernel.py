@@ -181,7 +181,7 @@ def test_max_pages_is_not_constexpr(kernel) -> None:
 
 @requires_cuda
 def test_fused_decode_input_prep_reuses_compilation_across_step_widths() -> None:
-    """Changing uniform_input_length across verify budgets must not recompile."""
+    """Varying uniform_input_length across step widths must not recompile."""
     kernel_test_dir = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "..",

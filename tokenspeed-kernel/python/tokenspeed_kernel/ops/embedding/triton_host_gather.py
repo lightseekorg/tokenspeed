@@ -81,7 +81,13 @@ _ROWS_PER_PROGRAM = 4
         "index_stride_column",
         "table_stride",
     ],
-    do_not_specialize_on_alignment=["ids_ptr", "codes_ptr", "scales_ptr"],
+    do_not_specialize_on_alignment=[
+        "ids_ptr",
+        "dst_ptr",
+        "head_ptr",
+        "codes_ptr",
+        "scales_ptr",
+    ],
 )
 def _host_mxfp8_row_gather_kernel(
     table_ptr,

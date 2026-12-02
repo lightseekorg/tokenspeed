@@ -2828,7 +2828,7 @@ def test_prepare_index_topk_follows_the_selected_scorer(monkeypatch):
 
 
 def test_dspark_rows_reuses_compilation_across_strides_and_pools(device):
-    """Changing tensor strides and window pool sizes must not recompile dspark_rows."""
+    """Varying tensor strides and window pool sizes must not recompile."""
     torch.manual_seed(41)
     weight = (torch.rand(512, device=device) + 0.5).to(torch.bfloat16)
     table = _rope_table(device)
@@ -2898,7 +2898,11 @@ def test_dspark_rows_reuses_compilation_across_strides_and_pools(device):
 
 
 def test_normalize_candidate_blocks_warmup_covers_all_block_buckets(device):
-    """Startup warmup of _normalize_candidate_blocks covers all 1..2048 power-of-2 buckets."""
+    """Startup warmup covers all 1..2048 candidate block buckets.
+
+    Verifies that warming up ``_normalize_candidate_blocks`` once covers every
+    power-of-2 block bucket up to 2048 without serving-time recompilation.
+    """
     from tokenspeed_kernel._triton import triton
     from tokenspeed_kernel.ops.attention.dsv41._deep_gemm import indexer
     from tokenspeed_kernel.ops.tuning import kernel_warmup
