@@ -343,6 +343,59 @@ class K3AttnComm:
                 reduced = all_reduce(partial, self.mapping.attn.tp_group)
         return (reduced, None) if prefix is None else (prefix, reduced)
 
+    def reduce_and_mix(
+        self,
+        partial: torch.Tensor,
+        prefix: torch.Tensor | None,
+        block_residual: torch.Tensor,
+        num_valid_blocks: int,
+        weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        *,
+        eps: float,
+        out_norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Reduce ``partial`` and finish its AttnRes mix in one collective.
+
+        Args:
+            partial: This rank's contiguous BF16 attention partial.
+            prefix: Residual prefix to add the reduced partial to, or None to
+                use the reduction itself as the residual.
+            block_residual: Block-major ``[blocks, rows, hidden]`` snapshots.
+            num_valid_blocks: Number of leading snapshots to mix.
+            weights: Score, score-normalization, and output-normalization
+                weights, in that order.
+            eps: Epsilon of the score RMS normalization.
+            out_norm_eps: Epsilon of the output RMS normalization.
+
+        Returns:
+            ``(residual, hidden)``, or None where the separate reduce and mix
+            are faster.
+        """
+        if (
+            self.iris_state is None
+            or self.iris_state.attnres is None
+            or global_server_args_dict.get("force_deterministic_rsag", False)
+            or global_server_args_dict.get("batch_invariant_collectives", False)
+        ):
+            return None
+        state = self.iris_state.attnres
+        if not state.bank_preferred(
+            partial.shape[0], num_valid_blocks
+        ) or not state.bank_supported(
+            partial, prefix, block_residual, num_valid_blocks, weights
+        ):
+            return None
+        hidden, residual = state.bank(
+            partial,
+            prefix,
+            block_residual,
+            num_valid_blocks,
+            weights,
+            score_eps=eps,
+            output_eps=out_norm_eps,
+        )
+        return residual, hidden
+
     def mix_for_moe(
         self,
         partial: torch.Tensor,

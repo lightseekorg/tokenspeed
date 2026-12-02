@@ -1041,6 +1041,16 @@ class _AttentionPremix:
 
 
 @dataclass
+class _AttentionBankPremix:
+    """A layer's AttnRes attention-input mix over its block snapshots, for the
+    previous layer's gathered MoE tail to apply. ``out`` receives the mixed
+    input if the tail did; the tail then also stored the snapshot it owes."""
+
+    mix: _AttnResMixSpec
+    out: torch.Tensor | None = None
+
+
+@dataclass
 class _GatedProjectionReduce:
     """A layer's attention reduce, ``K3AttnComm.attn_reduce``'s operands, for
     its KDA attention to run with the gated o-projection in one launch.
@@ -2225,12 +2235,12 @@ class KimiLinearMoEGate(nn.Module):
         )
 
 
-# Decode-shape ceiling for the split AttnRes fast paths (partial/combine and
-# the scratch that links them). Decode steps carry at most --max-num-seqs
-# tokens (1 token per sequence, no speculative decoding), so any batch above
-# this is a prefill chunk and takes the unsplit path; the scratch buffers are
-# allocated to exactly this many rows. Raise together with --max-num-seqs.
-ATTNRES_FAST_PATH_MAX_TOKENS = 32
+# Largest decode batch routed through split AttnRes. On AMD, larger batches
+# would need a separate partials launch, so they use the fused or ordinary
+# path instead. NVIDIA's split path remains beneficial through 32 rows.
+ATTNRES_SPLIT_MAX_TOKENS = 16 if current_platform().is_amd else 32
+
+
 # On AMD, the cross-stream waits cost more than the attention/AttnRes overlap
 # they buy at every decode size, so AMD never forks. Preserve NVIDIA's policy.
 ATTNRES_STREAM_FORK_THRESHOLD = float("inf") if current_platform().is_amd else 0
@@ -2249,7 +2259,7 @@ _ATTNRES_SCRATCH: list | None = None
 
 
 def _attnres_scratch(
-    like: torch.Tensor, slot: int = 0, cap: int = ATTNRES_FAST_PATH_MAX_TOKENS
+    like: torch.Tensor, slot: int = 0, cap: int = ATTNRES_SPLIT_MAX_TOKENS
 ):
     """Shared (m, s, acc) scratch for the split attn_res mixing (bs <= cap).
 
@@ -3285,7 +3295,7 @@ class KimiLinearMoE(nn.Module):
         prefix_is_sharded: bool,
         next_mix: _AttnResMixSpec | None,
         attention_gather,
-        attention_mix: _AttentionPremix | None = None,
+        attention_mix: _AttentionPremix | _AttentionBankPremix | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Run native EP, or join TP partials before norm and replicated up-projection.
 
@@ -3517,27 +3527,47 @@ class KimiLinearMoE(nn.Module):
             norm_weight = norm.weight if norm is not None else None
             eps = norm.variance_epsilon if norm is not None else None
             mix = None
-            if attention_mix is not None:
+            if isinstance(attention_mix, _AttentionBankPremix):
+                from tokenspeed_kernel.ops.communication._iris.kimi_k3 import (
+                    K3AttentionBank,
+                )
+
+                spec = attention_mix.mix
+                mix = {
+                    "attention_bank": K3AttentionBank(
+                        spec.block_residual,
+                        spec.res_weight,
+                        spec.rms_weight,
+                        spec.out_norm_weight,
+                        spec.eps,
+                        spec.out_norm_eps,
+                        spec.num_valid_blocks,
+                        spec.block_write_idx,
+                    )
+                }
+            elif attention_mix is not None:
                 from tokenspeed_kernel.ops.communication._iris.kimi_k3 import (
                     K3AttentionMix,
                 )
 
-                mix = K3AttentionMix(
-                    attention_mix.weight,
-                    attention_mix.norm_weight,
-                    attention_mix.eps,
-                    *attention_mix.scratch,
-                )
-                if not self.iris_state.can_moe_gather_tail(
-                    *tail_args, norm_weight, mix
-                ):
-                    mix = None
+                mix = {
+                    "attention_mix": K3AttentionMix(
+                        attention_mix.weight,
+                        attention_mix.norm_weight,
+                        attention_mix.eps,
+                        *attention_mix.scratch,
+                    )
+                }
+            if mix is not None and not self.iris_state.can_moe_gather_tail(
+                *tail_args, norm_weight, **mix
+            ):
+                mix = None
             if mix is None:
                 return self.iris_state.moe_gather_tail(
                     *tail_args, norm_weight=norm_weight, eps=eps
                 )
             output, attention_mix.out = self.iris_state.moe_gather_tail(
-                *tail_args, norm_weight=norm_weight, eps=eps, attention_mix=mix
+                *tail_args, norm_weight=norm_weight, eps=eps, **mix
             )
             return output
         if self.routed_expert_norm is not None:
@@ -3934,7 +3964,7 @@ class KimiLinearMoE(nn.Module):
         prefix_is_sharded: bool,
         next_mix: _AttnResMixSpec | None = None,
         attention_gather=None,
-        attention_mix: _AttentionPremix | None = None,
+        attention_mix: _AttentionPremix | _AttentionBankPremix | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Routed + shared experts, accumulated onto ``prefix_sum``.
 
@@ -4224,6 +4254,12 @@ class KimiLinearDecoderLayer(nn.Module):
             and layer_id % config.moe_layer_freq == 0
         )
         situ_beta, situ_linear_beta = _situ_betas(config)
+        # A dense MLP on the attention group reduces through the attention reducer.
+        self._dense_reduce_on_attn = (
+            not self.is_moe_layer
+            and mapping.dense.tp_size > 1
+            and mapping.dense.tp_group == mapping.attn.tp_group
+        )
         if self.is_moe_layer:
             # Named for the checkpoint index; not aliased as self.mlp (double
             # registration would duplicate every MoE param in state_dict).
@@ -4255,7 +4291,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 quant_config=_dense_mlp_quant_config(quant_config),
                 prefix=add_prefix("mlp", prefix),
                 is_shared_expert=False,
-                reduce_results=True,
+                reduce_results=not self._dense_reduce_on_attn,
                 activation_situ_beta=situ_beta,
                 activation_situ_linear_beta=situ_linear_beta,
             )
@@ -4299,6 +4335,9 @@ class KimiLinearDecoderLayer(nn.Module):
         # Our attention input, mixed by the previous layer's MoE tail; the
         # next forward consumes it.
         self._premixed_input = None
+        # The attention input our previous layer's MoE tail mixed over the
+        # whole block history (``_AttentionBankPremix``), or None.
+        self._banked_input = None
         # The fused MoE layer tail that runs this layer's decode steps after
         # attention; bound by prepare_communication_runtime.
         self.moe_tail: _MoeTailBinding | None = None
@@ -4325,6 +4364,13 @@ class KimiLinearDecoderLayer(nn.Module):
             post_attn_layernorm=self.post_attention_layernorm,
             query_sharded=False,
         )
+
+    def dense_mlp(self, h: torch.Tensor) -> torch.Tensor:
+        """The dense MLP's output, reduced over its group."""
+        out = self.mlp(h)
+        if self._dense_reduce_on_attn and out.shape[0]:
+            out, _ = self.k3_comm.reduce_for_attnres(out, None, producer_direct=False)
+        return out
 
     def _reduce_attn_accumulate(
         self,
@@ -4365,7 +4411,7 @@ class KimiLinearDecoderLayer(nn.Module):
         n_tok = hidden_states.shape[0]
         return (
             self._attn_split
-            and 0 < n_tok <= ATTNRES_FAST_PATH_MAX_TOKENS
+            and 0 < n_tok <= ATTNRES_SPLIT_MAX_TOKENS
             and hidden_states.is_cuda
             and self.prev_valid_blocks > 0
         )
@@ -4445,7 +4491,7 @@ class KimiLinearDecoderLayer(nn.Module):
             and hidden_states.is_cuda
             and self.prev_valid_blocks > 0
             and self._mlp_wp is not None
-            and 0 < num_tokens <= ATTNRES_FAST_PATH_MAX_TOKENS
+            and 0 < num_tokens <= ATTNRES_SPLIT_MAX_TOKENS
         ):
             combine = (
                 _sliced_scratch(hidden_states, self._mlp_slot, num_tokens),
@@ -4524,11 +4570,14 @@ class KimiLinearDecoderLayer(nn.Module):
         ctx: "ForwardContext",
         block_residual: torch.Tensor,
         stream: _ShardedResidualStream | None,
+        banked: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run one AttnRes launch on each side of the attention collective.
 
         With a sharded ``stream``, the previous MoE tail already mixed this
         layer's input and ``hidden_states`` holds this rank's residual rows.
+        ``banked`` is this layer's input as the previous MoE tail mixed it,
+        snapshot included.
         """
         prefix_sum = hidden_states
         residual_is_sharded = stream is not None and stream.sharded
@@ -4545,6 +4594,8 @@ class KimiLinearDecoderLayer(nn.Module):
                 ] = stream.projection
             stream.activation = None
             stream.projection = None
+        elif banked is not None:
+            h = banked
         else:
             h = _apply_attn_res(
                 prefix_sum,
@@ -4622,20 +4673,37 @@ class KimiLinearDecoderLayer(nn.Module):
         else:
             if residual_is_sharded:
                 prefix_sum = stream.unshard(prefix_sum, block_residual)
-            prefix_sum, delta = self.k3_comm.reduce_for_attnres(
+            valid_blocks = self.prev_valid_blocks + int(self.is_block_write_layer)
+            reduced = self.k3_comm.reduce_and_mix(
                 attn_partial,
                 None if self.is_block_write_layer else prefix_sum,
-                producer_direct=projection_out is not None,
-            )
-            h = _apply_attn_res(
-                prefix_sum,
                 block_residual,
-                self.mlp_res_proj,
-                self.mlp_res_norm,
-                self.prev_valid_blocks + int(self.is_block_write_layer),
-                out_norm=self.post_attention_layernorm,
-                delta=delta,
+                valid_blocks,
+                (
+                    self.mlp_res_proj.weight.reshape(-1),
+                    self.mlp_res_norm.weight,
+                    self.post_attention_layernorm.weight,
+                ),
+                eps=self.mlp_res_norm.variance_epsilon,
+                out_norm_eps=self.post_attention_layernorm.variance_epsilon,
             )
+            if reduced is not None:
+                prefix_sum, h = reduced
+            else:
+                prefix_sum, delta = self.k3_comm.reduce_for_attnres(
+                    attn_partial,
+                    None if self.is_block_write_layer else prefix_sum,
+                    producer_direct=projection_out is not None,
+                )
+                h = _apply_attn_res(
+                    prefix_sum,
+                    block_residual,
+                    self.mlp_res_proj,
+                    self.mlp_res_norm,
+                    valid_blocks,
+                    out_norm=self.post_attention_layernorm,
+                    delta=delta,
+                )
 
         # Before the MoE: the next layer's PDL combine prefetches this scratch early.
         if not prefix_is_sharded and next_partial_args is None:
@@ -4643,6 +4711,11 @@ class KimiLinearDecoderLayer(nn.Module):
         if self.is_moe_layer:
             num_global_tokens, max_num_tokens_per_gpu = (
                 self.comm_manager.get_num_tokens(ctx)
+            )
+            bank = (
+                self._next_attention_bank(prefix_sum, block_residual, ctx)
+                if stream is None and not prefix_is_sharded
+                else None
             )
             result = self.block_sparse_moe(
                 h,
@@ -4654,15 +4727,39 @@ class KimiLinearDecoderLayer(nn.Module):
                 prefix_is_sharded=prefix_is_sharded,
                 next_mix=stream.next_mix if stream is not None else None,
                 attention_gather=attention_gather,
+                **({} if bank is None else {"attention_mix": bank}),
             )
+            if bank is not None:
+                self._next_attn_mix[0]._banked_input = bank.out
             prefix_sum = (
                 result if stream is None else stream.finish(result, block_residual)
             )
         else:
-            prefix_sum = prefix_sum + self.mlp(h)
+            prefix_sum = prefix_sum + self.dense_mlp(h)
             if stream is not None:
                 stream.finish(prefix_sum, block_residual)
         return prefix_sum, block_residual
+
+    def _next_attention_bank(
+        self,
+        hidden_states: torch.Tensor,
+        block_residual: torch.Tensor,
+        ctx: "ForwardContext",
+    ) -> _AttentionBankPremix | None:
+        """The next layer's attention-input mix for our gathered MoE tail to
+        apply, or None where the next layer would not run
+        ``_forward_fused_attnres_graph`` on it."""
+        if self._next_attn_mix is None:
+            return None
+        nxt = self._next_attn_mix[0]
+        rows = hidden_states.shape[0]
+        if (
+            rows <= ATTNRES_SPLIT_MAX_TOKENS
+            or (nxt.moe_tail is not None and nxt.moe_tail.serves(rows, ctx))
+            or not nxt._fused_attnres_graph_available(hidden_states, block_residual)
+        ):
+            return None
+        return _AttentionBankPremix(nxt.pre_attention_mix(block_residual, rows))
 
     def _next_fallback_attnres_partial_args(
         self,
@@ -4677,7 +4774,7 @@ class KimiLinearDecoderLayer(nn.Module):
         if (
             self._next_attn_mix is None
             or not hidden_states.is_cuda
-            or not 0 < num_tokens <= ATTNRES_FAST_PATH_MAX_TOKENS
+            or not 0 < num_tokens <= ATTNRES_SPLIT_MAX_TOKENS
         ):
             return None
 
@@ -4842,6 +4939,7 @@ class KimiLinearDecoderLayer(nn.Module):
         residual_stream: _ShardedResidualStream | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         premixed, self._premixed_input = self._premixed_input, None
+        banked, self._banked_input = self._banked_input, None
         if self.moe_tail is not None and self.moe_tail.serves(
             hidden_states.shape[0], ctx
         ):
@@ -4859,6 +4957,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 ctx,
                 block_residual,
                 stream,
+                banked,
             )
         if stream is not None:
             # This path mixes and returns every row.
@@ -4875,7 +4974,7 @@ class KimiLinearDecoderLayer(nn.Module):
         )
         num_tokens = h.shape[0]
         split_mix = (
-            0 < num_tokens <= ATTNRES_FAST_PATH_MAX_TOKENS
+            0 < num_tokens <= ATTNRES_SPLIT_MAX_TOKENS
             and h.is_cuda
             and mlp_valid_blocks > 0
         )
@@ -5054,7 +5153,7 @@ class KimiLinearDecoderLayer(nn.Module):
             if next_mix is not None:
                 next_mix[0]._premixed_input = None if premix is None else premix.out
         else:
-            prefix_sum = prefix_sum + self.mlp(h)
+            prefix_sum = prefix_sum + self.dense_mlp(h)
         return prefix_sum, block_residual
 
 
@@ -5359,6 +5458,18 @@ class KimiLinearModel(nn.Module):
             gather_next_projection=False,
         )
 
+    def _embed(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Embed the ids, reducing the vocab shards' rows through the
+        attention reducer, which shares the embedding's group."""
+        if self.embed_tokens.tp_size == 1 or not input_ids.shape[0]:
+            return self.embed_tokens(input_ids)
+        partial = self.embed_tokens(input_ids, reduce_results=False)
+        first = self.layers[self.pp_start_layer]
+        reduced, _ = first.k3_comm.reduce_for_attnres(
+            partial, None, producer_direct=False
+        )
+        return reduced
+
     @torch.no_grad()
     def forward(
         self,
@@ -5376,7 +5487,7 @@ class KimiLinearModel(nn.Module):
         elif input_embeds is not None:
             hidden_states = input_embeds
         else:
-            hidden_states = self.embed_tokens(input_ids)
+            hidden_states = self._embed(input_ids)
 
         if (
             self.decode_final is not None
@@ -5624,7 +5735,7 @@ class KimiLinearModel(nn.Module):
                 layer.block_sparse_moe.decode_moe.publish(x)
                 ring = True
             else:
-                delta, ring = layer.mlp(x), False
+                delta, ring = layer.dense_mlp(x), False
         out = torch.empty_like(hidden_states)
         if ring:
             self.decode_final.run_ring(prefix, blocks, out)

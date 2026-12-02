@@ -1143,8 +1143,6 @@ def test_tp_situ_selects_a8w4_and_matches_reference_gfx950(
     [
         # One row routes to the same experts under either routing.
         ("plain", 1, "round_robin"),
-        ("dedup", 4, "round_robin"),
-        ("dedup", 4, "hot_experts"),
         # The Kimi-K3.1 verify width.
         ("sorted", 8, "round_robin"),
         ("sorted", 8, "hot_experts"),
@@ -1246,6 +1244,120 @@ def test_tp_situ_n16_plan_matches_gdot128_gfx950(
     expected = apply(gdot128_plan, gdot128)
     actual = apply(n16_plan, n16)
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("num_tokens", [2, 33, 48, 49, 288])
+def test_tp_situ_n16_sorted_decode_matches_reference_gfx950(num_tokens: int) -> None:
+    """N16 decode at the Kimi-K3.1 rank shape through each sorted path (the
+    cooperative W13 ring, W13 and W2 in one launch, split-K W13), eager and
+    replayed from a CUDA graph."""
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import moe
+
+    num_experts, latent_size, intermediate_size, top_k = 64, 3584, 384, 16
+    generator = torch.Generator(device="cuda").manual_seed(4321 + num_tokens)
+    module, raw = _make_mxfp4_module(
+        num_experts=num_experts,
+        latent_size=latent_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        generator=generator,
+    )
+    plan = kernel_moe_plan(
+        "mxfp4",
+        input_dtype=torch.bfloat16,
+        activation="situ",
+        routing_mode="precomputed_topk",
+        ep_size=1,
+        ispp=intermediate_size,
+        internal_activation_dtype="input",
+        expert_layout="n16",
+        solution="gluon",
+        hidden=None,
+        swiglu_form=None,
+        activation_clamped=False,
+        expert_id_repeats=False,
+        fast_math=True,
+        combine_order="rank",
+        features=frozenset(),
+    )
+    kernel_moe_process_weights(plan, module)
+    hidden_states = 0.1 * torch.randn(
+        num_tokens,
+        latent_size,
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=generator,
+    )
+    topk_weights, topk_ids = make_round_robin_topk(num_tokens, num_experts, top_k)
+    router_logits = torch.zeros(
+        (num_tokens, num_experts), dtype=torch.float32, device="cuda"
+    )
+    assert num_tokens >= moe._A8W4_SORTED_STAGE1_MIN_M
+
+    def apply():
+        return kernel_moe_apply(
+            plan,
+            hidden_states,
+            module,
+            router_logits,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+        )
+
+    expected = mxfp4_situ_moe_experts(
+        hidden_states,
+        raw["w13_weight"],
+        raw["w13_scale"],
+        raw["w2_weight"],
+        raw["w2_scale"],
+        topk_ids,
+        topk_weights,
+        activation_dtype=torch.bfloat16,
+        situ_beta=4.0,
+        situ_linear_beta=25.0,
+    )
+    eager = apply().clone()
+    torch.testing.assert_close(eager, expected, atol=2e-3, rtol=8e-2)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = apply()
+    for _ in range(3):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(captured, eager)
+
+
+def test_sorted_ready_counters_stay_in_the_registered_region_gfx950() -> None:
+    """The one-launch sorted decode's ready counters persist across calls, so
+    they land in the region a memory-releasing runtime registers rather than
+    in an ordinary allocator segment."""
+    from tokenspeed_kernel import workspace
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import moe
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    pool = torch.cuda.MemPool()
+    region, cached = workspace._STATE_REGION, moe._SORTED_READY.pop(device, None)
+    workspace.set_zeroed_state_region(lambda: torch.cuda.use_mem_pool(pool))
+    try:
+        ready = moe._sorted_ready_counters(device, 1)
+        assert ready is not None
+        pointer = ready.data_ptr()
+        pools = {
+            tuple(segment["segment_pool_id"])
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == device.index
+            and segment["address"]
+            <= pointer
+            < segment["address"] + segment["total_size"]
+        }
+        assert pools == {tuple(pool.id)}
+        del ready
+    finally:
+        workspace.set_zeroed_state_region(region)
+        moe._SORTED_READY.pop(device, None)
+        if cached is not None:
+            moe._SORTED_READY[device] = cached
 
 
 @pytest.mark.parametrize(
@@ -1933,10 +2045,10 @@ def test_deferred_stage2_masks_uninitialized_remote_routes_gfx950() -> None:
     "num_tokens,num_experts,block_m",
     [
         # Every expert ends on a one-row tail tile.
-        pytest.param(193, 16, 16, id="193-16-16"),
-        pytest.param(193, 16, 64, id="193-16-64"),
+        pytest.param(289, 16, 16, id="289-16-16"),
+        pytest.param(289, 16, 64, id="289-16-64"),
         # Fewer rows per expert than one 64-row tile.
-        pytest.param(200, 64, 32, id="200-64-32"),
+        pytest.param(296, 64, 32, id="296-64-32"),
         # Whole small tiles, a half tile against the 128-row reference.
         pytest.param(320, 16, 32, id="320-16-32"),
         # The last row count that combines with atomics, and the first that
@@ -2579,8 +2691,8 @@ def test_tp_situ_joint_shared_projection_gfx950(num_tokens: int) -> None:
     "num_tokens",
     # Widths the warp-decode bound now covers that it did not at 16. 32 and 64
     # are Kimi-K3 decode at concurrency 8 and 16 with EAGLE3; 17 is the first
-    # row past the old bound.
-    [17, 32, 64],
+    # row past the old bound; 288 is K3.1's 6-token verify of 48 requests.
+    [17, 32, 64, 288],
 )
 def test_situ_warp_decode_matches_reference_above_old_bound_gfx950(
     num_tokens: int,
@@ -2874,7 +2986,7 @@ def test_sorted_situ_dispatch_and_compilation_gfx950(monkeypatch, intermediate_s
     )
     preprocess_gluon_mxfp4_gfx950_moe_weights({}, module, preshuffle=True)
     # Exercise the low-level sorted kernels at changing M within the production
-    # dispatch bound, which admits M from 8 through 192.
+    # dispatch bound, which admits M from 2 through 288.
     if intermediate_size != 384:
 
         class UnexpectedSortedKernel:
@@ -2920,21 +3032,24 @@ def test_sorted_situ_dispatch_and_compilation_gfx950(monkeypatch, intermediate_s
     run(64)
     if intermediate_size == 384:
         # Stage 2 narrows its W2 tile through _A8W4_SORTED_STAGE2_NARROW_MAX_M
-        # tokens; warm both tiles at aligned and unaligned M.
-        for tokens in (65, 32, 33):
+        # tokens, and _A8W4_SORTED_FUSED_ROWS run both stages in one launch;
+        # warm each at aligned and unaligned M.
+        for tokens in (65, 32, 33, 8, 9):
             run(tokens)
         with ExitStack() as stack:
             for kernel in (
                 warp_decode._warp_decode_precomputed_situ_sorted_stage1_kernel,
                 warp_decode._warp_decode_sorted_stage2_fp8_mxfp4_kernel,
+                warp_decode._warp_decode_sorted_fused_kernel,
             ):
                 stack.enter_context(assert_no_triton_compile(kernel))
-            for tokens in (17, 48, 49, 70, 97, 130):
+            for tokens in (2, 5, 12, 17, 48, 49, 70, 97, 130):
                 run(tokens)
 
 
-# Below the sorted bound, its first row, and past the deduplicated reference.
-@pytest.mark.parametrize("tokens", [7, 8, 31])
+# The sorted bound, one full row block at the deduplicated reference's last
+# row, and past that reference.
+@pytest.mark.parametrize("tokens", [2, 16, 31])
 def test_sorted_situ_from_two_verify_requests_matches_route_direct_gfx950(
     monkeypatch, tokens
 ):
@@ -2962,6 +3077,9 @@ def test_sorted_situ_from_two_verify_requests_matches_route_direct_gfx950(
     ids[1 : 2 * pairs : 2] = ids[0 : 2 * pairs : 2].flip(1)
     weights = torch.rand(tokens, 4, device="cuda", generator=generator)
 
+    # The cooperative W13 ring sums K in route-direct order.
+    monkeypatch.setattr(moe, "_A8W4_SORTED_FUSED_ROWS", range(0))
+    monkeypatch.setattr(moe, "_A8W4_SORTED_STAGE1_SPLITK_MIN_M", 1 << 30)
     sorted_kernel = moe._warp_decode_precomputed_situ_sorted_stage1_kernel
 
     class CountingSortedKernel:
@@ -2991,10 +3109,10 @@ def test_sorted_situ_from_two_verify_requests_matches_route_direct_gfx950(
         )
 
     actual = apply()
-    assert CountingSortedKernel.launches == (1 if tokens >= 8 else 0)
+    assert CountingSortedKernel.launches == 1
     monkeypatch.setattr(moe, "_A8W4_SORTED_STAGE1_MIN_M", 1 << 30)
     expected = apply()
-    assert CountingSortedKernel.launches == (1 if tokens >= 8 else 0)
+    assert CountingSortedKernel.launches == 1
     torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
 
@@ -3030,6 +3148,7 @@ def test_dedup_stage1_matches_route_direct_gfx950(monkeypatch, tokens, expert_st
     ids = order[window % global_num_experts].to(torch.int32)
     weights = torch.rand(tokens, top_k, device="cuda", generator=generator)
 
+    monkeypatch.setattr(moe, "_A8W4_SORTED_STAGE1_MIN_M", 1 << 30)
     dedup_kernel = moe._warp_decode_precomputed_situ_dedup_stage1_kernel
 
     class CountingDedupKernel:
@@ -3136,7 +3255,7 @@ def test_tp_situ_prefill_warmup_covers_serving_rows_gfx950() -> None:
         if hasattr(kernel, "_do_compile")
     ]
     with assert_no_triton_compile(*kernels):
-        for rows in (193, 200, 255, 256, 300, 513, 1000, 1500, 2047, 2049, 2600):
+        for rows in (289, 296, 383, 384, 513, 1000, 1500, 2047, 2049, 2600):
             x = hidden[:rows]
             assert torch.isfinite(apply(x, rows)).all()
             assert torch.isfinite(apply(_quantize_mxfp4_activation(x), rows)).all()

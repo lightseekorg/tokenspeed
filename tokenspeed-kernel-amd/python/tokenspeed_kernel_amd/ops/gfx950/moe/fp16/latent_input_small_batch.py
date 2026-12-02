@@ -43,6 +43,7 @@ from tokenspeed_kernel_amd._triton import (
     gluon,
     triton,
 )
+from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 
 # The MFMA instruction is 16 rows tall, so a decode tile any shorter pays for
 # rows it does not have. Past that the weight would be re-read once per token
@@ -56,12 +57,25 @@ _NUM_WARPS = 4
 # straddles a boundary and the branch stays uniform across the program.
 _EPILOGUE_BLOCK_N = 128
 _TARGET_PROGRAMS = 512
+# K steps of the measured seven-way split: shorter loops where the caller's
+# row/column geometry amortizes seven partials of a 7168-wide K.
+_LARGE_SPLIT_STEPS = 16
+
+
+def _seven_way(tokens: int) -> bool:
+    return tokens > _BLOCK_M
 
 
 def _split_k(tokens: int, total_n: int, hidden: int, block_m: int) -> int:
     """Pick the K split that fills the machine without shrinking the K loop."""
     tiles = -(-tokens // block_m) * (total_n // _BLOCK_N)
     k_tiles = hidden // _BLOCK_K
+    if (
+        _seven_way(tokens)
+        and block_m == _LARGE_BLOCK_M
+        and k_tiles % _LARGE_SPLIT_STEPS == 0
+    ):
+        return k_tiles // _LARGE_SPLIT_STEPS
     split = 1
     while (
         split * 2 <= k_tiles
@@ -70,6 +84,23 @@ def _split_k(tokens: int, total_n: int, hidden: int, block_m: int) -> int:
     ):
         split *= 2
     return split
+
+
+def _replicated_tile(tokens: int) -> tuple[int, int, int, int, int, bool]:
+    """``(BLOCK_M, WARPS_M, BLOCK_N, NUM_WARPS, NBUF, GROUP_M)`` projecting
+    every column. Under the seven-way split, narrow column tiles spread the
+    weight through 64 rows, then 128-wide tiles three deep, then 128-row
+    tiles on eight waves (four along M), which read the weight half as often.
+    """
+    if tokens <= _BLOCK_M:
+        return _BLOCK_M, 1, _BLOCK_N, _NUM_WARPS, 2, False
+    if tokens <= 64:
+        return _LARGE_BLOCK_M, 2, 64, _NUM_WARPS, 4, True
+    if tokens <= 96:
+        return _LARGE_BLOCK_M, 2, _BLOCK_N, _NUM_WARPS, 2, False
+    if tokens <= 192:
+        return _LARGE_BLOCK_M, 2, _BLOCK_N, _NUM_WARPS, 3, True
+    return 128, 4, _BLOCK_N, 8, 2, True
 
 
 @gluon.jit(do_not_specialize=("tokens",))
@@ -87,6 +118,8 @@ def gluon_latent_input_small_batch_gfx950(
     SPLIT_K: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     WARPS_M: gl.constexpr,
+    NBUF: gl.constexpr,
+    GROUP_M: gl.constexpr,
     REGION0_START: gl.constexpr = 0,
     REGION0_TILES: gl.constexpr = -1,
     REGION1_START: gl.constexpr = 0,
@@ -103,6 +136,10 @@ def gluon_latent_input_small_batch_gfx950(
     accumulating in place, because every split of a tile targets the same
     columns and would otherwise serialize on those cache lines.
 
+    ``GROUP_M`` runs the token tiles of one column tile and split back to back
+    on one XCD, so they read the weight tile once from memory and then from
+    that XCD's L2; the tiles compute the same values either way.
+
     By default the tiles cover all TOTAL_N columns. Otherwise REGIONi_TILES
     tiles start at column REGIONi_START of each of up to three regions; a
     column's value does not depend on where its tile starts.
@@ -114,9 +151,16 @@ def gluon_latent_input_small_batch_gfx950(
         if ALL_TILES
         else REGION0_TILES + REGION1_TILES + REGION2_TILES
     )
-    pid_n = pid % num_pid_n
-    split_id = (pid // num_pid_n) % SPLIT_K
-    pid_m = pid // (num_pid_n * SPLIT_K)
+    if GROUP_M:
+        num_pid_m = gl.cdiv(tokens, BLOCK_M)
+        pid = _remap_xcd(pid, num_pid_m * num_pid_n * SPLIT_K, 8)
+        pid_m = pid % num_pid_m
+        pid_n = (pid // num_pid_m) % num_pid_n
+        split_id = pid // (num_pid_m * num_pid_n)
+    else:
+        pid_n = pid % num_pid_n
+        split_id = (pid // num_pid_n) % SPLIT_K
+        pid_m = pid // (num_pid_n * SPLIT_K)
     if ALL_TILES:
         first_column = pid_n * BLOCK_N
     else:
@@ -149,7 +193,6 @@ def gluon_latent_input_small_batch_gfx950(
     shared_a: gl.constexpr = gl.SwizzledSharedLayout(8, 2, 8, order=[1, 0])
     shared_b: gl.constexpr = gl.SwizzledSharedLayout(8, 2, 8, order=[0, 1])
 
-    NBUF: gl.constexpr = 2
     smem_a = gl.allocate_shared_memory(
         a_ptr.dtype.element_ty, [NBUF, BLOCK_M, BLOCK_K], shared_a
     )
@@ -177,33 +220,35 @@ def gluon_latent_input_small_batch_gfx950(
     b_base = b_ptr + k_start
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma_layout)
     num_k: gl.constexpr = HIDDEN // BLOCK_K // SPLIT_K
+    gl.static_assert(num_k >= NBUF - 1)
 
-    cdna4_async_copy.buffer_load_to_shared(
-        smem_a.index(0), a_base, a_offsets, mask=token_mask[:, None]
-    )
-    cdna4_async_copy.buffer_load_to_shared(smem_b.index(0), b_base, b_offsets)
-    cdna4_async_copy.commit_group()
-    a_base += BLOCK_K
-    b_base += BLOCK_K
-    for k in range(0, num_k - 1):
-        l_idx = k % 2
-        g_idx = 1 - l_idx
+    for s in gl.static_range(NBUF - 1):
+        cdna4_async_copy.buffer_load_to_shared(
+            smem_a.index(s), a_base, a_offsets, mask=token_mask[:, None]
+        )
+        cdna4_async_copy.buffer_load_to_shared(smem_b.index(s), b_base, b_offsets)
+        cdna4_async_copy.commit_group()
+        a_base += BLOCK_K
+        b_base += BLOCK_K
+    for k in range(0, num_k - (NBUF - 1)):
+        g_idx = (k + NBUF - 1) % NBUF
         cdna4_async_copy.buffer_load_to_shared(
             smem_a.index(g_idx), a_base, a_offsets, mask=token_mask[:, None]
         )
         cdna4_async_copy.buffer_load_to_shared(smem_b.index(g_idx), b_base, b_offsets)
         cdna4_async_copy.commit_group()
-        cdna4_async_copy.wait_group(1)
-        a = smem_a.index(l_idx).load(dot_a_layout)
-        b = smem_b.index(l_idx).load(dot_b_layout)
-        acc = gl.amd.cdna3.mfma(a, b, acc)
+        cdna4_async_copy.wait_group(NBUF - 1)
+        a = smem_a.index(k % NBUF).load(dot_a_layout)
+        b = smem_b.index(k % NBUF).load(dot_b_layout)
+        acc = gl.amd.cdna4.mfma(a, b, acc)
         a_base += BLOCK_K
         b_base += BLOCK_K
-    cdna4_async_copy.wait_group(0)
-    l_idx = (num_k - 1) % 2
-    a = smem_a.index(l_idx).load(dot_a_layout)
-    b = smem_b.index(l_idx).load(dot_b_layout)
-    acc = gl.amd.cdna3.mfma(a, b, acc)
+    for t in gl.static_range(NBUF - 1):
+        cdna4_async_copy.wait_group(NBUF - 2 - t)
+        l_idx = (num_k - (NBUF - 1) + t) % NBUF
+        a = smem_a.index(l_idx).load(dot_a_layout)
+        b = smem_b.index(l_idx).load(dot_b_layout)
+        acc = gl.amd.cdna4.mfma(a, b, acc)
 
     cm_layout: gl.constexpr = gl.SliceLayout(1, mfma_layout)
     cn_layout: gl.constexpr = gl.SliceLayout(0, mfma_layout)
@@ -338,11 +383,13 @@ def launch_gluon_latent_input_small_batch_gfx950(
     dtype = hidden_states.dtype
     total_n = router_n + latent_n + 2 * shared_n
 
-    def tiling(rows: int) -> tuple[int, int, int]:
-        block_m, warps_m = (_BLOCK_M, 1) if rows <= _BLOCK_M else (_LARGE_BLOCK_M, 2)
-        return block_m, warps_m, _split_k(rows, total_n, hidden, block_m)
+    def tiling(rows: int) -> tuple:
+        split_block_m = _BLOCK_M if rows <= _BLOCK_M else _LARGE_BLOCK_M
+        split_k = _split_k(rows, total_n, hidden, split_block_m)
+        return (*_replicated_tile(rows), split_k)
 
-    block_m, warps_m, split_k = tiling(tokens)
+    tile = tiling(tokens)
+    block_m, block_n, split_k = tile[0], tile[2], tile[-1]
     partials = torch.empty(
         (split_k, tokens, total_n), dtype=torch.float32, device=device
     )
@@ -362,17 +409,27 @@ def launch_gluon_latent_input_small_batch_gfx950(
         split_stride,
     )
 
-    def project_kwargs(block_m: int, warps_m: int, split_k: int) -> dict:
+    def project_kwargs(
+        block_m: int,
+        warps_m: int,
+        block_n: int,
+        num_warps: int,
+        nbuf: int,
+        group_m: bool,
+        split_k: int,
+    ) -> dict:
         return dict(
             HIDDEN=hidden,
             TOTAL_N=total_n,
             BLOCK_M=block_m,
-            BLOCK_N=_BLOCK_N,
+            BLOCK_N=block_n,
             BLOCK_K=_BLOCK_K,
             SPLIT_K=split_k,
-            NUM_WARPS=_NUM_WARPS,
+            NUM_WARPS=num_warps,
             WARPS_M=warps_m,
-            num_warps=_NUM_WARPS,
+            NBUF=nbuf,
+            GROUP_M=group_m,
+            num_warps=num_warps,
         )
 
     def epilogue_kwargs(split_k: int) -> dict:
@@ -388,7 +445,7 @@ def launch_gluon_latent_input_small_batch_gfx950(
         )
 
     for other in dict.fromkeys(tiling(rows) for rows in range(1, warm_max_tokens + 1)):
-        if other == (block_m, warps_m, split_k):
+        if other == tile:
             continue
         for kernel, args, kwargs in (
             (
@@ -399,15 +456,13 @@ def launch_gluon_latent_input_small_batch_gfx950(
             (
                 gluon_latent_input_small_batch_epilogue_gfx950,
                 epilogue_args,
-                epilogue_kwargs(other[2]),
+                epilogue_kwargs(other[-1]),
             ),
         ):
             compile_ahead(kernel, *args, **kwargs)
 
-    grid = (triton.cdiv(tokens, block_m) * split_k * (total_n // _BLOCK_N),)
-    gluon_latent_input_small_batch_gfx950[grid](
-        *project_args, **project_kwargs(block_m, warps_m, split_k)
-    )
+    grid = (triton.cdiv(tokens, block_m) * split_k * (total_n // block_n),)
+    gluon_latent_input_small_batch_gfx950[grid](*project_args, **project_kwargs(*tile))
     gluon_latent_input_small_batch_epilogue_gfx950[
         (tokens, triton.cdiv(emitted_n, _EPILOGUE_BLOCK_N))
     ](*epilogue_args, **epilogue_kwargs(split_k))

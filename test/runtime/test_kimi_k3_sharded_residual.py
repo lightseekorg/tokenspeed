@@ -176,7 +176,7 @@ def test_premixed_layer_skips_its_input_mix_and_passes_the_next_one(
         kimi_k3, "_apply_attn_res", side_effect=AssertionError("mixed twice")
     ):
         prefix, history = kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-            layer, torch.empty(0), residual, SimpleNamespace(), blocks, stream
+            layer, torch.empty(0), residual, SimpleNamespace(), blocks, stream, None
         )
 
     assert layer.self_attn.call_args.kwargs["hidden_states"] is activation
@@ -210,6 +210,7 @@ def test_declined_sharded_mix_gathers_before_the_ordinary_reduce():
         acquire_projection_output=mock.Mock(return_value=torch.zeros(_ROWS, _HIDDEN)),
         take_published=mock.Mock(return_value=None),
         mix_for_moe=mock.Mock(return_value=None),
+        reduce_and_mix=mock.Mock(return_value=None),
         reduce_for_attnres=mock.Mock(return_value=(reduced, delta)),
     )
     layer = _moe_layer(comm, moe, writes_block=False)
@@ -225,7 +226,7 @@ def test_declined_sharded_mix_gathers_before_the_ordinary_reduce():
         mock.patch.object(kimi_k3, "_apply_attn_res", return_value=mlp_input) as mix,
     ):
         prefix, _ = kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-            layer, torch.empty(0), residual, SimpleNamespace(), blocks, stream
+            layer, torch.empty(0), residual, SimpleNamespace(), blocks, stream, None
         )
 
     everyone = torch.cat([_peer_rows(q) for q in range(8)])
@@ -266,7 +267,7 @@ def test_backbone_captures_gathered_rows_and_returns_the_premixed_output():
     layers = [_FakeLayer(index, rank) for index in range(3)]
     stream = kimi_k3._ShardedResidualStream("group", rank, 8, _ROWS)
     model = SimpleNamespace(
-        embed_tokens=lambda input_ids: torch.zeros((_ROWS, _HIDDEN)),
+        _embed=lambda input_ids: torch.zeros((_ROWS, _HIDDEN)),
         config=SimpleNamespace(num_hidden_layers=3, attn_res_block_size=2),
         pp_start_layer=0,
         pp_end_layer=3,
@@ -478,7 +479,13 @@ def test_kda_layer_takes_the_precomputed_projection():
         kimi_k3, "_apply_attn_res", side_effect=AssertionError("mixed twice")
     ):
         kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-            layer, torch.empty(0), _peer_rows(1), SimpleNamespace(), blocks, stream
+            layer,
+            torch.empty(0),
+            _peer_rows(1),
+            SimpleNamespace(),
+            blocks,
+            stream,
+            None,
         )
     kwargs = layer.self_attn.call_args.kwargs
     assert kwargs["precomputed_projection"] is projection
