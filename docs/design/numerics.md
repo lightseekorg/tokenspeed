@@ -485,9 +485,10 @@ tokens would still depend on the co-batch.
 **A batch-invariant `gemm.mm` leaf must exist for the draft's dtype.** The
 per-layer K|V slice is planned at construction with
 `plan_dense_gemm(batch_invariant=True)`, which selects a leaf that
-declares the `batch_invariant` feature for BF16 inputs and outputs. The
-kernel tree registers one only for gfx950, with FP32 output. On NVIDIA the
-provider comes from a plugin; without one the planning fails when the draft
+declares the `batch_invariant` feature and produces BF16 output from BF16
+inputs. The kernel tree registers none: its only such leaf, on gfx950, writes
+FP32 output, so it cannot serve a BF16 draft. On every platform a provider
+comes from outside the tree; without one the planning fails when the draft
 model is built and the launch stops, as for any other missing provider (see
 [Initialization-time kernel plans](#initialization-time-kernel-plans)).
 
@@ -498,13 +499,17 @@ the launch when the draft model is built: another speculative algorithm, a
 DFlash2 or DSpark draft, an MLA draft, a draft with a full-attention layer, a
 quantized draft. None of these is verified.
 
-**The drafter attention backend must read the flag.** Only the MHA leaves
-(`mha`, `fa3`, `fa4`, `triton`, `flashinfer`) do; they declare it as
-`supports_draft_forward_batch_invariance`, and `DFlash` checks it when it is
-built. `trtllm` does not read the flag, so its decode would stay batch-dependent
-while the K|V plan and the per-layer write follow the flag; the launch stops
-instead. The check names the cause when the drafter's backend came from the
-target's `--attention-backend`, which the drafter takes only when
+**The drafter attention backend must serve the flag.** Only `mha` and `triton`
+do. The MHA leaf reads the flag and passes it to every decode call, but the one
+decode kernel declaring `batch_invariant` is registered under the Triton
+solution, so a leaf pinned to `fa3`, `fa4` or `flashinfer` would fail kernel
+selection at its first draft decode. The leaf declares this as
+`supports_draft_forward_batch_invariance`, narrowed by its pinned solution as
+`supports_layer_window_sink` is, and `DFlash` checks it when it is built.
+`trtllm` and QSA do not read the flag, so their decode would stay
+batch-dependent while the K|V plan and the per-layer write follow it. In each
+case the launch stops. The check names the cause when the drafter's backend came
+from the target's `--attention-backend`, which the drafter takes only when
 `--drafter-attention-backend` is unset.
 
 * **Attention.** `mha_decode_with_kvcache` takes a required `batch_invariant`

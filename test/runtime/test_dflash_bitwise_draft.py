@@ -383,9 +383,9 @@ class _Cache:
         return self.v
 
 
-def _backend(*, is_draft: bool) -> MHAAttnBackend:
+def _backend(*, is_draft: bool, backend_name: str = "triton") -> MHAAttnBackend:
     spec = MHAConfig(
-        backend_name="triton",
+        backend_name=backend_name,
         num_attention_heads=HEADS,
         num_kv_heads=KV_HEADS,
         head_dim=HEAD_DIM,
@@ -407,11 +407,11 @@ def _backend(*, is_draft: bool) -> MHAAttnBackend:
     return MHAAttnBackend(config, spec, kernel_page_size=PAGE)
 
 
-def _block_decode(bs: int) -> torch.Tensor:
+def _block_decode(bs: int, backend_name: str = "triton") -> torch.Tensor:
     """The block rows of the first ``bs`` requests, decoded through the real
     attention backend of a block draft with a sliding window and a sink."""
     spec = MHAConfig(
-        backend_name="triton",
+        backend_name=backend_name,
         num_attention_heads=HEADS,
         num_kv_heads=KV_HEADS,
         head_dim=HEAD_DIM,
@@ -532,6 +532,30 @@ def test_only_the_leaf_that_reads_the_flag_declares_it(module, name) -> None:
     )
 
     assert not cls.supports_draft_forward_batch_invariance
+
+
+@pytest.mark.parametrize("backend_name", ["mha", "triton", "fa3", "fa4", "flashinfer"])
+def test_a_pinned_backend_is_accepted_exactly_when_its_decode_selects_a_kernel(
+    flag, backend_name
+) -> None:
+    """The one decode kernel declaring ``batch_invariant`` is Triton's, so a
+    backend pinned to another solution fails kernel selection at its first draft
+    decode. Its launch check must refuse it up front, not accept and then fail."""
+    try:
+        _block_decode(1, backend_name)
+        decodes = True
+    except NoKernelFoundError:
+        decodes = False
+    drafter = _drafter_with(
+        _backend(is_draft=True, backend_name=backend_name), name=backend_name
+    )
+
+    if decodes:
+        drafter._validate_draft_forward_batch_invariance()
+    else:
+        with pytest.raises(ValueError, match=f"{backend_name!r}.*cannot"):
+            drafter._validate_draft_forward_batch_invariance()
+    assert decodes == (backend_name in ("mha", "triton"))
 
 
 def test_a_backend_that_reads_the_flag_is_accepted(flag) -> None:

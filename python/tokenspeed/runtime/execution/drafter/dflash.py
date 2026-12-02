@@ -406,10 +406,11 @@ class DFlash(BaseDrafter):
         raise ValueError(
             "--enable-draft-forward-batch-invariant needs a drafter attention "
             f"backend that decodes batch-invariantly, but the {backend_name!r} "
-            "backend does not read the flag and would keep a batch-dependent "
-            "decode. Launch with --drafter-attention-backend "
-            "mha/fa3/fa4/triton/flashinfer; the target's --attention-backend "
-            "sets the drafter's only when the drafter's is unset."
+            "backend cannot: it either does not read the flag or is pinned to a "
+            "kernel solution with no batch-invariant decode leaf (only Triton "
+            "has one). Launch with --drafter-attention-backend mha or triton; "
+            "the target's --attention-backend sets the drafter's only when the "
+            "drafter's is unset."
         )
 
     def _init_native_buffers(self) -> None:

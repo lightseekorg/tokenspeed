@@ -143,8 +143,10 @@ class MHAAttnBackend(PagedAttentionBackend):
     # only the Triton decode leaf, so a backend pinned to another solution
     # cannot serve one and says so before a layer declares a sink.
     supports_layer_window_sink: bool = False
-    # ``batch_invariant`` below reaches every decode call site, and selection
-    # fails when no leaf serves it.
+    # ``batch_invariant`` below reaches every decode call site. Set from the
+    # resolved kernel solution in __init__: only the Triton decode leaf declares
+    # ``batch_invariant``, so a backend pinned to another solution would fail
+    # kernel selection at its first decode. A subclass declaring False stays so.
     supports_draft_forward_batch_invariance: bool = True
 
     @classmethod
@@ -181,6 +183,9 @@ class MHAAttnBackend(PagedAttentionBackend):
         # ``None`` leaves selection free, so the sink-capable leaf is reachable;
         # a pinned solution must be the one that declares the trait.
         self.supports_layer_window_sink = self.kernel_solution in (None, "triton")
+        solution_serves_invariant_decode = self.kernel_solution in (None, "triton")
+        if not solution_serves_invariant_decode:
+            self.supports_draft_forward_batch_invariance = False
 
         self.skip_softmax_threshold = spec.skip_softmax_threshold
 
