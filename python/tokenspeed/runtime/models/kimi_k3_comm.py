@@ -882,9 +882,14 @@ class K3MoeTailComm:
     def acquire_shared_output(self, num_tokens: int) -> torch.Tensor | None:
         """Return the staging view the shared experts write their partial into.
 
-        Returns None at or below ``_MULTIMEM_AR_MIN_TOKENS`` rows and for
-        one-rank groups. ``up_proj_inject_ar`` reduces the partial in place in
-        this view.
+        Args:
+            num_tokens: Rows of the current MoE forward on this rank.
+
+        Returns:
+            A BF16 ``[num_tokens, hidden_size]`` view of the Multimem staging
+            buffer, which ``up_proj_inject_ar`` later reduces in place. None at
+            or below ``_MULTIMEM_AR_MIN_TOKENS`` rows and for one-rank groups,
+            where the shared experts allocate their own output.
         """
         if self.mapping.moe.tp_ep_size == 1 or num_tokens <= _MULTIMEM_AR_MIN_TOKENS:
             return None

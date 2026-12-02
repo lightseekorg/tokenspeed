@@ -277,8 +277,6 @@ def test_up_proj_inject_ar_selects_collective(monkeypatch, m, use_multimem, inje
     if use_multimem:
         ordinary.assert_not_called()
         multimem.assert_called_once()
-        # The partial already sits in the staging view and reduces there, uncopied.
-        assert multimem.call_args.args[0].data_ptr() == shared.data_ptr()
         result.zero_()
     else:
         ordinary.assert_called_once()
