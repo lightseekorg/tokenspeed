@@ -36,6 +36,14 @@ from tokenspeed_kernel.ops.communication._cute_dsl.fused_tp_projection_kernel im
 )
 
 
+def _dynamic_row_tensor(tensor: torch.Tensor):
+    # Contiguous one-row slices can retain a larger stride from their parent.
+    tensor = tensor.view(-1).view(tensor.shape)
+    return from_dlpack(tensor, assumed_align=16).mark_compact_shape_dynamic(
+        mode=0, stride_order=tensor.dim_order()
+    )
+
+
 def _row_bucket(rows: int, row_parallel: bool, world_size: int) -> int:
     """Choose prepared row buckets without specializing each batch size."""
     if rows <= 32:
@@ -488,25 +496,15 @@ class FusedTPProjectionState:
                 else None
             ),
             cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream),
-            from_dlpack(out, assumed_align=16).mark_compact_shape_dynamic(
-                mode=0, stride_order=out.dim_order()
-            ),
+            _dynamic_row_tensor(out),
             peers,
             self.ready_cute,
             self.peer_ready,
             self.ack_cute,
             self.peer_ack_local,
             cutlass.Int32(self.rank),
-            from_dlpack(inputs, assumed_align=16).mark_compact_shape_dynamic(
-                mode=0, stride_order=inputs.dim_order()
-            ),
-            (
-                from_dlpack(input_scales, assumed_align=16).mark_compact_shape_dynamic(
-                    mode=0, stride_order=input_scales.dim_order()
-                )
-                if input_scales is not None
-                else None
-            ),
+            _dynamic_row_tensor(inputs),
+            (_dynamic_row_tensor(input_scales) if input_scales is not None else None),
             self.input_peers,
             self.scale_peers if self.quantized else None,
             self.input_flags_cute,

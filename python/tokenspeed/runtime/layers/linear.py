@@ -37,6 +37,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     acquire_projection_output,
     all_gather,
     all_reduce,
+    dp_column_input_buffer,
     prepare_projection_collectives,
     projection_all_gather,
     projection_all_to_all,
@@ -1448,6 +1449,7 @@ class DPColumnParallelLinear(ColumnParallelLinear):
     physical per-rank row counts. Outputs preserve those tokens and their order.
     The parent owns weight creation, sharded loading and quantization. Stored
     output_size includes checkpoint padding; logical_output_size is returned.
+    Fused outputs may borrow workspace storage until its next projection.
     Forward composes AG -> GEMM -> inverse A2A through comm_ops, without knowing
     which communication kernel implements those operations. Bias is unsupported.
     """
@@ -1493,28 +1495,30 @@ class DPColumnParallelLinear(ColumnParallelLinear):
         *,
         ctx: "ForwardContext",
     ) -> tuple[torch.Tensor, None]:
-        output = self._forward_projection(inputs, ctx=ctx, borrow_output=False)
+        output = self._forward_projection(inputs, ctx=ctx)
         return output, None
+
+    def projection_input(
+        self, inputs: torch.Tensor, *, ctx: "ForwardContext"
+    ) -> torch.Tensor | None:
+        """Expose the selected kernel's input storage to the preceding producer."""
+        _, owner_rows = _projection_rows(
+            inputs, ctx, self.parallel, self.projection_workspace, None
+        )
+        return dp_column_input_buffer(
+            owner_rows, self.projection_workspace, self.comm_backend
+        )
 
     def _forward_projection(
         self,
         inputs: torch.Tensor,
         *,
         ctx: "ForwardContext",
-        borrow_output: bool,
     ) -> torch.Tensor:
         workspace = self.projection_workspace
         rows, owner_rows = _projection_rows(inputs, ctx, self.parallel, workspace, None)
         if rows == 0:
             return inputs.new_empty((0, self.logical_output_size))
-        borrowed = None
-        if borrow_output and workspace.fused_column is not None:
-            borrowed = workspace.fused_column.borrow_column_output(owner_rows)
-        output = (
-            borrowed
-            if borrowed is not None
-            else inputs.new_empty((rows, self.output_size))
-        )
         weight_scales = (
             self.weight_scale_inv
             if isinstance(self.quant_method, Fp8LinearMethod)
@@ -1522,18 +1526,17 @@ class DPColumnParallelLinear(ColumnParallelLinear):
             and tuple(self.quant_method.quant_config.weight_block_size) == (128, 128)
             else None
         )
-        if try_fused_dp_column_linear(
+        output = try_fused_dp_column_linear(
             inputs,
             self.weight,
             weight_scales,
             owner_rows,
-            output,
             workspace,
             self.comm_backend,
-        ):
+        )
+        if output is not None:
             return output[: inputs.shape[0], : self.logical_output_size]
-        if borrowed is not None:
-            output = inputs.new_empty((rows, self.output_size))
+        output = inputs.new_empty((rows, self.output_size))
         values, _ = projection_all_gather(
             inputs, rows, False, workspace, self.comm_backend
         )

@@ -409,6 +409,10 @@ def _model_worker(rank, size, rendezvous, fp8_output):
         prepare_dp_linear_communication(model, capacity, torch.bfloat16, AutoBackend())
 
         def forward(module, x, ctx):
+            destination = module.projection_input(x, ctx=ctx)
+            if destination is not None:
+                torch.mul(x, 1, out=destination)
+                x = destination
             # MLA core attention is replaced only at its local computation
             # boundary; construction, Q-A/Q-B/norm/gate/O calls remain real.
             if kind == "mla":

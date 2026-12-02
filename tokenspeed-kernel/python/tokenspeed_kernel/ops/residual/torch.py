@@ -47,6 +47,7 @@ def torch_attn_res_fwd(
     delta=None,
     num_valid_blocks=None,
     block_write_idx=-1,
+    out=None,
 ) -> torch.Tensor:
     valid_blocks = (
         block_residual.shape[0] if num_valid_blocks is None else num_valid_blocks
@@ -65,13 +66,16 @@ def torch_attn_res_fwd(
     score_weight = rms_weight.float() * res_weight.float()  # [H]
     logits = (values * rs * score_weight).sum(-1)  # [N, T]
     probs = logits.softmax(0)  # over candidates
-    out = (probs.unsqueeze(-1) * values).sum(0)  # [T, H]
-    out = out.to(layer_residual.dtype)
+    mixed_float = (probs.unsqueeze(-1) * values).sum(0)
     if out_norm_weight is not None:
         # Fused following RMSNorm: stats over the bf16-rounded mix (matches the
         # separate rmsnorm-kernel path).
-        of = out.float()
+        of = mixed_float.to(layer_residual.dtype).float()
         output_eps = eps if out_norm_eps is None else out_norm_eps
         rs = (of.square().mean(-1, keepdim=True) + output_eps).rsqrt()
-        out = (of * rs * out_norm_weight.float()).to(layer_residual.dtype)
-    return out
+        if out is not None:
+            return torch.mul(of * rs, out_norm_weight.float(), out=out)
+        return (of * rs * out_norm_weight.float()).to(layer_residual.dtype)
+    if out is not None:
+        return torch.mul(mixed_float, 1, out=out)
+    return mixed_float.to(layer_residual.dtype)

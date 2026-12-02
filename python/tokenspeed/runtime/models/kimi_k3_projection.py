@@ -340,4 +340,4 @@ class KimiMLAColumnProj(DPColumnParallelLinear):
         self, x: torch.Tensor, *, ctx: "ForwardContext"
     ) -> torch.Tensor:
         """Project local rows for consumption before the next same-stream call."""
-        return self._forward_projection(x, ctx=ctx, borrow_output=True)
+        return self._forward_projection(x, ctx=ctx)

@@ -1003,17 +1003,21 @@ class AutoBackend(CommBackend):
             scratch_pool,
         )
 
+    def dp_column_input_buffer(
+        self, owner_rows: tuple[int, ...], workspace: ProjectionWorkspace
+    ) -> torch.Tensor | None:
+        return self._projection.column_input_buffer(owner_rows, workspace)
+
     def try_fused_dp_column_linear(
         self,
         tensor: torch.Tensor,
         weight: torch.Tensor,
         weight_scales: torch.Tensor | None,
         owner_rows: tuple[int, ...],
-        out: torch.Tensor,
         workspace: ProjectionWorkspace,
-    ) -> bool:
+    ) -> torch.Tensor | None:
         return self._projection.try_fused_dp_column_linear(
-            tensor, weight, weight_scales, owner_rows, out, workspace
+            tensor, weight, weight_scales, owner_rows, workspace
         )
 
     def try_fused_dp_row_linear(

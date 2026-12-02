@@ -501,9 +501,21 @@ Sequential layers on one stream share model-private scratch sized for the
 largest projection. They share native resources only when the projection
 configuration and weight dtype match. Concurrent streams or models use separate
 workspaces. Same-stream consumers must finish using borrowed intermediates,
-including eligible Kimi MLA QKV-A outputs, before the next projection reuses
+including fused BF16 TP4 column outputs, before the next projection reuses
 the workspace. Caller-owned outputs remain valid across later forwards.
 Destroy graphs that reference a workspace before releasing it.
+
+A fused BF16 TP4 column projection exposes its input storage through
+`DPColumnParallelLinear.projection_input`. The preceding producer writes there
+through its ordinary output argument, as routing and quantization producers do
+for MegaMoE. A None view selects the ordinary producer allocation. Input counts
+and projection counts must match; execution never inserts a staging copy.
+The projection returns its symmetric receive view directly. That view expires
+when the same workspace is used again, including by another layer. The
+in-kernel exit barrier completes every peer's output stores before consumers
+run, and the next input publication orders receive reuse after those consumers.
+Other column kernels return the tensor they write; callers consume the
+returned tensor without a separate borrowed-output request.
 
 Fused projection combines communication and GEMM in one kernel.
 Column projection combines all-gather, GEMM, and all-to-all.
@@ -528,6 +540,8 @@ scales.
 Fused projections require contiguous tensors with 16-byte aligned data
 pointers. An invalid layout raises before the local kernel launch. Callers
 must treat this as failure of the TP group.
+Contiguous one-row slices can retain a wider parent row stride; adapters
+normalize their view metadata without copying the contents.
 
 Prepared FP8 row buckets can transpose activation scales inside 128-row blocks
 so each K group's scales occupy consecutive shared-memory banks. The exchange

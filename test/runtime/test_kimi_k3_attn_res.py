@@ -450,6 +450,7 @@ class TestAttnResTests:
                     *,
                     delta=None,
                     block_write_idx=-1,
+                    out=None,
                 ):
                     del proj, norm, out_norm
                     events.append(
@@ -459,10 +460,15 @@ class TestAttnResTests:
                         prefix.add_(delta)
                     if block_write_idx >= 0:
                         blocks[block_write_idx].copy_(prefix)
-                    return torch.full_like(prefix, len(events))
+                    if out is None:
+                        return torch.full_like(prefix, len(events))
+                    return out.fill_(len(events))
 
                 class SelfAttention:
                     o_proj = None
+
+                    def projection_input(self, inputs, *, ctx):
+                        return None
 
                     def __call__(self, **kwargs):
                         events.append(("attention", kwargs["hidden_states"]))
@@ -1246,7 +1252,10 @@ class TestAttnResTests:
                         weight=object(), variance_epsilon=_EPS
                     ),
                     post_attention_layernorm=SimpleNamespace(weight=object()),
-                    self_attn=mock.Mock(return_value=object()),
+                    self_attn=mock.Mock(
+                        return_value=object(),
+                        projection_input=mock.Mock(return_value=None),
+                    ),
                     comm_manager=SimpleNamespace(
                         get_num_tokens=mock.Mock(return_value=(16, 16))
                     ),
@@ -1277,7 +1286,7 @@ class TestAttnResTests:
                 assert (residual) is (block_residual)
                 # Our own premixed input is consumed once.
                 layer._mix_into_attention.assert_called_once_with(
-                    hidden_states, block_residual, premixed
+                    hidden_states, block_residual, premixed, out=None
                 )
                 assert layer._premixed_input is None
                 next_layer._fused_attnres_graph_available.assert_called_once_with(

@@ -58,6 +58,7 @@ def attn_res_fwd_packed(
     out_norm_weight: torch.Tensor | None = None,
     delta: torch.Tensor | None = None,
     num_blocks: int | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused Attention-Residual forward (RMSNorm + per-candidate softmax + mix).
 
@@ -77,6 +78,7 @@ def attn_res_fwd_packed(
         delta: optional bf16 ``[T, B, H]`` added into ``layer_residual`` before
             it is used as the final candidate.
         num_blocks: selects a prefix of the block capacity (default: all).
+        out: Optional contiguous destination matching layer_residual.
 
     Returns:
         bf16 ``[T, B, H]`` mixed residual.
@@ -87,7 +89,7 @@ def attn_res_fwd_packed(
             f"num_blocks must be in [0, {block_residual.shape[0]}], got "
             f"{block_count}"
         )
-    output = torch.empty_like(layer_residual)
+    output = torch.empty_like(layer_residual) if out is None else out
     module = _load_attn_res_module()
     args = (layer_residual, delta, block_residual, res_weight, rms_weight)
     if out_norm_weight is not None:

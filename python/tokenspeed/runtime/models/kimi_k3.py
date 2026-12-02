@@ -469,6 +469,14 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
             skip_rope=True,  # K3 MLA is NoPE (mla_use_nope=True)
         )
 
+    def projection_input(
+        self, hidden_states: torch.Tensor, *, ctx: "ForwardContext"
+    ) -> torch.Tensor | None:
+        """Destination for the producer of this attention's projection input."""
+        if self.qkv_parallel is None:
+            return None
+        return self.fused_qkv_a_proj_with_mqa.projection_input(hidden_states, ctx=ctx)
+
     def _make_qkv_a_projection(
         self, *, quant_config: QuantizationConfig | None, prefix: str
     ) -> nn.Module:
@@ -972,6 +980,7 @@ def _apply_attn_res(
     *,
     delta: torch.Tensor | None = None,
     block_write_idx: int = -1,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """AttnRes mixing: a learned softmax attention over block-residual snapshots.
 
@@ -988,8 +997,13 @@ def _apply_attn_res(
     ``out_norm`` is given, the following RMSNorm is fused into the kernel
     epilogue and the normed mix is returned.
     """
-    if num_valid_blocks <= 0 and delta is None and block_write_idx < 0:
-        return prefix_sum if out_norm is None else out_norm(prefix_sum)
+    if (
+        num_valid_blocks <= 0
+        and delta is None
+        and block_write_idx < 0
+        and (out is None or out_norm is not None)
+    ):
+        return prefix_sum if out_norm is None else out_norm(prefix_sum, out=out)
 
     # Calls that do not append a snapshot only need the valid rows. Preserve the
     # tightly sliced contract used by backends without in-kernel snapshot writes.
@@ -1007,6 +1021,7 @@ def _apply_attn_res(
         delta=delta,
         num_valid_blocks=num_valid_blocks,
         block_write_idx=block_write_idx,
+        out=out,
     )
 
 
@@ -1874,6 +1889,14 @@ class KimiLinearKDA(nn.Module):
                     scale_fmt=None,
                 )
             )
+
+    def projection_input(
+        self, hidden_states: torch.Tensor, *, ctx: "ForwardContext"
+    ) -> torch.Tensor | None:
+        """Destination for the producer of this attention's projection input."""
+        if self.qkv_parallel is None:
+            return None
+        return self.qkvgb_proj.projection_input(hidden_states, ctx=ctx)
 
     def fuse_conv_weights(self) -> None:
         """Concatenate the loaded q/k/v conv kernels into ``self.conv_weights``.
@@ -4458,6 +4481,8 @@ class KimiLinearDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         block_residual: torch.Tensor,
         premixed: torch.Tensor | None = None,
+        *,
+        out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """AttnRes entry: mix the residual candidates into the attention input.
 
@@ -4479,7 +4504,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 self.input_layernorm.weight,
                 self.self_attention_res_norm.variance_epsilon,
                 _sliced_scratch(prefix_sum, 1, n_tok),
-                torch.empty_like(prefix_sum),
+                torch.empty_like(prefix_sum) if out is None else out,
             )
         else:
             h = _apply_attn_res(
@@ -4489,6 +4514,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 self.self_attention_res_norm,
                 self.prev_valid_blocks,
                 out_norm=self.input_layernorm,
+                out=out,
             )
         if self.is_block_write_layer:
             block_residual[self.block_write_idx] = prefix_sum  # snapshot
@@ -4625,6 +4651,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 self.self_attention_res_norm,
                 self.prev_valid_blocks,
                 out_norm=self.input_layernorm,
+                out=self.self_attn.projection_input(prefix_sum, ctx=ctx),
                 block_write_idx=(
                     self.block_write_idx if self.is_block_write_layer else -1
                 ),
@@ -4985,7 +5012,10 @@ class KimiLinearDecoderLayer(nn.Module):
             hidden_states = stream.unshard(hidden_states, block_residual)
 
         h, prefix_sum = self._mix_into_attention(
-            hidden_states, block_residual, premixed
+            hidden_states,
+            block_residual,
+            premixed,
+            out=self.self_attn.projection_input(hidden_states, ctx=ctx),
         )
         # The mlp-side mixing's block partial hides under attention on the aux
         # stream (blocks are final for this layer once the snapshot above ran);

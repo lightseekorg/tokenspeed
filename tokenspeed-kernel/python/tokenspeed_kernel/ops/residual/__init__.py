@@ -153,6 +153,7 @@ def attn_res_fwd(
     delta=None,
     num_valid_blocks=None,
     block_write_idx=-1,
+    out=None,
 ):
     """Fused Attention-Residual forward.
 
@@ -175,12 +176,20 @@ def attn_res_fwd(
             it participates in the AttnRes mix.
         num_valid_blocks: Number of leading snapshots to include. Defaults to
             all rows in ``block_residual``.
+        out: Optional contiguous destination matching layer_residual.
         block_write_idx: Optional snapshot row receiving the updated layer
             residual. It must immediately follow the valid snapshots.
 
     Returns:
         bf16 ``[T, H]`` mixed residual (normed when ``out_norm_weight`` given).
     """
+    if out is not None and (
+        out.shape != layer_residual.shape
+        or out.dtype != layer_residual.dtype
+        or out.device != layer_residual.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("AttnRes out must be contiguous and match layer_residual")
     output_eps = (
         eps if out_norm_weight is None or out_norm_eps is None else out_norm_eps
     )
@@ -207,6 +216,7 @@ def attn_res_fwd(
         delta=delta,
         num_valid_blocks=valid_blocks,
         block_write_idx=block_write_idx,
+        out=out,
     )
 
 

@@ -49,6 +49,7 @@ def _worker(
         cute_dsl_fused_bf16_dp_row_linear,
         cute_dsl_fused_fp8_dp_column_linear,
         cute_dsl_fused_fp8_dp_row_linear,
+        fused_tp_column_input_buffer,
     )
 
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
@@ -235,22 +236,44 @@ def _worker(
             input_size,
             output_size,
         )
-        assert state.quantized == quantized
         dispatch_rows = 64 if quantized or kind == "row" else 32
 
         def project(x, counts, out):
             if kind == "column":
-                fused = backend.try_fused_dp_column_linear(
-                    x, weight, weight_scales, counts, out, workspace
+                if not x.is_contiguous():
+                    backend.try_fused_dp_column_linear(
+                        x, weight, weight_scales, counts, workspace
+                    )
+                destination = backend.dp_column_input_buffer(counts, workspace)
+                if destination is not None:
+                    destination.copy_(x)
+                    x = destination
+                result = backend.try_fused_dp_column_linear(
+                    x, weight, weight_scales, counts, workspace
                 )
+                selected = result is not None
+                assert selected == (max(counts) >= dispatch_rows), (kind, counts)
+                if result is None:
+                    destination = fused_tp_column_input_buffer(state, counts)
+                    if destination is not None:
+                        destination.copy_(x)
+                        x = destination
+                    result = run(
+                        state,
+                        x,
+                        weight,
+                        weight_scales,
+                        counts,
+                        None if destination is not None else out,
+                    )
+                out.copy_(result)
             else:
-                fused = backend.try_fused_dp_row_linear(
+                selected = backend.try_fused_dp_row_linear(
                     x, None, weight, weight_scales, counts, out, workspace
                 )
-            assert fused == (max(counts) >= dispatch_rows), (kind, counts)
-            if not fused:
-                # Keep native coverage for batches below the runtime cutoff.
-                run(state, x, weight, weight_scales, counts, out)
+                assert selected == (max(counts) >= dispatch_rows), (kind, counts)
+                if not selected:
+                    run(state, x, weight, weight_scales, counts, out)
 
         # Give every rank invalid operands so the test can catch the error
         # without leaving a peer inside a collective.
@@ -273,6 +296,17 @@ def _worker(
                 )
 
         inputs = [values((counts[rank], input_size)) for counts in counts_list]
+        for index, x in enumerate(inputs):
+            if x.shape[0] == 1:
+                inputs[index] = x.new_empty((1, input_size + 128))[:, :input_size]
+                inputs[index].copy_(x)
+
+        def output_buffer(x):
+            padding = 128 if x.shape[0] == 1 else 0
+            return x.new_full((x.shape[0], output_size + padding), float("nan"))[
+                :, :output_size
+            ]
+
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         skew_ranks = not quantized and (kind == "row" or capacity >= 512)
@@ -284,15 +318,13 @@ def _worker(
                 expected = reference(x, counts)
                 if skew_ranks:
                     torch.cuda._sleep(25000 * ((rank + case_index) % world_size))
-                out = torch.full_like(expected, float("nan"))
+                out = output_buffer(expected)
                 project(x, counts, out)
                 torch.testing.assert_close(out, expected, rtol=0, atol=0)
                 retained.append((out, expected))
 
         stream.synchronize()
-        graph_outputs = [
-            x.new_full((x.shape[0], output_size), float("nan")) for x in inputs
-        ]
+        graph_outputs = [output_buffer(x) for x in inputs]
         graph = torch.cuda.CUDAGraph()
         # Match the runtime capture guard: CUDA object destructors must not
         # run while the stream is being captured.
@@ -348,8 +380,24 @@ def _worker(
         x = values((counts[rank], input_size))
         ref = reference(x, counts)
         out = torch.full_like(ref, float("nan"))
+        destination = (
+            fused_tp_column_input_buffer(state, counts) if kind == "column" else None
+        )
+        if destination is not None:
+            destination.copy_(x)
+            x = destination
         torch.testing.assert_close(
-            run(state, x, weight, weight_scales, counts, out), ref, rtol=0, atol=0
+            run(
+                state,
+                x,
+                weight,
+                weight_scales,
+                counts,
+                None if destination is not None else out,
+            ),
+            ref,
+            rtol=0,
+            atol=0,
         )
         state.close()
         # Caller-owned outputs survive later calls and workspace replacement.
@@ -384,7 +432,7 @@ def _launch_bf16_projection(
 
 @pytest.mark.parametrize(
     ("kind", "world_size"),
-    (("column", 2), ("column", 4), ("row", 2)),
+    (("column", 2), ("column", 4), ("row", 2), ("row", 4)),
 )
 def test_native_bf16_tp_projection(tmp_path, kind, world_size):
     _launch_bf16_projection(

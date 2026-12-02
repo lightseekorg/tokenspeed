@@ -146,39 +146,40 @@ def prepare_projection_collectives(
     return backend.prepare_projection(spec, scratch_pool)
 
 
+def dp_column_input_buffer(
+    owner_rows: tuple[int, ...],
+    workspace: ProjectionWorkspace,
+    backend: CommBackend | None,
+) -> torch.Tensor | None:
+    """Return the selected column projection's input view for its producer.
+
+    None means the selected path accepts ordinary producer-owned inputs.
+    Use the same counts and backend for the subsequent projection.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.dp_column_input_buffer(owner_rows, workspace)
+
+
 def try_fused_dp_column_linear(
     tensor: torch.Tensor,
     weight: torch.Tensor,
     weight_scales: torch.Tensor | None,
     owner_rows: tuple[int, ...],
-    out: torch.Tensor,
     workspace: ProjectionWorkspace,
     backend: CommBackend | None,
-) -> bool:
-    """Attempt a fused DP column-parallel linear operation on locally owned rows.
+) -> torch.Tensor | None:
+    """Return fused column output, or None when the ordinary path is selected.
 
-    Fuses input all-gather, quantization, GEMM, and inverse all-to-all so each
-    owner receives all output channels for its own input rows.
-
-    Args:
-        tensor: Full input channels for this owner's physical token rows.
-        weight: Local output-channel shard of the linear weight.
-        weight_scales: Block-FP8 weight scales, or None for unsupported formats.
-        owner_rows: Physical counts in subgroup order, including graph padding.
-        out: Destination for this owner's complete output channels.
-        workspace: Collectively prepared scratch for this linear operation.
-        backend: Backend used to prepare the workspace; None selects the global
-            backend.
-
-    Returns:
-        True when the fused operation wrote out. False leaves out untouched so
-        the caller can run the ordinary all-gather, GEMM, and all-to-all path.
-        Invalid inputs and execution failures remain visible.
+    Inputs are full-channel local rows; weight is an output-channel shard.
+    owner_rows includes graph padding, in subgroup order. A returned tensor
+    may borrow workspace storage until the next call on that workspace.
+    Execution errors propagate; None is only an eligibility decision.
     """
     if backend is None:
         backend = get_global_backend()
     return backend.try_fused_dp_column_linear(
-        tensor, weight, weight_scales, owner_rows, out, workspace
+        tensor, weight, weight_scales, owner_rows, workspace
     )
 
 

@@ -155,7 +155,6 @@ def _worker(rank, rendezvous):
     prepare_dp_linear_communication(attention, m, torch.bfloat16, backend)
     native = modules[0].projection_workspace.fused_column
     assert native is modules[1].projection_workspace.fused_column
-    assert native.input_multicast_ptr != 0
     ctx = ForwardContext(
         attn_backend=None,
         token_to_kv_pool=None,
@@ -173,17 +172,26 @@ def _worker(rank, rendezvous):
     first_columns = (logical_indices * weights[0]) % k
     second_columns = (logical_indices * weights[1]) % k
 
+    def input_for(layer, values, context):
+        destination = layer.projection_input(values, ctx=context)
+        if destination is not None:
+            torch.mul(values, 1, out=destination)
+            return destination
+        return values
+
     def project(layer, values, context):
         return layer._project_qkv_gate_a(
-            values,
+            input_for(layer, values, context),
             context,
             comm_manager=None,
             block_scale=None,
             attnres_partial_args=None,
         )
 
-    # A normal projection output remains valid after other invocations.
-    retained, _ = modules[0](x, ctx=ctx)
+    # A consumer explicitly retains results needed after workspace reuse.
+    retained, _ = modules[0](input_for(attention[0], x, ctx), ctx=ctx)
+    assert retained.data_ptr() == native.receive.data_ptr()
+    retained = retained.clone()
     expected_retained = x[:, first_columns]
     borrowed = project(attention[0], x, ctx)
     torch.testing.assert_close(
@@ -202,7 +210,7 @@ def _worker(rank, rendezvous):
         collective_global_num_tokens=[short_rows] * world,
     )
     short_output = project(attention[0], x[:short_rows], short_ctx)
-    assert short_output[0].data_ptr() != native.receive.data_ptr()
+    assert short_output[0].data_ptr() == native.receive.data_ptr()
     torch.testing.assert_close(
         torch.cat(short_output, dim=1), expected_retained[:short_rows], rtol=0, atol=0
     )
@@ -220,8 +228,11 @@ def _worker(rank, rendezvous):
             first = project(attention[0], x, ctx)
             torch.cuda._sleep(75000 * ((rank + 2) % world))
             torch.cat(first, dim=1, out=saved)
-            short, _ = modules[0](x[:short_rows], ctx=short_ctx)
-            assert short.data_ptr() != native.receive.data_ptr()
+            short, _ = modules[0](
+                input_for(attention[0], x[:short_rows], short_ctx), ctx=short_ctx
+            )
+            assert short.data_ptr() == native.receive.data_ptr()
+            short = short.clone()
             second = project(attention[1], other, ctx)
     finally:
         if gc_enabled:

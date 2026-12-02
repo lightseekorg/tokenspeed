@@ -42,6 +42,9 @@ from tokenspeed_kernel.signature import (
 )
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_column_projection import (
+        Bf16TPColumnProjectionState,
+    )
     from tokenspeed_kernel.ops.communication._cute_dsl.fused_tp_projection import (
         FusedTPProjectionState,
     )
@@ -84,8 +87,11 @@ def create_fused_tp_column_projection_state(
     output_size: int,
     *,
     weight_dtype: torch.dtype,
-) -> "FusedTPProjectionState":
+) -> "FusedTPProjectionState | Bf16TPColumnProjectionState":
     """Allocate and compile column-projection state before graph capture.
+
+    BF16 TP4 groups get the pull-overlapped kernel, whose callers write their
+    rows into ``state.input_view`` and receive a view of its receive buffer.
 
     Args:
         group: Two, four, or eight NVLink-connected peers, in output-shard order.
@@ -98,12 +104,19 @@ def create_fused_tp_column_projection_state(
     Returns:
         Model-owned state; serialize calls and close after destroying graphs.
     """
+    from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_column_projection import (
+        Bf16TPColumnProjectionState,
+    )
     from tokenspeed_kernel.ops.communication._cute_dsl.fused_tp_projection import (
         FusedTPProjectionState,
     )
 
     if weight_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
         raise ValueError("Fused TP projection requires BF16 or E4M3 weights")
+    if weight_dtype == torch.bfloat16 and group.size() == 4:
+        return Bf16TPColumnProjectionState(
+            group, device, max_rows, input_size, output_size
+        )
     return FusedTPProjectionState(
         group,
         device,
@@ -112,6 +125,21 @@ def create_fused_tp_column_projection_state(
         output_size,
         row_parallel=False,
         quantized=weight_dtype == torch.float8_e4m3fn,
+    )
+
+
+def fused_tp_column_input_buffer(
+    state, owner_rows: tuple[int, ...]
+) -> torch.Tensor | None:
+    """Return the selected column kernel's producer destination, when required."""
+    from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_column_projection import (
+        Bf16TPColumnProjectionState,
+    )
+
+    return (
+        state.input_view(owner_rows)
+        if isinstance(state, Bf16TPColumnProjectionState)
+        else None
     )
 
 
@@ -196,6 +224,14 @@ def fused_tp_column_projection_supported(
     aligned_output = output_size % (group_size * 128) == 0
     if weight_dtype == torch.float8_e4m3fn:
         return aligned_output
+    if weight_dtype == torch.bfloat16 and group_size == 4:
+        from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_column_projection import (
+            bf16_tp_column_projection_supported,
+        )
+
+        return bf16_tp_column_projection_supported(
+            group_size, input_size, output_size, device
+        )
     # BF16 TP4 DSA QKV-A uses 96-channel alignment for each output shard.
     dsa_tp4_shape = group_size == 4 and (input_size, output_size) == (7168, 14592)
     return (
@@ -714,28 +750,48 @@ if current_platform().is_nvidia:
         priority=Priority.SPECIALIZED,
     )
     def cute_dsl_fused_bf16_dp_column_linear(
-        state: "FusedTPProjectionState",
+        state: "FusedTPProjectionState | Bf16TPColumnProjectionState",
         inputs: torch.Tensor,
         weight: torch.Tensor,
         weight_scales: None,
         owner_rows: tuple[int, ...],
-        out: torch.Tensor,
+        out: torch.Tensor | None,
     ) -> torch.Tensor:
         """Run BF16 all-gather, column GEMM and inverse all-to-all together.
 
+        A TP4 state (``Bf16TPColumnProjectionState``) pulls inputs inside its
+        GEMM and returns its receive buffer; other states write ``out``.
+
         Args:
             state: Collectively prepared BF16 state, used serially on one stream.
-            inputs: Contiguous BF16 [R, K] rows owned by this rank.
+            inputs: Contiguous BF16 [R, K] rows owned by this rank; for a TP4
+                state, ``state.input_view(owner_rows)`` written by the caller.
             weight: Contiguous BF16 [N/P, K] output-channel shard.
             weight_scales: Explicit None; BF16 operands are not quantized.
             owner_rows: Physical row counts in group-rank order on every peer;
                 counts may differ or be zero.
-            out: Caller-owned contiguous BF16 [R, N] destination.
+            out: Caller-owned contiguous BF16 [R, N] destination; None for a
+                TP4 state.
 
         Returns:
-            out, valid across later calls and state teardown. Destroy graphs
-            referencing state before closing it collectively.
+            For a TP4 state, a [R, N] view of its receive buffer, valid until
+            the next call on that state; otherwise out, valid across later
+            calls and state teardown. Destroy graphs referencing state before
+            closing it collectively.
         """
+        from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_column_projection import (
+            Bf16TPColumnProjectionState,
+        )
+
+        if isinstance(state, Bf16TPColumnProjectionState):
+            if weight_scales is not None or out is not None:
+                raise ValueError(
+                    "The BF16 TP4 column projection takes no scales and returns "
+                    "its receive buffer instead of writing out"
+                )
+            return state.run(inputs, weight, owner_rows)
+        if out is None:
+            raise ValueError("BF16 column projection requires out")
         return state.run(inputs, weight, weight_scales, owner_rows, out)
 
     @register_kernel(

@@ -165,18 +165,26 @@ def _projection_sleep_worker(rank, rendezvous):
                 self.graph.reset()
             self.graph = self.output = None
 
+        def project(self):
+            destination = self.model_runner.model.projection_input(
+                self.inputs, ctx=self.ctx
+            )
+            if destination is not None:
+                torch.add(self.inputs, 0, out=destination)
+            return self.model_runner.model.forward_intermediate(
+                self.inputs if destination is None else destination, ctx=self.ctx
+            )
+
         def capture_graphs(self, *, entries, observer):
             assert entries is None
             self.graph = torch.cuda.CUDAGraph()
             self.stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(self.stream):
-                self.model_runner.model.forward_intermediate(self.inputs, ctx=self.ctx)
+                self.project()
             with saver.cuda_graph(
                 self.graph, pool=None, stream=self.stream, tag="cuda_graph"
             ):
-                self.output = self.model_runner.model.forward_intermediate(
-                    self.inputs, ctx=self.ctx
-                ).clone()
+                self.output = self.project().clone()
 
         def replay(self):
             self.graph.replay()
@@ -218,12 +226,19 @@ def _projection_sleep_worker(rank, rendezvous):
     host = HostDataPlane(
         handle,
         profiler=None,
-        regions=memory_regions(handle, saver, nccl_suspendable=True),
+        regions=memory_regions(
+            handle,
+            saver,
+            graph_tag="cuda_graph",
+            nccl_suspendable=True,
+            synchronize_kv_before_registration=False,
+        ),
         report_compiles=False,
         max_encoder_tokens=None,
         attn_tp_cpu_group=cpu_group,
         epd_publisher=None,
         starting=False,
+        defer_recurrent_state=False,
         replica_memory_transitions=False,
     )
     executor.capture_graphs(entries=None, observer=None)
@@ -232,7 +247,9 @@ def _projection_sleep_worker(rank, rendezvous):
         workspace = model.projection_workspace
         native = workspace.fused_column
         assert native is not None
-        symmetric_bytes = native.a.nbytes + native.receive.nbytes
+        symmetric_bytes = (
+            native.inputs.nbytes + native.receive.nbytes + native.control.nbytes
+        )
         host.release_memory(["weights", "cuda_graph"])
         torch.cuda.empty_cache()
         free_before = torch.cuda.mem_get_info(device)[0]

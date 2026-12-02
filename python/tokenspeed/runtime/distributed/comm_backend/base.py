@@ -131,17 +131,22 @@ class CommBackend(ABC):
 
         return prepare_projection_workspace(spec, self, scratch_pool)
 
+    def dp_column_input_buffer(
+        self, owner_rows: tuple[int, ...], workspace: "ProjectionWorkspace"
+    ) -> torch.Tensor | None:
+        """Return backend-owned producer storage, or None for ordinary inputs."""
+        return None
+
     def try_fused_dp_column_linear(
         self,
         tensor: torch.Tensor,
         weight: torch.Tensor,
         weight_scales: torch.Tensor | None,
         owner_rows: tuple[int, ...],
-        out: torch.Tensor,
         workspace: "ProjectionWorkspace",
-    ) -> bool:
-        """Run fused DP column-linear, or leave out untouched and return False."""
-        return False
+    ) -> torch.Tensor | None:
+        """Return fused output, or None when the ordinary path is selected."""
+        return None
 
     def try_fused_dp_row_linear(
         self,

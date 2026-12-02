@@ -316,3 +316,27 @@ at KVP 8 (`2 * 8 * 8 MiB`), beside the 32 MiB byte workspace
 per-rank gather of 120 KiB takes 6.7 us (NCCL 23.6 us), 944 KiB 18.1 us
 (46.3 us), 1.84 MiB 31.5 us (47.7 us), 3.69 MiB 59.4 us (72.2 us), and
 7.38 MiB 124 us (137 us).
+
+
+## BF16 TP4 column projection
+
+`create_fused_tp_column_projection_state` prepares the BF16 TP4 implementation
+on SM100/SM103 with NVLink multicast. Its producer writes into
+`fused_tp_column_input_buffer(state, owner_rows)`; the projection returns the
+owner's receive-buffer view. Every rank supplies the same physical row counts,
+including empty owners. Calls are serialized on one stream, and consumers must
+finish before that workspace is reused. There is no input staging or output
+copy. Other weight formats and group sizes retain the existing implementation.
+
+Dedicated warps pull peer input rows in K groups while a persistent two-CTA
+BF16 GEMM computes. Output subtiles go directly to each owner's receive buffer;
+a local-grid join and cross-rank exit barrier complete the peer stores before
+return. Pull counters reset only after all local work retires, so row counts
+may change between calls and CUDA graphs. Owner offsets align to 32 rows.
+
+A shape-derived wave rule picks the smallest token tile whose GEMM wave count
+equals that of the largest supported tile. All reachable tile variants compile
+and warm during preparation. Runtime row counts do not specialize the kernel.
+Prepare before graph capture and close collectively after destroying graphs;
+release/resume rebuilds the symmetric workspace through the existing
+communication lifecycle.
