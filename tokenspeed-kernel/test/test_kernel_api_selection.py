@@ -1673,6 +1673,7 @@ def _attention_decode(
         max_seqlen_q=1,
         solution=solution,
         block_draft=False,
+        batch_invariant=False,
     )
 
 
@@ -4522,7 +4523,7 @@ def test_kimi3_mxfp4_situ_selection_on_cdna4(
     # Only the TP applies read the fused router's expert sort, at the decode
     # widths it sorts itself.
     if ep_size == 1:
-        assert plan["sorted_route_rows"] == frozenset(range(8, 193))
+        assert plan["sorted_route_rows"] == frozenset(range(2, 289))
         assert plan["sorted_route_block_size"] == 16
     else:
         assert plan["sorted_route_rows"] == frozenset()
@@ -5098,7 +5099,6 @@ def test_gluon_mxfp4_gfx1250_situ_apply_forwards_activation(
         "PC", (), {"b_mx_scale": object(), "out_dtype": torch.bfloat16}
     )()
     output = torch.empty((1, 16), dtype=torch.bfloat16)
-    w._situ_output_buffer = output
     x = torch.empty_like(output)
     router_logits = torch.empty((1, num_experts), dtype=torch.float32)
     topk_weights = torch.ones((1, num_experts), dtype=torch.float32)
@@ -5112,6 +5112,7 @@ def test_gluon_mxfp4_gfx1250_situ_apply_forwards_activation(
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        out=output,
     )
 
     assert out == "sentinel"

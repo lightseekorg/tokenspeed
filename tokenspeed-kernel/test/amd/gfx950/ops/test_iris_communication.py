@@ -489,6 +489,7 @@ def _ar_worker_main(
                 reference=state,
             )
             _check_gated_projection_attnres(lamport_k3, rank, device)
+            _check_attnres_bank(lamport_k3, rank, device)
     finally:
         dist.destroy_process_group()
 
@@ -847,6 +848,124 @@ def _check_all_reduce_residual_attnres(
                 atol=2e-2,
                 rtol=2e-2,
             )
+
+
+def _check_attnres_bank(k3_state, rank: int, device) -> None:
+    """The bank two-shot against the reduction followed by ``attn_res_fwd``."""
+    from tokenspeed_kernel.ops.residual import attn_res_fwd
+
+    state = k3_state.attnres
+    hidden = 7168
+    assert state.bank_max_rows == 32
+
+    def oracle(local, residual, history, num_blocks, weights):
+        every = [torch.empty_like(local) for _ in range(8)]
+        dist.all_gather(every, local)
+        total = sum(peer.float() for peer in every).to(torch.bfloat16)
+        prefix = (
+            total
+            if residual is None
+            else (total.float() + residual.float()).to(torch.bfloat16)
+        )
+        if num_blocks == 0:
+            x = prefix.float()
+            norm = torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5)
+            return (x * norm * weights[2].float()).to(torch.bfloat16), prefix
+        mixed = attn_res_fwd(
+            prefix.clone(),
+            history[:num_blocks],
+            weights[0],
+            weights[1],
+            1e-6,
+            out_norm_weight=weights[2],
+            out_norm_eps=1e-5,
+            num_valid_blocks=num_blocks,
+        )
+        return mixed, prefix
+
+    def check(actual, expected) -> None:
+        torch.testing.assert_close(
+            actual[1].view(torch.int16), expected[1].view(torch.int16), atol=0, rtol=0
+        )
+        # The finisher scores the snapshots in another order and rounds the
+        # mix to BF16 before the output norm.
+        torch.testing.assert_close(
+            actual[0].float(), expected[0].float(), atol=1e-3, rtol=2**-6
+        )
+
+    shared = torch.Generator(device=device).manual_seed(5309)
+    store = torch.randn((11, 32, hidden), generator=shared, device=device).to(
+        torch.bfloat16
+    )
+    weights = (
+        (torch.randn(hidden, generator=shared, device=device) * 0.05).to(
+            torch.bfloat16
+        ),
+        (1 + 0.1 * torch.randn(hidden, generator=shared, device=device)).to(
+            torch.bfloat16
+        ),
+        torch.randn(hidden, generator=shared, device=device).to(torch.bfloat16),
+    )
+    generator = torch.Generator(device=device).manual_seed(5309 + rank)
+    for rows, num_blocks, has_residual in (
+        (1, 0, True),
+        (7, 1, False),
+        (16, 4, True),
+        (32, 11, True),
+    ):
+        local = (
+            torch.randn((rows, hidden), generator=generator, device=device) * 0.3
+        ).to(torch.bfloat16)
+        residual = (
+            torch.randn((rows, hidden), generator=shared, device=device).to(
+                torch.bfloat16
+            )
+            if has_residual
+            else None
+        )
+        # Rows of a wider snapshot store, as the model slices its decode rows.
+        history = store[:, :rows]
+        assert state.bank_supported(local, residual, history, num_blocks, weights)
+        expected = oracle(local, residual, history, num_blocks, weights)
+        for _ in range(3):
+            check(
+                state.bank(
+                    local,
+                    residual,
+                    history,
+                    num_blocks,
+                    weights,
+                    score_eps=1e-6,
+                    output_eps=1e-5,
+                ),
+                expected,
+            )
+
+        graph = torch.cuda.CUDAGraph()
+        dist.barrier()
+        with torch.cuda.graph(graph):
+            graph_outputs = state.bank(
+                local,
+                residual,
+                history,
+                num_blocks,
+                weights,
+                score_eps=1e-6,
+                output_eps=1e-5,
+            )
+        dist.barrier()
+        for replay in range(3):
+            local.copy_(
+                torch.randn(local.shape, generator=generator, device=device)
+                * (replay + 1)
+            )
+            expected = oracle(local, residual, history, num_blocks, weights)
+            dist.barrier()
+            if rank == replay:
+                time.sleep(0.005)
+            graph.replay()
+            torch.cuda.synchronize()
+            check(graph_outputs, expected)
 
 
 def _check_gated_projection_attnres(k3_state, rank: int, device) -> None:

@@ -32,6 +32,7 @@ mod codec;
 pub mod control;
 pub mod disk;
 pub mod encode;
+mod epd_admission;
 pub mod eplb;
 pub mod event_loop;
 pub mod grammar;

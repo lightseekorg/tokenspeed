@@ -299,12 +299,11 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
             active->admission.storage_hold = std::move(saved_base);
         }
     }
-    if (request == nullptr) {
+    if (request == nullptr || request->Is<fsm::Finished>()) {
         return;
     }
     if (request->Is<fsm::PdTransferring>()) {
-        // It ended while landing: the reads have stopped, its pages go back.
-        handleEvent(pd::TransferStoppedEvent{event.request_id});
+        retireStoppedTransfer(request, fsm::PdTransferring::Owner::PeerFetch);
         return;
     }
     const auto* landing = request->GetIf<fsm::PeerLanding>();
@@ -445,6 +444,12 @@ std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& 
         peer_host_landings_->Start(prompt, grant->lookup.request_id, lease, grant->lookup.holder, local, &retry);
     if (!started) return std::nullopt;
     peer_host_grants_.erase(it);
+    if (config_.peer_config->versioned_shards) {
+        started->fetch.prefix_hashes.assign(hashes.begin(), hashes.end());
+        started->fetch.tokens.assign(tokens.begin(), tokens.end());
+        peer_target_attempts_.emplace(started->fetch.request_id, lease);
+        peer_target_holds_.emplace(lease, peer_host_landings_->Blocks(started->lease.OperationId()));
+    }
     grant->landing = std::move(started->lease);
     return std::move(started->fetch);
 }
@@ -491,6 +496,15 @@ void Scheduler::startPeerHostLanding(Request& request) {
     spdlog::debug("[Peer] rid={} lands [{}, {}) from {} into Host ({} blocks)", request.Id(),
                   started->fetch.begin_tokens, hit.num_tokens, request.PeerHolder(),
                   started->fetch.destinations.size());
+    if (config_.peer_config->versioned_shards) {
+        peer_target_attempts_.emplace(request.Id(), hit.lease);
+        peer_target_holds_.emplace(hit.lease, peer_host_landings_->Blocks(started->lease.OperationId()));
+        started->fetch.checkpoint = std::move(hit.checkpoint);
+        const auto hashes = request.PromptPrefixHashes(hit.num_tokens / config_.prefix_granularity);
+        started->fetch.prefix_hashes.assign(hashes.begin(), hashes.end());
+        const auto tokens = request.TokenSlice(0, hit.num_tokens);
+        started->fetch.tokens.assign(tokens.begin(), tokens.end());
+    }
     peer_host_fetches_.push_back(std::move(started->fetch));
     // The runtime always reports the landing (PeerFetchDone), after its
     // answers' deadlines or its quarantine: no soft deadline of its own.

@@ -93,7 +93,7 @@ on:
         default: "b200-4gpu,gb200-4gpu,slurm-gb200-4gpu"
         type: string
       task_types:
-        description: "Comma-separated task types (ut,server_smoke,eval,perf)"
+        description: "Comma-separated task types (ut,eval,perf)"
         required: true
         default: "eval,perf"
         type: string
