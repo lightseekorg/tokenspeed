@@ -72,15 +72,25 @@ _LARGEM_SHAPES = {
     (7168, 1536),
     (7168, 2112),
     (7168, 3584),
+    (7168, 3648),
     (7168, 6288),
     (7168, 8448),
 }
+# Past these rows hipBLASLt measured faster over the rest of the range.
+_LARGEM_MAX_M = {(7168, 1536): 2560}
+# From this K the 128 x 64 dense tiles, where one wave of them covers the
+# output, beat the large-M kernel's 128 x 128 tiles; shorter K loses to them.
+_LARGEM_DENSE_MIN_K = 1024
 
 
 def use_gluon_largem_gfx1250(m: int, k: int, n: int) -> bool:
     """Return whether CDNA5 large-M WMMA accepts this K3 projection shape."""
 
-    return m >= _LARGEM_MIN_M and (k, n) in _LARGEM_SHAPES
+    return (
+        m >= _LARGEM_MIN_M
+        and (k, n) in _LARGEM_SHAPES
+        and m <= _LARGEM_MAX_M.get((k, n), m)
+    )
 
 
 def _wmma_tdm_dense_launch_metadata(grid, kernel, args):
@@ -1765,12 +1775,13 @@ def gluon_mm_a16w16_largem_gfx1250(
     *,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run K3 BF16 projections on one CDNA5 WMMA kernel launch.
+    """Run K3 BF16 projections on CDNA5 WMMA kernels.
 
     From ``_LARGEM_WIDE_M`` rows this is the eight-wave warp pipeline kernel with
-    256 x 256 tiles; fewer rows use the four-warp 128 x 128 kernel. Either
-    covers the whole output, including ragged M and N edges, rather than
-    having the caller peel them off into vendor calls.
+    256 x 256 tiles; fewer rows use the four-warp 128 x 128 kernel, unless one
+    wave of the general GEMM's dense tiles covers a narrow output (see
+    ``_LARGEM_DENSE_MIN_K``). Each covers the whole output, including ragged M
+    and N edges, rather than having the caller peel them off into vendor calls.
     """
 
     if A.ndim != 2 or B.ndim != 2 or A.shape[1] != B.shape[1]:
@@ -1810,7 +1821,22 @@ def gluon_mm_a16w16_largem_gfx1250(
             "gfx1250 large-M output must be contiguous BF16 with shape "
             f"{(m, n)} on {A.device}"
         )
-    _launch_largem(A, B, out)
+    tiles = _mm_a16w16_tiles(m, n, k) if k >= _LARGEM_DENSE_MIN_K else None
+    if tiles is None:
+        _launch_largem(A, B, out)
+        return out
+    block_m, block_n, block_k, num_buffers, warp_bases, split_k = tiles
+    _launch_wmma_tdm_dense_tiles(
+        A,
+        B,
+        out,
+        block_m=block_m,
+        block_n=block_n,
+        block_k=block_k,
+        num_buffers=num_buffers,
+        warp_bases=warp_bases,
+        split_k=split_k,
+    )
     return out
 
 
