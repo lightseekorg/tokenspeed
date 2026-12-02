@@ -2071,10 +2071,9 @@ def _precomputed_topk_route_small_m_gfx1250_kernel(
     row_ids = gl.load(topk_ids_ptr + row, mask=row_mask & is_chunk, other=E)
     row_weights = gl.load(topk_weights_ptr + row, mask=row_mask & is_chunk, other=0.0)
 
-    # Invalid ids count in bin E, after every expert; padding lanes go to the
-    # unused bin E + 1 so the atomics need no mask.
+    # Invalid ids count in bin E, after every expert. Padding lanes are masked
+    # off: aimed at one spare bin, their atomics serialized on its address.
     key = gl.where((ids >= 0) & (ids < E), ids, E)
-    key = gl.where(gate_mask, key, E + 1)
     # One LDS atomic per row builds both histograms: the low 16 bits count all
     # rows of an expert, the high 16 bits those before this chunk (G < 2^15).
     increment = gl.where(gate < start, 65537, 1)
@@ -2084,7 +2083,7 @@ def _precomputed_topk_route_small_m_gfx1250_kernel(
         shared_layout,
         gl.zeros([EP], gl.int32, layout=expert_layout),
     )
-    counts_smem.atomic_scatter_add(increment, key, axis=0)
+    counts_smem.atomic_scatter_add(increment, key, axis=0, mask=gate_mask)
     counts = counts_smem.load(expert_layout)
     histogram = counts & 0xFFFF
     exclusive = gl.cumsum(histogram, 0) - histogram
@@ -2150,12 +2149,11 @@ def _precomputed_topk_route_small_m_gfx1250_kernel(
             )
 
 
-_SMALL_ROUTE_MAX_TOKENS = 512
-_SMALL_ROUTE_MAX_GATES = 2048
-# A route that also quantizes the MoE input keeps the one-launch kernel up to
-# its token limit: from 342 to 512 DSV4.1 tokens it beat the staged route, with
-# the quantize on its stage 4, by 5-9 us per layer.
-_MXFP4_SMALL_ROUTE_MAX_GATES = 3072
+# The histogram packs two counts of up to G into each int32, so G < 2^15.
+# Below that the one launch beat the staged route's four at every measured
+# batch, with or without a quantize riding it: 896 experts top-16 up to 2040
+# tokens (19.5 vs 29.8 us), 384 top-6 and 256 top-8 alike.
+_SMALL_ROUTE_MAX_GATES = (1 << 15) - 1
 _SMALL_ROUTE_NUM_WARPS = 4
 # Rows per placement program. Every program rebuilds the full histogram, while
 # the in-chunk rank costs CHUNK^2 compares; 64 rows measured fastest from 4 to
@@ -2198,12 +2196,11 @@ def _precomputed_topk_route_small_m_gfx1250(
         raise ValueError("unsupported gfx1250 small-M precomputed route")
     tokens, topk = map(int, topk_ids.shape)
     gates = tokens * topk
-    if not (1 <= tokens <= _SMALL_ROUTE_MAX_TOKENS and 0 < topk <= num_experts <= 1024):
+    if not (tokens >= 1 and 0 < topk <= num_experts <= 1024):
         raise ValueError("unsupported gfx1250 small-M route shape")
-    if gates > _MXFP4_SMALL_ROUTE_MAX_GATES:
+    if gates > _SMALL_ROUTE_MAX_GATES:
         raise ValueError(
-            "gfx1250 small-M route supports at most "
-            f"{_MXFP4_SMALL_ROUTE_MAX_GATES} rows"
+            f"gfx1250 small-M route supports at most {_SMALL_ROUTE_MAX_GATES} rows"
         )
     if topk_ids.dtype != torch.int32:
         topk_ids = topk_ids.to(torch.int32)
@@ -2318,8 +2315,8 @@ def _precomputed_topk_route_small_m_gfx1250(
             E=num_experts,
             TOPK=topk,
             GP=max(_route_next_pow2(gates), lanes),
-            # Bin E collects invalid ids and bin E + 1 padding rows.
-            EP=max(_route_next_pow2(num_experts + 2), lanes),
+            # Bin E collects invalid ids.
+            EP=max(_route_next_pow2(num_experts + 1), lanes),
             CH=_SMALL_ROUTE_CHUNK,
             MAX_BLOCKS_POW2=max(_route_next_pow2(max_blocks), lanes),
             NB=_ROUTE_NB,
@@ -3005,17 +3002,10 @@ def _route_from_topk(
     return ragged_metadata, gather_indx, scatter_indx, gate_scal
 
 
-def _uses_small_route(
-    topk_ids: torch.Tensor,
-    num_experts: int,
-    max_gates: int = _SMALL_ROUTE_MAX_GATES,
-) -> bool:
-    # The one-launch bounded route wins in four paired whole-model repeats and
-    # preserves the canonical M1 path. Each of its programs re-reads every id,
-    # so past 2K gates the staged route is cheaper.
+def _uses_small_route(topk_ids: torch.Tensor, num_experts: int) -> bool:
     return (
-        0 < topk_ids.shape[0] <= _SMALL_ROUTE_MAX_TOKENS
-        and topk_ids.numel() <= max_gates
+        0 < topk_ids.shape[0]
+        and topk_ids.numel() <= _SMALL_ROUTE_MAX_GATES
         and num_experts <= 1024
     )
 
@@ -3039,7 +3029,7 @@ def _precomputed_topk_route_mxfp4(
     Returns the ``_precomputed_topk_route`` tuple followed by the packed
     values and scales of ``launch_triton_quantize_mxfp4_activation_gfx1250``.
     Multi-token routes quantize in extra programs of a routing launch: the
-    one-launch route up to its token limit, then stage 4 of the staged route.
+    one-launch route up to its gate limit, then stage 4 of the staged route.
     Other batches launch the standalone quantizer.
     """
     tokens, k = map(int, hidden_states.shape)
@@ -3049,7 +3039,7 @@ def _precomputed_topk_route_mxfp4(
         and hidden_states.stride(1) == 1
         and k % MXFP4_BLOCK == 0
     ):
-        if _uses_small_route(topk_ids, num_experts, _MXFP4_SMALL_ROUTE_MAX_GATES):
+        if _uses_small_route(topk_ids, num_experts):
             route_fn = _precomputed_topk_route_small_m_gfx1250
         elif _uses_staged_route(topk_ids, num_experts):
             route_fn = _precomputed_topk_route_large_m_gfx1250
@@ -3069,6 +3059,38 @@ def _precomputed_topk_route_mxfp4(
             return (*route, packed, scale)
     route = _precomputed_topk_route(topk_weights, topk_ids, num_experts)
     return (*route, *launch_triton_quantize_mxfp4_activation_gfx1250(hidden_states))
+
+
+def _precomputed_topk_route_fp8(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    hidden_states: torch.Tensor,
+    act_scale: torch.Tensor | None,
+):
+    """Route and cast the MoE input to FP8 E4M3 divided by ``act_scale``.
+
+    Returns the ``_precomputed_topk_route`` tuple followed by the FP8 input.
+    Multi-token batches of the one-launch route cast in its spare programs;
+    other batches launch the standalone cast.
+    """
+    if (
+        hidden_states.shape[0] > 1
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and hidden_states.stride(1) == 1
+        and (act_scale is None or isinstance(act_scale, torch.Tensor))
+        and _uses_small_route(topk_ids, num_experts)
+    ):
+        x_fp8 = torch.empty_like(hidden_states, dtype=torch.float8_e4m3fn)
+        route = _precomputed_topk_route_small_m_gfx1250(
+            topk_weights,
+            topk_ids,
+            num_experts,
+            quantize_fp8_into=(hidden_states, x_fp8, act_scale),
+        )
+        return (*route, x_fp8)
+    route = _precomputed_topk_route(topk_weights, topk_ids, num_experts)
+    return (*route, _quantize_fp8_activation(hidden_states, act_scale))
 
 
 def _precomputed_topk_route(
@@ -3274,30 +3296,15 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
             topk_weights, topk_ids, num_experts, hidden_states
         )
     else:
-        x_fp8 = None
-        tokens = int(hidden_states.shape[0])
-        act_scale = getattr(w13_weight, "act_scale", None)
-        if (
-            tokens > 1
-            and hidden_states.dtype in (torch.bfloat16, torch.float16)
-            and hidden_states.stride(1) == 1
-            and (act_scale is None or isinstance(act_scale, torch.Tensor))
-            and _uses_small_route(topk_ids, num_experts)
-        ):
-            # The routing launch's spare programs cast the input as well.
-            x_fp8 = torch.empty_like(hidden_states, dtype=torch.float8_e4m3fn)
-            ragged_metadata, gather_indx, scatter_indx, _gate_scal = (
-                _precomputed_topk_route_small_m_gfx1250(
-                    topk_weights,
-                    topk_ids,
-                    num_experts,
-                    quantize_fp8_into=(hidden_states, x_fp8, act_scale),
-                )
+        ragged_metadata, gather_indx, scatter_indx, _gate_scal, x_fp8 = (
+            _precomputed_topk_route_fp8(
+                topk_weights,
+                topk_ids,
+                num_experts,
+                hidden_states,
+                getattr(w13_weight, "act_scale", None),
             )
-        else:
-            ragged_metadata, gather_indx, scatter_indx, _gate_scal = (
-                _precomputed_topk_route(topk_weights, topk_ids, num_experts)
-            )
+        )
 
     if activation == "situ":
         fused_activation = FusedActivation(
@@ -3385,8 +3392,6 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
             x_scale=intermediate_mx_scale, x_format="e2m1", x_global_scale=None
         )
     else:
-        if x_fp8 is None:
-            x_fp8 = _quantize_fp8_activation(hidden_states, w13_weight.act_scale)
         # The second matmul wants its activation in FP8, so the first one
         # divides by that scale and casts in its epilogue. Quantizing
         # separately would re-read and rewrite the whole intermediate for no
