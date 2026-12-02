@@ -26,7 +26,7 @@ serving's split producers do. Inputs are serving-shaped: q|k|v,
 f_a and beta are column views of one packed projection row, records view padded
 payload rows, and pages include padding (0 and -1). Destinations start as
 sentinels, so equality on whole tensors also checks that nothing outside the
-write set changes. Key records, stamps and retained rows must match exactly.
+write set changes. Key records and retained rows must match exactly.
 f_a and f_b hold grid values whose gate projection every FP32 summation order
 computes exactly, so both paths round the same raw gate, BF16 ties included,
 and the gates match exactly; outputs and corrections differ by the two kernels'
@@ -70,7 +70,7 @@ HEADS, DIM, RANK = 12, 128, 128
 WIDTH = HEADS * DIM
 # q|k|v|g, f_a, beta and padding, as in the Kimi-K3 TP8 projection row.
 PROJECTION = 4 * WIDTH + RANK + HEADS + 4
-CORRECTION_FILL, KEY_GATE_FILL, STAMP_FILL, ORIGINAL_FILL = 13.0, 5.0, -7, 3.0
+CORRECTION_FILL, KEY_GATE_FILL, ORIGINAL_FILL = 13.0, 5.0, 3.0
 CORRECTION_ROW_PAD, KEY_GATE_ROW_PAD = 16, 32
 
 
@@ -79,7 +79,7 @@ def _grid(values, bits):
     return (values * 2**bits).round().clamp(-255, 255).div(2**bits).bfloat16()
 
 
-def _inputs(batch, *, seed, lower_bound=-5.0, metadata=True, f_a_pitch=0):
+def _inputs(batch, *, seed, lower_bound=-5.0, f_a_pitch=0):
     """Request 1 has padding page 0 and request 2 page -1 (zero history)."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
 
@@ -96,16 +96,6 @@ def _inputs(batch, *, seed, lower_bound=-5.0, metadata=True, f_a_pitch=0):
         state_indices[1] = 0
         state_indices[2] = -1
     slots = batch + 2
-    record_metadata = None
-    if metadata:
-        record_metadata = torch.stack(
-            [
-                torch.randperm(slots, device="cuda")[:batch],
-                torch.randint(1, 99, (batch,), device="cuda"),
-                torch.randint(0, 1000, (batch,), device="cuda"),
-            ],
-            1,
-        ).to(torch.int64)
     return dict(
         mixed_qkv=projection[:, : 3 * WIDTH],
         out_gate=projection[:, 3 * WIDTH : 4 * WIDTH],
@@ -120,7 +110,6 @@ def _inputs(batch, *, seed, lower_bound=-5.0, metadata=True, f_a_pitch=0):
         state_pool=randn(pages, HEADS, DIM, DIM, scale=0.02),
         state_indices=state_indices,
         query_start_loc=torch.arange(batch + 1, device="cuda", dtype=torch.int32),
-        record_metadata=record_metadata,
         slots=slots,
         lower_bound=lower_bound,
     )
@@ -152,20 +141,15 @@ def _records(x, *, original, capacity=1, correction_stride=1):
         x["state_indices"],
         torch.arange(x["state_indices"].numel(), device="cuda", dtype=torch.int32),
     )
-    stamps = torch.full(
-        (x["slots"], capacity, 2), STAMP_FILL, device="cuda", dtype=torch.int64
-    )
     retained = torch.full(
         (rows, 3 * WIDTH + 8), ORIGINAL_FILL, device="cuda"
     ).bfloat16()
     records = KdaRetainedRecords(
         original_qkv=retained[:, : 3 * WIDTH] if original else None,
         history=history,
-        metadata=x["record_metadata"],
-        stamps=stamps if x["record_metadata"] is not None else None,
         query_start_loc=x["query_start_loc"],
     )
-    return records, (correction_rows, key_gate_rows, stamps, retained)
+    return records, (correction_rows, key_gate_rows, retained)
 
 
 def _verify(x, records, output_norm, *, override=None, **producers):
@@ -212,7 +196,7 @@ def _split(x, prepared=None):
         num_heads=HEADS,
         head_dim=DIM,
         draft_token_num=1,
-        original_qkv=buffers[3][:, : 3 * WIDTH],
+        original_qkv=buffers[2][:, : 3 * WIDTH],
         query_start_loc=x["query_start_loc"],
     )
     g_raw = F.linear(x["f_a_out"].double(), x["f_b_weight"].double()).bfloat16()
@@ -225,10 +209,9 @@ def _fused(x, output_norm=None):
 
 
 def _assert_matches(expected, actual):
-    out_ref, (corr_ref, kg_ref, stamps_ref, kept_ref) = expected
-    out, (corr, kg, stamps, kept) = actual
+    out_ref, (corr_ref, kg_ref, kept_ref) = expected
+    out, (corr, kg, kept) = actual
     assert torch.equal(kept, kept_ref)
-    assert torch.equal(stamps, stamps_ref)
     key_cols = torch.cat(
         [torch.arange(h * 2 * DIM, h * 2 * DIM + DIM) for h in range(HEADS)]
     ).cuda()
@@ -357,8 +340,7 @@ def test_fused_step_matches_split_with_mixed_retained_lengths(
         (history.decay, reference.history.decay),
     ):
         torch.testing.assert_close(field, peer, atol=5e-5, rtol=2e-3)
-    assert torch.equal(records.stamps, reference.stamps)
-    assert torch.equal(records.original_qkv, buffers[3][:, : 3 * WIDTH])
+    assert torch.equal(records.original_qkv, buffers[2][:, : 3 * WIDTH])
     # The prepare only reads the counts: row 11's overflowing count folded
     # into its page and the verify read none of it; row 12's copy keeps its 8.
     counts = [0, 5, 7, 1, 2, 3, 8, 9, 15, 16, 17, 32, 8]
@@ -398,26 +380,6 @@ def test_far_pages_of_a_pool_past_int32_verify_like_near_ones():
     assert torch.equal(far[0], near[0])
     for got, want in zip(far[1], near[1]):
         assert torch.equal(got, want)
-
-
-def test_fused_step_without_metadata_records_by_request():
-    x = _inputs(4, seed=40, metadata=False)
-    _assert_matches(_split(x), _fused(x))
-
-
-@pytest.mark.parametrize("strided", ["metadata", "stamps"])
-def test_strided_replay_records_are_rejected(strided):
-    """The kernel reads the record metadata and stamps as dense INT64 rows."""
-    x = _inputs(3, seed=42)
-    records = _records(x, original=True)[0]
-    dense = records.metadata if strided == "metadata" else records.stamps
-    wide = dense.new_zeros(*dense.shape[:-1], 2 * dense.shape[-1])
-    view = wide[..., ::2]
-    view.copy_(dense)
-    assert not view.is_contiguous() and torch.equal(view, dense)
-    records = dataclasses.replace(records, **{strided: view})
-    with pytest.raises(ValueError, match="contiguous INT64"):
-        _verify(x, records, None)
 
 
 @pytest.mark.parametrize(

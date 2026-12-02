@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.kda import KdaRetainedHistory
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
@@ -41,8 +40,6 @@ def _validate_retained_request(
     state_indices: torch.Tensor,
     query_start_loc: torch.Tensor,
     spec_query_len: int,
-    record_metadata: torch.Tensor | None,
-    record_stamps: torch.Tensor | None,
 ) -> None:
     """Check request inputs against validated storage without reading GPU values."""
     _, heads, _, values = history.correction.shape
@@ -77,27 +74,6 @@ def _validate_retained_request(
         raise ValueError("retained history must be on the checkpoint device")
     if spec_query_len <= 0:
         raise ValueError("retained speculative window must be positive")
-    if (record_metadata is None) != (record_stamps is None):
-        raise ValueError("record metadata and stamps must be supplied together")
-    if record_metadata is not None:
-        if (
-            record_metadata.shape != (state_indices.numel(), 3)
-            or record_stamps.ndim != 3
-            or record_stamps.shape[2] != 2
-            or record_stamps.shape[1] < spec_query_len
-        ):
-            raise ValueError(
-                "retained stamps need independent [slots, capacity, 2] storage covering the window"
-            )
-        if any(
-            x.dtype != torch.int64
-            or not x.is_contiguous()
-            or x.device != checkpoint_state.device
-            for x in (record_metadata, record_stamps)
-        ):
-            raise ValueError(
-                "record metadata must be contiguous INT64 on the checkpoint device"
-            )
 
 
 @register_kernel(
@@ -129,8 +105,6 @@ def vllm_triton_kda_recoverssm_verify(
     spec_query_len: int,
     lower_bound: float | None,
     out: torch.Tensor,
-    record_metadata: torch.Tensor | None,
-    record_stamps: torch.Tensor | None,
 ) -> torch.Tensor:
     """Verify packed candidates into private retained pages; return out."""
     _validate_retained_request(
@@ -139,8 +113,6 @@ def vllm_triton_kda_recoverssm_verify(
         state_indices,
         query_start_loc,
         spec_query_len,
-        record_metadata,
-        record_stamps,
     )
     return kda_recoverssm_verify(
         q,
@@ -156,57 +128,8 @@ def vllm_triton_kda_recoverssm_verify(
         state_indices,
         spec_query_len,
         out=out,
-        record_metadata=record_metadata,
-        record_stamps=record_stamps,
         retained_history=retained_history,
     )
 
 
 __all__ = ["vllm_triton_kda_recoverssm_verify"]
-
-
-@triton.jit(do_not_specialize=["batch", "generation"])
-def _prepare_record_metadata_kernel(
-    seq_lens, metadata, batch, generation, draft_token_num, BLOCK: tl.constexpr
-):
-    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    live = row < batch
-    position = (
-        tl.load(seq_lens + row, mask=live, other=0).to(tl.int64) - draft_token_num
-    )
-    tl.store(metadata + row * 3, row.to(tl.int64), mask=live)
-    tl.store(metadata + row * 3 + 1, generation.to(tl.int64), mask=live)
-    tl.store(metadata + row * 3 + 2, position, mask=live)
-
-
-def prepare_recoverssm_metadata(
-    seq_lens: torch.Tensor,
-    metadata: torch.Tensor,
-    *,
-    batch: int,
-    generation: int,
-    draft_token_num: int,
-) -> None:
-    """Refresh the per-round slot, generation and checkpoint-position view.
-
-    seq_lens holds each request's INT32 or INT64 cache length after the
-    verify window; its checkpoint position is ``seq_lens - draft_token_num``.
-    metadata is caller-owned, contiguous INT64 [max_batch, 3] storage. Only
-    the first batch rows change. generation identifies this round's workspace
-    ownership. Return None.
-    """
-    if seq_lens.dtype not in (torch.int32, torch.int64):
-        raise ValueError("record metadata reads INT32 or INT64 cache lengths")
-    if metadata.dtype != torch.int64:
-        raise ValueError("record metadata requires INT64 storage")
-    if seq_lens.ndim != 1 or seq_lens.stride(0) != 1:
-        raise ValueError("record metadata reads dense cache lengths")
-    if metadata.ndim != 2 or metadata.shape[1] != 3 or (not metadata.is_contiguous()):
-        raise ValueError("record metadata must be contiguous [max_batch, 3]")
-    if batch > min(seq_lens.numel(), metadata.shape[0]) or generation < 0:
-        raise ValueError("invalid record metadata batch or generation")
-    if batch == 0:
-        return
-    _prepare_record_metadata_kernel[triton.cdiv(batch, 128),](
-        seq_lens, metadata, batch, generation, draft_token_num, BLOCK=128
-    )
