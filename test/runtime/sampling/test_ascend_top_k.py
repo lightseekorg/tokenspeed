@@ -168,3 +168,39 @@ def test_sampling_with_nan_detection_is_graph_safe(verify, implicit_cap, top_k):
     assert vocab - retained_count <= tokens.cpu().item() < vocab
     assert lengths.cpu().tolist() == [1]
     assert torch.isfinite(output.next_token_logprobs.cpu()).all()
+
+
+def test_ascend_slot_image_carries_counts_and_sampling_parameters():
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    config = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        enable_speculative_sampling=False,
+        sampling_stream="batch",
+        logprob_order="torch",
+        npu_sampling_top_p_top_k_cap=False,
+        device="npu",
+        vocab_size=128,
+        max_req_pool_size=3,
+        max_bs=3,
+        enable_tp_sync=False,
+    )
+    backend = AscendFullSamplingBackend(config)
+    params = SamplingParams(
+        top_k=3, temperature=0.75, frequency_penalty=0.5, logit_bias={2: 1.0}, seed=31
+    )
+    backend.prepare_step([7], [1], [params])
+    backend._counts[1, 5] = 3
+    for src, dst in zip(
+        backend.slot_state_rows(1), backend.slot_state_rows(2), strict=True
+    ):
+        dst.copy_(src)
+    assert backend._counts[2, 5].item() == 3
+    assert backend._logit_bias[2, 2].item() == 1
+    assert backend._freq_pen_pool[2].item() == 0.5
+    assert backend._seed_pool[2].item() == 31
+    assert backend._temperature_pool[2].item() == 0.75

@@ -197,6 +197,7 @@ pub fn limits(config: &Config) -> IngressLimits {
         vocab_size: 131_072,
         eos_token_ids: vec![],
         top_k_exclusive_max: None,
+        requires_greedy_sampling: false,
         max_model_len: (config.prompt + config.steps + 1) as i64,
         max_req_input_len: config.prompt as i64,
         enable_output_logprobs: true,

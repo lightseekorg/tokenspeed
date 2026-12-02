@@ -615,6 +615,7 @@ class HostConfig:
     vocab_size: int
     eos_token_ids: tuple[int, ...]
     top_k_exclusive_max: int | None
+    requires_greedy_sampling: bool
     max_model_len: int
     max_req_input_len: int
     logprob_servability: LogprobServability
@@ -1773,6 +1774,7 @@ class HostBootstrap:
                 if server_args.reasoning_parser
                 else None
             )
+            sampling_backend = get_sampling_backend_class(server_args)
             self.config = HostConfig(
                 handshake_address=server_args.zmq_handshake_endpoint(),
                 engine_index=server_args.zmq_engine_index + dp_rank,
@@ -1780,9 +1782,8 @@ class HostBootstrap:
                 in_flight_depth=in_flight_depth,
                 vocab_size=model_config.vocab_size,
                 eos_token_ids=tuple(sorted(eos_token_ids)),
-                top_k_exclusive_max=get_sampling_backend_class(
-                    server_args
-                ).top_k_exclusive_max,
+                top_k_exclusive_max=sampling_backend.top_k_exclusive_max,
+                requires_greedy_sampling=sampling_backend.requires_greedy_sampling,
                 max_model_len=max_model_len,
                 max_req_input_len=max_req_input_len,
                 logprob_servability=LogprobServability.of(

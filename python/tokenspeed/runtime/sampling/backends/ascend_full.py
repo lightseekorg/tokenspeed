@@ -165,6 +165,62 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             valid.reshape(-1).to(torch.int32),
         )
 
+    def _local_probs(
+        self,
+        logits: torch.Tensor,
+        pool_indices: torch.Tensor,
+        candidates: torch.Tensor | None,
+    ) -> torch.Tensor:
+        logits = self._apply_penalties_and_bias_for_indices(
+            logits.float(), pool_indices, candidates=candidates
+        )
+        width = candidates.shape[1] if candidates is not None else 1
+        scalars = self._gather_sampling_scalars(pool_indices, num_tokens_per_req=width)
+        return self._sampling_probs(logits, *scalars)
+
+    def _sample_local(
+        self,
+        logits: torch.Tensor,
+        pool_indices: torch.Tensor,
+        coins: torch.Tensor,
+        sampled: torch.Tensor,
+    ) -> None:
+        """Write one sampled token per local row using the supplied coins."""
+        probs = self._local_probs(logits, pool_indices, None)
+        sample_from_probs(probs, coins, self._sampling_workspace, out=sampled)
+
+    def _verify_local(
+        self,
+        logits: torch.Tensor,
+        pool_indices: torch.Tensor,
+        candidates: torch.Tensor,
+        coins: torch.Tensor,
+        final_coins: torch.Tensor,
+        predict: torch.Tensor,
+        accept_index: torch.Tensor,
+        accepted_drafts: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Write local predictions and draft counts. Return tail IDs for logprobs."""
+        local_bs, num_tokens_per_req = candidates.shape
+        target_probs = self._local_probs(logits, pool_indices, candidates).view(
+            local_bs, num_tokens_per_req, logits.shape[-1]
+        )
+        chain_speculative_sampling_target_only(
+            predict,
+            accept_index,
+            accepted_drafts,
+            candidates.to(torch.int32),
+            coins,
+            final_coins,
+            target_probs,
+            self._sampling_workspace,
+            threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
+            threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
+        )
+        if self.config.enable_output_logprobs and num_tokens_per_req > 1:
+            return target_probs.argmax(-1)
+        return None
+
     @nvtx_range("sampling:sample", color="yellow")
     def sample(
         self,
@@ -173,7 +229,9 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # The executor's NanGuard audits and sanitizes these logits before
         # sampling. A second host-side tensor truth test cannot be captured.
-        logits = logits_output.next_token_logits.float()
+        logits = logits_output.next_token_logits
+        if sampling_info.vocab_mask is not None or self.config.enable_output_logprobs:
+            logits = logits.float()
         if sampling_info.vocab_mask is not None:
             sampling_info.apply_vocab_mask(
                 logits=logits, vocab_mask=sampling_info.vocab_mask
@@ -181,20 +239,11 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
 
         raw_logits = logits.clone() if self.config.enable_output_logprobs else None
         pool_indices = sampling_info.req_pool_indices
-        logits = self._apply_penalties_and_bias_for_indices(logits, pool_indices)
-        temperatures, top_ks, top_ps, min_ps = self._gather_sampling_scalars(
-            pool_indices
-        )
-        probs = self._sampling_probs(logits, temperatures, top_ks, top_ps, min_ps)
-
         bs = logits.shape[0]
         row0 = sampling_info.batch_row_offset
         sampled = self._predict_buf[:bs]
-        sample_from_probs(
-            probs,
-            self._coins_buf[row0 : row0 + bs, 0],
-            self._sampling_workspace,
-            out=sampled,
+        self._sample_local(
+            logits, pool_indices, self._coins_buf[row0 : row0 + bs, 0], sampled
         )
         lengths = self._accept_length_buf[:bs]
         lengths.fill_(1)
@@ -293,7 +342,9 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             accept_length_local = self._accept_length_buf[:local_bs]
 
         accept_index_local.fill_(-1)
-        logits = logits_output.next_token_logits.float()
+        logits = logits_output.next_token_logits
+        if vocab_mask is not None or self.config.enable_output_logprobs:
+            logits = logits.float()
         expected_rows = local_bs * num_tokens_per_req
         if logits.shape[0] != expected_rows:
             raise RuntimeError(
@@ -303,40 +354,23 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             sampling_info.apply_vocab_mask(logits=logits, vocab_mask=vocab_mask)
 
         raw_logits = logits.clone() if self.config.enable_output_logprobs else None
-        logits = self._apply_penalties_and_bias_for_indices(
+        tail_ids = self._verify_local(
             logits,
             pool_indices_local,
-            candidates=candidates_local,
-        )
-        temperatures, top_ks, top_ps, min_ps = self._gather_sampling_scalars(
-            pool_indices_local,
-            num_tokens_per_req=num_tokens_per_req,
-        )
-        target_probs = self._sampling_probs(
-            logits, temperatures, top_ks, top_ps, min_ps
-        ).view(local_bs, num_tokens_per_req, -1)
-
-        chain_speculative_sampling_target_only(
+            candidates_local,
+            coins,
+            final_coins,
             predict_local,
             accept_index_local,
             accept_length_local,
-            candidates_local.to(torch.int32),
-            coins,
-            final_coins,
-            target_probs,
-            self._sampling_workspace,
-            threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
-            threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
         )
         accept_length_local += 1
-        if raw_logits is not None and num_tokens_per_req > 1:
+        if tail_ids is not None:
             emitted = self._accepted_prefix_mask(
                 accept_length_local, num_tokens_per_req
             )
             predictions = predict_local.view(local_bs, num_tokens_per_req)
-            predictions.copy_(
-                torch.where(emitted, predictions, target_probs.argmax(-1))
-            )
+            predictions.copy_(torch.where(emitted, predictions, tail_ids))
 
         logprobs_local = None
         if raw_logits is not None and dp_sampling:
