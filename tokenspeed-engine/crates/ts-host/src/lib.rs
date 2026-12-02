@@ -47,7 +47,10 @@ use std::{
     time::Duration,
 };
 
-use pyo3::{prelude::*, types::PyBytes};
+use pyo3::{
+    prelude::*,
+    types::{PyBytes, PyTuple},
+};
 use ts_collective::{Group, Listener, Mesh};
 use ts_control::{
     batch_log::BatchLogConfig,
@@ -133,7 +136,8 @@ enum HostError {
 }
 
 /// The data plane's `DiskSettings` (`cache/disk.py`), or None without the
-/// Disk tier.
+/// Disk tier. Storage mismatches raise ValueError. Python inspection
+/// exceptions propagate to the caller.
 fn disk_settings(settings: &Bound<'_, PyAny>) -> PyResult<Option<ts_control::disk::DiskSettings>> {
     if settings.is_none() {
         return Ok(None);
@@ -165,6 +169,70 @@ fn disk_settings(settings: &Bound<'_, PyAny>) -> PyResult<Option<ts_control::dis
             tp_rank: settings.getattr("tp_rank")?.extract()?,
         })
     };
+    let host_buffer: usize = settings.getattr("host_buffer")?.extract()?;
+    let host_buffer_bytes: usize = settings.getattr("host_buffer_bytes")?.extract()?;
+    let host_owner = settings.getattr("host_owner")?;
+    let matches_host_buffer =
+        || -> PyResult<bool> {
+            let torch = settings.py().import("torch")?;
+            if !host_owner.is_instance(&torch.getattr("Tensor")?)?
+                || host_owner
+                    .getattr("device")?
+                    .getattr("type")?
+                    .extract::<String>()?
+                    != "cpu"
+                || !host_owner
+                    .getattr("layout")?
+                    .eq(torch.getattr("strided")?)?
+                || !host_owner
+                    .call_method0("is_contiguous")?
+                    .extract::<bool>()?
+                || host_owner.call_method0("is_neg")?.extract::<bool>()?
+                || host_owner.call_method0("is_conj")?.extract::<bool>()?
+            {
+                return Ok(false);
+            }
+            let address = host_owner.call_method0("data_ptr")?.extract::<usize>()?;
+            let elements = host_owner.call_method0("numel")?.extract::<usize>()?;
+            let element_bytes = host_owner
+                .call_method0("element_size")?
+                .extract::<usize>()?;
+            Ok(address == host_buffer
+                && elements.checked_mul(element_bytes) == Some(host_buffer_bytes))
+        };
+    if !matches_host_buffer()? {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "host_owner must be a contiguous CPU tensor matching host_buffer and host_buffer_bytes",
+        ));
+    }
+    // The tensor can be rebound independently of the registered address.
+    let untyped_storage = host_owner.call_method0("untyped_storage")?;
+    let storage_nbytes = untyped_storage.call_method0("nbytes")?.extract::<usize>()?;
+    if storage_nbytes < host_buffer_bytes {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "host_owner storage is smaller than host_buffer_bytes",
+        ));
+    }
+    if host_buffer_bytes > 0 {
+        let storage_ptr = untyped_storage
+            .call_method0("data_ptr")?
+            .extract::<usize>()?;
+        let in_storage = host_buffer != 0
+            && storage_ptr != 0
+            && host_buffer >= storage_ptr
+            && host_buffer
+                .checked_add(host_buffer_bytes)
+                .zip(storage_ptr.checked_add(storage_nbytes))
+                .is_some_and(|(buffer_end, storage_end)| buffer_end <= storage_end);
+        if !in_storage {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "host_buffer byte range must lie within host_owner storage",
+            ));
+        }
+    }
+    let host_owner = PyTuple::new(settings.py(), [&host_owner, &untyped_storage])?
+        .into_any()
+        .unbind();
     Ok(Some(ts_control::disk::DiskSettings {
         file: std::path::PathBuf::from(settings.getattr("file")?.extract::<String>()?),
         file_bytes: settings.getattr("file_bytes")?.extract()?,
@@ -176,9 +244,10 @@ fn disk_settings(settings: &Bound<'_, PyAny>) -> PyResult<Option<ts_control::dis
             write_bytes_per_second: settings.getattr("write_bytes_per_second")?.extract()?,
         },
         host: ts_l3::HostBuffer {
-            base: settings.getattr("host_buffer")?.extract()?,
-            len: settings.getattr("host_buffer_bytes")?.extract()?,
+            base: host_buffer,
+            len: host_buffer_bytes,
         },
+        host_owner: Arc::new(host_owner),
         host_layout: layout(settings.getattr("num_host_lcm_blocks")?.extract()?)?,
         disk_layout: layout(settings.getattr("num_disk_lcm_blocks")?.extract()?)?,
         max_operations: settings.getattr("max_operations")?.extract()?,

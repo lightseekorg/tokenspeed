@@ -32,6 +32,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <unordered_set>
 
 #include "cache/core/cache_types.h"
 #include "cache/core/fixed_slot_resource.h"
@@ -101,6 +102,35 @@ public:
         bool closed;
     };
 
+    struct GroupRouteSummary {
+        // Residency bits are indexed by CacheTier. Disk recovery also accepts Host.
+        std::vector<std::uint8_t> local_mask;
+        std::int32_t dev_prefix{0};
+        std::array<std::int32_t, kNumCacheTiers> last_missing{-1, -1, -1};
+        std::int32_t sink_last_missing_host{-1};
+        std::int32_t sink_last_missing_disk{-1};
+    };
+
+    // Full-page coverage extends the parent's summaries with the local page.
+    // The child counts carry routes that continue through this boundary.
+    struct RouteSummary {
+        std::vector<GroupRouteSummary> groups;
+        bool full_chain{false};
+        bool history_on_host_or_disk{false};
+        bool endpoint_ram{false};
+        bool endpoint_disk{false};
+        bool ram_route{false};
+        bool disk_route{false};
+        std::size_t ram_children{0};
+        std::size_t disk_children{0};
+
+        void ChangeChildRoutes(bool old_ram, bool old_disk, bool new_ram, bool new_disk) noexcept {
+            FatalCheck(ram_children >= old_ram && disk_children >= old_disk, "a route child was not counted");
+            ram_children = ram_children - old_ram + new_ram;
+            disk_children = disk_children - old_disk + new_disk;
+        }
+    };
+
     class Hold;
 
     struct Node {
@@ -136,9 +166,7 @@ public:
             const std::int32_t self_ram = (HasCheckpoint(kDevice) ? 1 : 0) + (HasCheckpoint(kHost) ? 1 : 0);
             return checkpoint_boundaries_in_subtree[kDevice] + checkpoint_boundaries_in_subtree[kHost] > self_ram;
         }
-        // Coarse trigger for `GetBoundaryEventStatus`'s `state_disk_only` check
-        // so ancestor notifications fire whenever a descendant RAM checkpoint
-        // appears or leaves above a Disk-only interior checkpoint.
+        // Coarse checkpoint residency notification for observers.
         bool MaybeStateDiskOnly() const noexcept {
             return IsStateDiskOnly() ||
                    (!HasRamCheckpointInProperSubtree() && pending_checkpoint_stores_ == 0 && state_entries_[kDisk] > 0);
@@ -197,6 +225,7 @@ public:
         // published this hash's blocks of that group on the Host before, so
         // copying one again is a recopy.
         std::uint64_t written_back_group_bits{0};
+        RouteSummary routes;
 
     private:
         friend class BoundaryTree;
@@ -266,10 +295,10 @@ public:
         return checkpoints_ && checkpoints_->GdsEnabled() ? checkpoints_ : nullptr;
     }
 
-    // Called with a node's hash whenever its closed Host or Disk entries
-    // change, as a block of it is registered on or leaves either tier (the
-    // KV event stream reconciles that boundary's residency there). It runs
-    // inside a hold's release, so it must not throw.
+    // Reports Host and Disk history rows and, with a Disk tier, auxiliary
+    // rows on all three tiers. Ancestor checkpoint notifications carry only
+    // a residency hint. Route coverage tracks direct mutations separately.
+    // The observer runs inside hold release and must not throw.
     using LowerTierEntriesObserver = std::function<void(const ContentHash&)>;
     void SetLowerTierEntriesObserver(LowerTierEntriesObserver observer) {
         lower_tier_entries_observer_ = std::move(observer);
@@ -357,7 +386,19 @@ public:
     }
 
     // The oldest root; next_sibling walks the rest.
+    Node* FirstRoot() { return first_root_; }
     const Node* FirstRoot() const { return first_root_; }
+
+    struct RouteChanges {
+        std::unordered_set<ContentHash> subtrees;
+        std::unordered_set<ContentHash> endpoints;
+        std::unordered_set<ContentHash> parents;
+    };
+    // The first drain enables tracking for subsequent mutations.
+    RouteChanges TakeRouteChanges() {
+        track_routes_ = true;
+        return std::exchange(route_changes_, {});
+    }
     // The oldest Host leaf; next_host_leaf walks the rest.
     const Node* FirstHostLeaf() const { return first_host_leaf_; }
 
@@ -451,6 +492,24 @@ public:
     }
     void ClearDeadCandidates() { dead_candidates_.clear(); }
 
+    // Bulk Disk invalidation drops every Disk checkpoint. Clear the subtree
+    // counts once so releasing each hold need not revisit its ancestors.
+    template <typename Invalidate>
+    void InvalidateDiskEntries(const Invalidate& invalidate) {
+        if (config_.num_state_groups == 0) {
+            invalidate();
+            return;
+        }
+        for (auto& node : node_storage_) node.checkpoint_boundaries_in_subtree[kDisk] = 0;
+        struct RestoreCounting {
+            bool& invalidating;
+            ~RestoreCounting() { invalidating = false; }
+        };
+        invalidating_disk_entries_ = true;
+        const RestoreCounting restore{invalidating_disk_entries_};
+        invalidate();
+    }
+
     // After a cache clear dropped every holder: no node is left, and the tail
     // hints no node backs (a tail published with nothing registered under it)
     // and the queued candidates go too.
@@ -477,9 +536,17 @@ private:
     // carries every mark that flips on: a checkpoint into each ancestor's
     // count, Host presence into the parent's count and the Host leaf list,
     // duplicate membership into the tree's count. Returns whether a
-    // checkpoint mark flipped.
+    // checkpoint mark flipped. Route hash-table insertions follow the
+    // scheduler's OOM-abort policy.
     bool apply(const Hold& hold, std::int32_t delta) noexcept {
         Node& node = *hold.node_;
+        if (track_routes_ && hold.kind_ != Hold::Kind::kPublication) {
+            if (hold.state_) {
+                route_changes_.endpoints.insert(node.hash);
+            } else {
+                route_changes_.subtrees.insert(node.hash);
+            }
+        }
         if (hold.kind_ == Hold::Kind::kEntry && hold.tier_ == kDevice && !hold.state_ && !hold.paired_) {
             // A Device entry that is no State checkpoint and pairs with no
             // Host copy counts in no checkpoint, Host or duplicate mark: none
@@ -488,7 +555,7 @@ private:
             node.closed_entries_[kDevice] += hold.closed_ ? delta : 0;
             FatalCheck(node.entries_[kDevice] >= 0 && node.closed_entries_[kDevice] >= 0,
                        "a boundary node lost a holder it did not have");
-            if (config_.has_disk_tier && !hold.closed_ && node.entries_[kDisk] > 0 && lower_tier_entries_observer_) {
+            if (config_.has_disk_tier && !hold.closed_ && lower_tier_entries_observer_) {
                 lower_tier_entries_observer_(node.hash);
             }
             return false;
@@ -558,7 +625,8 @@ private:
     // under leaves, then each parent it leaves so. Under queue_dead_candidates
     // it queues the node the walk stops at when a checkpoint mark flipped or a
     // node left and no checkpoint boundary is under it any more, and the
-    // released node when it is a gap.
+    // released node when it is a gap. Route hash-table insertions during
+    // release and erase follow the scheduler's OOM-abort policy.
     void release(Hold& hold) noexcept {
         Node& node = *hold.node_;
         bool checkpoint_flipped_or_node_removed = apply(hold, -1);
@@ -609,6 +677,7 @@ private:
             if (node.boundary_tokens == 0 && boundary_tokens > 0) {
                 node.boundary_tokens = boundary_tokens;
                 node.tail_tokens = tail_tokens;
+                if (track_routes_) route_changes_.subtrees.insert(node.hash);
             }
             return node;
         }
@@ -622,10 +691,15 @@ private:
         node.parent = parent;
         node.boundary_tokens = boundary_tokens;
         node.tail_tokens = tail_tokens;
+        if (track_routes_) route_changes_.subtrees.insert(node.hash);
         if (parent != nullptr) {
             node.prev_sibling = parent->last_child;
             (parent->last_child != nullptr ? parent->last_child->next_sibling : parent->first_child) = &node;
             parent->last_child = &node;
+            parent->routes.ChangeChildRoutes(false, false, node.routes.ram_route, node.routes.disk_route);
+            if (track_routes_ && (node.routes.ram_route || node.routes.disk_route)) {
+                route_changes_.parents.insert(parent->hash);
+            }
             // A new node has no checkpoint boundary under it and is not on the
             // Host, so linking it touches its parent alone. A node started
             // without a known parent may have both: its subtree's checkpoint
@@ -662,6 +736,10 @@ private:
 
     // A checkpoint boundary appeared (+1) or went (-1) at `node` on `tier`.
     void countCheckpointBoundary(Node& node, std::size_t tier, std::int32_t delta) noexcept {
+        if (tier == kDisk && invalidating_disk_entries_) {
+            FatalCheck(delta == -1, "bulk Disk invalidation only removes checkpoints");
+            return;
+        }
         const bool notify =
             config_.num_state_groups > 0 && config_.has_disk_tier && static_cast<bool>(lower_tier_entries_observer_);
         for (Node* ancestor = &node; ancestor != nullptr; ancestor = ancestor->parent) {
@@ -723,6 +801,10 @@ private:
         }
         if (node.parent != nullptr) {
             Node& parent = *node.parent;
+            if (node.routes.ram_route || node.routes.disk_route) {
+                parent.routes.ChangeChildRoutes(node.routes.ram_route, node.routes.disk_route, false, false);
+                if (track_routes_) route_changes_.parents.insert(parent.hash);
+            }
             (node.prev_sibling != nullptr ? node.prev_sibling->next_sibling : parent.first_child) = node.next_sibling;
             (node.next_sibling != nullptr ? node.next_sibling->prev_sibling : parent.last_child) = node.prev_sibling;
         } else {
@@ -745,6 +827,9 @@ private:
     Config config_;
     CheckpointTree* checkpoints_;
     LowerTierEntriesObserver lower_tier_entries_observer_;
+    bool invalidating_disk_entries_{false};
+    bool track_routes_{false};
+    RouteChanges route_changes_;
     // Node-based, so nodes, with the keys they own, keep their addresses
     // across rehashes.
     using NodeList = std::pmr::list<Node>;

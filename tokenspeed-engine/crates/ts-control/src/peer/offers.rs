@@ -392,6 +392,7 @@ impl Offers {
         o: &Offer,
         s: &mut Scheduler,
         pusher: &dyn PagePusher,
+        replica_can_serve_disk: bool,
         now: i64,
     ) -> (Option<Message>, Option<Vote>) {
         let no = || {
@@ -420,7 +421,7 @@ impl Offers {
                 r.phase = Phase::Preparing;
                 r.until = now.saturating_add(2_000_000);
                 let disk_ok = !r.checkpoint.pages.iter().any(|p| p.tier == PeerTier::Disk)
-                    || pusher.can_serve_disk();
+                    || replica_can_serve_disk;
                 r.held = disk_ok
                     && self.device_pin_gate.allows(&r.checkpoint.pages)
                     && s.pin_peer_offer(&r.checkpoint, now).unwrap_or(false);

@@ -111,6 +111,7 @@ namespace cache {
 struct DiskDone {
     std::uint64_t op_id;
     bool success;
+    std::vector<std::size_t> failed_rows{};
 };
 }  // namespace cache
 

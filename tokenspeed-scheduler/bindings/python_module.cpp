@@ -649,9 +649,16 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
 
     // Every cache owner finished a Disk operation (docs/rfcs/0006-disk-tier.md).
     nb::class_<tokenspeed::cache::DiskDone>(cache, "DiskDone")
-        .def(nb::init<std::uint64_t, bool>(), nb::arg("op_id"), nb::arg("success"))
+        .def(
+            "__init__",
+            [](tokenspeed::cache::DiskDone* self, std::uint64_t op_id, bool success,
+               const std::vector<std::uint32_t>& failed_rows) {
+                new (self) tokenspeed::cache::DiskDone{op_id, success, {failed_rows.begin(), failed_rows.end()}};
+            },
+            nb::arg("op_id"), nb::arg("success"), nb::arg("failed_rows") = std::vector<std::uint32_t>{})
         .def_ro("op_id", &tokenspeed::cache::DiskDone::op_id)
-        .def_ro("success", &tokenspeed::cache::DiskDone::success);
+        .def_ro("success", &tokenspeed::cache::DiskDone::success)
+        .def_ro("failed_rows", &tokenspeed::cache::DiskDone::failed_rows);
 
     // A shared L2 rank's commands to its pool, relayed by the runtime; keys,
     // tails and tokens have the shapes SharedL2Pool takes.
