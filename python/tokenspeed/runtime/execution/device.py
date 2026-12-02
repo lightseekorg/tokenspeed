@@ -910,7 +910,8 @@ class DeviceHandle:
         executor = self._executor
         num_extends = remote_prefill.num_extends()
         executor.prepare_remote_cache_slots(
-            list(remote_prefill.request_pool_indices[:num_extends])
+            list(remote_prefill.request_pool_indices[:num_extends]),
+            remote_prefill=remote_prefill,
         )
         executor.reset_remote_prefill_cache_lengths(remote_prefill)
 

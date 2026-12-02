@@ -28,6 +28,7 @@ forwards dispatch per layer id.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 import torch
@@ -42,6 +43,9 @@ from tokenspeed.runtime.layers.attention.backends.state.mamba import MambaAttnBa
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.layers.attention.backends.remote_cache import (
+        RemoteCacheAdmission,
+    )
     from tokenspeed.runtime.layers.paged_attention import PagedAttention
 
 
@@ -214,6 +218,26 @@ class HybridLinearAttnBackend(AttentionBackend):
 
     def child_backends(self):
         return (self.full_attn_backend, self.linear_attn_backend)
+
+    @property
+    def needs_remote_cache_admissions(self) -> bool:
+        return any(
+            backend.needs_remote_cache_admissions for backend in self.child_backends()
+        )
+
+    def prepare_remote_cache_slots(self, slot_indices: list[int]) -> None:
+        for backend in self.child_backends():
+            backend.prepare_remote_cache_slots(slot_indices)
+
+    def prepare_remote_cache_admissions(
+        self, admissions: Mapping[int, RemoteCacheAdmission]
+    ) -> None:
+        for backend in self.child_backends():
+            backend.prepare_remote_cache_admissions(admissions)
+
+    def mark_remote_cache_ready(self, slot_index: int) -> None:
+        for backend in self.child_backends():
+            backend.mark_remote_cache_ready(slot_index)
 
     @property
     def stores_in_forward_state_checkpoints(self) -> bool:
