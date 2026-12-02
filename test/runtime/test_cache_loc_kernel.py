@@ -85,13 +85,22 @@ def test_overflow_routes_to_dummy_slot() -> None:
     assert int(locs[0, 0]) == 0
 
 
-@requires_cuda
-def test_capture_replay_address_stability() -> None:
+@pytest.mark.parametrize("device", [pytest.param("cuda", marks=requires_cuda), "npu"])
+def test_capture_replay_address_stability(device) -> None:
     """The staged table's address is recorded at capture; replays must see
     in-place updates. Mirrors how the drafter's multi-step loop uses it."""
-    table = torch.tensor([[11, 12, 13, 14]], device="cuda", dtype=torch.int32)
-    cache_start = torch.tensor([0], device="cuda", dtype=torch.int32)
-    out = torch.zeros(1, dtype=torch.int64, device="cuda")
+    if device == "npu":
+        accelerator = pytest.importorskip("torch_npu").npu
+        if not accelerator.is_available():
+            pytest.skip("requires Ascend NPU")
+        graph = accelerator.NPUGraph()
+    else:
+        accelerator = torch.cuda
+        graph = accelerator.CUDAGraph()
+
+    table = torch.tensor([[11, 12, 13, 14]], device=device, dtype=torch.int32)
+    cache_start = torch.tensor([0], device=device, dtype=torch.int32)
+    out = torch.zeros(1, dtype=torch.int64, device=device)
 
     # Warmup (Triton JIT) outside capture.
     compute_out_cache_loc_uniform(
@@ -101,8 +110,7 @@ def test_capture_replay_address_stability() -> None:
         page_table=table,
         page_size=_P,
     )
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with accelerator.graph(graph):
         compute_out_cache_loc_uniform(
             out_cache_loc_ptr=out,
             uniform_input_length=1,
@@ -113,7 +121,7 @@ def test_capture_replay_address_stability() -> None:
     page = (1 << 31) // _P + 1
     table[0, 0] = page  # in-place update, same address
     graph.replay()
-    torch.cuda.synchronize()
+    accelerator.synchronize()
     assert int(out[0]) == page * _P
 
 

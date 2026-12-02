@@ -407,6 +407,50 @@ TEST(VersionedPeerLanding, MatchingRetirementReturnsFrozenPagesToTheDevicePool) 
     }
 }
 
+// A Decode cancellation and the stop of its PD room can both arrive before
+// the independent prefix read reports its outcome.
+TEST(PeerSchedulerCancellation, PdStopDoesNotRetireACancelledDeviceLanding) {
+    // A legacy completion is synchronous; a versioned completion can also freeze its target.
+    for (const auto& [versioned, frozen] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+        SCOPED_TRACE(::testing::Message() << "versioned=" << versioned << " frozen=" << frozen);
+        auto cfg = PeerConfigFor("reader");
+        cfg.role = Role::kP;
+        SetTestSnapshotPool(cfg);
+        cfg.cache_groups.front().transfer_policy = CacheTransferPolicy::FullSuffix;
+        cfg.peer_config->versioned_shards = versioned;
+        Scheduler reader{cfg};
+        const auto available = reader.CacheGroupAvailablePages("full_attention");
+        reader.SubmitRequests(
+            {RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = MakeAlignedTokens(8, kP)}});
+        Send(reader, pd::BootstrappedEvent{"r"});
+        Plan(reader);
+        const auto lookups = reader.TakePeerLookups();
+        ASSERT_EQ(lookups.size(), 1u);
+        const auto lease = lookups.front().lease;
+        Send(reader, cache::PeerLookupAnswered{.lease = lease, .num_tokens = 4 * kP});
+        ASSERT_EQ(Plan(reader).peer_fetches.size(), 1u);
+        const auto landing_available = reader.CacheGroupAvailablePages("full_attention");
+        ASSERT_LT(landing_available, available);
+
+        Send(reader, pd::FailedEvent{"r"});
+        Send(reader, pd::TransferStoppedEvent{"r"});
+        EXPECT_EQ(reader.CacheGroupAvailablePages("full_attention"), landing_available);
+        EXPECT_NO_THROW(
+            Send(reader, cache::PeerFetchDone{
+                             .request_id = "r", .num_tokens = frozen ? 0 : 4 * kP, .lease = lease, .frozen = frozen}));
+        if (frozen) {
+            EXPECT_EQ(reader.CacheGroupAvailablePages("full_attention"), landing_available);
+            Send(reader, cache::PeerTargetRetired{.lease = lease});
+        }
+        EXPECT_EQ(reader.CacheGroupAvailablePages("full_attention"), available);
+        EXPECT_EQ(reader.GetHostCacheStats().prefix_hits.peer_hit_tokens, 0u);
+
+        reader.SubmitRequests({RequestSpec{.request_id = "next", .tokens = MakeAlignedTokens(8, kP)}});
+        Send(reader, pd::BootstrappedEvent{"next"});
+        EXPECT_EQ(PrefillRows(Plan(reader)), (std::vector<std::pair<std::string, std::int32_t>>{{"next", 0}}));
+    }
+}
+
 TEST(VersionedPeerLanding, FrozenTransfersStopNewReadsUntilEveryTargetRetires) {
     for (const bool hybrid : {false, true}) {
         auto cfg = PeerConfigFor("reader", hybrid);
@@ -1119,6 +1163,32 @@ SchedulerConfig HostLandingConfigFor(const std::string& name, bool hybrid) {
     cfg.peer_config->max_host_landing_blocks = 24;
     cfg.peer_config->host_ready_timeout_us = 1000;
     return cfg;
+}
+
+TEST(VersionedPeerLanding, CancelledHostReservationIsHeldUntilMatchingRetirement) {
+    auto cfg = HostLandingConfigFor("reader", /*hybrid=*/false);
+    cfg.peer_config->versioned_shards = true;
+    Scheduler reader{cfg};
+    const auto free = reader.HostPoolFreeBlocks();
+    reader.SubmitRequests(
+        {RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = MakeAlignedTokens(8, kP)}});
+    Plan(reader);
+    const auto lookups = reader.TakePeerLookups();
+    ASSERT_EQ(lookups.size(), 1u);
+    const auto lease = lookups.front().lease;
+    Send(reader, cache::PeerLookupAnswered{.lease = lease, .num_tokens = 4 * kP});
+    ASSERT_EQ(Plan(reader).peer_fetches.size(), 1u);
+    Send(reader, forward::Abort{.request_id = "r"});
+    Send(reader, cache::PeerFetchDone{.request_id = "r", .lease = lease, .frozen = true});
+    auto other = lease;
+    ++other.id;
+    reader.RetirePeerTarget(other);
+    EXPECT_LT(reader.HostPoolFreeBlocks(), free);
+    EXPECT_EQ(reader.GetPeerStats().frozen_targets, 1u);
+    reader.RetirePeerTarget(lease);
+    reader.RetirePeerTarget(lease);
+    EXPECT_EQ(reader.HostPoolFreeBlocks(), free);
+    EXPECT_EQ(reader.GetPeerStats().frozen_targets, 0u);
 }
 
 class PeerHostLandingTest : public ::testing::TestWithParam<PeerCacheScenario>, protected PeerPair {

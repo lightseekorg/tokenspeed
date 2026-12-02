@@ -371,6 +371,20 @@ def mega_moe_stages_whole_batches(
     return attention_tp_size in (1, moe_tp_ep_size)
 
 
+def _update_npu_graph_lengths(graph: object, seq_lens: torch.Tensor) -> None:
+    """Refresh captured NPU graph sequence lengths unless no op registered updates."""
+    if getattr(graph, "auto_dispatch_capture", False) is True:
+        dispatch = getattr(graph, "graph_dispatch_mode", None)
+        records = getattr(dispatch, "graph_dispatch_records", None)
+        # Only skip when torch_npu explicitly recorded 0 update callbacks.
+        if type(records) is list and not records:
+            return
+    # Update callbacks write the inference tensors created at capture.
+    with torch.inference_mode():
+        lengths = seq_lens.to("cpu").tolist()
+        graph.update(cpu_update_input=[{"actual_seq_lengths_kv": lengths}])
+
+
 class ForwardStepRunner:
     """Owns one forward step end to end: metadata prep, then execution.
 
@@ -1601,13 +1615,7 @@ class ForwardStepRunner:
             if self._graph_debug:
                 self._verify_graph_metadata(graph_key)
             if self.device == "npu":
-                # Update callbacks write the inference tensors created at capture.
-                with torch.inference_mode():
-                    graph.update(
-                        cpu_update_input=[
-                            {"actual_seq_lengths_kv": seq_lens.to("cpu").tolist()}
-                        ]
-                    )
+                _update_npu_graph_lengths(graph, seq_lens)
             query_tokens = (
                 self._decode_query_tokens or padded_bs * self.max_tokens_per_req
             )

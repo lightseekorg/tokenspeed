@@ -498,9 +498,7 @@ class InputBuffers:
             total_tokens // batch_size if num_extends == 0 and batch_size > 0 else 0
         )
         if (
-            num_extends == 0
-            and batch_size > 0
-            and uniform_decode_len > 0
+            uniform_decode_len > 0
             and total_tokens == batch_size * uniform_decode_len
             and torch.device(self.device).type == "npu"
             and all(n == uniform_decode_len for n in input_lengths)
@@ -531,14 +529,10 @@ class InputBuffers:
                 hist_offsets_buf=self.input_start_offsets_buf,
                 active_request_mask_buf=self.active_request_mask_buf,
                 batch_size=batch_size,
-                total_tokens=total_tokens,
-                max_bs=self.max_bs,
-                max_num_tokens=self.max_num_tokens,
                 uniform_input_length=uniform_decode_len,
                 decode_width=decode_width,
                 pad_pool_idx=self.state_write_padding_pool_index,
                 write_history=runtime_states.has_request_token_history,
-                do_decode_prep=True,
             )
             return decode_input_ids
 
@@ -943,7 +937,6 @@ class InputBuffers:
                 positions_buf=self.positions_buf,
                 mrope_positions_buf=self.mrope_positions_buf,
                 input_lengths_buf=self.input_lengths_buf,
-                req_pool_indices_buf=self.req_pool_indices_buf,
                 state_write_req_pool_indices_buf=self.state_write_req_pool_indices_buf,
                 seq_lens_buf=self.seq_lens_buf,
                 batch_size=batch_size,

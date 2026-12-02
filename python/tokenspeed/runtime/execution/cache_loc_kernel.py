@@ -125,7 +125,7 @@ def compute_out_cache_loc_kernel(
 
         # Store to output
         output_ptrs = out_cache_loc_ptr + output_offset + token_offsets
-        tl.store(output_ptrs, cache_locs.to(tl.int32), mask=mask)
+        tl.store(output_ptrs, cache_locs, mask=mask)
 
 
 @triton.jit(do_not_specialize=["max_pages"])
@@ -232,28 +232,24 @@ def _fused_decode_prep_and_tail_scrub_kernel(
     decode_width,
     pad_pool_idx,
     write_history,
-    DO_DECODE_PREP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
 
     tok_mask = offs < max_num_tokens
-    if DO_DECODE_PREP:
-        is_active_tok = offs < total_tokens
-        req_idx = offs // uniform_input_length
-        tok_in_req = offs - req_idx * uniform_input_length
-        pool_idx_tok = tl.load(
-            req_pool_indices_ptr + req_idx, mask=is_active_tok, other=0
-        )
-        cache_start = tl.load(
-            valid_cache_lengths_ptr + pool_idx_tok, mask=is_active_tok, other=0
-        ).to(tl.int64)
-        tl.store(
-            positions_ptr + offs,
-            cache_start + tok_in_req.to(tl.int64),
-            mask=is_active_tok,
-        )
+    is_active_tok = offs < total_tokens
+    req_idx = offs // uniform_input_length
+    tok_in_req = offs - req_idx * uniform_input_length
+    pool_idx_tok = tl.load(req_pool_indices_ptr + req_idx, mask=is_active_tok, other=0)
+    cache_start = tl.load(
+        valid_cache_lengths_ptr + pool_idx_tok, mask=is_active_tok, other=0
+    ).to(tl.int64)
+    tl.store(
+        positions_ptr + offs,
+        cache_start + tok_in_req.to(tl.int64),
+        mask=is_active_tok,
+    )
 
     tail_tok = (offs >= total_tokens) & tok_mask
     tl.store(input_ids_ptr + offs, 1, mask=tail_tok)
@@ -266,26 +262,23 @@ def _fused_decode_prep_and_tail_scrub_kernel(
 
     tail_len = (offs >= batch_size) & tok_mask
     tl.store(input_lengths_ptr + offs, 0, mask=tail_len)
-    if DO_DECODE_PREP:
-        act_len = offs < batch_size
-        tl.store(input_lengths_ptr + offs, uniform_input_length, mask=act_len)
+    act_len = offs < batch_size
+    tl.store(input_lengths_ptr + offs, uniform_input_length, mask=act_len)
 
     if pid * BLOCK < max_bs:
         bs_mask = offs < max_bs
         bs_act = offs < batch_size
         bs_tail = (offs >= batch_size) & bs_mask
-        if DO_DECODE_PREP:
-            p_idx = tl.load(req_pool_indices_ptr + offs, mask=bs_act, other=0)
-            c_len = tl.load(valid_cache_lengths_ptr + p_idx, mask=bs_act, other=0)
-            tl.store(state_write_req_pool_ptr + offs, p_idx, mask=bs_act)
-            tl.store(seq_lens_ptr + offs, c_len + uniform_input_length, mask=bs_act)
-            if write_history != 0:
-                tl.store(hist_lengths_ptr + offs, decode_width, mask=bs_act)
-                tl.store(active_mask_ptr + offs, True, mask=bs_act)
-                tl.store(hist_offsets_ptr + offs, offs * decode_width, mask=bs_act)
-                if pid == 0:
-                    tl.store(hist_offsets_ptr + batch_size, batch_size * decode_width)
-        tl.store(req_pool_indices_ptr + offs, 0, mask=bs_tail)
+        p_idx = tl.load(req_pool_indices_ptr + offs, mask=bs_act, other=0)
+        c_len = tl.load(valid_cache_lengths_ptr + p_idx, mask=bs_act, other=0)
+        tl.store(state_write_req_pool_ptr + offs, p_idx, mask=bs_act)
+        tl.store(seq_lens_ptr + offs, c_len + uniform_input_length, mask=bs_act)
+        if write_history != 0:
+            tl.store(hist_lengths_ptr + offs, decode_width, mask=bs_act)
+            tl.store(active_mask_ptr + offs, True, mask=bs_act)
+            tl.store(hist_offsets_ptr + offs, offs * decode_width, mask=bs_act)
+            if pid == 0:
+                tl.store(hist_offsets_ptr + batch_size, batch_size * decode_width)
         tl.store(state_write_req_pool_ptr + offs, pad_pool_idx, mask=bs_tail)
         tl.store(seq_lens_ptr + offs, 1, mask=bs_tail)
 
@@ -304,20 +297,16 @@ def fused_decode_prep_and_scrub(
     hist_offsets_buf: torch.Tensor,
     active_request_mask_buf: torch.Tensor,
     batch_size: int,
-    total_tokens: int,
-    max_bs: int,
-    max_num_tokens: int,
     uniform_input_length: int,
     decode_width: int,
     pad_pool_idx: int,
     write_history: bool,
-    do_decode_prep: bool,
 ) -> None:
-    """Single-launch decode input prep + request-token history + 7-op tail scrub."""
+    """Prepare uniform decode rows and restore padding after the active batch."""
     block = 256
+    max_bs = seq_lens_buf.numel()
+    max_num_tokens = input_ids_buf.numel()
     span = max(max_num_tokens, max_bs)
-    if span <= 0:
-        return
     _fused_decode_prep_and_tail_scrub_kernel[(triton.cdiv(span, block),)](
         req_pool_indices_buf,
         valid_cache_lengths,
@@ -331,15 +320,14 @@ def fused_decode_prep_and_scrub(
         hist_offsets_buf,
         active_request_mask_buf,
         batch_size,
-        total_tokens,
+        batch_size * uniform_input_length,
         max_bs,
         max_num_tokens,
         mrope_positions_buf.stride(0),
-        max(uniform_input_length, 1),
+        uniform_input_length,
         max(decode_width, 1),
         pad_pool_idx,
         1 if write_history else 0,
-        DO_DECODE_PREP=do_decode_prep,
         BLOCK=block,
     )
 
@@ -486,7 +474,6 @@ def _fused_dummy_decode_buffers_kernel(
     positions_ptr,
     mrope_positions_ptr,
     input_lengths_ptr,
-    req_pool_indices_ptr,
     state_write_req_pool_ptr,
     seq_lens_ptr,
     batch_size,
@@ -509,7 +496,6 @@ def _fused_dummy_decode_buffers_kernel(
     if pid * BLOCK < batch_size:
         bs_mask = offs < batch_size
         tl.store(input_lengths_ptr + offs, 0, mask=bs_mask)
-        tl.store(req_pool_indices_ptr + offs, 0, mask=bs_mask)
         tl.store(state_write_req_pool_ptr + offs, pad_pool_idx, mask=bs_mask)
         tl.store(seq_lens_ptr + offs, seq_len_val, mask=bs_mask)
 
@@ -520,7 +506,6 @@ def fused_dummy_decode_buffers(
     positions_buf: torch.Tensor,
     mrope_positions_buf: torch.Tensor,
     input_lengths_buf: torch.Tensor,
-    req_pool_indices_buf: torch.Tensor,
     state_write_req_pool_indices_buf: torch.Tensor,
     seq_lens_buf: torch.Tensor,
     batch_size: int,
@@ -539,7 +524,6 @@ def fused_dummy_decode_buffers(
         positions_buf,
         mrope_positions_buf,
         input_lengths_buf,
-        req_pool_indices_buf,
         state_write_req_pool_indices_buf,
         seq_lens_buf,
         batch_size,

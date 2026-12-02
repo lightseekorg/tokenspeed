@@ -30,8 +30,8 @@ aliases a live request.
 
 Every function takes the stacked ``[G, max_bs, max_num_pages]`` table the
 router fills (``group_tables.GroupTableStacks``) so all groups' locations
-come from one launch. CUDA tensors run the triton kernels; CPU and NPU
-tensors take the Torch path. An optional immutable host page-size mirror
+come from one launch. CUDA and NPU use Triton for supported strides. Other
+layouts and CPU tensors use Torch. An optional immutable host page-size mirror
 avoids reading these static constants back from the device.
 """
 
@@ -172,7 +172,7 @@ def decode_write_locations(
         page_sizes: ``[G]`` int32 kernel page size per group.
         seq_lens: ``[>= bs]`` int32 lengths including the newest token(s);
             request ``b`` writes positions ``seq_lens[b] - n .. seq_lens[b] - 1``.
-        out: ``[G, cap]`` int32 destination, ``cap >= bs * tokens_per_req``;
+        out: ``[G, cap]`` int64 destination, ``cap >= bs * tokens_per_req``;
             filled token-major per request (the verify layout).
         bs: Requests to compute (padded requests read seq_len 1 and land on
             slot 0).
