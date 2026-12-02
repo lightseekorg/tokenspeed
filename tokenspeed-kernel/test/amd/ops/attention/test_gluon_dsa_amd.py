@@ -1257,6 +1257,7 @@ _DECODE_TOPK_DISTRIBUTIONS = {
     "spread": (1.0, 0.0),
     "crowded": (0.5, -30.0),
     "one_prefix": (0.01, 1.5),
+    "shifted": (0.05, 0.5),
 }
 
 
@@ -1353,7 +1354,10 @@ def test_dsa_decode_topk_selects_largest_values_on_ragged_rows(
             dsa_topk_backend._dsa_sampled_multi_cta_topk_kernel,
         )
         if is_cdna4()
-        else ()
+        else (
+            dsa_topk_backend._dsa_split_topk_histogram_kernel,
+            dsa_topk_backend._dsa_split_topk_select_kernel,
+        )
     )
     with assert_no_triton_compile(*compile_kernels):
         check(length_sets[1])
@@ -1772,6 +1776,167 @@ def test_dsa_decode_topk_sorted_reuses_its_kernels_across_batches() -> None:
         run(3, 98304, 70001)
         run(9, 24576, 9000)
         run(16, 16384, 16000)
+def _split_topk_inputs(
+    rows: int,
+    cols: int,
+    distribution: str,
+    lengths: Sequence[int],
+    q_len_per_req: int,
+    gen: torch.Generator,
+    page_size: int = 64,
+    topk: int = 2048,
+):
+    max_pages = cols // page_size
+    row_lens = [
+        seq_len - (q_len_per_req - 1) + offset
+        for seq_len in lengths
+        for offset in range(q_len_per_req)
+    ]
+    logits = _multi_cta_topk_logits(distribution, rows, cols, gen)
+    for row, row_len in enumerate(row_lens):
+        # Padding that a selection must never reach.
+        logits[row, row_len:] = float("inf")
+    block_table = torch.stack(
+        [
+            torch.randperm(max_pages, device="cuda", generator=gen)
+            for _ in range(len(lengths))
+        ]
+    ).to(torch.int32)
+    seq_lens = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    out = torch.full((rows, topk), -7, device="cuda", dtype=torch.int32)
+    lens_out = torch.empty((rows,), device="cuda", dtype=torch.int32)
+    return logits, block_table, seq_lens, row_lens, out, lens_out
+
+
+def _run_split_topk(inputs, q_len_per_req: int, page_size: int = 64) -> None:
+    logits, block_table, seq_lens, _, out, lens_out = inputs
+    dsa_topk_backend._dsa_topk_indices(
+        logits,
+        seq_lens,
+        seq_lens,
+        block_table=block_table,
+        page_size=page_size,
+        topk=out.shape[1],
+        q_len_per_req=q_len_per_req,
+        out=out,
+        lens_out=lens_out,
+    )
+
+
+def _check_split_topk(inputs, q_len_per_req: int, page_size: int = 64):
+    logits, block_table, _, row_lens, out, lens_out = inputs
+    return _check_decode_topk_selection(
+        logits,
+        row_lens,
+        out,
+        lens_out,
+        torch.argsort(block_table.long(), dim=1),
+        q_len_per_req,
+        page_size,
+        out.shape[1],
+    )
+
+
+@pytest.mark.skipif(not is_cdna5(), reason="the split-row decode top-k is gfx1250's")
+@pytest.mark.parametrize(
+    ("rows", "cols", "distribution"),
+    (
+        # Threshold buckets in one register chunk ("spread"), over several
+        # listed chunks ("integers", "ulp_ties", "shifted"), and past the list
+        # ("one_prefix", "crowded").
+        _multi_cta_case(1, 65536, "spread"),
+        _multi_cta_case(4, 65536, "ulp_ties"),
+        _multi_cta_case(8, 65536, "one_prefix"),
+        _multi_cta_case(8, 131072, "shifted"),
+        _multi_cta_case(16, 65536, "integers"),
+        _multi_cta_case(32, 131072, "crowded"),
+        # Logits as wide as a 1M max-model-len, mostly over short rows.
+        _multi_cta_case(8, 1048576, "ulp_ties"),
+    ),
+)
+def test_dsa_decode_topk_split_rows_select_the_one_cta_set(
+    monkeypatch: pytest.MonkeyPatch, rows: int, cols: int, distribution: str
+) -> None:
+    # Split rows match the one-CTA kernel's columns unless the k-th value is tied.
+    topk = 2048
+    q_len_per_req = 4 if rows % 4 == 0 else 1
+    reqs = rows // q_len_per_req
+    assert rows <= dsa_topk_backend._SPLIT_TOPK_MAX_ROWS
+    assert cols >= dsa_topk_backend._SPLIT_TOPK_MIN_COLS
+    # Full rows, rows past 65536 columns, crowded tails, and rows at or under topk.
+    lengths = (cols, 50004, cols - 3, 32765, 8191, 4099, 2050, 2049)[:reqs]
+    inputs = _split_topk_inputs(
+        rows,
+        cols,
+        distribution,
+        lengths,
+        q_len_per_req,
+        _generator("cuda", rows * 5 + cols + len(distribution)),
+    )
+    _run_split_topk(inputs, q_len_per_req)
+    selections = _check_split_topk(inputs, q_len_per_req)
+
+    monkeypatch.setattr(dsa_topk_backend, "_SPLIT_TOPK_MAX_ROWS", 0)
+    logits, block_table, seq_lens, row_lens, out, lens_out = inputs
+    one_cta = (
+        logits,
+        block_table,
+        seq_lens,
+        row_lens,
+        torch.full_like(out, -7),
+        torch.empty_like(lens_out),
+    )
+    _run_split_topk(one_cta, q_len_per_req)
+    one_cta_selections = _check_split_topk(one_cta, q_len_per_req)
+    for row, row_len in enumerate(row_lens):
+        if row_len <= topk:
+            continue
+        kth = torch.topk(logits[row, :row_len], topk).values[-1]
+        if int((logits[row, :row_len] == kth).sum()) == 1:
+            torch.testing.assert_close(selections[row], one_cta_selections[row])
+
+
+@pytest.mark.skipif(not is_cdna5(), reason="the split-row decode top-k is gfx1250's")
+def test_dsa_decode_topk_split_rows_rearm_across_calls_and_graph_replays() -> None:
+    # Rows and lengths are runtime values, and each row's last tile re-zeroes its
+    # counters, so repeated calls and graph replays reuse one workspace.
+    cols = 65536
+    gen = _generator("cuda", 13)
+
+    def inputs(rows: int, seq_len: int, distribution: str = "spread"):
+        lengths = [seq_len - 97 * req for req in range(rows // 4)]
+        return _split_topk_inputs(rows, cols, distribution, lengths, 4, gen)
+
+    first = inputs(8, 50004)
+    for _ in range(3):
+        _run_split_topk(first, 4)
+        _check_split_topk(first, 4)
+    with assert_no_triton_compile(
+        dsa_topk_backend._dsa_split_topk_histogram_kernel,
+        dsa_topk_backend._dsa_split_topk_select_kernel,
+    ):
+        for rows, seq_len, distribution in (
+            (4, 9000, "integers"),
+            (32, 61234, "spread"),
+            (16, 20000, "one_prefix"),
+        ):
+            case = inputs(rows, seq_len, distribution)
+            _run_split_topk(case, 4)
+            _check_split_topk(case, 4)
+
+        replayed = inputs(8, 40000, "ulp_ties")
+        _run_split_topk(replayed, 4)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for _ in range(2):
+                _run_split_topk(replayed, 4)
+        for _ in range(3):
+            replayed[4].fill_(-7)
+            graph.replay()
+        torch.cuda.synchronize()
+        _check_split_topk(replayed, 4)
+
+
 
 
 @pytest.mark.parametrize(("rows", "cols"), ((1, 8192), (4, 16384), (32, 16384)))
