@@ -28,10 +28,12 @@ if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
 
 from tokenspeed_kernel import compile_monitor
+from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16 import mm as mm_mod
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
     _wmma_tdm_dense_largem_warp_pipeline_kernel,
     gluon_mm_a16w16_gfx1250,
     gluon_mm_a16w16_largem_gfx1250,
+    use_gluon_largem_gfx1250,
 )
 
 
@@ -61,6 +63,45 @@ def test_largem_warp_pipeline_matches_torch(m, n, k):
     actual = _project(a, b)
     expected = (a.float() @ b.float().T).to(torch.bfloat16)
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+
+
+# Narrow outputs whose 128 x 64 dense tiles fit one wave: the shared expert
+# gate/up, a ragged 2112-wide qkv-a and a 12-K-tile projection.
+@pytest.mark.parametrize(
+    "m,n,k",
+    [(512, 1536, 7168), (1280, 1536, 7168), (777, 2112, 7168), (896, 2304, 1536)],
+)
+def test_largem_narrow_output_runs_dense_tiles(monkeypatch, m, n, k):
+    def largem_launch(*args):
+        raise AssertionError("expected the dense tiles")
+
+    monkeypatch.setattr(mm_mod, "_launch_largem", largem_launch)
+    torch.manual_seed(m + n + k)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    actual = _project(a, b)
+    expected = (a.float() @ b.float().T).to(torch.bfloat16)
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+
+
+def test_largem_short_k_keeps_largem_tiles(monkeypatch):
+    launches = []
+    launch = mm_mod._launch_largem
+    monkeypatch.setattr(
+        mm_mod, "_launch_largem", lambda *args: launches.append(launch(*args))
+    )
+    torch.manual_seed(512)
+    a = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(3072, 512, device="cuda", dtype=torch.bfloat16) / 512**0.5
+    actual = _project(a, b)
+    assert len(launches) == 1
+    torch.testing.assert_close(actual, a @ b.T, atol=1e-2, rtol=1e-2)
+
+
+def test_largem_shared_gate_up_leaves_long_batches_to_hipblaslt():
+    assert use_gluon_largem_gfx1250(2560, 7168, 1536)
+    assert not use_gluon_largem_gfx1250(2688, 7168, 1536)
+    assert use_gluon_largem_gfx1250(8192, 7168, 6288)
 
 
 def test_largem_warp_pipeline_row_counts_reuse_compilation():
