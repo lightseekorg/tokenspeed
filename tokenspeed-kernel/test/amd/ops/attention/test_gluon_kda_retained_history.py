@@ -701,6 +701,64 @@ def test_retained_gfx1250_wide_panels(batch):
     )
 
 
+@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 speculative windows")
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            dict(capacity=32, width=6, initial_length=24, accepted_rounds=(3, 2)),
+            id="replay_past_staged",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=8,
+                initial_length=8,
+                accepted_rounds=(2, 8),
+                lengths=[8, 3, 0, 8],
+                strided=False,
+            ),
+            id="partial_windows",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=8,
+                initial_length=5,
+                accepted_rounds=(8,),
+                lengths=[8, 5, 8, 1, 8, 8],
+                projected=False,
+                null_row=True,
+            ),
+            id="raw_gate_null_row",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=6,
+                initial_length=7,
+                accepted_rounds=(6, 1),
+                lengths=[6] * 9 + [2],
+                lower_bound=None,
+                strided=False,
+            ),
+            id="whole_head",
+        ),
+    ],
+)
+def test_retained_gfx1250_verify_windows(case):
+    """Six- and eight-token windows over every value split."""
+    _case(
+        **{
+            "cross_page": False,
+            "strided": True,
+            "projected": True,
+            "lower_bound": -5.0,
+            **case,
+        }
+    )
+
+
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 projection GEMM crossover")
 def test_retained_gfx950_large_projected_gate():
     _case(
