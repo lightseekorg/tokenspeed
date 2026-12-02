@@ -2823,6 +2823,12 @@ class TestCompactLayoutRoundTripTest:
         assert (device[64:68].tolist()) == ([0x12] * 4)
 
     def test_l2_init_warms_layer_ready_transfers_without_serving_jit(self):
+        """Verify L2 init warms layer-ready transfers and spin waiters.
+
+        Clears the transfer and wait-layer-ready Triton JIT caches before
+        constructing the executor, then verifies that a pinned D2H write and
+        a two-layer H2D load with per-layer waits trigger zero compilations.
+        """
         import importlib.util
 
         from tokenspeed_kernel.ops.kvcache.triton import (

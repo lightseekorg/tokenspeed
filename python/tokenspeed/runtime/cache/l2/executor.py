@@ -823,6 +823,10 @@ class HostCacheExecutor:
                 # transfer_cache_blocks released every layer slot to 1, so this
                 # returns after one load.
                 wait_layer_ready(flags, 0)
+                if flags.numel() > 1:
+                    # Warm the non-16-byte-aligned slice class (4-byte offset)
+                    # used by multi-tracker consumer views.
+                    wait_layer_ready(flags[1:], 0)
                 device_module.current_stream().synchronize()
 
     def submit_write_backs(

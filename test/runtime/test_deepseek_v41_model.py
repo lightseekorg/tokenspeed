@@ -5147,11 +5147,14 @@ class _TinyCompressorAndLayerWarmupModel(BaseCausalLM):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
-def test_post_quant_warmup_compiles_compressor_and_mhc_layers(monkeypatch):
-    """Precompile ratio-2 compressor and MegaMHC kernels in warmup.
+def test_post_quant_warmup_warms_mhc_and_caches_compressor_kernels(monkeypatch):
+    """Warm compressor and MegaMHC layers, checking zero compressor CuTe JITs.
 
-    Verifies that ``post_quant_warmup`` compiles ``dsv4_linear_fp32`` and
-    MegaMHC variants without leaving serving-time compilations behind.
+    Runs ``post_quant_warmup`` across a real ratio-2 compressor and decoder
+    layer, then verifies that subsequent off-bucket ``dsv4_linear_fp32``
+    compressor calls trigger zero CuTe-DSL compilations and match FP32
+    reference outputs. DeepGEMM MegaMHC calls are exercised during warmup and
+    separate unit tests; they are not tracked by ``assert_no_cute_compile``.
     """
     import importlib.util
     from contextlib import nullcontext
