@@ -28,6 +28,7 @@ if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
 
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+    _dense_m64_tiles,
     _dense_mid_m_tiles,
     _dense_num_buffers,
     _wmma_tdm_dense_kernel,
@@ -39,8 +40,8 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
 
 # 16- and 64-row tiles store the strided output both directly and through the
 # split-K reduction. Every split appears; 8 leaves four K tiles per split, which
-# also caps the TDM ring at four. Selection (None) picks 1 for 16 x 7168 and 4
-# for 64 x 128.
+# also caps the TDM ring at four. Selection (None) picks 1 for 16 x 7168 and,
+# on 64 x 64 tiles, 8 for 64 x 128.
 @pytest.mark.parametrize(
     "m,n,split_k",
     [
@@ -147,6 +148,33 @@ def test_dense_batch_sizes_reuse_compilation(kda):
         for rows in (1, 4, 8, 16, 32, 64):
             actual = project(rows)
             torch.testing.assert_close(actual, a[:rows] @ b.T, atol=1e-2, rtol=1e-2)
+
+
+def test_dense_m64_tiles():
+    # (block_n, split): 64 x 64 tiles split 7168-deep K as far as one wave
+    # allows through 4096 columns.
+    assert _dense_m64_tiles(7168, 1536)[::3] == (64, 8)
+    assert _dense_m64_tiles(7168, 2112)[::3] == (64, 4)
+    assert _dense_m64_tiles(7168, 3648)[::3] == (64, 4)
+    # Shallow K and wider outputs keep 64 x 32 tiles and the split heuristic.
+    assert _dense_m64_tiles(1536, 2304)[::3] == (32, None)
+    assert _dense_m64_tiles(7168, 6288)[::3] == (32, None)
+
+
+# K3.1 TP8 shared gate/up, MLA qkv_a and DSA projections on split 64 x 64
+# tiles: partial and whole row tiles, and a half-filled last column tile.
+@pytest.mark.parametrize("n", [1536, 2112, 3808])
+@pytest.mark.parametrize("m", [17, 32, 64])
+def test_dense_m64_split_tiles_match_torch(m, n):
+    k = 7168
+    torch.manual_seed(m + n)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    storage = torch.full((m, n + 16), float("nan"), device="cuda", dtype=a.dtype)
+    out = storage[:, :n]
+    gluon_wmma_tdm_dense_gfx1250(a, b, out=out, split_k=None)
+    torch.testing.assert_close(out, a @ b.T, atol=1e-2, rtol=1e-2)
+    assert torch.isnan(storage[:, n:]).all()
 
 
 # K3.1 TP8 decode projections (N, K) past the 64-row tile: ragged 16-column

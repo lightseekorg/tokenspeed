@@ -42,6 +42,16 @@ _LARGEM_NUM_XCDS = 8
 _DENSE_M64_MIN_M = 17
 _DENSE_MAX_M = 64
 _DENSE_M64_MAX_N = 8192
+# 17-64 rows run one 64-row tile per program. Through this many columns a
+# 64 x 32 grid leaves the CUs short of B bandwidth, so 64 x 64 tiles split K
+# instead, as deep as one wave of them allows while each split keeps
+# _DENSE_M64_SPLIT_MIN_K_TILES 128-deep K tiles: 1.2-1.6x at 24-64 rows on
+# 7168-deep outputs of 1536 to 3840 columns (shared gate/up at 32 rows 9.9 ->
+# 6.1 us split 8, MLA qkv_a 9.1 -> 7.1 us split 4).
+_DENSE_M64_SPLIT_MAX_N = 4096
+# Seven keeps the shared gate/up's split 8; the 1536-deep 2304-column
+# projection, which a split slows, stays whole.
+_DENSE_M64_SPLIT_MIN_K_TILES = 7
 # Mid-M (65-511 row) tiles as (block_m, block_n, block_k), in preference
 # order; the first whose grid fits one wave over the CUs with at least the
 # listed programs runs, on four warps and the deepest ring LDS allows. Through
@@ -574,11 +584,16 @@ def _launch_wmma_tdm_dense_tiles(
         block_n=block_n,
         block_k=block_k,
     )
-    partial = (
-        torch.empty((split_k, m, groups * n), device=A.device, dtype=torch.float32)
-        if split_k > 1
-        else out
-    )
+    if split_k > 1:
+        # Rows padded to 64 FP32 columns keep every 256-byte partial row
+        # segment on one cache line.
+        partial = torch.empty(
+            (split_k, m, triton.cdiv(groups * n, 64) * 64),
+            device=A.device,
+            dtype=torch.float32,
+        )[..., : groups * n]
+    else:
+        partial = out
     if out is None:
         # Every program stores a partial; the FP8 reduction writes the result.
         out = partial
@@ -670,6 +685,25 @@ def _use_dense_m64_tile(m: int) -> bool:
 
 def _use_dense_mid_m_tiles(m: int) -> bool:
     return _DENSE_MAX_M < m < _LARGEM_MIN_M
+
+
+def _dense_m64_tiles(
+    k: int, n: int
+) -> tuple[int, int, tuple[tuple[int, int], ...], int | None]:
+    """Return ``(block_n, block_k, warp_bases, split_k)`` for 17-64 rows.
+
+    A ``split_k`` of None leaves the split to ``_dense_split_k``.
+    """
+    if n <= _DENSE_M64_SPLIT_MAX_N:
+        k_tiles = k // 128
+        for split in (8, 4, 2):
+            if (
+                k_tiles % split == 0
+                and k_tiles // split >= _DENSE_M64_SPLIT_MIN_K_TILES
+                and triton.cdiv(n, 64) * split <= _NUM_CUS
+            ):
+                return 64, 128, _WARP_BASES_4, split
+    return 32, 256 if k % 256 == 0 else 128, _WARP_BASES_4, None
 
 
 def _dense_mid_m_tiles(
@@ -810,20 +844,21 @@ def gluon_wmma_tdm_dense_gfx1250(
     if _use_dense_mid_m_tiles(m):
         _launch_dense_mid_m(A, B, out, split_k)
         return out
-    block_k = 256 if k % 256 == 0 else 128
     if _use_dense_m64_tile(m):
+        block_n, block_k, warp_bases, m64_split = _dense_m64_tiles(k, n)
         _launch_wmma_tdm_dense_tiles(
             A,
             B,
             out,
             block_m=64,
-            block_n=32,
+            block_n=block_n,
             block_k=block_k,
-            warp_bases=_WARP_BASES_4,
-            split_k=split_k,
+            warp_bases=warp_bases,
+            split_k=m64_split if split_k is None else split_k,
             num_buffers=_DENSE_BUFFERS,
         )
         return out
+    block_k = 256 if k % 256 == 0 else 128
     if _use_128_column_tiles(16, n):
         _launch_wmma_tdm_dense_tiles(
             A,
@@ -876,15 +911,16 @@ def gluon_wmma_tdm_mla_qkv_gate_gfx1250(
 
     out = A.new_empty((A.shape[0], 3648))
     if _use_dense_m64_tile(A.shape[0]):
+        block_n, block_k, warp_bases, split_k = _dense_m64_tiles(7168, 3648)
         _launch_wmma_tdm_dense_tiles(
             A,
             B,
             out,
             block_m=64,
-            block_n=32,
-            block_k=256,
-            warp_bases=_WARP_BASES_4,
-            split_k=1,
+            block_n=block_n,
+            block_k=block_k,
+            warp_bases=warp_bases,
+            split_k=split_k,
             num_buffers=_DENSE_BUFFERS,
         )
         return out
