@@ -218,7 +218,7 @@ def test_w8a16_explicit_unavailable_kernel_is_not_replaced():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("fused", [False, True])
-@pytest.mark.parametrize("offset_input", [None, "codes", "scales"])
+@pytest.mark.parametrize("offset_input", [None, "codes", "scales", "all"])
 def test_weight_loading_validates_alignment_for_selected_plan(
     monkeypatch, fused, offset_input
 ):
@@ -284,17 +284,18 @@ def test_weight_loading_validates_alignment_for_selected_plan(
         torch.randn(256, 256, device="cuda").to(torch.float8_e4m3fn)
     )
     layer.weight_scale_inv.data.fill_(0.125)
-    if offset_input is not None:
-        tensor = layer.weight if offset_input == "codes" else layer.weight_scale_inv
-        storage = tensor.new_empty(tensor.numel() + 1)
-        view = storage[1:].view(tensor.shape)
-        view.copy_(tensor)
-        tensor.data = view
-        assert tensor.is_contiguous() and tensor.data_ptr() % 16 != 0
+    for name, tensor in (("codes", layer.weight), ("scales", layer.weight_scale_inv)):
+        if offset_input in (name, "all"):
+            storage = tensor.new_empty(tensor.numel() + 1)
+            view = storage[1:].view(tensor.shape)
+            view.copy_(tensor)
+            tensor.data = view
+            assert tensor.is_contiguous() and tensor.data_ptr() % 16 != 0
     addresses = [p.data_ptr() for p in layer.parameters()]
     if fused and offset_input is not None:
         # Loading must fail before the first forward, without replacing storage.
-        with pytest.raises(ValueError, match=f"16-byte-aligned {offset_input}"):
+        operand = "codes" if offset_input == "all" else offset_input
+        with pytest.raises(ValueError, match=f"16-byte-aligned {operand}"):
             layer.quant_method.process_weights_after_loading(layer)
     else:
         layer.quant_method.process_weights_after_loading(layer)

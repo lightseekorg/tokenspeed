@@ -438,7 +438,9 @@ must constrain the static `n`/`k` traits so its row byte widths, including
 The fixed plan includes operand, scale and output base-pointer alignment. For
 fused dispatch, canonical codes and scales must already have 16-byte-aligned
 base pointers. The runtime validates this when processing loaded weights so
-misaligned storage fails before serving. The wrapper also rejects unaligned
+misaligned storage fails before serving. Loading and dispatch share
+`validate_w8a16_fused_weight_alignment` from this kernel module.
+The wrapper also rejects unaligned
 weight views instead of copying the full weight on every forward. It normalizes
 only activation rows into aligned contiguous storage and validates the actual
 pointers before dispatch.

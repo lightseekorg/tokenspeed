@@ -21,7 +21,11 @@
 """Block FP8 storage with the ordinary BF16 GEMM numerical contract."""
 
 import torch
-from tokenspeed_kernel.ops.gemm.w8a16 import plan_w8a16_fp8_block_mm, w8a16_fp8_block_mm
+from tokenspeed_kernel.ops.gemm.w8a16 import (
+    plan_w8a16_fp8_block_mm,
+    validate_w8a16_fused_weight_alignment,
+    w8a16_fp8_block_mm,
+)
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
@@ -72,14 +76,7 @@ class W8A16Fp8BlockLinearMethod(LinearMethodBase):
 
         validate_w8a16_weights(layer.weight, layer.weight_scale_inv)
         if self.kernel_plan.mode != "mm":
-            for name, tensor in (
-                ("codes", layer.weight),
-                ("scales", layer.weight_scale_inv),
-            ):
-                if tensor.data_ptr() % 16:
-                    raise ValueError(
-                        f"W8A16 fused projection requires a 16-byte-aligned {name} base pointer"
-                    )
+            validate_w8a16_fused_weight_alignment(layer.weight, layer.weight_scale_inv)
 
     def apply(self, layer, x, bias=None):
         if x.dtype != torch.bfloat16:

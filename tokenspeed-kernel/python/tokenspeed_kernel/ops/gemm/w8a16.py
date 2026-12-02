@@ -87,6 +87,21 @@ def plan_w8a16_fp8_block_mm(
         )
 
 
+def validate_w8a16_fused_weight_alignment(
+    codes: torch.Tensor, scales: torch.Tensor
+) -> None:
+    """Reject unaligned canonical weights without copying or modifying storage.
+
+    Shared by weight loading and fused dispatch. This checks base-pointer
+    alignment only; the composite BF16 GEMM path does not require it.
+    """
+    for name, tensor in (("codes", codes), ("scales", scales)):
+        if tensor.data_ptr() % 16:
+            raise ValueError(
+                f"W8A16 fused projection requires a 16-byte-aligned {name} base pointer"
+            )
+
+
 def _aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     # contiguous() alone preserves a contiguous view's unaligned storage offset.
     if tensor.data_ptr() % 16:
@@ -155,11 +170,7 @@ def w8a16_fp8_block_mm(
         )
     if plan.mode == "mm":
         return mm(x, dequantize_fp8_block(codes, scales), bias=bias, plan=plan)
-    for name, tensor in (("codes", codes), ("scales", scales)):
-        if tensor.data_ptr() % 16:
-            raise ValueError(
-                f"W8A16 fused projection requires a 16-byte-aligned {name} base pointer"
-            )
+    validate_w8a16_fused_weight_alignment(codes, scales)
     x = _aligned_contiguous(x)
     output = x.new_empty((x.shape[0], codes.shape[0]))
     plan.validate(
