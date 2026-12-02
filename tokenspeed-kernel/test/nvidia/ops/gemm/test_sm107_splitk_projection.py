@@ -264,13 +264,13 @@ def _poll_words(
     first_word,
     sentinel: tl.constexpr,
     max_polls: tl.constexpr,
-    BLOCK_WORDS: tl.constexpr,
+    block_words: tl.constexpr,
 ):
     """Record each word's first value other than the sentinel, read as 32 bits."""
-    index = tl.program_id(0) * BLOCK_WORDS + tl.arange(0, BLOCK_WORDS)
+    index = tl.program_id(0) * block_words + tl.arange(0, block_words)
     pending = index < count
     pointers = words + index // row_words * row_stride + first_word + index % row_words
-    first = tl.full([BLOCK_WORDS], sentinel, tl.int32)
+    first = tl.full([block_words], sentinel, tl.int32)
     polls = 0
     while (tl.max(pending.to(tl.int32), axis=0) > 0) & (polls < max_polls):
         word = tl.load(pointers, mask=pending, other=sentinel, volatile=True)

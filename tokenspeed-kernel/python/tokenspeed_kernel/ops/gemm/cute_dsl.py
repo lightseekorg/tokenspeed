@@ -254,6 +254,7 @@ _SPLITK_MAX_N = 1536
 _SPLITK_WEIGHT_TILE, _SPLITK_TOKEN_TILES, _SPLITK_K_TILE = 64, 4, 128
 # K3's latent and shared gate/up projections run side by side, each on half the SMs.
 SPLITK_PROJECTION_CTAS = _platform.sm_count // 2
+# Startup-warmed tactics; serving declines others so the forward thread never compiles.
 _splitk_compiled: set[tuple[int, int, int, int]] = set()
 
 _splitk_project = error_fn
