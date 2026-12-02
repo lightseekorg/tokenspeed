@@ -779,8 +779,20 @@ def test_the_workspace_exchange_is_prepared_for_armed_16_bit_gathers(monkeypatch
 @pytest.mark.parametrize(
     "platform",
     (
-        SimpleNamespace(is_nvidia=False, is_amd=True, arch_version=ArchVersion(9, 5)),
-        SimpleNamespace(is_nvidia=False, is_amd=True, arch_version=ArchVersion(12, 5)),
+        SimpleNamespace(
+            is_nvidia=False,
+            is_amd=True,
+            arch_version=ArchVersion(9, 5),
+            is_cdna4=True,
+            is_cdna5=False,
+        ),
+        SimpleNamespace(
+            is_nvidia=False,
+            is_amd=True,
+            arch_version=ArchVersion(12, 5),
+            is_cdna4=False,
+            is_cdna5=True,
+        ),
     ),
     ids=("cdna4", "cdna5"),
 )
