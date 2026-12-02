@@ -618,9 +618,11 @@ def mha_decode_with_kvcache(
         solution: Optional kernel solution to force through normal selection.
         block_draft: Select noncausal draft-block attention via its trait.
             Pass False for ordinary decode and True for a noncausal draft block.
-        batch_invariant: Require a leaf declaring ``batch_invariant``. Bitwise
-            envelopes pass True; selection then fails rather than falling back
-            to the adaptive leaf. Such a leaf takes no split ``schedule``.
+        batch_invariant: Require a leaf declaring ``batch_invariant``. A caller
+            that needs rows independent of the batch passes True (the DFLASH draft
+            under ``--enable-draft-forward-batch-invariant``); selection then fails
+            rather than falling back to the adaptive leaf. Such a leaf takes no
+            split ``schedule``.
     """
     signature, scale_kwargs, traits = _decode_selection(
         q,

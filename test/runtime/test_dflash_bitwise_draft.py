@@ -483,6 +483,72 @@ def test_the_flag_reaches_the_draft_backend_only(flag) -> None:
     assert not _backend(is_draft=False).batch_invariant
 
 
+def _drafter_with(backend, *, name: str) -> DFlash:
+    """A drafter stub holding ``backend``, as the launch check sees it."""
+    drafter = DFlash.__new__(DFlash)
+    drafter.attn_backend = backend
+    drafter.draft_model_runner = SimpleNamespace(
+        server_args=SimpleNamespace(drafter_attention_backend=name)
+    )
+    return drafter
+
+
+def test_the_mha_backend_declares_it_reads_the_flag(flag) -> None:
+    """The drafter check trusts this declaration, so the backend that sets
+    ``batch_invariant`` from the flag is the one that makes it."""
+    assert MHAAttnBackend.supports_draft_forward_batch_invariance
+    assert _backend(is_draft=True).batch_invariant
+
+
+def test_a_backend_that_never_reads_the_flag_stops_the_launch(flag) -> None:
+    """``trtllm`` keeps its batch-dependent decode under the flag, with a K|V
+    plan and a write that already follow it, so the launch must not look right."""
+    drafter = _drafter_with(
+        SimpleNamespace(supports_draft_forward_batch_invariance=False), name="trtllm"
+    )
+
+    with pytest.raises(ValueError, match="'trtllm'.*does not read the flag"):
+        drafter._validate_draft_forward_batch_invariance()
+
+
+@pytest.mark.parametrize(
+    "module,name",
+    [
+        ("paged.base", "PagedAttentionBackend"),
+        ("paged.trtllm", "TRTLLMMHAAttnBackend"),
+        ("paged.qsa", "QSAAttnBackend"),
+    ],
+)
+def test_only_the_leaf_that_reads_the_flag_declares_it(module, name) -> None:
+    """The drafter check trusts the declaration, so a leaf that does not read the
+    flag must say so: ``trtllm``, and QSA whose sparse decode skips the call sites."""
+    import importlib
+
+    cls = getattr(
+        importlib.import_module(
+            f"tokenspeed.runtime.layers.attention.backends.{module}"
+        ),
+        name,
+    )
+
+    assert not cls.supports_draft_forward_batch_invariance
+
+
+def test_a_backend_that_reads_the_flag_is_accepted(flag) -> None:
+    drafter = _drafter_with(_backend(is_draft=True), name="mha")
+
+    drafter._validate_draft_forward_batch_invariance()
+
+
+def test_without_the_flag_any_drafter_backend_is_accepted(flag) -> None:
+    flag(False)
+    drafter = _drafter_with(
+        SimpleNamespace(supports_draft_forward_batch_invariance=False), name="trtllm"
+    )
+
+    drafter._validate_draft_forward_batch_invariance()
+
+
 def test_a_batch_invariant_draft_builds(flag) -> None:
     """The structure the flag supports: a GQA draft whose layers all slide."""
     assert _model().layers

@@ -143,6 +143,9 @@ class MHAAttnBackend(PagedAttentionBackend):
     # only the Triton decode leaf, so a backend pinned to another solution
     # cannot serve one and says so before a layer declares a sink.
     supports_layer_window_sink: bool = False
+    # ``batch_invariant`` below reaches every decode call site, and selection
+    # fails when no leaf serves it.
+    supports_draft_forward_batch_invariance: bool = True
 
     @classmethod
     def resolve_kernel_page_size(

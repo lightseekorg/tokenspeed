@@ -239,6 +239,7 @@ class DFlash(BaseDrafter):
         self._init_native_buffers()
         self._validate_draft_attention_window()
         self._validate_draft_window_sink()
+        self._validate_draft_forward_batch_invariance()
         self._greedy_gathered_max: torch.Tensor | None = None
         # Set by wire_target, which binds the embedding.
         self._first_layer_input = "full"
@@ -380,6 +381,35 @@ class DFlash(BaseDrafter):
             "would silently serve plain sliding-window attention. Launch with "
             "--drafter-attention-backend triton, or export the draft without "
             "sliding_window_sink."
+        )
+
+    def _validate_draft_forward_batch_invariance(self) -> None:
+        """Reject a drafter backend that never reads the batch-invariance flag.
+
+        ``--enable-draft-forward-batch-invariant`` is read by the MHA leaf, which
+        then selects the batch-invariant decode kernel. A backend that does not
+        read it (for example ``trtllm``) launches without error and keeps a
+        batch-dependent decode, while the K|V GEMM plan and the per-layer write
+        already follow the flag, so the launch would look right.
+
+        Raises:
+            ValueError: The flag is on and the backend cannot honour it.
+        """
+        if not global_server_args_dict["enable_draft_forward_batch_invariant"]:
+            return
+        if self.attn_backend.supports_draft_forward_batch_invariance:
+            return
+        backend_name = (
+            self.draft_model_runner.server_args.drafter_attention_backend
+            or type(self.attn_backend).__name__
+        )
+        raise ValueError(
+            "--enable-draft-forward-batch-invariant needs a drafter attention "
+            f"backend that decodes batch-invariantly, but the {backend_name!r} "
+            "backend does not read the flag and would keep a batch-dependent "
+            "decode. Launch with --drafter-attention-backend "
+            "mha/fa3/fa4/triton/flashinfer; the target's --attention-backend "
+            "sets the drafter's only when the drafter's is unset."
         )
 
     def _init_native_buffers(self) -> None:

@@ -498,6 +498,15 @@ the launch when the draft model is built: another speculative algorithm, a
 DFlash2 or DSpark draft, an MLA draft, a draft with a full-attention layer, a
 quantized draft. None of these is verified.
 
+**The drafter attention backend must read the flag.** Only the MHA leaves
+(`mha`, `fa3`, `fa4`, `triton`, `flashinfer`) do; they declare it as
+`supports_draft_forward_batch_invariance`, and `DFlash` checks it when it is
+built. `trtllm` does not read the flag, so its decode would stay batch-dependent
+while the K|V plan and the per-layer write follow the flag; the launch stops
+instead. The check names the cause when the drafter's backend came from the
+target's `--attention-backend`, which the drafter takes only when
+`--drafter-attention-backend` is unset.
+
 * **Attention.** `mha_decode_with_kvcache` takes a required `batch_invariant`
   argument, which the draft's `MHAAttnBackend` sets from the flag (the target's
   backend does not). It selects the `triton_invariant_mha_decode_with_kvcache`
