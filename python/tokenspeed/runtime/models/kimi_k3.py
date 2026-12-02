@@ -2459,11 +2459,9 @@ def prepare_k3_all_reduce_buffers(
     )
     # The tail currently implements the measured TP8 Kimi-K3 dimensions.
     # Other widths retain the ordinary reduction and projection contract.
-    # Its row-sharded kernels assume wave64 subgroups.
     moe_tail_max_rows = (
         max_num_tokens // 8 * 8
         if tp8_moe
-        and platform.is_cdna4
         and mapping.pp_size == 1
         and (hidden_size, routed_hidden_size) == (7168, 3584)
         and max_num_tokens >= _IRIS_MOE_ROW_SHARD_MIN_TOKENS
@@ -5444,6 +5442,8 @@ class KimiLinearModel(nn.Module):
     ) -> _ShardedResidualStream | None:
         """Let prefill MoE tails keep the residual row-sharded between layers."""
         rows = hidden_states.shape[0]
+        # The tails mix the next layer's input with gfx950's AttnRes row mix
+        # (``k3_row_mix_supported``), so the stream stays on CDNA4.
         if (
             not _K3_SHARDED_RESIDUAL_MIN_TOKENS <= rows <= _IRIS_MAX_TOKENS
             or rows % 8 != 0
