@@ -46,9 +46,16 @@ metadata = tomllib.loads(Path("python/pyproject.toml").read_text())
 # This model task runs application source via PYTHONPATH. Keep the image
 # pytest required by Triton-Ascend; runtime development tests run separately.
 source_packages = {"tokenspeed-kernel", "tokenspeed-engine", "pytest"}
+# The ARM64/Python 3.12 NPU image uses CPU torch. PyPI torchvision links CUDA.
+torchvision_cpu = (
+    "torchvision @ https://download-r2.pytorch.org/whl/cpu/"
+    "torchvision-0.28.0%2Bcpu-cp312-cp312-manylinux_2_28_aarch64.whl"
+    "#sha256=2f768c4f6d5adf6d5535061fd69ec44827608bac0e96e12114942a6fdfce1107"
+)
 Path(sys.argv[2]).write_text(
     "\n".join(
-        requirement for requirement in metadata["project"]["dependencies"]
+        torchvision_cpu if Requirement(requirement).name.lower() == "torchvision" else requirement
+        for requirement in metadata["project"]["dependencies"]
         if Requirement(requirement).name.lower().replace("_", "-") not in source_packages
     ) + "\n"
 )
@@ -57,6 +64,7 @@ export PIP_CONSTRAINT="$constraints"
 python3 -m pip install --only-binary=:all: -r "$requirements"
 bash test/ci_system/install_tokenspeed_engine.sh
 python3 -m pip check
+python3 -c "from transformers import PreTrainedModel"
 python3 - "$constraints" <<'PYTHON'
 import sys
 from importlib.metadata import version

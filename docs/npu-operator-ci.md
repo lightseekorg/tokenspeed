@@ -190,6 +190,8 @@ The native engine is installed from the checked-out source; the Python runtime
 and NPU kernel modules are imported from that same checkout via `PYTHONPATH`. Installation retains
 the image's torch, TorchNPU, Triton, Triton-Ascend and CANN-compatible dependency
 versions, including protobuf and the pytest version required by Triton-Ascend.
+Torchvision uses the matching CPU wheel to avoid CUDA-linked operators in the
+NPU environment; installation checks the Transformers model import before serving.
 The model task keeps the image pytest instead of the runtime project's
 development-test pin. Its image must provide protobuf compatible with the SMG
 protocol package. Native engine
