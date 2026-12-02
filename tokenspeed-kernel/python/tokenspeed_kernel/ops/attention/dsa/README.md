@@ -84,18 +84,20 @@ excludes the unused logits tail. Empty shards keep length zero
 for selection even though DeepGEMM's scoring scheduler needs a nonzero dummy
 length. Selectors are tried in this order:
 
+- On SM 10.0, 10.3 and 10.7, `gvr_prefill_topk` selects every row's
+  `[0, length)` range in place (see "GVR top-k").
 - On Hopper, the in-tree CuTe DSL DeepSelect selector serves `topk <= 2048`
   on CUDA FP32 matrices with unit column stride, a 16-byte aligned base, and
   rows padded to four elements. The first eager call compiles every cluster
   variant of its survivor capacity before CUDA-graph capture; later batch
   shapes use those compiled variants.
-- Otherwise, including on Blackwell, the CUDA `persistent_topk` ragged
-  selector serves `topk` 512, 1024 or 2048 when the logits width is at
-  least `topk`. It needs the same aligned FP32 rows and reads them in place:
-  DeepGEMM's padded logits rows are widened rather than copied. The kernel
-  pads short rows with `-1`; gathering drops those and `-inf` candidates.
+- Otherwise the CUDA `persistent_topk` ragged selector serves `topk` 512,
+  1024 or 2048 when the logits width is at least `topk`. It needs the same
+  aligned FP32 rows and reads them in place: DeepGEMM's padded logits rows are
+  widened rather than copied. The kernel pads short rows with `-1`; gathering
+  drops those and `-inf` candidates.
 - Unsupported layouts or top-k sizes, tables narrower than `topk`, and
-  installations without either selector retain the existing `torch.topk`
+  installations without these selectors retain the existing `torch.topk`
   selection.
 
 Scoring and logits capacity follow the compact page table's width. Decode
@@ -226,12 +228,16 @@ BF16 logits in place. Decode rows take the causal row lengths of the other
 length-aware selectors and get unordered local offsets that
 `local_topk_to_global_slots` maps to slots; prefill rows take their
 `[row_start, row_end)` candidate range and get offsets relative to its start,
-as `indexer_topk_prefill` gives. The KPool dense decode selects pools with
-`gvr_decode_topk` as well. The selected values are exact; equal scores at the
-threshold may select any of the tied keys, so batch-invariant selection keeps
-its own path. Elsewhere the leaves keep `persistent_topk` (decode) and
-`indexer_topk_prefill` (prefill). The FP8 fused prefill scorer, which never
-materializes logits, is unchanged.
+as `indexer_topk_prefill` gives. The DeepGEMM KVP candidate leaves
+(`deep_gemm_dsa_index_candidates` and its mxfp4 twin) select each row's owned
+`[0, length)` range with `gvr_prefill_topk` too, in decode and prefill: their
+widths change with every prefill forward, and the prefill plans cover any width
+(below). The KPool dense decode selects pools with `gvr_decode_topk` as well.
+The selected values are exact; equal scores at the threshold may select any of
+the tied keys, so batch-invariant selection keeps its own path. Elsewhere the
+leaves keep `persistent_topk` (decode, KVP candidates), DeepSelect (KVP
+candidates on Hopper) and `indexer_topk_prefill` (prefill). The FP8 fused
+prefill scorer, which never materializes logits, is unchanged.
 
 GVR samples each row to place a threshold bracket, counts the whole row into
 256 bins in one pass and refines only the bin that crosses rank K, so most rows

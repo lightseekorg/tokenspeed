@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import functools
-import os
 from collections.abc import Callable
 
 import torch
@@ -23,10 +22,8 @@ from tokenspeed_kernel.ops.attention.dsa.cuda import (
     ragged_decode_topk,
 )
 from tokenspeed_kernel.ops.attention.dsa.cute_dsl import (
-    cute_dsl_decode_topk,
     gvr_decode_topk,
     gvr_prefill_topk,
-    has_cute_dsl_decode_topk,
     has_gvr_topk,
 )
 from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
@@ -63,17 +60,6 @@ if platform.is_hopper:
         )
     except ImportError:
         pass
-
-# Default the DSA DCP candidate top-k of BF16 scores to the CuTe DSL cluster
-# kernel; set ``TS_DSA_DECODE_TOPK_CUTEDSL=0`` to fall back to the
-# ragged/persistent path. (The decode leaves select with GVR where it runs.)
-_CUTE_DSL_DECODE_TOPK_ENABLED = os.environ.get("TS_DSA_DECODE_TOPK_CUTEDSL", "1") == "1"
-
-
-def _use_cute_dsl_decode_topk() -> bool:
-    """Whether the DSA decode top-k should use the CuTe DSL cluster kernel."""
-    return _CUTE_DSL_DECODE_TOPK_ENABLED and has_cute_dsl_decode_topk()
-
 
 _LOGITS_DTYPES = (
     frozenset({torch.float32, torch.bfloat16})
@@ -248,9 +234,9 @@ def _select_dcp_index_candidates(
     local_tokens: int,
     scores_out: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    use_cute = scores.dtype == torch.bfloat16 and _use_cute_dsl_decode_topk()
-    deep_select = _dcp_topk_supports_lengths(scores, topk)
-    ragged_rows = None if deep_select else _dcp_ragged_rows(scores, topk)
+    use_gvr = has_gvr_topk()
+    deep_select = not use_gvr and _dcp_topk_supports_lengths(scores, topk)
+    ragged_rows = None if use_gvr or deep_select else _dcp_ragged_rows(scores, topk)
     index_candidates.mask_index_scores(
         scores,
         positions,
@@ -259,12 +245,24 @@ def _select_dcp_index_candidates(
         page_size,
         initial_tokens,
         local_tokens,
-        mask_tail=not (use_cute or deep_select) and ragged_rows is None,
+        mask_tail=not (use_gvr or deep_select) and ragged_rows is None,
     )
     values = None
-    if use_cute:
-        offsets = cute_dsl_decode_topk(
-            _widen_logits_rows(scores), lengths.reshape(-1), topk, next_n=1
+    if use_gvr:
+        # Each row's candidates are its [0, length) range. GVR's prefill plans
+        # follow the row count's tier and a power-of-two bucket of the width,
+        # all compiled under kernel warmup, so the per-forward widths of KVP
+        # prefill tiles and the decode batch sizes never compile.
+        row_ends = lengths.reshape(-1)
+        offsets = torch.empty(
+            (scores.shape[0], topk), dtype=torch.int32, device=scores.device
+        )
+        gvr_prefill_topk(
+            scores,
+            torch.zeros_like(row_ends),
+            row_ends,
+            max_row_keys=scores.shape[1],
+            out=offsets,
         )
     elif deep_select:
         selector = _dcp_deep_select
