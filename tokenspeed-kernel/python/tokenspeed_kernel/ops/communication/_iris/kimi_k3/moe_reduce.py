@@ -30,7 +30,7 @@ output, so ``iris_k3moe_lamport_twoshot_shared_rs`` all-reduces the routed
 rows and only reduce-scatters the shared ones.
 """
 
-from tokenspeed_kernel._triton import gl, gluon
+from tokenspeed_kernel._triton import gl, gluon, triton
 from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_lamport_exchange_tile,
     _iris_lamport_twoshot_tile,
@@ -38,6 +38,8 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     iris_lamport_twoshot_rs_push,
     iris_lamport_twoshot_rs_wait_reduce,
 )
+
+hip_utils = triton.language.extra.hip.utils
 
 
 @gluon.jit(do_not_specialize=["TOTAL_ELEMENTS", "ROUTED_ELEMENTS"])
@@ -72,7 +74,11 @@ def iris_k3moe_lamport_allreduce_topk(
     TOTAL_ELEMENTS = gl.multiple_of(TOTAL_ELEMENTS, 512)
     ROUTED_ELEMENTS = gl.multiple_of(ROUTED_ELEMENTS, 512)
     gl.static_assert(NUM_STAGES >= 3)
-    layout: gl.constexpr = gl.BlockedLayout([1, 8], [64, 1], [1, 1], [0, 1])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // hip_utils.num_warps()
+    # Each lane owns 64 / SUBGROUP_SIZE consecutive 16-byte packs of the tile.
+    layout: gl.constexpr = gl.BlockedLayout(
+        [64 // SUBGROUP_SIZE, 8], [SUBGROUP_SIZE, 1], [1, 1], [1, 0]
+    )
     pack = gl.program_id(0) * 64 + gl.arange(0, 64, layout=gl.SliceLayout(1, layout))
     element = gl.arange(0, 8, layout=gl.SliceLayout(0, layout))
     offsets = pack[:, None] * 8 + element[None, :]
@@ -148,7 +154,11 @@ def iris_k3moe_lamport_twoshot_topk(
     gl.static_assert(ROUTED_ELEMENTS < TOTAL_ELEMENTS)
     gl.static_assert(MAX_SHARD_ELEMENTS % TILE == 0)
     gl.static_assert(NUM_STAGES >= 3)
-    layout: gl.constexpr = gl.BlockedLayout([1, VECTOR], [64, 1], [1, 1], [0, 1])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // hip_utils.num_warps()
+    # Each lane owns 64 / SUBGROUP_SIZE consecutive packs of the 64-pack tile.
+    layout: gl.constexpr = gl.BlockedLayout(
+        [64 // SUBGROUP_SIZE, VECTOR], [SUBGROUP_SIZE, 1], [1, 1], [1, 0]
+    )
     pack = gl.program_id(0) * 64 + gl.arange(0, 64, layout=gl.SliceLayout(1, layout))
     element = gl.arange(0, VECTOR, layout=gl.SliceLayout(0, layout))
     offsets = pack[:, None] * VECTOR + element[None, :]
@@ -366,7 +376,11 @@ def iris_k3moe_lamport_twoshot_shared_rs(
     gl.static_assert(SHARED_WIDTH % (WORLD_SIZE * TILE) == 0)
     gl.static_assert(MAX_SHARD_ELEMENTS % TILE == 0)
     gl.static_assert(NUM_STAGES >= 3)
-    layout: gl.constexpr = gl.BlockedLayout([1, VECTOR], [64, 1], [1, 1], [0, 1])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // hip_utils.num_warps()
+    # Each lane owns 64 / SUBGROUP_SIZE consecutive packs of the 64-pack tile.
+    layout: gl.constexpr = gl.BlockedLayout(
+        [64 // SUBGROUP_SIZE, VECTOR], [SUBGROUP_SIZE, 1], [1, 1], [1, 0]
+    )
     packs = gl.arange(0, 64, layout=gl.SliceLayout(1, layout))
     element = gl.arange(0, VECTOR, layout=gl.SliceLayout(0, layout))
     lane = packs[:, None] * VECTOR + element[None, :]

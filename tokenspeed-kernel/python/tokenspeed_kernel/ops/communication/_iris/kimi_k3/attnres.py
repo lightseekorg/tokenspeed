@@ -430,7 +430,6 @@ class IrisAttnResState:
             EPS=eps,
             ELEMENTS_PER_THREAD=_ELEMENTS_PER_THREAD,
             NUM_WARPS=_NUM_SUBGROUPS,
-            SUBGROUP_SIZE=64,
             PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
             num_warps=_NUM_SUBGROUPS,
         )
@@ -611,7 +610,6 @@ class IrisAttnResState:
             EPS=eps,
             ELEMENTS_PER_THREAD=_ELEMENTS_PER_THREAD,
             NUM_WARPS=_NUM_SUBGROUPS,
-            SUBGROUP_SIZE=64,
             num_warps=_NUM_SUBGROUPS,
         )
         return hidden, residual_out
@@ -633,13 +631,13 @@ def iris_k3attn_attnres_rows(
     EPS: gl.constexpr,
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    SUBGROUP_SIZE: gl.constexpr,
 ):
     """``iris_k3attn_push_oneshot``'s epilogue for one row of a BF16 reduction.
 
     The same operations as ``_iris_attnres_epilogue``, with every operand
     loaded up front: none depends on the reduction.
     """
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
     row = gl.program_id(0)
     layout: gl.constexpr = gl.BlockedLayout(
         [ELEMENTS_PER_THREAD], [SUBGROUP_SIZE], [NUM_WARPS], [0]
@@ -793,7 +791,6 @@ def iris_k3attn_lamport_twoshot(
     EPS: gl.constexpr,
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    SUBGROUP_SIZE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
 ):
     """``iris_k3attn_push_oneshot`` as a Lamport two-shot over row column blocks.
@@ -839,7 +836,6 @@ def iris_k3attn_lamport_twoshot(
             MAX_SLOT_ELEMENTS,
             NUM_STAGES,
             NUM_WARPS,
-            SUBGROUP_SIZE,
             PEER_SIGNAL_STORE_CACHE,
         )
     else:
@@ -863,7 +859,6 @@ def iris_k3attn_lamport_twoshot(
             EPS,
             ELEMENTS_PER_THREAD,
             NUM_WARPS,
-            SUBGROUP_SIZE,
         )
 
 
@@ -881,13 +876,13 @@ def _iris_attnres_twoshot_exchange(
     MAX_SLOT_ELEMENTS: gl.constexpr,
     NUM_STAGES: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    SUBGROUP_SIZE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
 ):
     """Exchange tile ``program`` of a row's column blocks.
 
     One subgroup carries the tile, as in ``iris_lamport_twoshot_bf16_allreduce``.
     """
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
     COLUMNS: gl.constexpr = HIDDEN // WORLD_SIZE
     VECTOR: gl.constexpr = TILE // SUBGROUP_SIZE
     TILES: gl.constexpr = COLUMNS // TILE
@@ -1007,9 +1002,9 @@ def _iris_attnres_twoshot_finish(
     EPS: gl.constexpr,
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    SUBGROUP_SIZE: gl.constexpr,
 ):
     """Wait for ``row``'s gathered blocks, clear them, and finish the row."""
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
     COLUMNS: gl.constexpr = HIDDEN // WORLD_SIZE
     BLOCK_PACKS: gl.constexpr = COLUMNS // ELEMENTS_PER_THREAD
     gl.static_assert(COLUMNS % ELEMENTS_PER_THREAD == 0)
@@ -1639,7 +1634,6 @@ def iris_k3attn_gated_projection_twoshot(
             EPS,
             ELEMENTS_PER_THREAD,
             gl.num_warps(),
-            64,
         )
 
 
