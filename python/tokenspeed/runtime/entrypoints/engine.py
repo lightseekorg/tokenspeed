@@ -61,6 +61,7 @@ from tokenspeed.runtime.utils import (
     set_prometheus_multiproc_dir,
     set_ulimit,
 )
+from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.launcher import (
     interface_for_host,
     set_pinned_allocator_default,
@@ -193,6 +194,28 @@ def _scheduler_ranks(server_args: ServerArgs) -> range:
     return range(rank_start, rank_start + server_args.mapping.nprocs_per_node)
 
 
+def _scheduler_cpu_affinities(
+    server_args: ServerArgs,
+) -> tuple[contextlib.AbstractContextManager[None], ...]:
+    """Partition CPUs before native host/PTA threads start, including encode ranks."""
+    ranks = _scheduler_ranks(server_args)
+    if (
+        server_args.device != "npu"
+        or not envs.TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY.get()
+    ):
+        return tuple(contextlib.nullcontext() for _ in ranks)
+    # Affinity is a process-launch policy, not an operator dispatched by the registry.
+    from tokenspeed_kernel.platform import npu_worker_cpu_affinity_contexts
+
+    mapping = server_args.mapping
+    device_ids = tuple(
+        mapping.base_gpu_id + i * mapping.gpu_id_step for i in range(len(ranks))
+    )
+    return npu_worker_cpu_affinity_contexts(
+        device_ids, envs.TOKENSPEED_NPU_CPU_RESERVE_PERCENT.get()
+    )
+
+
 def _cleanup_partial_start(procs: list, readers: list) -> None:
     """Release only this launch's ranks if a later rank fails to spawn.
 
@@ -227,22 +250,26 @@ def _start_ranks(
     memory_saver_adapter = TorchMemorySaverAdapter.create(
         enable=server_args.enable_memory_saver, device=server_args.device
     )
+    affinities = _scheduler_cpu_affinities(server_args)
     procs, readers = [], []
     try:
-        for rank in _scheduler_ranks(server_args):
+        for rank, affinity in zip(
+            _scheduler_ranks(server_args), affinities, strict=True
+        ):
             rank_server_args = copy.copy(server_args)
             rank_server_args.mapping = copy.deepcopy(server_args.mapping)
             rank_server_args.mapping.rank = rank
-            proc, reader = start_rust_host(
-                binary,
-                rank_server_args,
-                port_args,
-                memory_saver_adapter.configure_subprocess(),
-                metrics_relay.endpoint if metrics_relay is not None else None,
-                parent_death_signal,
-            )
-            procs.append(proc)
-            readers.append(reader)
+            with affinity:
+                proc, reader = start_rust_host(
+                    binary,
+                    rank_server_args,
+                    port_args,
+                    memory_saver_adapter.configure_subprocess(),
+                    metrics_relay.endpoint if metrics_relay is not None else None,
+                    parent_death_signal,
+                )
+                procs.append(proc)
+                readers.append(reader)
     except BaseException:
         _cleanup_partial_start(procs, readers)
         raise
@@ -261,22 +288,26 @@ def _start_encode_ranks(
     (``server_args.zmq_handshake_endpoint()``), which then sends it the
     encode requests. ``parent_death_signal`` as for ``_start_ranks``."""
     binary = host_binary()
+    affinities = _scheduler_cpu_affinities(server_args)
     procs, readers = [], []
     try:
-        for rank in _scheduler_ranks(server_args):
+        for rank, affinity in zip(
+            _scheduler_ranks(server_args), affinities, strict=True
+        ):
             rank_server_args = copy.copy(server_args)
             rank_server_args.mapping = copy.deepcopy(server_args.mapping)
             rank_server_args.mapping.rank = rank
-            proc, reader = start_rust_host(
-                binary,
-                rank_server_args,
-                port_args,
-                contextlib.nullcontext(),
-                metrics_relay.endpoint if metrics_relay is not None else None,
-                parent_death_signal,
-            )
-            procs.append(proc)
-            readers.append(reader)
+            with affinity:
+                proc, reader = start_rust_host(
+                    binary,
+                    rank_server_args,
+                    port_args,
+                    contextlib.nullcontext(),
+                    metrics_relay.endpoint if metrics_relay is not None else None,
+                    parent_death_signal,
+                )
+                procs.append(proc)
+                readers.append(reader)
     except BaseException:
         _cleanup_partial_start(procs, readers)
         raise

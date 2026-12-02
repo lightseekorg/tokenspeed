@@ -111,18 +111,15 @@ def maybe_inference_mode():
 def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
     """Pin the current process to ``device_id``'s NUMA-local CPU set.
 
-    NVIDIA/Ascend optimization. Preserve existing taskset/container restrictions
-    and leave PTA's explicit thread-affinity configuration in control.
+    NVIDIA-only optimization. No-op if the env var is False, the platform is not
+    NVIDIA, or the process already has a constrained affinity (e.g., taskset).
     """
     from tokenspeed.runtime.utils.env import envs
 
     if not envs.TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY.get():
         return
     platform = current_platform()
-    if not (platform.is_nvidia or platform.is_npu):
-        return
-    if platform.is_npu and os.environ.get("CPU_AFFINITY_CONF"):
-        logger.info("Skipping worker CPU affinity: CPU_AFFINITY_CONF is configured.")
+    if not platform.is_nvidia:
         return
 
     proc = psutil.Process()
@@ -136,15 +133,7 @@ def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
     if not cpu_affinity:
         return
 
-    try:
-        proc.cpu_affinity(list(cpu_affinity))
-    except (OSError, psutil.Error, ValueError) as exc:
-        if not platform.is_npu:
-            raise
-        # Affinity is optional; container permissions or CPU hotplug must not
-        # prevent an otherwise usable NPU worker from starting.
-        logger.warning(f"Skipping NPU {device_id} CPU affinity: {exc}")
-        return
+    proc.cpu_affinity(list(cpu_affinity))
     logger.info(
         f"Worker process {proc.pid!s} pinned to {len(cpu_affinity)!s} NUMA-local CPUs "
         f"for device {device_id!s}.",

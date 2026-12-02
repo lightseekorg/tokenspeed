@@ -511,8 +511,6 @@ def _detect_platform() -> PlatformInfo:
 
 def _detect_npu_platform() -> PlatformInfo:
     """Detect an Ascend platform exposed through torch-npu."""
-    from tokenspeed_kernel._npu_affinity import detect_npu_cpu_affinity
-
     props = torch.npu.get_device_properties(torch.npu.current_device())
     return PlatformInfo(
         vendor="ascend",
@@ -527,7 +525,6 @@ def _detect_npu_platform() -> PlatformInfo:
         sm_features=frozenset({"tensor_core:f16", "tensor_core:bf16"}),
         runtime_features=frozenset({"runtime:acl_graph"}),
         interconnect=InterconnectInfo(topology="single_gpu"),
-        numa_cpu_affinity=detect_npu_cpu_affinity(torch.npu.device_count()),
     )
 
 
@@ -912,3 +909,16 @@ def _hip_host_get_device_pointer(host_ptr: int) -> int:
             f"hipHostGetDevicePointer returned null for registered host pointer 0x{host_ptr:x}"
         )
     return device_ptr.value
+
+
+def npu_worker_cpu_affinity_contexts(
+    device_ids: tuple[int, ...], reserve_percent: int
+) -> tuple[contextlib.AbstractContextManager[None], ...]:
+    """Return spawn contexts for Torch-visible NPU IDs with a CPU reserve percentage.
+
+    Import the NPU backend only for the NPU launcher; CUDA/ROCm keep their
+    existing worker affinity policy and require no Ascend package or driver.
+    """
+    from tokenspeed_kernel_npu.cpu_affinity import worker_cpu_affinity_contexts
+
+    return worker_cpu_affinity_contexts(device_ids, reserve_percent)

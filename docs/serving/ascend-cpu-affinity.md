@@ -1,58 +1,77 @@
 # Ascend worker CPU affinity
 
-TokenSpeed binds each worker's main thread to the CPU set reported for its NPU.
-New threads inherit that mask. Existing PTA/HCCL threads are not rebound, and
-this does not set a NUMA memory-allocation policy or reserve exclusive CPU cores.
-Workers sharing the same NUMA domain may share CPUs, as in the NVIDIA path.
-
-The existing switch controls this optimization and defaults to enabled:
+TokenSpeed partitions the launcher's allowed CPUs among its local NPU workers.
+Every worker receives the same number of physical cores and logical CPUs inside
+one NUMA node, using **all allowed SMT siblings** of each assigned core. Workers
+never share a physical core within the same launch. By default, at least 20% of
+the allowed physical cores remain outside worker masks; rounding or NUMA locality
+may leave more unused. The reserve is global, not 20% on every NUMA node.
 
 ```bash
 export TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY=true
+export TOKENSPEED_NPU_CPU_RESERVE_PERCENT=20
 # Launch TokenSpeed with your usual model and parallelism arguments.
 ```
 
-Set it to `false` to disable automatic binding. An existing restricted CPU mask
-(taskset, numactl or a container CPU set) is preserved. An explicit PTA
-`CPU_AFFINITY_CONF` also takes precedence on NPU. The CUDA/ROCm behavior is
-unchanged; no Ascend libraries are loaded by their platform detection paths.
+Set the first switch to `false` to keep the inherited CPU mask. CUDA and ROCm
+retain their existing affinity behavior and do not load the NPU backend.
+Install the runtime, `tokenspeed-kernel` and `tokenspeed-kernel-npu` from the
+same revision; older NPU wheels do not contain this planner.
 
-## Device mapping and supported topology
+## Placement and container requirements
+
+The NPU implementation lives in `tokenspeed-kernel-npu`. The launcher accesses
+it through `tokenspeed-kernel`, before the native host and PTA create threads:
 
 ```text
-Torch-visible device ordinal
-  -> ACL physical chip ID (including visibility/container remapping)
-  -> DCMI card ID + chip ID
-  -> DCMI CPU affinity ranges
-  -> existing TokenSpeed worker-affinity entry point
+Allowed CPUs (sched_getaffinity) + sysfs NUMA/SMT relationships
+                          +
+Torch-visible NPU IDs -> ACL physical IDs -> DCMI card/chip CPU locality
+                          |
+           equal, disjoint, single-NUMA worker masks
+                          |
+  narrow spawning thread -> start worker -> restore launcher mask
+                          |
+        worker and subsequently created threads inherit mask
 ```
 
-| Configuration | CPU selection |
-| --- | --- |
-| 910B + x86 | Driver-reported ranges, including non-contiguous SMT siblings |
-| 910B + ARM | Driver-reported ranges; no assumed socket/core count |
-| 910C with CPU affinity support | Driver-reported ranges for the mapped chip; no card-to-chip arithmetic |
-| 910C without CPU affinity support | Skip automatic binding; retain the existing CPU mask |
+ACL discovery runs in a short-lived child, preserving visible-device mapping
+without creating an NPU context in the launcher. Missing libraries, invalid
+device mappings and incomplete topology fail startup with the missing detail.
+Only DCMI's explicit `NOT_SUPPORT` response selects host-NUMA balancing, as on
+fully connected A3 supernodes. 910B ARM/x86 use driver-reported locality; no
+architecture-specific core counts or assumptions about SMT are needed.
 
-The driver must expose `libdcmi.so`, and CANN must expose `libascendcl.so` to the
-worker. The lookup uses `aclrtGetPhyDevIdByUserDevId`, or its older equivalent
-`aclrtGetPhyDevIdByLogicDevId`, plus `dcmi_get_card_id_device_id_from_phyid` and
-`dcmi_get_affinity_cpu_info_by_device_id`. It runs after PTA initializes ACL;
-TokenSpeed does not initialize/finalize a separate ACL session.
+Expose `/sys/devices/system/node/node*/cpulist` and
+`/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` in the container.
+CPU IDs come from the effective scheduler mask, not `cpu_count()` or a virtualized
+`cpu/online` file. A restricted `taskset` or container cpuset is partitioned,
+never expanded. Use a cpuset with equal SMT visibility per physical core to
+satisfy equal CPU counts without splitting a core. A CPU bandwidth quota is a
+separate limit: binding does not increase it.
 
-Some A3 SuperPoD products do not support the DCMI CPU-affinity query. Missing
-libraries/APIs, unsupported queries and NPU affinity-setting errors log a
-warning and leave the worker unbound. The implementation does not invent a
-mapping or select CPUs from another NUMA node.
+Unset PTA's `CPU_AFFINITY_CONF` when automatic NPU affinity is enabled. Two
+independent binders could override each other's thread masks. This feature sets
+CPU affinity only; it does not set NUMA memory policy or exclude operating-system
+threads, interrupts or other applications from worker CPUs.
+
+## Multiple engines on one host
+
+Independent launchers (including P/D roles) **must receive disjoint CPU sets**
+from the deployment system. Device visibility alone does not reserve host CPUs.
+Split whole physical cores, keeping SMT siblings together, then apply the same
+reserve percentage inside each role's cpuset. Match the role CPU budgets to its
+worker count. TokenSpeed partitions each role; it is not a host-wide CPU allocator.
 
 ## Verification
 
-Compare the startup binding log with `npu-smi info -t topo` and inspect the
-worker's `Cpus_allowed_list` in `/proc/<pid>/status`. To inspect individual
-threads, read `/proc/<pid>/task/<tid>/status`. Test visible-device reordering in
-a fresh process; changing visibility after initializing ACL is unsupported.
-Measure throughput and latency with the switch on and off before adopting a
-performance conclusion for a particular machine/model.
+Startup logs report every worker's NPU ordinal, NUMA node and complete CPU mask.
+Check `/proc/<pid>/task/<tid>/status` for the native control/forward and runtime
+threads. Compare cold starts with binding disabled/enabled, then warm every
+actual batch shape before measuring. Keep model weights, concurrency, request
+inputs, prefix-cache state and runtime settings identical. Compare throughput,
+TTFT, TPOT and total elapsed time over repeated alternating runs; affinity alone
+does not guarantee a performance improvement.
 
 References:
 

@@ -18,105 +18,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Worker affinity with simulated accelerator topology and host CPU masks."""
-
-import ctypes
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from test.ci_system.ci_register import register_cuda_ci
 
 import pytest
-import torch
-from tokenspeed_kernel import _npu_affinity
-from tokenspeed_kernel import platform as kernel_platform
 from tokenspeed_kernel.platform import ArchVersion, PlatformInfo
 
 from tokenspeed.runtime.utils import common
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
-
-class _Driver:
-    """Small native ABI stand-in; no NPU is required to check ID translation."""
-
-    def __init__(self, physical_ids, cpu_lists, *, legacy=False, failed_id=-1):
-        int_ptr = ctypes.POINTER(ctypes.c_int)
-
-        def physical(user_id, output):
-            if user_id == failed_id:
-                return 7
-            output[0] = physical_ids[user_id]
-            return 0
-
-        def card_chip(card, chip, physical_id):
-            # Deliberately unlike physical_id // 2: callers must use DCMI.
-            card[0], chip[0] = 10 + physical_id, physical_id % 2
-            return 0
-
-        def affinity(card, chip, output, length):
-            value = cpu_lists.get((card, chip))
-            if value is None:
-                return -1
-            ctypes.memmove(output, value, len(value) + 1)
-            length[0] = len(value)
-            return 0
-
-        self.dcmi_init = ctypes.CFUNCTYPE(ctypes.c_int)(lambda: 0)
-        lookup = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int32, int_ptr)(physical)
-        if legacy:
-            self.aclrtGetPhyDevIdByLogicDevId = lookup
-        else:
-            self.aclrtGetPhyDevIdByUserDevId = lookup
-        self.dcmi_get_card_id_device_id_from_phyid = ctypes.CFUNCTYPE(
-            ctypes.c_int, int_ptr, int_ptr, ctypes.c_uint
-        )(card_chip)
-        self.dcmi_get_affinity_cpu_info_by_device_id = ctypes.CFUNCTYPE(
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.POINTER(ctypes.c_char),
-            int_ptr,
-        )(affinity)
-
-
-@pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize(
-    "cpu_list,expected",
-    [
-        (b"0-13,28-41", tuple(range(14)) + tuple(range(28, 42))),  # x86 SMT
-        (b"144-191", tuple(range(144, 192))),  # 910B ARM
-        (b"128-255,384-511", tuple(range(128, 256)) + tuple(range(384, 512))),
-    ],
-)
-def test_visible_device_order_and_cpu_topology(monkeypatch, legacy, cpu_list, expected):
-    driver = _Driver([7, 2], {(17, 1): cpu_list, (12, 0): b"0-3"}, legacy=legacy)
-    monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
-    # The runtime API, not an environment parser, owns visibility remapping.
-    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "1,0")
-    assert _npu_affinity.detect_npu_cpu_affinity(2) == (expected, (0, 1, 2, 3))
-
-
-@pytest.mark.parametrize("bad_list", [None, b"", b"NA", b"3-1", b"1,,2", b"-1"])
-def test_unavailable_topology_preserves_other_device_ordinals(monkeypatch, bad_list):
-    driver = _Driver([7, 2], {(17, 1): bad_list, (12, 0): b"4-5"})
-    monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
-    assert _npu_affinity.detect_npu_cpu_affinity(2) == ((), (4, 5))
-
-
-def test_failed_mapping_is_not_treated_as_physical_device_zero(monkeypatch):
-    driver = _Driver([7, 2], {(17, 1): b"0-3", (12, 0): b"4-5"}, failed_id=0)
-    monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
-    assert _npu_affinity.detect_npu_cpu_affinity(2) == ((), (4, 5))
-
-
-@pytest.mark.parametrize(
-    "failure", [OSError("driver unavailable"), AttributeError("old HDK")]
-)
-def test_optional_driver_unavailable(monkeypatch, failure):
-    def unavailable(_):
-        raise failure
-
-    monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", unavailable)
-    assert _npu_affinity.detect_npu_cpu_affinity(2) == ()
 
 
 class _Process:
@@ -141,7 +51,7 @@ def worker(monkeypatch):
     monkeypatch.setattr(common.psutil, "Process", lambda: process)
     monkeypatch.setattr(common.psutil, "cpu_count", lambda: 8)
     platform = PlatformInfo(
-        vendor="ascend",
+        vendor="nvidia",
         arch_version=ArchVersion(9, 1),
         device_name="test",
         device_count=2,
@@ -155,7 +65,7 @@ def worker(monkeypatch):
     return process, platform
 
 
-@pytest.mark.parametrize("vendor", ["ascend", "nvidia", "amd"])
+@pytest.mark.parametrize("vendor", ["nvidia", "amd"])
 def test_worker_binding_is_vendor_scoped(monkeypatch, worker, vendor):
     process, platform = worker
     monkeypatch.setattr(
@@ -165,10 +75,9 @@ def test_worker_binding_is_vendor_scoped(monkeypatch, worker, vendor):
     assert process.cpus == ([2, 3, 6, 7] if vendor != "amd" else list(range(8)))
 
 
-@pytest.mark.parametrize("vendor", ["ascend", "nvidia"])
 @pytest.mark.parametrize("restricted", [False, True])
 def test_disabled_or_externally_constrained_affinity_is_preserved(
-    monkeypatch, worker, vendor, restricted
+    monkeypatch, worker, restricted
 ):
     process, platform = worker
     if restricted:
@@ -176,22 +85,17 @@ def test_disabled_or_externally_constrained_affinity_is_preserved(
     else:
         monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "false")
     original = process.cpus[:]
-    monkeypatch.setattr(
-        common, "current_platform", lambda: replace(platform, vendor=vendor)
-    )
+    monkeypatch.setattr(common, "current_platform", lambda: platform)
     common.maybe_set_numa_aware_cpu_affinity(0)
     assert process.cpus == original
 
 
-@pytest.mark.parametrize("vendor", ["ascend", "nvidia"])
-def test_pta_affinity_configuration_only_affects_npu(monkeypatch, worker, vendor):
+def test_pta_affinity_configuration_does_not_change_nvidia(monkeypatch, worker):
     process, platform = worker
     monkeypatch.setenv("CPU_AFFINITY_CONF", "2")
-    monkeypatch.setattr(
-        common, "current_platform", lambda: replace(platform, vendor=vendor)
-    )
+    monkeypatch.setattr(common, "current_platform", lambda: platform)
     common.maybe_set_numa_aware_cpu_affinity(0)
-    assert process.cpus == (list(range(8)) if vendor == "ascend" else [0, 1, 4, 5])
+    assert process.cpus == [0, 1, 4, 5]
 
 
 @pytest.mark.parametrize("device_id,affinity", [(0, ()), (0, ((),)), (2, ((0, 1),))])
@@ -208,8 +112,7 @@ def test_unknown_device_affinity_is_not_guessed(
     assert process.cpus == list(range(8))
 
 
-@pytest.mark.parametrize("vendor", ["ascend", "nvidia"])
-def test_permission_error_is_optional_only_for_npu(monkeypatch, worker, vendor, caplog):
+def test_nvidia_permission_errors_still_propagate(monkeypatch, worker):
     process, platform = worker
 
     def affinity(cpus=None):
@@ -218,41 +121,7 @@ def test_permission_error_is_optional_only_for_npu(monkeypatch, worker, vendor, 
         return list(range(8))
 
     monkeypatch.setattr(process, "cpu_affinity", affinity)
-    monkeypatch.setattr(
-        common, "current_platform", lambda: replace(platform, vendor=vendor)
-    )
-    if vendor == "nvidia":
-        with pytest.raises(PermissionError):
-            common.maybe_set_numa_aware_cpu_affinity(0)
-    else:
+    monkeypatch.setattr(common, "current_platform", lambda: platform)
+    with pytest.raises(PermissionError):
         common.maybe_set_numa_aware_cpu_affinity(0)
-        assert "affinity denied" in caplog.text
     assert process.cpus == list(range(8))
-
-
-@dataclass
-class _NpuProperties:
-    name: str = "Ascend910B"
-    total_memory: int = 64 << 30
-    cube_core_num: int = 24
-
-
-class _Npu:
-    def current_device(self):
-        return 0
-
-    def get_device_properties(self, device):
-        return _NpuProperties()
-
-    def device_count(self):
-        return 2
-
-
-def test_platform_exposes_affinity_in_torch_visible_order(monkeypatch):
-    driver = _Driver([7, 2], {(17, 1): b"144-191", (12, 0): b"0-47"})
-    monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
-    monkeypatch.setattr(torch, "npu", _Npu(), raising=False)
-    platform = kernel_platform._detect_npu_platform()
-    assert platform.is_npu
-    assert platform.device_count == 2
-    assert platform.numa_cpu_affinity == (tuple(range(144, 192)), tuple(range(48)))
