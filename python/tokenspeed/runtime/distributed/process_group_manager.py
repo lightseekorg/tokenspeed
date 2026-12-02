@@ -215,9 +215,9 @@ class ProcessGroupManager:
         trays against ~12 us. There each group initializes its own, eagerly on
         the world's device.
         """
-        if not current_platform().is_cdna5:
-            return dist.new_group(ranks, backend=self._device_backend, **kwargs)
         device_id = dist.distributed_c10d._get_default_group().bound_device_id
+        if device_id is None or not current_platform().is_cdna5:
+            return dist.new_group(ranks, backend=self._device_backend, **kwargs)
         with _no_default_group_split():
             return dist.new_group(
                 ranks, backend=self._device_backend, device_id=device_id, **kwargs
