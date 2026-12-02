@@ -124,6 +124,9 @@ from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
 from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
     TreeVerifyInputs,
 )
+from tokenspeed.runtime.layers.attention.backends.remote_cache import (
+    RemoteCacheAdmission,
+)
 from tokenspeed.runtime.layers.attention.backends.support import resolve_tree_support
 from tokenspeed.runtime.layers.attention.configs.base import is_block_drafter
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
@@ -166,6 +169,8 @@ from tokenspeed.runtime.utils.server_args import ServerArgs
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
+    from tokenspeed_engine import scheduler
+
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.moe.source_rows import MoESourceRows
@@ -3494,7 +3499,12 @@ class ModelExecutor:
         if step_counter is not None and num_extends > 0:
             step_counter.record_cache()
 
-    def prepare_remote_cache_slots(self, req_pool_indices: list[int]) -> None:
+    def prepare_remote_cache_slots(
+        self,
+        req_pool_indices: list[int],
+        *,
+        remote_prefill: scheduler.Forward.Batch,
+    ) -> None:
         """Clear backend restore state before publishing RDMA destinations.
 
         A slot granted to a remote admission may be a victim's the same
@@ -3506,7 +3516,11 @@ class ModelExecutor:
         slots = [int(slot) for slot in req_pool_indices]
         self.execution_stream.wait_stream(self.default_stream)
         with self.device_module.stream(self.execution_stream):
-            self.attn_backend.prepare_remote_cache_slots(slots)
+            if self.attn_backend.needs_remote_cache_admissions:
+                admissions = RemoteCacheAdmission.from_prefill(remote_prefill, slots)
+                self.attn_backend.prepare_remote_cache_admissions(admissions)
+            else:
+                self.attn_backend.prepare_remote_cache_slots(slots)
 
     def mark_remote_cache_ready(self, req_pool_idx: int) -> None:
         """Arm backend first-decode hydration after remote transfer success."""
