@@ -352,6 +352,12 @@ Within one deployment they keep the contract as follows.
   `o_proj` / `down_proj` run replicated or at TP1. `resolve_numerics`
   therefore warns when head TP runs under `rl-bitwise` without
   `--tp-batch-invariant attn`.
+- Weight-only block FP8 supports the batch-invariant dense layout: the
+  column-parallel `down_proj` retains codes/scales and computes with BF16
+  activations over the full intermediate dimension. Its FP32 scale multiply
+  rounds weights to BF16 before multiplication. This does not relax the
+  unquantized attention-output requirement or admit activation-quantized dense
+  layouts.
 - Topology invariance across layouts is not promised beyond that: the
   vocab-sharded log-softmax and the trainer-aligned fold remain the deferred
   layers above, and a deployment advertising `rl-bitwise` with one of these
