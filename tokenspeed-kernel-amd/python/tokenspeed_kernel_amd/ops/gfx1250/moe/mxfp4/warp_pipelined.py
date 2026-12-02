@@ -49,8 +49,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.down_warp_pipelined import (
     gluon_moe_down_warp_pipelined_persistent_gfx1250,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.fused import (
-    _precomputed_topk_route,
-    _quantize_fp8_activation,
+    _precomputed_topk_route_fp8,
     _weighted_topk_reduce_gfx1250,
     should_upcast_indices,
 )
@@ -847,10 +846,9 @@ def gluon_mxfp_precomputed_mxfp4_warp_pipelined_moe(
     topk_weights = topk_weights.to(
         device=hidden_states.device, dtype=torch.float32
     ).contiguous()
-    ragged_metadata, gather_indx, scatter_indx, _ = _precomputed_topk_route(
-        topk_weights, topk_ids, num_experts
+    ragged_metadata, gather_indx, scatter_indx, _, x_fp8 = _precomputed_topk_route_fp8(
+        topk_weights, topk_ids, num_experts, hidden_states, w13_weight.act_scale
     )
-    x_fp8 = _quantize_fp8_activation(hidden_states, w13_weight.act_scale)
     if decode:
         intermediate = launch_gluon_moe_decode_warp_pipelined_gfx1250(
             x_fp8,
