@@ -73,6 +73,10 @@ class QSAAttnBackend(MHAAttnBackend):
     indexing; the root backend's side state owns verify commits outside this leaf.
     """
 
+    # Its sparse decode does not take the call sites that read
+    # --enable-draft-forward-batch-invariant; only the dense fallback does.
+    supports_draft_forward_batch_invariance: bool = False
+
     @classmethod
     def resolve_kernel_page_size(
         cls, config: AttnConfig, block_granularity: int
