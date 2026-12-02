@@ -43,7 +43,7 @@ bool LoneRequestRecovery::alone(const Request& request) const {
 
 // The shared L2 pool's case in the compaction gates (AdmitFirstChunk,
 // AdmitStep). A page published for the pool waits in the store queue,
-// pinning nothing, until a plan's write takes it
+// pinning nothing, until a write takes it
 // (TierTransferManager::StartSharedL2Writes), and the pool's client reads a
 // write's Device blocks over RDMA, outside the device's streams. A
 // compaction that moved a queued page would have the same plan's write name

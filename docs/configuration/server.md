@@ -534,7 +534,7 @@ Trainer-side contract:
 
 ## Scheduler and memory
 
-Host L2 allocation honors PyTorch's original allocator environment variables;
+By default, Host L2 allocation honors PyTorch's original allocator environment variables;
 TokenSpeed does not temporarily override the user's registration or thread
 settings. With no registration option set, NVIDIA uses the original serial
 path. On ROCm the launcher instead defaults to parallel registration
@@ -554,7 +554,7 @@ export PYTORCH_ALLOC_CONF="pinned_use_cuda_host_register:True,pinned_num_registe
 The legacy name `PYTORCH_CUDA_ALLOC_CONF` remains supported by PyTorch; older
 builds that ignore `PYTORCH_ALLOC_CONF` require this legacy name. Keep any
 existing allocator options in the same value. `pinned_num_register_threads`
-accepts powers of two from 1 to 128; use 1 for serial registration, or disable
+accepts powers of two from 1 to 128; use 1 for serial page touching, or disable
 registration with `pinned_use_cuda_host_register:False`.
 
 The parallel task count is not the thread-pool size: PyTorch 2.14 creates a
@@ -628,6 +628,36 @@ the model context.
 `--chunked-prefill-size` is intentionally separate from
 `--max-num-batched-tokens`: in TokenSpeed it is the scheduler's per-iteration
 issue budget, while `--max-total-tokens` controls the global token pool.
+
+For NVIDIA L2 buffers, `--kvstore-host-register-chunk-size 1` opts into a
+continuous, OS-page-aligned mapping registered in sequential chunks of at most
+1 GiB. Fractional GiB values are accepted if they specify whole OS pages.
+The default `0` retains the PyTorch allocator. This controls registration
+chunk size, not KV cache pages or OS page size. Different ranks register
+concurrently; add `--kvstore-host-register-serialize` to serialize their
+registrations with a node-local, per-user lock. Serialization requires a
+positive chunk size. Workers must share the same `XDG_RUNTIME_DIR`, or the
+same `/tmp` when it is unset. The lock directory must belong to the current
+user with mode `0700`; without `XDG_RUNTIME_DIR`, TokenSpeed creates
+`/tmp/tokenspeed-host-register-<uid>`. Lock files use mode `0600`. Symlinks,
+hard-linked files, and unsafe ownership or permissions are rejected. The
+lock file remains in place after release so workers keep using one inode.
+Use an umask that preserves owner access, such as `0077`. Permission validation
+errors also identify the process umask as a possible cause.
+
+This path bypasses the PyTorch pinned allocator, including its registration
+thread setting and power-of-two reservation buckets. It pins the L2 payload
+rounded up to OS pages. Snapshot and slot-state pools keep the original
+PyTorch allocation policy. Failed registration releases completed chunks;
+Tensor views retain the mapping. Final release waits for the allocating
+worker's CUDA device, unregisters every chunk, then unmaps it. Chunking reduces
+individual registration size, not total pinned memory or host budget checks.
+
+Registration chunks are rounded down to multiples of both the Host LCM block
+and the OS page size; the requested limit must fit at least one such unit.
+CUDA DMA may not span separate registrations. Keeping each LCM block within
+one registration preserves the existing per-field DMA and mapped-host kernel
+transfer paths without splitting their cache geometry.
 
 ## Parallelism
 
@@ -729,8 +759,48 @@ with the logits output.
 
 | Parameter | Purpose |
 | --- | --- |
-| `--reasoning-parser` | Parser for extracting reasoning content from model outputs (handled by the smg gateway). The engine also uses its single-token block markers to emit cumulative `reasoning_tokens` in output batches, independently of `--grammar-backend`; parsers without known markers report zero. |
+| `--reasoning-parser` | Parser for extracting reasoning content from model outputs (handled by the smg gateway). The engine also uses its single-token block markers to emit cumulative `reasoning_tokens` in output batches, independently of `--grammar-backend`, and to enforce a request's `thinking_budget` (see below), which needs `--grammar-backend xgrammar`; parsers without known markers report zero. |
 | `--tool-call-parser` | Parser for OpenAI-compatible tool-call payloads (handled by the smg gateway). |
+
+### Thinking budget
+
+A request's `thinking_budget` bounds how many tokens its reasoning block may
+hold. The engine reads it from the request's sampling parameters: the Dynamo
+frontend carries it as `thinking_budget` or `nvext.max_thinking_tokens`, and a
+gateway whose request schema has no such field cannot pass it on, the block then
+staying unbounded. It needs `--reasoning-parser` with known single-token block
+markers (for example `longcat_xml`) and `--grammar-backend xgrammar`, and applies
+only when
+the prompt ends inside an open block, that is, when the last marker in the
+prompt is the opening marker (a chat template run with thinking on). Once the
+block holds `thinking_budget` tokens, the only token the next position may take
+is the closing marker, and the answer follows. A budget of 0 closes the block at
+the first token. The model may close the block earlier, or leave it through a
+token that implicitly ends it (DeepSeek V4.1's tool-block opener); the budget
+then has nothing left to enforce.
+
+The closing marker is an ordinary sampled token, enforced through the grammar
+bitmask: speculative verify, the accepted frontier and the request's token
+history see no rewritten token. The count depends only on the prompt and the
+committed output, so it holds the same whether or not a prefix was cached and
+on either role of a disaggregated deployment.
+
+A budget can be combined with `json_schema`. The reasoning block is then held to
+the budget inside the same structural tag that makes the schema wait for the
+block, so one grammar carries both. Each distinct budget value compiles and
+caches its own grammar for a given schema.
+
+A request whose prompt does not end inside an open block, or that runs on a
+server whose parser has no known single-token markers, carries a budget the
+engine has nothing to bound, and runs as if it had none. On an open block these
+are refused as the request's error (HTTP 400):
+
+- a negative budget (refused on any prompt);
+- a budget when the server runs with `--grammar-backend none`, because the
+  budget rides the grammar bitmask;
+- a budget together with `regex`, `ebnf` or `structural_tag`, or with a
+  json_object response or a `json_schema` that is not valid JSON: these
+  constrain the reply from its first token, the reasoning block included.
 
 Common reasoning parser values include `kimi_k25`, `base`, `qwen3`,
 `deepseek_r1`, `deepseek_v31`, and `deepseek_v41`. Common tool-call parser values include
@@ -1267,6 +1337,29 @@ timeouts fails it. If a prefill server stops after its notice, the Decode
 server fails the request at its waiting timeout; pages it had already
 allocated go back only when the prefill ranks acknowledge the cancellation,
 which a dead prefill process never does, as under `early`.
+
+### Failed Decode receive retirement
+
+After a receive fails or is cancelled, its destination KV pages stay pinned
+until every writer acknowledges cancellation or the transport establishes a
+remote-write fence. A request error alone does not permit reuse. RDMA can
+revoke a registration; TCP cannot currently provide that guarantee when a
+Prefill process dies before acknowledging.
+
+Decode servers may set `--disaggregation-retirement-timeout SECONDS` to fail
+the engine if a cancelled receive remains unfenced for that long. The deadline
+starts at cancellation/failure, not at request arrival. It never releases
+unfenced pages, and every member of the attention replica agrees to fail.
+The existing launcher cleans up the engine's ranks; an external supervisor
+must restart that complete engine. Other requests on that engine can fail
+as well, so configure routing/retry and restart budgets together. If relying
+on RDMA revocation first, allow more time than
+`TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` plus transport cleanup.
+
+Omitting this option preserves the existing wait-for-fence behavior. It does
+not change fused or Prefill serving, normal request timeouts or successful
+cancellation. A `ts_decode_retirement_timeout` error identifies this recovery
+cause; it is not a successful cancellation acknowledgement.
 
 ## Observability
 

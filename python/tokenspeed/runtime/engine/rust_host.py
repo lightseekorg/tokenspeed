@@ -56,6 +56,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
@@ -260,6 +261,7 @@ class HostProcess:
         #: ``multiprocessing.connection.wait`` needs of a sentinel: the read
         #: end of a pipe whose only write end the process holds.
         self.sentinel = sentinel
+        self._close_sentinel = weakref.finalize(self, os.close, sentinel)
 
     @property
     def pid(self) -> int:
@@ -323,63 +325,81 @@ def start_rust_host(
         The process and the launcher's end of the pipe.
     """
     parent, child = Pipe(duplex=True)
-    sentinel, held_until_exit = os.pipe()
+    try:
+        sentinel, held_until_exit = os.pipe()
+    except BaseException:
+        parent.close()
+        child.close()
+        raise
     preexec_fn = None
     if parent_death_signal:
         preexec_fn = functools.partial(set_parent_death_signal, os.getpid())
-    with start_context:
-        # Capture launch-context environment changes (notably allocator LD_PRELOAD).
-        # Set each native writer's fallback before the host initializes logging.
-        level = server_args.log_level.lower()
-        host_env = os.environ.copy()
-        if host_env.get("LD_PRELOAD"):
-            # Nested allocator contexts can repeat an inherited hook. Preserve
-            # library order without changing the parent's environment.
-            host_env["LD_PRELOAD"] = ":".join(
-                dict.fromkeys(filter(None, host_env["LD_PRELOAD"].split(":")))
+    popen = None
+    try:
+        with start_context:
+            # Capture launch-context environment changes (notably allocator LD_PRELOAD).
+            # Set each native writer's fallback before the host initializes logging.
+            level = server_args.log_level.lower()
+            host_env = os.environ.copy()
+            if host_env.get("LD_PRELOAD"):
+                # Nested allocator contexts can repeat an inherited hook. Preserve
+                # library order without changing the parent's environment.
+                host_env["LD_PRELOAD"] = ":".join(
+                    dict.fromkeys(filter(None, host_env["LD_PRELOAD"].split(":")))
+                )
+            host_env.setdefault(
+                "TS_HOST_LOG",
+                {
+                    "warning": "warn",
+                    "critical": "error",
+                    "fatal": "error",
+                    "notset": "trace",
+                }.get(level, level),
             )
-        host_env.setdefault(
-            "TS_HOST_LOG",
-            {
-                "warning": "warn",
-                "critical": "error",
-                "fatal": "error",
-                "notset": "trace",
-            }.get(level, level),
-        )
-        host_env.setdefault(
-            "SPDLOG_LEVEL",
-            {
-                "warn": "warning",
-                "fatal": "critical",
-                "notset": "trace",
-            }.get(level, level),
-        )
-        # The native host needs the device before Python startup to select its exit path.
-        host_env["TS_HOST_DEVICE"] = server_args.device
-        popen = subprocess.Popen(
-            [
-                (
-                    f"tokenspeed::encode_tp{server_args.mapping.attn.tp_rank}"
-                    if server_args.disaggregation_mode == "encode"
-                    else rank_process_title(server_args.mapping)
-                ),
-                "--python",
-                sys.executable,
-                "--control-fd",
-                str(child.fileno()),
-                "--enable-async-logging",
-                str(server_args.enable_async_logging).lower(),
-            ],
-            executable=binary,
-            env=host_env,
-            pass_fds=[child.fileno(), held_until_exit],
-            preexec_fn=preexec_fn,
-        )
-    child.close()
-    os.close(held_until_exit)
-    parent.send((server_args, port_args, metrics_relay_endpoint))
-    return HostProcess(popen, sentinel), parent
+            host_env.setdefault(
+                "SPDLOG_LEVEL",
+                {
+                    "warn": "warning",
+                    "fatal": "critical",
+                    "notset": "trace",
+                }.get(level, level),
+            )
+            # The native host needs the device before Python startup to select its exit path.
+            host_env["TS_HOST_DEVICE"] = server_args.device
+            popen = subprocess.Popen(
+                [
+                    (
+                        f"tokenspeed::encode_tp{server_args.mapping.attn.tp_rank}"
+                        if server_args.disaggregation_mode == "encode"
+                        else rank_process_title(server_args.mapping)
+                    ),
+                    "--python",
+                    sys.executable,
+                    "--control-fd",
+                    str(child.fileno()),
+                    "--enable-async-logging",
+                    str(server_args.enable_async_logging).lower(),
+                ],
+                executable=binary,
+                env=host_env,
+                pass_fds=[child.fileno(), held_until_exit],
+                preexec_fn=preexec_fn,
+            )
+        # Only the host may hold the receiving end while bootstrap is sent.
+        # Otherwise its early exit cannot break a send larger than the buffer.
+        child.close()
+        parent.send((server_args, port_args, metrics_relay_endpoint))
+        return HostProcess(popen, sentinel), parent
+    except BaseException:
+        if popen is not None:
+            popen.kill()
+            popen.wait()
+        parent.close()
+        os.close(sentinel)
+        raise
+    finally:
+        child.close()
+        os.close(held_until_exit)
 
 
 # ----------------------------------------------------------------------
@@ -745,9 +765,9 @@ class HostDataPlane:
         self._max_encoder_tokens = max_encoder_tokens
         # The ranks a request's shared-memory features are exchanged over.
         self._attn_tp_cpu_group = attn_tp_cpu_group
-        # EPD, a multimodal prefill node's first stage: publishes the
-        # embeddings the host's receiver landed (``EmbeddingPublisher``); None
-        # elsewhere.
+        # EPD, a multimodal prefill node's first stage: copies the embeddings
+        # the host's receiver landed onto their items and rebuilds their row
+        # shards (``EmbeddingPublisher``); None elsewhere.
         self._epd = epd_publisher
         # The host's matcher entries (``set_grammar_entries``), with grammar
         # on.
@@ -790,6 +810,11 @@ class HostDataPlane:
         nothing. The multimodal frames are a generate request on the wire
         carrying only the request's multimodal inputs, whose features this
         side owns from here on."""
+        # Every non-forward forward-thread task runs behind the pending draft
+        # round; the shared-memory exchange below may block in a CPU
+        # collective, which must not overlap a draft round whose own
+        # collectives a peer blocked there would never launch.
+        self._device.settle()
         carriers = []
         for (
             rid,
@@ -1188,21 +1213,43 @@ class HostDataPlane:
                 self._grammar_entries, handle, frozenset(stop_token_ids)
             )
 
+    def _epd_items(self, rid: str, operation: str) -> list:
+        """The admitted request's multimodal items. A batch naming a request
+        this plane does not hold is a bookkeeping divergence between the
+        engine and the data plane, not a cue to skip: fail it with the
+        request named instead of a bare lookup error."""
+        request = self._requests.get(rid)
+        if request is None or request.multimodal_inputs is None:
+            raise RuntimeError(
+                f"EPD {operation} names request {rid!r}, which this data plane "
+                "does not hold with multimodal inputs"
+            )
+        return request.multimodal_inputs.mm_items
+
     def epd_publish(
         self,
-        landed: list[tuple[str, list[tuple[int, int | None, int, int, int, bool]]]],
+        landed: list[tuple[str, list[tuple[int, int | None, int, int, int]]]],
     ) -> None:
-        """EPD: put the embeddings the host's receiver landed onto their
-        requests' items ``(rid, landed items)``, before any forward of
-        theirs; with row sharding the replica's ranks rebuild each image's
-        other rows. Like every data-plane task, behind a drafter's pending
-        round."""
+        """EPD: copy the rows the host's receiver landed since its previous
+        report out of their slots onto their requests' items ``(rid, landed
+        items)``, before any forward of theirs. Runs in every round in which
+        some receiving rank landed an item (with no items on the ranks that
+        did not): like every data-plane task it settles the pending draft
+        round first, and that settlement must stay at the same point on every
+        receiving rank of the attention-TP group."""
         self._device.settle()
         self._epd.publish(
-            [
-                (self._requests[rid].multimodal_inputs.mm_items, items)
-                for rid, items in landed
-            ]
+            [(self._epd_items(rid, "publish"), items) for rid, items in landed]
+        )
+
+    def epd_rebuild(self, requests: list[tuple[str, list[int]]]) -> None:
+        """EPD: rebuild each admitted request's received items ``(rid, item
+        indices)`` with the other ranks' row shards, the requests in
+        admission order and their items in index order, before any forward of
+        theirs."""
+        self._device.settle()
+        self._epd.rebuild(
+            [(self._epd_items(rid, "rebuild"), indices) for rid, indices in requests]
         )
 
     def epd_released(self) -> list[int]:

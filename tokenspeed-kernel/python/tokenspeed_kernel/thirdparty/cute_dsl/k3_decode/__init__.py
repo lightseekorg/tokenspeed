@@ -17,5 +17,6 @@
 # 16 and the operands the warp split-K cannot take.
 # The o-projection producers take their output rows (``n``, K3's 7168 by default)
 # rather than a fixed 112-CTA grid.
+# The TP8 routing kernel also releases the experts at entry at 16 and 64 rows.
 
 """CuTe DSL decode kernels for Kimi-K3: MoE front, experts and tail."""

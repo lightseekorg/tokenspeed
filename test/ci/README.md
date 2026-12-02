@@ -15,11 +15,10 @@ Current trigger values:
 Supported task types:
 
 - `ut`
-- `server_smoke`
 - `eval`
 - `perf`
 
-Task types that start a server (`server_smoke`, `eval`, `perf`) run with
+Task types that start a server (`eval`, `perf`) run with
 `TOKENSPEED_JIT_COMPILE_CHECK=error` unless the task's `env` sets it: a
 compile-time kernel parameter that keeps taking new values after startup
 (a per-batch `tl.constexpr` or static CuTe DSL dimension), a call site that
@@ -115,24 +114,15 @@ A failure blocks the pull request. The benchmark
 writes per-request records under
 `.ci-artifacts/published/gsm8k-single-request`.
 
-An optional server smoke task covers EAGLE-4 speculative decoding of
-Qwen3.8-27B on one MI355 GPU with the MHA attention backend
-(`test/eagle4_serving/eagle4_check.py`). It serves three modes:
-
-- static chain (top-k 1, 7 steps, 8 draft tokens);
-- static tree (top-k 4, 5 steps, 16 draft tokens);
-- EAGLE-Harness (`--speculative-exec-mode 0`, top-k 4, 12 steps, 16 draft
-  tokens).
-
-EAGLE-Harness needs a cost table measured on the serving hardware. The table
-for the full batch range is too large to keep in the repository. The script
-therefore runs `eagle_harness.measure_run --fast` for batch sizes up to the
-server's `--max-num-seqs` (8) first, which takes about six minutes. The
-measurement retries a batch whose timings stay unstable, so it needs a GPU no
-other job is using.
-
-The task sends 16 chat prompts to each mode, eight at a time, and fails when a
-request fails or a mode's mean acceptance length is below 1.5.
+EAGLE-4 serving has no model task. The runtime test
+`test/runtime/models/test_eagle4_serving_dummy.py` (suite `runtime-1gpu`)
+serves the Qwen3.8-27B and Qwen3.8-27B-EAGLE4 configs, shrunk and with dummy
+weights, so it downloads nothing. It covers a static chain (top-k 1, 7 steps,
+8 draft tokens, a forced acceptance length of 4 so rounds commit several draft
+tokens), a static tree (top-k 4, 5 steps, 16 draft tokens) and
+EAGLE-Harness (`--speculative-exec-mode 0`, top-k 4, 12 steps, 16 draft tokens,
+on synthetic cost data), and fails when an engine does not start or a request
+does not finish through speculative verify rounds.
 
 The long-context performance report accepts both current EvalScope metrics
 (`Avg TPOT (ms)`, `Avg Decoded Tok/Iter`) and their older names. Missing or
@@ -306,16 +296,22 @@ remove it, to restore B200. New workflow runs read this setting; changing it
 does not move jobs already queued or running. The NVIDIA B200 Tests manual
 workflow also accepts a `ut_1gpu_backend` override for that run.
 
-The GB200 route packs up to four selected unit tests into one four-GPU Slurm
-allocation. Each test runs concurrently in its own container and exclusive
-one-GPU step, with separate CPU/memory shares, scratch space, logs, results,
-and a task timeout. Each container sees one logical `cuda:0`; the four steps
-use different physical GPUs. A final pack with one to three tasks runs without
-waiting for more work. A required failure fails the pack after the other tasks
+Two-GPU unit tests have an independent `TOKENSPEED_CI_2GPU_UT_BACKEND` variable
+with the same `b200` default and `gb200` option. The manual workflow accepts
+`ut_2gpu_backend` for that run. Changing either setting leaves the other unchanged.
+
+The GB200 route packs up to four single-GPU tests or two two-GPU tests into
+one four-GPU Slurm allocation, keeping the two sizes in separate packs. Each
+test runs concurrently in its own container and exclusive step, with separate
+scratch space, logs, results, and a task timeout. CPU and memory shares follow
+the GPU count: one quarter for a single-GPU task, one half for a two-GPU task.
+Each container sees its assigned GPUs starting at logical `cuda:0`; concurrent
+steps use disjoint physical GPUs. A final incomplete pack runs without waiting
+for more work. A required failure fails the pack after the other tasks
 finish. Missing results fail the task. The workflow retains changed-path
 selection and waits for both unit-test routes before model tests.
 
-Multi-GPU tests, model tests, and other vendors retain their existing routes.
+Tests using four or more GPUs, model tests, and other vendors retain their existing routes.
 Fork pull requests retain the B200 route. The GB200 route uses the existing
 Slurm dispatcher, independently of exclusions for legacy GB200 GitHub runners.
 
@@ -863,6 +859,10 @@ This is a manual launcher, not a GitHub Actions runner. Override its defaults
 with `TS_CI_ARTIFACT_ROOT`, `TS_CI_CACHE_DIR`, or
 `TS_CI_CONTAINER_IMAGE`.
 
+Slurm containers set `FLASHINFER_WORKSPACE_BASE` so FlashInfer's C++ and
+CuTe-DSL JIT artifacts use the shared cache. FlashInfer appends
+`.cache/flashinfer` to this base; `XDG_CACHE_HOME` alone does not redirect it.
+
 The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.5 by image digest.
 CUDA job setup installs FlashInfer 0.7.6 and cuDNN Frontend 1.33.0 from
 the checkout's CUDA requirements. Keep the FlashInfer Python pin, release
@@ -886,7 +886,7 @@ fetches nor merges, and is for callers that already checked out the pull
 request's merge commit.
 
 Repeat `--runner` to select multiple exact labels. Repeat `--type` to select
-from `ut`, `server_smoke`, `eval`, and `perf`. Without `--type`, the
+from `ut`, `eval`, and `perf`. Without `--type`, the
 backward-compatible default is `eval` plus `perf`. Repeat `--match` to select
 tasks whose name, YAML path, server command, or selected task command contains
 any supplied substring (case-insensitive). `--list` prints the final matrix

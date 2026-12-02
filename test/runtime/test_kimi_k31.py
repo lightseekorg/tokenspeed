@@ -932,6 +932,19 @@ def test_a_k31_decode_step_reads_its_query_and_index_projections(fused, packed) 
     assert attention.decode_weights() == (*head, "w_kc", "w_vc", "o_proj")
 
 
+@pytest.mark.skipif(
+    current_platform().is_cdna4, reason="gfx950 merges the KVP top-k through Iris"
+)
+def test_the_kvp_decode_topk_merge_holds_no_rows_off_gfx950() -> None:
+    """Off gfx950, return zero capacity without importing ROCm-only Iris."""
+    from tokenspeed.runtime.models import kimi_k31
+
+    attention = object.__new__(kimi_k31.KimiK31SparseMLAAttention)
+    torch.nn.Module.__init__(attention)
+    attention.owned_decode_topk = True
+    assert attention.kvp_decode_topk_merge_capacity(64) == (0, 0)
+
+
 def test_k31_layers_take_the_attention_iris_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -949,6 +962,7 @@ def test_k31_layers_take_the_attention_iris_state(
     state = object()
     model = object.__new__(kimi_k31.KimiK31ForConditionalGeneration)
     torch.nn.Module.__init__(model)
+    model.mapping = SimpleNamespace(attn=SimpleNamespace(kvp_size=1))
     model.language_model = SimpleNamespace(
         model=SimpleNamespace(
             layers=[
@@ -1338,7 +1352,11 @@ def test_the_query_norm_and_projection_match_the_two_launches(
     )
     q_norm = torch.empty_like(want_norm)
     got = kimi_k31.KimiK31SparseMLAAttention._normalize_project_query(
-        layer, projected[:, :1536], projected[:, 1536:2048], q_norm
+        layer,
+        projected[:, :1536],
+        projected[:, 1536:2048],
+        q_norm,
+        layer.q_b_wq_b_weight,
     )
     assert len(launches) == int(rows <= 8 and current_platform().is_cdna4)
     assert torch.equal(got, want)
@@ -1804,6 +1822,19 @@ def test_prefill_topk_matches_the_causal_reference(prefix_len, extend_len) -> No
     chosen = workspace_topk_to_global_slots(
         workspace_indices=selected.workspace_indices,
         kv_workspace_slots=selected.kv_workspace_slots,
+    )
+    # The page table the record carries gives the slot map's slots.
+    assert selected.slot_page_table is not None
+    assert torch.equal(
+        workspace_topk_to_global_slots(
+            workspace_indices=selected.workspace_indices,
+            kv_workspace_slots=selected.kv_workspace_slots,
+            page_table=selected.slot_page_table,
+            page_size=selected.slot_page_size,
+            row_starts=selected.row_starts,
+            row_requests=selected.row_requests,
+        ),
+        chosen,
     )
 
     for row in range(extend_len):
