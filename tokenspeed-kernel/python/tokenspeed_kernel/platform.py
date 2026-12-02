@@ -511,6 +511,8 @@ def _detect_platform() -> PlatformInfo:
 
 def _detect_npu_platform() -> PlatformInfo:
     """Detect an Ascend platform exposed through torch-npu."""
+    from tokenspeed_kernel._npu_affinity import detect_npu_cpu_affinity
+
     props = torch.npu.get_device_properties(torch.npu.current_device())
     return PlatformInfo(
         vendor="ascend",
@@ -525,6 +527,7 @@ def _detect_npu_platform() -> PlatformInfo:
         sm_features=frozenset({"tensor_core:f16", "tensor_core:bf16"}),
         runtime_features=frozenset({"runtime:acl_graph"}),
         interconnect=InterconnectInfo(topology="single_gpu"),
+        numa_cpu_affinity=detect_npu_cpu_affinity(torch.npu.device_count()),
     )
 
 

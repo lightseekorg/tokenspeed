@@ -188,7 +188,7 @@ class DistributedInitializer:
             "Init torch distributed begin. Avail mem="
             f"{get_available_gpu_memory(config.device, config.gpu_id):.4f} GB",
         )
-        if config.device == "cuda":
+        if config.device in {"cuda", "npu"}:
             maybe_set_numa_aware_cpu_affinity(config.gpu_id)
 
         # Determine backend
