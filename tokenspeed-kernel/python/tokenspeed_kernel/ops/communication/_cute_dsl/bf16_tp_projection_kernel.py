@@ -690,7 +690,6 @@ class Bf16TPProjectionKernel:
                 input_peers,
                 None,
                 flags,
-                peer_flags,
                 rank,
                 peer_ack,
                 notify,
@@ -1081,7 +1080,7 @@ class Bf16TPProjectionKernel:
                     previous_epoch = cute.arch.load(
                         ready.iterator + 16 + bidx, Int64, sem="relaxed", scope="gpu"
                     )
-                    first_m, first_j = self.tile_of(cluster_id, n_live, j0)
+                    _, first_j = self.tile_of(cluster_id, n_live, j0)
                     for peer in cutlass.range_constexpr(self.world_size):
                         owner = (rank + peer) % self.world_size
                         lo = owner * self.capacity
@@ -1217,8 +1216,6 @@ class Bf16TPProjectionKernel:
                 queue,
                 notify,
                 live_rows,
-                flags,
-                cutlass.Boolean(False),
             )
 
 
@@ -1266,9 +1263,6 @@ class Bf16TPRowProjectionKernel(Bf16TPProjectionKernel):
         self,
         a: cute.Tensor,
         b: cute.Tensor,
-        c: cute.Tensor,
-        sfa: Union[cute.Tensor, None],
-        sfb: Union[cute.Tensor, None],
         resident_ctas: cutlass.Constexpr,
         stream: cuda.CUstream,
         output: cute.Tensor,
@@ -1279,9 +1273,7 @@ class Bf16TPRowProjectionKernel(Bf16TPProjectionKernel):
         peer_ack: tuple,
         rank: Int32,
         input_source: cute.Tensor,
-        input_scales: Union[cute.Tensor, None],
         input_peers: tuple,
-        scale_peers: Union[tuple, None],
         input_flags: cute.Tensor,
         peer_input_flags: tuple,
         input_multicast_ptr: Int64,

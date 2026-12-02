@@ -359,7 +359,7 @@ class FusedTPProjectionState:
         inputs: torch.Tensor,
         input_scales: torch.Tensor | None,
         weight: torch.Tensor,
-        scales: torch.Tensor | None,
+        scales: torch.Tensor,
         bucket: int,
         out: torch.Tensor,
         live_rows: int,
@@ -370,11 +370,7 @@ class FusedTPProjectionState:
             from_dlpack(weight.unsqueeze(-1), assumed_align=16),
             peers[0],
             sa,
-            (
-                from_dlpack(scales.unsqueeze(-1), assumed_align=16)
-                if scales is not None
-                else None
-            ),
+            from_dlpack(scales.unsqueeze(-1), assumed_align=16),
             cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream),
             _dynamic_row_tensor(out),
             peers,
@@ -405,7 +401,7 @@ class FusedTPProjectionState:
         self,
         inputs: torch.Tensor,
         weight: torch.Tensor,
-        weight_scales: torch.Tensor | None,
+        weight_scales: torch.Tensor,
         owner_rows: tuple[int, ...],
         out: torch.Tensor,
         *,

@@ -179,8 +179,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         self.input_phase_clear = False
         self.concurrent_reduction = False
         self.reduce_sync_barrier = pipeline.NamedBarrier(barrier_id=4, num_threads=128)
-        self.input_copy_join = pipeline.NamedBarrier(barrier_id=6, num_threads=160)
-        self.row_band_join = pipeline.NamedBarrier(barrier_id=7, num_threads=128)
         self.acc_store_sync_barrier = pipeline.NamedBarrier(
             barrier_id=5, num_threads=256
         )
@@ -454,8 +452,8 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         a: cute.Tensor,
         b: cute.Tensor,
         c: cute.Tensor,
-        sfa: Union[cute.Tensor, None],
-        sfb: Union[cute.Tensor, None],
+        sfa: cute.Tensor,
+        sfb: cute.Tensor,
         resident_ctas: cutlass.Constexpr,
         stream: cuda.CUstream,
         output: cute.Tensor,
@@ -468,7 +466,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         input_source: cute.Tensor,
         input_scales: Union[cute.Tensor, None],
         input_peers: tuple,
-        scale_peers: Union[tuple, None],
+        scale_peers: tuple,
         input_flags: cute.Tensor,
         peer_input_flags: tuple,
         input_multicast_ptr: cutlass.Int64,
@@ -561,7 +559,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
             4608,
         )
         if cutlass.const_expr(self.cluster_shape_mn != (1, 1)):
-            assert self.concurrent_reduction or (False)
+            assert self.concurrent_reduction
             assert resident_ctas % 2 == 0 and output.shape[1] % 256 == 0
         if cutlass.const_expr(self.concurrent_reduction):
             self.num_regs_acc_update_warps = 192
@@ -856,7 +854,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                 cutlass.Int32, 1 if self.concurrent_reduction else 0
             ]
             ab_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
-            row_band_mbar: cute.struct.MemRange[cutlass.Int64, 0]
             scale_mbar_ptr: cute.struct.MemRange[
                 cutlass.Int64,
                 (self.bulk_scale_stages if self.tma_scales else self.num_scale_stage)
@@ -909,17 +906,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                 self.buffer_align_bytes,
             ]
 
-            sColumnTail: cute.struct.Align[
-                cute.struct.MemRange[
-                    self.a_dtype,
-                    0,
-                ],
-                self.buffer_align_bytes,
-            ]
-
         self.shared_storage = SharedStorage
-
-        input_output_overlap = cutlass.Boolean(False)
 
         # Launch the kernel on the supplied stream
         launch_cluster = (*self.cluster_shape_mn, 1)
@@ -965,7 +952,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
             scale_tensor_a,
             scale_tensor_b,
             live_rows,
-            input_output_overlap,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1009,7 +995,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         weight_input: cute.Tensor,
         input_scales: Union[cute.Tensor, None],
         input_peers: tuple,
-        scale_peers: Union[tuple, None],
+        scale_peers: tuple,
         input_flags: cute.Tensor,
         peer_input_flags: tuple,
         input_multicast_ptr: cutlass.Int64,
@@ -1020,7 +1006,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         scale_tensor_a,
         scale_tensor_b,
         live_rows: cutlass.Int32,
-        input_output_overlap: cutlass.Boolean,
     ):
         """
         GPU device kernel performing the Persistent batched GEMM computation.
@@ -1061,7 +1046,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                 input_peers,
                 scale_peers,
                 input_flags,
-                peer_input_flags,
                 rank,
                 peer_ack,
                 input_multicast_ptr,
@@ -1089,20 +1073,17 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                 input_peers,
                 scale_peers,
                 input_flags,
-                peer_input_flags,
                 rank,
                 peer_ack,
                 input_multicast_ptr,
                 peers[1],
             )
 
-        use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
-
         #
         # Setup cta/thread coordinates
         #
         # Coords inside cluster
-        bidx, bidy, bidz = cute.arch.block_idx()
+        bidx, _, bidz = cute.arch.block_idx()
         bidz = self.cta_index()
         mma_tile_coord_v = bidx % cute.size(tiled_mma.thr_id.shape)
         is_leader_cta = mma_tile_coord_v == 0
@@ -1403,7 +1384,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
             cute.group_modes(sA, 0, 3),
             cute.group_modes(tCgA, 0, 3),
         )
-        local_tAgA = None
         # TMA load B partition_S/D
         b_cta_layout = cute.make_layout(
             cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape
@@ -1558,7 +1538,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                                 peers[1].shape[0],
                                 len(peer_ready),
                                 output.shape[1],
-                                rank,
                             )
                             if cutlass.const_expr(self.skip_padded_tiles):
                                 # Initial GEMM CTAs all lie in the first cache
@@ -1590,7 +1569,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                                             peers[1].shape[0],
                                             len(peer_ready),
                                             output.shape[1],
-                                            rank,
                                         )
                             sInfo[(0, tile_info_producer_state.index)] = next_coord[0]
                             sInfo[(1, tile_info_producer_state.index)] = next_coord[1]
@@ -1630,7 +1608,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                                 peers[1].shape[0],
                                 len(peer_ready),
                                 output.shape[1],
-                                rank,
                             )
                             while (
                                 work_tile.is_valid_tile
@@ -1648,7 +1625,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                                     peers[1].shape[0],
                                     len(peer_ready),
                                     output.shape[1],
-                                    rank,
                                 )
 
                     tile_info_producer_state = pipeline.make_pipeline_state(
@@ -1666,7 +1642,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                                     peers[1].shape[0],
                                     len(peer_ready),
                                     output.shape[1],
-                                    rank,
                                 )
                                 while (
                                     work_tile.is_valid_tile
@@ -1684,7 +1659,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                                         peers[1].shape[0],
                                         len(peer_ready),
                                         output.shape[1],
-                                        rank,
                                     )
 
                         # acquire tile info pipeline
@@ -1696,7 +1670,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                             peers[1].shape[0],
                             len(peer_ready),
                             output.shape[1],
-                            rank,
                         )
                         with cute.arch.elect_one():
                             sInfo[(0, tile_info_producer_state.index)] = cur_tile_coord[
@@ -1754,7 +1727,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                             peers[1].shape[0],
                             len(peer_ready),
                             output.shape[1],
-                            rank,
                         )
                         while (
                             work_tile.is_valid_tile
@@ -1771,7 +1743,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                                 peers[1].shape[0],
                                 len(peer_ready),
                                 output.shape[1],
-                                rank,
                             )
 
                 ab_producer_state = pipeline.make_pipeline_state(
@@ -1790,7 +1761,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                     peers[1].shape[0],
                     len(peer_ready),
                     output.shape[1],
-                    rank,
                 )
                 # initialize the tile info
                 tile_info[0] = cur_tile_coord[0]
@@ -1869,15 +1839,12 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                     #
                     # Tma load loop
                     #
-                    has_pair = cutlass.Boolean(False)
-                    read_local = cutlass.Boolean(False)
                     for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                         k_index = ab_producer_state.count
                         tAgA_k = tAgA_slice[(None, k_index)]
                         tBgB_k = tBgB_slice[(None, ab_producer_state.count)]
                         tAsA_pipe = tAsA[(None, ab_producer_state.index)]
                         tBsB_pipe = tBsB[(None, ab_producer_state.index)]
-                        pair_b_stage = ab_producer_state.index + self.num_ab_stage
 
                         tma_bar = ab_pipeline.producer_get_barrier(ab_producer_state)
 
@@ -1996,7 +1963,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                             peers[1].shape[0],
                             len(peer_ready),
                             output.shape[1],
-                            rank,
                         )
                         while (
                             work_tile.is_valid_tile
@@ -2013,7 +1979,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                                 peers[1].shape[0],
                                 len(peer_ready),
                                 output.shape[1],
-                                rank,
                             )
 
                 scale_producer_state = pipeline.make_pipeline_state(
@@ -2033,7 +1998,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                     peers[1].shape[0],
                     len(peer_ready),
                     output.shape[1],
-                    rank,
                 )
                 # initialize the tile info
                 tile_info[0] = cur_tile_coord[0]
@@ -2390,7 +2354,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                             peers[1].shape[0],
                             len(peer_ready),
                             output.shape[1],
-                            rank,
                         )
                         while (
                             work_tile.is_valid_tile
@@ -2407,7 +2370,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                                 peers[1].shape[0],
                                 len(peer_ready),
                                 output.shape[1],
-                                rank,
                             )
 
                 ab_consumer_state = pipeline.make_pipeline_state(
@@ -2416,7 +2378,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                 acc_producer_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Producer, self.num_acc_stage
                 )
-                pair_acc_state = None
 
                 tile_info_consumer_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Consumer, self.num_tile_stage
@@ -2430,7 +2391,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                     peers[1].shape[0],
                     len(peer_ready),
                     output.shape[1],
-                    rank,
                 )
                 # initialize the tile info
                 tile_info[0] = cur_tile_coord[0]
@@ -2442,7 +2402,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                 is_valid_tile = tile_info[3] == 1
 
                 while is_valid_tile:
-                    has_pair = cutlass.Boolean(False)
                     # Peek (try_wait) AB buffer full for k_tile = 0
                     ab_consumer_state.reset_count()
                     peek_ab_full_status = cutlass.Boolean(1)
@@ -2595,7 +2554,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                     tTR_rAcc_final,
                     tTR_sSFA,
                     tTR_sSFB,
-                    tRT_rAcc,
+                    _,
                     tRT_tAcc_base,
                 ) = self.acc_update_tmem_copy_and_partition(
                     epi_tidx,
@@ -2646,7 +2605,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                             peers[1].shape[0],
                             len(peer_ready),
                             output.shape[1],
-                            rank,
                         )
                         while (
                             work_tile.is_valid_tile
@@ -2663,7 +2621,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                                 peers[1].shape[0],
                                 len(peer_ready),
                                 output.shape[1],
-                                rank,
                             )
 
                 acc_consumer_state = pipeline.make_pipeline_state(
@@ -2696,7 +2653,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                     peers[1].shape[0],
                     len(peer_ready),
                     output.shape[1],
-                    rank,
                 )
                 # initialize the tile info
                 tile_info[0] = cur_tile_coord[0]
@@ -3098,14 +3054,13 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                         tTR_tAcc_base,
                         tTR_rAcc,
                     ) = self.epilog_tmem_copy_and_partition(
-                        epi_tidx, tCtAcc_final, tCgC, epi_tile, False
+                        epi_tidx, tCtAcc_final, tCgC, epi_tile
                     )
 
                     tTR_rC = None
                     tiled_copy_r2s = None
                     tRS_rC = None
                     tRS_sC = None
-                    bSG_sC = None
                     bSG_gC_partitioned = None
                     tTR_rC = cute.make_rmem_tensor(tTR_rAcc.shape, self.c_dtype)
                     tiled_copy_r2s, tRS_rC, tRS_sC = (
@@ -3115,10 +3070,10 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                     )
                     (
                         tma_atom_c,
-                        bSG_sC,
+                        _,
                         bSG_gC_partitioned,
                     ) = self.epilog_gmem_copy_and_partition(
-                        epi_tidx, tma_atom_c, tCgC, epi_tile, sC
+                        tma_atom_c, tCgC, epi_tile, sC
                     )
 
                     remote_partitions = ()
@@ -3137,9 +3092,8 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                         )
                         remote_cta = thr_mma
                         remote_tCgC = remote_cta.partition_C(remote_global)
-                        remote_atom, remote_shared, remote_partition = (
+                        _, remote_shared, remote_partition = (
                             self.epilog_gmem_copy_and_partition(
-                                epi_tidx,
                                 remote_atoms[peer],
                                 remote_tCgC,
                                 remote_epi_tile,
@@ -3172,7 +3126,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                                 peers[1].shape[0],
                                 len(peer_ready),
                                 output.shape[1],
-                                rank,
                             )
                             while (
                                 work_tile.is_valid_tile
@@ -3190,7 +3143,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                                     peers[1].shape[0],
                                     len(peer_ready),
                                     output.shape[1],
-                                    rank,
                                 )
 
                     epi_consumer_state = pipeline.make_pipeline_state(
@@ -3220,7 +3172,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                         peers[1].shape[0],
                         len(peer_ready),
                         output.shape[1],
-                        rank,
                     )
                     # initialize the tile info
                     tile_info[0] = cur_tile_coord[0]
@@ -3238,7 +3189,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                     if cutlass.const_expr(self.row_parallel):
                         if warp_idx == self.epilog_warp_id[0]:
                             bx, by, bz = cute.arch.block_idx()
-                            gx, gy, gz = cute.arch.grid_dim()
+                            gx, gy, _ = cute.arch.grid_dim()
                             previous_epoch = cute.arch.load(
                                 ready.iterator + 16 + bx + gx * (by + gy * bz),
                                 cutlass.Int64,
@@ -3406,12 +3357,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                                         ):
                                             if owner == (rank + peer) % len(
                                                 remote_atoms
-                                            ) and (
-                                                self.cluster_shape_mn[1] == 1
-                                                or True
-                                                or mma_tile_coord_mnl[1] * 128
-                                                + subtile_idx * self.epi_tile[1]
-                                                < peers[0].shape[1]
                                             ):
                                                 remote_dest = remote_partitions[peer][
                                                     (
@@ -3537,8 +3482,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
             sInfo,
             input_multicast_ptr,
             live_rows,
-            input_flags,
-            input_output_overlap,
         )
 
     @cute.jit
@@ -3567,7 +3510,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         rows: cutlass.Constexpr,
         world: cutlass.Constexpr,
         width: cutlass.Constexpr,
-        rank: cutlass.Int32,
     ):
         result = coord
         if cutlass.const_expr(self.cache_group_m > 0):
@@ -3743,7 +3685,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         tAcc: cute.Tensor,
         gC_mnl: cute.Tensor,
         epi_tile: cute.Tile,
-        use_2cta_instrs: Union[cutlass.Boolean, bool],
     ) -> Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
         """
         Make tiledCopy for tensor memory load, then use it to partition tensor memory (source) and register array (destination).
@@ -3756,9 +3697,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         :type gC_mnl: cute.Tensor
         :param epi_tile: The epilogue tiler
         :type epi_tile: cute.Tile
-        :param use_2cta_instrs: Whether use_2cta_instrs is enabled
-        :type use_2cta_instrs: bool
-
         :return: A tuple containing (tiled_copy_t2r, tTR_tAcc, tTR_rAcc) where:
             - tiled_copy_t2r: The tiled copy operation for tmem to register copy(t2r)
             - tTR_tAcc: The partitioned accumulator tensor
@@ -3841,7 +3779,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
 
     def epilog_gmem_copy_and_partition(
         self,
-        tidx: cutlass.Int32,
         atom: Union[cute.CopyAtom, cute.TiledCopy],
         gC_mnl: cute.Tensor,
         epi_tile: cute.Tile,
@@ -3851,8 +3788,6 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         - partition register array (source) and global memory (destination) for none TMA store version;
         - partition shared memory (source) and global memory (destination) for TMA store version.
 
-        :param tidx: The thread index in epilogue warp groups
-        :type tidx: cutlass.Int32
         :param atom: The copy_atom_c to be used for TMA store version, or tiled_copy_t2r for none TMA store version
         :type atom: cute.CopyAtom or cute.TiledCopy
         :param gC_mnl: The global tensor C

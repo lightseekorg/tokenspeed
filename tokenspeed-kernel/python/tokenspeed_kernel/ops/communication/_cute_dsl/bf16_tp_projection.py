@@ -468,9 +468,9 @@ class Bf16TPRowProjectionState:
             args = self._arguments(inputs, weight, rows, out, rows)
             self.compiled[rows] = cute.compile(
                 kernel,
-                *args[:5],
+                *args[:2],
                 self.num_ctas,
-                *args[5:],
+                *args[2:],
                 lambda value: value,
                 options="--opt-level=2",
             )
@@ -490,9 +490,6 @@ class Bf16TPRowProjectionState:
         return (
             a,
             from_dlpack(weight.unsqueeze(-1), assumed_align=16),
-            peers[0],
-            None,
-            None,
             cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream),
             _dynamic_row_tensor(out),
             peers,
@@ -502,9 +499,7 @@ class Bf16TPRowProjectionState:
             self.peer_ack_local,
             cutlass.Int32(self.rank),
             _dynamic_row_tensor(inputs),
-            None,
             self.input_peers,
-            None,
             self.input_flags_cute,
             (
                 self.peer_input_flags_local

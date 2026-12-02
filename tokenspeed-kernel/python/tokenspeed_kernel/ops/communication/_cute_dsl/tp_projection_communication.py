@@ -206,7 +206,6 @@ class TPProjectionCommunication:
         input_peers: tuple,
         scale_peers: Union[tuple, None],
         flags: cute.Tensor,
-        peer_flags: tuple,
         rank: cutlass.Int32,
         peer_ack: tuple,
         notify_address: cutlass.Int64,
@@ -217,10 +216,7 @@ class TPProjectionCommunication:
         tid = cute.arch.thread_idx()[0]
         block = self.cta_index()
         blocks = self.num_ctas
-        warp = tid // 32
-        lane = tid % 32
-        valid_rows, width = source.shape
-        groups_per_row = width // 128
+        valid_rows = source.shape[0]
         epoch = cute.arch.load(
             flags.iterator + 16 + block,
             cutlass.Int64,
@@ -637,7 +633,6 @@ class TPProjectionCommunication:
         peer_flags: tuple,
         rank: cutlass.Int32,
     ):
-        tid = cute.arch.thread_idx()[0]
         block = self.cta_index()
         epoch = cute.arch.load(
             flags.iterator + 16 + block,
@@ -719,8 +714,6 @@ class TPProjectionCommunication:
         queue_shared: cute.Tensor,
         notify_address: cutlass.Int64,
         live_rows: cutlass.Int32,
-        local_input_flags: cute.Tensor,
-        input_output_overlap: cutlass.Boolean,
     ):
         tid = cute.arch.thread_idx()[0]
         block = self.cta_index()
@@ -728,8 +721,6 @@ class TPProjectionCommunication:
         width = output.shape[1]
         rows = peers[1].shape[0]
         valid_rows = output.shape[0]
-        native_row_ack = self.row_parallel and False
-        kernel_end_join = native_row_ack
         epoch = cute.arch.load(
             ready.iterator + 16 + block,
             cutlass.Int64,
@@ -741,34 +732,9 @@ class TPProjectionCommunication:
             cute.arch.store(
                 ready.iterator + 16 + block,
                 epoch,
-                sem="release" if not self.row_parallel or native_row_ack else "relaxed",
+                sem="relaxed" if self.row_parallel else "release",
                 scope=self.ready_flag_scope,
             )
-        if cutlass.const_expr(native_row_ack):
-            if block == 0:
-                # A stride change needs all old GEMMs retired. Receive reuse
-                # additionally waits for the destination owner's next input.
-                if tid < blocks:
-                    gemm_arrival = cute.arch.load(
-                        ready.iterator + 16 + tid,
-                        cutlass.Int64,
-                        sem="acquire",
-                        scope="gpu",
-                    )
-                    while gemm_arrival < epoch:
-                        gemm_arrival = cute.arch.load(
-                            ready.iterator + 16 + tid,
-                            cutlass.Int64,
-                            sem="acquire",
-                            scope="gpu",
-                        )
-                cute.arch.barrier()
-                if tid == 0:
-                    _publish_epoch_async(
-                        notify_address
-                        + cutlass.Int64((self.epoch_bank_offset + rank * 16 + 1) * 8),
-                        epoch,
-                    )
         copy_in = cute.make_copy_atom(
             cute.nvgpu.CopyG2ROp(),
             self.c_dtype,
@@ -803,7 +769,6 @@ class TPProjectionCommunication:
                         False,
                     )
         else:
-            values = cute.make_rmem_tensor((8,), self.c_dtype)
             # M is the contiguous scheduler coordinate. Each copy CTA handles a
             # weight shard and strided N tiles. Smaller row buckets put multiple
             # owners in one GEMM tile, so those N tiles can have different producer
@@ -910,14 +875,12 @@ class TPProjectionCommunication:
                                 cute.make_layout((8,), stride=(1,)),
                             )
                             cute.copy(copy_out, fragments[item], target)
-        # Rows join at kernel end; columns retire their local copy here.
-        if cutlass.const_expr(not kernel_end_join):
-            cute.arch.barrier()
+        cute.arch.barrier()
         if tid == 0:
             cute.arch.store(
                 ack.iterator + 16 + block,
                 epoch,
-                sem="relaxed" if kernel_end_join else "release",
+                sem="release",
                 scope="gpu",
             )
         if block == 0:
@@ -935,38 +898,29 @@ class TPProjectionCommunication:
                         sem="relaxed",
                         scope="gpu",
                     )
-            if cutlass.const_expr(not kernel_end_join):
-                if tid < blocks:
+            if tid < blocks:
+                arrival = cute.arch.load(
+                    ack.iterator + 16 + tid,
+                    cutlass.Int64,
+                    sem="acquire",
+                    scope="gpu",
+                )
+                while arrival < epoch:
                     arrival = cute.arch.load(
                         ack.iterator + 16 + tid,
                         cutlass.Int64,
                         sem="acquire",
                         scope="gpu",
                     )
-                    while arrival < epoch:
-                        arrival = cute.arch.load(
-                            ack.iterator + 16 + tid,
-                            cutlass.Int64,
-                            sem="acquire",
-                            scope="gpu",
-                        )
-                cute.arch.barrier()
+            cute.arch.barrier()
             if tid == 0:
-                # Native paths join these diagnostic updates at kernel end;
-                # other paths have already joined local consumption above.
-                if cutlass.const_expr(self.row_parallel):
-                    # These counters are diagnostic on the native MC path.
-                    cute.arch.store(
-                        ready.iterator,
-                        epoch,
-                        sem="relaxed",
-                        scope="gpu" if kernel_end_join else "sys",
-                    )
-                else:
-                    cute.arch.store(ready.iterator, epoch, sem="release", scope="sys")
-                if cutlass.const_expr(kernel_end_join):
-                    cute.arch.store(ack.iterator, epoch, sem="relaxed", scope="gpu")
-                elif cutlass.const_expr(self.row_parallel and self.use_input_multicast):
+                cute.arch.store(
+                    ready.iterator,
+                    epoch,
+                    sem="relaxed" if self.row_parallel else "release",
+                    scope="sys",
+                )
+                if cutlass.const_expr(self.row_parallel and self.use_input_multicast):
                     cute.arch.store(ack.iterator, epoch, sem="relaxed", scope="gpu")
                     _publish_epoch_async(
                         notify_address
@@ -975,14 +929,12 @@ class TPProjectionCommunication:
                     )
                 else:
                     cute.arch.store(ack.iterator, epoch, sem="release", scope="sys")
-            if cutlass.const_expr(not kernel_end_join):
-                cute.arch.barrier()
+            cute.arch.barrier()
         # One lane per peer acquires its acknowledgement in CTA zero.
         # Other warps may retire: stream order waits for these polling lanes.
-        # Native column owners acquire every producer notice. Native row
-        # owners consume every prepared partial, including padding. Their next
-        # input publication follows kernel completion and grants receive reuse.
-        if cutlass.const_expr(not self.row_parallel and not kernel_end_join):
+        # Row owners consume every prepared partial before input publication
+        # grants receive reuse; column owners acquire every producer notice.
+        if cutlass.const_expr(not self.row_parallel):
             if block == 0:
                 address = peer_ack[0].iterator
                 for step in cutlass.range_constexpr(len(peer_ack)):
