@@ -70,25 +70,22 @@ jobs:
       - name: Check NPU runner environment
         if: matrix.runner == 'tokenspeed-npu-arm64'
         env:
-          NPU_RUNNER_NAME: ${{ vars.TOKENSPEED_NPU_ARM_RUNNER_NAME }}
           NPU_REPOSITORY: ${{ vars.TOKENSPEED_NPU_CI_REPOSITORY }}
           TASK_NAME: ${{ matrix.name }}
         run: |
           set -euo pipefail
-          [[ -n "$NPU_RUNNER_NAME" && "$RUNNER_NAME" = "$NPU_RUNNER_NAME" ]] || { echo 'NPU runner name does not match the deployment' >&2; exit 1; }
           [[ "$GITHUB_SERVER_URL" = https://github.com ]] || { echo 'Unsupported GitHub server' >&2; exit 1; }
           [[ "$GITHUB_REPOSITORY" = lightseekorg/tokenspeed || ( -n "$NPU_REPOSITORY" && "$GITHUB_REPOSITORY" = "$NPU_REPOSITORY" ) ]] || { echo 'Repository is not allowed on the NPU runner' >&2; exit 1; }
           [[ "$(uname -s)" = Linux ]] || { echo 'Linux is required' >&2; exit 1; }
           case "$(uname -m)" in aarch64|arm64) ;; *) echo 'ARM64 is required' >&2; exit 1 ;; esac
-          [[ "$(id -un)" = ci-npu && "$RUNNER_ENVIRONMENT" = self-hosted ]] || { echo 'The self-hosted ci-npu user is required' >&2; exit 1; }
+          [[ "$(id -u)" != 0 && "$RUNNER_ENVIRONMENT" = self-hosted ]] || { echo 'A non-root self-hosted runner is required' >&2; exit 1; }
           [[ "$TASK_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo 'Invalid task name' >&2; exit 1; }
-          /srv/tokenspeed-npu/cann9-torch29-py312-root/venv/bin/python3 -B -c 'import yaml'
+          python3 -B -c 'import yaml, torch, torch_npu; assert torch.npu.is_available(), "No allocated NPU is available"'
           work="$GITHUB_WORKSPACE/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${TASK_NAME}-tokenspeed-npu-arm64"
           echo "NPU_CI_WORK=$work" >> "$GITHUB_ENV"
           echo "WORK_DIR=$work/checkout" >> "$GITHUB_ENV"
           echo 'PYTHONDONTWRITEBYTECODE=1' >> "$GITHUB_ENV"
           echo 'PYTHONUNBUFFERED=1' >> "$GITHUB_ENV"
-          echo /srv/tokenspeed-npu/cann9-torch29-py312-root/venv/bin >> "$GITHUB_PATH"
 
       - name: Checkout code
         uses: actions/checkout@v4

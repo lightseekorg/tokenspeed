@@ -877,7 +877,7 @@ def setup_runner(
     if setup_mode != "ci":
         raise ValueError(f"unsupported setup mode: {setup_mode!r}")
     if is_npu_runner(runner):
-        # The existing NPU entry owns its deployed environment and host lock.
+        # The NPU runner image provides its dependencies and device allocation.
         return local_env, pgm
 
     if is_gb200_runner(runner):
