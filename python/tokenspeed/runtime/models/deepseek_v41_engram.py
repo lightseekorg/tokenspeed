@@ -36,9 +36,12 @@ Integration contract:
 * Hidden states, hashes and masks share the query row layout. Without QCP they
   are replicated within mapping.attn.tp_group; QCP lookup gathers hash IDs and
   reduce-scatters the table contributions back to local query rows.
-  GPU-resident tables are row-sharded across attention TP and all-reduced.
-  With an Engram group, every process maps all packed row shards and reads its
-  own query rows directly. Only the local shard is loaded from the checkpoint.
+  GPU-resident tables are row-sharded across attention TP and all-reduced,
+  shared through an Engram group (``EngramGroup``), or peer-sharded across
+  peer GPUs' HBM over CUDA VMM (``EngramPeerGpuAlloc`` / ``EngramPeerGpuBinding``).
+  In both full-table VMM modes every process maps all packed row shards at one
+  virtual address, loads only its owned rows from the checkpoint, and gathers
+  MXFP8 rows directly with no collective.
   Host tables keep one packed [codes | scales] row per entry in host memory
   and gather through UVA. ``shared`` tables live in host-NUMA cuMem memory,
   which GPUs map with 2 MiB pages rather than a tmpfs file's 4-64 KiB base
@@ -83,7 +86,7 @@ import numpy as np
 import torch
 from sympy import isprime
 from tokenizers import Regex, normalizers
-from tokenspeed_kernel import host_memory
+from tokenspeed_kernel import host_memory, peer_memory
 from tokenspeed_kernel.ops.communication.fabric import (
     FabricRowAllocator,
     fabric_allocation_supported,
@@ -105,7 +108,10 @@ from tokenspeed.runtime.distributed.comm_ops import (
     token_reduce_scatter,
 )
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
-from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
+from tokenspeed.runtime.layers.dense.fp8 import (
+    Fp8LinearMethod,
+    fp8_activation_scale_layouts,
+)
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.fp8 import Mxfp8Config
@@ -416,6 +422,66 @@ class EngramHostAlloc:
             )
 
 
+@dataclass(frozen=True)
+class EngramPeerGpuAlloc:
+    """Allocation and rendezvous configuration for peer-sharded GPU Engram tables.
+
+    handle_type: Explicit CUDA VMM handle type: ``"fabric"`` (MNNVL/IMEX) or
+        ``"posix_fd"`` (single-node Unix socket FD passing).
+    rendezvous: Optional ``host:port`` or ``[ipv6]:port`` address of an
+        externally hosted standalone ``TCPStore`` for cross-process peer
+        sharding across independent workers. When set, ``rendezvous_id``,
+        ``peer_world_size``, and ``peer_rank_offset`` must all be specified;
+        when None, peers are the ranks of ``torch.distributed.group.WORLD``.
+    """
+
+    handle_type: str
+    rendezvous: str | None
+    rendezvous_id: str | None
+    peer_world_size: int | None
+    peer_rank_offset: int | None
+
+    def __post_init__(self) -> None:
+        if self.handle_type not in ("fabric", "posix_fd"):
+            raise ValueError(
+                "Engram peer GPU handle type must be fabric or posix_fd; "
+                f"got {self.handle_type!r}"
+            )
+        cross = (
+            self.rendezvous,
+            self.rendezvous_id,
+            self.peer_world_size,
+            self.peer_rank_offset,
+        )
+        if any(field is not None for field in cross):
+            if any(field is None for field in cross):
+                raise ValueError(
+                    "Engram cross-process peer sharding requires rendezvous, "
+                    "rendezvous_id, peer_world_size, and peer_rank_offset together"
+                )
+            assert self.rendezvous is not None
+            assert self.rendezvous_id is not None
+            assert self.peer_world_size is not None
+            assert self.peer_rank_offset is not None
+            peer_memory.parse_host_port(self.rendezvous)
+            if not self.rendezvous_id or "/" in self.rendezvous_id:
+                raise ValueError(
+                    "Engram rendezvous_id must be a non-empty string without '/'"
+                )
+            if self.peer_world_size < 1:
+                raise ValueError("Engram peer_world_size must be positive")
+            if self.peer_rank_offset < 0:
+                raise ValueError("Engram peer_rank_offset must be non-negative")
+
+
+@dataclass(frozen=True)
+class EngramPeerGpuBinding:
+    """Validated peer GPU allocation bound once to a live ``PeerMemoryExchange``."""
+
+    alloc: EngramPeerGpuAlloc
+    exchange: peer_memory.PeerMemoryExchange
+
+
 def resolve_engram_host_alloc(tp_size: int) -> EngramHostAlloc:
     """Resolve the ordinary host table's layout and backing for this attention TP size."""
     if tp_size < 1:
@@ -428,6 +494,73 @@ def resolve_engram_host_alloc(tp_size: int) -> EngramHostAlloc:
         global_server_args_dict["engram_host_table_alloc"],
         global_server_args_dict["engram_host_table_numa"],
     )
+
+
+def resolve_engram_peer_gpu_alloc() -> EngramPeerGpuAlloc:
+    """Resolve peer-sharded GPU HBM Engram allocation settings from CLI flags."""
+    handle_type = global_server_args_dict["engram_gpu_peer_handle_type"]
+    if handle_type is None:
+        raise ValueError(
+            "Peer-sharded GPU Engram tables require explicit "
+            "--engram-gpu-peer-handle-type (fabric or posix_fd)"
+        )
+    return EngramPeerGpuAlloc(
+        handle_type=handle_type,
+        rendezvous=global_server_args_dict["engram_peer_rendezvous"],
+        rendezvous_id=global_server_args_dict["engram_peer_rendezvous_id"],
+        peer_world_size=global_server_args_dict["engram_peer_world_size"],
+        peer_rank_offset=global_server_args_dict["engram_peer_rank_offset"],
+    )
+
+
+def bind_engram_peer_gpu(
+    alloc: EngramPeerGpuAlloc,
+    mapping: Mapping,
+    device: torch.device | str,
+) -> EngramPeerGpuBinding:
+    """Connect the shared peer exchange and validate handle support across all peers."""
+    if alloc.rendezvous is not None:
+        assert alloc.rendezvous_id is not None
+        assert alloc.peer_world_size is not None
+        assert alloc.peer_rank_offset is not None
+        peer_rank = alloc.peer_rank_offset + mapping.rank
+        if peer_rank >= alloc.peer_world_size:
+            raise ValueError(
+                f"Engram peer rank {peer_rank} (offset {alloc.peer_rank_offset} + "
+                f"rank {mapping.rank}) exceeds peer_world_size {alloc.peer_world_size}"
+            )
+        exchange: peer_memory.PeerMemoryExchange = (
+            peer_memory.TCPStorePeerExchange.connect(
+                alloc.rendezvous,
+                rank=peer_rank,
+                world_size=alloc.peer_world_size,
+                rendezvous_id=alloc.rendezvous_id,
+                namespace="ts-engram-peer",
+            )
+        )
+    else:
+        exchange = peer_memory.DistributedPeerExchange(
+            torch.distributed.group.WORLD, namespace="ts-engram-peer"
+        )
+    device_index = _host_table_device_index(torch.device(device))
+    local_probe = peer_memory.probe_peer_device_memory(device_index, alloc.handle_type)
+    local_fabric_domain = (
+        peer_memory.query_peer_fabric_domain(device_index)
+        if alloc.handle_type == "fabric" and local_probe is None
+        else None
+    )
+    gathered = exchange.all_gather_object(
+        "probe", (host_identity(), local_probe, local_fabric_domain)
+    )
+    hosts = [int(entry[0]) for entry in gathered]
+    probes = [entry[1] for entry in gathered]
+    fabric_domains = (
+        [entry[2] for entry in gathered] if alloc.handle_type == "fabric" else None
+    )
+    peer_memory.validate_peer_handle_type(
+        alloc.handle_type, hosts, probes, fabric_domains
+    )
+    return EngramPeerGpuBinding(alloc=alloc, exchange=exchange)
 
 
 def _cleanup_host_files() -> None:
@@ -849,11 +982,13 @@ def _dequant_fp8_e8m0(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor
 
 
 # None selects ordinary GPU storage sharded across attention TP.
-EngramStorage: TypeAlias = EngramGroup | EngramHostAlloc | None
+EngramStorage: TypeAlias = (
+    EngramGroup | EngramHostAlloc | EngramPeerGpuAlloc | EngramPeerGpuBinding | None
+)
 
 
 class RowShardedEngramEmbedding(nn.Module):
-    """FP8 codes and raw E8M0 scale bytes, GPU-sharded or host-resident."""
+    """FP8 codes and raw E8M0 scale bytes, GPU-sharded, peer-sharded, or host-resident."""
 
     def __init__(
         self,
@@ -873,23 +1008,45 @@ class RowShardedEngramEmbedding(nn.Module):
             raise ValueError(
                 "Engram embedding requires rows per TP rank and 32-wide scale blocks"
             )
+        self.group: EngramGroup | None = None
+        host_alloc: EngramHostAlloc | None = None
+        peer_storage: EngramPeerGpuAlloc | EngramPeerGpuBinding | None = None
         if isinstance(storage, EngramGroup):
-            self.group: EngramGroup | None = storage
-            host_alloc = None
-        else:
-            self.group = None
+            self.group = storage
+        elif isinstance(storage, (EngramPeerGpuAlloc, EngramPeerGpuBinding)):
+            peer_storage = storage
+        elif isinstance(storage, EngramHostAlloc):
             host_alloc = storage
+        elif storage is not None:
+            raise TypeError(
+                "EngramStorage must be EngramGroup, EngramHostAlloc, "
+                "EngramPeerGpuAlloc, EngramPeerGpuBinding, or None; "
+                f"got {type(storage).__name__}"
+            )
         shared_host = host_alloc is not None and host_alloc.layout == "shared"
+        peer_gpu = peer_storage is not None
+        self._is_peer_gpu = peer_gpu
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
         self.tp_group = mapping.attn.tp_group
         self.needs_tp_reduce = (
-            len(self.tp_group) > 1 and self.group is None and not shared_host
+            len(self.tp_group) > 1
+            and self.group is None
+            and not shared_host
+            and not peer_gpu
         )
         self.layer_id = layer_id
         self._mmap_keep: list[object] = []
         self._host_gpu_registered = False
         self.packed: torch.Tensor | None = None
+        # The host-NUMA cuMem memory of a shared table, if it got one. The
+        # packed rows' storage owns the mapping, so any view of them keeps it
+        # alive after this module is gone.
+        self.cumem: host_memory.HostMemory | None = None
+        # Peer-sharded GPU HBM VMM mapping when storage is EngramPeerGpuBinding.
+        self.peer_memory: peer_memory.PeerDeviceMemory | None = None
+        resolved_device = torch.device(device)
+        local_bytes = 0
         if self.group is not None:
             self.packed, self.row_start, self.row_end, local_bytes = (
                 self.group.allocate(
@@ -897,7 +1054,7 @@ class RowShardedEngramEmbedding(nn.Module):
                 )
             )
             self.part_num_embeddings = self.row_end - self.row_start
-        elif not shared_host:
+        elif not shared_host and not peer_gpu:
             self.part_num_embeddings = (
                 num_embeddings + mapping.attn.tp_size - 1
             ) // mapping.attn.tp_size
@@ -911,15 +1068,12 @@ class RowShardedEngramEmbedding(nn.Module):
             self.part_num_embeddings = num_embeddings
             self.row_start = 0
             self.row_end = num_embeddings
+        self.load_row_start = self.row_start
+        self.load_row_end = self.row_end
         self._shared_writer = True
-        # Host rows keep each row's codes and scales side by side: a random-row
-        # gather over UVA is bound by address translation, one host page per
-        # row, so a packed row costs one lookup instead of two. weight and
-        # scale are column views of it.
-        # The host-NUMA cuMem memory of a shared table, if it got one. The
-        # packed rows' storage owns the mapping, so any view of them keeps it
-        # alive after this module is gone.
-        self.cumem: host_memory.HostMemory | None = None
+        # Host and peer-GPU tables keep each row's codes and scales side by
+        # side: random-row gathers read one packed row instead of two separate
+        # addresses. weight and scale are column views of it.
         if host_alloc is not None:
             shared_file = (
                 shared_host
@@ -932,11 +1086,11 @@ class RowShardedEngramEmbedding(nn.Module):
                 embedding_dim + embedding_dim // 32,
             )
             packed_bytes = _host_table_nbytes(packed_shape, torch.uint8)
-            if shared_host and torch.device(device).type != "meta":
+            if shared_host and resolved_device.type != "meta":
                 self.cumem = _cumem_host_table(
                     packed_bytes,
                     host_alloc,
-                    torch.device(device),
+                    resolved_device,
                     shared_file,
                     self._shared_writer,
                     layer_id,
@@ -946,6 +1100,52 @@ class RowShardedEngramEmbedding(nn.Module):
             else:
                 self.packed = self._allocate_mmap_rows(
                     packed_shape, packed_bytes, device, shared_file, layer_id
+                )
+        elif peer_storage is not None:
+            packed_shape = (
+                self.part_num_embeddings,
+                embedding_dim + embedding_dim // 32,
+            )
+            packed_bytes = _host_table_nbytes(packed_shape, torch.uint8)
+            if resolved_device.type == "meta":
+                self.packed = torch.empty(
+                    packed_shape, dtype=torch.uint8, device="meta"
+                )
+            else:
+                if resolved_device.type != "cuda":
+                    raise ValueError(
+                        "Peer-sharded GPU Engram tables require a CUDA device"
+                    )
+                if not isinstance(peer_storage, EngramPeerGpuBinding):
+                    raise TypeError(
+                        "Peer-sharded GPU Engram tables on CUDA require an "
+                        "EngramPeerGpuBinding from bind_engram_peer_gpu()"
+                    )
+                scoped_exchange = peer_storage.exchange.scoped(f"L{layer_id}")
+                device_index = _host_table_device_index(resolved_device)
+                self.peer_memory = peer_memory.create_peer_device_memory(
+                    packed_bytes,
+                    device_index=device_index,
+                    handle_type=peer_storage.alloc.handle_type,
+                    exchange=scoped_exchange,
+                )
+                self.packed = self.peer_memory.tensor.view(packed_shape)
+                local_bytes = self.peer_memory.layout.local_length
+                self.load_row_start, self.load_row_end = (
+                    peer_memory.plan_peer_row_range(
+                        num_embeddings,
+                        packed_shape[1],
+                        self.peer_memory.layout,
+                    )
+                )
+                logger.info(
+                    f"Engram layer {layer_id}: peer-sharded GPU HBM table "
+                    f"({peer_storage.alloc.handle_type}), "
+                    f"{packed_bytes / 2**30:.2f} GiB total, "
+                    f"{self.peer_memory.layout.local_length / 2**30:.2f} GiB local "
+                    f"on peer {self.peer_memory.layout.peer_rank}/"
+                    f"{self.peer_memory.layout.peer_world_size} "
+                    f"(rows [{self.load_row_start}, {self.load_row_end}))"
                 )
         if self.packed is not None:
             local_packed = (
@@ -960,6 +1160,9 @@ class RowShardedEngramEmbedding(nn.Module):
             self.scale = nn.Parameter(
                 local_packed[:, embedding_dim:], requires_grad=False
             )
+            if peer_gpu:
+                self.weight.dummy_initializer = self._init_dummy_peer_weight
+                self.scale.dummy_initializer = self._init_dummy_peer_scale
         else:
             self.weight = nn.Parameter(
                 torch.empty(
@@ -985,21 +1188,69 @@ class RowShardedEngramEmbedding(nn.Module):
         self.host_backed = (
             self.group.host if self.group is not None else host_alloc is not None
         )
-        if self.group is not None and not self.host_backed:
+        if (self.group is not None and not self.host_backed) or (
+            self.peer_memory is not None
+        ):
             # Both views share one VMM allocation, including its alignment padding.
             self.weight.engram_vmm_bytes = local_bytes
             self.scale.engram_vmm_bytes = 0
         for param in (self.weight, self.scale):
             param.weight_loader = self.weight_loader
-            param.engram_row_sharded = not shared_host
-            param.engram_row_start = self.row_start
-            param.engram_row_end = self.row_end
+            param.engram_row_sharded = not shared_host and not peer_gpu
+            param.engram_row_start = self.load_row_start
+            param.engram_row_end = self.load_row_end
         local_rows = self.row_end - self.row_start
-        if self.group is None and torch.device(device).type != "meta":
+        if self.group is None and not peer_gpu and resolved_device.type != "meta":
             self.weight.data[local_rows:].zero_()
             self.scale.data[local_rows:].fill_(127)
             if host_alloc is not None:
                 self._register_host_for_gpu()
+
+    def _init_dummy_peer_weight(
+        self, param: nn.Parameter, generator: torch.Generator
+    ) -> None:
+        """Initialize only this peer's owned weight rows in bounded GPU chunks."""
+        chunk_rows = 65536
+        for start in range(self.load_row_start, self.load_row_end, chunk_rows):
+            end = min(start + chunk_rows, self.load_row_end)
+            chunk = (
+                torch.empty(
+                    (end - start, self.embedding_dim),
+                    dtype=torch.float16,
+                    device=param.device,
+                )
+                .uniform_(-1e-3, 1e-3, generator=generator)
+                .to(torch.float8_e4m3fn)
+            )
+            param.data[start:end].copy_(chunk)
+
+    def _init_dummy_peer_scale(
+        self, param: nn.Parameter, generator: torch.Generator
+    ) -> None:
+        """Initialize this peer's owned scale rows to unit E8M0 (127) and barrier."""
+        del generator
+        chunk_rows = 65536
+        for start in range(self.load_row_start, self.load_row_end, chunk_rows):
+            end = min(start + chunk_rows, self.load_row_end)
+            param.data[start:end].fill_(127)
+        if self.peer_memory is not None:
+            torch.cuda.synchronize(self.peer_memory.device_index)
+            self.peer_memory.barrier("dummy-init")
+
+    def release_peer_storage(self, *, backup: bool) -> None:
+        """Release physical GPU VMM handles while keeping the VA reserved."""
+        if self.peer_memory is not None:
+            self.peer_memory.release_storage(backup=backup)
+
+    def resume_peer_storage(self, *, backup: bool) -> None:
+        """Reallocate and remap peer VMM handles at the same virtual address."""
+        if self.peer_memory is not None:
+            self.peer_memory.resume_storage(backup=backup)
+
+    def close_peer_storage(self) -> None:
+        """Permanently free peer VMM handles and virtual address at shutdown."""
+        if self.peer_memory is not None:
+            self.peer_memory.close()
 
     def _allocate_mmap_rows(
         self,
@@ -1090,28 +1341,31 @@ class RowShardedEngramEmbedding(nn.Module):
         if loaded_weight.ndim != 2 or loaded_weight.shape[1] != param.shape[1]:
             raise ValueError("Engram table weight has the wrong row width")
         rows = loaded_weight.shape[0]
-        local_rows = self.row_end - self.row_start
+        local_rows = self.load_row_end - self.load_row_start
+        dest_start = self.load_row_start - self.row_start
         if rows == self.num_embeddings:
             if loaded_weight.device.type != "cpu" and (
-                self.group is not None or len(self.tp_group) > 1
+                self.group is not None or self._is_peer_gpu or len(self.tp_group) > 1
             ):
                 raise ValueError(
                     "Do not materialize a full Engram table on GPU; use load_sharded"
                 )
-            loaded_weight = loaded_weight[self.row_start : self.row_end]
+            loaded_weight = loaded_weight[self.load_row_start : self.load_row_end]
         elif rows in (local_rows, self.part_num_embeddings):
             loaded_weight = loaded_weight[:local_rows]
         else:
             raise ValueError(
                 "Engram weight is neither a full table nor this rank's row shard"
             )
-        self._copy_rows(param, loaded_weight, 0)
+        if local_rows > 0:
+            self._copy_rows(param, loaded_weight, dest_start)
 
     def load_sharded(self, parameter_name: str, tensor_slice, chunk_rows: int) -> None:
         """Copy table rows from a CPU safetensors get_slice() in bounded chunks.
 
-        GPU and host-sharded tables copy only this rank's rows. Shared host
-        tables copy every row on the writer rank; followers map the same memory.
+        GPU, host-sharded, and peer-sharded GPU tables copy only this rank's
+        owned rows. Shared host tables copy every row on the writer rank;
+        followers map the same memory.
         Args: parameter_name is 'weight' or 'scale'; tensor_slice is the global
         checkpoint tensor's lazy CPU slice; chunk_rows bounds transient host
         storage. No full tensor, remote shard, or BF16 table is allocated.
@@ -1121,23 +1375,26 @@ class RowShardedEngramEmbedding(nn.Module):
             raise ValueError("Expected weight/scale and a positive row chunk size")
         if not self._shared_writer:
             return
-        param = getattr(self, parameter_name)
+        param = self.weight if parameter_name == "weight" else self.scale
         if tuple(tensor_slice.get_shape()) != (self.num_embeddings, param.shape[1]):
             raise ValueError("Checkpoint Engram shape does not match the global table")
-        for start in range(self.row_start, self.row_end, chunk_rows):
-            end = min(start + chunk_rows, self.row_end)
+        for start in range(self.load_row_start, self.load_row_end, chunk_rows):
+            end = min(start + chunk_rows, self.load_row_end)
             rows = tensor_slice[start:end, :]
             if rows.device.type != "cpu":
                 raise ValueError("Open Engram safetensors on CPU before slicing")
             self._copy_rows(param, rows, start - self.row_start)
 
-    def mxfp8_rows(self, indices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def mxfp8_rows(
+        self, indices: torch.Tensor, *, scale_layout: str
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Gather CUDA [T, hash columns] IDs as the MXFP8 input of wkv.
 
-        Returns E4M3 codes [T, columns * head_dim] and canonical UE8M0 scales
-        [T, columns * head_dim / 32]: forward()'s BF16 rows quantized with the
-        reference 1x32 rule, without materializing them. Only tables with
-        ``has_full_packed_table`` can read every global row directly.
+        Returns E4M3 codes [T, columns * head_dim] and UE8M0 scales in
+        ``scale_layout`` (``"canonical"`` uint8 or ``"packed"`` MN-major int32):
+        forward()'s BF16 rows quantized with the reference 1x32 rule, without
+        materializing them. Only tables with ``has_full_packed_table`` can read
+        every global row directly.
         """
         if not self.has_full_packed_table:
             raise RuntimeError(
@@ -1145,7 +1402,10 @@ class RowShardedEngramEmbedding(nn.Module):
             )
         if self.group is not None and not self.group.ready:
             raise RuntimeError("Engram group weights are not ready")
-        return host_gather.mxfp8_row_gather(self.packed, indices, None, None)
+        assert self.packed is not None
+        return host_gather.mxfp8_row_gather(
+            self.packed, indices, None, None, scale_layout=scale_layout
+        )
 
     def _gather_bf16_rows(self, indices: torch.Tensor) -> torch.Tensor:
         """Read codes and scales together so each packed row needs one gather."""
@@ -1160,9 +1420,10 @@ class RowShardedEngramEmbedding(nn.Module):
     ) -> torch.Tensor:
         """Gather [..., hash columns] IDs into BF16 [..., hash columns, head dim].
 
-        Group-mapped and shared host tables read the caller's indices directly.
-        TP-sharded tables reduce local contributions across ranks. With a query
-        shard they first gather IDs and then reduce-scatter the result.
+        Group-mapped, peer-sharded GPU, and shared host tables read the
+        caller's indices directly. TP-sharded tables reduce local contributions
+        across ranks. With a query shard they first gather IDs and then
+        reduce-scatter the result.
         """
         sharded = query_shard is not None and query_shard.size > 1
         if sharded:
@@ -1226,6 +1487,104 @@ class RowShardedEngramEmbedding(nn.Module):
                 op=torch.distributed.ReduceOp.SUM,
             ).view(values.shape)
         return values
+
+
+class EngramPeerWeightsController:
+    """Peer-storage controller managing peer-sharded GPU VMM Engram tables.
+
+    Implements the ``PeerStorageController`` lifecycle used by ``DeviceHandle``,
+    ``DummyModelLoader``, ``ModelExecutor``, and ``weight_update_session``.
+    """
+
+    def __init__(
+        self,
+        embeds: tuple[RowShardedEngramEmbedding, ...],
+        exchange: peer_memory.PeerMemoryExchange,
+    ) -> None:
+        self._embeds = embeds
+        self._exchange = exchange
+
+    @property
+    def finalized(self) -> bool:
+        return bool(self._embeds)
+
+    @property
+    def released(self) -> bool:
+        return any(
+            embed.peer_memory is not None and embed.peer_memory.released
+            for embed in self._embeds
+        )
+
+    @property
+    def owned_updates_enabled(self) -> bool:
+        return not self._exchange.is_cross_process
+
+    def managed_parameters(self) -> tuple[nn.Parameter, ...]:
+        params: list[nn.Parameter] = []
+        for embed in self._embeds:
+            params.append(embed.weight)
+            params.append(embed.scale)
+        return tuple(params)
+
+    def vmm_managed_storages(self) -> frozenset[tuple[int, int]]:
+        storages: set[tuple[int, int]] = set()
+        for embed in self._embeds:
+            if embed.peer_memory is not None and embed.peer_memory.tensor.numel():
+                storage = embed.peer_memory.tensor.untyped_storage()
+                storages.add((storage.data_ptr(), storage.nbytes()))
+        return frozenset(storages)
+
+    def prepare_weight_update(self) -> None:
+        if self._exchange.is_cross_process:
+            raise RuntimeError(
+                "Cross-process peer-sharded Engram tables are immutable; "
+                "restart the peer group with a new --engram-peer-rendezvous-id "
+                "to update weights"
+            )
+        for embed in self._embeds:
+            if embed.peer_memory is not None:
+                torch.cuda.synchronize(embed.peer_memory.device_index)
+                break
+        self._exchange.barrier("weight-update-prepare")
+
+    def refresh_weights(self) -> None:
+        for embed in self._embeds:
+            if embed.peer_memory is not None:
+                torch.cuda.synchronize(embed.peer_memory.device_index)
+                break
+        self._exchange.barrier("weight-update-refresh")
+
+    def release_storage(self, *, backup: bool) -> None:
+        for embed in self._embeds:
+            embed.release_peer_storage(backup=backup)
+
+    def resume_storage(self, *, backup: bool) -> None:
+        for embed in self._embeds:
+            embed.resume_peer_storage(backup=backup)
+
+    def close(self) -> None:
+        for embed in self._embeds:
+            embed.close_peer_storage()
+
+
+@dataclass(frozen=True)
+class EngramPrefetchTask:
+    """Explicit next-layer Engram MXFP8 gather launched on a dedicated stream."""
+
+    engram: DeepseekV41Engram
+    hash_ids: torch.Tensor
+    stream: torch.cuda.Stream
+    fork_event: torch.cuda.Event
+    join_event: torch.cuda.Event
+
+
+@dataclass(frozen=True)
+class EngramPrefetchedRows:
+    """Prefetched MXFP8 codes and scales awaiting a main-stream event join."""
+
+    codes: torch.Tensor
+    scales: torch.Tensor
+    join_event: torch.cuda.Event
 
 
 def engram_reduce_lane_width(layout: EngramLayout) -> int:
@@ -1328,6 +1687,33 @@ class DeepseekV41Engram(nn.Module):
                     "armed; the Engram embedding reduce falls back to NCCL"
                 )
 
+    def wkv_scale_layout(self) -> str:
+        """Return wkv's MXFP8 activation scale layout from the shared FP8 predicate."""
+        if (
+            "packed" in fp8_activation_scale_layouts(self.wkv)
+            and (self.n_hash_cols * self.embed.embedding_dim) % 128 == 0
+        ):
+            return "packed"
+        return "canonical"
+
+    def can_prefetch_mxfp8(self, hash_ids: torch.Tensor) -> bool:
+        """Whether ``hash_ids`` can be gathered asynchronously as MXFP8 for wkv."""
+        return (
+            hash_ids.is_cuda
+            and hash_ids.ndim == 2
+            and hash_ids.shape[0] > 0
+            and hash_ids.shape[1] == self.n_hash_cols
+            and self.embed.has_full_packed_table
+            and (self.embed.group is None or self.embed.group.ready)
+            and isinstance(self.wkv.quant_method, Fp8LinearMethod)
+        )
+
+    def prefetch_mxfp8_rows(
+        self, hash_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather MXFP8 codes and scales on the caller's current CUDA stream."""
+        return self.embed.mxfp8_rows(hash_ids, scale_layout=self.wkv_scale_layout())
+
     def checkpoint_weight_aliases(self) -> dict[str, str]:
         """Return raw layers.<id>.engram checkpoint names to runtime param paths.
 
@@ -1355,12 +1741,15 @@ class DeepseekV41Engram(nn.Module):
         token_mask: torch.Tensor,
         *,
         query_shard: QueryShardPlan | None,
+        prefetched: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Inject Engram into [..., 4, hidden_size], returning the same shape/dtype.
 
         hash_ids contains this layer's [..., n_hash_cols] IDs; token_mask is bool
         [...]. False positions pass through unchanged, including image/pad rows.
         Norms and gates accumulate in FP32, independently for each HC copy.
+        When ``prefetched`` is provided, uses the pre-gathered MXFP8
+        ``(codes, scales)`` pair directly instead of gathering again.
         """
         shape = hidden_states.shape[:-2]
         if (
@@ -1383,9 +1772,18 @@ class DeepseekV41Engram(nn.Module):
             # without the BF16 round trip. No collective runs on this path.
             if hidden_states.numel() == 0:
                 return hidden_states
-            codes, scales = self.embed.mxfp8_rows(hash_ids)
+            if prefetched is not None:
+                codes, scales = prefetched
+            else:
+                codes, scales = self.embed.mxfp8_rows(
+                    hash_ids, scale_layout=self.wkv_scale_layout()
+                )
             kv, _ = self.wkv(codes, block_scale=scales, output_dtype=torch.bfloat16)
         else:
+            if prefetched is not None:
+                raise ValueError(
+                    "Prefetched MXFP8 Engram rows require a CUDA 2D MXFP8-serving table"
+                )
             embeddings = self.embed(hash_ids, query_shard=query_shard).flatten(-2)
             if hidden_states.numel() == 0:
                 return hidden_states
