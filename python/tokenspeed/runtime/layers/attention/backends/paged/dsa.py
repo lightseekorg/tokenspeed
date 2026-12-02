@@ -948,7 +948,8 @@ class DSABackend(PagedAttentionBackend):
                     "dsa_prefill=mxfp4_sparse_mla_prefill (Gluon gfx950), "
                     "dsa_decode=mxfp4_sparse_mla_decode (Gluon gfx950; split reduce + "
                     "value projection fused: mxfp4_sparse_mla_decode_projected_value); "
-                    "both MXFP8 x MXFP4 block-scaled QK, BF16 PV"
+                    "both MXFP8 x MXFP4 block-scaled QK; prefill PV block-scaled "
+                    "(E4M3 P x E2M1 V), decode BF16 PV"
                 )
             return
         try:
