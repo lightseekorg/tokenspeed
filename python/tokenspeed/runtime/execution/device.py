@@ -823,12 +823,17 @@ class DeviceHandle:
             # landed, so masking continues from the right state.
             result = self._launch_forward(planned)
 
-        # A PD receive writes outside Device streams. Launch the independent
-        # forward before the CPU waits for the receive's prerequisites.
-        for fence in landing_fences:
-            fence.synchronize()
+        # A PD receive writes outside Device streams. Hand its landing fences
+        # directly to the host outbox worker after launching the independent
+        # forward so ts-forward never blocks waiting on device completion.
         if remote_prefill is not None:
-            peer.execute(remote_prefill)
+            dev = torch.device(executor.device)
+            fence_device = (dev.type, dev.index) if dev.index is not None else None
+            peer.execute(
+                remote_prefill,
+                landing_fences=landing_fences,
+                fence_device=fence_device,
+            )
         return result
 
     @property
@@ -2778,7 +2783,13 @@ class TransferPeer(Protocol):
 
     mode: str
 
-    def execute(self, op) -> None: ...
+    def execute(
+        self,
+        op,
+        *,
+        landing_fences: Sequence[Any] = (),
+        fence_device: tuple[str, int] | None = None,
+    ) -> None: ...
 
 
 def _only_aliases_inputs(func) -> bool:
