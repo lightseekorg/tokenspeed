@@ -36,7 +36,11 @@ from flashinfer.attention.prims_ts.q_token_kv_block_sparse_metadata import (
     get_q_token_kv_block_sparse_workspace_size,
 )
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
-from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_autotuning
+from tokenspeed_kernel.ops.tuning import (
+    get_autotune_max_num_tokens,
+    is_autotuning,
+    is_warming_up,
+)
 from tokenspeed_kernel.workspace import retain_for_capture
 
 
@@ -106,6 +110,7 @@ class _PrimTSQSARunner:
         self._device = device
         self._sm_count = torch.cuda.get_device_properties(device).multi_processor_count
         self._workspace: torch.Tensor | None = None
+        self._plan_sm_scale: torch.Tensor | None = None
         self._plans: dict[tuple[int, int], OrderedDict[tuple, _PrimTSQSAPlan]] = {}
         self._captured_plans: WeakValueDictionary[tuple, _PrimTSQSAPlan] = (
             WeakValueDictionary()
@@ -120,6 +125,7 @@ class _PrimTSQSARunner:
         metadata: QSASparseMetadata,
         *,
         max_rows: int,
+        device_scale: bool,
     ) -> None:
         """Prepare native group and scheduler variants without binding model KV."""
         q_heads, head_dim = q.shape[1:]
@@ -138,6 +144,7 @@ class _PrimTSQSARunner:
             metadata.block_table.shape[1],
             metadata.query_positions.dtype,
             max_rows,
+            device_scale,
         )
         if key in self._warmed:
             return
@@ -170,6 +177,11 @@ class _PrimTSQSARunner:
         # Keep scratch plans and their workspace out of serving/graph state.
         scratch_workspace = QSAWorkspace()
         scratch_runner = _get_runner(scratch_workspace, self._device)
+        scratch_scale = (
+            torch.ones((1,), dtype=torch.float32, device=self._device)
+            if device_scale
+            else 1.0
+        )
         for group_size in _warmup_group_sizes(q_heads, kv_heads, max_rows):
             for routes in route_counts:
                 scratch_metadata = QSASparseMetadata(
@@ -189,7 +201,7 @@ class _PrimTSQSARunner:
                     scratch_v,
                     scratch_metadata,
                     group_size=group_size,
-                    scale=1.0,
+                    scale=scratch_scale,
                     v_scale=1.0,
                 )
         self._warmed.add(key)
@@ -201,7 +213,7 @@ class _PrimTSQSARunner:
         v_cache: torch.Tensor,
         metadata: QSASparseMetadata,
         *,
-        scale: float,
+        scale: float | torch.Tensor,
         v_scale: float,
     ) -> torch.Tensor:
         lengths = tuple(
@@ -241,10 +253,12 @@ class _PrimTSQSARunner:
         metadata: QSASparseMetadata,
         *,
         group_size: int,
-        scale: float,
+        scale: float | torch.Tensor,
         v_scale: float,
     ) -> torch.Tensor:
         q = q.contiguous()
+        out_dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
+        device_scale = isinstance(scale, torch.Tensor)
         page_size = metadata.page_size
         # HND is the logical ABI; PrimTS accepts the underlying NHD strides.
         cache_shape = (-1, page_size, k_cache.shape[1], k_cache.shape[2])
@@ -266,6 +280,7 @@ class _PrimTSQSARunner:
             metadata.query_start_loc,
             metadata.block_size,
             group_size,
+            device_scale,
         )
         binding = (k.data_ptr(), v.data_ptr())
         plans = self._plans.setdefault(binding, OrderedDict())
@@ -292,7 +307,7 @@ class _PrimTSQSARunner:
                     metadata.block_table,
                     block_topk=topk,
                     max_seq_len_kv=max_kv,
-                    out_dtype=q.dtype,
+                    out_dtype=out_dtype,
                     qo_indptr=qo_indptr,
                     group_size=group_size,
                     kv_block_size=metadata.block_size,
@@ -316,6 +331,12 @@ class _PrimTSQSARunner:
                 # inference tensor outside its original inference-mode scope.
                 with torch.inference_mode():
                     self._workspace.zero_()
+            # Plan for the scale type while run() supplies each forward's value.
+            if device_scale and self._plan_sm_scale is None:
+                with metadata.workspace.allocation_region():
+                    self._plan_sm_scale = torch.ones(
+                        (1,), dtype=torch.float32, device=self._device
+                    )
             wrapper = QTokenKvBlockSparsePagedTSWrapper()
             wrapper.plan(
                 len(offsets) - 1,
@@ -334,9 +355,10 @@ class _PrimTSQSARunner:
                 share_pattern_across_kv_heads=True,
                 count_current_block_in_topk=True,
                 mask_type="causal",
+                sm_scale=self._plan_sm_scale if device_scale else None,
                 q_dtype=q.dtype,
                 kv_dtype=k.dtype,
-                out_dtype=q.dtype,
+                out_dtype=out_dtype,
             )
             plan = _PrimTSQSAPlan(wrapper, qo_indptr)
         elif key in plans:
@@ -357,7 +379,7 @@ class _PrimTSQSARunner:
             qo_indptr=plan.qo_indptr,
             sm_scale=scale,
             v_scale=v_scale,
-            out=torch.empty_like(q),
+            out=torch.empty_like(q, dtype=out_dtype),
         )
         if new_plan:
             if group_size == 1:
@@ -393,25 +415,30 @@ def qsa_attention(
     v_cache: torch.Tensor,
     metadata: QSASparseMetadata,
     *,
-    scale: float,
+    scale: float | torch.Tensor,
     v_scale: float,
 ) -> torch.Tensor:
     """Run grouped causal QSA attention with paged K/V and logical IDs.
 
     Args:
-        q: Packed BF16 query tensor [tokens, heads, head_dim].
-        k_cache: Flattened BF16 key cache [slots, kv_heads, head_dim].
-        v_cache: Flattened BF16 value cache matching the keys.
+        q: Packed BF16 or E4M3 FP8 queries [tokens, heads, head_dim].
+        k_cache: Flattened BF16 or E4M3 FP8 keys [slots, kv_heads, head_dim].
+        v_cache: Flattened values matching the keys.
         metadata: Logical block selection and request geometry.
-        scale: Softmax scale, including any key descale.
+        scale: Softmax scale, including any query and key descales.
         v_scale: Scalar value descale applied to the output.
 
     Returns:
         A new BF16 output tensor with the query shape.
     """
     runner = _get_runner(metadata.workspace, q.device)
-    if is_autotuning():
+    if is_autotuning() or (q.dtype == torch.float8_e4m3fn and is_warming_up()):
         runner.warmup(
-            q, k_cache, v_cache, metadata, max_rows=get_autotune_max_num_tokens()
+            q,
+            k_cache,
+            v_cache,
+            metadata,
+            max_rows=get_autotune_max_num_tokens(),
+            device_scale=isinstance(scale, torch.Tensor),
         )
     return runner.run(q, k_cache, v_cache, metadata, scale=scale, v_scale=v_scale)

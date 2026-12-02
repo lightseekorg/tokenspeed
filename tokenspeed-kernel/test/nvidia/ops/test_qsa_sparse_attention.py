@@ -29,6 +29,7 @@ import pytest
 import tokenspeed_kernel.ops.attention.qsa as qsa_module
 import torch
 from tokenspeed_kernel.numerics.torch.attention.qsa import (
+    torch_qsa_fp8_single_tile,
     torch_qsa_selected_attention,
 )
 from tokenspeed_kernel.ops.attention.qsa import (
@@ -136,6 +137,58 @@ def _prims_case(*, lengths, prefixes, kv_heads, shared_candidates, block_size, d
         enable_pdl=False,
     )
     return q, k, v, selected, metadata
+
+
+def test_prims_qsa_fp8_queries_match_reference_and_replay(device):
+    if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
+        pytest.skip("PrimTS QSA requires SM100 or SM103")
+    q, k, v, slots, metadata = _prims_case(
+        lengths=(4, 4),
+        prefixes=(65, 17),
+        kv_heads=2,
+        shared_candidates=False,
+        block_size=4,
+        device=device,
+    )
+    fp8 = torch.float8_e4m3fn
+    q, k, v = q.to(fp8), k.to(fp8), v.to(fp8)
+    kwargs = dict(
+        max_seqlen_q=4,
+        k_scale=0.5,
+        v_scale=0.75,
+        sparse_metadata=metadata,
+        override=None,
+        solution=None,
+    )
+    kernel = select_qsa_sparse_attention_kernel(q, k, v, slots, **kwargs)
+    assert kernel.name == "flashinfer_prims_qsa_sparse_attention"
+
+    def run(q_scale):
+        return qsa_sparse_attention(
+            q,
+            k,
+            v,
+            slots,
+            scale=1 / 16,
+            metadata_capacity_rows=None,
+            q_scale=q_scale,
+            **kwargs,
+        )
+
+    k_ref, v_ref = k.bfloat16(), v.bfloat16()
+
+    def expected(q_scale):
+        return torch_qsa_fp8_single_tile(q, k_ref, v_ref, slots, q_scale / 32, 0.75)
+
+    q_scale = torch.tensor(0.25, dtype=torch.float32, device=device)
+    torch.testing.assert_close(run(0.25), expected(0.25), atol=5e-3, rtol=1e-2)
+    torch.testing.assert_close(run(q_scale), expected(0.25), atol=5e-3, rtol=1e-2)
+    graph = torch.cuda.CUDAGraph()
+    with capture_session(graph), torch.cuda.graph(graph):
+        output = run(q_scale)
+    q_scale.fill_(0.5)
+    graph.replay()
+    torch.testing.assert_close(output, expected(0.5), atol=5e-3, rtol=1e-2)
 
 
 @pytest.mark.parametrize("shared_candidates", [False, True])

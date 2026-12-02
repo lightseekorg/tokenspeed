@@ -1082,6 +1082,108 @@ def test_bf16_prims_draft_workspace_survives_sleep_and_growth():
     _run_with_cuda_memory_saver(_check_bf16_prims_qsa_workspace_on_cuda, timeout=300)
 
 
+@torch.inference_mode()
+def _check_fp8_prims_scale_workspace_on_cuda():
+    from functools import partial
+
+    from tokenspeed_kernel.ops.attention.qsa import (
+        QSASparseMetadata,
+        QSAWorkspace,
+        qsa_sparse_attention,
+    )
+    from tokenspeed_kernel.workspace import capture_session
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    workspace = QSAWorkspace(allocation_region=partial(saver.named_region, "workspace"))
+    device = torch.device("cuda", torch.cuda.current_device())
+    page_size, head_dim, q_heads = 64, 256, 12
+    fp8 = torch.float8_e4m3fn
+    with saver.named_region("executor_inputs"):
+        k, v = [
+            torch.randn((2 * page_size, 1, head_dim), device=device).to(fp8)
+            for _ in range(2)
+        ]
+        q_scale = torch.tensor(0.25, dtype=torch.float32, device=device)
+    graphs = []
+    stream = torch.cuda.Stream()
+    for rows in (1, 257):
+        with saver.named_region("executor_inputs"):
+            q = torch.randn((rows, q_heads, head_dim), device=device).to(fp8)
+            slots = (
+                torch.arange(page_size, page_size + 8, dtype=torch.int32, device=device)
+                .expand(rows, -1)
+                .contiguous()
+            )
+            metadata = QSASparseMetadata(
+                selected_blocks=torch.arange(2, dtype=torch.int32, device=device)
+                .expand(rows, -1)
+                .contiguous(),
+                block_table=torch.ones((rows, 1), dtype=torch.int32, device=device),
+                token_to_request=torch.arange(rows, dtype=torch.int32, device=device),
+                query_positions=torch.full(
+                    (rows,), 7, dtype=torch.int64, device=device
+                ),
+                query_start_loc=tuple(range(rows + 1)),
+                page_size=page_size,
+                block_size=4,
+                workspace=workspace,
+                seq_lens=torch.full((rows,), 8, dtype=torch.int32, device=device),
+            )
+
+        def forward():
+            return qsa_sparse_attention(
+                q,
+                k,
+                v,
+                slots,
+                scale=head_dim**-0.5,
+                max_seqlen_q=1,
+                metadata_capacity_rows=None,
+                k_scale=1.0,
+                v_scale=1.0,
+                override=None,
+                solution=None,
+                sparse_metadata=metadata,
+                q_scale=q_scale,
+            )
+
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            expected = forward().cpu()
+        scale = workspace.runners[device]._plan_sm_scale
+        address = scale.data_ptr()
+        graph = torch.cuda.CUDAGraph()
+        with capture_session(graph), saver.cuda_graph(
+            graph, pool=None, stream=stream, tag="cuda_graph"
+        ):
+            output = forward()
+        graphs.append((graph, output, expected, q, slots, metadata))
+        for _ in range(2):
+            torch.cuda.synchronize()
+            saver.pause(tag="cuda_graph")
+            saver.pause(tag="weights")
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0
+            saver.resume(tag="weights")
+            saver.resume(tag="cuda_graph")
+            assert scale.data_ptr() == address
+            assert scale.item() == 1.0
+            for recorded, captured, reference, *_ in graphs:
+                recorded.replay()
+                torch.testing.assert_close(captured.cpu(), reference, atol=0, rtol=0)
+
+
+def test_fp8_prims_scale_workspace_survives_sleep_and_growth():
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+
+    if not torch.cuda.is_available() or current_platform().arch_version not in (
+        ArchVersion(10, 0),
+        ArchVersion(10, 3),
+    ):
+        pytest.skip("requires SM100 or SM103 with CUDA VMM memory-saver hooks")
+    _run_with_cuda_memory_saver(_check_fp8_prims_scale_workspace_on_cuda, timeout=300)
+
+
 def _check_megamoe_buffers_on_cuda():
     import gc
     import tempfile

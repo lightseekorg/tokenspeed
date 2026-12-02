@@ -43,13 +43,14 @@ def flashinfer_prims_qsa_sparse_attention(
     k_scale: float | torch.Tensor | None,
     v_scale: float | torch.Tensor | None,
     sparse_metadata: QSASparseMetadata,
+    q_scale: float | torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Use logical candidates to reuse KV within request-local query groups.
 
     Args:
-        q: BF16 queries [tokens, query_heads, head_dim].
-        k_cache: Flattened BF16 keys [slots, kv_heads, head_dim].
-        v_cache: Flattened BF16 values with the same geometry as the keys.
+        q: BF16 or E4M3 FP8 queries [tokens, query_heads, head_dim].
+        k_cache: Flattened BF16 or E4M3 FP8 keys [slots, kv_heads, head_dim].
+        v_cache: Values with the same dtype and geometry as the keys.
         selected_slots: Equivalent physical candidates used by fallback kernels.
         scale: QK softmax scale.
         max_seqlen_q: Uniform decode query width, or ``None`` for ragged queries.
@@ -59,6 +60,7 @@ def flashinfer_prims_qsa_sparse_attention(
         k_scale: Optional Python scalar key descale.
         v_scale: Optional Python scalar value descale.
         sparse_metadata: Logical candidates, positions and request boundaries.
+        q_scale: Scalar descale for FP8 queries.
 
     Returns:
         BF16 output with the query shape.
@@ -69,6 +71,9 @@ def flashinfer_prims_qsa_sparse_attention(
         raise ValueError("PrimTS QSA requires logical selection metadata")
     if isinstance(k_scale, torch.Tensor) or isinstance(v_scale, torch.Tensor):
         raise TypeError("PrimTS QSA requires Python scalar K/V scales")
+    softmax_scale = scale * (1.0 if k_scale is None else k_scale)
+    if q_scale is not None:
+        softmax_scale *= q_scale
     # Logical metadata supplies the candidates and actual ragged row geometry.
     del selected_slots, max_seqlen_q, metadata_capacity_rows
     return qsa_attention(
@@ -76,7 +81,7 @@ def flashinfer_prims_qsa_sparse_attention(
         k_cache,
         v_cache,
         sparse_metadata,
-        scale=scale * (1.0 if k_scale is None else k_scale),
+        scale=softmax_scale,
         v_scale=1.0 if v_scale is None else v_scale,
     )
 
@@ -95,13 +100,14 @@ if current_platform().is_nvidia:
         signatures=frozenset(
             {
                 format_signature(
-                    q=dense_tensor_format(torch.bfloat16),
-                    k_cache=dense_tensor_format(torch.bfloat16),
-                    v_cache=dense_tensor_format(torch.bfloat16),
+                    q=dense_tensor_format(dtype),
+                    k_cache=dense_tensor_format(dtype),
+                    v_cache=dense_tensor_format(dtype),
                 )
+                for dtype in (torch.bfloat16, torch.float8_e4m3fn)
             }
         ),
-        features=frozenset({"qsa_sparse_metadata"}),
+        features=frozenset({"qsa_sparse_metadata", "q_scale"}),
         traits={
             "has_sparse_metadata": frozenset({True}),
             "scalar_scales": frozenset({True}),

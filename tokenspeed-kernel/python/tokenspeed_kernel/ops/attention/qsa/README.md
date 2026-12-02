@@ -183,6 +183,11 @@ before producer-owned reads and signals after output stores.
 
 ## PrimTS plan preparation
 
+On SM100 and SM103, PrimTS QSA supports E4M3 FP8 Q and KV with BF16 output.
+The kernel API takes the FP8 query descale as `q_scale`. Set
+`TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY=1` with `--kv-cache-dtype fp8_e4m3`
+to cast the prepared target Q to E4M3 at unit scale before sparse attention.
+
 FlashInfer PrimTS caches cluster occupancy by CUDA device and cluster size.
 New eager layouts retain their own workspace plans and route offsets while
 sharing the hardware capacity query. This keeps CuTe's
