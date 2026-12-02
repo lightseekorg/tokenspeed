@@ -33,6 +33,17 @@
 //!
 //! Metrics never fail serving: an output that errors is logged and skipped.
 
+/// Request observations that may also be grouped by media presence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestMetricKind {
+    /// Role-local first-token latency.
+    Ttft,
+    /// Output chunk gap per new token.
+    Tpot,
+    /// Input length of an ended request.
+    PromptTokens,
+}
+
 mod peer;
 pub use peer::{PeerMetrics, QueuedPeerRead};
 mod encoder;
@@ -540,6 +551,7 @@ pub struct EngineMetrics {
     cache_hit_tokens: Metric,
     /// Per-request latency, with the role's own boundaries.
     time_to_first_token: Metric,
+    classified_request: [Metric; 3],
     request_time: Metric,
     decode_time: Metric,
     time_per_output_token: Metric,
@@ -864,6 +876,11 @@ impl EngineMetrics {
                 "Prompt tokens of finished requests served from the prefix cache.",
                 names,
             ),
+            classified_request: [
+                Metric::histogram(exporter, "tokenspeed:classified_ttft_seconds", "Role-local TTFT by request media presence.", &["model_name", "app_key", "dp_rank", "request_type"], &[0.01, 0.1, 1.0, 10.0, 100.0]),
+                Metric::histogram(exporter, "tokenspeed:classified_tpot_seconds", "Output chunk TPOT by request media presence.", &["model_name", "app_key", "dp_rank", "request_type"], &[0.01, 0.1, 1.0, 10.0]),
+                Metric::histogram(exporter, "tokenspeed:classified_prompt_tokens", "Prompt tokens per ended request by media presence, including aborted requests.", &["model_name", "app_key", "dp_rank", "request_type"], &[128.0, 1024.0, 8192.0, 65536.0]),
+            ],
             time_to_first_token: Metric::histogram(
                 exporter,
                 "tokenspeed:time_to_first_token_seconds",
@@ -1180,6 +1197,29 @@ impl EngineMetrics {
     }
 
     /// One request's time to its first token on this role.
+    /// Observe one request sample with a bounded media-presence label.
+    pub fn observe_classified_request(
+        &self,
+        kind: RequestMetricKind,
+        value: f64,
+        multimodal: bool,
+    ) {
+        if value.is_finite() && value >= 0.0 {
+            let labels = [
+                &self.labels[0][..],
+                &self.labels[1][..],
+                &self.labels[2][..],
+                if multimodal { "multimodal" } else { "text" },
+            ];
+            self.classified_request[match kind {
+                RequestMetricKind::Ttft => 0,
+                RequestMetricKind::Tpot => 1,
+                RequestMetricKind::PromptTokens => 2,
+            }]
+            .observe(&labels, value);
+        }
+    }
+
     pub fn observe_time_to_first_token(&self, seconds: f64) {
         if seconds >= 0.0 && seconds.is_finite() {
             self.time_to_first_token.observe(&self.labels(), seconds);

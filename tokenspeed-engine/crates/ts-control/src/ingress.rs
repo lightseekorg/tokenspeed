@@ -224,6 +224,12 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
     };
     let view = request_view(&request, limits);
     let bootstrap = bootstrap_info(&request);
+    let metric_multimodal = limits.multimodal.then(|| {
+        request
+            .multimodal_inputs
+            .as_ref()
+            .is_some_and(|inputs| !inputs.mm_items.is_empty())
+    });
     let embeddings = request
         .multimodal_inputs
         .as_ref()
@@ -314,6 +320,7 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         params.stream_interval,
         request.return_logprob,
     );
+    state.metric_multimodal = metric_multimodal;
     state.reasoning_tokens = limits
         .reasoning_usage
         .as_ref()
@@ -1330,6 +1337,27 @@ mod tests {
             }),
             ..request("r1", vec![0; 16], SamplingParams::default())
         }
+    }
+
+    #[test]
+    fn request_media_classification_survives_payload_consumption() {
+        let limits = IngressLimits {
+            multimodal: true,
+            ..limits()
+        };
+        for (items, expected) in [(vec![], false), (vec![image(vec![(0, 1)], None)], true)] {
+            let Some(Admitted::Run(admission)) = admit(with_images(items), &limits) else {
+                panic!("expected admission");
+            };
+            assert_eq!(admission.state.metric_multimodal, Some(expected));
+        }
+        let Some(Admitted::Run(admission)) = admit(
+            request("text", vec![1, 2], SamplingParams::default()),
+            &limits,
+        ) else {
+            panic!("expected admission");
+        };
+        assert_eq!(admission.state.metric_multimodal, Some(false));
     }
 
     #[test]

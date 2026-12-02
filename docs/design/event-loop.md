@@ -1984,3 +1984,15 @@ same prefix in the same generation. Only a newer offer with exactly the original
 boundary, prefix and page manifest can be pinned. All holder members revalidate
 their own pages while acquiring references. A partial PIN aborts the group and
 releases acquired references. A live offer takes the original direct PIN path.
+
+
+## Request metric classification
+
+Multimodal-enabled ingress snapshots whether the request carries nonempty media
+items before consuming the payload. Request state retains this bit through remote
+encoding, cached execution and completion. The output processor emits additional
+classified TTFT, output-chunk TPOT and per-ended-request prompt length samples.
+They retain the original role boundaries; the unclassified series are unchanged.
+The metrics relay carries a bounded `request_type` of `text` or `multimodal`;
+reporter-specific names belong to the output plugin. Frame-based video is media,
+without inferring a separate video class from timestamps.
