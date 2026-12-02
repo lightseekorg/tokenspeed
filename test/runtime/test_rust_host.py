@@ -693,10 +693,12 @@ class _RecordingEpd:
 
     def __init__(self) -> None:
         self.published = []
+        self.admissions = []
         self.rebuilt = []
 
-    def publish(self, landed) -> None:
+    def publish(self, landed, *, admissions) -> None:
         self.published.extend(landed)
+        self.admissions.append(list(admissions))
 
     def rebuild(self, requests) -> None:
         self.rebuilt.extend(requests)
@@ -736,6 +738,7 @@ def test_epd_publish_and_rebuild_forward_each_requests_items():
     [(forwarded, published)] = epd.published
     assert [item.offsets for item in forwarded] == [[(0, 1)], [(2, 3)]]
     assert published == landed
+    assert epd.admissions == [[1]]
     [(forwarded, indices)] = epd.rebuilt
     assert [item.offsets for item in forwarded] == [[(0, 1)], [(2, 3)]]
     assert indices == [1, 0]
@@ -746,6 +749,7 @@ def test_epd_publish_and_rebuild_forward_each_requests_items():
     plane.epd_publish([])
     assert executor.settles == 4
     assert len(epd.published) == 1
+    assert epd.admissions == [[1], []]
 
 
 def test_epd_batches_name_a_request_the_plane_holds():

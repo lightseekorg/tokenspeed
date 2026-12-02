@@ -264,7 +264,7 @@ public:
     PeerAnswer AnswerPeerLookup(const cache::PeerLookup& lookup, std::size_t pending_new_leases,
                                 bool include_disk) const {
         if (peer_exports_ && !peer_exports_->CanAcceptLookup(lookup.lease, pending_new_leases)) {
-            return PeerAnswer{.lease = lookup.lease, .kind = PeerAnswerKind::kLookup};
+            return PeerAnswer{.lease = lookup.lease, .kind = PeerAnswerKind::kLookup, .pages = {}};
         }
         return PeerExports::AnswerLookup(coordinator_, lookup, include_disk);
     }
@@ -661,6 +661,7 @@ private:
     // Ends a request on an abort or a failed transfer, through PdTransferring
     // while a transfer may still touch its pages.
     void abortRequest(Request& request);
+    void retireStoppedTransfer(Request* request, fsm::PdTransferring::Owner owner);
 
     // A waiting prompt with a peer hint asks its holder, once; one past its
     // wait gives the holder up. With Host landings, a prompt the holder

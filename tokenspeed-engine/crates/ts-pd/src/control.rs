@@ -158,6 +158,21 @@ pub trait TransferPeer {
     /// Track an admitted request, before the scheduler can plan it.
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError>;
 
+    /// A gated decode must reach the exact P route that reported its embeddings ready.
+    fn register_at_route(
+        &mut self,
+        rid: &str,
+        bootstrap: &BootstrapInfo,
+        version: Option<String>,
+    ) -> Result<(), PdError> {
+        if version.is_some() {
+            return Err(PdError::Peer(
+                "transfer peer cannot validate an EPD readiness route".into(),
+            ));
+        }
+        self.register(rid, bootstrap)
+    }
+
     /// The transfers whose state changed since the last poll, as every
     /// member of `replica` sees them: a rank reports the least advanced
     /// state any member holds. Every member calls this in the same rounds.

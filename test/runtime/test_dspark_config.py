@@ -649,6 +649,7 @@ def _draft_dtype(server_dtype: str, target_dtype: torch.dtype) -> object:
     server_args = SimpleNamespace(
         dtype=server_dtype,
         quantization=None,
+        speculative_algorithm=None,
         speculative_draft_model_quantization=None,
         trust_remote_code=True,
         revision=None,

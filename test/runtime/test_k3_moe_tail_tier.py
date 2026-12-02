@@ -155,8 +155,11 @@ def test_model_prepares_routed_workspace_at_serving_limit(monkeypatch):
         mapping=SimpleNamespace(
             attn=SimpleNamespace(tp_group=group),
             moe=SimpleNamespace(tp_ep_group=group),
+            lm_head=SimpleNamespace(tp_group=group),
         ),
         config=SimpleNamespace(hidden_size=7168, routed_expert_hidden_size=3584),
+        _kvp_decode_topk_merge=Mock(return_value=(0, 0)),
+        _kvp_decode_exchange_bytes=Mock(return_value=0),
         _prepare_decode_chain=Mock(return_value=False),
         _prepare_moe_tail=Mock(return_value=False),
     )
