@@ -100,14 +100,15 @@ def w8a16_fp8_block_mm(
     scales: torch.Tensor,
     *,
     bias: torch.Tensor | None,
-    plan: KernelPlan
+    plan: KernelPlan,
 ) -> torch.Tensor:
     """Compute x @ BF16(FP32(codes) * block_scale).T using a fixed GEMM plan.
 
     The weight codes and FP32 scales remain canonical and are read every call,
-    including after a weight update. The wrapper normalizes the leaf's inputs
-    to contiguous tensors with 16-byte-aligned base pointers without retaining
-    copied weights. Per-row alignment is not guaranteed: providers requiring
+    including after a weight update. For a fused plan, codes and scales must
+    have 16-byte-aligned base pointers; unaligned weights are rejected rather
+    than copied on every forward. Only x is normalized to aligned contiguous
+    storage. Per-row alignment is not guaranteed: providers requiring
     it must constrain the static n/k traits, including the scale-row byte width.
     Fused leaves must not requantize x or materialize a full BF16 weight matrix.
     A leaf is called positionally as
@@ -154,9 +155,12 @@ def w8a16_fp8_block_mm(
         )
     if plan.mode == "mm":
         return mm(x, dequantize_fp8_block(codes, scales), bias=bias, plan=plan)
+    for name, tensor in (("codes", codes), ("scales", scales)):
+        if tensor.data_ptr() % 16:
+            raise ValueError(
+                f"W8A16 fused projection requires a 16-byte-aligned {name} base pointer"
+            )
     x = _aligned_contiguous(x)
-    codes = _aligned_contiguous(codes)
-    scales = _aligned_contiguous(scales)
     output = x.new_empty((x.shape[0], codes.shape[0]))
     plan.validate(
         "gemm",

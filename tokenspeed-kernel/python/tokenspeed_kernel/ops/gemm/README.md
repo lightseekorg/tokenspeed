@@ -435,10 +435,13 @@ guarantee base-pointer alignment only. A provider requiring aligned row starts
 must constrain the static `n`/`k` traits so its row byte widths, including
 `4 * ceil(K / 128)` for scales, satisfy that requirement.
 
-The fixed plan includes operand, scale and output base-pointer alignment. The wrapper
-copies unaligned offset views into aligned storage and validates the actual
-pointers before dispatch. Already aligned contiguous inputs pass through without
-a copy; copied codes/scales are never cached across forwards or weight updates.
+The fixed plan includes operand, scale and output base-pointer alignment. For
+fused dispatch, canonical codes and scales must already have 16-byte-aligned
+base pointers. The wrapper rejects unaligned weight views instead of copying
+the full weight on every forward. It normalizes only activation rows into
+aligned contiguous storage and validates the actual pointers before dispatch.
+Already aligned contiguous inputs pass through without a copy. The composite
+decoder keeps accepting unaligned weight views.
 
 Providers declare hardware, alignment and batch-invariance requirements in
 the registry. When no fused leaf supports the layer, the planner retains

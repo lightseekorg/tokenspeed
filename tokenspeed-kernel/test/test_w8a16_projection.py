@@ -51,6 +51,13 @@ def test_registered_w8a16_projection(
     # Only selection needs device metadata; the reference leaf runs on CPU.
     # Restore any previous singleton after the test, without detecting a GPU.
     monkeypatch.setattr(Platform, "_instance", h100_platform)
+
+    def reference_projection(x, leaf_codes, leaf_scales, out):
+        # The provider must see canonical weight storage, including after updates.
+        assert leaf_codes is codes
+        assert leaf_scales is scales
+        _reference_w8a16(x, leaf_codes, leaf_scales, out)
+
     KernelRegistry.get().register(
         KernelSpec(
             name="reference_w8a16",
@@ -73,7 +80,7 @@ def test_registered_w8a16_projection(
                 }
             ),
         ),
-        _reference_w8a16,
+        reference_projection,
     )
     plan = plan_w8a16_fp8_block_mm(
         input_size=256, output_size=256, batch_invariant=batch_invariant
@@ -85,8 +92,8 @@ def test_registered_w8a16_projection(
     codes = (torch.arange(256 * 256).reshape(256, 256) % 7 - 3).to(torch.float8_e4m3fn)
     scales = torch.tensor([[0.25, 0.125], [0.5, 0.25]])
 
-    # A contiguous view can still have an unaligned pointer. Exercise each
-    # operand independently so one copied input cannot mask another's offset.
+    # Offset activations are normalized; offset canonical weights must fail
+    # explicitly rather than trigger a full-weight copy on every forward.
     def offset_view(tensor):
         storage = tensor.new_empty(tensor.numel() + 1)
         view = storage[1:].view(tensor.shape)
@@ -101,6 +108,12 @@ def test_registered_w8a16_projection(
     if offset_input in ("scales", "all"):
         scales = offset_view(scales)
     bias = torch.arange(256).bfloat16() / 8 if with_bias else None
+    if offset_input in ("codes", "scales", "all"):
+        operand = "codes" if offset_input in ("codes", "all") else "scales"
+        for rows in (x, x[:0]):
+            with pytest.raises(ValueError, match=f"16-byte-aligned {operand}"):
+                w8a16_fp8_block_mm(rows, codes, scales, bias=bias, plan=plan)
+        return
     for version in range(2):
         codes.copy_((codes.float() + version).to(codes.dtype))
         scales.mul_(2)
