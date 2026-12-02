@@ -262,19 +262,18 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
 
 
 def test_invalid_query_shard_preserves_storage_and_published_inputs():
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-        TorchMemorySaverAdapter,
-    )
-
-    buffers = InputBuffers(1, 1, 0, device="cpu")
-    saver = TorchMemorySaverAdapter.create(False, device="cpu")
-    args = {"input_lengths": [1], "size": 2, "rank": 0, "memory_saver_adapter": saver}
-    previous = buffers.prepare_query_shard(total_tokens=1, **args)
+    buffers = InputBuffers(1, 2, 0, device="cpu", query_shard_size=2)
+    args = {"input_lengths": [1], "size": 2, "rank": 0}
     storage = buffers._query_shard_buffer
-    capacity = storage.numel()
+    assert storage.numel() == 4 * buffers.max_num_tokens + 2 * buffers.max_bs
+    previous = buffers.prepare_query_shard(total_tokens=1, **args)
     with pytest.raises(ValueError, match="input lengths sum"):
         buffers.prepare_query_shard(total_tokens=10000, **args)
+    for lengths in ([3], [1, 1]):
+        with pytest.raises(ValueError, match="exceeds input buffer capacity"):
+            buffers.prepare_query_shard(
+                total_tokens=sum(lengths), input_lengths=lengths, size=2, rank=0
+            )
     assert buffers._query_shard_buffer is storage
-    assert storage.numel() == capacity
     assert buffers.query_shard is previous
     assert previous.local_row_ids.tolist() == [0]

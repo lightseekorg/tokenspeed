@@ -752,6 +752,7 @@ class ModelExecutor:
                 state_write_padding_pool_index=config.max_req_pool_size,
                 device=self.device,
                 reads_state_checkpoints=config.state_checkpoint_in_forward,
+                query_shard_size=config.query_shard_size,
             )
             # Group-keyed zeroing requests carry scheduler (virtual) block IDs; this
             # rank's position in the KVP group selects the pages it owns.
@@ -3153,7 +3154,6 @@ class ModelExecutor:
                         input_lengths=input_lengths,
                         size=self.config.query_shard_size,
                         rank=self.config.query_shard_rank,
-                        memory_saver_adapter=self.memory_saver_adapter,
                     ).plan
                 else:
                     self.input_buffers.clear_query_shard()

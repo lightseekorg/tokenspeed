@@ -1289,18 +1289,13 @@ def test_dsa_draft_refresh_keeps_shard_and_history_until_pure_decode(monkeypatch
 
 def test_cached_round_invalidates_target_and_draft_shards():
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-        TorchMemorySaverAdapter,
-    )
 
-    buffers = InputBuffers(3, sum(EXTEND), 0, device="cpu")
+    buffers = InputBuffers(3, sum(EXTEND), 0, device="cpu", query_shard_size=WORLD)
     target = _backend(0, workspace_rows=11, index_k_format="fp8_scaled")
     draft = _backend(0, workspace_rows=11, index_k_format="fp8_scaled")
-    saver = TorchMemorySaverAdapter.create(False, device="cpu")
 
     def prepare(lengths):
         inputs = buffers.prepare_query_shard(
-            memory_saver_adapter=saver,
             total_tokens=sum(lengths),
             input_lengths=lengths,
             size=WORLD,

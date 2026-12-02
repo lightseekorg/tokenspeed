@@ -2456,16 +2456,15 @@ sizing (`CommManager`) reads them, a model reads its rows from its tensors or
 
 Plugin API 5 separates per-request zigzag layout counts from staged row indices.
 Adapters migrating from API 4 must update consumers of tensor-valued shard metadata.
-`QueryShardPlan.from_forward` computes only Python counts and takes no device.
+`QueryShardPlan.from_forward` computes host counts from segment lengths and takes no device.
 `ForwardContext.query_shard` contains that immutable, tensor-free layout; count
 consumers such as communication sizing and vocabulary embeddings read it directly.
 `InputBuffers.prepare_query_shard` derives counts and indices together and uploads
-the packed int64 indices to reusable device storage. Only allocation or growth enters
-the managed `executor_inputs` region. The six device views are borrowed for one
-forward, including its draft. The next upload runs on the execution stream after
-any pending draft has finished using the buffer. On growth, the allocator tracks
-outstanding reads on that stream before recycling the old storage, including
-storage first allocated on the warmup stream.
+the packed int64 indices into a fixed buffer allocated in the managed
+`executor_inputs` region when QCP is enabled. Its capacity is four int64
+entries per configured token plus two per configured request. The six device
+views borrow this storage through target and draft execution. The next upload
+runs on the execution stream after any pending draft finishes using the buffer.
 The CPU permutation tables are `span_to_gather_cpu` and `gather_to_span_cpu`;
 their target-device copies are `span_to_gather` and `gather_to_span`.
 

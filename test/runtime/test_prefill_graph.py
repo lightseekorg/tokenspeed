@@ -782,6 +782,7 @@ class TestDummyGroupTablesTest:
         pg.dp_size = 1
         pg.drafter = drafter
         pg.input_buffers = InputBuffers(
+            query_shard_size=pg.config.query_shard_size,
             max_bs=16,
             max_num_tokens=4096,
             state_write_padding_pool_index=0,

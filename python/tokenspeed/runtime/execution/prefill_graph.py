@@ -1371,7 +1371,6 @@ class PrefillGraph:
                 input_lengths=seq_lens,
                 size=self.config.query_shard_size,
                 rank=self.config.query_shard_rank,
-                memory_saver_adapter=self.memory_saver_adapter,
             )
         else:
             ib.clear_query_shard()

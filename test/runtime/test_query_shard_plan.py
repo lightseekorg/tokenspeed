@@ -206,6 +206,15 @@ def test_host_layout_contains_only_counts(size, lengths):
             assert tensor.untyped_storage().data_ptr() == storage.data_ptr()
 
 
+def test_plan_counts_stay_on_host_under_a_device_context():
+    with torch.device("meta"):
+        plan = QueryShardPlan.from_forward(
+            total_tokens=4, input_lengths=[4], size=2, rank=0
+        )
+    assert plan.row_counts == (2, 2)
+    assert plan.sampled_rows_per_rank == (1, 0)
+
+
 def test_input_lengths_must_describe_the_supplied_plan():
     plan = QueryShardPlan.from_forward(
         total_tokens=9, input_lengths=[4, 5], size=2, rank=0
@@ -354,62 +363,25 @@ def test_indexed_cpu_output_uses_the_same_device_as_its_allocation():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA streams")
-def test_growing_packed_indices_preserves_outstanding_reads_on_another_stream():
+def test_fixed_shard_storage_across_warmup_and_serving_streams():
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-        TorchMemorySaverAdapter,
-    )
 
-    lengths = [64, 1]  # Rank zero owns rows and sampled rows.
-    args = {
-        "total_tokens": sum(lengths),
-        "input_lengths": lengths,
-        "size": 2,
-        "rank": 0,
-    }
-    names = (
-        "local_row_ids",
-        "gather_to_span",
-        "span_to_gather",
-        "local_index_of_row",
-        "local_sampled_index",
-        "sampled_to_request",
-    )
-    expected = QueryShardInputs.from_forward(**args, device="cpu")
-    saver = TorchMemorySaverAdapter.create(False, device="cuda")
     warmup, serving = torch.cuda.Stream(), torch.cuda.Stream()
     with torch.cuda.stream(warmup):
-        buffers = InputBuffers(2, 130, 0, device="cuda")
-        old = buffers.prepare_query_shard(**args, memory_saver_adapter=saver)
-        capacity = (
-            old.local_row_ids.untyped_storage().nbytes()
-            // old.local_row_ids.element_size()
+        buffers = InputBuffers(2, 130, 0, device="cuda", query_shard_size=2)
+        first = buffers.prepare_query_shard(
+            total_tokens=65, input_lengths=[64, 1], size=2, rank=0
         )
     with torch.cuda.stream(serving):
         serving.wait_stream(warmup)
-        observed = [torch.empty_like(getattr(old, name)) for name in names]
-        # Prime device and pinned-host allocations so first-use allocation
-        # during growth cannot synchronize away the pending read.
-        scratch = torch.empty(4 * 130 + 2, dtype=torch.int64, device="cuda")
-        growth = {"total_tokens": 130, "input_lengths": [130], "size": 2, "rank": 0}
-        QueryShardInputs.from_forward(**growth, device="cuda", out=scratch)
-        serving.synchronize()
-        del scratch
-        torch.cuda._sleep(200_000_000)
-        for dest, name in zip(observed, names):
-            dest.copy_(getattr(old, name))
-        buffers.prepare_query_shard(**growth, memory_saver_adapter=saver)
-        del old
-    with torch.cuda.stream(warmup):
-        pressure = [
-            torch.full((capacity,), -1, device="cuda", dtype=torch.int64)
-            for _ in range(16)
-        ]
+        observed = first.local_row_ids.clone()
+        second = buffers.prepare_query_shard(
+            total_tokens=130, input_lengths=[130], size=2, rank=0
+        )
     serving.synchronize()
-    warmup.synchronize()
-    for actual, name in zip(observed, names):
-        assert torch.equal(actual.cpu(), getattr(expected, name))
-    del pressure
+    assert first.local_row_ids.data_ptr() == second.local_row_ids.data_ptr()
+    assert torch.equal(observed.cpu(), first.local_row_ids_cpu)
+    assert torch.equal(second.local_row_ids.cpu(), second.local_row_ids_cpu)
 
 
 if __name__ == "__main__":

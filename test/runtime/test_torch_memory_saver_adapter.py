@@ -516,7 +516,10 @@ def _check_managed_metadata_on_cuda():
     saver = arena.memory_saver_adapter
     with saver.named_region("executor_inputs"):
         buffers = InputBuffers(
-            max_bs=1, max_num_tokens=257, state_write_padding_pool_index=0
+            max_bs=1,
+            max_num_tokens=257,
+            state_write_padding_pool_index=0,
+            query_shard_size=2,
         )
     target, draft = ModelMetadata(), ModelMetadata()
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -531,23 +534,18 @@ def _check_managed_metadata_on_cuda():
     rows.publish((5,))
     counts = rows.source_token_counts
     retained = [(table, address, expected), (counts, counts.data_ptr(), counts.cpu())]
-    previous_address = None
+    shard_address = buffers._query_shard_buffer.data_ptr()
     for count, host_tables in ((1, False), (257, True), (3, False)):
         shard = buffers.prepare_query_shard(
             total_tokens=count,
             input_lengths=[count],
             size=2,
             rank=0,
-            memory_saver_adapter=saver,
         )
-        if count == 257:
-            assert shard.local_row_ids.data_ptr() != previous_address
-        elif count == 3:
-            assert shard.local_row_ids.data_ptr() == previous_address
-        previous_address = shard.local_row_ids.data_ptr()
+        assert shard.local_row_ids.data_ptr() == shard_address
         current_shard = (
             shard.local_row_ids,
-            previous_address,
+            shard_address,
             shard.local_row_ids.cpu(),
         )
         arrays = np.ones((count, 2), dtype=np.int32)

@@ -43,9 +43,6 @@ from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-        TorchMemorySaverAdapter,
-    )
 
 
 logger = get_colorful_logger(__name__)
@@ -66,9 +63,9 @@ class InputBuffers:
         state_write_padding_pool_index: int,
         device: str = "cuda",
         reads_state_checkpoints: bool = False,
+        query_shard_size: int = 1,
     ):
         self.device = device
-        self._query_shard_buffer: torch.Tensor | None = None
         self.query_shard: QueryShardInputs | None = None
         # Whether the scheduler may give extend rows in-forward State
         # checkpoints (--enable-state-checkpoint-in-forward), so the batch
@@ -94,6 +91,12 @@ class InputBuffers:
         self.mm_pad_substitute_ids: dict[Modality, int] = {}
 
         with torch.device(device):
+            # Three span maps, local row IDs, local sampled IDs and request order.
+            self._query_shard_buffer = (
+                torch.empty(4 * max_num_tokens + 2 * max_bs, dtype=torch.int64)
+                if query_shard_size > 1
+                else None
+            )
             # Initialise buffers to the *padding* values the captured graph
             # expects for padded rows (input_ids=1, positions=0, req_pool=0,
             # seq_lens=1, execution slot=max_bs + 1). Each iteration
@@ -161,28 +164,20 @@ class InputBuffers:
         input_lengths: Sequence[int],
         size: int,
         rank: int,
-        memory_saver_adapter: TorchMemorySaverAdapter,
     ) -> QueryShardInputs:
         """Publish views for this round. Target and draft finish reading before reuse."""
         dimensions = _forward_dimensions(total_tokens, input_lengths, size, rank)
         total_tokens, lengths, _, _ = dimensions
-        # Three span-sized maps, local row IDs, local sampled IDs and request order.
-        capacity = 4 * total_tokens + 2 * len(lengths)
-        old = self._query_shard_buffer
-        buffer = old
-        if buffer is None or buffer.numel() < capacity:
-            with memory_saver_adapter.named_region("executor_inputs"):
-                buffer = torch.empty(capacity, dtype=torch.int64, device=self.device)
-        inputs = QueryShardInputs._from_forward_dimensions(
-            *dimensions, device=self.device, out=buffer
-        )
-        if old is not None and old is not buffer and old.device.type in ("cuda", "npu"):
-            # Warmup can allocate on a different stream. Readers have joined
-            # this stream, but the allocator also needs their completion.
-            old.record_stream(
-                torch.get_device_module(old.device).current_stream(old.device)
+        if self._query_shard_buffer is None:
+            raise RuntimeError("query shard storage requires QCP-enabled input buffers")
+        if total_tokens > self.max_num_tokens or len(lengths) > self.max_bs:
+            raise ValueError(
+                f"query shard exceeds input buffer capacity: {total_tokens} tokens "
+                f"and {len(lengths)} requests (limits {self.max_num_tokens}, {self.max_bs})"
             )
-        self._query_shard_buffer = buffer
+        inputs = QueryShardInputs._from_forward_dimensions(
+            *dimensions, device=self.device, out=self._query_shard_buffer
+        )
         self.query_shard = inputs
         return inputs
 

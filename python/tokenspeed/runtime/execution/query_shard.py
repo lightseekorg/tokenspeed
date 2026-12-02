@@ -100,7 +100,8 @@ def _segment_lengths(lengths: torch.Tensor, segments: int) -> torch.Tensor:
     """Remainder-first segment lengths for a batch: ``[bs, segments]`` on CPU."""
     base, remainder = lengths // segments, lengths % segments
     return base.unsqueeze(1) + (
-        torch.arange(segments).unsqueeze(0) < remainder.unsqueeze(1)
+        torch.arange(segments, device=lengths.device).unsqueeze(0)
+        < remainder.unsqueeze(1)
     ).to(torch.int64)
 
 
@@ -200,7 +201,7 @@ class QueryShardPlan:
         size: int,
         rank: int,
     ) -> QueryShardPlan:
-        """Compute host counts from positive request lengths, without tensors.
+        """Compute host counts from request lengths without building per-token indices.
 
         Args:
             total_tokens: Rows in the packed extend span.
@@ -214,19 +215,10 @@ class QueryShardPlan:
         _, lengths, size, rank = _forward_dimensions(
             total_tokens, input_lengths, size, rank
         )
-        counts = [0] * size
-        sampled = [0] * size
-        local_counts = []
-        for length in lengths:
-            segments = zigzag_segment_lengths(length, size)
-            for owner in range(size):
-                count = segments[owner] + segments[2 * size - 1 - owner]
-                counts[owner] += count
-                if owner == rank:
-                    local_counts.append(count)
-            last_segment = min(length, 2 * size) - 1
-            sampled[min(last_segment, 2 * size - 1 - last_segment)] += 1
-        return cls(size, rank, tuple(counts), tuple(local_counts), tuple(sampled))
+        _, _, plan = _zigzag_layout(
+            torch.tensor(lengths, dtype=torch.int64, device="cpu"), size, rank
+        )
+        return plan
 
     @property
     def total_rows(self) -> int:
@@ -279,6 +271,27 @@ class QueryShardPlan:
             f"the {self.total_rows} shard rows nor the {self.sampled_rows_total} "
             "sampled rows"
         )
+
+
+def _zigzag_layout(
+    lengths: torch.Tensor, size: int, rank: int
+) -> tuple[torch.Tensor, torch.Tensor, QueryShardPlan]:
+    """Segment lengths, rank-ordered segment pairs and their per-request counts."""
+    segments = 2 * size
+    seg_lens = _segment_lengths(lengths, segments)
+    ranks = torch.arange(size, device=lengths.device)
+    own = torch.stack((ranks, segments - 1 - ranks), dim=1)
+    counts = seg_lens[:, own].sum(dim=2)
+    last = lengths.clamp(max=segments) - 1
+    sampled = torch.bincount(torch.minimum(last, segments - 1 - last), minlength=size)
+    plan = QueryShardPlan(
+        size,
+        rank,
+        tuple(counts.sum(dim=0).tolist()),
+        tuple(counts[:, rank].tolist()),
+        tuple(sampled.tolist()),
+    )
+    return seg_lens, own, plan
 
 
 @dataclass(frozen=True, eq=False)
@@ -409,16 +422,10 @@ class QueryShardInputs:
         lengths = torch.tensor(input_lengths, dtype=torch.int64)
         bs = lengths.shape[0]
         segments = 2 * size
-        seg_lens = _segment_lengths(lengths, segments)  # [bs, 2N]
+        seg_lens, own, plan = _zigzag_layout(lengths, size, rank)
         seg_starts = (_exclusive_cumsum(lengths).unsqueeze(1)) + (
             torch.cumsum(seg_lens, dim=1) - seg_lens
         )
-        # Rank r's segments, in gather order: per request, segment r then
-        # segment 2N - 1 - r.
-        ranks = torch.arange(size)
-        own = torch.stack((ranks, segments - 1 - ranks), dim=1)  # [N, 2]
-        per_rank_lens = seg_lens[:, own]  # [bs, N, 2]
-        row_counts = per_rank_lens.sum(dim=(0, 2))
         order = (
             torch.arange(bs).view(1, bs, 1) * segments + own.view(size, 1, 2)
         ).reshape(-1)
@@ -433,7 +440,8 @@ class QueryShardInputs:
             out=out,
             size=size,
             rank=rank,
-            row_counts=row_counts,
+            row_counts=torch.tensor(plan.row_counts, dtype=torch.int64),
+            plan=plan,
             rank_major_rows=rank_major_rows,
             lengths=lengths,
             sampled_rows=torch.cumsum(lengths, dim=0) - 1,
@@ -448,6 +456,7 @@ class QueryShardInputs:
         size: int,
         rank: int,
         row_counts: torch.Tensor,
+        plan: QueryShardPlan | None,
         rank_major_rows: torch.Tensor,
         lengths: torch.Tensor,
         sampled_rows: torch.Tensor,
@@ -466,15 +475,19 @@ class QueryShardInputs:
             row_counts=row_counts,
             rank=rank,
         )
-        local_ends = torch.searchsorted(local_row_ids, torch.cumsum(lengths, dim=0))
-        local_counts = torch.diff(local_ends, prepend=torch.zeros(1, dtype=torch.int64))
-        plan = QueryShardPlan(
-            size=size,
-            rank=rank,
-            row_counts=tuple(row_counts.tolist()),
-            local_rows_per_request=tuple(local_counts.tolist()),
-            sampled_rows_per_rank=sampled.rows_per_rank,
-        )
+        if plan is None:
+            # Retained rows inherit ownership from the original forward.
+            local_ends = torch.searchsorted(local_row_ids, torch.cumsum(lengths, dim=0))
+            local_counts = torch.diff(
+                local_ends, prepend=torch.zeros(1, dtype=torch.int64)
+            )
+            plan = QueryShardPlan(
+                size=size,
+                rank=rank,
+                row_counts=tuple(row_counts.tolist()),
+                local_rows_per_request=tuple(local_counts.tolist()),
+                sampled_rows_per_rank=sampled.rows_per_rank,
+            )
         host = (
             local_row_ids,
             gather_to_span,
@@ -553,6 +566,7 @@ class QueryShardInputs:
             size=self.size,
             rank=self.rank,
             row_counts=torch.tensor(split.rows_per_rank, dtype=torch.int64),
+            plan=None,
             rank_major_rows=_inverse(split.to_rows_order),
             lengths=lengths,
             sampled_rows=sampled_rows,
