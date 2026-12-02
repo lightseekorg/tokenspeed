@@ -1981,6 +1981,26 @@ impl PrefillPeer {
 
         let mut payload = config.bootstrap_payload.clone();
         payload["rank_port"] = port.into();
+        if payload["epd_admission"] == true {
+            let state = shared.clone();
+            let endpoint =
+                crate::readiness::serve(&config.peer.local_ip, stop.clone(), move |rooms| {
+                    let state = state.state();
+                    rooms
+                        .iter()
+                        .map(|room| {
+                            if state.cancelled.contains_key(room)
+                                || state.rooms.get(*room) == Some(TransferPoll::Failed)
+                            {
+                                -1
+                            } else {
+                                i8::from(state.tracked.contains(room))
+                            }
+                        })
+                        .collect()
+                })?;
+            payload["epd_readiness"] = serde_json::json!(endpoint);
+        }
         match http::put_json(&config.bootstrap_url, &payload, Duration::from_secs(5)) {
             Ok(()) => tracing::debug!("registered with the bootstrap server"),
             Err(error) => tracing::error!(

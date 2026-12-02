@@ -751,8 +751,10 @@ def test_prefix_hit_replays_window_and_exposes_extend_replay_lens() -> None:
     assert list(op.input_lengths) == [24]
     assert list(op.input_ids) == tokens[16:] + list(range(901, 909))
     swa_row = list(dict(op.block_tables)["swa"][0])
-    assert swa_row[:4] == [0, 0, 0, 0], "no swa page below the replay window"
-    assert all(page > 0 for page in swa_row[4:11]), "private swa pages from s=16"
+    # Prompt 40 tokens with window=16, grain=4 retains [25, 40) plus the decode
+    # slot -> private pages start at slot 6 (25 // 4); slots below stay holes.
+    assert swa_row[:6] == [0] * 6, "no swa page below the trailing retention window"
+    assert all(page > 0 for page in swa_row[6:11]), "private swa pages from slot 6"
     assert "extend_replay_lens=[16]" in repr(op)
 
 
