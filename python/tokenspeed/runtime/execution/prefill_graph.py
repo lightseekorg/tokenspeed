@@ -52,9 +52,11 @@ graphs per token bucket (``encoder_forward``) and decoder graphs per
 decoder-row bucket (``decoder_forward`` from a fixed-row static state). The
 decoder graphs depend only on their row count, so they are shared by every
 token bucket; a forward whose narrowed rows exceed the largest decoder bucket
-runs its decoder stage eager after the encoder replay. Under attention DP,
-each stage uses the smallest graph covering its largest live rank. Models
-must support fixed-capacity expert communication and empty peers.
+runs its decoder stage eager after the encoder replay. Under attention DP the
+control plane carries every rank's narrowed decoder row count in the existing
+DP gather, so every rank agrees on the encoder bucket, decoder bucket (or
+eager/skip decoder), and idle-rank replay without an extra collective, for both
+fixed-capacity MegaMoE (with live-row filtering) and ordinary EP.
 """
 
 from __future__ import annotations
@@ -575,12 +577,6 @@ class PrefillGraph:
                 self._dp_stage_live_counts = (
                     self.inner_model.dp_prefill_graph_live_counts()
                 )
-            if self._dp_stage_live_counts is None:
-                self.disable = True
-                logger.info(
-                    "DP staged prefill graphs require fixed-capacity EP and "
-                    "a stage live-row filter; using eager execution"
-                )
 
         self.decoder_buckets: list[int] = []
         if self._narrowing is not None and not self.disable:
@@ -663,20 +659,6 @@ class PrefillGraph:
         """
         if self.disable:
             return
-        if (
-            self._narrowing is not None
-            and self.dp_size > 1
-            and self._dp_stage_group is None
-        ):
-            # The forward thread must not interleave its reductions with the
-            # control plane. All peers build the same validated capture plan.
-            world = tuple(range(self.config.world_size))
-            pg_manager.init_process_group(
-                world, backend="gloo", name="ced_stage_graphs"
-            )
-            self._dp_stage_group = pg_manager.get_process_group(
-                "gloo", world, name="ced_stage_graphs"
-            )
         weight = self.inner_model.embed_tokens.weight
         max_capture_tokens = max(self.capture_buckets)
         if self._narrowing is not None:
@@ -987,7 +969,10 @@ class PrefillGraph:
         """
         stream = decode_wrapper.stream if decode_wrapper is not None else None
         cap = BreakableCapture(
-            pool=self._pool, stream=stream, handoff_storage=self._handoff_storage
+            pool=self._pool,
+            stream=stream,
+            handoff_storage=self._handoff_storage,
+            run_segments_while_capturing=True,
         )
         cap.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(cap.stream):
@@ -1064,8 +1049,12 @@ class PrefillGraph:
                     )
                 )
             self._reserve_outputs(spec)
+            # Rearm on the capture stream before synchronizing: under DP > 1,
+            # the narrowing stage runs eager EP/TP NCCL collectives whose
+            # background ProcessGroupNCCL event-query callbacks invalidate a
+            # global CUDA stream capture if left in flight across capture_begin.
+            rearm()
         torch.cuda.synchronize()
-        rearm()
         with observer, cap:
             output = self._land_output(
                 CapturedForward(*self._narrowing.decoder_forward(statics, self._ctx))
@@ -1379,6 +1368,8 @@ class PrefillGraph:
             ctx.global_num_tokens = [num_tokens] * self.config.world_size
             ctx.global_bs = [bs] * self.config.world_size
             ctx.global_num_decodes = [0] * self.config.world_size
+            ctx.all_extend = True
+            ctx.all_extend_or_idle = True
         # Every backend gets the same kwargs; V4 reads num_tokens/positions
         # for its packed rows, the others absorb them via **kwargs.
         extra_metadata_kwargs: dict = {
@@ -1458,6 +1449,13 @@ class PrefillGraph:
                     forward_mode=ForwardMode.EXTEND,
                     **extend_kwargs,
                 )
+        if self.dp_size > 1:
+            decoder_rows = (
+                self._narrowing.decoder_rows(ctx)
+                if self._narrowing is not None
+                else num_tokens
+            )
+            ctx.global_decoder_rows = [decoder_rows] * self.config.world_size
         return ctx
 
     # ------------------------------------------------------------------
@@ -1574,15 +1572,20 @@ class PrefillGraph:
         )
         if whole_load_waited:
             tracker.wait_for_all_layers()
+        is_idle = ctx.forward_mode is not None and ctx.forward_mode.is_idle()
         if self._narrowing is not None:
             hidden_states, aux_hidden_states = self._replay_narrowed(
                 bucket,
                 ctx,
                 num_tokens,
                 decoder_bucket=decoder_bucket,
+                live_global_num_tokens=live_global_num_tokens,
                 noted_waits_done=whole_load_waited,
                 eager_inputs=eager_inputs,
+                is_idle=is_idle,
             )
+            if is_idle:
+                return None
         else:
             cap, output = self._captures[bucket, None]
             route = "ordinary"
@@ -1643,36 +1646,47 @@ class PrefillGraph:
         ctx: ForwardContext,
         num_tokens: int,
         *,
-        noted_waits_done: bool,
         decoder_bucket: int | None,
+        live_global_num_tokens: list[int] | None = None,
+        noted_waits_done: bool,
         eager_inputs: tuple[torch.Tensor, torch.Tensor, dict] | None = None,
+        is_idle: bool = False,
     ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
-        """Encoder replay, eager narrowing, decoder replay (or eager decoder).
+        """Encoder replay, eager narrowing, decoder replay (or eager/skip decoder).
 
         Each graphed stage pins its own bucket on the ambient context. The two
-        stages can independently fall back to eager execution. The narrowing
-        stage consumes the encoder output and the live attention metadata. The
-        decoder graph replays with the narrowed row count as its valid rows,
-        so its breaks scrub the static state's padded tail; a row count above
-        the largest decoder bucket runs the decoder stage eager.
-
-        The expert load counters are not told about this path's filler rows:
-        the encoder bucket and the narrowed decoder bucket pad differently,
-        and no model that opts into expert placement narrows.
+        stages can independently fall back to eager execution. Encoder replay
+        and eager narrowing run under ``_padded_to(ctx, bucket)`` (leaving
+        ``ctx.global_decoder_rows`` unpinned for narrowing) or on the live
+        context when the encoder runs eagerly. The decoder stage then replays
+        ``decoder_bucket`` under ``_padded_decoder_to(ctx, decoder_bucket)``
+        (pinning ``global_decoder_rows`` alongside ``global_num_tokens`` and
+        applying MegaMoE's ``_stage_rows`` filter when present, with
+        ``valid_rows=rows`` so breaks scrub the padded tail) or runs
+        ``decoder_forward`` eagerly on the unpinned live context.
         """
         model = self._narrowing
         encoder = self._encoders[bucket] if bucket is not None else None
         if (
-            encoder is not None
+            not is_idle
+            and encoder is not None
             and self.dp_size == 1
             and self.attn_backend.step_counter is None
         ):
             self.attn_backend.prepare_prefill_metadata(
                 bucket, ctx.bs, ctx.forward_mode, capture=False
             )
-        rows = model.decoder_rows(ctx)
+        rows = 0 if is_idle else model.decoder_rows(ctx)
         if decoder_bucket is not None and rows > decoder_bucket:
             raise ValueError("Local decoder rows exceed the selected bucket")
+        if self.dp_size > 1 and ctx.global_decoder_rows is not None:
+            published = ctx.global_decoder_rows[self.config.global_rank]
+            if published != rows:
+                raise RuntimeError(
+                    f"prefill decoder rows disagree with DP metadata: rank "
+                    f"{self.config.global_rank} computed {rows} rows, "
+                    f"control plane gathered {published}"
+                )
         route = "decoder graph" if decoder_bucket is not None else "decoder eager"
         if encoder is None:
             route += " with eager encoder"
@@ -1682,38 +1696,69 @@ class PrefillGraph:
                 f"prefill breakable graph {route!s} ENGAGED: bucket={bucket!s} "
                 f"rows={rows:d} decoder_bucket={decoder_bucket!s}"
             )
+        if live_global_num_tokens is None:
+            live_global_num_tokens = (
+                list(ctx.global_num_tokens)
+                if ctx.global_num_tokens is not None
+                else [num_tokens] * self.config.world_size
+            )
+        live_global_decoder_rows = (
+            list(ctx.global_decoder_rows)
+            if ctx.global_decoder_rows is not None
+            else [rows] * self.config.world_size
+        )
         ambient = (
             self._padded_to(ctx, bucket) if bucket is not None else active_forward(ctx)
         )
-        with self.attn_backend.prefill_graph_scope(), ambient:
-            if encoder is not None:
-                with self._stage_rows(num_tokens, bucket):
-                    encoder.capture.replay(
-                        valid_rows=num_tokens, noted_waits_done=noted_waits_done
+        with self.attn_backend.prefill_graph_scope():
+            with ambient:
+                if encoder is not None:
+                    with self._stage_rows(num_tokens, bucket):
+                        if self._expert_load_rows is not None:
+                            self._expert_load_rows.mark_padded(
+                                padded_global_num_tokens=[bucket]
+                                * self.config.world_size,
+                                live_global_num_tokens=live_global_num_tokens,
+                            )
+                        encoder.capture.replay(
+                            valid_rows=num_tokens, noted_waits_done=noted_waits_done
+                        )
+                        if self._expert_load_rows is not None:
+                            self._expert_load_rows.clear()
+                    encoded = encoder.state
+                else:
+                    assert eager_inputs is not None
+                    ids, positions, kwargs = eager_inputs
+                    encoded = model.encoder_forward(ids, positions, ctx, **kwargs)
+                narrowed = model.narrowing_forward(encoded, ctx)
+                if narrowed.rows != rows:
+                    raise RuntimeError(
+                        f"prefill narrowing yielded {narrowed.rows} rows; the model "
+                        f"reported {rows} for this forward"
                     )
-                encoded = encoder.state
-            else:
-                assert eager_inputs is not None
-                ids, positions, kwargs = eager_inputs
-                encoded = model.encoder_forward(ids, positions, ctx, **kwargs)
-            narrowed = model.narrowing_forward(encoded, ctx)
-            if narrowed.rows != rows:
-                raise RuntimeError(
-                    f"prefill narrowing yielded {narrowed.rows} rows; the model "
-                    f"reported {rows} for this forward"
-                )
             if decoder_bucket is None:
-                hidden, captured = model.decoder_forward(narrowed, ctx)
+                with active_forward(ctx):
+                    hidden, captured = model.decoder_forward(narrowed, ctx)
             else:
                 decoder = self._decoders[decoder_bucket]
                 narrowed.land_into(decoder.statics)
-                with self._padded_to(ctx, decoder_bucket), self._stage_rows(
+                with self._padded_decoder_to(ctx, decoder_bucket), self._stage_rows(
                     rows, decoder_bucket
                 ):
+                    if self._expert_load_rows is not None:
+                        self._expert_load_rows.mark_padded(
+                            padded_global_num_tokens=[decoder_bucket]
+                            * self.config.world_size,
+                            live_global_num_tokens=live_global_decoder_rows,
+                        )
                     decoder.capture.replay(
                         valid_rows=rows, noted_waits_done=noted_waits_done
                     )
+                    if self._expert_load_rows is not None:
+                        self._expert_load_rows.clear()
                 hidden, captured = decoder.output.sliced(rows)
+        if is_idle:
+            return hidden, None
         return model.finish_forward(hidden, list(captured), ctx)
 
     def _merged_capture_bs(self, bucket: int, ctx: ForwardContext) -> int | None:
@@ -1791,6 +1836,10 @@ class PrefillGraph:
     def _stage_buckets(
         self, encoder_rows: int, decoder_rows: int | None
     ) -> tuple[int | None, int | None] | None:
+        if self._captures:
+            raise RuntimeError(
+                "narrowing prefill graphs never capture inline (tokens, bs) variants"
+            )
         encoder = _covering_bucket(self._encoders, encoder_rows)
         decoder = (
             None
@@ -1802,14 +1851,8 @@ class PrefillGraph:
     def _select_dp_stage_buckets(
         self, ctx: ForwardContext, supports_inputs: bool
     ) -> tuple[int | None, int | None] | None:
-        if (
-            self._dp_stage_group is None
-            or ctx.global_num_tokens is None
-            or ctx.all_decode_or_idle
-        ):
+        if ctx.global_num_tokens is None or ctx.all_decode_or_idle:
             return None
-        # A local veto must reach every peer. Idle peers have no fresh
-        # attention view yet and contribute zero to the same host MAX.
         eligible = (
             supports_inputs
             and ctx.forward_mode is not None
@@ -1820,13 +1863,37 @@ class PrefillGraph:
             and (ctx.bs == 0 or ctx.capture_hidden_mode == self._captured_hidden_mode)
         )
         rows = self._narrowing.decoder_rows(ctx) if eligible and ctx.bs else 0
-        vote = torch.tensor([not eligible, rows], dtype=torch.int64, device="cpu")
-        torch.distributed.all_reduce(
-            vote, op=torch.distributed.ReduceOp.MAX, group=self._dp_stage_group
-        )
-        veto, max_rows = vote.tolist()
-        if veto:
-            return None
+        if ctx.global_decoder_rows is not None:
+            # Control plane gathered per-rank narrowed decoder rows in the
+            # round's DP all_gather; decide purely from replicated metadata
+            # with zero forward-thread Gloo collective.
+            if not eligible:
+                return None
+            if len(ctx.global_decoder_rows) <= self.config.global_rank:
+                raise RuntimeError(
+                    f"DP global_decoder_rows length {len(ctx.global_decoder_rows)} "
+                    f"does not cover rank {self.config.global_rank}"
+                )
+            published = ctx.global_decoder_rows[self.config.global_rank]
+            if published != rows:
+                raise RuntimeError(
+                    f"prefill decoder rows disagree with DP metadata: rank "
+                    f"{self.config.global_rank} computed {rows} rows, "
+                    f"control plane gathered {published}"
+                )
+            max_rows = max(ctx.global_decoder_rows)
+        else:
+            if self._dp_stage_group is None:
+                return None
+            # Standalone fixture path without control-plane global_decoder_rows:
+            # combine per-rank decoder rows and veto flags over the stage Gloo group.
+            vote = torch.tensor([not eligible, rows], dtype=torch.int64, device="cpu")
+            torch.distributed.all_reduce(
+                vote, op=torch.distributed.ReduceOp.MAX, group=self._dp_stage_group
+            )
+            veto, max_rows = vote.tolist()
+            if veto:
+                return None
         # As without DP, a decoder that is empty on every rank stays eager.
         buckets = self._stage_buckets(max(ctx.global_num_tokens), max_rows or None)
         if buckets is not None and ctx.bs == 0:
@@ -1840,11 +1907,10 @@ class PrefillGraph:
         across ALL ranks, sized from a replicated per-rank token list. The captured
         graph bakes a uniform ``[bucket]*world_size`` layout, so every rank must
         replay the SAME bucket or the collective desyncs (NCCL deadlock). Decide
-        purely from replicated global state -- the all-extend flag and the global
+        purely from replicated global state -- the all-extend (or, for narrowing
+        models, all-extend-or-idle with gathered decoder rows) flag and the global
         max token count -- so all ranks reach the identical decision/bucket with no
-        extra sync (mirrors the decode graph). Idle ranks run a DECODE forward, so
-        ``all_extend`` is False whenever any rank is idle and the graph stays off
-        (e.g. warmup), correctly falling back to eager.
+        extra sync (mirrors the decode graph).
         """
         if self.dp_size <= 1 or ctx.global_num_tokens is None:
             return self._padded_bucket(ctx.input_num_tokens)
@@ -1891,6 +1957,36 @@ class PrefillGraph:
                 yield
         finally:
             ctx.input_num_tokens, ctx.global_num_tokens, ctx.global_bs = saved
+
+    @contextmanager
+    def _padded_decoder_to(self, ctx: ForwardContext, decoder_bucket: int):
+        """Pin ``ctx`` to ``decoder_bucket`` for a captured decoder-stage replay.
+
+        Pins ``global_decoder_rows`` alongside ``global_num_tokens`` so both
+        ordinary and fused EP decoder collectives see the captured uniform
+        ``[decoder_bucket] * world_size`` layout.
+        """
+        saved = (
+            ctx.input_num_tokens,
+            ctx.global_num_tokens,
+            ctx.global_decoder_rows,
+            ctx.global_bs,
+        )
+        ctx.input_num_tokens = decoder_bucket
+        if self.dp_size > 1 and ctx.global_num_tokens is not None:
+            ctx.global_num_tokens = [decoder_bucket] * self.config.world_size
+            ctx.global_decoder_rows = [decoder_bucket] * self.config.world_size
+            ctx.global_bs = [1] * self.config.world_size
+        try:
+            with active_forward(ctx):
+                yield
+        finally:
+            (
+                ctx.input_num_tokens,
+                ctx.global_num_tokens,
+                ctx.global_decoder_rows,
+                ctx.global_bs,
+            ) = saved
 
     def _log_engaged_once(
         self, bucket: int, ctx: ForwardContext, is_multimodal: bool

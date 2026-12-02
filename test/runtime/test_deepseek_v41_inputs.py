@@ -1159,6 +1159,8 @@ def test_execute_idle_forward_passes_empty_engram_views(buffers, staged, monkeyp
     executor.token_to_kv_pool = SimpleNamespace()
     executor.model_runner = SimpleNamespace(forward=forward)
     executor.forward_step = SimpleNamespace(can_run=lambda bs, ctx: False)
+    executor.prefill_graph = SimpleNamespace(select_buckets=lambda ctx: None)
+    executor.dspark_context_producer = None
     executor.drafter = None
     if staged:
         monkeypatch.setenv("TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE", "1")
@@ -1187,6 +1189,8 @@ def test_execute_idle_forward_passes_empty_engram_views(buffers, staged, monkeyp
             all_decode_or_idle=not staged,
             all_extend=False,
             need_idle_forward=True,
+            all_extend_or_idle=staged,
+            global_decoder_rows=[0, 4],
         )
     )
     assert len(seen) == 1
