@@ -1056,6 +1056,9 @@ same uniform padded decode counts as their target batches.
 
 V4.1 completes deferred HC posts and reductions before stage handoffs or
 Engram updates. The fixed graph input state contains only completed residuals.
+On SM100/SM103, target and DSpark decode use packed CuTe mHC for up to 16
+local attention rows or 336 local FFN rows after padding and row selection.
+Its reduction order can change greedy tokens, so bitwise numerics use the canonical path.
 Eligible shifted MegaMHC joins run inside the prefill graph segments. Warmup
 on the capture stream initializes its split barriers, and DeepGEMM advances
 their epoch on every replay. Allocation observers wrap capture alone, leaving eager

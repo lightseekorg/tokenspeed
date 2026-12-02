@@ -1171,12 +1171,12 @@ def test_scale_expansion_then_tp_and_merged_sharding():
     assert quant.weight_block_size == [1, 32]
 
 
-def _complete_layer(layer, *args):
+def _complete_layer(layer, *args, pending_post=None):
     """Materialize a standalone layer so tests compare its full HC output."""
     residual, pre, pending, tap = DeepseekV41DecoderLayer.forward(
         layer,
         *args,
-        pending_post=None,
+        pending_post=pending_post,
         allow_ffn_reduce_fusion=False,
         capture_input=False,
     )
@@ -1580,6 +1580,8 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
 
     layer = Layer(
         layer_id=0,
+        hc_attn_packed_weight=None,
+        hc_ffn_packed_weight=None,
         ced_decoder_start=0 if kept is not None else 20,
         norm_eps=1e-20,
         hc_eps=1e-6,
@@ -1691,6 +1693,145 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
                 eager = _complete_layer(*args)
                 for got, ref in zip(captured[:2], eager[:2], strict=True):
                     torch.testing.assert_close(got, ref, atol=0.03, rtol=0.02)
+
+
+def _require_packed_mhc():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires the Blackwell packed mHC kernel")
+    pytest.importorskip("tvm_ffi")
+    hardware_info = pytest.importorskip("cutlass.utils.hardware_info").HardwareInfo
+    torch.empty(1, device="cuda")  # Establish the CUDA context for the driver probe.
+    hardware = hardware_info(torch.cuda.current_device())
+    if hardware.get_max_active_clusters(16) == 0:
+        pytest.skip("requires 16-CTA cluster support")
+
+
+def _packed_mhc_layer_case(rows, kept, mode, has_stream):
+    torch.manual_seed(41)
+    config = _config()
+    config.hidden_size = 5120
+    config.hc_sinkhorn_iters = 20
+    # CED narrows the rows between attention and the FFN at its first decoder layer.
+    ced_start = 3 if kept is not None else 20
+    with (
+        pytest.MonkeyPatch.context() as patch,
+        torch.device("cuda"),
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        patch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+        layer = DeepseekV41DecoderLayer(
+            config,
+            _mapping(0, 1, 1),
+            3,
+            ced_start,
+            None,
+            "layers.3",
+            None,
+            torch.cuda.Stream() if has_stream else None,
+            None,
+        )
+        _initialize(layer)
+        residual = torch.randn(rows, 4, config.hidden_size)
+        pre, post = torch.rand(2, rows, 4, dtype=torch.float32)
+        pending = v41.V41HCPost(
+            residual[:, 0].contiguous(),
+            post,
+            torch.rand(rows, 4, 4, dtype=torch.float32),
+            None,
+        )
+        positions = torch.arange(rows)
+        requests = torch.zeros_like(positions)
+    view = None
+    if kept is not None:
+        tail = slice(rows - kept, rows)
+        metadata = SimpleNamespace(
+            positions=positions[tail], request_indices=requests[tail]
+        )
+        view = V41DecoderView(metadata, None, (), positions[tail], None)
+
+    def forward():
+        ctx = _ctx(_Backend(positions, requests, view), rows, mode)
+        return _complete_layer(
+            layer, residual, pre, positions, None, ctx, pending_post=pending
+        )[0]
+
+    return layer, forward
+
+
+def _capture_mhc_step(forward, saver):
+    with saver.region(tag="weights", enable_cpu_backup=True):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            forward()
+        stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
+        output = forward()
+    graph.replay()
+    return graph, output
+
+
+@pytest.mark.parametrize(
+    "rows,kept,mode,has_stream,expected",
+    [
+        (16, None, ForwardMode.DECODE, True, ["attn", "ffn"]),
+        (16, None, ForwardMode.DECODE, False, ["attn", "ffn"]),
+        (17, None, ForwardMode.DECODE, True, ["ffn"]),
+        (336, None, ForwardMode.DECODE, True, ["ffn"]),
+        (337, None, ForwardMode.DECODE, True, []),
+        (337, 336, ForwardMode.DECODE, True, ["ffn"]),
+        (16, None, ForwardMode.EXTEND, True, []),
+        (16, None, ForwardMode.MIXED, True, []),
+    ],
+)
+@torch.inference_mode()
+def test_packed_mhc_uses_consumer_decode_rows(rows, kept, mode, has_stream, expected):
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    _require_packed_mhc()
+    saver = TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    layer, forward = _packed_mhc_layer_case(rows, kept, mode, has_stream)
+    layer.prepare_decode_mhc_weights()
+    graph, output = _capture_mhc_step(forward, saver)
+    reference = output.clone()
+    used = []
+    for name, weight in (
+        ("attn", layer.hc_attn_packed_weight),
+        ("ffn", layer.hc_ffn_packed_weight),
+    ):
+        if weight is not None:
+            saved = weight.clone()
+            weight.zero_()
+            graph.replay()
+            if not torch.equal(output, reference):
+                used.append(name)
+            weight.copy_(saved)
+    assert used == expected
+
+
+@pytest.mark.parametrize(
+    "role,numerics,dtype",
+    [
+        ("null", "auto", torch.float32),
+        ("prefill", "auto", torch.bfloat16),
+        ("decode", "rl-bitwise", torch.bfloat16),
+    ],
+)
+def test_unused_decode_mhc_weights_skip_packing(monkeypatch, role, numerics, dtype):
+    _require_packed_mhc()
+    layer, _ = _packed_mhc_layer_case(1, None, ForwardMode.DECODE, False)
+    layer.attn_norm.to(dtype)
+    layer.ffn_norm.to(dtype)
+    monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", role)
+    monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
+    layer.prepare_decode_mhc_weights()
+    assert layer.hc_attn_packed_weight is layer.hc_ffn_packed_weight is None
 
 
 def test_single_pass_two_layer_chain_and_comb_orientation(monkeypatch):

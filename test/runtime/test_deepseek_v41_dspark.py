@@ -35,6 +35,7 @@ from test.runtime.test_deepseek_v41_model import (
     _ctx,
     _loader_model,
     _quant,
+    _require_packed_mhc,
 )
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -63,6 +64,7 @@ from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
 )
 from tokenspeed.runtime.layers.linear import LinearBase
 from tokenspeed.runtime.layers.moe.expert import MoELayer
+from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.models import deepseek_v41 as v41
 from tokenspeed.runtime.models.deepseek_v41 import (
     DeepseekV41ForCausalLM,
@@ -590,11 +592,13 @@ def test_window_attention_kernel_matches_reference():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
-    "sampled",
+    "sampled,hidden_size",
     [
-        pytest.param(False, id="greedy"),
+        pytest.param(False, 256, id="greedy"),
+        pytest.param(False, 5120, id="packed-mhc"),
         pytest.param(
             True,
+            256,
             id="sampled",
             marks=pytest.mark.skipif(
                 not (torch.cuda.is_available() and current_platform().is_hopper_plus),
@@ -603,20 +607,31 @@ def test_window_attention_kernel_matches_reference():
         ),
     ],
 )
-def test_draft_forward_graph_and_context_seeding(monkeypatch, sampled):
+def test_draft_forward_graph_and_context_seeding(monkeypatch, sampled, hidden_size):
+    if hidden_size == 5120:
+        _require_packed_mhc()
+        monkeypatch.setitem(global_server_args_dict, "layer_boundary_norm", "unfused")
     config = _draft_config()
-    config.hidden_size = 256
+    config.hidden_size = hidden_size
     config.moe_intermediate_size = 256
     config.head_dim = 512
     config.qk_rope_head_dim = 64
     config.q_lora_rank = 128
     config.num_attention_heads = config.o_groups = 2
     monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
-    with torch.device("cuda:0"):
+    dtype = torch.bfloat16 if hidden_size == 5120 else torch.get_default_dtype()
+    with set_default_torch_dtype(dtype), torch.device("cuda:0"):
         adapter = DeepseekV41ForCausalLMDSpark(
             SimpleNamespace(text_config=config), _mapping(0, 1, 1), _quant()
         )
     adapter.load_weights(_draft_checkpoint(adapter.model).items())
+    if hidden_size == 5120:
+        assert [
+            layer.hc_attn_packed_weight is not None for layer in adapter.model.layers
+        ] == [False, True, True]
+        assert all(
+            layer.hc_ffn_packed_weight is not None for layer in adapter.model.layers
+        )
     # The target lends its BF16 embedding and head; the draft's own are placeholders.
     adapter.set_embed_and_head(
         *(

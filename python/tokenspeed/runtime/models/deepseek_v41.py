@@ -111,6 +111,8 @@ from tokenspeed_kernel.ops.quantization import (
 )
 from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre_quantize_fp8,
+    prepare_mhc_decode_weight,
+    try_mhc_decode_boundary,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
@@ -119,6 +121,7 @@ from tokenspeed_kernel.selection import NoKernelFoundError
 from torch import nn
 
 from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41Config
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.distributed.comm_backend import Group
 from tokenspeed.runtime.distributed.comm_manager import CommManager, gather_sampled_rows
@@ -2033,12 +2036,17 @@ class V41HCPost:
         return v41_hc_post(self.x, residual, self.post, self.comb)
 
 
+_MHC_ATTN_MAX_ROWS = 16
+_MHC_FFN_MAX_ROWS = 336
+
+
 def _v41_hc_post_pre(
     residual,
     pre_mix,
     pending: V41HCPost | None,
     *,
     hc_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    packed_weight: torch.Tensor | None,
     norm: RMSNorm,
     hc_norm_eps: float,
     hc_eps: float,
@@ -2068,6 +2076,26 @@ def _v41_hc_post_pre(
             pending.reduce_group,
         )
         return residual, x, None, None
+    if packed_weight is not None:
+        _, scale, base = hc_weights
+        shifted = try_mhc_decode_boundary(
+            pending.x,
+            residual,
+            pre_mix,
+            pending.post,
+            pending.comb,
+            packed_weight,
+            scale,
+            base,
+            hc_norm_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm.weight,
+            norm.variance_epsilon,
+        )
+        if shifted is not None:
+            residual, x, pre, post, comb = shifted
+            return residual, x, (pre, post, comb), None
     if not prefer_overlap:
         join = (
             try_mhc_shifted_post_pre_norm_quantize_fp8
@@ -2096,7 +2124,7 @@ def _v41_hc_post_pre(
 class DeepseekV41DecoderLayer(nn.Module):
     """Consume the previous HC post and leave this FFN's post to the next input.
 
-    Decode selects communication fusion, local coefficient overlap, then
+    Decode selects communication fusion, packed mHC, local coefficient overlap, then
     MegaMHC. Prefill and mixed batches select MegaMHC before local operations,
     with coefficient overlap available only for the FFN.
     Ordinary reduction stays inside the producer's stream fork. Only admitted
@@ -2176,6 +2204,29 @@ class DeepseekV41DecoderLayer(nn.Module):
                 )
                 param.weight_loader = default_weight_loader
                 self.register_parameter(f"hc_{name}_{suffix}", param)
+        self.register_buffer("hc_attn_packed_weight", None, persistent=False)
+        self.register_buffer("hc_ffn_packed_weight", None, persistent=False)
+
+    def prepare_decode_mhc_weights(self) -> None:
+        # The packed join reads BF16 and changes the mixer's reduction order.
+        if (
+            self.ffn_norm.weight.dtype != torch.bfloat16
+            or global_server_args_dict.get("disaggregation_mode") == "prefill"
+            or global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+        ):
+            return
+        # Stage starts and Engram consume a materialized residual.
+        if self.engram is None and self.layer_id not in (
+            0,
+            self.ced_decoder_start,
+            self.ced_decoder_start + 1,
+        ):
+            self.hc_attn_packed_weight = prepare_mhc_decode_weight(
+                self.hc_attn_fn, self.hc_sinkhorn_iters, out=self.hc_attn_packed_weight
+            )
+        self.hc_ffn_packed_weight = prepare_mhc_decode_weight(
+            self.hc_ffn_fn, self.hc_sinkhorn_iters, out=self.hc_ffn_packed_weight
+        )
 
     def forward(
         self,
@@ -2245,6 +2296,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             pre_mix,
             pending_post,
             hc_weights=(self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base),
+            packed_weight=(
+                self.hc_attn_packed_weight
+                if decode_hc and hidden_states.shape[0] <= _MHC_ATTN_MAX_ROWS
+                else None
+            ),
             norm=self.attn_norm,
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
@@ -2330,6 +2386,11 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.attn.mapping.attn.head_tp_group if defer_attn else None,
             ),
             hc_weights=(self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base),
+            packed_weight=(
+                self.hc_ffn_packed_weight
+                if decode_hc and x.shape[0] <= _MHC_FFN_MAX_ROWS
+                else None
+            ),
             norm=self.ffn_norm,
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
@@ -3854,6 +3915,8 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             elif isinstance(module, DeepseekV41Attention):
                 module.prepare_output_projections()
                 module.prepare_fused_decode()
+            elif isinstance(module, DeepseekV41DecoderLayer):
+                module.prepare_decode_mhc_weights()
 
     def post_quant_warmup(self) -> None:
         # Every loader calls this once the loaded state is final. The sharded
