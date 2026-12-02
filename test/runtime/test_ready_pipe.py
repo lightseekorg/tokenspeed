@@ -161,16 +161,18 @@ class TestReadyPipe:
         with pytest.raises(EOFError):
             reader.recv()
 
-    def _receive_or_fail(self, started):
+    def _receive_or_fail(self, started, *, stop_requested=None):
         """receive_ready_messages, failing the test instead of hanging."""
         result = {}
 
         def run():
             try:
                 result["messages"] = receive_ready_messages(
-                    [reader for _, reader in started], [proc for proc, _ in started]
+                    [reader for _, reader in started],
+                    [proc for proc, _ in started],
+                    stop_requested=stop_requested,
                 )
-            except RuntimeError as exc:
+            except (RuntimeError, InterruptedError) as exc:
                 result["error"] = exc
 
         thread = threading.Thread(target=run, daemon=True)
@@ -201,6 +203,27 @@ class TestReadyPipe:
         started = [start_process(_report_ready, (value,)) for value in (1, 2)]
         messages = self._receive_or_fail(started)["messages"]
         assert [m["value"] for m in messages] == [1, 2]
+
+    @pytest.mark.parametrize("already_stopped", [True, False])
+    def test_shutdown_interrupts_readiness(
+        self, start_process, already_stopped: bool
+    ) -> None:
+        started = [start_process(_never_ready)]
+        stop = threading.Event()
+        timer = None
+        if already_stopped:
+            stop.set()
+        else:
+            timer = threading.Timer(0.1, stop.set)
+            timer.start()
+        try:
+            result = self._receive_or_fail(started, stop_requested=stop.is_set)
+        finally:
+            if timer is not None:
+                timer.cancel()
+        assert isinstance(result["error"], InterruptedError)
+        # Readiness detection leaves cleanup to the launcher.
+        assert started[0][0].is_alive()
 
     def test_receive_fails_when_another_rank_dies(self, start_process) -> None:
         # Rank 0 stays alive without reporting; rank 1 is killed. Waiting on

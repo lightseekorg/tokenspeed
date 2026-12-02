@@ -285,7 +285,8 @@ def test_shared_block_m_does_not_recompile():
             None,
         )
 
-    for tokens in (1, 64, 300):
+    # At block_m 16, more than 128 tokens would write past the buffer's 1024 rows.
+    for tokens in (1, 64, 128):
         stage(tokens, 16)
     with assert_no_triton_compile(_stage_mxfp4_mega_moe_inputs_kernel):
         for tokens, block_m in ((2, 32), (65, 48), (300, 192), (512, 128)):

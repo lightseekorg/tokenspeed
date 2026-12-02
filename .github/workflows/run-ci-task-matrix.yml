@@ -163,7 +163,7 @@ jobs:
           exit 1
 
       - name: Install CI task
-        if: env.IS_NPU_RUNNER != 'true'
+        if: env.IS_NPU_RUNNER != 'true' || matrix.type == 'eval'
         run: |
           cd "${{ env.WORK_DIR }}"
           mkdir -p .ci-artifacts

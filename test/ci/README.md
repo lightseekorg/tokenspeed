@@ -199,10 +199,10 @@ workflows map that to GitHub Actions `continue-on-error`.
 # whole task can fail without blocking the workflow
 optional: true
 
-# only the MI355 1-GPU entry is non-blocking; other entries of the same
+# only the MI35x 1-GPU entry is non-blocking; other entries of the same
 # task still block on failure
 optional:
-  amd-mi355-1gpu: true
+  amd-mi35x-1gpu-test: true
 ```
 
 `ignore_changes` lists directories whose changes cannot affect a task. On
@@ -526,7 +526,7 @@ smoke test. For a meaningful manual comparison, use `K8s Dispatch`: selecting a
 pull request uses its target and head revisions, while selecting a commit
 compares it with the latest `main`. Both revisions always execute serially in one task allocation.
 
-The task requests the ci-infra-managed `amd-mi355-1gpu` runner pool and
+The task requests the ci-infra-managed `amd-mi350-1gpu-bench` runner pool and
 exposes logical device 0. Each allocation must provide one `gfx950` GPU,
 working ROCm device permissions, Git, Bash, Python virtual-environment support,
 sufficient temporary storage, and access to the configured package indexes. The normal AMD
@@ -862,6 +862,9 @@ with `TS_CI_ARTIFACT_ROOT`, `TS_CI_CACHE_DIR`, or
 Slurm containers set `FLASHINFER_WORKSPACE_BASE` so FlashInfer's C++ and
 CuTe-DSL JIT artifacts use the shared cache. FlashInfer appends
 `.cache/flashinfer` to this base; `XDG_CACHE_HOME` alone does not redirect it.
+They also set `TRITON_CACHE_DIR` to `triton` in the shared cache, since Triton
+otherwise caches under the container's discarded home directory and every task
+would compile its kernels cold.
 
 The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.5 by image digest.
 CUDA job setup installs FlashInfer 0.7.6 and cuDNN Frontend 1.33.0 from

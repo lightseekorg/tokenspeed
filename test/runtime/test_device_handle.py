@@ -1210,7 +1210,7 @@ def _receiving_handle(trace, *, prepare=None, host_cache_executor=None):
     )
     executor = handle._executor
     executor.prepare_remote_cache_slots = prepare or (
-        lambda slots: trace.append(("prepare", slots))
+        lambda slots, *, remote_prefill: trace.append(("prepare", slots))
     )
     executor.reset_remote_prefill_cache_lengths = lambda op: trace.append("reset")
     executor.zero_cache_pages = lambda pages: trace.append("zero")
@@ -1397,7 +1397,7 @@ class _LandingFenceDevice:
     def _forward(self):
         self.forward_saw_load = self.loaded
 
-    def prepare_remote_cache_slots(self, slots):
+    def prepare_remote_cache_slots(self, slots, *, remote_prefill):
         pass
 
     def reset_remote_prefill_cache_lengths(self, op):
@@ -1441,7 +1441,7 @@ def test_a_failed_slot_preparation_never_triggers_the_pull():
     round itself, before the forward and the pull."""
     trace: list = []
 
-    def prepare(slots):
+    def prepare(slots, *, remote_prefill):
         raise RuntimeError("slot preparation failed")
 
     handle = _receiving_handle(trace, prepare=prepare)

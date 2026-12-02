@@ -243,6 +243,28 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
     };
     let view = request_view(&request, limits);
     let bootstrap = bootstrap_info(&request);
+    let metric_media = limits.multimodal.then(|| {
+        use ts_metrics::RequestMedia;
+        match request.multimodal_inputs.as_ref() {
+            Some(inputs)
+                if inputs.mm_items.iter().any(|item| {
+                    item.modality == ts_wire::Modality::Video
+                        || item
+                            .model_specific_data
+                            .get("metric_has_video")
+                            .is_some_and(|flag| {
+                                matches!(flag.dtype.as_str(), "int64" | "<i8")
+                                    && flag.shape == [1]
+                                    && flag.data.as_ref() == 1i64.to_le_bytes()
+                            })
+                }) =>
+            {
+                RequestMedia::Video
+            }
+            Some(inputs) if !inputs.mm_items.is_empty() => RequestMedia::Multimodal,
+            _ => RequestMedia::Text,
+        }
+    });
     let prompt_len = view.input_len;
     let embeddings = request
         .multimodal_inputs
@@ -347,6 +369,7 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         params.stream_interval,
         request.return_logprob,
     );
+    state.metric_media = metric_media;
     state.reasoning_tokens = limits
         .reasoning_usage
         .as_ref()
@@ -1542,6 +1565,47 @@ mod tests {
             }),
             ..request("r1", vec![0; 16], SamplingParams::default())
         }
+    }
+
+    #[test]
+    fn request_media_classification_survives_payload_consumption() {
+        let limits = IngressLimits {
+            multimodal: true,
+            ..limits()
+        };
+        use ts_metrics::RequestMedia;
+        let img = image(vec![(0, 1)], None);
+        let mut video = image(vec![(2, 3)], None);
+        video.modality = ts_wire::Modality::Video;
+        let mut mixed = img.clone();
+        mixed.model_specific_data = ts_wire::Dict(vec![(
+            "metric_has_video".to_owned(),
+            ts_wire::Tensor {
+                dtype: "int64".to_owned(),
+                shape: vec![1],
+                data: 1i64.to_le_bytes().to_vec().into(),
+            },
+        )]);
+        for (items, expected) in [
+            (vec![mixed], RequestMedia::Video),
+            (vec![], RequestMedia::Text),
+            (vec![img.clone()], RequestMedia::Multimodal),
+            (vec![video.clone()], RequestMedia::Video),
+            (vec![img.clone(), video.clone()], RequestMedia::Video),
+            (vec![video, img], RequestMedia::Video),
+        ] {
+            let Some(Admitted::Run(admission)) = admit(with_images(items), &limits) else {
+                panic!("expected admission");
+            };
+            assert_eq!(admission.state.metric_media, Some(expected));
+        }
+        let Some(Admitted::Run(admission)) = admit(
+            request("text", vec![1, 2], SamplingParams::default()),
+            &limits,
+        ) else {
+            panic!("expected admission");
+        };
+        assert_eq!(admission.state.metric_media, Some(RequestMedia::Text));
     }
 
     #[test]

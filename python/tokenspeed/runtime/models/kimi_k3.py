@@ -3194,6 +3194,9 @@ class KimiLinearMoE(nn.Module):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
         do_finalize: bool = True,
+        out: torch.Tensor | None = None,
+        *,
+        defer_topk_reduce: bool,
     ) -> torch.Tensor:
         """Run the selected SiTU MoE (kernel-routing or precomputed-TopK)."""
         plan = self.execution_plan
@@ -3210,15 +3213,17 @@ class KimiLinearMoE(nn.Module):
                 "FlashInfer TRT-LLM, FlashInfer CuTe DSL, FlashInfer Cake, or "
                 "Marlin SiTU MoE path."
             )
-        out = self.experts(
+        routed = self.experts(
             hidden_states=routed_in,
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
             do_finalize=do_finalize,
+            out=out,
+            defer_topk_reduce=defer_topk_reduce,
         )
         # The kernel returns this rank's partial; the caller owns its reduction.
-        return out
+        return routed
 
     def _routing_output_format(self, ctx: ForwardContext | None) -> TopKOutputFormat:
         """Choose between the selected kernel's two routing entry points."""
@@ -3337,10 +3342,11 @@ class KimiLinearMoE(nn.Module):
             if lane is not None:
                 outputs = (lane[:, : self.routed_hidden], lane[:, self.routed_hidden :])
         routed_out, shared_out = outputs if outputs is not None else (None, None)
-        self.experts._situ_output_buffer = routed_out
+        experts_out = routed_out if self.experts.supports_out else None
         # The Lamport reduction sums the decode MoE's top-k slot rows itself.
-        self.experts._situ_defer_topk_reduce = (
-            lane is None
+        defer_topk_reduce = (
+            self.experts.supports_defer_topk_reduce
+            and lane is None
             and outputs is not None
             and not prefix_is_sharded
             and self.iris_state is not None
@@ -3390,6 +3396,8 @@ class KimiLinearMoE(nn.Module):
                 num_global_tokens,
                 max_num_tokens_per_gpu,
                 do_finalize=True,
+                out=experts_out,
+                defer_topk_reduce=defer_topk_reduce,
             )
         else:
             routed, shared_partial = self._replicated_moe_experts(
@@ -3398,6 +3406,8 @@ class KimiLinearMoE(nn.Module):
                 routing_output_format,
                 num_global_tokens,
                 max_num_tokens_per_gpu,
+                experts_out,
+                defer_topk_reduce,
             )
         # Both producers have joined before the tail reads their symmetric outputs.
         # Its final gather completes before the next producer can reuse the input.
@@ -3473,7 +3483,7 @@ class KimiLinearMoE(nn.Module):
         shared_owned_columns = gather_tail
         reduced = None
         if slot_rows:
-            # The MoE left its top-k slot rows (_situ_defer_topk_reduce).
+            # The MoE left its top-k slot rows (defer_topk_reduce).
             if shared_partial.data_ptr() != shared_out.data_ptr():
                 shared_out.copy_(shared_partial)
             reduced = self.iris_state.reduce_moe(
@@ -3583,6 +3593,8 @@ class KimiLinearMoE(nn.Module):
         routing_output_format: TopKOutputFormat,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        experts_out: torch.Tensor | None,
+        defer_topk_reduce: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project, route and run the experts on rows every rank holds whole."""
         precompute_topk = routing_output_format.is_standard()
@@ -3607,6 +3619,8 @@ class KimiLinearMoE(nn.Module):
                 num_global_tokens,
                 max_num_tokens_per_gpu,
                 do_finalize=True,
+                out=experts_out,
+                defer_topk_reduce=defer_topk_reduce,
             )
             return routed, shared_partial
         fused_inputs = self._latent_input_projections(
@@ -3699,6 +3713,8 @@ class KimiLinearMoE(nn.Module):
                 num_global_tokens,
                 max_num_tokens_per_gpu,
                 do_finalize=True,
+                out=experts_out,
+                defer_topk_reduce=defer_topk_reduce,
             )
         return routed, shared_partial
 
@@ -3906,6 +3922,7 @@ class KimiLinearMoE(nn.Module):
                 num_global_tokens=total_tokens,
                 max_num_tokens_per_gpu=max_tokens,
                 do_finalize=True,
+                defer_topk_reduce=False,
             )
 
             if shared_communication is not None:
@@ -4031,13 +4048,16 @@ class KimiLinearMoE(nn.Module):
         precompute_topk = routing_output_format.is_standard()
         if self.comm is None:
             raise RuntimeError("K3 MoE communication is not initialized")
-        self.experts._situ_output_buffer = None
+        # Wide shared partials land in the Multimem buffer the tail reduces in place.
+        shared_out = self.comm.acquire_shared_output(num_tokens)
 
         # The router, routed latent and shared gate/up read the same activation
         # and reduce over the same width, so one GEMM replaces three. Returns
         # None when the packed weight is unavailable or the shapes are outside
         # the fused kernel, which leaves the separate projections below.
-        fused_inputs = self._latent_input_projections(hidden_states, shared_out=None)
+        fused_inputs = self._latent_input_projections(
+            hidden_states, shared_out=shared_out
+        )
         if fused_inputs is not None:
             router_logits, routed_in, shared_partial = fused_inputs
         else:
@@ -4063,7 +4083,7 @@ class KimiLinearMoE(nn.Module):
                 if shared_partial is None:
                     shared_partial = self.shared_experts(
                         hidden_states,
-                        down_out=None,
+                        down_out=shared_out,
                     )
                 if num_tokens <= K3_SHARED_RS_MAX_TOKENS:
                     shared_shard = self.comm.shared_rs(shared_partial)
@@ -4082,6 +4102,7 @@ class KimiLinearMoE(nn.Module):
                 num_global_tokens,
                 max_num_tokens_per_gpu,
                 do_finalize=not self.comm.defer_finalize,
+                defer_topk_reduce=False,
             )
             routed_latent = self.comm.routed_ar_fusion(routed_partial, num_tokens)
 

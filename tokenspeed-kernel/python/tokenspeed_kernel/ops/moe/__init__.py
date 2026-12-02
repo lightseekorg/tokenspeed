@@ -2285,6 +2285,10 @@ def moe_plan(
     supports_deferred_out = True in apply_spec.traits.get(
         "supports_deferred_out", frozenset({False})
     )
+    supports_out = True in apply_spec.traits.get("supports_out", frozenset({False}))
+    supports_defer_topk_reduce = True in apply_spec.traits.get(
+        "supports_defer_topk_reduce", frozenset({False})
+    )
     topk_weights_dtypes = apply_spec.traits.get(
         "topk_weights_dtype", frozenset({torch.float32})
     )
@@ -2353,6 +2357,8 @@ def moe_plan(
         "deferred_output_is_token_order": deferred_output_is_token_order,
         "deferred_finalize_is_slot_sum": deferred_finalize_is_slot_sum,
         "supports_deferred_out": supports_deferred_out,
+        "supports_out": supports_out,
+        "supports_defer_topk_reduce": supports_defer_topk_reduce,
         "topk_weights_dtype": topk_weights_dtype,
         "supports_prequantized_input": supports_prequantized_input,
         "supports_fp8_per_tensor_input": supports_fp8_per_tensor_input,
@@ -2473,6 +2479,8 @@ def moe_apply(
     routing_prepared: object | None = None,
     deferred_out: torch.Tensor | None = None,
     valid_token_mask: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    defer_topk_reduce: bool = False,
 ):
     """Apply a planned MoE kernel.
 
@@ -2523,11 +2531,21 @@ def moe_apply(
             The split NVFP4 kernel accepts metadata filled by top-k.
         deferred_out: Optional caller-owned route destination for
             ``do_finalize=False``; requires ``supports_deferred_out``.
+        out: Optional caller-owned destination for the finalized rows;
+            requires ``supports_out``. The kernel writes into it when its
+            shape and layout fit and otherwise returns its own tensor.
+        defer_topk_reduce: Return the ``[tokens * top_k, hidden]`` top-k slot
+            rows for the caller to reduce instead of the finalized rows;
+            requires ``supports_defer_topk_reduce``.
 
     Solutions may use precomputed top-k tensors or route from logits directly.
     """
     if deferred_out is not None and (do_finalize or not plan["supports_deferred_out"]):
         raise ValueError("selected MoE plan cannot write the supplied deferred output")
+    if out is not None and (not do_finalize or not plan["supports_out"]):
+        raise ValueError("selected MoE plan cannot write the supplied output")
+    if defer_topk_reduce and not plan["supports_defer_topk_reduce"]:
+        raise ValueError("selected MoE plan cannot leave top-k slot rows")
     data = x[0] if isinstance(x, tuple) else x
     if valid_token_mask is not None:
         if not plan["supports_valid_token_mask"]:
@@ -2571,6 +2589,10 @@ def moe_apply(
     output_kwargs = {"deferred_out": deferred_out} if deferred_out is not None else {}
     if valid_token_mask is not None:
         output_kwargs["valid_token_mask"] = valid_token_mask
+    if out is not None:
+        output_kwargs["out"] = out
+    if defer_topk_reduce:
+        output_kwargs["defer_topk_reduce"] = True
     return kernel(
         plan=plan,
         x=x,
