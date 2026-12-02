@@ -31,6 +31,7 @@ use ts_pd::{BootstrapInfo, PdEvent, TransferPeer};
 #[path = "../src/tests_support.rs"]
 mod native;
 mod support;
+use native::{transfer_labeled_samples, transfer_sample, transfer_samples};
 use support::*;
 
 fn prepare(
@@ -41,6 +42,31 @@ fn prepare(
 ) {
     pair.prefill.register(rid, &pair.bootstrap).unwrap();
     pair.decode.register(rid, &pair.bootstrap).unwrap();
+    assert_eq!(
+        next_event(&mut pair.decode, mesh, group),
+        PdEvent::Bootstrapped(rid.to_owned())
+    );
+    pair.admit(rid);
+    assert_eq!(
+        next_event(&mut pair.prefill, mesh, group),
+        PdEvent::Bootstrapped(rid.to_owned())
+    );
+}
+
+/// [`prepare`] for a room other than the pair's bootstrap room.
+fn prepare_room(
+    pair: &mut Pair,
+    rid: &str,
+    room: u64,
+    mesh: &mut ts_collective::Mesh,
+    group: &ts_collective::Group,
+) {
+    let bootstrap = BootstrapInfo {
+        room,
+        ..pair.bootstrap.clone()
+    };
+    pair.prefill.register(rid, &bootstrap).unwrap();
+    pair.decode.register(rid, &bootstrap).unwrap();
     assert_eq!(
         next_event(&mut pair.decode, mesh, group),
         PdEvent::Bootstrapped(rid.to_owned())
@@ -379,33 +405,506 @@ fn a_revocation_whose_deregistration_fails_keeps_waiting_for_acknowledgments() {
     assert!(refused.contains("kept it registered"), "{refused}");
 }
 
-fn transfer_counter(directory: &std::path::Path, name: &str) -> f64 {
-    transfer_samples(directory, name, "")
+#[test]
+fn a_native_write_that_never_returns_is_reported() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0u8; BYTES];
+    let budget = Duration::from_secs(2);
+    let directory =
+        std::env::temp_dir().join(format!("ts-pd-metrics-stalled-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = std::sync::Arc::new(ts_metrics::KvTransferMetrics::new(&exporter, "m", ""));
+    let mut pair = pair_for_recovery(
+        library.path().to_path_buf(),
+        &source,
+        &destination,
+        "rdma",
+        budget,
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        Some(metrics),
+    );
+    let (mut mesh, group) = single_rank();
+    let rid = "writing";
+    prepare(&mut pair, rid, &mut mesh, &group);
+    library.block_writes();
+    pair.send(rid, 7, Vec::new()).unwrap();
+    assert!(library.wait_write_entered(Duration::from_secs(5)));
+    // Within its budget the write may still return: the rank keeps serving.
+    assert!(pair.prefill.poll(&mut mesh, &group).unwrap().is_empty());
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_stalled_writes"),
+        0.0
+    );
+    thread::sleep(budget);
+    // Past it the worker is lost and the room can never retire: the rank
+    // reports it and keeps serving, and a supervisor decides what happens to
+    // the instance. The frozen-round entry reports it without a poll.
+    pair.prefill.observe();
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_stalled_writes"),
+        1.0
+    );
+    assert!(pair.prefill.poll(&mut mesh, &group).unwrap().is_empty());
+    // The stall is reported, not enforced: no event stops the room.
+    library.release_writes();
 }
 
-fn transfer_samples(directory: &std::path::Path, name: &str, outcome: &str) -> f64 {
-    let result = std::process::Command::new("python3")
-        .env("PROMETHEUS_MULTIPROC_DIR", directory)
-        .arg("-c")
-        .arg("import sys; from prometheus_client import CollectorRegistry, multiprocess; r=CollectorRegistry(); multiprocess.MultiProcessCollector(r); print(sum(s.value for m in r.collect() for s in m.samples if s.name == sys.argv[1] and (not sys.argv[2] or s.labels.get('outcome') == sys.argv[2])))")
-        .arg(name)
-        .arg(outcome)
-        .output().unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+#[test]
+fn a_write_watchdog_of_zero_never_reports() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0u8; BYTES];
+    let directory =
+        std::env::temp_dir().join(format!("ts-pd-zero-watchdog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = std::sync::Arc::new(ts_metrics::KvTransferMetrics::new(&exporter, "m", ""));
+    let mut pair = pair_for_recovery(
+        library.path().to_path_buf(),
+        &source,
+        &destination,
+        "rdma",
+        Duration::ZERO,
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        Some(metrics),
     );
-    String::from_utf8(result.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
+    let (mut mesh, group) = single_rank();
+    let rid = "writing";
+    prepare(&mut pair, rid, &mut mesh, &group);
+    library.block_writes();
+    pair.send(rid, 7, Vec::new()).unwrap();
+    assert!(library.wait_write_entered(Duration::from_secs(5)));
+    // Disabled is disabled: the oldest write is many budgets old by now.
+    thread::sleep(Duration::from_secs(2));
+    assert!(pair.prefill.poll(&mut mesh, &group).unwrap().is_empty());
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_stalled_writes"),
+        0.0
+    );
+    let samples = transfer_labeled_samples(&directory, "tokenspeed:kv_transfer_stalled_writes");
+    assert_eq!(samples.len(), 1, "{samples:?}");
+    let labels = samples[0]["labels"].as_object().unwrap();
+    assert!(labels.contains_key("rank"), "{labels:?}");
+    assert_eq!(labels.len(), 3, "{labels:?}");
+    library.release_writes();
+}
+
+#[test]
+fn pages_never_acknowledged_are_reported_when_no_transport_can_fence_writers() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0u8; BYTES];
+    let pinned = Duration::from_secs(2);
+    let directory =
+        std::env::temp_dir().join(format!("ts-pd-metrics-pinned-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = std::sync::Arc::new(ts_metrics::KvTransferMetrics::new(&exporter, "m", ""));
+    let mut pair = pair_for_recovery(
+        library.path().to_path_buf(),
+        &source,
+        &destination,
+        "ascend_direct",
+        Duration::from_secs(60),
+        // Far above the pinned budget: only that budget may end the drain.
+        Duration::from_secs(60),
+        pinned,
+        Some(metrics),
+    );
+    let (mut mesh, group) = single_rank();
+    let rid = "writing";
+    prepare(&mut pair, rid, &mut mesh, &group);
+    library.block_writes();
+    pair.send(rid, 7, Vec::new()).unwrap();
+    assert!(library.wait_write_entered(Duration::from_secs(5)));
+    pair.decode.cancel(rid);
+    assert_eq!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::Failed(rid.to_owned())
+    );
+    let cache_id = pair.decode.cache_id();
+    // Before the pinned budget the pages are still only a pending drain.
+    thread::sleep(pinned / 2);
+    assert!(pair.decode.poll(&mut mesh, &group).unwrap().is_empty());
+    assert!(pair.decode.has_in_flight());
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_pinned_rooms"),
+        0.0
+    );
+    thread::sleep(pinned);
+    // `ascend_direct` deregistration is no write fence, so no revocation
+    // could retire them: the pages are unreclaimable in this process, and the
+    // rank reports them while it keeps serving. The frozen-round entry
+    // reports them without a poll.
+    pair.decode.observe();
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_pinned_rooms"),
+        1.0
+    );
+    assert!(pair.decode.poll(&mut mesh, &group).unwrap().is_empty());
+    assert_eq!(
+        pair.decode.cache_id(),
+        cache_id,
+        "unexpected: a revocation replaced a transport that cannot fence its writers"
+    );
+    assert!(pair.prefill.has_in_flight());
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_pinned_rooms"),
+        1.0
+    );
+    library.release_writes();
+}
+
+#[test]
+fn a_revocation_that_cannot_start_still_reports_the_stalled_rooms() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0u8; BYTES];
+    let waiting = Duration::from_secs(2);
+    let pinned = Duration::from_secs(4);
+    let directory =
+        std::env::temp_dir().join(format!("ts-pd-metrics-cannot-start-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = std::sync::Arc::new(ts_metrics::KvTransferMetrics::new(&exporter, "m", ""));
+    let mut pair = pair_for_recovery(
+        library.path().to_path_buf(),
+        &source,
+        &destination,
+        "rdma",
+        Duration::from_secs(60),
+        waiting,
+        pinned,
+        Some(metrics),
+    );
+    let (mut mesh, group) = single_rank();
+    let rid = "writing";
+    prepare(&mut pair, rid, &mut mesh, &group);
+    library.block_writes();
+    pair.send(rid, 7, Vec::new()).unwrap();
+    assert!(library.wait_write_entered(Duration::from_secs(5)));
+    pair.decode.cancel(rid);
+    assert_eq!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::Failed(rid.to_owned())
+    );
+    let cache_id = pair.decode.cache_id();
+    // Every revocation attempt now fails to create its fresh engine: the
+    // transport fences, but this rank has nothing to fence with.
+    library.fail_creates();
+    let deadline = Instant::now() + pinned + waiting + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "a rank that cannot revoke never reported its pages"
+        );
+        assert!(pair.decode.poll(&mut mesh, &group).is_ok());
+        if transfer_sample(&directory, "tokenspeed:kv_transfer_pinned_rooms") == 1.0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        pair.decode.cache_id(),
+        cache_id,
+        "unexpected: an engine was installed by a revocation that could not start"
+    );
+    library.release_writes();
+}
+
+#[test]
+fn a_revocation_whose_deregistration_fails_still_reports_the_stalled_rooms() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0u8; BYTES];
+    let waiting = Duration::from_secs(2);
+    let pinned = Duration::from_secs(4);
+    let directory =
+        std::env::temp_dir().join(format!("ts-pd-metrics-unfenced-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = std::sync::Arc::new(ts_metrics::KvTransferMetrics::new(&exporter, "m", ""));
+    let mut pair = pair_for_recovery(
+        library.path().to_path_buf(),
+        &source,
+        &destination,
+        "rdma",
+        Duration::from_secs(60),
+        waiting,
+        pinned,
+        Some(metrics),
+    );
+    let (mut mesh, group) = single_rank();
+    let rid = "writing";
+    prepare(&mut pair, rid, &mut mesh, &group);
+    library.block_writes();
+    pair.send(rid, 7, Vec::new()).unwrap();
+    assert!(library.wait_write_entered(Duration::from_secs(5)));
+    pair.decode.cancel(rid);
+    assert_eq!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::Failed(rid.to_owned())
+    );
+    let cache_id = pair.decode.cache_id();
+    // The cache moves to a fresh engine but stays registered with the one it
+    // replaced, whose keys may still reach the pages.
+    library.fail_unregistrations();
+    let replaced_at = Instant::now() + waiting + Duration::from_secs(5);
+    while pair.decode.cache_id() == cache_id {
+        assert!(Instant::now() < replaced_at, "the revocation never ran");
+        assert!(pair.decode.poll(&mut mesh, &group).unwrap().is_empty());
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Past the pinned budget, the unfenced pages are reported.
+    let deadline = Instant::now() + pinned + waiting + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "an unfenced revocation never reported its pages"
+        );
+        assert!(pair.decode.poll(&mut mesh, &group).is_ok());
+        if transfer_sample(&directory, "tokenspeed:kv_transfer_pinned_rooms") == 1.0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    // The rank itself can never release its cache again, whatever the rooms do.
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_unreleasable"),
+        1.0
+    );
+    library.release_writes();
+}
+
+#[test]
+fn pinned_pages_only_report_them() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0u8; BYTES];
+    let pinned = Duration::from_secs(2);
+    let mut pair = pair_for_recovery(
+        library.path().to_path_buf(),
+        &source,
+        &destination,
+        "ascend_direct",
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        pinned,
+        None,
+    );
+    let (mut mesh, group) = single_rank();
+    let rid = "writing";
+    prepare(&mut pair, rid, &mut mesh, &group);
+    library.block_writes();
+    pair.send(rid, 7, Vec::new()).unwrap();
+    assert!(library.wait_write_entered(Duration::from_secs(5)));
+    pair.decode.cancel(rid);
+    assert_eq!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::Failed(rid.to_owned())
+    );
+    // Detect-only: past the bound the peer keeps serving and keeps reporting.
+    thread::sleep(2 * pinned);
+    assert!(pair.decode.poll(&mut mesh, &group).unwrap().is_empty());
+    assert!(pair.decode.has_in_flight());
+    let other = BootstrapInfo {
+        room: 4343,
+        ..pair.bootstrap.clone()
+    };
+    pair.decode.register("other", &other).unwrap();
+    assert_eq!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::Bootstrapped("other".to_owned())
+    );
+    library.release_writes();
+}
+
+/// A rank-wide progress clock would let a room the rank keeps serving restart
+/// an unreclaimable room's bound; the bound belongs to the room alone.
+#[test]
+fn another_rooms_progress_does_not_hide_a_pinned_room() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0u8; BYTES];
+    let pinned = Duration::from_secs(4);
+    let directory =
+        std::env::temp_dir().join(format!("ts-pd-metrics-masked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = std::sync::Arc::new(ts_metrics::KvTransferMetrics::new(&exporter, "m", ""));
+    let mut pair = pair_for_recovery(
+        library.path().to_path_buf(),
+        &source,
+        &destination,
+        "ascend_direct",
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        pinned,
+        Some(metrics),
+    );
+    let (mut mesh, group) = single_rank();
+    prepare(&mut pair, "pinned", &mut mesh, &group);
+    library.block_writes();
+    pair.send("pinned", 7, Vec::new()).unwrap();
+    assert!(library.wait_write_entered(Duration::from_secs(5)));
+    pair.decode.cancel("pinned");
+    assert_eq!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::Failed("pinned".to_owned())
+    );
+    // The Prefill side fails the room too; its write stays blocked, so it does
+    // not stop.
+    assert_eq!(
+        next_event(&mut pair.prefill, &mut mesh, &group),
+        PdEvent::Failed("pinned".to_owned())
+    );
+    let failed_at = Instant::now();
+    // Halfway through the bound another room registers and its cancellation is
+    // acknowledged: the rank is moving, but not for the pinned room.
+    thread::sleep(pinned / 2);
+    prepare_room(&mut pair, "other", 4343, &mut mesh, &group);
+    pair.decode.cancel("other");
+    let cancel_at = Instant::now();
+    // Wait for that acknowledgment first, so a slow machine fails with a
+    // clear message instead of losing the event to the pinned error. The
+    // Prefill rank acknowledges at once (it has nothing queued for the room).
+    let acked_at = loop {
+        if Instant::now() > cancel_at + Duration::from_secs(1) {
+            panic!("the other room's cancellation was not acknowledged");
+        }
+        match pair.decode.poll(&mut mesh, &group) {
+            Ok(events) => {
+                if events
+                    .iter()
+                    .any(|event| *event == PdEvent::Stopped("other".to_owned()))
+                {
+                    break Instant::now();
+                }
+            }
+            Err(error) => {
+                panic!("the pinned room fired before the other room was acknowledged: {error:?}")
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(acked_at > failed_at, "the acknowledgment came first");
+    let deadline = failed_at + 4 * pinned;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the pinned room was never reported while the rank kept serving"
+        );
+        assert!(pair.decode.poll(&mut mesh, &group).is_ok());
+        if transfer_sample(&directory, "tokenspeed:kv_transfer_pinned_rooms") == 1.0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    // The bound is anchored at the pinned room's failure, not at the rank's
+    // last progress: a clock fed by the other room would report a bound later.
+    assert!(
+        Instant::now() < acked_at + pinned - Duration::from_secs(1),
+        "another room's acknowledgment restarted the pinned room's bound"
+    );
+    library.release_writes();
+}
+
+#[test]
+fn a_stalled_write_only_reports_itself() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0u8; BYTES];
+    let budget = Duration::from_secs(2);
+    let directory =
+        std::env::temp_dir().join(format!("ts-pd-metrics-detected-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = std::sync::Arc::new(ts_metrics::KvTransferMetrics::new(&exporter, "m", ""));
+    let mut pair = pair_for_recovery(
+        library.path().to_path_buf(),
+        &source,
+        &destination,
+        "rdma",
+        budget,
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        Some(metrics),
+    );
+    let (mut mesh, group) = single_rank();
+    let rid = "writing";
+    prepare(&mut pair, rid, &mut mesh, &group);
+    library.block_writes();
+    pair.send(rid, 7, Vec::new()).unwrap();
+    assert!(library.wait_write_entered(Duration::from_secs(5)));
+    thread::sleep(budget + Duration::from_millis(300));
+    // Detect-only: the rank keeps serving and reports the stalled write.
+    assert!(pair.prefill.poll(&mut mesh, &group).unwrap().is_empty());
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_stalled_writes"),
+        1.0
+    );
+    // Detect-only: the write is reported and left running.
+    library.release_writes();
+    // The write returned: the gauge falls back to zero on the next round.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the gauge never fell back to zero"
+        );
+        // The diagnostics entry alone brings the gauge back down, as it must
+        // in a frozen round.
+        pair.prefill.observe();
+        if transfer_sample(&directory, "tokenspeed:kv_transfer_stalled_writes") == 0.0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn room_end_metrics(name: &str, cancel_decode: Option<bool>) {
     let directory =
         std::env::temp_dir().join(format!("ts-pd-metrics-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
         prometheus_dir: Some(directory.clone()),
@@ -430,11 +929,11 @@ fn room_end_metrics(name: &str, cancel_decode: Option<bool>) {
     prepare(&mut pair, "r", &mut mesh, &group);
     transfer_one(&mut pair, "success", 777, &mut mesh, &group);
     assert_eq!(
-        transfer_counter(&directory, "tokenspeed:prefill_kv_handoff_seconds_count"),
+        transfer_sample(&directory, "tokenspeed:prefill_kv_handoff_seconds_count"),
         1.
     );
     assert_eq!(
-        transfer_counter(&directory, "tokenspeed:decode_kv_wait_seconds_count"),
+        transfer_sample(&directory, "tokenspeed:decode_kv_wait_seconds_count"),
         1.
     );
     match cancel_decode {
@@ -448,11 +947,11 @@ fn room_end_metrics(name: &str, cancel_decode: Option<bool>) {
     expect_cancelled(&mut pair.prefill, "r", &mut mesh, &group);
     expect_cancelled(&mut pair.decode, "r", &mut mesh, &group);
     assert_eq!(
-        transfer_counter(&directory, "tokenspeed:kv_handoffs_total"),
+        transfer_sample(&directory, "tokenspeed:kv_handoffs_total"),
         2.
     );
     assert_eq!(
-        transfer_counter(&directory, "tokenspeed:kv_transfer_failures_total"),
+        transfer_sample(&directory, "tokenspeed:kv_transfer_failures_total"),
         if cancel_decode.is_some() { 0.0 } else { 1.0 }
     );
 }
@@ -522,6 +1021,7 @@ fn rank_metrics(
         "ts-pd-replica-{name}-{rank}-{}",
         std::process::id()
     ));
+    let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
         prometheus_dir: Some(directory.clone()),
@@ -584,7 +1084,7 @@ fn replica_end_metrics(cause: &str, members: usize, instrument_follower: bool) {
         );
         assert!(pair.prefill.poll(mesh, replica).unwrap().is_empty());
         assert_eq!(
-            transfer_counter(&directory, "tokenspeed:kv_handoffs_total"),
+            transfer_sample(&directory, "tokenspeed:kv_handoffs_total"),
             if rank == 0 { 2. } else { 0. }
         );
         assert_eq!(
@@ -600,8 +1100,8 @@ fn replica_end_metrics(cause: &str, members: usize, instrument_follower: bool) {
             }
         );
         (
-            transfer_counter(&directory, "tokenspeed:kv_transfer_failures_total"),
-            transfer_counter(&directory, "tokenspeed:kv_transfer_timeouts_total"),
+            transfer_sample(&directory, "tokenspeed:kv_transfer_failures_total"),
+            transfer_sample(&directory, "tokenspeed:kv_transfer_timeouts_total"),
         )
     });
     let mut expected = vec![(0., 0.); members];
@@ -662,10 +1162,10 @@ fn a_followers_native_write_failure_ends_the_request_on_every_rank_and_counts_on
         assert!(pair.prefill.poll(mesh, replica).unwrap().is_empty());
         let outcomes = "tokenspeed:kv_handoffs_total";
         let expected = if rank == 0 { 1.0 } else { 0.0 };
-        assert_eq!(transfer_counter(&directory, outcomes), expected);
+        assert_eq!(transfer_sample(&directory, outcomes), expected);
         assert_eq!(transfer_samples(&directory, outcomes, "failed"), expected);
         assert_eq!(
-            transfer_counter(&directory, "tokenspeed:kv_transfer_failures_total"),
+            transfer_sample(&directory, "tokenspeed:kv_transfer_failures_total"),
             if rank == 2 { 1.0 } else { 0.0 }
         );
     });

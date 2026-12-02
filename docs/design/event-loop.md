@@ -1461,6 +1461,59 @@ synchronous transport call before retiring. Client cancellation keeps the
 request's source ownership until that retirement event. The retirement agreement
 is needed only in rounds with a terminal status.
 
+The native write itself has no timeout, so the peer records every write task
+from the moment its worker holds the cache sender through the release of the
+engine it addressed, and bounds each task by
+`TOKENSPEED_DISAGGREGATION_WRITE_TIMEOUT`. Creating or registering the engine,
+the copy calls and releasing it are all part of the task; waiting for another
+writer to replace the shared sender is queueing, not this worker's work. A
+batch of copies is several calls,
+and each call that returns restarts the budget, so a healthy batch whose total
+exceeds the bound is not a stall, while a task that stays in native work past
+the bound is. A page grid is one call however many descriptor batches the
+transport submits inside it; the budget restarts only when that call returns. A
+chunk
+makes one call per descriptor batch per destination (one per layerwise
+interval), and workers are sharded by destination, so a call that outlives the
+bound loses its worker: the
+room it serves can never retire, the rank never acknowledges that room's
+cancellation, and the transfers that shard to the lost worker queue behind it.
+At the end of the round, after every collective, the rank logs
+`ts_prefill_write_stalled` and exports how many writes are stalled. A worker
+that unwinds while running a write keeps its record for the life of the
+process: a native call may not have returned, so the write's result is unknown
+even though the worker may carry on with other rooms, and the room neither
+retires nor acknowledges cancellation. The write is reported rather than
+looking healthy. A Rust panic outside the write call leaves any write error the
+task already reported in place (an `uncertain` room still withholds its
+cancellation acknowledgment); otherwise no native call is still in flight, so
+the room fails like any failed transfer and its source pages retire. (A fault inside the
+native library aborts the process.) A room whose unwound write may still be in
+flight stays tracked for the process lifetime, so its id is never registered
+for a new request.
+The rank
+keeps serving: withdrawing or restarting the instance is the supervisor's
+decision, made on that gauge. Frozen rounds run the same recovery transition
+as a polling round, skipping only the data-plane poll and its status events: a
+failed room's cancellation is sent and retransmitted while its targets have not
+acknowledged it, for as long as the room is tracked (one that never named pages,
+or one a revocation fenced, retires locally without that acknowledgment); a due
+revocation starts; and the pinned and hung-revocation diagnostics run. Native writes and revocation threads do not
+pause with forward planning, so a gauge must still advance (and fall back)
+while the loop is frozen; the paused loop's repeated rounds are coalesced to at
+most once a second. Starting a revocation while frozen can fail or retire rooms
+before forwarding resumes. A failure the status thread records while frozen has
+its cancellation sent by the observational round, and its drain starts at the
+later of the failure and that send, so the budget is measured against an
+acknowledgment that was actually requested. The timeout
+only picks when to report; it never authorizes page reuse. Zero disables the
+bound. This family and the retirement report have different jobs:
+`ts_transfer_retirement_stalled` with
+`tokenspeed:transfer_retirement_errors` reports at the stall interval that a
+drain has not stopped yet, for diagnosis; the bounds here report the permanent
+conditions a supervisor acts on — a write task's own age, and pages no write
+fence can retire.
+
 **PD output completion.** A prefill's computed finish is not its client's
 final output: the output waits for the transfer's result. A transfer failure
 must publish an abort even after computation finished, unless the client
@@ -1523,10 +1576,16 @@ attempt epoch to reject it. Bounded retention needs such a protocol guarantee
 (or a fail-closed admission policy), rather than assuming that a multiple of
 the bootstrap timeout rules out late messages.
 
-A native write error does not prove that its remote DMA stopped. The prefill
-peer marks that room uncertain and withholds cancellation acknowledgments even
-after its queued and executing calls return. Failure notices may still reach
-the receiver, but cannot release its pages. An uncertain room or an unreachable
+A native write error does not prove that its remote DMA stopped. A call that may
+have been issued — a native write that returned an error, including a partial
+batch — marks its room uncertain, and the prefill peer withholds that room's
+cancellation acknowledgments even after its queued and executing calls return.
+Failure notices may still reach the receiver, but cannot release its pages. A
+call that failed before it submitted anything — creating or registering the
+engine that would carry it, or validating arguments before the batch's first
+native call (`WriteFailure::NotSubmitted`) — proves no remote write can reach
+the pages: the room is not uncertain, so this failure does not withhold its
+cancellation. An uncertain room or an unreachable
 writer can therefore keep the receiver's drain pending indefinitely; stalled
 drains are logged periodically. A parked request also keeps operations that
 require a drained engine, such as cache flush, weight replacement and sleep
@@ -1534,7 +1593,11 @@ with memory release, from completing. Recovery requires verified retirement
 of the writers or transport invalidation that makes further access to these
 registrations impossible; local forwards must also have completed before
 pages are released. A timeout can trigger diagnostics or recovery but cannot
-authorize page reuse.
+authorize page reuse. The one exception is the opt-in
+`TOKENSPEED_UNSAFE_RETIREMENT_TIMEOUT_SECS`, off by default: it makes the
+Prefill rank acknowledge an uncertain room whose writes all returned after that
+many seconds, without a fence. It never applies to a write whose worker
+unwound.
 
 **PD receive revocation.** A failed receive whose cancellation some target
 has still not acknowledged `waiting_timeout` after it failed, while its
@@ -1564,13 +1627,83 @@ ranks, and a failed receive never publishes its manifest later. The replaced
 engine stays alive for the peer's lifetime without the cache registered, so
 its session (host and RPC port) cannot be reused by a later engine that a
 revoked writer resolving its old session would reach. Only the `rdma`
-transport revokes; with others such receives stay pinned. Each outcome is
-logged as an event: `ts_decode_revocation_fenced`,
+transport revokes: `ascend_direct` deregistration is not known to fence a
+remote writer, so such receives stay pinned and the fresh engine buys nothing.
+A Decode admission that reaches the remote prefill before its route attached
+has nowhere to send its manifest; it fails its room
+(`event=ts_decode_admission_without_route`), and the scheduler ends the
+request instead of waiting for KV no Prefill rank can send. Each outcome is
+logged as an event: each acknowledged cancellation is `ts_decode_cancellation_ack`
+(with the Prefill rank and how many of the room's targets have answered), and a
+revocation's outcome is `ts_decode_revocation_fenced`,
 `ts_decode_revocation_unfenced` (with the pinned rooms), or
 `ts_decode_revocation_not_started`; a release refused for an unfenced cache
 logs `ts_decode_release_refused_unfenced`. Each revocation costs every
 receive attached to that rank at that moment, which its replica peers fail
 too through the agreed transfer status, and one idle engine.
+
+**PD unreclaimable pages.** When no revocation can retire a failed
+receive's pages — a transport that cannot fence writers (`ascend_direct`), a
+revocation whose deregistration failed, one that could not create its fresh
+engine at all, or one that has run past the pinned budget — the rank cannot
+prove its cache reusable in this process until a fence retires the rooms: sleep
+with memory release, weight replacement and cache flush stay refused. Such a
+drain is bounded by
+`TOKENSPEED_DISAGGREGATION_PINNED_TIMEOUT` (zero disables; unset is the receive
+budget plus 600 seconds). It is measured per
+room from that room's own progress, not from rank-wide traffic: the first
+acknowledgment from each Prefill target restarts its clock (retransmissions
+add nothing), because acknowledgments still arriving over a queue mean the
+room is being worked through, while another room's landed KV means nothing
+for these pages — they
+stay unreclaimable whether or not the rank serves elsewhere, and masking them
+would hide the bound exactly when the rank is busiest. Past
+the bound the peer exports `tokenspeed:kv_transfer_pinned_rooms` and, when no
+fence can retire the rooms, logs `ts_decode_pinned_pages` with the rooms, how
+long each has gone without a new acknowledgment and its age since failure;
+the bound itself starts no earlier than the room's first cancellation attempt
+(a failed enqueue is retried within a second), so a delayed send still leaves
+its acknowledgment a full window.
+The rank reports and keeps serving;
+withdrawing or restarting the instance is the supervisor's decision, made on
+that gauge. A restart ends every rank of its tree and reclaims pages no write
+fence protects only as far as the driver drops outstanding remote writes when
+the process exits, an assumption the transport contracts do not state. A room
+whose Prefill rank is still working through a long queue has no intermediate
+signal here, so the bound can fire on a live writer; that is why a restart
+rests on the assumption rather than on a fence. A revocation whose own native
+calls never return is bounded by the same budget and checked even in a round
+with no room left: it holds the rank
+out of service (no room connects, the cache is not released), so a room that
+retires after its cancellation finally arrives cannot leave the rank stuck.
+The report is `ts_decode_revocation_hung`, and
+`tokenspeed:kv_transfer_hung_revocations` carries it for a supervisor. On
+`ascend_direct` neither the deregistration nor the engine teardown has a
+documented postcondition on outstanding writes: the transport
+disconnects an engine's peer sessions before deregistering, but the
+deregistration itself only unregisters the range locally and waits for
+nothing already submitted, and engine teardown drains only local bookkeeping.
+No ADXL or HIXL postcondition on outstanding writes is documented — the HIXL
+build states a precondition (clients disconnected before deregistration) that
+its callers must uphold. Retiring the pages in place needs a transport whose
+deregistration is a write fence, not a shorter timeout. A failed
+deregistration unfences only the rooms whose manifests named the engine it
+left registered: rooms under a later engine can still be retired by a later
+revocation, while the rank-level `tokenspeed:kv_transfer_unreleasable` still
+reports the cache that can never be released. A rank with a usable revocation
+is not logged, and one whose earlier attempt could not start is
+logged until a later attempt replaces the transport: the fence, not the
+timeout, decides whether pages are safe to reuse, which on `rdma` is why
+`PINNED_TIMEOUT` must exceed the receive budget
+(the startup rejects a smaller value). Counts are exported on every transport,
+including the `rdma` window before a revocation retires its rooms. A
+revocation that failed leaves the rank permanently unable to release its
+cache; that rank-level state is exported as
+`tokenspeed:kv_transfer_unreleasable` and survives every room's retirement,
+so a supervisor does not lose it when the room-scoped gauges fall back to
+zero. It is reported on every poll, and on observational rounds at most once
+a second, independent of the pinned bound (including a disabled one) and of
+the revocation checks.
 
 **PD failure isolation.** Control messages use one bounded FIFO per destination
 endpoint. Connect and send each have a five-second deadline; a failed endpoint

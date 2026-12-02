@@ -537,6 +537,8 @@ struct Wire {
     /// How many attention-TP ranks the prefill engine has; each sends its
     /// part of a request's KV.
     prefill_ranks: usize,
+    /// Frozen rounds that ran the transport's observational checks.
+    observed: usize,
 }
 
 #[derive(Default)]
@@ -592,6 +594,10 @@ impl TransferPeer for FakePeer {
                 .push((self.rank, bootstrap.room, version));
         }
         self.register(rid, bootstrap)
+    }
+
+    fn observe(&mut self) {
+        self.wire.lock().unwrap().observed += 1;
     }
 
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError> {
@@ -5645,6 +5651,47 @@ async fn a_keep_pause_freezes_a_prefill_under_deferred_allocation_on_either_side
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_keep_pause_still_runs_the_transfer_diagnostics() {
+    // Frozen rounds plan no forward and poll no transfer, but native writes
+    // and revocation threads keep running: their gauges and throttled
+    // reports must still advance while paused.
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Wire::default()
+    }));
+    let prefill = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Prefill,
+                wire: wire.clone(),
+            }),
+            deferred_allocation: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        control(&prefill, pause("keep")).await,
+        [("PauseSchedulerReqOutput", true)]
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while wire.lock().unwrap().observed == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "frozen rounds never ran the transport diagnostics"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        control(&prefill, resume()).await,
+        [("ResumeSchedulerReqOutput", true)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_wait_pause_drains_a_computed_prefill_under_deferred_allocation_once_its_destination_comes(
 ) {
     // The scheduler holds a computed prompt until its transfer starts, so a
@@ -10237,9 +10284,11 @@ fn scheduler_metrics_follow_dispatched_forwards_and_return_to_zero() {
                 "ts-control-metrics-{}-{role:?}-{depth}",
                 std::process::id()
             ));
+            let _ = std::fs::remove_dir_all(&directory);
             let wire = Arc::new(Mutex::new(Wire {
                 prefill_ranks: 1,
                 ready_routes: Vec::new(),
+                observed: 0,
                 rooms: (0..12)
                     .map(|room| {
                         (
@@ -10306,9 +10355,11 @@ fn scheduler_metrics_follow_dispatched_forwards_and_return_to_zero() {
 fn scheduler_metrics_count_ready_decode_requests_waiting_for_a_permit() {
     interpreter();
     let directory = std::env::temp_dir().join(format!("ts-metrics-ready-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
     let wire = Arc::new(Mutex::new(Wire {
         prefill_ranks: 1,
         ready_routes: Vec::new(),
+        observed: 0,
         rooms: (0..12)
             .map(|room| {
                 (
@@ -10361,6 +10412,7 @@ fn scheduler_metrics_count_ready_decode_requests_waiting_for_a_permit() {
 fn scheduler_metrics_keep_paused_queues_current_without_a_forward() {
     interpreter();
     let directory = std::env::temp_dir().join(format!("ts-metrics-paused-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
     let mut script = vec![Vec::new(); 6];
     script[0].push(EngineRequest::Add(Box::new(request(
         "running",
@@ -10396,6 +10448,7 @@ fn scheduler_metrics_keep_paused_queues_current_without_a_forward() {
 fn scheduler_metrics_exclude_dp_idle_padding() {
     interpreter();
     let directory = std::env::temp_dir().join(format!("ts-metrics-dp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
     let mut active = vec![Vec::new(); 20];
     active[0].push(EngineRequest::Add(Box::new(request(
         "active",

@@ -47,6 +47,9 @@ fn a_slow_embedding_can_land_after_the_unclaimed_room_timeout() {
         None,
         Duration::from_secs(10),
         true,
+        "rdma",
+        Duration::from_secs(60),
+        Duration::from_secs(120),
     );
     let (mut mesh, group) = single_rank();
     let rid = "slow-embedding";
@@ -246,6 +249,8 @@ fn extra_decode(
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout,
+        // This test bounds the queue wait, not an unacknowledged retirement.
+        pinned_timeout: Duration::ZERO,
         retirement_timeout: None,
         heartbeat_interval: Duration::from_secs(2),
         heartbeat_max_failures: 2,

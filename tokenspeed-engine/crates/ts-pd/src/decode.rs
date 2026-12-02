@@ -46,6 +46,7 @@ use crate::{
     batch::{BatchRows, Staged},
     control::{
         stalled_drains, BootstrapInfo, Draining, PdError, PdEvent, RemotePrefill, TransferPeer,
+        CANCEL_RETRY_INTERVAL, DRAIN_STALL, OBSERVE_DIAGNOSTICS,
     },
     http,
     layout::{
@@ -97,6 +98,24 @@ pub struct DecodeConfig {
     /// retirement; a failed receive still unretired after another such wait
     /// revokes the transfer engine (`Shared::revoke`).
     pub waiting_timeout: Duration,
+    /// How long a failed receive's room may wait for its cancellation
+    /// acknowledgments before it counts in the pinned-rooms gauge, on every
+    /// transport. When no revocation can fence the writers — the transport
+    /// cannot, a revocation failed, could not start, or ran past this same
+    /// budget — nothing in this process can prove no Prefill write still
+    /// reaches the pages, and the rank also logs them
+    /// (`ts_decode_pinned_pages`); withdrawing or restarting the instance is
+    /// the supervisor's decision. The first acknowledgment from each Prefill
+    /// target restarts the room's clock, so a room being worked through a
+    /// queue is not counted; retransmissions add nothing, and traffic on other
+    /// rooms is not progress, since their pages stay unreclaimable all the
+    /// same. The same budget also bounds a revocation that never returns, even
+    /// once no room is left to drain: it holds the rank out of service (no
+    /// room connects, the cache is not released). On a transport whose
+    /// deregistration fences writes, this must exceed `waiting_timeout`;
+    /// startup rejects a smaller value. Zero disables both this bound and
+    /// that one.
+    pub pinned_timeout: Duration,
     /// Optional deadline after a failed receive starts draining. Expiry
     /// fails the engine; it never authorizes reuse of unfenced destination pages.
     pub retirement_timeout: Option<Duration>,
@@ -104,6 +123,26 @@ pub struct DecodeConfig {
     pub heartbeat_interval: Duration,
     /// Failed checks in a row after which a Prefill node counts as lost.
     pub heartbeat_max_failures: u32,
+}
+
+/// One target's first acknowledgment of a room's cancellation, for the log
+/// its caller writes after releasing the state lock.
+struct CancellationAck {
+    room: u64,
+    prefill_rank: i64,
+    acknowledged: usize,
+    targets: usize,
+}
+
+/// The acknowledgment event, written after the state lock is released.
+fn log_cancellation_ack(ack: &CancellationAck) {
+    tracing::info!(
+        room = ack.room,
+        prefill_rank = ack.prefill_rank,
+        acknowledged = ack.acknowledged,
+        targets = ack.targets,
+        "event=ts_decode_cancellation_ack"
+    );
 }
 
 /// A route registration waiting for its targets' replies.
@@ -144,7 +183,13 @@ struct Cancellation {
     /// it too.
     cache_id: String,
     acknowledged: BTreeSet<i64>,
+    /// The room's first cancellation attempt. A drain's budget starts no
+    /// earlier than this, so a send delayed behind other traffic still leaves
+    /// the acknowledgment a full window from the attempt; a failed enqueue is
+    /// retried within the pacing interval.
     sent: Option<Instant>,
+    /// The last send attempt, which paces retransmissions.
+    resent_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -156,6 +201,9 @@ struct State {
     /// keep state: a late report, connection or admission of a room the
     /// loop forgot must not bring it back.
     tracked: HashSet<u64>,
+    /// When each failed room was recorded, for a frozen round to start its
+    /// drain without resetting the bound when the loop resumes.
+    failed_since: HashMap<u64, Instant>,
     /// The tracked requests' rooms, by request.
     rooms_by_rid: HashMap<String, u64>,
     expected: HashMap<u64, BTreeSet<i64>>,
@@ -187,11 +235,32 @@ struct State {
     /// A revocation is replacing the transfer engine ([`Shared::revoke`]):
     /// no room connects, and the cache is not released, until it finished.
     revoking: bool,
-    /// A revocation could not deregister the cache from the engine it
-    /// replaced, whose keys may still reach the cache: it is never released.
-    revocation_unfenced: bool,
+    /// The cache identities whose engine a failed revocation left
+    /// registered, whose keys may still reach the cache: a non-empty set means
+    /// the rank never releases its cache. A failed deregistration has also
+    /// already disconnected that engine's peer sessions while leaving its
+    /// range advertised, so peers may still attempt writes the transport can
+    /// no longer refuse. Only the rooms whose manifests named one of these
+    /// engines lack a fence; rooms under a later engine can still be retired
+    /// by a later revocation.
+    unfenced_caches: HashSet<String>,
     /// When a failed revocation may be tried again.
     revocation_not_before: Option<Instant>,
+    /// When the running revocation began, for [`DecodePeer::check_pinned`]: a
+    /// replacement whose native calls never return fences nothing either.
+    revocation_started: Option<Instant>,
+    /// Whether an attempt since the last one that got as far as replacing the
+    /// transport could not create the fresh engine or never reached a
+    /// conclusion (`ts_decode_revocation_not_started`). A rank that cannot
+    /// start a revocation has no fence to offer, whatever its transport
+    /// claims.
+    revocation_start_failed: bool,
+    /// When each room's cancellation was last acknowledged, by the first ack
+    /// of each Prefill rank (retransmissions add nothing). That first ack
+    /// restarts the room's pinned clock; another room's traffic never does,
+    /// because a rank still serving other requests must not hide pages that
+    /// no write fence protects ([`DecodePeer::check_pinned`]).
+    last_cancellation_ack: HashMap<u64, Instant>,
     /// Rooms whose manifests named a transfer engine that was replaced and
     /// deregistered: no remote write reaches their pages any more.
     revoked: HashSet<u64>,
@@ -208,8 +277,15 @@ impl State {
         if !self.tracked.contains(&room) {
             return;
         }
-        self.rooms.record_failure(room, reason);
+        self.record_failure(room, reason);
         self.rooms.update(room, TransferPoll::Failed);
+    }
+
+    /// Record a room failure and the instant it was observed, so every drain
+    /// starts its budget from that instant.
+    fn record_failure(&mut self, room: u64, reason: impl Into<String>) {
+        self.rooms.record_failure(room, reason);
+        self.failed_since.entry(room).or_insert_with(Instant::now);
     }
 
     fn awaiting_connection(&self, room: u64) -> bool {
@@ -356,21 +432,32 @@ impl State {
         true
     }
 
-    fn acknowledge_cancellation(&mut self, room: u64, cache_id: &str, rank: i64) {
-        if !self
+    fn acknowledge_cancellation(
+        &mut self,
+        room: u64,
+        cache_id: &str,
+        rank: i64,
+    ) -> Option<CancellationAck> {
+        let targets = self
             .targets
             .get(&room)
-            .is_some_and(|targets| targets.iter().any(|target| target.rank == rank))
-        {
-            return;
-        }
-        if let Some(cancellation) = self
+            .filter(|targets| targets.iter().any(|target| target.rank == rank))?;
+        let target_count = targets.len();
+        let cancellation = self
             .cancellations
             .get_mut(&room)
-            .filter(|cancellation| cancellation.cache_id == cache_id)
-        {
-            cancellation.acknowledged.insert(rank);
+            .filter(|cancellation| cancellation.cache_id == cache_id)?;
+        if cancellation.acknowledged.insert(rank) {
+            // A Prefill rank is alive and retired its writes for this room.
+            self.last_cancellation_ack.insert(room, Instant::now());
+            return Some(CancellationAck {
+                room,
+                prefill_rank: rank,
+                acknowledged: cancellation.acknowledged.len(),
+                targets: target_count,
+            });
         }
+        None
     }
 
     fn cancellation_retired(&self, room: u64) -> bool {
@@ -379,6 +466,10 @@ impl State {
         };
         // No manifest ever named these pages. The state lock excludes a
         // concurrent admission, which also checks the cancellation marker.
+        // An admission is recorded only with the targets it is sent to, and
+        // the same lock clears both, so a missing target set is never a
+        // reason to call the pages retired: it withholds retirement like any
+        // unacknowledged writer.
         !self.admissions.contains_key(&room)
             || self.revoked.contains(&room)
             || self.targets.get(&room).is_some_and(|targets| {
@@ -386,6 +477,17 @@ impl State {
                     .iter()
                     .all(|target| cancellation.acknowledged.contains(&target.rank))
             })
+    }
+
+    /// How long the running revocation has run, if one is running: both
+    /// [`DecodePeer::check_pinned`] and [`DecodePeer::check_revocation_hang`]
+    /// bound it by the same budget. `revoking` and `revocation_started` are
+    /// set and cleared together, so an absent start means no running
+    /// revocation.
+    fn revocation_age(&self, now: Instant) -> Option<Duration> {
+        self.revocation_started
+            .filter(|_| self.revoking)
+            .map(|started| now.saturating_duration_since(started))
     }
 
     /// The Prefill node at bootstrap address `addr` is lost: forget its
@@ -427,12 +529,14 @@ impl State {
         self.admissions.remove(&room);
         self.waiting_since.remove(&room);
         self.cancellations.remove(&room);
+        self.last_cancellation_ack.remove(&room);
         self.announced.remove(&room);
         self.notices.remove(&room);
         self.revoked.remove(&room);
         if let Some(rooms) = self.addr_rooms.get_mut(addr) {
             rooms.remove(&room);
         }
+        self.failed_since.remove(&room);
     }
 }
 
@@ -446,6 +550,11 @@ struct Revocation {
     retry_at: Instant,
     /// Whether [`Revocation::end`] ran.
     ended: bool,
+    /// The cache identity whose engine this attempt replaced, once
+    /// [`Transport::install_engine`] ran. An attempt that unwinds after this
+    /// left the replaced engine possibly registered without a deregistration
+    /// proving it can no longer write.
+    replaced_cache_id: Option<String>,
 }
 
 impl Revocation {
@@ -453,6 +562,7 @@ impl Revocation {
     /// `retry_at` is when another revocation may start.
     fn end(&mut self, state: &mut State, retry_at: Option<Instant>) {
         state.revoking = false;
+        state.revocation_started = None;
         state.revocation_not_before = retry_at;
         self.shared.revocation_finished.notify_all();
         self.ended = true;
@@ -470,6 +580,22 @@ impl Drop for Revocation {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        // An attempt that never reached a conclusion — its thread failed to
+        // start, or it unwound. If it had already installed its fresh engine,
+        // the rank still offers a fence for rooms under that engine; only the
+        // cache identity it replaced is unfenced, because it was never
+        // deregistered. Otherwise it could not start a revocation at all:
+        // count it so the rooms it cannot retire are still reported instead
+        // of waiting for an attempt that never finishes
+        // (`DecodePeer::check_pinned`).
+        match self.replaced_cache_id.as_ref() {
+            Some(cache_id) => {
+                state.unfenced_caches.insert(cache_id.clone());
+            }
+            None => {
+                state.revocation_start_failed = true;
+            }
+        }
         let retry_at = self.retry_at;
         self.end(&mut state, Some(retry_at));
     }
@@ -480,6 +606,9 @@ struct Shared {
     state: Mutex<State>,
     local_ip: String,
     engine_rank: i64,
+    /// [`Self::engine_rank`] as the metrics label, formatted once: the
+    /// gauges report it every round.
+    engine_rank_label: String,
     arena_base: u64,
     /// The contract's wire bytes, as registered.
     layout_wire: Vec<u8>,
@@ -624,6 +753,16 @@ impl Shared {
         if !state.tracked.contains(&room) {
             return;
         }
+        // Pace retransmissions before any bookkeeping: a polling round's
+        // failure branch and the recovery tail both call this, and an attempt
+        // within the last second needs no state change or allocation.
+        if state.cancellations.get(&room).is_some_and(|cancellation| {
+            cancellation
+                .resent_at
+                .is_some_and(|at| at.elapsed() < CANCEL_RETRY_INTERVAL)
+        }) {
+            return;
+        }
         if !state.rooms.has_failure(room) {
             state.fail(
                 room,
@@ -644,17 +783,19 @@ impl Shared {
                 cache_id,
                 ..Cancellation::default()
             });
-        if cancellation
-            .sent
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
-        {
-            return;
-        }
-        cancellation.sent = Some(Instant::now());
-        let acknowledged = cancellation.acknowledged.len();
+        let now = Instant::now();
+        cancellation.sent.get_or_insert(now);
+        cancellation.resent_at = Some(now);
+        let acknowledged_ranks = cancellation.acknowledged.clone();
+        let acknowledged = acknowledged_ranks.len();
         let frames = wire::cancellation_frames(room, &cancellation.cache_id);
         if let Some(targets) = state.targets.get(&room) {
-            for target in targets.iter() {
+            // A rank that acknowledged already retired its writes; only the
+            // rest need another request.
+            for target in targets
+                .iter()
+                .filter(|target| !acknowledged_ranks.contains(&target.rank))
+            {
                 // A full queue is retried on the next cancellation poll.
                 let _ = self.transport.sockets.send_coalesced(
                     &target.host,
@@ -908,24 +1049,46 @@ impl Shared {
         if !self.transport.deregistration_fences_writes() {
             return;
         }
+        // Compute the cooldown before marking the rank revoking: a bound that
+        // cannot be scheduled must not leave a revocation that starts and
+        // ends nowhere.
+        let Some(retry_at) = now.checked_add(retry_after) else {
+            tracing::error!(
+                rank = self.engine_rank,
+                retry_s = retry_after.as_secs_f64(),
+                detail = "the revocation retry bound is unschedulable",
+                "event=ts_decode_revocation_not_started"
+            );
+            return;
+        };
         {
             let mut state = self.state();
             if state.revoking || state.revocation_not_before.is_some_and(|at| now < at) {
                 return;
             }
             state.revoking = true;
+            // Stamp the actual start, not the round's captured instant: a
+            // long round (collectives, control handling) must not age a
+            // revocation it only just started.
+            state.revocation_started = Some(Instant::now());
         }
         let mut revocation = Revocation {
             shared: self.clone(),
-            retry_at: now + retry_after,
+            retry_at,
             ended: false,
+            replaced_cache_id: None,
         };
         // A failed spawn drops the revocation, which ends it.
         let spawned = thread::Builder::new()
             .name("ts-pd-revoke".to_owned())
             .spawn(move || revocation.shared.clone().revoke(&mut revocation));
         if let Err(error) = spawned {
-            tracing::error!(%error, "cannot start revoking unacknowledged KV receives");
+            tracing::error!(
+                rank = self.engine_rank,
+                %error,
+                detail = "cannot start revoking unacknowledged KV receives",
+                "event=ts_decode_revocation_not_started"
+            );
         }
     }
 
@@ -946,11 +1109,16 @@ impl Shared {
         let (engine, cache_id) = match fresh {
             Ok(fresh) => fresh,
             Err(error) => {
+                // No fence was installed. Dropping `revocation` counts the
+                // attempt as a start failure (`Revocation::drop`), so until a
+                // later attempt gets further the rank has as little to offer
+                // as a transport that cannot fence its writers
+                // (`DecodePeer::check_pinned`).
                 tracing::error!(
                     rank = self.engine_rank,
                     error,
                     detail = "no fresh transfer engine: the unacknowledged KV receives stay \
-                              pinned until a later revocation",
+                              pinned until a later revocation that starts",
                     "event=ts_decode_revocation_not_started"
                 );
                 return;
@@ -978,10 +1146,20 @@ impl Shared {
                 );
             }
             // New registrations name the fresh engine and identity; no
-            // manifest names the replaced engine from here on.
+            // manifest names the replaced engine from here on. The failures
+            // that could offer no fence before this belong to earlier
+            // attempts; a successful replacement starts the count over.
             let replaced = self.transport.install_engine(engine);
+            state.revocation_start_failed = false;
             let replaced_cache_id = std::mem::replace(&mut state.cache_id, cache_id);
+            // An unwind after this point must unfence the replaced identity,
+            // so record it before anything else runs.
+            revocation.replaced_cache_id = Some(replaced_cache_id.clone());
             state.connections.clear();
+            // Keep the replaced engines for the peer's lifetime before any
+            // later step can unwind: their sessions must not be reused while
+            // a Prefill writer may still hold them.
+            state.revoked_engines.extend(replaced.iter().cloned());
             (replaced, replaced_cache_id, attached.len())
         };
         if let Some(metrics) = &self.metrics {
@@ -996,7 +1174,6 @@ impl Shared {
             .collect();
         let fresh_session = self.transport.session_id();
         let mut state = self.state();
-        state.revoked_engines.extend(replaced);
         // The rooms whose manifests named the replaced engine.
         let named: Vec<u64> = state
             .admissions
@@ -1020,7 +1197,7 @@ impl Shared {
                 revocation.end(&mut state, None);
             }
             Err(error) => {
-                state.revocation_unfenced = true;
+                state.unfenced_caches.insert(replaced_cache_id);
                 tracing::error!(
                     rank = self.engine_rank,
                     error,
@@ -1104,7 +1281,7 @@ impl DecodeOutbox {
                     .to_owned(),
             );
         }
-        if state.revocation_unfenced {
+        if !state.unfenced_caches.is_empty() {
             tracing::error!(
                 rank = self.shared.engine_rank,
                 detail = "a revocation could not deregister the cache from the engine it \
@@ -1133,8 +1310,22 @@ impl DecodeOutbox {
         let cache_id = crate::new_instance_id()
             .map_err(StartError::CacheIdentity)
             .map_err(|error| error.to_string())?;
+        // Checks and replacement share one guard: a room admitted or a
+        // revocation started between them would be fenced against an engine
+        // that no longer exists.
         let mut state = self.shared.state();
+        if state.revoking {
+            return Err("cannot restore the cache while a revocation is running".to_owned());
+        }
+        if !state.tracked.is_empty() {
+            return Err("cannot restore the cache while KV receives are in flight".to_owned());
+        }
         self.shared.transport.restore_regions(true)?;
+        // The wake replaced the engine with one that can fence again: the
+        // failures and cooldown before it described the engine the sleep
+        // released.
+        state.revocation_start_failed = false;
+        state.revocation_not_before = None;
         state.cache_id = cache_id;
         state.connections.clear();
         Ok(())
@@ -1207,18 +1398,34 @@ impl DecodeOutbox {
             tracing::debug!(rid, room, "not pre-allocating an ended request");
             return;
         }
-        state.admissions.insert(room, request_pool_index);
-        state.waiting_since.insert(room, Instant::now());
-        state.rooms.update(room, TransferPoll::WaitingForInput);
+        // A room whose route has not attached has nowhere to send its
+        // manifest, so no Prefill rank can reach its pages. Recording the
+        // admission anyway would leave a room that no writer serves: it
+        // never retires and keeps the cache from being released.
         let targets = state.targets.get(&room).cloned();
         let Some(targets) = targets else {
-            tracing::warn!(
-                rid,
+            tracing::warn!(rid, room, "event=ts_decode_admission_without_route");
+            state.fail(
                 room,
-                "a request without a route reached its remote prefill"
+                "the request reached its remote prefill before its route attached",
             );
             return;
         };
+        if state.attached_caches.get(&room) != Some(&state.cache_id) {
+            // Defense in depth: `revoke` fails every tracked room with
+            // targets before it replaces the cache identity, so a protocol
+            // run never reaches here. A room that survived would have its
+            // manifest name an engine its writes never registered with.
+            tracing::warn!(rid, room, "event=ts_decode_admission_after_cache_replaced");
+            state.fail(
+                room,
+                "the request's route attached under a replaced transfer engine",
+            );
+            return;
+        }
+        state.admissions.insert(room, request_pool_index);
+        state.waiting_since.insert(room, Instant::now());
+        state.rooms.update(room, TransferPoll::WaitingForInput);
         for target in targets.iter() {
             if let Err(error) = self.shared.transport.sockets.send(
                 &target.host,
@@ -1260,6 +1467,17 @@ struct Receiver {
     draining: Option<Draining>,
 }
 
+impl Receiver {
+    /// Start the room's drain at `since` unless one already started.
+    fn start_drain(&mut self, rid: &str, since: Instant) {
+        self.draining.get_or_insert(Draining {
+            rid: rid.to_owned(),
+            room: self.room,
+            since,
+        });
+    }
+}
+
 /// A Decode rank's PD transfer peer.
 pub struct DecodePeer {
     shared: Arc<Shared>,
@@ -1277,6 +1495,20 @@ pub struct DecodePeer {
     active_rooms: HashMap<u64, String>,
     timeout_logged: bool,
     drain_logged_at: Option<Instant>,
+    /// [`DecodeConfig::pinned_timeout`]; zero disables both bounds.
+    pinned_timeout: Duration,
+    /// When the unreclaimable pages were last reported.
+    pinned_logged_at: Option<Instant>,
+    /// The pinned-rooms gauge last reported: a round with no draining room
+    /// still runs the scan when this is nonzero, to reset it.
+    pinned_reported: usize,
+    /// When the hung revocation was last reported.
+    revocation_logged_at: Option<Instant>,
+    /// When the frozen-round diagnostics last ran.
+    observed_at: Option<Instant>,
+    /// When the failed rooms were last advanced. Retransmission is paced at
+    /// one attempt per second, so a polling round need not rescan sooner.
+    failed_advanced_at: Option<Instant>,
 }
 
 impl DecodePeer {
@@ -1284,6 +1516,16 @@ impl DecodePeer {
     /// socket and start the threads.
     pub fn start(config: DecodeConfig) -> Result<(Self, DecodeOutbox), StartError> {
         let layout = Contract::from_wire(&config.layout)?;
+        // The pinned bound only makes sense after a revocation had time to
+        // start; a transport whose deregistration fences writes relies on it.
+        if crate::transport_fences_writes(&config.peer.protocol)
+            && !config.pinned_timeout.is_zero()
+            && config.pinned_timeout <= config.waiting_timeout
+        {
+            return Err(StartError::Config(
+                "pinned_timeout must exceed waiting_timeout on rdma".to_owned(),
+            ));
+        }
         let cache_id = crate::new_instance_id().map_err(StartError::CacheIdentity)?;
         let (incoming, messages) = mpsc::channel::<Vec<bytes::Bytes>>();
         let transport = Transport::start(&config.peer, incoming)?;
@@ -1295,6 +1537,7 @@ impl DecodePeer {
             }),
             local_ip: config.peer.local_ip.clone(),
             engine_rank: config.peer.engine_rank,
+            engine_rank_label: config.peer.engine_rank.to_string(),
             arena_base: config.arena_base,
             layout_wire: config.layout,
             layout,
@@ -1327,7 +1570,13 @@ impl DecodePeer {
                         }
                         Ok(frames) if wire::is_cancellation_ack(&frames) => {
                             match wire::cancellation_ack(&frames) {
-                                Ok((room, cache_id, rank)) => shared.state().acknowledge_cancellation(room, &cache_id, rank),
+                                Ok((room, cache_id, rank)) => {
+                                    let ack =
+                                        shared.state().acknowledge_cancellation(room, &cache_id, rank);
+                                    if let Some(ack) = ack {
+                                        log_cancellation_ack(&ack);
+                                    }
+                                }
                                 Err(error) => tracing::error!(%error, "rejecting a malformed cancellation acknowledgment"),
                             }
                         }
@@ -1375,6 +1624,12 @@ impl DecodePeer {
                 active_rooms: HashMap::new(),
                 timeout_logged: false,
                 drain_logged_at: None,
+                pinned_timeout: config.pinned_timeout,
+                pinned_logged_at: None,
+                pinned_reported: 0,
+                revocation_logged_at: None,
+                observed_at: None,
+                failed_advanced_at: None,
             },
             outbox,
         ))
@@ -1412,19 +1667,278 @@ impl DecodePeer {
             .retain(|addr, _| state.routes.contains_key(addr) || pending.contains(addr.as_str()));
     }
 
-    /// Whether a failed receive has waited the whole receive budget for its
-    /// writers to acknowledge the cancellation while its manifest named the
-    /// current transfer engine: only a revocation can retire it now.
+    /// A room has waited `pinned_timeout` for an acknowledgment of its
+    /// cancellation: on every transport it counts in the pinned-rooms gauge.
+    /// While no fence can retire it, in this process its pages cannot be
+    /// proven reusable, so the rank also logs it; withdrawing or restarting
+    /// the instance is the supervisor's decision, and the gauge is what its
+    /// health signal reads.
+    ///
+    /// The wait is measured per room from the later of its failure, its first
+    /// cancellation attempt and its own last acknowledged cancellation
+    /// ([`State::last_cancellation_ack`]): the first acknowledgment from each
+    /// Prefill target restarts its clock, so a room being worked through a
+    /// queue is progress, and a slow queue is no reason to report it. Another
+    /// room's traffic is not: the pages stay unreclaimable whether or not the
+    /// rest of the rank serves,
+    /// so counting them is what makes the condition visible. Failures that
+    /// ended without a manifest, or under an engine a successful revocation
+    /// replaced, retire locally. A failed revocation records the cache
+    /// identity it left registered in `State::unfenced_caches`, so only the
+    /// rooms whose manifests named that engine are unfenceable; a revocation
+    /// that has run past the pinned budget fences nothing; and one that never
+    /// reached a conclusion fences only what an installed fresh engine
+    /// covers: if it replaced the cache identity, the identity it replaced is
+    /// unfenceable and rooms under the fresh one are not; if it never got
+    /// that far, it has no fence for any room. Any of these lands here too.
+    ///
+    /// Returns the count, for tests and callers without a metrics exporter.
+    fn check_pinned(&mut self, now: Instant) -> usize {
+        if self.pinned_timeout.is_zero() {
+            // The bound is off: report no pinned rooms rather than leaving the
+            // series at its last value.
+            if let Some(metrics) = &self.shared.metrics {
+                metrics.record_pinned_rooms(0, &self.shared.engine_rank_label);
+            }
+            return 0;
+        }
+        let log_due = self
+            .pinned_logged_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= DRAIN_STALL);
+        let (unreclaimable_rooms, count, unfenceable) = {
+            let state = self.shared.state();
+            // A running revocation retires these rooms without their
+            // acknowledgments, unless its own native calls never return. The
+            // same pinned budget bounds it here and in
+            // `check_revocation_hang`, so both reports agree on when the
+            // revocation can no longer fence.
+            let revocation_hung = state
+                .revocation_age(now)
+                .is_some_and(|age| age >= self.pinned_timeout);
+            // Whether a fence is available to this rank at all. A failed
+            // deregistration is per cache identity: it leaves only the rooms
+            // whose manifests named that engine unfenceable, while rooms
+            // under a later engine can still be retired by a later
+            // revocation. This gates the log only: the gauge counts on every
+            // transport, and pages become reusable only through
+            // `State::revoked`.
+            let rank_fences = self.shared.transport.deregistration_fences_writes()
+                && !revocation_hung
+                && !state.revocation_start_failed;
+            let mut unreclaimable_rooms = Vec::new();
+            let mut count = 0usize;
+            let mut unfenceable = 0usize;
+            for receiver in self.receivers.values() {
+                let Some(drain) = receiver.draining.as_ref() else {
+                    continue;
+                };
+                let idle_from = state
+                    .last_cancellation_ack
+                    .get(&drain.room)
+                    .copied()
+                    .filter(|&at| at > drain.since)
+                    .unwrap_or(drain.since);
+                if now.saturating_duration_since(idle_from) < self.pinned_timeout
+                    || state.cancellation_retired(receiver.room)
+                {
+                    continue;
+                }
+                count += 1;
+                let fenceable = rank_fences
+                    && !awaiting_revocation(&state, drain, now, self.waiting_timeout)
+                    // A room with no attached cache never named an engine to
+                    // fence, so it is not known fenceable.
+                    && state
+                        .attached_caches
+                        .get(&drain.room)
+                        .is_some_and(|cache| !state.unfenced_caches.contains(cache));
+                if fenceable {
+                    continue;
+                }
+                unfenceable += 1;
+                if log_due && unreclaimable_rooms.len() < 8 {
+                    // `idle` is the quantity the bound measures; `since` keeps
+                    // the room's whole age available.
+                    unreclaimable_rooms.push(format!(
+                        "{}(room={}, idle={:.0}s, age={:.0}s)",
+                        drain.rid,
+                        drain.room,
+                        now.saturating_duration_since(idle_from).as_secs_f64(),
+                        now.saturating_duration_since(drain.since).as_secs_f64()
+                    ));
+                }
+            }
+            (unreclaimable_rooms, count, unfenceable)
+        };
+        if let Some(metrics) = &self.shared.metrics {
+            metrics.record_pinned_rooms(count, &self.shared.engine_rank_label);
+        }
+        if unfenceable == 0 || !log_due {
+            return count;
+        }
+        self.pinned_logged_at = Some(now);
+        tracing::error!(
+            rank = self.shared.engine_rank,
+            protocol = %self.shared.transport.protocol,
+            unreclaimable_rooms = ?unreclaimable_rooms,
+            count,
+            unreclaimable = unfenceable,
+            pinned_timeout_s = self.pinned_timeout.as_secs_f64(),
+            "event=ts_decode_pinned_pages"
+        );
+        count
+    }
+
+    /// Whether this rank can never release its cache in this process: a
+    /// replaced transfer engine kept it registered after a failed
+    /// deregistration, so sleep and weight replacement stay refused for the
+    /// rest of the process's life. Reported on every poll, and on
+    /// observational rounds at most once a second, independent of the
+    /// revocation and pinned bounds and of whether any room is still
+    /// draining: a failed deregistration outlives both, and a supervisor must
+    /// not lose it when the room-scoped gauges fall back.
+    fn report_unreleasable(&self) {
+        if let Some(metrics) = &self.shared.metrics {
+            let unfenced = !self.shared.state().unfenced_caches.is_empty();
+            metrics.record_unreleasable(unfenced, &self.shared.engine_rank_label);
+        }
+    }
+
+    /// A revocation whose native calls never return fences nothing and holds
+    /// the rank out of service: no room connects and the cache is not
+    /// released until it ends. It is bounded independently of the rooms still
+    /// draining, so a revocation that hangs after its room retired is still
+    /// reported. The gauge carries the condition on every round, so a
+    /// supervisor can act without parsing logs. Returns whether the bound is
+    /// exceeded.
+    fn check_revocation_hang(&mut self, now: Instant) -> bool {
+        let running_for = {
+            let state = self.shared.state();
+            if self.pinned_timeout.is_zero() {
+                None
+            } else {
+                state.revocation_age(now)
+            }
+        };
+        let hung = running_for.is_some_and(|running_for| running_for >= self.pinned_timeout);
+        if let Some(metrics) = &self.shared.metrics {
+            metrics.record_hung_revocation(hung, &self.shared.engine_rank_label);
+        }
+        if !hung {
+            return false;
+        }
+        let running_for = running_for.expect("hung implies a running revocation");
+        if self
+            .revocation_logged_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= DRAIN_STALL)
+        {
+            self.revocation_logged_at = Some(now);
+            tracing::error!(
+                rank = self.shared.engine_rank,
+                protocol = %self.shared.transport.protocol,
+                elapsed_s = running_for.as_secs_f64(),
+                pinned_timeout_s = self.pinned_timeout.as_secs_f64(),
+                "event=ts_decode_revocation_hung"
+            );
+        }
+        true
+    }
+
+    /// The room- and revocation-scoped diagnostics, for the empty-round path
+    /// that already refreshed the unreleasable gauge.
+    fn diagnose_rooms(&mut self, now: Instant) {
+        self.pinned_reported = self.check_pinned(now);
+        self.check_revocation_hang(now);
+    }
+
+    /// Advance every failed room: retransmit the cancellation it owes until
+    /// its targets acknowledge it (a frozen round skips `poll`, which is where
+    /// polling rounds retransmit), and start a fresh drain at the later of the
+    /// failure and the first cancellation attempt, so the acknowledgment
+    /// window is real and the budget is not reset when the loop resumes.
+    fn advance_failed_rooms(&mut self) {
+        let failed: Vec<(String, u64, Instant, bool, bool)> = {
+            let state = self.shared.state();
+            // Rounds with no recorded failure owe no cancellation: skip the
+            // receiver scan.
+            if state.failed_since.is_empty() {
+                return;
+            }
+            self.receivers
+                .iter()
+                .filter_map(|(rid, receiver)| {
+                    state.failed_since.get(&receiver.room).map(|&since| {
+                        (
+                            rid.clone(),
+                            receiver.room,
+                            since,
+                            receiver.draining.is_none(),
+                            state.cancellation_retired(receiver.room),
+                        )
+                    })
+                })
+                .collect()
+        };
+        for (rid, room, failed_at, missing_drain, retired) in failed {
+            // Retransmit until every attached target acknowledges: a room
+            // that named no pages may already be retired for page safety and
+            // still owe its Prefill ranks a cancellation they never received.
+            // `Shared::cancel` paces attempts and skips acknowledged targets.
+            self.shared.cancel(room);
+            // A retired room owes nothing: the next poll ends it, and a drain
+            // started here would only keep the scans running while frozen.
+            // Re-check after the send: `cancel` creates the room's
+            // cancellation, which retires a room that never admitted pages.
+            if missing_drain && !retired && !self.shared.state().cancellation_retired(room) {
+                let since = drain_start(&self.shared, room, failed_at);
+                if let Some(receiver) = self.receivers.get_mut(&rid) {
+                    receiver.start_drain(&rid, since);
+                }
+            }
+        }
+    }
+
+    /// The recovery state transition every round runs. A frozen round skips
+    /// only the data-plane poll; the cancellations a failed room owes, a due
+    /// revocation, and the diagnostics are not skipped, because native writes
+    /// and revocation threads do not pause with forward planning.
+    fn advance_recovery(&mut self, now: Instant) {
+        // A failed room's cancellation is retransmitted at most once per
+        // second; polling rounds run far more often than that.
+        if self
+            .failed_advanced_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= CANCEL_RETRY_INTERVAL)
+        {
+            self.failed_advanced_at = Some(now);
+            self.advance_failed_rooms();
+        }
+        // Only a draining room can owe a revocation or a pinned report: skip
+        // the receiver scans when none is, unless the last reported gauge
+        // must fall back to zero.
+        let draining = self
+            .receivers
+            .values()
+            .any(|receiver| receiver.draining.is_some());
+        if draining && self.needs_revocation(now) {
+            Shared::start_revocation(&self.shared, now, self.waiting_timeout);
+        }
+        if draining || self.pinned_reported != 0 {
+            self.pinned_reported = self.check_pinned(now);
+        }
+        // A hung revocation outlives its rooms; report it in every round.
+        self.check_revocation_hang(now);
+    }
+
+    /// Whether a room has waited the receive budget for its writers to
+    /// acknowledge the cancellation while its manifest named the current
+    /// transfer engine: only a revocation can retire it now.
     fn needs_revocation(&self, now: Instant) -> bool {
         let state = self.shared.state();
         self.receivers.values().any(|receiver| {
             receiver
                 .draining
                 .as_ref()
-                .is_some_and(|drain| now - drain.since >= self.waiting_timeout)
-                && !state.cancellation_retired(receiver.room)
-                && state.admissions.contains_key(&receiver.room)
-                && state.attached_caches.get(&receiver.room) == Some(&state.cache_id)
+                .is_some_and(|drain| awaiting_revocation(&state, drain, now, self.waiting_timeout))
         })
     }
 
@@ -1455,6 +1969,34 @@ pub(crate) fn join_host_port(host: &str, port: u16) -> String {
     }
 }
 
+/// Whether `drain` still waits for a revocation that has not started.
+fn awaiting_revocation(
+    state: &State,
+    drain: &Draining,
+    now: Instant,
+    waiting_timeout: Duration,
+) -> bool {
+    !state.revoking
+        && now.saturating_duration_since(drain.since) >= waiting_timeout
+        && !state.cancellation_retired(drain.room)
+        && state.admissions.contains_key(&drain.room)
+        && state.attached_caches.get(&drain.room) == Some(&state.cache_id)
+}
+
+/// When a drain's budget starts: the later of the failure it serves and the
+/// room's first cancellation attempt. Later retransmissions do not move it,
+/// so an acknowledgment always gets its window.
+fn drain_start(shared: &Shared, room: u64, fallback: Instant) -> Instant {
+    let state = shared.state();
+    let failed = state.failed_since.get(&room).copied().unwrap_or(fallback);
+    let sent = state
+        .cancellations
+        .get(&room)
+        .and_then(|cancellation| cancellation.sent)
+        .unwrap_or(failed);
+    failed.max(sent)
+}
+
 impl TransferPeer for DecodePeer {
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError> {
         self.register_at_route(rid, bootstrap, None)
@@ -1478,7 +2020,7 @@ impl TransferPeer for DecodePeer {
             )));
         }
         self.reap_connect_workers();
-        let addr = join_host_port(&bootstrap.host, bootstrap.port);
+        let addr = crate::net::join_host_port(&bootstrap.host, bootstrap.port);
         {
             let mut state = self.shared.state();
             state.tracked.insert(room);
@@ -1521,11 +2063,22 @@ impl TransferPeer for DecodePeer {
     }
 
     fn poll(&mut self, mesh: &mut Mesh, replica: &Group) -> Result<Vec<PdEvent>, PdError> {
+        let now = Instant::now();
+        // A failed deregistration keeps the whole cache unreleasable; report
+        // it even when this round returns early on an error.
+        self.report_unreleasable();
         if self.order.is_empty() {
+            // The unreleasable gauge was just refreshed; only the room- and
+            // revocation-scoped checks remain. A hung revocation holds the
+            // rank out of service even after every request ended. The pinned
+            // check here is defensive: `order` and `receivers` are populated
+            // and retired together, and the round that retires the last room
+            // already clears the gauge at its tail, so this only guards a
+            // stale value.
+            self.diagnose_rooms(now);
             self.reap_connect_workers();
             return Ok(Vec::new());
         }
-        let now = Instant::now();
         let mut polls = Vec::with_capacity(self.order.len());
         {
             let mut state = self.shared.state();
@@ -1549,10 +2102,11 @@ impl TransferPeer for DecodePeer {
                             status
                         }
                         TransferPoll::Bootstrapping | TransferPoll::Bootstrapped
-                            if now - receiver.noticed.unwrap_or(receiver.started)
-                                >= self.waiting_timeout =>
+                            if now.saturating_duration_since(
+                                receiver.noticed.unwrap_or(receiver.started),
+                            ) >= self.waiting_timeout =>
                         {
-                            state.rooms.record_failure(
+                            state.record_failure(
                                 receiver.room,
                                 "Decode timed out before publishing its cache manifest".to_owned(),
                             );
@@ -1566,7 +2120,7 @@ impl TransferPeer for DecodePeer {
                             let waited = state
                                 .waiting_since
                                 .get(&receiver.room)
-                                .map(|since| now - *since);
+                                .map(|since| now.saturating_duration_since(*since));
                             match waited {
                                 Some(waited) if waited >= self.waiting_timeout => {
                                     if !self.timeout_logged {
@@ -1578,7 +2132,7 @@ impl TransferPeer for DecodePeer {
                                              longer TTFT is acceptable."
                                         );
                                     }
-                                    state.rooms.record_failure(
+                                    state.record_failure(
                                         receiver.room,
                                         format!(
                                             "Request {} timed out after {:.1}s in \
@@ -1667,11 +2221,13 @@ impl TransferPeer for DecodePeer {
             } else if poll == TransferPoll::Failed {
                 if receiver.local != TransferPoll::Failed {
                     receiver.local = TransferPoll::Failed;
-                    receiver.draining = Some(Draining {
-                        rid: rid.clone(),
-                        room: receiver.room,
-                        since: now,
-                    });
+                    // A cancellation, or a failure the status thread recorded
+                    // while the loop was paused, may already have timed the
+                    // drain; keep that time rather than delaying the clock to
+                    // this round.
+                    let room = receiver.room;
+                    let since = drain_start(&self.shared, room, now);
+                    receiver.start_drain(rid, since);
                     let reason = self
                         .shared
                         .state()
@@ -1739,9 +2295,13 @@ impl TransferPeer for DecodePeer {
         for rid in ended {
             self.forget(&rid);
         }
-        if self.needs_revocation(now) {
-            Shared::start_revocation(&self.shared, now, self.waiting_timeout);
-        }
+        // The round's replica collectives can block: refresh the clock so the
+        // revocation budget and diagnostics see the elapsed time.
+        let now = Instant::now();
+        // The tail runs the same recovery transition as a frozen round: this
+        // round may have ended a room, a revocation may be due, and a
+        // revocation thread may have failed meanwhile.
+        self.advance_recovery(now);
         self.reap_connect_workers();
         let stalled = stalled_drains(
             self.order
@@ -1756,6 +2316,23 @@ impl TransferPeer for DecodePeer {
                 .report_retirement_stall("pd_receive", &stalled);
         }
         Ok(events)
+    }
+
+    fn observe(&mut self) {
+        // The paused loop runs every millisecond; unchanged gauges need no
+        // refresh, and a coalesced round still reports within a second.
+        let now = Instant::now();
+        if self
+            .observed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < OBSERVE_DIAGNOSTICS)
+        {
+            return;
+        }
+        self.observed_at = Some(now);
+        // Polling rounds report this at entry; a frozen round has no poll,
+        // and the gauge must still advance while the loop is paused.
+        self.report_unreleasable();
+        self.advance_recovery(now);
     }
 
     fn record_usage(
@@ -1778,7 +2355,13 @@ impl TransferPeer for DecodePeer {
     fn cancel(&mut self, rid: &str) {
         if let Some(receiver) = self.receivers.get_mut(rid) {
             receiver.concluded = Some(TransferPoll::Failed);
-            self.shared.cancel(receiver.room);
+            // A frozen round runs the same recovery transition, so the drain
+            // starts here: a cancellation during a pause is still bounded and
+            // reported without waiting for the loop to resume.
+            let room = receiver.room;
+            self.shared.cancel(room);
+            let since = drain_start(&self.shared, room, Instant::now());
+            receiver.start_drain(rid, since);
         }
     }
 
@@ -1899,6 +2482,43 @@ mod tests {
         assert!(!state.attach(1, "prefill:80", &route(), Arc::new(Vec::new())));
         assert_eq!(state.rooms.get(1), Some(TransferPoll::Failed));
         assert!(state.targets.is_empty());
+    }
+
+    #[test]
+    fn a_drain_waits_for_every_attached_target_to_acknowledge() {
+        let mut state = State::default();
+        state.tracked.insert(1);
+        state.rooms.update(1, TransferPoll::Failed);
+        state.admissions.insert(1, 3);
+        state.cancellations.insert(
+            1,
+            Cancellation {
+                cache_id: "cache".to_owned(),
+                ..Cancellation::default()
+            },
+        );
+        // An admission is recorded only with the route its manifest is sent
+        // to, and the same lock clears both: a missing target set withholds
+        // retirement like any unacknowledged writer instead of releasing
+        // pages no local state proves safe.
+        assert!(!state.cancellation_retired(1));
+        state.targets.insert(
+            1,
+            Arc::new(vec![Target {
+                rank: 0,
+                host: "prefill".to_owned(),
+                port: 80,
+                is_dummy: false,
+            }]),
+        );
+        assert!(!state.cancellation_retired(1));
+        state
+            .cancellations
+            .get_mut(&1)
+            .expect("the room's cancellation")
+            .acknowledged
+            .insert(0);
+        assert!(state.cancellation_retired(1));
     }
 
     #[test]

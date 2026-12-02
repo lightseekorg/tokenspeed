@@ -385,11 +385,27 @@ pub fn parse_uint(frame: &[u8], maximum: u64) -> Option<u64> {
     (value <= maximum).then_some(value)
 }
 
+/// `host:port`, bracketing an IPv6 host.
+pub(crate) fn join_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn a_host_port_brackets_an_ipv6_host() {
+        assert_eq!(join_host_port("::1", 80), "[::1]:80");
+        assert_eq!(join_host_port("[::1]", 80), "[::1]:80");
+        assert_eq!(join_host_port("host", 80), "host:80");
+    }
 
     #[test]
     fn official_zeromq_push_and_pull_interoperate_with_pd() {

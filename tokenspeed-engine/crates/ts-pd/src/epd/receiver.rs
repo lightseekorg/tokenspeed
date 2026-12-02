@@ -243,15 +243,6 @@ struct Shared {
     state: Mutex<State>,
 }
 
-/// `host:port`, with an IPv6 host in brackets.
-fn join_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
 fn integer(value: &serde_json::Value) -> Option<i64> {
     value
         .as_i64()
@@ -912,7 +903,7 @@ impl EmbeddingReceiver for Receiver {
                 .send(Connect::Room(
                     item.room,
                     generation,
-                    join_host_port(&item.host, item.port),
+                    crate::net::join_host_port(&item.host, item.port),
                 ))
                 .is_err()
             {

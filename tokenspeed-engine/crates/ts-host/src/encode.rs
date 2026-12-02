@@ -32,7 +32,6 @@
 use std::{
     sync::{atomic::AtomicBool, mpsc, Arc, Mutex, MutexGuard},
     thread,
-    time::Duration,
 };
 
 use bytes::Bytes;
@@ -133,7 +132,11 @@ impl Settings {
                 },
                 bootstrap_url: get("bootstrap_url")?.extract()?,
                 tp_size: tp_ranks.len() as i64,
-                bootstrap_timeout: Duration::from_secs_f64(get("bootstrap_timeout_s")?.extract()?),
+                bootstrap_timeout: crate::pd::checked_seconds(
+                    get("bootstrap_timeout_s")?.extract()?,
+                    "bootstrap_timeout_s",
+                )
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)?,
                 transfer_workers: get("transfer_workers")?.extract()?,
             },
             config: EncodeConfig {

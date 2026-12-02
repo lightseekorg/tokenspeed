@@ -28,7 +28,12 @@
 //! rank), and the peer plans and sends it. Nothing in the peer calls into
 //! Python.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyBytes};
 use ts_control::output::Role;
@@ -189,8 +194,20 @@ impl Outbox {
     }
 }
 
-fn seconds(value: f64) -> Duration {
-    Duration::from_secs_f64(value.max(0.0))
+pub(crate) fn checked_seconds(value: f64, name: &str) -> Result<Duration, String> {
+    if !(value.is_finite() && value >= 0.0) {
+        return Err(format!("{name} must be >= 0, got {value}"));
+    }
+    let duration = Duration::try_from_secs_f64(value)
+        .map_err(|error| format!("{name} is out of range: {error}"))?;
+    if Instant::now().checked_add(duration).is_none() {
+        return Err(format!("{name} is too large to schedule: {value}"));
+    }
+    Ok(duration)
+}
+
+fn seconds(value: f64, name: &str) -> PyResult<Duration> {
+    checked_seconds(value, name).map_err(PyRuntimeError::new_err)
 }
 
 fn contract(settings: &Bound<'_, PyAny>, name: &str) -> PyResult<Contract> {
@@ -232,7 +249,7 @@ fn receiver_config(epd: &Bound<'_, PyAny>) -> PyResult<ReceiverConfig> {
         shard: epd.getattr("shard")?.extract()?,
         pool: region("pool_base", "slot_bytes")?,
         deepstack_pool: region("deepstack_base", "deepstack_slot_bytes")?,
-        timeout: seconds(epd.getattr("timeout_s")?.extract()?),
+        timeout: seconds(epd.getattr("timeout_s")?.extract()?, "timeout_s")?,
     })
 }
 
@@ -319,11 +336,17 @@ pub fn start(
                     .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
                 bootstrap_timeout: seconds(
                     role_settings.getattr("bootstrap_timeout_s")?.extract()?,
-                ),
+                    "bootstrap_timeout_s",
+                )?,
                 failed_session_ttl: seconds(
                     role_settings.getattr("failed_session_ttl_s")?.extract()?,
-                ),
+                    "failed_session_ttl_s",
+                )?,
                 transfer_workers: role_settings.getattr("transfer_workers")?.extract()?,
+                write_timeout: seconds(
+                    role_settings.getattr("write_timeout_s")?.extract()?,
+                    "write_timeout_s",
+                )?,
                 layerwise,
             };
             let (peer, prefill_outbox) =
@@ -362,14 +385,23 @@ pub fn start(
                     .to_vec(),
                 tp_size: role_settings.getattr("tp_size")?.extract()?,
                 tp_rank: role_settings.getattr("tp_rank")?.extract()?,
-                waiting_timeout: seconds(role_settings.getattr("waiting_timeout_s")?.extract()?),
+                waiting_timeout: seconds(
+                    role_settings.getattr("waiting_timeout_s")?.extract()?,
+                    "waiting_timeout_s",
+                )?,
+                pinned_timeout: seconds(
+                    role_settings.getattr("pinned_timeout_s")?.extract()?,
+                    "pinned_timeout_s",
+                )?,
                 retirement_timeout: role_settings
                     .getattr("retirement_timeout_s")?
                     .extract::<Option<f64>>()?
-                    .map(seconds),
+                    .map(|value| seconds(value, "retirement_timeout_s"))
+                    .transpose()?,
                 heartbeat_interval: seconds(
                     role_settings.getattr("heartbeat_interval_s")?.extract()?,
-                ),
+                    "heartbeat_interval_s",
+                )?,
                 heartbeat_max_failures: role_settings
                     .getattr("heartbeat_max_failures")?
                     .extract()?,
@@ -395,5 +427,25 @@ pub fn start(
         other => Err(PyRuntimeError::new_err(format!(
             "no PD peer for mode {other}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checked_seconds;
+    use std::time::Duration;
+
+    #[test]
+    fn a_duration_must_be_nonnegative_and_in_range() {
+        assert!(checked_seconds(-1.0, "x").is_err());
+        assert!(checked_seconds(f64::NAN, "x").is_err());
+        assert!(checked_seconds(f64::INFINITY, "x").is_err());
+        assert!(checked_seconds(1e300, "x").is_err());
+        assert!(checked_seconds(1e19, "x").is_err());
+        assert_eq!(checked_seconds(0.0, "x").unwrap(), Duration::ZERO);
+        assert_eq!(
+            checked_seconds(1.5, "x").unwrap(),
+            Duration::from_millis(1500)
+        );
     }
 }
