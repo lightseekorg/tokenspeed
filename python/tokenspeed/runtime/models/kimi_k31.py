@@ -498,14 +498,17 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
     def kvp_decode_exchange_bytes(self, max_rows: int) -> int:
         """Bytes one rank sends in this layer's largest KVP decode exchange of
         up to ``max_rows`` rows: the owned top-k's score gather with the
-        query heads riding it (at most two bytes a value), or the records
-        core's key splits, which lead with the records. Zero where gfx950's
-        records core does not run."""
+        query heads riding it (at most two bytes a value), or, where gfx950's
+        records core runs, its key splits, which lead with the records. Zero
+        off CDNA4 and CDNA5."""
         degree = self.mapping.attn.kvp_size
-        if max_rows <= 0 or not current_platform().is_cdna4:
+        platform = current_platform()
+        if max_rows <= 0 or not (platform.is_cdna4 or platform.is_cdna5):
             return 0
         head_dim = self.kv_lora_rank + self.qk_rope_head_dim
         gather = max_rows * (self.index_topk * 4 + self.num_local_heads * head_dim * 2)
+        if not platform.is_cdna4:
+            return gather
         records = max(
             dsa_decode_dcp_records_workspace_bytes(
                 tokens=rows,

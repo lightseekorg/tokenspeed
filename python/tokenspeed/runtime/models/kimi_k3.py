@@ -5556,6 +5556,8 @@ class KimiLinearModel(nn.Module):
     ) -> _ShardedResidualStream | None:
         """Let prefill MoE tails keep the residual row-sharded between layers."""
         rows = hidden_states.shape[0]
+        # The tails mix the next layer's input with gfx950's AttnRes row mix
+        # (``k3_row_mix_supported``), so the stream stays on CDNA4.
         if (
             rows < _K3_SHARDED_RESIDUAL_MIN_TOKENS
             or get_is_capture_mode()
