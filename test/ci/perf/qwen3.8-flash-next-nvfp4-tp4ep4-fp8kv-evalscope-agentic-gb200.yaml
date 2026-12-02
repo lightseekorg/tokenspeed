@@ -15,7 +15,6 @@ model_sources:
 runner:
   labels:
     - slurm-gb200-4gpu
-optional: true
 env:
   CI: "true"
 install:
