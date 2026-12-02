@@ -22,7 +22,7 @@
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.gemm import plan_dense_gemm
+from tokenspeed_kernel.ops.gemm.w8a16 import plan_w8a16_fp8_block_mm
 from tokenspeed_kernel.selection import NoKernelFoundError
 
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
@@ -34,17 +34,12 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 @pytest.mark.parametrize("numerics", ["auto", "rl-bitwise"])
 def test_linear_preserves_storage_across_updates(monkeypatch, numerics):
     monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
-    # A device without a batch-invariant BF16 GEMM must reject this envelope.
+    # A device without an invariant fused or composite plan rejects this envelope.
     requires_unavailable_plan = False
     if numerics == "rl-bitwise":
         try:
-            plan_dense_gemm(
-                mode="mm",
-                input_size=256,
-                output_size=256,
-                dtype=torch.bfloat16,
-                batch_size=None,
-                batch_invariant=True,
+            plan_w8a16_fp8_block_mm(
+                input_size=256, output_size=256, batch_invariant=True
             )
         except NoKernelFoundError:
             requires_unavailable_plan = True
@@ -83,9 +78,15 @@ def test_linear_preserves_storage_across_updates(monkeypatch, numerics):
         ).bfloat16()
         from tokenspeed_kernel.ops.gemm import mm
 
-        expected = mm(x, expected_weight, plan=layer.quant_method.kernel_plan)
         actual, _ = layer(x)
-        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        plan = layer.quant_method.kernel_plan
+        if plan.mode == "mm":
+            expected = mm(x, expected_weight, plan=plan)
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        else:
+            # Fused providers may use a different reduction order from dense GEMM.
+            expected = torch.mm(x.float(), expected_weight.float().T).bfloat16()
+            torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
         if numerics == "rl-bitwise":
             single, _ = layer(x[:1])
             assert torch.equal(single.view(torch.int16), actual[:1].view(torch.int16))
@@ -113,6 +114,44 @@ def test_checkpoint_interpretation_requires_explicit_weight_only_mode():
         W8A16Fp8BlockConfig.from_config(config | {"weight_block_size": [64, 128]})
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dense_tp_down_projection_loads_full_k_block_weights(monkeypatch):
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.deepseek_v3 import DeepseekV3MLP
+
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    mapping = Mapping(rank=2, world_size=4, attn_tp_size=1, dense_tp_size=4)
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        with torch.device("cuda"):
+            mlp = DeepseekV3MLP(
+                1024,
+                512,
+                "silu",
+                mapping,
+                W8A16Fp8BlockConfig(ignored_layers=[]),
+                "mlp",
+                False,
+                batch_invariant=True,
+            )
+    finally:
+        torch.set_default_dtype(previous)
+    layer = mlp.down_proj
+    codes = torch.randn(1024, 512, device="cuda").to(torch.float8_e4m3fn)
+    scales = torch.rand(8, 4, device="cuda") * 0.1 + 0.01
+    layer.weight.weight_loader(layer.weight, codes)
+    layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, scales)
+    layer.quant_method.process_weights_after_loading(layer)
+    x = torch.randn(7, 512, device="cuda", dtype=torch.bfloat16)
+    weight = (
+        codes.float() * scales.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    ).bfloat16()
+    expected = (x.float() @ weight[512:768].float().T).bfloat16()
+    actual, _ = layer(x)
+    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+
+
 def test_launch_parser_accepts_weight_only_block_mode():
     import argparse
 
@@ -124,3 +163,145 @@ def test_launch_parser_accepts_weight_only_block_mode():
         ["--model", "/checkpoint", "--quantization", "w8a16_fp8_block"]
     )
     assert args.quantization == "w8a16_fp8_block"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_w8a16_partial_blocks_keep_composite_projection_and_bias():
+    from tokenspeed_kernel.ops.gemm import mm, plan_dense_gemm
+    from tokenspeed_kernel.ops.gemm.w8a16 import (
+        w8a16_fp8_block_mm,
+    )
+
+    # Exercise composite behavior independently of registered fused providers.
+    # Partial blocks, non-contiguous input rows and an empty batch stay valid.
+    with torch.device("cuda"):
+        codes = torch.randn(129, 257).to(torch.float8_e4m3fn)
+        scales = torch.rand(2, 3, dtype=torch.float32) * 0.1 + 0.01
+        x = torch.randn(5, 514, dtype=torch.bfloat16)[:, ::2]
+        bias = torch.randn(129, dtype=torch.bfloat16)
+    plan = plan_dense_gemm(
+        mode="mm",
+        input_size=257,
+        output_size=129,
+        dtype=torch.bfloat16,
+        batch_size=None,
+        batch_invariant=False,
+    )
+    weight = (
+        codes.float()
+        * scales.repeat_interleave(128, 0).repeat_interleave(128, 1)[:129, :257]
+    ).bfloat16()
+    actual = w8a16_fp8_block_mm(x, codes, scales, bias=bias, plan=plan)
+    expected = mm(x, weight, bias=bias, plan=plan)
+    assert torch.equal(actual, expected)
+    assert w8a16_fp8_block_mm(x[:0], codes, scales, bias=bias, plan=plan).shape == (
+        0,
+        129,
+    )
+    with pytest.raises(ValueError, match="matching FP32"):
+        w8a16_fp8_block_mm(x, codes, scales[:, :1], bias=bias, plan=plan)
+    with pytest.raises(ValueError, match="bias"):
+        w8a16_fp8_block_mm(x, codes, scales, bias=bias[:1], plan=plan)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_w8a16_explicit_unavailable_kernel_is_not_replaced():
+    from tokenspeed_kernel.ops.gemm.w8a16 import plan_w8a16_fp8_block_mm
+    from tokenspeed_kernel.selection import kernel_override
+
+    with kernel_override("gemm", "w8a16_fp8_block_mm", "missing_w8a16_test_kernel"):
+        with pytest.raises(NoKernelFoundError):
+            plan_w8a16_fp8_block_mm(
+                input_size=256, output_size=256, batch_invariant=False
+            )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("offset_input", [None, "codes", "scales", "all"])
+def test_weight_loading_validates_alignment_for_selected_plan(
+    monkeypatch, fused, offset_input
+):
+    from tokenspeed_kernel.ops.gemm import plan_dense_gemm
+    from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
+    from tokenspeed_kernel.selection import kernel_override
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+
+    def reference_projection(x, codes, scales, out):
+        weight = (
+            codes.float() * scales.repeat_interleave(128, 0).repeat_interleave(128, 1)
+        ).bfloat16()
+        out.copy_((x.float() @ weight.float().T).bfloat16())
+
+    # Bind a real reference provider without requiring an optional fused library.
+    registry = KernelRegistry.get()
+    snapshot = registry.snapshot()
+    try:
+        registry.register(
+            KernelSpec(
+                name="reference_w8a16_load_alignment",
+                family="gemm",
+                mode="w8a16_fp8_block_mm",
+                solution="reference",
+                format_signatures=frozenset(
+                    {
+                        format_signature(
+                            a=dense_tensor_format(torch.bfloat16),
+                            b=dense_tensor_format(torch.float8_e4m3fn),
+                            scales=dense_tensor_format(torch.float32),
+                        )
+                    }
+                ),
+            ),
+            reference_projection,
+        )
+        with torch.device("cuda"), kernel_override(
+            "gemm", "w8a16_fp8_block_mm", "reference_w8a16_load_alignment"
+        ):
+            layer = ReplicatedLinear(
+                256,
+                256,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=W8A16Fp8BlockConfig(ignored_layers=[]),
+                prefix="ffn",
+            )
+    finally:
+        registry.restore(snapshot)
+    if not fused:
+        # Explicitly cover the composite even when a fused provider is installed.
+        layer.quant_method.kernel_plan = plan_dense_gemm(
+            mode="mm",
+            input_size=256,
+            output_size=256,
+            dtype=torch.bfloat16,
+            batch_size=None,
+            batch_invariant=False,
+        )
+    layer.weight.data.copy_(
+        torch.randn(256, 256, device="cuda").to(torch.float8_e4m3fn)
+    )
+    layer.weight_scale_inv.data.fill_(0.125)
+    for name, tensor in (("codes", layer.weight), ("scales", layer.weight_scale_inv)):
+        if offset_input in (name, "all"):
+            storage = tensor.new_empty(tensor.numel() + 1)
+            view = storage[1:].view(tensor.shape)
+            view.copy_(tensor)
+            tensor.data = view
+            assert tensor.is_contiguous() and tensor.data_ptr() % 16 != 0
+    addresses = [p.data_ptr() for p in layer.parameters()]
+    if fused and offset_input is not None:
+        # Loading must fail before the first forward, without replacing storage.
+        operand = "codes" if offset_input == "all" else offset_input
+        with pytest.raises(ValueError, match=f"16-byte-aligned {operand}"):
+            layer.quant_method.process_weights_after_loading(layer)
+    else:
+        layer.quant_method.process_weights_after_loading(layer)
+        x = torch.randn(3, 256, dtype=torch.bfloat16, device="cuda")
+        weight = (layer.weight.float() * 0.125).bfloat16()
+        expected = (x.float() @ weight.float().T).bfloat16()
+        actual, _ = layer(x)
+        torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+    assert [p.data_ptr() for p in layer.parameters()] == addresses

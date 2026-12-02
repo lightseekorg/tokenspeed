@@ -1873,6 +1873,11 @@ cleanup runs outside the callback.
 In particular, a signal can interrupt a buffered stderr write. Logging again
 can raise before the callback records a failure or requests shutdown.
 
+The headless readiness wait also stops once the launcher records a shutdown
+request. The launcher then supervises ranks using the grace period measured
+from the first request, including ranks blocked in startup with their ready
+pipe open.
+
 While serving generation, a fatal control-loop or forward-thread error
 signals the owning launcher once from the thread that detects it. The
 signal requires no Python call and precedes the Rust error log and any wait
@@ -2141,6 +2146,37 @@ same prefix in the same generation. Only a newer offer with exactly the original
 boundary, prefix and page manifest can be pinned. All holder members revalidate
 their own pages while acquiring references. A partial PIN aborts the group and
 releases acquired references. A live offer takes the original direct PIN path.
+
+
+## Request metric classification
+
+Multimodal-enabled ingress snapshots the request media type before consuming the
+payload. Video takes precedence over other media in mixed requests. Request state
+retains this classification through remote
+encoding, cached execution and completion. The output processor emits additional
+classified TTFT, output-chunk TPOT and per-ended-request prompt length samples.
+They retain the original role boundaries; the unclassified series are unchanged.
+The metrics relay carries a bounded `request_type` of `text`, `multimodal` or `video`;
+reporter-specific names belong to the output plugin. Pre-extracted frames are video when the processor marks their item as video;
+ordinary image items stay multimodal, without guessing from timestamp text.
+Packers preserve video precedence with `metric_has_video`, a CPU int64 tensor
+of shape `[1]` and value 1 in item metadata. This statistics-only marker survives
+prepared metadata and cache transport without changing execution modality, pad
+IDs, draft input restoration or encoder batching.
+The marker is an external producer contract: packers must emit the exact tensor
+encoding above, and producer integration tests must cover metadata transport.
+Absent or malformed markers do not imply video; an explicit video item still
+classifies the request as video. Do not infer media types from timestamp text.
+
+`multimodal` means non-video media, including audio, not exclusively images.
+An image-specific reporter name is only appropriate for deployments whose
+supported non-video inputs are images. Audio-specific series are out of scope.
+Classification is enabled only for multimodal engines: text-only requests to
+such engines receive `text`, whereas `--language-model-only` deployments keep
+only the existing unclassified series. This intentionally avoids adding a
+second set of observations to text-only engines.
+Classified TTFT and TPOT histograms share the unclassified series' bucket bounds;
+relay events retain each original sample value.
 
 ## Process replacement boundary
 
