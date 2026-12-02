@@ -1019,36 +1019,39 @@ an empty decoder eagerly. Both encoder paths read positions from `InputBuffers`,
 including M-RoPE positions prepared in place. V4.1 narrowing reads encoder
 activations and DSpark taps directly after replay, before another graph reuses
 their storage. Each decoder bucket receives its selected rows in a leading view
-of persistent buffers sized for the widest bucket. The narrowing and decoder
-stages size their own collectives from their row counts
-(`report_collective_sizing`). The decoder graph replays with the narrowed
-row count as its valid rows, so its breaks scrub the static tail. Layers
-read their row plan from the live context on every replay. Capture runs
-narrowing before each decoder run so V4.1's reuse layers read the current
+of persistent buffers sized for the widest bucket. Encoder replay and eager
+narrowing run under the encoder-bucket pin (`_padded_to`, leaving
+`global_decoder_rows` unpinned), and the decoder graph replays under
+`_padded_decoder_to` (pinning `global_num_tokens` and `global_decoder_rows` to
+`[decoder_bucket] * world_size`), with the narrowed row count as its valid rows
+so its breaks scrub the static tail. A forward whose global max narrowed rows
+exceed the largest decoder bucket runs its decoder stage eagerly on the unpinned
+live context; when every DP rank has 0 decoder rows, all ranks skip the
+narrowing FFN and decoder layers in lockstep. Layers read their row plan from
+the live context on every replay. Capture runs segments while capturing
+(`run_segments_while_capturing=True`) under `capture_error_mode="thread_local"`
+so breaks never read stale pool storage and background NCCL event queries cannot
+invalidate capture, and runs narrowing on the capture stream before synchronizing
+and entering each decoder capture so V4.1's reuse layers read the current
 source's index selection before a later source overwrites it.
 
-Under attention DP, all ranks use the scheduler's maximum input count for the
-encoder. Before the target forward, one `MAX` on a dedicated Gloo group
-combines the actual decoder row counts and veto flags. All ranks use the
-largest count for the decoder, unless any rank vetoes replay and the whole
-round runs eagerly. If that count is zero, every rank runs its empty decoder
-eagerly. In mixed rounds, decode-only peers participate and idle
-peers contribute zero rows. Idle replays use fresh empty attention metadata
-and route no rows to experts.
-
-This path requires DeepGEMM MegaMoE, TP1 for attention, head projections,
-dense and MoE layers, replicated KV and full-world expert-owned communication.
-Pure decode/idle rounds use the full decode path. Ordinary EP exchanges
-counts eagerly.
+Under attention DP, the Rust control plane computes each rank's narrowed decoder
+row count from `narrowing_decoder_window` and carries `global_decoder_rows` in
+the existing DP `all_gather` (no extra forward-thread collective). Every rank —
+including decode-only peers in mixed rounds and idle ranks via
+`execute_idle_forward` -> `PrefillGraph.select_buckets` / `replay` — selects
+identical encoder and decoder buckets from `max(global_num_tokens)` and
+`max(global_decoder_rows)` directly from replicated DP metadata. Both fixed-capacity
+DeepGEMM MegaMoE (which also filters padded rows via `dp_prefill_graph_live_counts`)
+and ordinary EP participate in staged DP graph replay; pure decode/idle rounds
+use the full decode path.
 
 Attention stays at eager breaks. The backend's `prefill_graph_scope` retains
 indexer scratch across encoder, narrowing and decoder, then releases it.
 
-Eager TP1 attention/dense with fused EP may narrow: the
-fused dispatch exchanges the actual local row counts, while the original
-DP counts remain capacity bounds. The CPU metadata gather also carries
-per-rank decode request counts. V4.1 DSpark sizes its one draft forward at
-block width times these counts, including in aggregated mixed batches.
+The CPU metadata gather also carries per-rank decode request counts. V4.1 DSpark
+sizes its one draft forward at block width times these counts, including in
+aggregated mixed batches.
 Prefill writes context KV; if another rank has decodes, prefill-only and
 idle ranks join its draft collectives with empty rows. A round with no
 decodes performs no draft forward. Decode graph warmup and capture use the
@@ -2972,14 +2975,19 @@ ownership, graph lifetime and supported configurations.
 ### V4.1 context encoder/decoder with attention DP
 
 Ordinary EP supports attention, dense, and MoE TP1 with attention DP; other
-ordinary-EP attention-DP layouts are rejected during model construction. Its
-prefills require `--disable-prefill-graph`: CED narrowing changes each rank's
-decoder row count, which eager execution exchanges on a dedicated host
-process group before the CED source layer and again before the remaining
-decoder layers. Idle ranks enter the same exchanges and expert collectives
-with zero rows. The stage-local counts are restored after each stage; decode
-keeps the scheduler's graph-compatible counts. Fused EP retains its own
-dispatch and row-count exchange.
+ordinary-EP attention-DP layouts are rejected during model construction. The
+control plane carries each rank's narrowed decoder row count in
+`global_decoder_rows` inside the existing DP `all_gather`, so both ordinary EP
+and fused EP size CED narrowing and decoder collectives (including captured
+prefill decoder graphs and idle ranks) without a forward-thread host exchange.
+When `global_decoder_rows` is not populated (e.g. standalone unit fixtures),
+ordinary eager prefill falls back to its dedicated host process group before
+the CED source layer and remaining decoder layers. Idle ranks enter the same
+collectives (and prefill-graph replays when active peers replay) with zero
+real rows, and when every rank has 0 decoder rows all ranks skip the narrowing
+FFN and remaining decoder layers in lockstep. The stage-local counts are
+restored after each stage; decode keeps the scheduler's graph-compatible
+counts.
 
 For mixed text/image prefills, ordinary EP gathers the routing mask with
 the activations in eight additional aligned lanes. The mask therefore

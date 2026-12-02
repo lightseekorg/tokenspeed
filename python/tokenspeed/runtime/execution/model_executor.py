@@ -2506,6 +2506,14 @@ class ModelExecutor:
             device=self.device,
         )
 
+    def _target_capture_hidden_mode(self) -> CaptureHiddenMode:
+        """Hidden-state capture mode shared by active and idle target forwards."""
+        return (
+            CaptureHiddenMode.FULL
+            if self.drafter is not None and self.dspark_context_producer is None
+            else CaptureHiddenMode.NULL
+        )
+
     def execute_idle_forward(self, dp_metadata: DpForwardMetadata):
         """Run a zero-token forward so this rank participates in NCCL collectives.
 
@@ -2514,7 +2522,7 @@ class ModelExecutor:
         ranks to participate.
         """
         self.execution_stream.wait_stream(self.default_stream)
-        with self.device_module.stream(self.execution_stream):
+        with maybe_inference_mode(), self.device_module.stream(self.execution_stream):
             graph_forward_mode = ForwardMode.DECODE
             ctx = ForwardContext(
                 attn_backend=self.attn_backend,
@@ -2577,7 +2585,16 @@ class ModelExecutor:
                     )
                 return
 
+            # Run model forward with IDLE mode — skips attention but still
+            # participates in MLP NCCL collectives (dense all-gather, MoE).
+            # When active peers replay the narrowing prefill graph, join the
+            # same encoder/decoder graph buckets with 0 valid rows instead of
+            # running eager so collectives stay aligned.
             ctx.forward_mode = ForwardMode.IDLE
+            ctx.all_extend = dp_metadata.all_extend
+            ctx.all_extend_or_idle = dp_metadata.all_extend_or_idle
+            ctx.global_decoder_rows = dp_metadata.global_decoder_rows
+            ctx.capture_hidden_mode = self._target_capture_hidden_mode()
             buckets = (
                 None
                 if ctx.all_decode_or_idle
@@ -2600,9 +2617,7 @@ class ModelExecutor:
                     block_tables=self.forward_step.placeholder_block_tables(0),
                     for_graph_replay=True,
                 )
-                # Eager breaks write the handoff tensors allocated at capture.
-                # Match the active target's inference mode on the idle entry.
-                with maybe_inference_mode():
+                with nvtx_range("prefill_graph idle", color="blue"):
                     self.prefill_graph.replay(
                         ctx,
                         empty,
@@ -3154,12 +3169,7 @@ class ModelExecutor:
                     num_extends=num_extends,
                     input_num_tokens=total_tokens,
                     forward_mode=forward_mode,
-                    capture_hidden_mode=(
-                        CaptureHiddenMode.FULL
-                        if self.drafter is not None
-                        and self.dspark_context_producer is None
-                        else CaptureHiddenMode.NULL
-                    ),
+                    capture_hidden_mode=self._target_capture_hidden_mode(),
                     gather_ids=gather_ids,
                     input_logprob_rows=self._input_logprob_rows(
                         input_logprob_plan, num_extends, total_tokens, query_shard

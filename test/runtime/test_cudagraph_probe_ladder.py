@@ -389,7 +389,10 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
     wrapper = SimpleNamespace(stream=capture_stream) if explicit_stream else None
     observer = _Recorder("observe")
 
+    rearm_streams = []
+
     def rearm():
+        rearm_streams.append(active_stream)
         order.append("rearm")
 
     if stage == "bucket":
@@ -406,8 +409,8 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
         "forward",
         *before_forward,
         "forward",
-        "synchronize",
         *before_forward,
+        "synchronize",
         "observe enter",
         "capture enter",
         "allocate pool",
@@ -417,6 +420,16 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
         *before_forward,
         "replay",
     ]
+    if stage == "decoder":
+        # Pre-capture rearms run on capture_stream before synchronize so eager
+        # collectives finish before capture_begin; smoke-replay rearm runs on
+        # entry_stream alongside cap.replay(), matching serving.
+        assert rearm_streams == [
+            capture_stream,
+            capture_stream,
+            capture_stream,
+            entry_stream,
+        ]
     assert active_stream is entry_stream
     assert graph._pool == "pool"
 
@@ -483,7 +496,16 @@ def test_narrowing_decoders_share_outputs_and_encoders_keep_their_handoffs(
     given = []
 
     class _Capture:
-        def __init__(self, pool, stream, handoff_storage, **_options):
+        def __init__(
+            self,
+            pool,
+            stream,
+            handoff_storage,
+            *,
+            run_segments_while_capturing=False,
+            **_options,
+        ):
+            assert run_segments_while_capturing is True
             given.append(handoff_storage)
             self.pool = pool or "pool"
             self.stream = SimpleNamespace(wait_stream=lambda _stream: None)
