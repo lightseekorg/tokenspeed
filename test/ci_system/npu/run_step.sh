@@ -40,15 +40,8 @@ actual_sha=$(git rev-parse HEAD)
 [[ "$actual_sha" = "$GITHUB_SHA" ]] || { echo "Checkout SHA mismatch: $actual_sha" >&2; exit 1; }
 status=$(git status --porcelain --untracked-files=all)
 [[ -z "$status" ]] || { echo 'Checkout contains modified or untracked files' >&2; exit 1; }
-echo 'Acquiring host lock: /srv/npu-ci/locks/host-all.lock'
-test -f /srv/npu-ci/locks/host-all.lock || { echo 'Host lock file does not exist' >&2; exit 1; }
-exec 9<> /srv/npu-ci/locks/host-all.lock
-flock -n 9 || { echo 'Host lock is held; tests were not started' >&2; exit 1; }
-# Vendor setup may reference unset optional variables.
-echo 'Loading NPU environment: /srv/tokenspeed-npu/cann9-torch29-py312-root/env.sh'
-set +u
-source /srv/tokenspeed-npu/cann9-torch29-py312-root/env.sh
-set -Eeuo pipefail
+# The ephemeral runner receives its NPU allocation and CANN environment from
+# the deployment. Do not source a host installation or lock unrelated devices.
 echo 'Preparing cache directories for this run'
 export TMPDIR="$work/tmp"
 export XDG_CACHE_HOME="$work/cache"
@@ -57,7 +50,7 @@ export PYTHONPYCACHEPREFIX="$work/cache/pycache"
 export PYTHONUNBUFFERED=1
 mkdir -p "$TMPDIR" "$XDG_CACHE_HOME" "$TRITON_CACHE_DIR" "$PYTHONPYCACHEPREFIX"
 echo "Starting phase executor: $phase"
-# Keep the lock in the executor process; it cleans up the child process group.
-exec /srv/tokenspeed-npu/cann9-torch29-py312-root/venv/bin/python -B -u \
+# The phase executor cleans up the child process group.
+exec python3 -B -u \
   test/ci_system/npu/run_phase.py --repo-root "$PWD" --phase "$phase" \
   --output-dir "$work/$phase" --timeout-seconds 600

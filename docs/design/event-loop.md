@@ -173,6 +173,10 @@ The check uses the scheduler's existing request lookup; it does not reclaim
 an id ahead of its in-flight work. Once both owners have released an id, this
 admission guard allows it again.
 
+With a zero generation budget, the engine still prefills the prompt and can
+score it, then returns an empty completion. KV readiness is recorded when
+prefill completes, with zero output tokens.
+
 The native frontend's `abort(rid)` and `cancel(rid)` send the ordinary wire
 abort. After a successful send, the frontend detaches the original local
 stream if it is still attached and releases its in-flight count. After any
@@ -1708,7 +1712,12 @@ request whose images an encode node embeds is staged at admission; each
 round the replica MIN-reduces which staged requests' embeddings landed on
 every rank, submits those, and fails those whose receive failed or timed out
 on any. The receives settle while paused too: one that lands then is
-withheld, like any admission.
+withheld, like any admission. With bounded early-PD admission enabled, P
+reserves the entire request's embedding bytes across the replica before
+advertising receive addresses. D keeps the matching request ahead of its
+scheduler and transfer peer until attention-TP rank zero relays the selected
+P group's readiness. The bounds, deadlines and promotion order are described
+in [Multimodal admission with EPD](epd_admission.md).
 
 **Grammars** (`grammar`, `--grammar-backend xgrammar`). A constrained
 request waits in the loop's grammar queue until its grammar compiled (off the
@@ -1871,6 +1880,11 @@ cleanup runs outside the callback.
 In particular, a signal can interrupt a buffered stderr write. Logging again
 can raise before the callback records a failure or requests shutdown.
 
+The headless readiness wait also stops once the launcher records a shutdown
+request. The launcher then supervises ranks using the grace period measured
+from the first request, including ranks blocked in startup with their ready
+pipe open.
+
 While serving generation, a fatal control-loop or forward-thread error
 signals the owning launcher once from the thread that detects it. The
 signal requires no Python call and precedes the Rust error log and any wait
@@ -1964,6 +1978,31 @@ tokens. Before the first probe a waiting prompt counts in full; reporting
 does not trigger a probe, and admission always rechecks cache residency.
 Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.
+
+A client's connection ends for good on the first of three events: the Dead
+sentinel an engine sends as it shuts down, a failure of the client's own
+output socket, or the client being dropped. The reason is published to a
+supervisor that waits on it, so a worker is withdrawn when the group is gone
+rather than when a request next fails. The sentinel leaves when the rank
+drops its transport, before the cache release that can take seconds.
+
+An ordinary EOF on the PUSH/PULL output socket reports no peer loss, so a
+rank whose process disappears may leave no event. The Rust client therefore
+reads a report's age as a generate-serving engine's liveness
+(`EngineClient::stale_engines`); an engine that has not reported yet counts
+from the completed group handshake, so its first report is not required
+before the bound, and a rank that dies before reporting is still named once
+the bound has passed. The bound must exceed the report cadence above and any
+round delay a healthy rank can have: a round publishes its report at the
+end, so a blocked round pauses it for as long as the weight load, memory
+release or resume, forward reload, or single forward it runs. A heartbeat
+emitted off the round would tell a blocked rank from a dead one; until one
+exists, the caller's age bound only bounds how long that ambiguity is
+tolerated, and it cannot tell the two apart. A quiet subset while other
+engines keep reporting points at those engines; the whole group quiet points
+at a blocked group rather than at every rank dying at once. A caller that
+acts on the signal must also stop routing to the engine, which the client
+keeps selecting until then. An encode server publishes no load at all.
 
 ## Independent execution with shared weights
 
@@ -2114,6 +2153,37 @@ same prefix in the same generation. Only a newer offer with exactly the original
 boundary, prefix and page manifest can be pinned. All holder members revalidate
 their own pages while acquiring references. A partial PIN aborts the group and
 releases acquired references. A live offer takes the original direct PIN path.
+
+
+## Request metric classification
+
+Multimodal-enabled ingress snapshots the request media type before consuming the
+payload. Video takes precedence over other media in mixed requests. Request state
+retains this classification through remote
+encoding, cached execution and completion. The output processor emits additional
+classified TTFT, output-chunk TPOT and per-ended-request prompt length samples.
+They retain the original role boundaries; the unclassified series are unchanged.
+The metrics relay carries a bounded `request_type` of `text`, `multimodal` or `video`;
+reporter-specific names belong to the output plugin. Pre-extracted frames are video when the processor marks their item as video;
+ordinary image items stay multimodal, without guessing from timestamp text.
+Packers preserve video precedence with `metric_has_video`, a CPU int64 tensor
+of shape `[1]` and value 1 in item metadata. This statistics-only marker survives
+prepared metadata and cache transport without changing execution modality, pad
+IDs, draft input restoration or encoder batching.
+The marker is an external producer contract: packers must emit the exact tensor
+encoding above, and producer integration tests must cover metadata transport.
+Absent or malformed markers do not imply video; an explicit video item still
+classifies the request as video. Do not infer media types from timestamp text.
+
+`multimodal` means non-video media, including audio, not exclusively images.
+An image-specific reporter name is only appropriate for deployments whose
+supported non-video inputs are images. Audio-specific series are out of scope.
+Classification is enabled only for multimodal engines: text-only requests to
+such engines receive `text`, whereas `--language-model-only` deployments keep
+only the existing unclassified series. This intentionally avoids adding a
+second set of observations to text-only engines.
+Classified TTFT and TPOT histograms share the unclassified series' bucket bounds;
+relay events retain each original sample value.
 
 ## Process replacement boundary
 

@@ -79,6 +79,7 @@ def _publisher(pools, *, num_deepstack=0, shards=None, device="cpu"):
         dtype=torch.float32,
         device=device,
         shards=shards,
+        budget_bytes=None,
     )
 
 
@@ -334,6 +335,7 @@ def _server_args(mode, *, first_stage=True):
     return SimpleNamespace(
         disaggregation_mode=mode,
         enable_external_encoder=False,
+        epd_embedding_budget_mib=None,
         mapping=SimpleNamespace(is_first_pp_rank=first_stage),
     )
 
@@ -606,3 +608,76 @@ def test_npu_receive_publishes_rows_before_releasing_slot():
     assert publisher.released() == [0]
     assert publisher.released() == []
     assert torch.equal(item.encoded.cpu(), rows.cpu())
+
+
+def test_embedding_budget_charges_all_images_and_deepstack_until_retired():
+    # float32, width 8 and two deepstack levels consume 96 bytes per row.
+    p = EmbeddingPublisher(
+        None,
+        hidden=8,
+        num_deepstack=2,
+        dtype=torch.float32,
+        device="cpu",
+        shards=None,
+        budget_bytes=384,
+    )
+    assert p.reserve(1, [1, 2])
+    assert not p.reserve(2, [2])
+    assert p.reserve(3, [1])
+    assert not p.reserve(4, [1])
+    p.retire(2)
+    assert not p.reserve(4, [1])
+    p.retire(1)
+    assert p.reserve(4, [1, 2])
+    p.retire(1)
+    assert not p.reserve(5, [1])
+
+
+def test_published_embedding_alias_keeps_credit_after_request_retirement():
+    publisher = EmbeddingPublisher(
+        None,
+        hidden=8,
+        num_deepstack=0,
+        dtype=torch.float32,
+        device="cpu",
+        shards=None,
+        budget_bytes=64,
+    )
+    item = _item(2)
+    assert publisher.reserve(1, [2])
+    publisher.publish([([item], [(0, None, 0, 0, 2)])], admissions=[1])
+    # detach owns the same allocation through an independent tensor object.
+    alias = item.encoded.detach()
+    item.encoded = None
+    publisher.retire(1)
+    assert not publisher.reserve(2, [2])
+    del alias
+    assert publisher.reserve(2, [2])
+
+
+def test_projection_inherits_only_a_rebuilt_sources_proof():
+    from tokenspeed.runtime.multimodal.inputs import (
+        MultimodalForwardContext,
+        MultimodalInputs,
+    )
+
+    publisher = _publisher(None, shards=ShardGroup(nccl_group=None, group_ranks=[]))
+    item = _item(4)
+    context = MultimodalForwardContext(
+        [MultimodalInputs(mm_items=[item])],
+        [0],
+        [2],
+        4,
+        on_embedding_replaced=publisher.propagate_rebuild,
+    )
+    publisher.publish([([item], [(0, None, 0, 0, 4)])])
+    projected = torch.ones((4, HIDDEN))
+    with pytest.raises(RuntimeError, match="rebuilt source"):
+        context.replace_received_encoding(item, projected)
+    publisher.rebuild([([item], [0])])
+    context.replace_received_encoding(item, projected)
+    context.extend_prefix_lens = [2]
+    assert_embeddings_received(publisher, context)
+    item.encoded = torch.zeros_like(projected)
+    with pytest.raises(RuntimeError, match="only this rank"):
+        assert_embeddings_received(publisher, context)

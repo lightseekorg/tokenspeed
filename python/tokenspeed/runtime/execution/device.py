@@ -491,6 +491,12 @@ class DeviceHandle:
     # Per-round work
     # ------------------------------------------------------------------
 
+    def record_embedding_read_fence(self):
+        """Fence the execution stream that scatters external embedding rows."""
+        event = self._executor.device_module.Event()
+        event.record(self._executor.execution_stream)
+        return event
+
     def retire_replay(self, retirement_id: int, slots: Sequence[int]) -> None:
         """Materialize old slots after settling drafting, ahead of their reuse."""
         event = None
@@ -1671,10 +1677,10 @@ def probe_arena_floor(
 ) -> int:
     """Parent blocks a probe arena needs for the widest row the boot fabricates.
 
-    Both terms track a knob: the ladder is built from the resolved prefill-graph
-    ceiling, which is a default rather than zero when unset, and a capture
-    batch size, configured or the default, fabricates that many rows. Returned
-    rather than inlined so a test can assert the number instead of the source.
+    The resolved prefill-graph ceiling and the request capacities determine
+    how many rows a prefill fabricates. Budget for the widest indexed GDN
+    capture because the selected scan's indexing support is resolved when
+    the backend binds its state pool.
     A narrowing model's decoder ladder (``decoder_rows_per_request`` is its
     ``max_decoder_rows_per_request``, None for other models) fabricates one
     request per decoder window of a bucket within the forward's token budget,
@@ -1690,15 +1696,29 @@ def probe_arena_floor(
     )
     from tokenspeed.runtime.execution.prefill_graph import (
         PREFILL_DEFAULT_CAPTURE_REQUESTS,
+        prefill_token_bucket_ceiling,
+    )
+    from tokenspeed.runtime.layers.attention.registry import (
+        resolve_model_linear_attention,
     )
     from tokenspeed.runtime.utils.server_args import EXTEND_GRAPH_SPEC_ALGORITHMS
 
-    tokens = max(max_forward_tokens, _resolve_prefill_graph_max_tokens(server_args))
+    prefill_graph_tokens = _resolve_prefill_graph_max_tokens(server_args)
+    tokens = max(max_forward_tokens, prefill_graph_tokens)
     capture_batch_sizes = server_args.prefill_graph_capture_batch_sizes
     if capture_batch_sizes is None:
-        capture_batch_sizes = [
-            min(PREFILL_DEFAULT_CAPTURE_REQUESTS, server_args.max_num_seqs)
-        ]
+        default_requests = PREFILL_DEFAULT_CAPTURE_REQUESTS
+        if (
+            resolve_model_linear_attention(model_config) == "gdn"
+            and prefill_graph_tokens > 0
+            and not server_args.disable_prefill_graph
+            and decoder_rows_per_request is None
+            and server_args.mapping.attn.dp_size == 1
+        ):
+            default_requests = prefill_token_bucket_ceiling(
+                prefill_graph_tokens, server_args.chunked_prefill_size
+            )
+        capture_batch_sizes = [min(default_requests, server_args.max_num_seqs)]
     return probe_arena_parent_blocks(
         max_forward_tokens=tokens,
         context_len=model_config.context_len,
@@ -2326,35 +2346,45 @@ def build_device_side(
             world_cpu_group=None,
             for_peer=True,
         )
-        transfer_contract = b""
-        mapping = server_args.mapping
-        topology = (
-            server_args.disaggregation_mode,
-            mapping.attn.tp_size,
-            mapping.attn.kvp_size,
+        from tokenspeed.runtime.layers.attention.kv_cache.recipes.transfer import (
+            CacheTransferSchema,
+            build_cache_transfer_schema,
         )
-        state_abi = attention.peer_state_abi
-        draft_supported = (
-            server_args.speculative_algorithm == "DFLASH" and state_abi is not None
-        )
-        if (draft_model_config is None or draft_supported) and topology in (
-            ("prefill", 8, 8),
-            ("decode", 1, 1),
-        ):
-            from tokenspeed.runtime.layers.attention.kv_cache.recipes.transfer import (
-                build_cache_transfer_schema,
-            )
-            from tokenspeed.runtime.pd.cache_protocol import CacheTransferContract
+        from tokenspeed.runtime.pd.cache_protocol import CacheTransferContract
 
-            transfer_contract = CacheTransferContract(
+        state_abi = attention.peer_state_abi
+        semantic_id = peer_semantic_id(
+            server_args.served_model_name,
+            model_config.revision,
+            server_args.weight_version,
+            state_abi,
+            paired_weights=draft_model_config is not None,
+        )
+        if semantic_id and (
+            draft_model_config is None or server_args.speculative_algorithm == "DFLASH"
+        ):
+            schema = build_cache_transfer_schema(
                 arena.plan,
-                tuple(arena.cache_group_specs),
-                build_cache_transfer_schema(
-                    arena.plan,
-                    model_config=model_config,
-                    draft_model_config=draft_model_config,
-                ),
-            ).to_wire_bytes()
+                model_config=model_config,
+                draft_model_config=draft_model_config,
+            )
+        else:
+            # The existing deployment identity includes attention topology and
+            # cache representation. No cross-layout read without a recipe ABI.
+            import hashlib
+
+            identity = [
+                "peer-same-layout-v1",
+                peer_deployment_id,
+                server_args.weight_version,
+                server_args.mapping.attn.tp_size,
+                server_args.mapping.attn.kvp_size,
+            ]
+            semantic_id = hashlib.sha256(json.dumps(identity).encode()).digest()
+            schema = CacheTransferSchema()
+        transfer_contract = CacheTransferContract(
+            arena.plan, tuple(arena.cache_group_specs), schema
+        ).to_wire_bytes()
         peer_geometry = build_peer_geometry(
             scheduler_group_ids=tuple(
                 spec.group_id for spec in arena.runtime_contract.group_specs
@@ -2368,17 +2398,7 @@ def build_device_side(
             device_regions=arena.registration_regions(),
             host_storage=host_cache.storage if host_cache is not None else None,
             transfer_contract=transfer_contract,
-            semantic_id=(
-                peer_semantic_id(
-                    server_args.served_model_name,
-                    model_config.revision,
-                    server_args.weight_version,
-                    state_abi,
-                    paired_weights=draft_model_config is not None,
-                )
-                if transfer_contract
-                else b""
-            ),
+            semantic_id=semantic_id,
             host_virtual_bounds=(
                 host_cache.ownership.host_virtual_counts
                 if host_cache is not None

@@ -48,7 +48,12 @@ from tokenspeed_kernel.ops.tuning import (
     set_autotune_process_group,
 )
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.workspace import set_zeroed_state_region
+from tokenspeed_kernel.workspace import (
+    register_workspace_region as register_kernel_workspace_region,
+)
+from tokenspeed_kernel.workspace import (
+    set_zeroed_state_region,
+)
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.configs.utils import get_rope_parameters
@@ -676,6 +681,9 @@ class ModelExecutor:
         self.config = config
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=config.enable_memory_saver, device=config.device
+        )
+        register_kernel_workspace_region(
+            partial(self.memory_saver_adapter.named_region, "workspace")
         )
         register_hc_workspace_region(self.memory_saver_adapter)
         # Split-K and arrival counters (eager buffers and capture arenas) keep
