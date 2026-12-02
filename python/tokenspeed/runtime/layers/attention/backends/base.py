@@ -67,6 +67,9 @@ if TYPE_CHECKING:
         TreeDraftInputs,
         TreeVerifyInputs,
     )
+    from tokenspeed.runtime.layers.attention.backends.remote_cache import (
+        RemoteCacheAdmission,
+    )
     from tokenspeed.runtime.layers.attention.configs.base import (
         AttnConfig,
         SoftmaxAttnConfig,
@@ -995,6 +998,17 @@ class AttentionBackend(CachePoolBinding, ABC):
     def prepare_remote_cache_slots(self, slot_indices: list[int]) -> None:
         """Clear model-specific restore state before remote cache admission."""
         del slot_indices
+
+    @property
+    def needs_remote_cache_admissions(self) -> bool:
+        """Whether remote landing needs request frontiers and destination page tables."""
+        return False
+
+    def prepare_remote_cache_admissions(
+        self, admissions: Mapping[int, RemoteCacheAdmission]
+    ) -> None:
+        """Prepare before transfer. Slot-only backends keep their existing hook."""
+        self.prepare_remote_cache_slots(list(admissions))
 
     def mark_remote_cache_ready(self, slot_index: int) -> None:
         """Arm model-specific hydration after a remote cache transfer succeeds."""
