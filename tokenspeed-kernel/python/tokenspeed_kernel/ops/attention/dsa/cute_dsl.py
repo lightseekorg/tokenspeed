@@ -219,6 +219,11 @@ def gvr_decode_topk(
     Returns:
         ``out``: each row's selected columns in no particular order; a row of at
         most ``topk`` candidates gets ``0 .. n - 1`` and then ``-1``.
+
+    Raises:
+        RuntimeError: Under CUDA graph capture, when no eager call has
+            allocated the device's workspace or compiled this batch's decode
+            plan; run one eager call (kernel warmup) before capture.
     """
     workspace = _gvr_workspace(logits.device)
     # GVR's 16-bit kernels take no PDL.
@@ -338,6 +343,11 @@ def gvr_prefill_topk(
         ``out``: each row's selected columns relative to its ``row_starts`` in no
         particular order; a row of at most ``topk`` candidates gets
         ``0 .. n - 1`` and then ``-1``.
+
+    Raises:
+        RuntimeError: Under CUDA graph capture, when no eager call has
+            allocated the device's workspace; run one eager call (kernel
+            warmup) before capture.
     """
     workspace = _gvr_workspace(logits.device)
     if is_warming_up():

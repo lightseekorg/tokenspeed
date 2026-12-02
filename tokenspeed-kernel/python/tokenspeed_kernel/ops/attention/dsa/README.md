@@ -256,12 +256,15 @@ warmup compiles every plan the server can later pick:
   then (an eager batch above the largest CUDA graph, or a mixed batch) selects
   each row's causal window through the prefill plans below, which the first
   decode plan's compile also compiles; that costs a few microseconds per layer
-  over a decode plan.
+  over a decode plan. A server that runs no decode before serving (aggregated,
+  `--disable-cuda-graph` and no drafter) compiles the KPool decode's K = 512
+  prefill plans on its first decode; the DSA decode leaves use the plans the
+  prefill leaf's warmup compiled.
 - A prefill plan is fixed by the row count's tier (up to one wave of CTAs,
-  148 on Blackwell, up to two waves, more), K and a power-of-two bucket of the
-  longest row, which
-  stops at 32K; BF16 rows strided past 64K take a 32-bit staging plan. The first
-  prefill top-k under warmup compiles all of them, whatever the context length.
+  148 on B200, up to two waves, more), K and a power-of-two bucket of the
+  longest row; the bucket stops at 32K. BF16 rows strided past 64K take a
+  32-bit staging plan. The first prefill top-k under warmup compiles all of
+  them, whatever the context length.
 
 Rows of a multi-CTA plan publish partial counts in a 20 MB per-device workspace
 and restore its zeros afterwards. The workspace is allocated once, zero-filled,
