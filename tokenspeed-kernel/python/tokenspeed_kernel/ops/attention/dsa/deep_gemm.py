@@ -222,6 +222,32 @@ def _dcp_ragged_rows(scores: torch.Tensor, topk: int) -> torch.Tensor | None:
     return view
 
 
+def _dcp_gvr_rows(scores: torch.Tensor) -> torch.Tensor | None:
+    """Return a row-major view of ``scores`` GVR's prefill entry reads in place.
+
+    GVR loads FP32 or BF16 rows with 16-byte vectors from a 16-byte aligned
+    base, rows a multiple of four (FP32) or eight (BF16) elements apart. A
+    contiguous matrix is used as is; DeepGEMM's ``[:, :width]`` slice is
+    widened to its padded rows. Other layouts keep the remaining selectors.
+    """
+    if (
+        not has_gvr_topk()
+        or scores.dtype not in (torch.float32, torch.bfloat16)
+        or not scores.is_cuda
+        or scores.ndim != 2
+        or scores.stride(1) != 1
+    ):
+        return None
+    view = _widen_logits_rows(scores)
+    if (
+        not view.is_contiguous()
+        or view.shape[1] % (16 // view.element_size())
+        or view.data_ptr() % 16
+    ):
+        return None
+    return view
+
+
 def _select_dcp_index_candidates(
     scores: torch.Tensor,
     positions: torch.Tensor,
@@ -234,7 +260,8 @@ def _select_dcp_index_candidates(
     local_tokens: int,
     scores_out: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    use_gvr = has_gvr_topk()
+    gvr_rows = _dcp_gvr_rows(scores)
+    use_gvr = gvr_rows is not None
     deep_select = not use_gvr and _dcp_topk_supports_lengths(scores, topk)
     ragged_rows = None if use_gvr or deep_select else _dcp_ragged_rows(scores, topk)
     index_candidates.mask_index_scores(
@@ -258,7 +285,7 @@ def _select_dcp_index_candidates(
             (scores.shape[0], topk), dtype=torch.int32, device=scores.device
         )
         gvr_prefill_topk(
-            scores,
+            gvr_rows,
             torch.zeros_like(row_ends),
             row_ends,
             max_row_keys=scores.shape[1],

@@ -85,7 +85,9 @@ for selection even though DeepGEMM's scoring scheduler needs a nonzero dummy
 length. Selectors are tried in this order:
 
 - On SM 10.0, 10.3 and 10.7, `gvr_prefill_topk` selects every row's
-  `[0, length)` range in place (see "GVR top-k").
+  `[0, length)` range in place (see "GVR top-k") for FP32 or BF16 matrices
+  with unit column stride, a 16-byte aligned base and rows padded to four
+  (FP32) or eight (BF16) elements; DeepGEMM's padded rows are widened.
 - On Hopper, the in-tree CuTe DSL DeepSelect selector serves `topk <= 2048`
   on CUDA FP32 matrices with unit column stride, a 16-byte aligned base, and
   rows padded to four elements. The first eager call compiles every cluster
