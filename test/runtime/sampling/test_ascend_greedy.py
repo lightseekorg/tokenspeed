@@ -335,6 +335,8 @@ def test_greedy_argmax_uses_64_bit_row_offsets():
 )
 def test_greedy_graph_replays_after_repeated_memory_release(monkeypatch):
     pytest.importorskip("torch_npu_memory_saver")
+    from test.runtime.conftest import assert_npu_decode_memory_released
+
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
@@ -356,8 +358,6 @@ def test_greedy_graph_replays_after_repeated_memory_release(monkeypatch):
 
     backend.verify(output, info, candidates, tree=None)
     torch.npu.synchronize()
-    torch.npu.empty_cache()
-    ordinary_bytes = torch.npu.memory_reserved()
     graph = torch.npu.NPUGraph()
     try:
         with saver.npu_graph(
@@ -370,11 +370,14 @@ def test_greedy_graph_replays_after_repeated_memory_release(monkeypatch):
             auto_dispatch_capture=True,
         ):
             tokens, lengths = backend.verify(output, info, candidates, tree=None)
+        saver.validate_allocations(
+            [("weights", "bias flags", ptr, bias_flags.untyped_storage().nbytes())],
+            graphs=[graph],
+        )
         for _ in range(3):
             saver.pause("acl_graph")
             saver.pause("weights")
-            torch.npu.empty_cache()
-            assert torch.npu.memory_reserved() <= ordinary_bytes
+            assert_npu_decode_memory_released(saver)
             saver.resume("weights")
             saver.resume("acl_graph")
             assert bias_flags.data_ptr() == ptr

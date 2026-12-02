@@ -239,6 +239,8 @@ def test_npu_decode_audit_uses_64_bit_row_offsets(npu_device):
 )
 def test_npu_decode_audit_replays_after_repeated_release(npu_device):
     pytest.importorskip("torch_npu_memory_saver")
+    from test.runtime.conftest import assert_npu_decode_memory_released
+
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
@@ -250,15 +252,9 @@ def test_npu_decode_audit_replays_after_repeated_release(npu_device):
         logits = torch.zeros((6, 4099), device=npu_device)
     output = _logits_output(logits)
     ptr = guard.flags.data_ptr()
-    saver.validate_allocations(
-        [("weights", "NaN flags", ptr, guard.flags.untyped_storage().nbytes())],
-        graphs=[],
-    )
 
     guard.audit_logits(output, ctx)
     torch.npu.synchronize(npu_device)
-    torch.npu.empty_cache()
-    ordinary_bytes = torch.npu.memory_reserved(npu_device)
     graph = torch.npu.NPUGraph()
     try:
         with saver.npu_graph(
@@ -271,6 +267,10 @@ def test_npu_decode_audit_replays_after_repeated_release(npu_device):
             auto_dispatch_capture=True,
         ):
             guard.audit_logits(output, ctx)
+        saver.validate_allocations(
+            [("weights", "NaN flags", ptr, guard.flags.untyped_storage().nbytes())],
+            graphs=[graph],
+        )
         for row in (2, 5, 2):
             guard.reset(2)
             logits.zero_()
@@ -283,8 +283,7 @@ def test_npu_decode_audit_replays_after_repeated_release(npu_device):
 
             saver.pause("acl_graph")
             saver.pause("weights")
-            torch.npu.empty_cache()
-            assert torch.npu.memory_reserved(npu_device) <= ordinary_bytes
+            assert_npu_decode_memory_released(saver)
             saver.resume("weights")
             saver.resume("acl_graph")
             assert guard.flags.data_ptr() == ptr

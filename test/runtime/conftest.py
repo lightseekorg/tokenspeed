@@ -27,6 +27,27 @@ MLA_QK_ROPE_DIM = 64
 MLA_LATENT_DIM = MLA_KV_LORA_RANK + MLA_QK_ROPE_DIM
 
 
+def assert_npu_decode_memory_released(saver) -> None:
+    torch.npu.empty_cache()
+    device = torch.npu.current_device()
+    # PTA keeps the graph's virtual addresses reserved across pause/resume.
+    # The default allocator should be empty and managed physical pages unmapped.
+    ordinary = [
+        seg
+        for seg in torch.npu.memory_snapshot()
+        if seg["device"] == device and tuple(seg["segment_pool_id"]) == (0, 0)
+    ]
+    assert not ordinary, ordinary
+    live = [
+        block
+        for block in saver.stats()["blocks"]
+        if block["device"] == device
+        and block["tag"] in ("weights", "acl_graph")
+        and (block["mapped"] or block["physical_live"])
+    ]
+    assert not live, live
+
+
 def kimi_recipe(
     *,
     text_config=None,
