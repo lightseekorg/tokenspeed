@@ -414,7 +414,7 @@ def test_amd_collection_past_iris_capacity_uses_grouped_rccl(
 def test_acquire_all_reduce_outputs_uses_iris(backend, monkeypatch):
     monkeypatch.setattr(
         "tokenspeed.runtime.distributed.comm_backend.auto.current_platform",
-        lambda: SimpleNamespace(is_amd=True),
+        lambda: SimpleNamespace(is_amd=True, is_cdna5=False),
     )
     monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
     monkeypatch.setitem(global_server_args_dict, "mapping", None)
@@ -442,7 +442,7 @@ def test_acquire_all_reduce_outputs_amd_uses_base_when_iris_is_ineligible(
 ):
     monkeypatch.setattr(
         "tokenspeed.runtime.distributed.comm_backend.auto.current_platform",
-        lambda: SimpleNamespace(is_amd=True),
+        lambda: SimpleNamespace(is_amd=True, is_cdna5=False),
     )
     monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
     monkeypatch.setitem(global_server_args_dict, "mapping", None)
