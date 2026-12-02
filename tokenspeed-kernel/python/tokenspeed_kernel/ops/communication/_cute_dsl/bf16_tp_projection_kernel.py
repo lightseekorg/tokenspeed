@@ -26,7 +26,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""BF16 TP4 projections sharing a persistent 2-CTA GEMM.
+"""BF16 TP projections sharing a persistent 2-CTA GEMM.
 
 Derived from NVIDIA CUTLASS dense_gemm_persistent.py at revision
 5c179edeb3e2abd0dd1da18bd1aa88ee98e4f8ee; retain its BSD license above.
@@ -37,6 +37,7 @@ in-band reduction protocol. Each CTA joins reduction after its own GEMM work;
 there is no global GEMM completion barrier before row reduction.
 """
 
+from dataclasses import dataclass
 from typing import Tuple, Type, Union
 
 import cuda.bindings.driver as cuda
@@ -49,32 +50,52 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
-from tokenspeed_kernel.ops.communication._cute_dsl.fused_tp_projection_kernel import (
-    FusedTPProjectionKernel,
+from tokenspeed_kernel.ops.communication._cute_dsl.tp_projection_communication import (
+    TPProjectionCommunication,
     _canonicalize_zero_pair,
 )
 
-TP_SIZE = 4
-ROW_ALIGN = 32  # owner offsets; one epilogue subtile never spans two owners
-CHUNK_K = 64  # BF16 elements per MMA k-tile
-GROUP_K = 14  # k-tiles per input readiness group
+ROW_ALIGN = 32
+CHUNK_K = 64
+GROUP_K = 14
 PUSH_WARPS = 4
-MAX_GROUPS = 16
+INPUT_READY = 0
 
-# Entry/exit notices and input-group epochs use multicast.
-# Launch epochs and completion counts are local to each rank.
-INPUT_READY = 0  # one counter per publishing rank
-EXIT = 8
-EPOCH = 16
-FINISH = 17
-LOCAL_DONE = 18
-LOCAL_GROUP_DONE = 32  # MAX_GROUPS local row counters
-INPUT_GROUP_EPOCH = 48  # TP_SIZE * groups multicast-ready epochs
-INPUT_MULTICAST = 112
-CONTROL_MULTICAST = 113
-CONTROL_LOCAL = 114
-RANK = 115
-CONTROL_WORDS = 128
+
+@dataclass(frozen=True)
+class ColumnControlLayout:
+    exit_count: int
+    epoch: int
+    finish: int
+    local_done: int
+    local_group_done: int
+    input_group_epoch: int
+    input_multicast: int
+    control_multicast: int
+    control_local: int
+    rank: int
+    word_count: int
+
+
+def column_control_layout(world_size: int, groups: int) -> ColumnControlLayout:
+    exit_count = max(8, world_size)
+    epoch = ceil_div(exit_count + 1, 16) * 16
+    local_group_done = epoch + 16
+    input_group_epoch = local_group_done + groups
+    pointers = ceil_div(input_group_epoch + world_size * groups, 16) * 16
+    return ColumnControlLayout(
+        exit_count=exit_count,
+        epoch=epoch,
+        finish=epoch + 1,
+        local_done=epoch + 2,
+        local_group_done=local_group_done,
+        input_group_epoch=input_group_epoch,
+        input_multicast=pointers,
+        control_multicast=pointers + 1,
+        control_local=pointers + 2,
+        rank=pointers + 3,
+        word_count=pointers + 16,
+    )
 
 
 def _asm(code, cons, args, ret=None, loc=None, ip=None):
@@ -194,17 +215,20 @@ def spin_until_sys_hot(addr: Int64, target: Int64, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def spin_until_sys3(
-    a0: Int64, a1: Int64, a2: Int64, target: Int64, *, loc=None, ip=None
-):
-    """Spin until three counters reach target, issuing the three loads together."""
+def spin_until_sys_many(addresses: tuple, target: Int64, *, loc=None, ip=None):
+    count = len(addresses)
+    registers = ", ".join(f"v{i}" for i in range(count))
+    code = f"{{ .reg .pred p, q; .reg .b64 {registers}; W: "
+    for i in range(count):
+        code += f"ld.acquire.sys.global.u64 v{i}, [${i}]; "
+    code += f"setp.lt.s64 p, v0, ${count}; "
+    for i in range(1, count):
+        code += f"setp.lt.s64 q, v{i}, ${count}; or.pred p, p, q; "
+    code += "@p nanosleep.u32 32; @p bra W; }"
     _asm(
-        "{ .reg .pred p, q; .reg .b64 x, y, z; W: ld.acquire.sys.global.u64 x, [$0]; "
-        "ld.acquire.sys.global.u64 y, [$1]; ld.acquire.sys.global.u64 z, [$2]; "
-        "setp.lt.s64 p, x, $3; setp.lt.s64 q, y, $3; or.pred p, p, q; "
-        "setp.lt.s64 q, z, $3; or.pred p, p, q; @p nanosleep.u32 32; @p bra W; }",
-        "l,l,l,l",
-        [a0, a1, a2, target],
+        code,
+        ",".join("l" for _ in range(count + 1)),
+        [*addresses, target],
         None,
         loc,
         ip,
@@ -217,15 +241,12 @@ def fence_proxy_async_global(*, loc=None, ip=None):
 
 
 @cute.jit
-def _pick_i32(i: Int32, v0: Int32, v1: Int32, v2: Int32, v3: Int32) -> Int32:
-    r = v0
-    if i == 1:
-        r = v1
-    if i == 2:
-        r = v2
-    if i == 3:
-        r = v3
-    return r
+def _pick_i32(index: Int32, values: tuple) -> Int32:
+    result = values[0]
+    for i in cutlass.range_constexpr(1, len(values)):
+        if index == i:
+            result = values[i]
+    return result
 
 
 def _compute_stages(
@@ -266,16 +287,95 @@ def _compute_stages(
     return num_acc_stage, num_ab_stage, num_c_stage
 
 
-class Bf16TPRowCommunication(FusedTPProjectionKernel):
-    """Use the existing row protocol on the shared GEMM's X-axis CTA grid."""
+class Bf16TPRowCommunication(TPProjectionCommunication):
+    """BF16 specialization of the shared row publication/reduction protocol."""
+
+    def __init__(
+        self,
+        capacity: int,
+        num_ctas: int,
+        threads_per_cta: int,
+        use_input_multicast: bool,
+    ):
+        self.row_parallel = True
+        self.quantized = False
+        # Transport copy scheduling is independent of the GEMM's MMA cluster.
+        self.use_2cta_instrs = False
+        self.mma_tiler = (128, 128, 1)
+        self.column_tiled_input = False
+        self.row_pipelined_input = False
+        self.native_input_multicast = False
+        self.native_output_multicast = False
+        self.input_phase_clear = False
+        self.transposed_input_scales = False
+        self.concurrent_reduction = False
+        self.static_native_reduction = False
+        self.cache_group_m = 0
+        self.skip_padded_tiles = False
+        self.split_accumulator = False
+        self.dynamic_gemm = False
+        self.ready_flag_scope = "gpu"
+        self.use_input_multicast = use_input_multicast
+        self.prefetch_weights = capacity == 128
+        self.large_row_bucket = capacity >= 128
+        self.num_ctas = self.gemm_ctas = self.num_cta_flags = num_ctas
+        self.epoch_bank_offset = ((16 + num_ctas + 15) // 16) * 16
+        self.threads_per_cta = threads_per_cta
+        self.a_dtype = self.c_dtype = cutlass.BFloat16
+        self.cta_tile_shape_mnk = (64, 128, CHUNK_K)
+        self.scale_warp_id = 6
+        self.scale_k_total = 0
+        self.reduction_rows = 32
 
     @cute.jit
     def cta_index(self):
         return cute.arch.block_idx()[0]
 
+    @cute.jit
+    def await_owners(
+        self,
+        tile: Int32,
+        rows: cutlass.Constexpr,
+        flags: cute.Tensor,
+        peer_flags: tuple,
+        rank: Int32,
+        confirmed: tuple,
+    ):
+        epoch = cute.arch.load(
+            flags.iterator + 16 + self.cta_index(), Int64, sem="acquire", scope="gpu"
+        )
+        lane = cute.arch.lane_idx()
+        updated = ()
+        waited = cutlass.Boolean(False)
+        for peer in cutlass.range_constexpr(len(peer_flags)):
+            owner = (rank + peer) % len(peer_flags)
+            lo = owner * rows
+            hi = lo + rows
+            known = confirmed[peer]
+            if (
+                not known
+                and lo < (tile + 1) * self.cta_tile_shape_mnk[0]
+                and hi > tile * self.cta_tile_shape_mnk[0]
+            ):
+                if lane == peer % 32:
+                    value = cute.arch.load(
+                        peer_flags[peer].iterator, Int64, sem="acquire", scope="sys"
+                    )
+                    while value < epoch:
+                        value = cute.arch.load(
+                            peer_flags[peer].iterator, Int64, sem="acquire", scope="sys"
+                        )
+                known = cutlass.Boolean(True)
+                waited = cutlass.Boolean(True)
+            updated += (known,)
+        if waited:
+            cute.arch.sync_warp()
+            cute.arch.fence_proxy("async.global")
+        return updated
+
 
 class Bf16TPProjectionKernel:
-    """One TP4 column or row projection launch.
+    """One column or row projection launch for a configured TP group.
 
     Compile-time: receive capacity, grid size and token tile width. Runtime:
     rows per owner, the weight shard, and the state's buffers.
@@ -288,9 +388,18 @@ class Bf16TPProjectionKernel:
     """
 
     def __init__(
-        self, capacity: int, num_ctas: int, tile_n: int, *, row_parallel: bool
+        self,
+        capacity: int,
+        num_ctas: int,
+        tile_n: int,
+        *,
+        world_size: int,
+        row_parallel: bool,
+        use_input_multicast: bool,
     ):
         self.row_parallel = row_parallel
+        self.world_size = world_size
+        self.column_control: ColumnControlLayout | None = None
         self.epilogue_op = lambda value: value
         self.acc_dtype: Type[cutlass.Numeric] = cutlass.Float32
         self.use_2cta_instrs = True
@@ -320,7 +429,7 @@ class Bf16TPProjectionKernel:
             or tile_n % 32
             or not 64 <= tile_n <= 256
         ):
-            raise ValueError("Unsupported TP4 projection launch shape")
+            raise ValueError("Unsupported TP projection launch shape")
         self.capacity = capacity
         self.num_ctas = num_ctas
         self.tile_n = tile_n
@@ -328,15 +437,7 @@ class Bf16TPProjectionKernel:
         self.threads_per_cta = 32 * (self.push_warp_id + PUSH_WARPS)
         self.communication = (
             Bf16TPRowCommunication(
-                cutlass.Float32,
-                False,
-                (128, 128),
-                (1, 1),
-                row_parallel=True,
-                accumulator_groups=1,
-                use_input_multicast=True,
-                prefetch_weights=capacity == 128,
-                quantized=False,
+                capacity, num_ctas, self.threads_per_cta, use_input_multicast
             )
             if row_parallel
             else None
@@ -438,31 +539,26 @@ class Bf16TPProjectionKernel:
         self,
         weight: cute.Tensor,
         inputs: cute.Tensor,
-        receive0: cute.Tensor,
-        receive1: cute.Tensor,
-        receive2: cute.Tensor,
-        receive3: cute.Tensor,
+        receives: tuple,
         control: Union[cute.Tensor, None],
         input_source: cute.Tensor,
         row_comm: Union[tuple, None],
         output: Union[cute.Tensor, None],
-        rows0: Int32,
-        rows1: Int32,
-        rows2: Int32,
-        rows3: Int32,
+        owner_rows: tuple,
         stream: cuda.CUstream,
     ):
-        """weight [Ns, K, 1]; inputs [TP*capacity, K, 1] gathered inputs;
-        input_source [local rows, K] this rank's ordinary input;
-        receiveP [Ns, capacity, 1] owner P's receive buffer at this rank's
-        column offset (M-major); control: CONTROL_WORDS int64 words."""
+        """Project packed owner rows into the tuple of owner receive views.
+
+        Weight and receive views use output features as M; input_source holds
+        this rank's ordinary input. Owner row counts remain runtime scalars.
+        """
         self.gemm_input_size = weight.shape[1]
         self.a_dtype = weight.element_type
         self.b_dtype = inputs.element_type
-        self.c_dtype = receive0.element_type
+        self.c_dtype = receives[0].element_type
         self.a_major_mode = utils.LayoutEnum.from_tensor(weight).mma_major_mode()
         self.b_major_mode = utils.LayoutEnum.from_tensor(inputs).mma_major_mode()
-        self.c_layout = utils.LayoutEnum.from_tensor(receive0)
+        self.c_layout = utils.LayoutEnum.from_tensor(receives[0])
         tiled_mma = self._create_tiled_mma()
         self._setup_attributes()
         atom_thr_size = cute.size(tiled_mma.thr_id.shape)
@@ -505,33 +601,25 @@ class Bf16TPProjectionKernel:
             cpasync.make_tiled_tma_atom(
                 cpasync.CopyBulkTensorTileS2GOp(), r, epi_smem_layout, self.epi_tile
             )
-            for r in (receive0, receive1, receive2, receive3)
+            for r in receives
         ]
         self.m_tiles = cute.ceil_div(weight.shape[0], self.mma_tiler[0])
         self.k_tiles = cute.ceil_div(weight.shape[1], self.mma_tiler[2])
         self.groups = (self.k_tiles + GROUP_K - 1) // GROUP_K
+        if cutlass.const_expr(not self.row_parallel):
+            self.column_control = column_control_layout(self.world_size, self.groups)
         self.kernel(
             tiled_mma,
             tma_atom_a,
             tma_tensor_a,
             tma_atom_b,
             tma_tensor_b,
-            c_atoms[0][0],
-            c_atoms[0][1],
-            c_atoms[1][0],
-            c_atoms[1][1],
-            c_atoms[2][0],
-            c_atoms[2][1],
-            c_atoms[3][0],
-            c_atoms[3][1],
+            tuple(c_atoms),
             control,
             input_source,
             row_comm,
             output,
-            rows0,
-            rows1,
-            rows2,
-            rows3,
+            owner_rows,
             self.cluster_layout_vmnk,
             self.a_smem_layout_staged,
             self.b_smem_layout_staged,
@@ -561,22 +649,12 @@ class Bf16TPProjectionKernel:
         mA: cute.Tensor,
         tma_atom_b: cute.CopyAtom,
         mB: cute.Tensor,
-        c_atom0: cute.CopyAtom,
-        mC0: cute.Tensor,
-        c_atom1: cute.CopyAtom,
-        mC1: cute.Tensor,
-        c_atom2: cute.CopyAtom,
-        mC2: cute.Tensor,
-        c_atom3: cute.CopyAtom,
-        mC3: cute.Tensor,
+        destinations: tuple,
         control: Union[cute.Tensor, None],
         input_source: cute.Tensor,
         row_comm: Union[tuple, None],
         output: Union[cute.Tensor, None],
-        rows0: Int32,
-        rows1: Int32,
-        rows2: Int32,
-        rows3: Int32,
+        owner_rows: tuple,
         cluster_layout_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
         b_smem_layout_staged: cute.ComposedLayout,
@@ -630,18 +708,19 @@ class Bf16TPProjectionKernel:
                 None,
             )
         else:
-            rank = Int32(control[RANK])
-            base = Int64(control[CONTROL_LOCAL])
-            multicast = Int64(control[CONTROL_MULTICAST])
-        off1 = (rows0 + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
-        off2 = off1 + (rows1 + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
-        off3 = off2 + (rows2 + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
-        packed = off3 + (rows3 + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
+            rank = Int32(control[self.column_control.rank])
+            base = Int64(control[self.column_control.control_local])
+            multicast = Int64(control[self.column_control.control_multicast])
+        offsets = ()
+        packed = Int32(0)
+        for owner in cutlass.range_constexpr(self.world_size):
+            offsets += (packed,)
+            packed += (owner_rows[owner] + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
         n_live = (packed + self.tile_n - 1) // self.tile_n
-        off_rank = _pick_i32(rank, Int32(0), off1, off2, off3)
+        off_rank = _pick_i32(rank, offsets)
         j0 = off_rank // self.tile_n
         if cutlass.const_expr(not self.row_parallel):
-            lap = ld_relaxed_gpu(base + EPOCH * 8) + 1
+            lap = ld_relaxed_gpu(base + self.column_control.epoch * 8) + 1
 
         if warp_idx == self.tma_warp_id:
             cpasync.prefetch_descriptor(tma_atom_a)
@@ -731,7 +810,7 @@ class Bf16TPProjectionKernel:
                     mc, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None)
                 )
             )
-            for mc in (mC0, mC1, mC2, mC3)
+            for _, mc in destinations
         ]
         tAsA, tAgA = cpasync.tma_partition(
             tma_atom_a,
@@ -776,7 +855,7 @@ class Bf16TPProjectionKernel:
             if warp_idx >= self.push_warp_id:
                 pw = warp_idx - self.push_warp_id
                 lane = cute.arch.lane_idx()
-                own_rows = _pick_i32(rank, rows0, rows1, rows2, rows3)
+                own_rows = _pick_i32(rank, owner_rows)
                 transfer_groups = self.groups
                 groups_in_parallel = min(transfer_groups, self.num_ctas)
                 group_lane = bidx % groups_in_parallel
@@ -790,19 +869,18 @@ class Bf16TPProjectionKernel:
                     barrier_id=6, num_threads=32 * PUSH_WARPS
                 )
                 if pw == 0 and lane == 0:
-                    spin_until_sys3(
-                        base + Int64(INPUT_READY + (rank + 1) % TP_SIZE) * 8,
-                        base + Int64(INPUT_READY + (rank + 2) % TP_SIZE) * 8,
-                        base + Int64(INPUT_READY + (rank + 3) % TP_SIZE) * 8,
-                        lap,
+                    addresses = tuple(
+                        base + Int64(INPUT_READY + (rank + step) % self.world_size) * 8
+                        for step in range(1, self.world_size)
                     )
+                    spin_until_sys_many(addresses, lap)
                 comm_bar.arrive_and_wait()
                 read = cute.make_copy_atom(
                     cute.nvgpu.CopyG2ROp(), self.b_dtype, num_bits_per_copy=128
                 )
                 fragment = cute.make_rmem_tensor((8,), self.b_dtype)
                 words = cute.recast_tensor(fragment, cutlass.Uint32)
-                input_multicast = Int64(control[INPUT_MULTICAST])
+                input_multicast = Int64(control[self.column_control.input_multicast])
                 layout = cute.make_layout((8,), stride=(1,))
                 for transfer_group in cutlass.range(
                     group_lane, transfer_groups, groups_in_parallel, unroll=1
@@ -838,44 +916,49 @@ class Bf16TPProjectionKernel:
                     comm_bar.arrive_and_wait()
                     if pw == 0 and lane == 0 and end > begin:
                         completed = atom_add_gpu(
-                            base + Int64(LOCAL_GROUP_DONE + g) * 8,
+                            base + Int64(self.column_control.local_group_done + g) * 8,
                             Int64(end - begin),
                         )
                         expected = Int64(own_rows)
                         if completed + Int64(end - begin) == expected:
                             store_release_sys_multicast(
                                 multicast
-                                + Int64(INPUT_GROUP_EPOCH + rank * self.groups + g) * 8,
+                                + Int64(
+                                    self.column_control.input_group_epoch
+                                    + rank * self.groups
+                                    + g
+                                )
+                                * 8,
                                 lap,
                             )
                     comm_bar.arrive_and_wait()
 
         if warp_idx == self.tma_warp_id:
-            # Per peer owner, K groups already confirmed complete.
-            conf0, conf1, conf2, conf3 = Int32(0), Int32(0), Int32(0), Int32(0)
+            confirmed_groups = tuple(Int32(0) for _ in range(self.world_size))
+            confirmed_owners = tuple(
+                cutlass.Boolean(False) for _ in range(self.world_size)
+            )
             for t in cutlass.range(cluster_id, total, num_clusters, unroll=1):
                 m_tile, j = self.tile_of(t, n_live, j0)
-                need = Int32(0)  # owners whose rows this token tile covers
-                for o in cutlass.range_constexpr(TP_SIZE):
-                    lo = _pick_i32(Int32(o), Int32(0), off1, off2, off3)
-                    owner_rows = _pick_i32(Int32(o), rows0, rows1, rows2, rows3)
-                    hi = lo + owner_rows
-                    if (
-                        owner_rows > 0
+                needed = ()
+                for owner in cutlass.range_constexpr(self.world_size):
+                    lo = offsets[owner]
+                    hi = lo + owner_rows[owner]
+                    needed += (
+                        owner_rows[owner] > 0
                         and lo < (j + 1) * self.tile_n
-                        and hi > j * self.tile_n
-                    ):
-                        need = need | (1 << o)
+                        and hi > j * self.tile_n,
+                    )
                 tAgA_slice = tAgA[(None, m_tile, None, 0)]
                 tBgB_slice = tBgB[(None, j, None, 0)]
                 if cutlass.const_expr(self.row_parallel):
-                    conf0 = self.communication.await_tile_input_owners(
+                    confirmed_owners = self.communication.await_owners(
                         j,
                         self.capacity,
                         flags,
                         peer_flags,
                         rank,
-                        conf0,
+                        confirmed_owners,
                     )
                 ab_producer.reset()
                 peek = ab_producer.try_acquire()
@@ -884,24 +967,24 @@ class Bf16TPProjectionKernel:
                         if k_tile % GROUP_K == 0:
                             g = k_tile // GROUP_K
                             waited = Int32(0)
-                            for o in cutlass.range_constexpr(TP_SIZE):
-                                conf = _pick_i32(Int32(o), conf0, conf1, conf2, conf3)
-                                if (need >> o) & 1 == 1 and g >= conf:
+                            updated = ()
+                            for owner in cutlass.range_constexpr(self.world_size):
+                                conf = confirmed_groups[owner]
+                                if needed[owner] and g >= conf:
                                     spin_until_sys_hot(
                                         base
-                                        + Int64(INPUT_GROUP_EPOCH + o * self.groups + g)
+                                        + Int64(
+                                            self.column_control.input_group_epoch
+                                            + owner * self.groups
+                                            + g
+                                        )
                                         * 8,
                                         lap,
                                     )
+                                    conf = g + 1
                                     waited = Int32(1)
-                                    if o == 0:
-                                        conf0 = g + 1
-                                    if o == 1:
-                                        conf1 = g + 1
-                                    if o == 2:
-                                        conf2 = g + 1
-                                    if o == 3:
-                                        conf3 = g + 1
+                                updated += (conf,)
+                            confirmed_groups = updated
                             if waited == 1:
                                 fence_proxy_async_global()
                     handle = ab_producer.acquire_and_advance(peek)
@@ -985,10 +1068,10 @@ class Bf16TPProjectionKernel:
             tiled_copy_r2s, tRS_rC, tRS_sC = sm.epilogue_smem_copy_and_partition(
                 self, tiled_copy_t2r, tTR_rC, tidx, sC
             )
-            atoms = (c_atom0, c_atom1, c_atom2, c_atom3)
+            atoms = tuple(pair[0] for pair in destinations)
             parts = []
             bSG_sC = None
-            for o in cutlass.range_constexpr(TP_SIZE):
+            for o in cutlass.range_constexpr(self.world_size):
                 tCgC_epi = cute.flat_divide(
                     sm.transform_partitioned_tensor_layout(tCgCs[o]), epi_tile
                 )
@@ -1010,8 +1093,8 @@ class Bf16TPProjectionKernel:
                         ready.iterator + 16 + bidx, Int64, sem="relaxed", scope="gpu"
                     )
                     first_m, first_j = self.tile_of(cluster_id, n_live, j0)
-                    for peer in cutlass.range_constexpr(TP_SIZE):
-                        owner = (rank + peer) % TP_SIZE
+                    for peer in cutlass.range_constexpr(self.world_size):
+                        owner = (rank + peer) % self.world_size
                         lo = owner * self.capacity
                         hi = lo + self.capacity
                         if cute.arch.lane_idx() == peer:
@@ -1063,9 +1146,9 @@ class Bf16TPProjectionKernel:
                     epi_bar.arrive_and_wait()
                     if warp_idx == self.epilogue_warp_id[0]:
                         n0 = j * self.tile_n + sub * ROW_ALIGN
-                        for o in cutlass.range_constexpr(TP_SIZE):
-                            lo = _pick_i32(Int32(o), Int32(0), off1, off2, off3)
-                            hi = lo + _pick_i32(Int32(o), rows0, rows1, rows2, rows3)
+                        for o in cutlass.range_constexpr(self.world_size):
+                            lo = offsets[o]
+                            hi = lo + owner_rows[o]
                             if n0 >= lo and n0 < hi:
                                 g = (n0 - lo) // ROW_ALIGN
                                 dst = parts[o][
@@ -1102,22 +1185,31 @@ class Bf16TPProjectionKernel:
                 exit_bar.arrive_and_wait()
                 # Exit: count local CTAs; CTA 0 then joins every rank once.
                 if tidx == 0:
-                    red_release_gpu(base + LOCAL_DONE * 8, Int64(1))
+                    red_release_gpu(base + self.column_control.local_done * 8, Int64(1))
                     if bidx == 0:
-                        spin_until_gpu_hot(base + LOCAL_DONE * 8, lap * self.num_ctas)
-                        red_release_sys_multicast(multicast + EXIT * 8, Int64(1))
+                        spin_until_gpu_hot(
+                            base + self.column_control.local_done * 8,
+                            lap * self.num_ctas,
+                        )
+                        red_release_sys_multicast(
+                            multicast + self.column_control.exit_count * 8, Int64(1)
+                        )
                 if tidx == 0 and bidx == 0:
-                    spin_until_sys_hot(base + EXIT * 8, lap * TP_SIZE)
+                    spin_until_sys_hot(
+                        base + self.column_control.exit_count * 8, lap * self.world_size
+                    )
                 if tidx == 0:
                     # Every transfer was awaited before the last GEMM tile, so the
                     # last CTA may rearm the input counters for the next call.
-                    old = atom_add_gpu(base + FINISH * 8, Int64(1))
+                    old = atom_add_gpu(base + self.column_control.finish * 8, Int64(1))
                     if old == lap * self.num_ctas - 1:
                         for i in cutlass.range(self.groups, unroll=1):
                             st_relaxed_gpu(
-                                base + Int64(LOCAL_GROUP_DONE + i) * 8, Int64(0)
+                                base
+                                + Int64(self.column_control.local_group_done + i) * 8,
+                                Int64(0),
                             )
-                        st_relaxed_gpu(base + EPOCH * 8, lap)
+                        st_relaxed_gpu(base + self.column_control.epoch * 8, lap)
 
         if cutlass.const_expr(self.row_parallel):
             cute.arch.barrier()
@@ -1160,8 +1252,24 @@ def pick_tile_n(
 class Bf16TPRowProjectionKernel(Bf16TPProjectionKernel):
     """Adapt the existing row workspace to the shared GEMM's swapped operands."""
 
-    def __init__(self, capacity: int, num_ctas: int, tile_n: int, rank: int) -> None:
-        super().__init__(capacity, num_ctas, tile_n, row_parallel=True)
+    def __init__(
+        self,
+        capacity: int,
+        num_ctas: int,
+        tile_n: int,
+        rank: int,
+        *,
+        world_size: int,
+        use_input_multicast: bool,
+    ) -> None:
+        super().__init__(
+            capacity,
+            num_ctas,
+            tile_n,
+            world_size=world_size,
+            row_parallel=True,
+            use_input_multicast=use_input_multicast,
+        )
         self.group_rank = rank
 
     @cute.jit
@@ -1212,8 +1320,8 @@ class Bf16TPRowProjectionKernel(Bf16TPProjectionKernel):
         if cutlass.const_expr(self.capacity >= 512):
             comm.reduction_rows = min(128, comm.reduction_rows)
         destinations = []
-        for owner in cutlass.range_constexpr(TP_SIZE):
-            peer = peers[2 + (owner - self.group_rank) % TP_SIZE]
+        for owner in cutlass.range_constexpr(self.world_size):
+            peer = peers[2 + (owner - self.group_rank) % self.world_size]
             destinations.append(
                 cute.make_tensor(
                     peer.iterator,
@@ -1240,14 +1348,11 @@ class Bf16TPRowProjectionKernel(Bf16TPProjectionKernel):
             self,
             b,
             a,
-            *destinations,
+            tuple(destinations),
             None,
             input_source,
             row_comm,
             output,
-            Int32(self.capacity),
-            Int32(self.capacity),
-            Int32(self.capacity),
-            Int32(self.capacity),
+            tuple(Int32(self.capacity) for _ in range(self.world_size)),
             stream,
         )

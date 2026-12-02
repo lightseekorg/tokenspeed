@@ -318,17 +318,23 @@ per-rank gather of 120 KiB takes 6.7 us (NCCL 23.6 us), 944 KiB 18.1 us
 7.38 MiB 124 us (137 us).
 
 
-## BF16 TP4 projections
+## BF16 TP projections
 
-The column and row projection factories share a persistent BF16 TP4 GEMM on
-SM100/SM103 with NVLink multicast. Both accept ordinary contiguous local
+The column and row projection factories share a persistent BF16 GEMM on
+SM100/SM103. Peer tuples, owner counts and control storage derive from the
+projection group size. Both accept ordinary contiguous local
 inputs. Column projection returns the owner's receive-buffer view; row
 projection writes a caller-owned output. Every rank supplies the
 same physical row counts, including empty owners. Calls are serialized on one
 stream, and consumers must finish before that workspace is reused. Input
 exchange runs inside the GEMM launch; there is no separate input or output copy
-kernel. Other weight formats
-and group sizes retain the existing implementation.
+kernel. Column input exchange uses NVLink multicast.
+
+`bf16_tp_projection.py` owns BF16 column/row buffers and preparation;
+`bf16_tp_projection_kernel.py` contains their shared GEMM and fused launches.
+`tp_projection_communication.py` holds shared publication and reduction methods.
+The existing `fused_tp_projection.py` / `fused_tp_projection_kernel.py` pair
+continues to serve FP8 and retains the original BF16 implementation.
 
 Column projection multicasts input K groups while GEMM computes. Each group's
 last sender publishes its ready epoch. Output subtiles go directly to each

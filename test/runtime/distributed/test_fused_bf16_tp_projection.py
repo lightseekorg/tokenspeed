@@ -215,6 +215,10 @@ def _worker(
                 (128,) * world_size,
                 (0, 32, 1, 30)[:world_size],
             ]
+        counts_list = [
+            tuple(counts[i % len(counts)] for i in range(world_size))
+            for counts in counts_list
+        ]
         backend = AutoBackend()
         spec = ProjectionSpec(
             group=tuple(range(world_size)),
@@ -363,7 +367,7 @@ def _worker(
             output_size,
             weight_dtype=weight_dtype,
         )
-        counts = (32, 0, 30, 1)[:world_size]
+        counts = tuple((32, 0, 30, 1)[i % 4] for i in range(world_size))
         x = values((counts[rank], input_size))
         ref = reference(x, counts)
         out = torch.full_like(ref, float("nan"))
@@ -413,7 +417,7 @@ def _launch_bf16_projection(
 
 @pytest.mark.parametrize(
     ("kind", "world_size"),
-    (("column", 2), ("column", 4), ("row", 2), ("row", 4)),
+    (("column", 2), ("column", 4), ("column", 8), ("row", 2), ("row", 4), ("row", 8)),
 )
 def test_native_bf16_tp_projection(tmp_path, kind, world_size):
     _launch_bf16_projection(

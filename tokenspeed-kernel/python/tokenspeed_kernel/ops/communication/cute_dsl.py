@@ -42,8 +42,9 @@ from tokenspeed_kernel.signature import (
 )
 
 if TYPE_CHECKING:
-    from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_column_projection import (
+    from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection import (
         Bf16TPColumnProjectionState,
+        Bf16TPRowProjectionState,
     )
     from tokenspeed_kernel.ops.communication._cute_dsl.fused_tp_projection import (
         FusedTPProjectionState,
@@ -90,11 +91,11 @@ def create_fused_tp_column_projection_state(
 ) -> "FusedTPProjectionState | Bf16TPColumnProjectionState":
     """Allocate and compile column-projection state before graph capture.
 
-    BF16 TP4 groups push their local input rows while GEMM runs and return
+    BF16 groups push their local input rows while GEMM runs and return
     a view of their receive buffer.
 
     Args:
-        group: Two, four, or eight NVLink-connected peers, in output-shard order.
+        group: NVLink-connected projection ranks, in output-shard order.
         device: This peer's SM100 or SM103 CUDA device.
         max_rows: Maximum physical rows on any owner, used to prepare row buckets.
         input_size: Full input width, divisible by 128.
@@ -104,7 +105,7 @@ def create_fused_tp_column_projection_state(
     Returns:
         Model-owned state; serialize calls and close after destroying graphs.
     """
-    from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_column_projection import (
+    from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection import (
         Bf16TPColumnProjectionState,
     )
     from tokenspeed_kernel.ops.communication._cute_dsl.fused_tp_projection import (
@@ -113,7 +114,7 @@ def create_fused_tp_column_projection_state(
 
     if weight_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
         raise ValueError("Fused TP projection requires BF16 or E4M3 weights")
-    if weight_dtype == torch.bfloat16 and group.size() == 4:
+    if weight_dtype == torch.bfloat16:
         return Bf16TPColumnProjectionState(
             group, device, max_rows, input_size, output_size
         )
@@ -136,11 +137,11 @@ def create_fused_tp_row_projection_state(
     output_size: int,
     *,
     weight_dtype: torch.dtype,
-) -> "FusedTPProjectionState":
+) -> "FusedTPProjectionState | Bf16TPRowProjectionState":
     """Collectively allocate and compile a workspace before graph capture.
 
     Args:
-        group: Two or four NVLink-connected peers, in input-shard order.
+        group: NVLink-connected projection ranks, in input-shard order.
         device: This peer's SM100 or SM103 CUDA device.
         max_rows: Maximum physical rows on any owner, used to prepare row buckets.
         input_size: Full input width, divisible by group size times 128.
@@ -156,6 +157,14 @@ def create_fused_tp_row_projection_state(
 
     if weight_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
         raise ValueError("Fused TP projection requires BF16 or E4M3 weights")
+    if weight_dtype == torch.bfloat16:
+        from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection import (
+            Bf16TPRowProjectionState,
+        )
+
+        return Bf16TPRowProjectionState(
+            group, device, max_rows, input_size, output_size
+        )
     return FusedTPProjectionState(
         group,
         device,
@@ -192,37 +201,33 @@ def fused_tp_column_projection_supported(
         Whether this fixed schedule can be prepared. The caller must separately
         agree on peer-memory reachability and eligibility across the group.
     """
-    if not (
-        current_platform().is_nvidia
-        and device.type == "cuda"
-        and group_size in (2, 4, 8)
-        and max_rows >= 1
-        and dtype == torch.bfloat16
-        and input_size >= 128
-        and input_size % 128 == 0
-        and output_size >= group_size * 128
-    ):
-        return False
-    device_arch = torch.cuda.get_device_capability(device)
-    if device_arch not in ((10, 0), (10, 3)):
-        return False
-    aligned_output = output_size % (group_size * 128) == 0
-    if weight_dtype == torch.float8_e4m3fn:
-        return aligned_output
-    if weight_dtype == torch.bfloat16 and group_size == 4:
-        from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_column_projection import (
+    if weight_dtype == torch.bfloat16:
+        if not (
+            current_platform().is_nvidia
+            and device.type == "cuda"
+            and max_rows >= 1
+            and dtype == torch.bfloat16
+        ):
+            return False
+        from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection import (
             bf16_tp_column_projection_supported,
         )
 
         return bf16_tp_column_projection_supported(
             group_size, input_size, output_size, device
         )
-    # BF16 TP4 DSA QKV-A uses 96-channel alignment for each output shard.
-    dsa_tp4_shape = group_size == 4 and (input_size, output_size) == (7168, 14592)
     return (
-        weight_dtype == torch.bfloat16
-        and group_size in (2, 4)
-        and (aligned_output or dsa_tp4_shape)
+        current_platform().is_nvidia
+        and device.type == "cuda"
+        and group_size in (2, 4, 8)
+        and max_rows >= 1
+        and dtype == torch.bfloat16
+        and weight_dtype == torch.float8_e4m3fn
+        and input_size >= 128
+        and input_size % 128 == 0
+        and output_size >= group_size * 128
+        and output_size % (group_size * 128) == 0
+        and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
     )
 
 
@@ -251,20 +256,20 @@ def fused_tp_row_projection_supported(
         Whether this fixed schedule can be prepared. The caller must separately
         agree on peer-memory reachability and eligibility across the group.
     """
-    if (
-        current_platform().is_nvidia
-        and device.type == "cuda"
-        and group_size == 4
-        and max_rows >= 1
-        and dtype == torch.bfloat16
-        and weight_dtype == torch.bfloat16
-    ):
-        return (
-            input_size > 0
-            and input_size % (group_size * 64) == 0
-            and output_size > 0
-            and output_size % 8 == 0
-            and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
+    if weight_dtype == torch.bfloat16:
+        if not (
+            current_platform().is_nvidia
+            and device.type == "cuda"
+            and max_rows >= 1
+            and dtype == torch.bfloat16
+        ):
+            return False
+        from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection import (
+            bf16_tp_row_projection_supported,
+        )
+
+        return bf16_tp_row_projection_supported(
+            group_size, input_size, output_size, device
         )
     return (
         current_platform().is_nvidia
@@ -272,7 +277,7 @@ def fused_tp_row_projection_supported(
         and group_size in (2, 4)
         and max_rows >= 1
         and dtype == torch.bfloat16
-        and weight_dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        and weight_dtype == torch.float8_e4m3fn
         and input_size >= group_size * 128
         and input_size % (group_size * 128) == 0
         and output_size >= group_size * 128
@@ -759,7 +764,7 @@ if current_platform().is_nvidia:
     ) -> torch.Tensor:
         """Run BF16 all-gather, column GEMM and inverse all-to-all together.
 
-        A TP4 state (``Bf16TPColumnProjectionState``) pushes inputs inside its
+        A BF16 state (``Bf16TPColumnProjectionState``) pushes inputs inside its
         GEMM and returns its receive buffer; other states write ``out``.
 
         Args:
@@ -770,22 +775,22 @@ if current_platform().is_nvidia:
             owner_rows: Physical row counts in group-rank order on every peer;
                 counts may differ or be zero.
             out: Caller-owned contiguous BF16 [R, N] destination, or None to
-                return the TP4 receive view or allocate an ordinary destination.
+                return the BF16 receive view or allocate an ordinary destination.
 
         Returns:
-            For a TP4 state, a [R, N] view of its receive buffer, valid until
+            For a BF16 state, a [R, N] view of its receive buffer, valid until
             the next call on that state; otherwise out, valid across later
             calls and state teardown. Destroy graphs referencing state before
             closing it collectively.
         """
-        from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_column_projection import (
+        from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection import (
             Bf16TPColumnProjectionState,
         )
 
         if isinstance(state, Bf16TPColumnProjectionState):
             if weight_scales is not None or out is not None:
                 raise ValueError(
-                    "The BF16 TP4 column projection takes no scales and returns "
+                    "The BF16 column projection takes no scales and returns "
                     "its receive buffer instead of writing out"
                 )
             return state.run(inputs, weight, owner_rows)
@@ -813,7 +818,7 @@ if current_platform().is_nvidia:
         priority=Priority.SPECIALIZED,
     )
     def cute_dsl_fused_bf16_dp_row_linear(
-        state: "FusedTPProjectionState",
+        state: "FusedTPProjectionState | Bf16TPRowProjectionState",
         inputs: torch.Tensor,
         weight: torch.Tensor,
         weight_scales: None,
