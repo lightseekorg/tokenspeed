@@ -1677,6 +1677,17 @@ def test_pool_strides_owner_fences_and_no_redundant_fields():
     backend = _backend("cpu", 2)
     pool = backend.cache_pool
     assert pool.layer_accesses_wait_for_load is True
+
+    class _UndeclaredV41Pool(DeepseekV41CachePool):
+        """Subclass omitting ``layer_accesses_wait_for_load``."""
+
+    undeclared = _UndeclaredV41Pool(
+        pool.arena,
+        layer_num=pool.layer_num,
+        rank=pool.rank,
+        field_layer_offset=pool.field_layer_range.start,
+    )
+    assert undeclared.layer_accesses_wait_for_load is False
     waited: list[int] = []
 
     class _Tracker:
@@ -1740,7 +1751,6 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
         pytest.skip("requires CUDA")
     ts = pytest.importorskip("tokenspeed_engine.scheduler")
     from contextlib import nullcontext
-    from unittest.mock import patch
 
     from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
     from tokenspeed.runtime.cache.l2.sizing import RetractionPoolRequest
@@ -1776,6 +1786,20 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
     page, hit, bucket = 2, 32, 32
     backend = _backend("cuda", 2)
     pool = backend.cache_pool
+    if not declared:
+
+        class _UndeclaredV41Pool(DeepseekV41CachePool):
+            """Subclass omitting ``layer_accesses_wait_for_load``."""
+
+        pool = _UndeclaredV41Pool(
+            pool.arena,
+            layer_num=pool.layer_num,
+            rank=pool.rank,
+            field_layer_offset=pool.field_layer_range.start,
+        )
+        backend.set_cache_pool(pool)
+        backend.init_cuda_graph_state(2, max_tokens_per_req=1, overlap_schedule_depth=1)
+    assert pool.layer_accesses_wait_for_load is declared
     executor = HostCacheExecutor(
         pool,
         host_register_chunk_bytes=0,
@@ -1985,33 +2009,23 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
                 None,
                 cache_ops=[LoadBackOp(3, [r1_group], 1, page)],
             )
-            v41_pool_class = type(pool)
-            if not declared:
-
-                class Undeclared(v41_pool_class):
-                    pass
-
-                pool.__class__ = Undeclared
-            try:
-                replay_guard = (
-                    patch.object(
-                        pool.layerwise_load_tracker,
-                        "wait_for_all_layers",
-                        side_effect=AssertionError(
-                            "declared replay must use noted layer waits"
-                        ),
-                    )
-                    if tracker_at_capture and declared
-                    else nullcontext()
+            replay_guard = (
+                patch.object(
+                    pool.layerwise_load_tracker,
+                    "wait_for_all_layers",
+                    side_effect=AssertionError(
+                        "declared replay must use noted layer waits"
+                    ),
                 )
-                with replay_guard, maybe_inference_mode():
-                    result = owner.replay(
-                        ctx,
-                        torch.ones(bucket, dtype=torch.int64),
-                        buckets=(bucket, None),
-                    )
-            finally:
-                pool.__class__ = v41_pool_class
+                if tracker_at_capture and declared
+                else nullcontext()
+            )
+            with replay_guard, maybe_inference_mode():
+                result = owner.replay(
+                    ctx,
+                    torch.ones(bucket, dtype=torch.int64),
+                    buckets=(bucket, None),
+                )
 
             assert not executor.load_stream.query()
             torch.cuda.synchronize()
