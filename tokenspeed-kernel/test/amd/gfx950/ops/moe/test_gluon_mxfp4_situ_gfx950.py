@@ -264,7 +264,7 @@ def test_ep_decode_matches_kimi_k3_shape_gfx950(
         dtype=hidden_states.dtype,
         device=hidden_states.device,
     )
-    module._situ_output_buffer = output_storage[:, :latent_size]
+    routed_out = output_storage[:, :latent_size]
     actual = kernel_moe_apply(
         plan,
         hidden_states,
@@ -272,6 +272,7 @@ def test_ep_decode_matches_kimi_k3_shape_gfx950(
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        out=routed_out,
     )
 
     expert_start = ep_rank * num_local_experts
@@ -431,7 +432,6 @@ def test_ep_idle_forward_returns_empty_output_gfx950() -> None:
     output_storage = torch.empty((0, 3584 + 7168), dtype=torch.bfloat16, device="cuda")
     output = output_storage[:, :3584]
     module = torch.nn.Module()
-    module._situ_output_buffer = output
 
     plan = _a8w4_ep_plan(3072)
     actual = kernel_moe_apply(
@@ -441,6 +441,7 @@ def test_ep_idle_forward_returns_empty_output_gfx950() -> None:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        out=output,
     )
 
     assert actual is output
@@ -997,7 +998,6 @@ def test_mxfp4_situ_ep_paths_are_cuda_graph_capturable_gfx950(
     ).clone()
     assert bool(grouped_calls) == (num_tokens >= 16)
     output = torch.empty_like(hidden_states)
-    module._situ_output_buffer = output
 
     def apply() -> torch.Tensor:
         result = kernel_moe_apply(
@@ -1007,6 +1007,7 @@ def test_mxfp4_situ_ep_paths_are_cuda_graph_capturable_gfx950(
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            out=output,
         )
         assert result.data_ptr() == output.data_ptr()
         return result
@@ -1110,7 +1111,6 @@ def test_tp_situ_selects_a8w4_and_matches_reference_gfx950(
     torch.testing.assert_close(actual, expected, atol=2e-3, rtol=8e-2)
     if num_tokens <= 4:
         output = torch.empty_like(actual)
-        module._situ_output_buffer = output
 
         buffered = kernel_moe_apply(
             plan,
@@ -1119,6 +1119,7 @@ def test_tp_situ_selects_a8w4_and_matches_reference_gfx950(
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            out=output,
         )
         assert buffered.data_ptr() == output.data_ptr()
         torch.testing.assert_close(buffered, expected, atol=2e-3, rtol=8e-2)
@@ -1132,6 +1133,7 @@ def test_tp_situ_selects_a8w4_and_matches_reference_gfx950(
                 router_logits,
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
+                out=output,
             )
         graph.replay()
         torch.cuda.synchronize()
@@ -2498,7 +2500,6 @@ def test_ep_situ_package_prefill_matches_reference_gfx950(
     )
     output = output_storage[:, :latent_size]
     assert not output.is_contiguous()
-    module._situ_output_buffer = output
 
     prefill_calls = []
     package_prefill = gluon_mxfp4.mxfp8_situ_prefill
@@ -2522,6 +2523,7 @@ def test_ep_situ_package_prefill_matches_reference_gfx950(
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        out=output,
     )
     expert_start = ep_rank * num_local_experts
     local_ids = topk_ids - expert_start
@@ -2558,6 +2560,7 @@ def test_ep_situ_package_prefill_matches_reference_gfx950(
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            out=output,
         )
     graph.replay()
     torch.cuda.synchronize()
@@ -2608,7 +2611,7 @@ def test_tp_situ_deferred_topk_reduce_returns_slot_rows_gfx950(num_tokens: int) 
     )
     kernel_moe_process_weights(plan, module)
 
-    def apply():
+    def apply(defer_topk_reduce: bool):
         return kernel_moe_apply(
             plan,
             hidden_states,
@@ -2616,11 +2619,11 @@ def test_tp_situ_deferred_topk_reduce_returns_slot_rows_gfx950(num_tokens: int) 
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            defer_topk_reduce=defer_topk_reduce,
         )
 
-    finalized = apply()
-    module._situ_defer_topk_reduce = True
-    deferred = apply()
+    finalized = apply(defer_topk_reduce=False)
+    deferred = apply(defer_topk_reduce=True)
     sorted_tiles = num_tokens >= moe._A8W4_SORTED_STAGE1_MIN_M
     if not sorted_tiles and moe._use_a8w4_combined_topk(num_tokens, False):
         torch.testing.assert_close(deferred, finalized, atol=0, rtol=0)
@@ -2862,7 +2865,7 @@ def test_situ_warp_decode_matches_reference_above_old_bound_gfx950(
         dtype=hidden_states.dtype,
         device=hidden_states.device,
     )
-    module._situ_output_buffer = output_storage[:, :latent_size]
+    routed_out = output_storage[:, :latent_size]
 
     # Assert the routing, not just the numbers: a silent fall back to package
     # prefill would still produce a correct result and hide the regression.
@@ -2886,6 +2889,7 @@ def test_situ_warp_decode_matches_reference_above_old_bound_gfx950(
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        out=routed_out,
     )
 
     assert package_prefill_calls == []

@@ -981,3 +981,52 @@ fn physical_release_samples_distinguish_slots_parents_groups_and_tiers() {
     assert!(!text.contains("group=\"1\",model_name=\"m\",tier=\"device\",unit=\"parents\""));
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn classified_samples_keep_video_separate_from_images_and_text() {
+    use ts_metrics::{RequestMedia, RequestMetricKind};
+    let directory = scratch_dir("request-media");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    for (media, value) in [
+        (RequestMedia::Text, 1.0),
+        (RequestMedia::Multimodal, 2.0),
+        (RequestMedia::Video, 3.0),
+    ] {
+        for kind in [
+            RequestMetricKind::Ttft,
+            RequestMetricKind::Tpot,
+            RequestMetricKind::PromptTokens,
+        ] {
+            engine.observe_classified_request(kind, value, media);
+        }
+    }
+    let text = render(&directory).expect("prometheus_client is required for this test");
+    for (label, value) in [("text", 1), ("multimodal", 2), ("video", 3)] {
+        for metric in ["ttft_seconds", "tpot_seconds", "prompt_tokens"] {
+            assert!(text.contains(&format!("tokenspeed:classified_{metric}_sum{{app_key=\"\",dp_rank=\"0\",model_name=\"m\",request_type=\"{label}\"}} {value}.0")), "{text}");
+            assert!(text.contains(&format!("tokenspeed:classified_{metric}_count{{app_key=\"\",dp_rank=\"0\",model_name=\"m\",request_type=\"{label}\"}} 1.0")), "{text}");
+        }
+    }
+    for value in [0.003, 0.009] {
+        engine.observe_classified_request(RequestMetricKind::Tpot, value, RequestMedia::Text);
+    }
+    let text = render(&directory).unwrap();
+    for (bound, count) in [("0.002", 0), ("0.005", 1), ("0.01", 2)] {
+        assert!(text.contains(&format!(
+            "tokenspeed:classified_tpot_seconds_bucket{{app_key=\"\",dp_rank=\"0\",le=\"{bound}\",model_name=\"m\",request_type=\"text\"}} {count}.0"
+        )), "{text}");
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}

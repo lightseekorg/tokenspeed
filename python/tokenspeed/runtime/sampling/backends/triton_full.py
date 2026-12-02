@@ -63,6 +63,7 @@ from tokenspeed.runtime.sampling.backends.triton import (
     _TOP_P_PARALLEL_VERIFY_ATTEMPTS,
     TritonSamplingBackend,
 )
+from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 from tokenspeed.runtime.sampling.utils import nan_guard_logits
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -106,6 +107,8 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             )
 
         pool_rows = config.max_req_pool_size + 1
+        self._sample_count_weights = torch.ones_like(self._ones_buf)
+        self._prefill_state = PrefillSamplingState(self._sample_count_weights)
         self._counts = torch.zeros(
             (pool_rows, config.vocab_size),
             dtype=torch.int32,
@@ -495,10 +498,11 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
                 sampled,
             )
 
+        row0 = sampling_info.batch_row_offset
         self._accumulate_counts(
             req_pool_indices,
             sampled,
-            torch.ones_like(sampled, dtype=torch.int32),
+            self._sample_count_weights[row0 : row0 + sampled.numel()],
         )
 
         return sampled, self._ones_buf[: logits.shape[0]]

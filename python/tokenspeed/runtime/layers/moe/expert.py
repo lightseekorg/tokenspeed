@@ -790,6 +790,16 @@ class MoELayer(torch.nn.Module):
         return self.plan["supports_deferred_out"]
 
     @property
+    def supports_out(self) -> bool:
+        """Whether ``forward`` takes a destination for the finalized rows."""
+        return self.plan["supports_out"]
+
+    @property
+    def supports_defer_topk_reduce(self) -> bool:
+        """Whether ``forward`` can leave the top-k slot rows to the caller."""
+        return self.plan["supports_defer_topk_reduce"]
+
+    @property
     def supports_deferred_cuda_finalize(self) -> bool:
         """Whether callers can defer to ``moe_finalize_fuse_shared``.
 
@@ -873,6 +883,8 @@ class MoELayer(torch.nn.Module):
         routing_prepared: object | None = None,
         deferred_out: torch.Tensor | None = None,
         valid_token_mask: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+        defer_topk_reduce: bool = False,
     ):
         """Run the planned MoE kernel over this layer's weights.
 
@@ -903,10 +915,17 @@ class MoELayer(torch.nn.Module):
                 ``do_finalize=False``; requires ``supports_deferred_out``.
             valid_token_mask: Optional live-row mask for a kernel that declares
                 ``valid_token_mask`` support. It is never silently discarded.
+            out: Optional caller-owned destination for the finalized rows;
+                requires ``supports_out``. The kernel returns its own tensor
+                when the destination's shape or layout does not fit.
+            defer_topk_reduce: Return the ``[tokens * top_k, hidden]`` top-k
+                slot rows for the caller to reduce; requires
+                ``supports_defer_topk_reduce``.
 
         Returns:
-            Finalized ``[tokens, hidden]`` hidden states, or with
-            ``do_finalize=False`` ``(route_outputs, route_weights,
+            Finalized ``[tokens, hidden]`` hidden states, the
+            ``[tokens * top_k, hidden]`` slot rows with ``defer_topk_reduce``,
+            or with ``do_finalize=False`` ``(route_outputs, route_weights,
             expanded_idx)`` for the caller's finalize. Precomputed routes
             always come with their weights. ``expanded_idx`` is None when the
             routes are in token order and every row is defined.
@@ -954,6 +973,8 @@ class MoELayer(torch.nn.Module):
                 routing_prepared=routing_prepared,
                 deferred_out=deferred_out,
                 valid_token_mask=valid_token_mask,
+                out=out,
+                defer_topk_reduce=defer_topk_reduce,
             )
             output_scale = topk_output.output_scale
             if isinstance(output_scale, torch.Tensor):
@@ -980,6 +1001,8 @@ class MoELayer(torch.nn.Module):
             routing_prepared=routing_prepared,
             deferred_out=deferred_out,
             valid_token_mask=valid_token_mask,
+            out=out,
+            defer_topk_reduce=defer_topk_reduce,
         )
         if not do_finalize and output[1] is None:
             # Some precomputed-route kernels (Triton MXFP4) return no route
