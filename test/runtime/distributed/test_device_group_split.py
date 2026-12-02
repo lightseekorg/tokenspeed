@@ -84,3 +84,22 @@ def test_device_group_splits_off_the_world_except_on_gfx1250(
         assert bound_during_creation == DEVICE
         assert "device_id" not in kwargs
     assert default_pg.bound_device_id == DEVICE
+
+
+def test_unbound_world_creates_groups_without_probing_the_platform(
+    monkeypatch, fake_world
+):
+    default_pg, calls = fake_world
+    default_pg.bound_device_id = None
+
+    def unprobed():
+        raise AssertionError("an unbound world has no split to skip")
+
+    monkeypatch.setattr(pgm, "current_platform", unprobed)
+
+    pgm.ProcessGroupManager()._new_device_group((0, 1), timeout=None)
+
+    ((ranks, kwargs, bound_during_creation),) = calls
+    assert ranks == (0, 1)
+    assert bound_during_creation is None
+    assert "device_id" not in kwargs
