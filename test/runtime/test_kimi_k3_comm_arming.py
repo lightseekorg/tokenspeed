@@ -635,9 +635,9 @@ def test_attention_producer_window(monkeypatch, rows, eligible, platform):
         (201, True, False, False),
         (8192, True, False, True),
         (8200, True, False, False),
-        (200, False, True, True),
-        (8192, False, True, True),
-        (8200, False, True, False),
+        # gfx1250's TP8 spans trays, where RCCL and the replicated mix win.
+        (200, False, True, False),
+        (8192, False, True, False),
         (512, False, False, False),
     ],
 )

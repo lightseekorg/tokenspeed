@@ -423,8 +423,11 @@ class K3AttnComm:
         With ``defer_gather`` the activation still gathers on a side stream and
         a third value is the pending gather, for the MoE to join.
         """
+        # A gfx1250 tray holds four GPUs, so this TP8 mix always spans trays,
+        # where its pull scatter reads peer memory at fabric latency: RCCL's
+        # all-reduce and the replicated mix are faster there.
         if (
-            not (current_platform().is_cdna4 or current_platform().is_cdna5)
+            not current_platform().is_cdna4
             or partial.ndim != 2
             or not _IRIS_ATTN_SHARDED_PREFIX_MIN_TOKENS
             <= partial.shape[0]
