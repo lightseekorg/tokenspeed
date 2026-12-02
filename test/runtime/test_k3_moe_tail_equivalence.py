@@ -266,7 +266,6 @@ def _build_layer(
         _topk_ready=torch.cuda.Event(),
         comm=tail,
         _routing_output_format=lambda ctx: SimpleNamespace(is_standard=lambda: True),
-        experts=SimpleNamespace(_situ_output_buffer=None),
         _latent_input_projections=lambda hs, shared_out=None: None,
         gate=lambda hs: hs[:, :1],
         topk=lambda hs, logits, output_format=None: torch.sigmoid(logits),
@@ -274,7 +273,9 @@ def _build_layer(
             hs[:, :K], shared_down.t(), out=down_out
         ),
         routed_expert_down_proj=lambda hs: (torch.mm(hs, routed_down.t()), None),
-        _routed_experts=lambda routed_in, topk, *args, do_finalize: routed_in * topk,
+        _routed_experts=lambda routed_in, topk, *args, do_finalize, defer_topk_reduce: (
+            routed_in * topk
+        ),
     )
     return o_proj, mix, moe
 

@@ -66,6 +66,30 @@ _REGION_SETTERS: list[
 ] = []
 # Allocations and prepared plans captured graphs use, kept alive by their owners.
 _owned_resources: WeakKeyDictionary[object, dict[int, object]] = WeakKeyDictionary()
+_workspace_region_factory: (
+    Callable[[], contextlib.AbstractContextManager[None]] | None
+) = None
+
+
+def register_workspace_region(
+    region_factory: Callable[[], contextlib.AbstractContextManager[None]] | None,
+) -> None:
+    """Bind the process's persistent workspace allocation context before warmup.
+
+    Args:
+        region_factory: Runtime allocation context factory, or None for the
+            ordinary Torch allocator used by standalone kernel calls.
+    """
+    global _workspace_region_factory
+    _workspace_region_factory = region_factory
+
+
+def persistent_workspace_region() -> contextlib.AbstractContextManager[None]:
+    """Return the allocation context for a retained kernel plan or buffer."""
+    if _workspace_region_factory is None:
+        return contextlib.nullcontext()
+    return _workspace_region_factory()
+
 
 # Slices start on this many bytes.
 _ALIGN = 256
@@ -237,6 +261,8 @@ def capture_session(owner: object) -> Iterator[None]:
 __all__ = [
     "add_state_region_setter",
     "capture_session",
+    "persistent_workspace_region",
+    "register_workspace_region",
     "retain_for_capture",
     "set_zeroed_state_region",
     "zeroed_state",

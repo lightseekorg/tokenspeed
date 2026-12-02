@@ -38,7 +38,7 @@ use std::{
 use ts_scheduler::{PeerEventKind, PeerEventView, PeerFetchView, PeerLookupView, Scheduler};
 
 pub(super) struct Report {
-    legacy: Vec<u8>,
+    pub now_us: i64,
     retirement_bound_ms: u32,
     quarantine_us: i64,
     can_serve_disk: bool,
@@ -58,7 +58,7 @@ fn msg(r: &mut Reader<'_>) -> Option<Message> {
 impl Report {
     fn encode(self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.bytes(&self.legacy);
+        w.i64(self.now_us);
         w.u32(self.retirement_bound_ms);
         w.i64(self.quarantine_us);
         w.flag(self.can_serve_disk);
@@ -90,7 +90,7 @@ impl Report {
     }
     fn decode(b: &[u8]) -> Option<Self> {
         let mut r = Reader::new(b);
-        let legacy = r.bytes()?.to_vec();
+        let now_us = r.i64()?;
         let retirement_bound_ms = r.u32()?;
         let quarantine_us = r.i64()?;
         let can_serve_disk = r.flag()?;
@@ -114,7 +114,7 @@ impl Report {
             })
             .collect::<Option<Vec<_>>>()?;
         r.finish(Self {
-            legacy,
+            now_us,
             retirement_bound_ms,
             quarantine_us,
             can_serve_disk,
@@ -294,6 +294,7 @@ pub(super) struct Control {
     fences: VecDeque<Vec<u64>>,
     signaled: mpsc::Receiver<Instant>,
     missing: Vec<PeerEventView>,
+    pub(super) async_host: bool,
     admission: bool,
     replica_can_serve_disk: bool,
     retirement_bound_ms: u32,
@@ -339,6 +340,7 @@ impl Control {
                 fences: VecDeque::new(),
                 signaled,
                 missing: Vec::new(),
+                async_host: false,
                 admission: true,
                 replica_can_serve_disk,
                 retirement_bound_ms,
@@ -351,7 +353,7 @@ impl Control {
         )
     }
     pub fn reader(&self) -> bool {
-        self.layout.members.len() == 8
+        self.layout.accepts_reads
     }
     pub fn wake(&self) -> Option<Arc<super::DriverWake>> {
         self.ch.as_ref().map(|c| c.versioned_wake.clone())
@@ -365,6 +367,15 @@ impl Control {
     }
     pub fn len(&self) -> usize {
         self.attempts.len() + self.offers.active_count()
+    }
+    pub fn cancel_request(&mut self, rid: &str) {
+        for attempt in self
+            .attempts
+            .values_mut()
+            .filter(|a| a.lookup.request_id == rid)
+        {
+            attempt.invalidate();
+        }
     }
     pub fn invalidate(&mut self) {
         if self.admission {
@@ -478,7 +489,7 @@ impl Control {
             self.attempts.insert(id, a);
         }
     }
-    pub fn report(&mut self, legacy: Vec<u8>) -> Vec<u8> {
+    pub fn report(&mut self) -> Vec<u8> {
         let inbox = self
             .ch
             .as_ref()
@@ -513,7 +524,7 @@ impl Control {
             })
             .collect();
         Report {
-            legacy,
+            now_us: self.origin.elapsed().as_micros() as i64,
             retirement_bound_ms: self.retirement_bound_ms,
             quarantine_us: self.quarantine_us,
             can_serve_disk: self.pusher.can_serve_disk(),
@@ -524,16 +535,11 @@ impl Control {
         }
         .encode()
     }
-    pub fn unpack(reports: &[Vec<u8>]) -> Result<(Vec<Vec<u8>>, Vec<Report>), PeerError> {
-        let mut rs = reports
+    pub fn unpack(reports: &[Vec<u8>]) -> Result<Vec<Report>, PeerError> {
+        reports
             .iter()
             .map(|b| Report::decode(b).ok_or(PeerError::Report))
-            .collect::<Result<Vec<_>, _>>()?;
-        let legacy = rs
-            .iter_mut()
-            .map(|r| std::mem::take(&mut r.legacy))
-            .collect();
-        Ok((legacy, rs))
+            .collect()
     }
     fn receive(
         &mut self,
@@ -547,12 +553,17 @@ impl Control {
         match &m {
             Message::LayoutReply(id, g, sid, d, wire) => {
                 if !self.admission
-                    || *sid != self.layout.semantic
                     || self
                         .attempts
                         .get(id)
                         .is_none_or(|a| a.lookup.holder != g.name)
                 {
+                    return;
+                }
+                if *sid != self.layout.semantic {
+                    if let Some(attempt) = self.attempts.get_mut(id) {
+                        attempt.reject_discovery(round);
+                    }
                     return;
                 }
                 let Some(source) = Replica::decode(*sid, wire.clone()) else {
@@ -620,7 +631,13 @@ impl Control {
                     a.answer(&m, received, economical, round);
                     if self.rank == 0 && round.decisions.len() != decisions {
                         if let Some(meter) = &self.meter {
-                            meter.decision("adaptive_recompute");
+                            meter.decision(
+                                round
+                                    .decisions
+                                    .last()
+                                    .expect("an answer recorded a decision")
+                                    .1,
+                            );
                         }
                     }
                     tracing::debug!(
@@ -794,7 +811,13 @@ impl Control {
         }
         let mut outgoing = Vec::new();
         for a in self.attempts.values_mut() {
+            if self.async_host {
+                if let Some(v) = a.reserve_host(s, &self.layout, now, round)? {
+                    self.votes.push(v);
+                }
+            }
             let (v, m) = a.tick(
+                self.retirement_bound_ms,
                 reads,
                 self.meter.as_ref().map(|m| (m, self.rank)),
                 self.push_timeout,
