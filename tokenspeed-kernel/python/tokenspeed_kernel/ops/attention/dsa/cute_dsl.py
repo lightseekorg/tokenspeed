@@ -18,22 +18,18 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""CuTe DSL top-k for the DSA decode indexer.
+"""CuTe DSL kernels of the DSA indexer.
 
-``cute_dsl_decode_topk`` wraps the vendored TensorRT-LLM CuTe DSL radix runners
-as a length-aware per-row top-k over a ``[num_rows, num_cols]`` indexer-logits
-matrix, matching the ``deterministic_decode_topk(..., lengths=seq_lens,
-q_len_per_req=next_n)`` contract it replaces (returned int32 column indices are
-the "local offsets" that ``local_topk_to_global_slots`` maps to KV slots).
-Cluster-first: falls back to the non-cluster runner when the problem exceeds
-cluster capacity. NVIDIA Blackwell (sm_100+) only; gate on
-:func:`has_cute_dsl_decode_topk`.
+``has_cute_dsl_decode_topk`` reports whether the vendored TensorRT-LLM CuTe DSL
+radix top-k runners (``thirdparty/cute_dsl/topk``) can run; the vocabulary
+top-k uses them.
 
 ``gvr_decode_topk`` and ``gvr_prefill_topk`` wrap TensorRT-LLM's self-sampling
 GVR exact top-k (``thirdparty/cute_dsl/gvr_topk``) on SM 10.0, 10.3 and 10.7,
-for FP32 or BF16 logits; the DeepGEMM decode and prefill leaves select with them
-there. They share one persistent workspace per device, allocated in the zeroed
-state region the runtime registers (``tokenspeed_kernel.workspace``).
+for FP32 or BF16 logits; the DeepGEMM decode, prefill and KVP candidate leaves
+and the KPool decode select with them there. They share one persistent
+workspace per device, allocated in the zeroed state region the runtime
+registers (``tokenspeed_kernel.workspace``).
 
 ``cute_dsl_dsa_decode_topk`` is the registered fused ``dsa_decode_topk`` leaf
 (README, "Fused decode top-k"): the paged FP32 logits and the exact top-k of a
@@ -71,7 +67,6 @@ from tokenspeed_kernel.workspace import add_state_region_setter
 
 __all__ = [
     "DECODE_FRONT_MAX_ROWS",
-    "cute_dsl_decode_topk",
     "decode_front_rows_supported",
     "gvr_decode_topk",
     "gvr_prefill_topk",
@@ -108,21 +103,12 @@ def _ts_supported_arch() -> bool:
 
 
 _CUTE_DSL_TOPK_AVAILABLE = False
-_ClusterRunner = None
-_BaseRunner = None
-_topk_runner = None
 
 if _ts_supported_arch():
     try:
         import cutlass  # noqa: F401  (import probe: kernels JIT via cutlass-dsl)
         import cutlass.cute  # noqa: F401
-        from tokenspeed_kernel.thirdparty.cute_dsl.topk import (
-            CuteDSLTopKDecodeSinglePassMultiCTAClusterRunner as _ClusterRunner,
-        )
-        from tokenspeed_kernel.thirdparty.cute_dsl.topk import (
-            CuteDSLTopKDecodeSinglePassMultiCTARunner as _BaseRunner,
-        )
-        from tokenspeed_kernel.thirdparty.cute_dsl.topk import runner as _topk_runner
+        import tokenspeed_kernel.thirdparty.cute_dsl.topk  # noqa: F401
 
         _CUTE_DSL_TOPK_AVAILABLE = True
     except ImportError:
@@ -130,112 +116,8 @@ if _ts_supported_arch():
 
 
 def has_cute_dsl_decode_topk() -> bool:
-    """Whether the CuTe DSL decode top-k kernel can run on this platform."""
+    """Whether the vendored CuTe DSL radix top-k runners can run on this platform."""
     return _CUTE_DSL_TOPK_AVAILABLE
-
-
-_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-
-
-def cute_dsl_decode_topk(
-    logits: torch.Tensor,
-    seq_lens: torch.Tensor,
-    topk: int,
-    *,
-    next_n: int = 1,
-    out: torch.Tensor | None = None,
-    scan_cols: int | None = None,
-) -> torch.Tensor:
-    """Length-aware per-row top-k over a dense indexer-logits matrix.
-
-    Args:
-        logits: 2-D row-major contiguous CUDA tensor ``[num_rows, num_cols]``
-            (``num_rows = num_reqs * next_n``), fp16/bf16/fp32. No pre-masking
-            needed; the causal window is derived in-kernel from seq_lens/next_n.
-        seq_lens: Per-request candidate length, int32 ``[num_reqs]``. Row ``r``'s
-            window is ``seq_lens[r // next_n] - next_n + (r % next_n) + 1`` cols.
-        topk: Candidates to select per row (1..2048).
-        next_n: Query rows per request (speculative ``q_len_per_req``); 1 for decode.
-        out: Optional int32 ``[num_rows, topk]`` buffer, written in place and returned.
-        scan_cols: Columns any row can read, when ``logits`` carries allocation
-            padding past them (DeepGEMM pads rows to its KV split). The CTA
-            split then follows these columns, not the padded width, whose
-            rounding would otherwise halve the CTAs per row.
-
-    Returns:
-        int32 ``[num_rows, topk]`` of per-row selected column indices (unsorted).
-        Rows with window < topk have surplus slots filled by the radix collection;
-        track valid count separately (``min(window, topk)``), as with
-        ``deterministic_decode_topk``.
-
-    Raises:
-        RuntimeError: if the kernel is unavailable on this platform.
-    """
-    if not _CUTE_DSL_TOPK_AVAILABLE:
-        raise RuntimeError(
-            "cute_dsl_decode_topk is unavailable on this platform "
-            "(requires NVIDIA Blackwell sm_100+ with nvidia-cutlass-dsl)."
-        )
-    if logits.dim() != 2:
-        raise ValueError(
-            f"logits must be 2-D [num_rows, num_cols], got {tuple(logits.shape)}"
-        )
-    if logits.dtype not in _SUPPORTED_DTYPES:
-        raise ValueError(
-            f"logits dtype must be one of {_SUPPORTED_DTYPES}, got {logits.dtype}"
-        )
-    num_rows = logits.shape[0]
-    topk = int(topk)
-    next_n = int(next_n)
-
-    logits = logits.contiguous()
-    seq_lens = seq_lens.to(device=logits.device, dtype=torch.int32).contiguous()
-    chunk_size = None
-    num_cols = logits.shape[1]
-    if scan_cols is not None and 0 < scan_cols < num_cols:
-        # The base heuristic's split for the real width; the cluster runner
-        # clamps an explicit chunk to its capacity the same way for both.
-        dtype = _topk_runner._TORCH_TO_CUTLASS_DTYPE[logits.dtype]
-        _, ctas, vec = _BaseRunner._get_chunk_config(
-            dtype, int(scan_cols), None, num_rows=num_rows
-        )
-        chunk_size = -(-num_cols // ctas)
-        chunk_size = -(-chunk_size // vec) * vec
-
-    if out is not None:
-        if out.shape != (num_rows, topk):
-            raise ValueError(
-                f"out must have shape {(num_rows, topk)}, got {tuple(out.shape)}"
-            )
-        if out.dtype != torch.int32:
-            raise ValueError(f"out dtype must be int32, got {out.dtype}")
-        out = out.contiguous()
-
-    # Cluster-first. Re-zero the shared ``row_states`` scratch every call: the
-    # kernels self-clean it, but that reuse races under tight CUDA-graph scheduling.
-    _ClusterRunner._row_states_initialized = False
-    indices, _ = _ClusterRunner.forward(
-        logits,
-        seq_lens,
-        topk,
-        next_n,
-        return_val=False,
-        chunk_size=chunk_size,
-        output_indices=out,
-    )
-    if indices is None:
-        # Exceeds cluster capacity: fall back to the non-cluster runner.
-        _BaseRunner._row_states_initialized = False
-        indices, _ = _BaseRunner.forward(
-            logits,
-            seq_lens,
-            topk,
-            next_n,
-            return_val=False,
-            chunk_size=chunk_size,
-            output_indices=out,
-        )
-    return indices
 
 
 # TensorRT-LLM's self-sampling GVR exact top-k (thirdparty/cute_dsl/gvr_topk).

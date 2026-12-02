@@ -108,11 +108,11 @@ def _widen_logits_rows(logits: torch.Tensor) -> torch.Tensor:
     DeepGEMM's ``fp8_fp4_mqa_logits`` family allocates ``[rows, aligned_cols]``
     and returns the slice ``[:, :cols]``, which is non-contiguous whenever
     ``cols < aligned_cols`` and would force a copy inside kernels that
-    require compact rows (e.g. the CuTe DSL top-k). When the input is such a
-    row slice of one owned allocation, return the full ``[rows, aligned_cols]``
-    view — safe for length-aware consumers that never read a row past its
-    seq_len bound, since the extra columns are allocation padding. Any other
-    tensor is returned as is.
+    require compact rows (e.g. the ragged CUDA top-k of the KVP candidates).
+    When the input is such a row slice of one owned allocation, return the full
+    ``[rows, aligned_cols]`` view — safe for length-aware consumers that never
+    read a row past its seq_len bound, since the extra columns are allocation
+    padding. Any other tensor is returned as is.
     """
     if logits.dim() == 2 and logits.stride(-1) == 1:
         rows, cols = logits.shape
