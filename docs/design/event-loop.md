@@ -1708,7 +1708,12 @@ request whose images an encode node embeds is staged at admission; each
 round the replica MIN-reduces which staged requests' embeddings landed on
 every rank, submits those, and fails those whose receive failed or timed out
 on any. The receives settle while paused too: one that lands then is
-withheld, like any admission.
+withheld, like any admission. With bounded early-PD admission enabled, P
+reserves the entire request's embedding bytes across the replica before
+advertising receive addresses. D keeps the matching request ahead of its
+scheduler and transfer peer until attention-TP rank zero relays the selected
+P group's readiness. The bounds, deadlines and promotion order are described
+in [Multimodal admission with EPD](epd_admission.md).
 
 **Grammars** (`grammar`, `--grammar-backend xgrammar`). A constrained
 request waits in the loop's grammar queue until its grammar compiled (off the

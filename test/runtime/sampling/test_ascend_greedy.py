@@ -456,36 +456,6 @@ def test_chain_verify_applies_draft_prefix_penalties():
     assert torch.equal(actual_argmax.cpu(), expected_argmax.cpu())
 
 
-def test_npu_mark_drafted_matches_index_fill_on_replay():
-    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-
-    npu_device = torch.device("npu", torch.npu.current_device())
-    pool_size = 128
-    npu_states = RuntimeStates(pool_size, 32, 32, 4, npu_device)
-    cpu_states = RuntimeStates(pool_size, 32, 32, 4, "cpu")
-    # Includes repeated padding slots and crosses the kernel's vector tail.
-    rows = torch.tensor([*range(63), pool_size, pool_size])
-    device_rows = rows.to(npu_device)
-    npu_states.mark_spec_candidates_drafted(device_rows)
-    torch.npu.synchronize()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        npu_states.mark_spec_candidates_drafted(device_rows)
-
-    try:
-        for current in (rows, (rows + 19) % (pool_size + 1)):
-            cpu_states.spec_candidates_ready.zero_()
-            cpu_states.mark_spec_candidates_drafted(current)
-            npu_states.spec_candidates_ready.zero_()
-            device_rows.copy_(current)
-            graph.replay()
-            assert torch.equal(
-                npu_states.spec_candidates_ready.cpu(), cpu_states.spec_candidates_ready
-            )
-    finally:
-        graph.reset()
-
-
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_fused_penalty_kernels_handle_non_contiguous_logit_columns(dtype):
     from tokenspeed_kernel.ops.sampling.ascend import (

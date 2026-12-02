@@ -6,7 +6,7 @@ concepts are *logical* (token-based, storage-agnostic) and which are *physical*
 reference for naming, code placement, and layering decisions in both the C++
 scheduler (`tokenspeed-scheduler`) and the Python runtime.
 
-## Cross-layout peer prefix reads
+## Registered peer prefix reads
 
 A coordinated peer reader matches a digest of the serving model namespace,
 immutable weight generation, and the active recipe's state encoding. An explicit
@@ -15,15 +15,25 @@ Compute precision, fusion and parallelism are local choices. The transfer planne
 checks both descriptors before constructing member reads. Persistent storage has
 its own identity.
 
+The registered descriptor declares whether the replica reads as well as holds.
+A single-member reader uses the same offer, grant and close as a sharded one.
+Reader and holder count their own members. A one-member vote is local.
+Equal-layout whole-page routes resolve individual fields against each tier's
+registered addresses, just like a sliced route. The original same-layout
+namespace scopes replicas without a cross-layout recipe identity. All members
+must register a common contract before enabling peer sharing. An older peer
+that cannot answer revision 5 discovery yields a local prefill after the lookup
+deadline. Disk workers accept only offer-bound push frames.
+
 All source members must pin the proposed checkpoint before the holder grants a
-read. All reader members must report retirement before sending RELEASE.
+read. A matching Complete requires a successful DONE from every reader member.
 Only the original holder's matching CLOSED/COMPLETE reply can publish a hit.
 Unknown retirement freezes the landing. A restarted holder or a conflicting
 close ends the business attempt with zero reused tokens.
 
-Wire revision 3 extends cross-layout peer reads to holder Disk-tier pages while
+Wire revision 5 retains cross-layout peer reads to holder Disk-tier pages while
 preserving revision 2's bounded submission window. When every member of a holder
-replica serves Disk pushes, its versioned descriptor (format version 2) advertises
+replica serves Disk pushes, its versioned descriptor (format version 3) advertises
 per-group exclusive Disk virtual block bounds alongside each member's push
 endpoint. A holder that cannot push Disk—or whose push endpoint has been
 quarantined on any replica member (propagated via the replica collective and
@@ -44,54 +54,40 @@ capability, new lookups can still use its hot prefix. A duplicate lookup for
 an outstanding Disk offer receives a miss. A refreshed offer must bind the
 same prefix and page manifest before the reader can retry its PIN.
 
-Specifically, offer-bound (`P`) Disk pushes are only accepted within 35 seconds
-of offer activation (covering the reader's 30-second submission window plus
-transit slack), and every accepted job's execution deadline is clamped to at
-most 45 seconds past offer activation (`< 60`-second reader cancel retry budget
-plus `quarantine_us`), so a `Push` stalled inside a kernel TCP socket across a
-network partition cannot deliver late after heal and write into unfrozen reader
-device pages even while the holder's offer pin is still active. When a Disk push
-is cancelled and the holder does not confirm within a short grace window, the
-reader coordinates an early `FetchFrozen` fallback while retrying `Cancel` in
-the background on its push dispatcher for a bounded retry budget (60 seconds);
-a late `Cancelled`/`Done` reply cleanly unfreezes the landing via
-`TargetRetired` and sends `RELEASE(Abort)`, whereas retry-budget expiry, an
-RDMA write error, or a push worker panic reports `Unknown` retirement. On
-`Unknown` retirement, all reader members hold the landing frozen for the agreed
-quarantine interval (`quarantine_us`, shared with legacy peer landings;
-`frozen_targets`, `frozen_blocks`, and `frozen_landings` metrics expose active
-frozen landings) and then emit `TargetRetired` and `RELEASE(Abort)` in lockstep
-so neither a write fault nor a dead/restarted holder permanently leaks device KV
-memory or holder pins. Closing or expiring an offer on the holder revokes its
-push authorization, cancels in-flight pushes, and waits for them to drain before
-releasing Disk block pins. Every reader's local 30-second monotonic submission
-window starts before it votes
-READY; workers check the same deadline at each READ batch and clamp Disk push
-budgets to the remaining window. The holder starts its own 30-second interval at
-GRANT, after all READY votes. A delayed GRANT cannot restart the reader clock.
-Wire revision 3 and descriptor version 2 are incompatible with revision 2 /
-version 1; during a rolling upgrade, mixed-version pairs fall back to local
-prefill until both sides match.
+Offer-bound Disk pushes have a 35-second acceptance window and a job deadline
+of at most 45 seconds past activation. Each reader opens a local 30-second
+submission window before voting READY. A delayed GRANT cannot extend it.
+Revision 5 readers and holders require matching wire versions.
 
-A deployment with a guaranteed upper bound on the time from the reader's
-final submission check through the last possible source-memory access can
-set `TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS` on the holder. Include host
-scheduling pauses after the check, native queues, reconnects, retries, DMA
-drain after process failure, timer drift/margin, and—when Disk-tier peer pushes
-are enabled—in-flight NVMe/RDMA execution within the holder's 45-second
-post-activation push deadline (35-second acceptance window plus bounded
-execution cap). When Disk-tier v1 peer pushes are enabled and this variable is unset,
-the holder defaults to a 90,000 ms bound past the 30-second submission window
-(120 seconds total) so orphaned Device/Host/Disk pins from a crashed reader are
-reclaimed automatically while leaving headroom above the ~65-second
-cancel-and-quarantine window. All ranks follow their holder leader's configured
-value. After the submission interval plus this bound, the holder initiates an
-ABORT, cancels any pushes tagged with the offer, and releases its own source
-references even if the reader disappeared. This never releases a reader's frozen
-target. For non-Disk v1 holders with no verified bound, leaving the setting
-unset preserves `0` (granted sources remain pinned pending explicit closure).
-A timeout for polling one Mooncake batch alone does not establish the bound. No
-heartbeats extend it.
+On a collective FREEZE the reader seals work, publishes fallback once and may
+send Release(Abort) immediately. The holder can reuse source KV slots in its
+still-registered arena. Bytes read after reuse may reach the old landing;
+that lease can no longer publish a hit. The reader retains its own target
+references independently of the holder's ACK.
+
+Each member checks its local monotonic clock. For an uncertain outcome or a
+native call that never returns, the last possible batch claim is bounded by
+the earlier of the submit-window cutoff and sealing the submission gate.
+Only after that point plus the retirement bound may the member vote DONE=2.
+A late completion from a detached job is ignored. After all DONE votes, an
+uncertain landing also waits the configured target quarantine before
+TargetRetired. A confirmed clean completion can close earlier. Loss of the
+replica's control collective requires external recovery.
+
+The host uses TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS for this bound, for
+orphaned holder grants after the 30-second window, and for Disk staging.
+The default is 300000 ms; explicit values must be positive. A deployment must
+bound the time from its final submission check through any last physical
+access, including descheduling, retries, reconnects, accepted remote pushes
+and device queues. A socket timeout alone supplies no such guarantee.
+When revoking a Disk offer the holder cancels queued and active work; after
+the bound it may return the file pin even if a native caller has not returned.
+A staging slot has an owner serial and remains exclusive during CPU packing.
+I/O arms a reuse deadline; a failed call fences the slot. After expiry the
+allocator can hand it to a new owner, and stale callbacks or destructors cannot
+release that owner's slot. Underlying registrations and backing allocations
+must remain valid until the last access. Process death and address reuse
+across runtime instances require a device/registration isolation guarantee.
 
 For Disk-tier peer pushes, the holder coalesces consecutive strided slices
 targeting contiguous remote addresses inside the same reader registered memory
@@ -264,9 +260,10 @@ By default, Host allocations follow PyTorch's existing allocator configuration, 
 never overrides an explicit registration method or thread count. Without one,
 NVIDIA keeps the original serial allocation policy, and ROCm defaults to
 parallel registration because it page-locks a large Host L2 faster than serial
-`hipHostMalloc`, modestly on bare metal and by orders of magnitude on hosts
-behind a virtualizing IOMMU (see the server configuration's
-"Scheduler and memory" section).
+`hipHostMalloc`, most of all on hosts behind a virtualizing IOMMU. With kernel
+NUMA balancing enabled, ROCm keeps `hipHostMalloc`: NUMA balancing migrates
+registered pages, and every migration suspends the process's GPU queues (see
+the server configuration's "Scheduler and memory" section).
 
 An L2 buffer retains a 4 KiB-aligned tensor view when the Disk tier requires
 direct I/O alignment, or on NVIDIA CUDA with the native allocator and

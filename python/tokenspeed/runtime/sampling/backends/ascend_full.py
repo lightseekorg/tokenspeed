@@ -77,7 +77,6 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
 
     _SUPPORTS_DP_VERIFY = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
-    sanitizes_sharded_logits: bool = True
     supports_tree_verify = False
     top_k_exclusive_max = None
     _MAX_TOP_K = 4096

@@ -612,7 +612,7 @@ class RuntimeStates:
         """
         if self.spec_candidates_ready.device.type == "npu":
             # A direct NPU scatter avoids the transposes in aclnnInplaceIndexFill.
-            from tokenspeed_kernel_npu.ops.sampling import (
+            from tokenspeed_kernel_npu.ops.decode_state import (
                 mark_spec_candidates_drafted_npu,
             )
 

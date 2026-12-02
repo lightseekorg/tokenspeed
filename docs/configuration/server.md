@@ -539,11 +539,20 @@ TokenSpeed does not temporarily override the user's registration or thread
 settings. With no registration option set, NVIDIA uses the original serial
 path. On ROCm the launcher instead defaults to parallel registration
 (`pinned_use_hip_host_register:True,pinned_num_register_threads:64`), which
-page-locks large buffers faster than serial `hipHostMalloc`: about 3x on bare
-metal with the GPUs in IOMMU passthrough, and orders of magnitude on cloud VMs
-behind a virtualizing IOMMU, where serial allocation of a large Host L2 can hold
-startup for tens of minutes. Setting any registration
+page-locks large buffers faster than serial `hipHostMalloc`, most of all on
+cloud VMs behind a virtualizing IOMMU, where serial allocation of a large Host
+L2 can hold startup for a long time. Setting any registration
 option, in either the `cuda` or `hip` spelling, keeps your choice.
+
+On hosts with kernel NUMA balancing enabled (`/proc/sys/kernel/numa_balancing`
+nonzero), ROCm keeps the serial `hipHostMalloc` default instead. Registered
+buffers are private anonymous memory that NUMA balancing migrates between NUMA
+nodes, and each migration makes the GPU driver suspend the process's queues
+while it revalidates the registered range, which stalls decoding requests;
+`hipHostMalloc` memory is a shared mapping that NUMA balancing skips. To keep
+parallel registration on such a host, disable NUMA balancing
+(`sysctl kernel.numa_balancing=0`); setting the registration options explicitly
+on a host that keeps NUMA balancing brings the stalls back.
 To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
 startup:
 

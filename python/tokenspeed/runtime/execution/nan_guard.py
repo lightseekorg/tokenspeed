@@ -118,7 +118,7 @@ class NanGuard:
             if logits.shape[0] == audit_bs * width:
                 # This NPU-only diagnostic keeps its decode geometry and
                 # scratch local to the fused audit. Other layouts use Torch.
-                from tokenspeed_kernel_npu.ops.sampling import nan_audit_decode_npu
+                from tokenspeed_kernel_npu.ops.decode_state import nan_audit_decode_npu
 
                 nan_audit_decode_npu(
                     logits, self.flags, audit_bs, width, record_flags=plan is None
@@ -165,7 +165,7 @@ class NanGuard:
             and output_tokens.numel() >= layout.num_output_tokens
         ):
             # The NPU-only diagnostic above and this check share the flags.
-            from tokenspeed_kernel_npu.ops.sampling import nan_merge_oov_decode_npu
+            from tokenspeed_kernel_npu.ops.decode_state import nan_merge_oov_decode_npu
 
             nan_merge_oov_decode_npu(
                 output_tokens, self.flags, ctx.bs, layout.decode_width, vocab_size

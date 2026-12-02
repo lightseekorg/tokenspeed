@@ -63,6 +63,39 @@ def test_reset_states_preserves_unselected_rows(device, rows):
     assert states.future_input_map.tolist() == [[11, 11]] * 5
 
 
+def test_npu_mark_drafted_matches_index_fill_on_replay(monkeypatch):
+    torch_npu = pytest.importorskip("torch_npu")
+    if not torch_npu.npu.is_available():
+        pytest.skip("requires Ascend NPU")
+    monkeypatch.setitem(sys.modules, "flash_ops", None)
+
+    npu_device = torch.device("npu", torch.npu.current_device())
+    pool_size = 128
+    npu_states = RuntimeStates(pool_size, 32, 32, 4, npu_device)
+    cpu_states = RuntimeStates(pool_size, 32, 32, 4, "cpu")
+    # Includes repeated padding slots and crosses the kernel's vector tail.
+    rows = torch.tensor([*range(63), pool_size, pool_size])
+    device_rows = rows.to(npu_device)
+    npu_states.mark_spec_candidates_drafted(device_rows)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        npu_states.mark_spec_candidates_drafted(device_rows)
+
+    try:
+        for current in (rows, (rows + 19) % (pool_size + 1)):
+            cpu_states.spec_candidates_ready.zero_()
+            cpu_states.mark_spec_candidates_drafted(current)
+            npu_states.spec_candidates_ready.zero_()
+            device_rows.copy_(current)
+            graph.replay()
+            assert torch.equal(
+                npu_states.spec_candidates_ready.cpu(), cpu_states.spec_candidates_ready
+            )
+    finally:
+        graph.reset()
+
+
 def test_draft_probs_start_as_sentinel_with_a_zero_bonus_slot():
     states = RuntimeStates(4, 32, 32, 3, "cpu")
     assert states.draft_probs is None

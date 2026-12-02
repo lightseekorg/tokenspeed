@@ -150,6 +150,7 @@ def _server_args(bootstrap_port: int) -> SimpleNamespace:
         dist_init_addr="127.0.0.1:5000",
         disaggregation_bootstrap_port=bootstrap_port,
         disaggregation_decode_allocation_policy="early",
+        epd_admission_max_waiting=None,
     )
 
 
