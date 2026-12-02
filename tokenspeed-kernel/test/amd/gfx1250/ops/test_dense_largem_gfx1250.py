@@ -99,9 +99,43 @@ def test_largem_short_k_keeps_largem_tiles(monkeypatch):
 
 
 def test_largem_shared_gate_up_leaves_long_batches_to_hipblaslt():
-    assert use_gluon_largem_gfx1250(2560, 7168, 1536)
-    assert not use_gluon_largem_gfx1250(2688, 7168, 1536)
+    assert use_gluon_largem_gfx1250(4095, 7168, 1536)
+    assert not use_gluon_largem_gfx1250(4096, 7168, 1536)
     assert use_gluon_largem_gfx1250(8192, 7168, 6288)
+
+
+# Below 4096 rows: wide K3 outputs take the warp pipeline kernel in the cluster
+# padding them to the fewest waves (a 2 x 2 cluster pads the 6288-wide qkvfab
+# at 2304 rows to 260 CTAs), outputs it would leave under half the CUs keep
+# the 128 x 128 kernel.
+@pytest.mark.parametrize(
+    "m,n,cluster",
+    [
+        (1536, 7168, (2, 2)),
+        (2304, 6288, (2, 1)),
+        (2304, 7168, (1, 2)),
+        (2800, 5888, (1, 1)),
+        (2048, 3584, None),
+        (3072, 1536, None),
+        (4096, 1536, (2, 2)),
+    ],
+)
+def test_largem_warp_pipeline_cluster(m, n, cluster):
+    assert mm_mod._largem_warp_pipeline_cluster(m, n) == cluster
+
+
+@pytest.mark.parametrize(
+    "m,n,k", [(1537, 7168, 768), (2304, 6288, 1024), (2800, 5888, 1024)]
+)
+def test_largem_warp_pipeline_below_wide_m_matches_torch(m, n, k):
+    torch.manual_seed(m + n + k)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    _wmma_tdm_dense_largem_warp_pipeline_kernel.device_caches.clear()
+    actual = mm_mod.gluon_mm_a16w16_gfx1250(a, b, torch.bfloat16)
+    assert _wmma_tdm_dense_largem_warp_pipeline_kernel.device_caches
+    expected = (a.float() @ b.float().T).to(torch.bfloat16)
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
 
 
 def test_largem_warp_pipeline_row_counts_reuse_compilation():
