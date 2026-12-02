@@ -628,6 +628,15 @@ Draft graph overlap, on by default for eligible Eagle MTP decode graphs
 first draft step, the commit, outputs and next target metadata refresh run
 beside the rest of the draft chain.
 
+A model may supply `get_uniform_decode_preparer()` at executor startup. The
+returned function receives the persistent input buffers, valid cache lengths,
+active request count, uniform token width and history width (zero when disabled).
+It runs after slot staging on a pure uniform decode. It fills positions, row
+lengths and state-write slots, restores the padding tails, and publishes active
+history lengths, offsets and masks when enabled. Active token IDs belong to
+`load_round_inputs`, after pending drafting completes. Other batch shapes use
+the ordinary preparation path.
+
 A JIT compilation on the forward thread is the same kind of stall, only
 longer: the round waits 100 ms to seconds while a kernel compiles for a new
 compile-cache key. Startup compiles on purpose (graph capture, tuning), so
@@ -1849,15 +1858,6 @@ For orientation, one `EventLoop::round`:
    events (once), release the data plane's state for the requests that
    ended, send the round's outputs with the scheduler's load, resolve any
    pending pause or release drain, and send the control replies.
-
-A model may supply `get_uniform_decode_preparer()` at executor startup. The
-returned function receives the persistent input buffers, valid cache lengths,
-active request count, uniform token width and history width (zero when disabled).
-It runs after slot staging on a pure uniform decode. It fills positions, row
-lengths and state-write slots, restores the padding tails, and publishes active
-history lengths, offsets and masks when enabled. Active token IDs belong to
-`load_round_inputs`, after pending drafting completes. Other batch shapes use
-the ordinary preparation path.
 
 ## Startup process ownership
 
