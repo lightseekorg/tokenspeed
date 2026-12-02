@@ -174,3 +174,25 @@ python3 -B -u \
 
 Direct executor invocation does not allocate an NPU or include the workflow deployment checks. Prefer the workflow entry point for acceptance and use an output directory that does not already exist.
 Final acceptance requires real Actions runs demonstrating success, unrelated-change skipping, accuracy failure with performance skipped, and agreement between Actions summaries and VM evidence.
+
+## Qwen3 model evaluation
+
+`ascend-npu-model-tests.yml` runs the separate
+`test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml` task on one NPU. It uses
+`/data/weights/Qwen3-0.6B` from the runner's read-only mount and fails if that
+checkpoint is absent; it does not download model weights. GSM8K data is fetched
+separately. The task evaluates the first 100 GSM8K examples with greedy decoding,
+thinking disabled, four concurrent requests and a 1,024-token generation limit.
+The accuracy floor is 0.30; this is a bounded regression check, not a full
+benchmark result.
+
+The runtime and native engine are installed from the checked-out source;
+NPU kernel modules are imported from that same checkout. Installation retains
+the image's torch, TorchNPU, Triton, Triton-Ascend and CANN-compatible dependency
+versions. Native engine installation uses the existing engine build helper.
+The shared CI executor owns server readiness, score checking, process cleanup
+and result artifacts. The operator suite and its manifest are unchanged.
+
+The model workflow uses the same repository allowlist, enable variable and
+non-draft PR gate as operator CI. It runs for runtime/kernel/CI changes and on
+manual dispatch, with a 60-minute job timeout.
