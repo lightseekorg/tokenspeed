@@ -2124,6 +2124,21 @@ Packers preserve video precedence with `metric_has_video`, a CPU int64 tensor
 of shape `[1]` and value 1 in item metadata. This statistics-only marker survives
 prepared metadata and cache transport without changing execution modality, pad
 IDs, draft input restoration or encoder batching.
+The marker is an external producer contract: packers must emit the exact tensor
+encoding above, and producer integration tests must cover metadata transport.
+Absent or malformed markers do not imply video; an explicit video item still
+classifies the request as video. Do not infer media types from timestamp text.
+
+`multimodal` means non-video media, including audio, not exclusively images.
+An image-specific reporter name is only appropriate for deployments whose
+supported non-video inputs are images. Audio-specific series are out of scope.
+Classification is enabled only for multimodal engines: text-only requests to
+such engines receive `text`, whereas `--language-model-only` deployments keep
+only the existing unclassified series. This intentionally avoids adding a
+second set of observations to text-only engines.
+Classified TTFT and TPOT histograms share the unclassified series' bucket bounds;
+relay events retain each original sample value.
+
 ## Process replacement boundary
 
 A headless launcher owns every rank it starts, including node zero. A rank

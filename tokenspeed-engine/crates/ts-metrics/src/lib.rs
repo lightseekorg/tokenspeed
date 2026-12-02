@@ -44,12 +44,20 @@ pub enum RequestMetricKind {
     PromptTokens,
 }
 
+const TTFT_BUCKETS: &[f64] = &[
+    0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+];
+const TPOT_BUCKETS: &[f64] = &[
+    0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0,
+];
+
 /// Stable classification captured from normalized request media at admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestMedia {
     /// No media items.
     Text,
-    /// Non-video media; retains the existing multimodal label.
+    /// Non-video media, including audio; this is not an image-only label.
+    /// Audio-specific classification is outside the current scope.
     Multimodal,
     /// At least one video item, including pre-extracted video frames.
     Video,
@@ -899,9 +907,28 @@ impl EngineMetrics {
                 names,
             ),
             classified_request: [
-                Metric::histogram(exporter, "tokenspeed:classified_ttft_seconds", "Role-local TTFT by request media presence.", &["model_name", "app_key", "dp_rank", "request_type"], &[0.01, 0.1, 1.0, 10.0, 100.0]),
-                Metric::histogram(exporter, "tokenspeed:classified_tpot_seconds", "Output chunk TPOT by request media presence.", &["model_name", "app_key", "dp_rank", "request_type"], &[0.01, 0.1, 1.0, 10.0]),
-                Metric::histogram(exporter, "tokenspeed:classified_prompt_tokens", "Prompt tokens per ended request by media presence, including aborted requests.", &["model_name", "app_key", "dp_rank", "request_type"], &[128.0, 1024.0, 8192.0, 65536.0]),
+                Metric::histogram(
+                    exporter,
+                    "tokenspeed:classified_ttft_seconds",
+                    "Role-local TTFT by request media presence.",
+                    &["model_name", "app_key", "dp_rank", "request_type"],
+                    TTFT_BUCKETS,
+                ),
+                Metric::histogram(
+                    exporter,
+                    "tokenspeed:classified_tpot_seconds",
+                    "Output chunk TPOT by request media presence.",
+                    &["model_name", "app_key", "dp_rank", "request_type"],
+                    TPOT_BUCKETS,
+                ),
+                Metric::histogram(
+                    exporter,
+                    "tokenspeed:classified_prompt_tokens",
+                    "Prompt tokens per ended request by media presence, \
+                     including aborted requests.",
+                    &["model_name", "app_key", "dp_rank", "request_type"],
+                    &[128.0, 1024.0, 8192.0, 65536.0],
+                ),
             ],
             time_to_first_token: Metric::histogram(
                 exporter,
@@ -911,9 +938,7 @@ impl EngineMetrics {
                  bootstrap token alone does not end it, except when that token ends the \
                  request, so the wait for a decode execution permit is included.",
                 names,
-                &[
-                    0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
-                ],
+                TTFT_BUCKETS,
             ),
             request_time: Metric::histogram(
                 exporter,
@@ -950,9 +975,7 @@ impl EngineMetrics {
                 "tokenspeed:time_per_output_token_seconds",
                 "Time between nonempty emitted chunks divided by tokens in the later chunk.",
                 names,
-                &[
-                    0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0,
-                ],
+                TPOT_BUCKETS,
             ),
             completion_tokens: Metric::counter(
                 exporter,

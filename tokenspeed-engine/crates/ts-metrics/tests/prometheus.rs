@@ -1019,5 +1019,14 @@ fn classified_samples_keep_video_separate_from_images_and_text() {
             assert!(text.contains(&format!("tokenspeed:classified_{metric}_count{{app_key=\"\",dp_rank=\"0\",model_name=\"m\",request_type=\"{label}\"}} 1.0")), "{text}");
         }
     }
+    for value in [0.003, 0.009] {
+        engine.observe_classified_request(RequestMetricKind::Tpot, value, RequestMedia::Text);
+    }
+    let text = render(&directory).unwrap();
+    for (bound, count) in [("0.002", 0), ("0.005", 1), ("0.01", 2)] {
+        assert!(text.contains(&format!(
+            "tokenspeed:classified_tpot_seconds_bucket{{app_key=\"\",dp_rank=\"0\",le=\"{bound}\",model_name=\"m\",request_type=\"text\"}} {count}.0"
+        )), "{text}");
+    }
     std::fs::remove_dir_all(directory).unwrap();
 }
