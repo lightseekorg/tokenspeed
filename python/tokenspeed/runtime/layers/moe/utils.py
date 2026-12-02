@@ -27,6 +27,9 @@ from typing import TYPE_CHECKING
 from tokenspeed_kernel.platform import current_platform
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.moe.gluon import GluonPetitCapacity
+
+    from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -262,8 +265,10 @@ def decode_tokens_per_rank(
 
 
 def gluon_petit_model_capacity(
-    server_args: ServerArgs, model_config, draft_model_config
-):
+    server_args: ServerArgs,
+    model_config: ModelConfig,
+    draft_model_config: ModelConfig | None,
+) -> GluonPetitCapacity | None:
     """Gluon Petit's per-rank token capacity for the served models, or None
     without Petit on CDNA4.
 

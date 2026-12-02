@@ -157,7 +157,15 @@ def tied_lm_head_logits_processor(
 @dataclass(frozen=True)
 class RoutedExpertShape:
     """The routed-expert shape a model passes to MoELayer, reported before the
-    model is built by its ``get_routed_expert_shape(config)`` classmethod."""
+    model is built by its ``get_routed_expert_shape(config)`` classmethod.
+
+    Attributes:
+        num_experts: Routed experts per MoE layer, across all EP ranks.
+        top_k: Routed experts each token is sent to.
+        hidden_size: Width of the routed experts' input and output rows; a
+            latent MoE's routed width, not the model's hidden size.
+        intermediate_size: Each routed expert's intermediate width.
+    """
 
     num_experts: int
     top_k: int
