@@ -1963,6 +1963,31 @@ does not trigger a probe, and admission always rechecks cache residency.
 Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.
 
+A client's connection ends for good on the first of three events: the Dead
+sentinel an engine sends as it shuts down, a failure of the client's own
+output socket, or the client being dropped. The reason is published to a
+supervisor that waits on it, so a worker is withdrawn when the group is gone
+rather than when a request next fails. The sentinel leaves when the rank
+drops its transport, before the cache release that can take seconds.
+
+An ordinary EOF on the PUSH/PULL output socket reports no peer loss, so a
+rank whose process disappears may leave no event. The Rust client therefore
+reads a report's age as a generate-serving engine's liveness
+(`EngineClient::stale_engines`); an engine that has not reported yet counts
+from the completed group handshake, so its first report is not required
+before the bound, and a rank that dies before reporting is still named once
+the bound has passed. The bound must exceed the report cadence above and any
+round delay a healthy rank can have: a round publishes its report at the
+end, so a blocked round pauses it for as long as the weight load, memory
+release or resume, forward reload, or single forward it runs. A heartbeat
+emitted off the round would tell a blocked rank from a dead one; until one
+exists, the caller's age bound only bounds how long that ambiguity is
+tolerated, and it cannot tell the two apart. A quiet subset while other
+engines keep reporting points at those engines; the whole group quiet points
+at a blocked group rather than at every rank dying at once. A caller that
+acts on the signal must also stop routing to the engine, which the client
+keeps selecting until then. An encode server publishes no load at all.
+
 ## Independent execution with shared weights
 
 The device build exports `requires_forward_coordination` as an immutable
