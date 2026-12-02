@@ -362,6 +362,9 @@ def _fp8_token_group_quantize_kernel(
     BLOCK: tl.constexpr,
     GROUPS_PER_PROGRAM: tl.constexpr,
     USE_RECIPROCAL: tl.constexpr,
+    x_row_stride=0,
+    groups_per_row=1,
+    STRIDED_ROWS: tl.constexpr = False,
 ):
     # Each program quantizes GROUPS_PER_PROGRAM consecutive groups, one per
     # tile row; every group's arithmetic is independent of the tiling.
@@ -376,8 +379,17 @@ def _fp8_token_group_quantize_kernel(
         group_mask = group_ids < groups
         mask = mask & group_mask[:, None]
     offsets = group_ids[:, None] * group_size + cols[None, :]
+    if STRIDED_ROWS:
+        # Rows of groups_per_row groups start x_row_stride elements apart;
+        # the outputs stay contiguous.
+        rows = group_ids // groups_per_row
+        x_offsets = (
+            rows * x_row_stride + (group_ids - rows * groups_per_row) * group_size
+        )[:, None] + cols[None, :]
+    else:
+        x_offsets = offsets
 
-    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + x_offsets, mask=mask, other=0.0).to(tl.float32)
     scale = tl.maximum(tl.max(tl.abs(x), axis=1), eps) / bit8_max
     if USE_RECIPROCAL:
         inverse_scale = 1.0 / scale
@@ -414,11 +426,14 @@ def _fp8_token_group_quantize(
             f"the last dimension of x must be divisible by group_size, got "
             f"shape={tuple(x.shape)}, group_size={group_size}"
         )
-    if not x.is_contiguous():
-        raise ValueError("x must be contiguous")
+    strided_rows = not x.is_contiguous()
+    if strided_rows and not (
+        x.dim() == 2 and x.stride(1) == 1 and x.stride(0) >= x.shape[1]
+    ):
+        raise ValueError("x must be contiguous or [rows, width] with unit inner stride")
 
     out_dtype = torch.float8_e4m3fn
-    out = torch.empty_like(x, device=x.device, dtype=out_dtype)
+    out = torch.empty(x.shape, device=x.device, dtype=out_dtype)
     scales = torch.empty(
         x.shape[:-1] + (x.shape[-1] // group_size,),
         device=x.device,
@@ -451,6 +466,12 @@ def _fp8_token_group_quantize(
         "BLOCK": block,
         "num_stages": 1,
     }
+    if strided_rows:
+        options.update(
+            x_row_stride=x.stride(0),
+            groups_per_row=x.shape[1] // group_size,
+            STRIDED_ROWS=True,
+        )
     # Startup compiles every tile for this call's signature, so that a later
     # input of another size and the same signature compiles nothing while
     # serving.
@@ -707,12 +728,15 @@ def triton_quantize_fp8_with_scale(
             "triton FP8 dynamic quantization currently requires "
             f"scale_encoding='float32', got {scale_encoding!r}."
         )
+    # A row-strided 2-D view (a slice of a wider projection) is read in place.
+    if not (x.dim() == 2 and x.stride(1) == 1 and x.stride(0) >= x.shape[1]):
+        x = x.contiguous()
     if granularity == "token":
         width = x.shape[-1]
-        values, scales = _fp8_token_group_quantize(x.contiguous(), width)
+        values, scales = _fp8_token_group_quantize(x, width)
         return values, scales
     if granularity == "token_group" and group_size in {32, 128}:
-        return _fp8_token_group_quantize(x.contiguous(), group_size)
+        return _fp8_token_group_quantize(x, group_size)
     raise ValueError(
         "triton FP8 dynamic quantization supports token or token_group "
         f"with group_size 32 or 128; got granularity={granularity!r}, "
