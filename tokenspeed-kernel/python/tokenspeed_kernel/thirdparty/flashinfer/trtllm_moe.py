@@ -33,10 +33,11 @@ block not present" (CUDA_EXCEPTION_17) every few million launches under steady
 decode (flashinfer-ai/flashinfer#6298). The cache key carries this policy, so
 tactics tuned before it re-tune. Only MXFP8 x MXFP4 tuning on SM107 keeps them,
 the one combination verified so far rather than the only one the fault spares:
-with FlashInfer 0.7.6's sm107a cubins, every such tactic ran without a fault and
-within the reference tolerance at Kimi-K3.1 TP8 shapes from 1 to 16384 tokens,
-including CUDA-graph replay stress loops, and a sampled subset is clean under
-compute-sanitizer memcheck.
+in FlashInfer 0.7.6's sm107a cubins (batched GEMM e28a3f0), every 2-CTA
+cluster-persistent FC1 and FC2 kernel of that pair waits on its remotely
+signalled barriers before it exits, which the fdba669 cubins of 0.7.2 do not,
+and every such tactic matches the reference at Kimi-K3.1 TP8 shapes from 1 to
+16384 tokens.
 """
 
 from __future__ import annotations
