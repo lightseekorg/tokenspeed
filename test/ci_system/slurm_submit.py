@@ -580,7 +580,7 @@ nvidia_smi="$(command -v nvidia-smi 2>/dev/null || true)"
     if task.nodes == 1:
         packed_resources = ""
         if slot is not None:
-            # The runtime-1gpu halves run close to an hour, so they get the kernel parts' budget.
+            # The runtime-1gpu halves run near an hour, like the kernel parts.
             timeout = (
                 90
                 if task.name.startswith(("ut-tokenspeed-kernel", "ut-runtime-1gpu"))
