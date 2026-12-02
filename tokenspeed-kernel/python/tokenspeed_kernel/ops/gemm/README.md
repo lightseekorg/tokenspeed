@@ -429,9 +429,9 @@ latent serves 65 to 192 rows: there cuBLASLt runs a split-K GEMM plus a
 `splitKreduce` kernel that writes the multicast mailbox, 7.0 + 5.0 us against
 6.4 us at 128 rows in a TP8 profile of the served model (one rank, SM107), and
 the two projections started together on one GPU took 12.0 us against 15.3 us
-at 192 rows. At 256 rows the latent alone was faster in situ (10.6 against 7.0
-+ 5.9 us) but started the routed experts 5.3 us later beside cuBLASLt's whole-K
-shared gate/up, so it keeps cuBLASLt there. The shared gate/up serves 65 to 128
+at 192 rows. At 256 rows the latent alone was faster in situ (10.6 us against
+7.0 + 5.9 us) but started the routed experts 5.3 us later beside cuBLASLt's
+whole-K shared gate/up, so it keeps cuBLASLt there. The shared gate/up serves 65 to 128
 rows, 7.5 + 3.1 us against 9.5 us at 128 rows; at 256 rows cuBLASLt already
 runs it whole-K.
 
