@@ -862,6 +862,9 @@ with `TS_CI_ARTIFACT_ROOT`, `TS_CI_CACHE_DIR`, or
 Slurm containers set `FLASHINFER_WORKSPACE_BASE` so FlashInfer's C++ and
 CuTe-DSL JIT artifacts use the shared cache. FlashInfer appends
 `.cache/flashinfer` to this base; `XDG_CACHE_HOME` alone does not redirect it.
+They also set `TRITON_CACHE_DIR` to `triton` in the shared cache, since Triton
+otherwise caches under the container's discarded home directory and every task
+would compile its kernels cold.
 
 The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.5 by image digest.
 CUDA job setup installs FlashInfer 0.7.6 and cuDNN Frontend 1.33.0 from
