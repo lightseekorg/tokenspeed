@@ -929,6 +929,47 @@ def test_moe_apply_defers_finalize_over_prequantized_input() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_moe_apply_runs_dynamic_mxfp4_experts_on_benchmark_layer() -> None:
+    from tokenspeed_kernel.platform import current_platform
+
+    platform = current_platform()
+    if not platform.is_cdna4:
+        pytest.skip("dynamic MXFP4 experts require an AMD CDNA4 GPU")
+
+    prepared = prepare_moe_apply(
+        _qwen38_request(
+            "apply",
+            model_profile="qwen38_flash_tp1",
+            tokens=4,
+            hidden_size=2560,
+            intermediate_size=640,
+            num_experts=512,
+            num_local_experts=512,
+            topk=10,
+            tp_size=1,
+            ep_size=1,
+            ep_rank=0,
+            input_dtype="bfloat16",
+            router_logits_dtype="bfloat16",
+            weight_dtype="mxfp4",
+            activation="silu",
+            routing_mode="precomputed_topk",
+            route_scope="global",
+            route_distribution="router",
+            routed_scaling_factor=1.0,
+            normalize_topk_weights=True,
+            internal_activation_dtype="mxfp4",
+            token_count_scope="global",
+        ),
+        platform,
+    )
+    output = prepared.invocation.invoke()
+
+    assert prepared.registration.name == "gluon_mxfp4_a4w4_moe_apply_gfx950"
+    assert output.shape == (4, 2560)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_routed_rmsnorm_sum_reduces_topk_routes_per_token() -> None:
     from tokenspeed_kernel.benchmark.generators.moe import (
         prepare_routed_input_scale_rmsnorm_sum,
