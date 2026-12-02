@@ -805,7 +805,12 @@ def _warmup_compressors(
 
 
 def _mega_mhc_warmup_counts(max_tokens: int) -> list[int]:
-    """Returns sorted MegaMHC warmup token counts up to max_tokens."""
+    """Returns sorted MegaMHC warmup token counts up to max_tokens.
+
+    Covers exact decode widths 1..16 plus powers of two and 3*2^k midpoints up
+    to ``max_tokens`` so DeepGEMM ``mega_mhc`` compiles its small-M and tiled
+    prefill M specializations before serving begins.
+    """
     if max_tokens < 1:
         return []
     counts = set(range(1, min(max_tokens, 16) + 1))
@@ -837,25 +842,29 @@ def _try_warmup_mega_mhc_step(
     module: DeepseekV41DecoderLayer,
     inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     *,
-    run_attn: bool,
-    run_ffn: bool,
+    run_fp8: bool,
+    run_bf16: bool,
 ) -> tuple[bool, bool]:
-    """Run one MegaMHC warmup token count for eligible sublayers.
+    """Run one MegaMHC warmup token count for FP8 and BF16 join variants.
+
+    Matches serving pairing: attention uses FP8-quantized output when
+    ``wq_a_wkv`` is FP8-quantized, while FFN uses BF16 output. Both variants
+    are warmed for every eligible layer key regardless of sublayer pairing.
 
     Args:
         module: Decoder layer providing MegaMHC weights and norm parameters.
         inputs: Dummy ``(x, res, pre, post, comb)`` tensors for one batch size.
-        run_attn: Whether to launch the BF16 attention-side MegaMHC kernel.
-        run_ffn: Whether to launch the FP8-quantized FFN-side MegaMHC kernel.
+        run_fp8: Whether to launch the FP8-quantized MegaMHC kernel.
+        run_bf16: Whether to launch the BF16 MegaMHC kernel.
 
     Returns:
-        ``(attn_ok, ffn_ok)`` indicating whether each enabled kernel executed
+        ``(fp8_ok, bf16_ok)`` indicating whether each enabled kernel executed
         rather than returning ``None``.
     """
     x, res, pre, post, comb = inputs
-    attn_ok = (
-        run_attn
-        and try_mhc_shifted_post_pre_norm(
+    fp8_ok = (
+        run_fp8
+        and try_mhc_shifted_post_pre_norm_quantize_fp8(
             x,
             res,
             pre,
@@ -872,9 +881,9 @@ def _try_warmup_mega_mhc_step(
         )
         is not None
     )
-    ffn_ok = (
-        run_ffn
-        and try_mhc_shifted_post_pre_norm_quantize_fp8(
+    bf16_ok = (
+        run_bf16
+        and try_mhc_shifted_post_pre_norm(
             x,
             res,
             pre,
@@ -891,7 +900,7 @@ def _try_warmup_mega_mhc_step(
         )
         is not None
     )
-    return attn_ok, ffn_ok
+    return fp8_ok, bf16_ok
 
 
 def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> None:
@@ -912,10 +921,10 @@ def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> 
             # Probe m=1 first so ineligible platforms skip the full warmup
             # buffer allocation and count sweep.
             probe = _alloc_mega_mhc_warmup_inputs(warm_counts[0], hidden, dev)
-            attn_ok, ffn_ok = _try_warmup_mega_mhc_step(
-                module, probe, run_attn=True, run_ffn=True
+            fp8_ok, bf16_ok = _try_warmup_mega_mhc_step(
+                module, probe, run_fp8=True, run_bf16=True
             )
-            if not attn_ok and not ffn_ok:
+            if not fp8_ok and not bf16_ok:
                 logger.debug(
                     f"Skipping MegaMHC warmup for hidden={hidden}, "
                     f"sinkhorn_iters={module.hc_sinkhorn_iters} on {dev}: "
@@ -934,10 +943,10 @@ def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> 
                     bufs[3][:m],
                     bufs[4][:m],
                 )
-                attn_ok, ffn_ok = _try_warmup_mega_mhc_step(
-                    module, views, run_attn=attn_ok, run_ffn=ffn_ok
+                fp8_ok, bf16_ok = _try_warmup_mega_mhc_step(
+                    module, views, run_fp8=fp8_ok, run_bf16=bf16_ok
                 )
-                if not attn_ok and not ffn_ok:
+                if not fp8_ok and not bf16_ok:
                     break
 
 
