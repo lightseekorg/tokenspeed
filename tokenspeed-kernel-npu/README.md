@@ -50,15 +50,9 @@ the compatible image packages are already present and does not install CANN or
 the host driver. Keep the image's pytest 8 requirement for Triton-Ascend instead
 of replacing it with the runtime project's development-test pin.
 
-### Legacy setup helper
-
-[`install_triton_ascend.sh`](../test/ci_system/install_triton_ascend.sh) still
-defaults to CANN 9.0.0, Triton-Ascend 3.2.1 and TVM FFI 0.1.13. The standalone
-[package metadata](pyproject.toml) also still pins Triton-Ascend 3.2.1. These are
-separate from the model-CI environment above: do not run the legacy helper or
-an unconstrained package install over that environment. The helper is retained
-for its older stack and kernel verification; it does not install the complete
-TokenSpeed serving environment.
+The standalone [package metadata](pyproject.toml) still pins Triton-Ascend
+3.2.1 for the older stack. Do not run an unconstrained package install over the
+model-CI environment above; use the source paths instead.
 
 For the optional Ascend Memory Saver package, PTA requirements and startup
 instructions, see the [serving guide](../docs/serving/ascend-memory-saver.md).
