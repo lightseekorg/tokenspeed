@@ -224,6 +224,7 @@ os.execv(sys.executable, [sys.executable, *args, "--dry-run"])
     ],
 )
 def test_pack_step_time_limit_follows_the_task(tmp_path, name, minutes):
+    """Run the generated pack shell with a recording srun and check its step limit."""
     commands = tmp_path / "bin"
     commands.mkdir()
     (commands / "scontrol").write_text("#!/bin/sh\necho RealMemory=1024\n")
