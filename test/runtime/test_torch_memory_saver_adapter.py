@@ -689,6 +689,53 @@ def test_managed_metadata_survives_sleep_and_growth_with_zero_ordinary_bytes():
     _run_with_cuda_memory_saver(_check_managed_metadata_on_cuda)
 
 
+def _check_prefill_count_weights_on_cuda():
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.flashinfer_full import (
+        FlashInferFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.triton_full import (
+        TritonFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    config = SamplingBackendConfig(
+        max_bs=2,
+        max_req_pool_size=3,
+        vocab_size=512,
+        device="cuda",
+        synthetic_acceptance_length=None,
+        enable_speculative_sampling=False,
+        sampling_stream="per-request",
+        logprob_order="torch",
+    )
+    params = [SamplingParams(seed=3), SamplingParams(seed=4)]
+    for backend_type in (FlashInferFullSamplingBackend, TritonFullSamplingBackend):
+        with saver.named_region("runtime_states"):
+            backend = backend_type(config)
+        weights = backend._sample_count_weights
+        address = weights.data_ptr()
+        for lengths in ([4, 8], [8, 4]):
+            backend.set_prefill_chunks([0, 0], lengths, [8, 8])
+            backend.prepare_step([10, 11], [1, 3], params)
+            torch.cuda.synchronize()
+            saver.pause(tag="weights")
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0
+            saver.resume(tag="weights")
+            assert weights.data_ptr() == address
+            assert weights.tolist() == [int(n == 8) for n in lengths]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_prefill_count_weights_survive_release_and_resume():
+    _run_with_cuda_memory_saver(_check_prefill_count_weights_on_cuda)
+
+
 @torch.inference_mode()
 def _check_gated_residual_workspace_on_cuda():
     from tokenspeed_kernel.numerics.torch.residual import torch_hyperconnection_mix
