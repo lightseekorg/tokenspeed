@@ -42,11 +42,11 @@ except ImportError as exc:  # pragma: no cover
     raise SystemExit("PyYAML is required to run test/ci_system/pipeline.py") from exc
 
 
-SUPPORTED_TYPES = {"ut", "server_smoke", "eval", "perf"}
+SUPPORTED_TYPES = {"ut", "eval", "perf"}
 # Task types that start a server. They serve with the JIT compile check armed
 # as an error: a compile-time kernel parameter that keeps taking new values
 # after startup (a per-batch constexpr) fails the run instead of stalling it.
-SERVING_TASK_TYPES = {"server_smoke", "eval", "perf"}
+SERVING_TASK_TYPES = {"eval", "perf"}
 JIT_COMPILE_CHECK_ENV = "TOKENSPEED_JIT_COMPILE_CHECK"
 DATA_PLANE_SYNC_DEBUG_ENV = "TOKENSPEED_DATA_PLANE_SYNC_DEBUG"
 SUPPORTED_TRIGGERS = {
@@ -62,7 +62,7 @@ SUPPORTED_TRIGGERS = {
 SCAN_TRIGGER_TASK_TRIGGERS = {"post-submit": {"per-commit", "post-submit"}}
 WORKFLOW_STAGE_TYPES = {
     "import-check": {"ut"},
-    "unit-test": {"ut", "server_smoke"},
+    "unit-test": {"ut"},
     "kernel-benchmark": {"perf"},
     "model-test": {"eval", "perf"},
 }
@@ -1863,12 +1863,6 @@ def get_stage_commands(task: Dict[str, Any]) -> List[tuple[str, Any]]:
         ):
             raise ValueError("ut.commands must be a string list")
         stages.append(("ut", commands))
-        return stages
-
-    if task_type == "server_smoke":
-        smoke = task.get("smoke", {})
-        if smoke.get("command"):
-            stages.append(("smoke", [smoke["command"]]))
         return stages
 
     if task_type in {"eval", "perf"}:

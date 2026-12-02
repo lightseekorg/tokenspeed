@@ -2975,7 +2975,8 @@ if platform.is_amd:
             "weight_dtype": frozenset({"mxfp4"}),
             "activation": frozenset({"silu", "swiglu"}),
             "swiglu_form": frozenset({"standard"}),
-            "activation_clamped": frozenset({False}),
+            # The gate/up stages apply the SwiGLU clamp of clamped layers.
+            "activation_clamped": frozenset({False, True}),
             "routing_mode": frozenset({"precomputed_topk"}),
             "supports_deferred_finalize": frozenset({True}),
             "deferred_output_is_token_order": frozenset({True}),
@@ -3007,7 +3008,8 @@ if platform.is_amd:
 
         Both GEMMs are E2M1 x E2M1 scaled MFMAs; activations and the SiLU
         intermediate are quantized per 32 values like the portable Triton
-        path, so results match it up to FP32 accumulation order.
+        path, so results match it up to FP32 accumulation order. A layer
+        with a SwiGLU limit (``w.swiglu_arg.limit``) runs the clamped SwiGLU.
 
         Args:
             plan: MoE plan from ``moe_plan``.
@@ -3032,9 +3034,14 @@ if platform.is_amd:
         del enable_pdl
         if topk_weights is None or topk_ids is None:
             raise ValueError("gfx950 A4W4 Gluon MoE requires precomputed top-k")
-        # The kernels compute SiLU(gate) * up: alpha 1, no clamp (limit 0), beta 0.
-        if _swiglu_args(w) != (1.0, 0.0, 0.0):
-            raise ValueError("gfx950 A4W4 Gluon MoE supports only standard SiLU")
+        # The kernels compute SiLU(gate) * up, clamped when the limit is
+        # positive: alpha 1, beta 0, limit 0 for no clamp.
+        swiglu_alpha, swiglu_limit, swiglu_beta = _swiglu_args(w)
+        if swiglu_alpha != 1.0 or swiglu_beta != 0.0:
+            raise ValueError(
+                "gfx950 A4W4 Gluon MoE supports only standard SiLU with an "
+                "optional clamp"
+            )
         return launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
             # Quantization reads rows by stride; only the inner stride must be 1.
             x if x.stride(1) == 1 else x.contiguous(),
@@ -3045,6 +3052,7 @@ if platform.is_amd:
             topk_weights,
             topk_ids,
             do_finalize,
+            swiglu_limit=swiglu_limit,
         )
 
     @register_kernel(

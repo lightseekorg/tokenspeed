@@ -87,7 +87,7 @@ COMPONENTS = ("conv_state", "recurrent_state")
 def _prefill_solution() -> str:
     """The prefill backend a server resolves from ``--kda-backend auto``."""
     solution = resolve_kda_backend("auto")
-    if solution == "fla":
+    if solution == "triton":
         pytest.importorskip("fla")
     return solution
 

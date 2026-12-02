@@ -116,6 +116,28 @@ class KdaPrefillResult:
 
 
 @dataclass(frozen=True)
+class KdaPrefillConv:
+    """The causal convolution (with SiLU) a prefill applies to q, k and v first.
+
+    Attributes:
+        weight: ``[3 * heads * key_dim, width]`` taps over the packed
+            ``[q | k | v]`` channels, without bias.
+        states: Channel-major ``[blocks, 3 * heads * key_dim, >= width - 1]``
+            windows: the inputs just before each block's sequence, oldest
+            first. Each sequence's block receives its last inputs.
+        blocks: ``[num_sequences]`` window block of each sequence; negative
+            for none, which reads zeros and writes nothing.
+        has_history: ``[num_sequences]`` bool, whether a sequence resumes from
+            its block's window rather than from zeros.
+    """
+
+    weight: torch.Tensor
+    states: torch.Tensor
+    blocks: torch.Tensor
+    has_history: torch.Tensor
+
+
+@dataclass(frozen=True)
 class KdaOutputNorm:
     """The gated RMSNorm a KDA (or sigmoid-gated GDN) layer applies to its
     attention output.
@@ -322,6 +344,7 @@ def kda_paged_prefill(
     recurrent_layout: str | None = None,
     plan: KdaPrefillPlan | None,
     plan_layer: int,
+    conv: KdaPrefillConv | None = None,
 ) -> KdaPrefillResult:
     """Run packed KDA prefill through capability-based kernel selection.
 
@@ -350,6 +373,9 @@ def kda_paged_prefill(
             or None for a call that plans alone.
         plan_layer: This launch's row in ``plan``; distinct per launch, 0
             without a plan.
+        conv: Optional causal convolution to apply to q, k and v first, which
+            are then views of the packed pre-convolution rows. Only kernels
+            for which ``kda_paged_prefill_fuses_conv`` holds accept it.
 
     Returns:
         Packed output and FP32 final state, in the caller's
@@ -380,8 +406,6 @@ def kda_paged_prefill(
             "KDA cu_seqlens_cpu must be a host int64 tensor with one entry "
             f"per cu_seqlens boundary; got {type(cu_seqlens_cpu).__name__}"
         )
-    if solution == "fla":
-        solution = "triton"
     kernel_kwargs = {}
     if capacity is not None:
         capacity.validate(cu_seqlens_cpu, q.shape[1])
@@ -405,6 +429,10 @@ def kda_paged_prefill(
         kernel_kwargs["plan_layer"] = plan_layer
     elif plan is not None:
         raise ValueError("Selected KDA kernel does not take a prefill plan")
+    if conv is not None:
+        if spec is None or True not in spec.traits.get("prefill_conv", ()):
+            raise ValueError("Selected KDA kernel does not apply a prefill conv")
+        kernel_kwargs["conv"] = conv
     supported = None if spec is None else spec.traits.get("recurrent_layout")
     # Kernels that declare no layout consume the caller's state as it is.
     relayout = supported is not None and recurrent_layout not in supported
@@ -438,8 +466,6 @@ def kda_prefill_takes_plan(dtype: torch.dtype, *, solution: str | None) -> bool:
     caller that scans one batch in several layers builds the plan once
     (``build_kda_prefill_plan``) and passes each launch its own ``plan_layer``.
     """
-    if solution == "fla":
-        solution = "triton"
     probe = torch.empty(0, dtype=dtype, device="meta")
     try:
         kernel = select_kernel(
@@ -452,6 +478,34 @@ def kda_prefill_takes_plan(dtype: torch.dtype, *, solution: str | None) -> bool:
         return False
     spec = KernelRegistry.get().get_by_name(kernel.name)
     return spec is not None and True in spec.traits.get("prefill_plan", ())
+
+
+def kda_paged_prefill_fuses_conv(
+    dtype: torch.dtype, *, override: str | None = None, solution: str | None = None
+) -> bool:
+    """Whether the kernel ``kda_paged_prefill`` selects accepts ``conv``.
+
+    Args:
+        dtype: Activation dtype used to resolve the registered kernel.
+        override/solution: As passed to ``kda_paged_prefill``.
+
+    Returns:
+        True when that kernel applies a ``KdaPrefillConv`` to its inputs, so
+        the caller may skip the separate convolution.
+    """
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    try:
+        kernel = select_kernel(
+            "attention",
+            "kda_paged_prefill",
+            _attention_format_signature(q=probe, k=probe, v=probe),
+            solution=solution,
+            override=override,
+        )
+    except NoKernelFoundError:
+        return False
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    return spec is not None and True in spec.traits.get("prefill_conv", ())
 
 
 def kda_fused_paged_verify(
@@ -951,6 +1005,7 @@ import tokenspeed_kernel.ops.attention.kda.gluon  # noqa: E402,F401
 
 __all__ = [
     "KdaOutputNorm",
+    "KdaPrefillConv",
     "KdaPrefillPlan",
     "KdaPrefillResult",
     "apply_kda_output_norm",
@@ -969,6 +1024,7 @@ __all__ = [
     "refresh_kda_prefill_plan",
     "kda_recurrent_layout",
     "kda_paged_prefill",
+    "kda_paged_prefill_fuses_conv",
     "kda_fused_paged_verify",
     "kda_fused_paged_verify_uses_split_producers",
     "kda_verify_conv_update",

@@ -2509,6 +2509,15 @@ state layout of the decode pool.
 - q, k and raw g are `[1, T, H, K]`, v is `[1, T, H, V]` and beta logits are
   `[1, T, H]`, in FP16 or BF16, with `K = V = 128`. A_log is `[H]` and
   dt_bias `[H, K]`. An optional `lower_bound` selects the safe decay gate.
+  gfx950 reads beta logits with any row stride, such as columns of a wider
+  projection output; only a non-unit column stride is copied first.
+- On gfx950 a `KdaPrefillConv` (the `prefill_conv` trait, which
+  `kda_paged_prefill_fuses_conv` reports) makes q, k and v the projection rows
+  before the short causal convolution, which the prepare kernel applies with
+  SiLU; the first chunk of each sequence writes the sequence's new
+  convolution window. Taps accumulate unrounded in FP32 and SiLU uses an
+  approximate reciprocal, so outputs differ from the separate rows
+  convolution by rounding; windows are bit-identical.
 - `cu_seqlens` (`[N + 1]`) delimits the sequences, which may be empty. The
   initial and final states are FP32 `[N, H, V, K]`.
 - `cu_seqlens_cpu`, the host copy of the bounds, lets the chunk schedule be
@@ -2526,6 +2535,8 @@ k, the chunk's cumulative decay, Aqk, and W and U through the FP32 inverse of
 `I + Akk`: its 16-token diagonal blocks by repeated squaring and the
 off-diagonal blocks from band-shifted products, with beta folded into its
 columns. It writes W, U, Qg, Kg, Aqk and exp2 of each chunk's last decay.
+With the convolution fused, each program first convolves its chunk's rows in
+registers, two channels and a band of rows per thread.
 
 A state walk then carries the state across the chunks. Each warp keeps 16
 state rows in registers, W, U, Kg, Qg and Aqk stream through a two-slot LDS
@@ -2533,7 +2544,12 @@ ring, and the chunk output is written in the same pass. When too few
 sequences would leave CUs idle, each sequence is split into up to 32 time
 groups. Every group but the last is summarized as `S_out = S_in M + B`, a
 chain kernel turns the summaries into each group's entry state, and all
-groups then walk at once; the last one writes the final state.
+groups then walk at once; the last one writes the final state. On gfx950 the
+chunk's decay row rides in the walk's LDS ring with its other operands, the
+chain holds M and B in a three-slot ring filled two groups ahead, and a split
+whose full-width chain would have 16 or more groups walks half-width row
+blocks while a group spans at most 13 chunks, which halves the group count
+and so the serial chain.
 
 gfx1250 loads every tile with TDM, picks WMMA layouts whose results feed the
 next product without leaving registers, walks with the `coexec` scheduler
@@ -2554,9 +2570,23 @@ Shared source pages are immutable dense checkpoints. Each active request has a
 private live page.
 
 Standard target decode is a one-token verify window. Verify retains the Gluon
-fused convolution and LDS vectors. gfx950 batches gate projection and Q/K
-normalization for windows of 4–16 tokens. Its one-token bounded-gate windows
-with no value split use 32-row state panels; its other cases use 16-row panels.
+fused convolution and LDS vectors. On gfx950, windows of four to eight tokens
+whose gate the kernel projects run one eight-wave workgroup per request head
+(`gluon_kda_retained_verify_head_gfx950`). It keeps the whole 128 x 128 state
+in registers, convolves Q, K and V, projects the gates, replays up to 16
+accepted records from LDS and applies the gated output RMSNorm. It issues
+every load before the first store, the state last: CDNA retires loads and
+stores through one in-order counter, so the convolution and gate projection
+overlap the state load only with no store queued behind it. Other windows
+walk state panels. They batch gate projection and Q/K normalization for
+windows of 4–16 tokens, and project the gate in the kernel up to 64 rows and
+from six tokens per request; a whole-head launch with an in-kernel gate also
+applies the output norm. One-token bounded-gate windows with no value split
+use 32-row state panels, other cases 16-row panels. Up to six tokens per
+request and two value splits, eight waves split each panel's value rows while
+every program still has a CU, otherwise four. Programs with at most two value
+splits stage up to 16 accepted records in LDS once and replay each panel from
+there.
 gfx1250 walks one 16-, 32-, or 64-row panel for a value split, or two 64-row
 panels for a whole head. Its split programs prefetch the gate inputs for
 dense windows and reload them if the packed token boundaries differ. Both
@@ -2765,6 +2795,15 @@ weights and remaps activation loads. Other supported batches quantize the BF16
 input into E4M3 groups and use public scaled matrix multiplication. Both paths
 perform gate/up projection, clamped activation, and down projection. The matrix
 path reuses existing route sorting and shared activation quantization.
+
+### gfx950 block-FP8 expert dequantization
+
+`gluon_fp8_block_dequantize` expands E4M3 experts `[E, N, K]` with one FP32
+scale per 128-by-128 block to BF16 once at load, for the prefill copies of
+block-FP8 experts. Each program dequantizes one 256-element tile of one
+expert. Offsets inside an expert stay int32, which the launcher asserts, and
+the expert base is added in int64, so the tensor may hold more than 2^31
+elements (GLM-5.3-Flash MTP experts at tensor parallel 2).
 
 ### gfx950 latent input projection
 
@@ -3072,8 +3111,8 @@ takes E2M1 activations only.
 
 `gluon_mxfp4_a4w4_moe_apply_gfx950` serves MXFP4 checkpoints whose experts
 quantize activations to MXFP4 at runtime (`internal_activation_dtype="mxfp4"`,
-for example Quark MXFP4) with precomputed top-k and SiLU (or unclamped
-standard SwiGLU) on gfx950. It replaces the portable Triton path there.
+for example Quark MXFP4) with precomputed top-k and SiLU (or standard SwiGLU,
+optionally clamped) on gfx950. It replaces the portable Triton path there.
 
 #### Contract
 
@@ -3092,6 +3131,10 @@ standard SwiGLU) on gfx950. It replaces the portable Triton path there.
   gate/up/SiLU/product rounded to BF16 before requantizing the intermediate,
   BF16 per-route outputs summed in FP32 slot order. Expert ids outside
   `[0, E)` contribute zero.
+- A clamped SwiGLU layer (GLM-5.3-Flash, limit 10) caps the BF16 gate at
+  the limit and clamps the BF16 up value to `[-limit, limit]` before SiLU.
+  The limit is fixed per model and compiled into the gate/up kernels of
+  the decode and block stages; 0 means no clamp.
 
 #### Algorithm
 

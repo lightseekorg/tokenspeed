@@ -40,6 +40,9 @@ from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
+from tokenspeed.runtime.layers.quantization.mxfp4 import (
+    preprocess_mxfp4_checkpoint_weights,
+)
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -255,6 +258,12 @@ class Glm53FlashForConditionalGenerationNextN(nn.Module):
         return self._nextn_layer_prefix(name) is not None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        # Quark MXFP4 checkpoints name block-FP8 weight scales
+        # ``weight_scale``; the loaders below read ``weight_scale_inv``.
+        weights = preprocess_mxfp4_checkpoint_weights(
+            weights, self.quant_config, dequantize_mxfp4_module=lambda module: False
+        )
+
         def nextn_weights() -> Iterable[tuple[str, torch.Tensor]]:
             for raw_name, loaded_weight in weights:
                 nextn_prefix = self._nextn_layer_prefix(raw_name)
