@@ -31,10 +31,11 @@ import sys
 import tomllib
 from importlib.metadata import version
 from pathlib import Path
+from packaging.requirements import Requirement
 
 image_packages = (
     "torch", "torch-npu", "triton", "triton-ascend", "transformers",
-    "compressed-tensors", "apache-tvm-ffi", "protobuf",
+    "compressed-tensors", "apache-tvm-ffi", "protobuf", "pytest",
 )
 Path(sys.argv[1]).write_text(
     "".join(f"{name}=={version(name)}\n" for name in image_packages)
@@ -42,18 +43,20 @@ Path(sys.argv[1]).write_text(
 metadata = tomllib.loads(Path("python/pyproject.toml").read_text())
 # The engine is built below; kernel Python modules are loaded from the checkout
 # by the task, avoiding the standalone package's older Triton-Ascend pin.
-source_packages = ("tokenspeed-kernel", "tokenspeed-engine")
+# This model task runs application source via PYTHONPATH. Keep the image
+# pytest required by Triton-Ascend; runtime development tests run separately.
+source_packages = {"tokenspeed-kernel", "tokenspeed-engine", "pytest"}
 Path(sys.argv[2]).write_text(
     "\n".join(
         requirement for requirement in metadata["project"]["dependencies"]
-        if not requirement.startswith(source_packages)
+        if Requirement(requirement).name.lower().replace("_", "-") not in source_packages
     ) + "\n"
 )
 PYTHON
 export PIP_CONSTRAINT="$constraints"
 python3 -m pip install --only-binary=:all: -r "$requirements"
 bash test/ci_system/install_tokenspeed_engine.sh
-python3 -m pip install --no-deps -e python
+python3 -m pip check
 python3 - "$constraints" <<'PYTHON'
 import sys
 from importlib.metadata import version

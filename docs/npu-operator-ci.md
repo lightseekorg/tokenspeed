@@ -186,10 +186,14 @@ thinking disabled, four concurrent requests and a 1,024-token generation limit.
 The accuracy floor is 0.30; this is a bounded regression check, not a full
 benchmark result.
 
-The runtime and native engine are installed from the checked-out source;
-NPU kernel modules are imported from that same checkout. Installation retains
+The native engine is installed from the checked-out source; the Python runtime
+and NPU kernel modules are imported from that same checkout via `PYTHONPATH`. Installation retains
 the image's torch, TorchNPU, Triton, Triton-Ascend and CANN-compatible dependency
-versions. Native engine installation uses the existing engine build helper.
+versions, including protobuf and the pytest version required by Triton-Ascend.
+The model task keeps the image pytest instead of the runtime project's
+development-test pin. Its image must provide protobuf compatible with the SMG
+protocol package. Native engine
+installation uses the existing engine build helper.
 The shared CI executor owns server readiness, score checking, process cleanup
 and result artifacts. The operator suite and its manifest are unchanged.
 
