@@ -1039,9 +1039,13 @@ class ServerArgs:
 
     # For PD/EPD disaggregation: "null", "prefill", "decode", or "encode" (vision-tower-only).
     enable_external_encoder: bool = False
+    epd_admission_max_waiting: int | None = None
+    epd_embedding_budget_mib: int | None = None
     disaggregation_mode: str = "null"
     # Prefill role only; None resolves to "early" there (resolve_disaggregation).
     disaggregation_decode_allocation_policy: str | None = None
+    # None keeps waiting for a remote-write fence after cancellation.
+    disaggregation_retirement_timeout: float | None = None
     disaggregation_bootstrap_port: int = 8998
     disaggregation_transfer_backend: str = "mooncake"
     disaggregation_ib_device: str | None = None
@@ -1806,20 +1810,9 @@ class ServerArgs:
         )
 
         if self.moe_weight_sharing_size is not None:
-            allowed_load_formats = (
-                ("auto", "safetensors", "dummy")
-                if self.device == "npu"
-                else ("auto", "safetensors")
-            )
-            if self.load_format not in allowed_load_formats:
+            if self.load_format not in ("auto", "safetensors", "dummy"):
                 raise ValueError(
-                    "Peer expert weights require auto, safetensors, or dummy loading on NPU"
-                    if self.device == "npu"
-                    else "Peer expert weights require auto or safetensors checkpoint loading"
-                )
-            if self.enable_memory_saver and self.device != "npu":
-                raise ValueError(
-                    "Peer expert weights memory saver is currently supported on NPU only"
+                    "Peer expert weights require auto, safetensors, or dummy checkpoint loading"
                 )
             if self.device == "npu":
                 if self.disaggregation_mode not in ("prefill", "decode", "null"):
@@ -2854,6 +2847,16 @@ class ServerArgs:
             )
 
     def resolve_disaggregation(self):
+        timeout = self.disaggregation_retirement_timeout
+        if timeout is not None:
+            if not 0 < timeout < float("inf"):
+                raise ValueError(
+                    "--disaggregation-retirement-timeout must be finite and positive"
+                )
+            if self.disaggregation_mode != "decode":
+                raise ValueError(
+                    "--disaggregation-retirement-timeout requires --disaggregation-mode decode"
+                )
         # Pipeline parallelism is a prefill-node-only capability: the chunk
         # pipeline needs the P role's structural guarantees (no decode token
         # feedback, no overlap schedule).
@@ -2929,6 +2932,28 @@ class ServerArgs:
         elif self.pp_layer_partition is not None:
             raise ValueError(
                 "--pp-layer-partition requires --pipeline-parallel-size > 1"
+            )
+        if self.epd_admission_max_waiting is not None:
+            if not 0 < self.epd_admission_max_waiting <= 65536:
+                raise ValueError("--epd-admission-max-waiting must be in [1, 65536]")
+            if self.disaggregation_mode not in ("prefill", "decode"):
+                raise ValueError("EPD admission requires a prefill or decode worker")
+            if self.disaggregation_decode_allocation_policy == "deferred":
+                raise ValueError("EPD admission requires early PD")
+            if (
+                self.disaggregation_mode == "prefill"
+                and not self.epd_embedding_budget_mib
+            ):
+                raise ValueError(
+                    "EPD admission on prefill requires --epd-embedding-budget-mib"
+                )
+        if self.epd_embedding_budget_mib is not None and (
+            self.epd_admission_max_waiting is None
+            or self.disaggregation_mode != "prefill"
+            or self.epd_embedding_budget_mib <= 0
+        ):
+            raise ValueError(
+                "--epd-embedding-budget-mib requires EPD admission on prefill"
             )
         if self.enable_external_encoder and self.disaggregation_mode not in (
             "null",
@@ -5137,14 +5162,15 @@ class ServerArgs:
         parser.add_argument(
             "--kda-backend",
             type=str,
-            choices=["auto", "fla", "flashkda", "cutedsl_kda", "cudnn"],
+            choices=["auto", "triton", "flashkda", "cutedsl_kda", "cudnn"],
             default=ServerArgs.kda_backend,
             help="KDA (Kimi Delta Attention) prefill kernel policy. On AMD, "
             "this setting is ignored and compatible kernels are selected using "
             "registry priority. On NVIDIA, 'auto' selects the fastest available "
             "backend "
-            "(cutedsl_kda > flashkda > fla). Named backends are NVIDIA-specific: "
-            "'fla' uses the portable FLA scan, 'flashkda' uses the optional "
+            "(cutedsl_kda > flashkda > triton). Named backends are NVIDIA-specific: "
+            "'triton' uses the portable Triton scan from flash-linear-attention "
+            "(fla), 'flashkda' uses the optional "
             "FlashKDA library (source build, SM90+), and 'cutedsl_kda' uses the "
             "FlashInfer CuTe DSL KDA prefill kernel on SM100/SM103/SM107. 'cudnn' uses FlashInfer's "
             "cuDNN KDA prefill engine on SM100/SM103. Decode is unaffected.",
@@ -6482,6 +6508,26 @@ class ServerArgs:
             default="null",
             choices=["null", "prefill", "decode", "encode"],
             help='Used for PD/EPD disaggregation. "prefill" for prefill-only server, "decode" for decode-only server, and "encode" for a vision-tower-only server that ships image embeddings to a prefill server. If not specified, it is not disaggregated',
+        )
+        parser.add_argument(
+            "--disaggregation-retirement-timeout",
+            type=float,
+            default=ServerArgs.disaggregation_retirement_timeout,
+            help="Decode only: seconds to wait for a failed receive's remote-write "
+            "fence before failing the engine. Does not release unfenced KV pages. "
+            "Requires an external restart supervisor. Omitted: keep waiting.",
+        )
+        parser.add_argument(
+            "--epd-admission-max-waiting",
+            type=int,
+            help="Enable embedding-gated admission for an external encoder pool using early PD. "
+            "Maximum waiting requests per replica. Configure on both P and D.",
+        )
+        parser.add_argument(
+            "--epd-embedding-budget-mib",
+            type=int,
+            help="Per-prefill-rank MiB available for outstanding embedding tensors, "
+            "in addition to the fixed receive pool.",
         )
         parser.add_argument(
             "--disaggregation-decode-allocation-policy",

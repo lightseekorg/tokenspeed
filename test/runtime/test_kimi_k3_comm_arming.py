@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -86,6 +87,7 @@ def _capture_iris_preparation(monkeypatch):
                 if kwargs["word_max_rows"]
                 else None
             ),
+            topk_merge=None,
         )
 
     prepare = Mock(side_effect=allocate)
@@ -210,6 +212,8 @@ def test_iris_preparation_caps_attnres_for_equal_tp8_groups(
         rank_in_group=0,
         pull_exchange_max_bytes=0,
         word_max_rows=1024 if iris_lamport_word_max_supported(8) else 0,
+        topk_merge_max_rows=0,
+        topk_merge_rider_bytes=0,
     )
 
 
@@ -253,6 +257,8 @@ def test_iris_preparation_handles_distinct_groups(monkeypatch):
             rank_in_group=0,
             pull_exchange_max_bytes=0,
             word_max_rows=0,
+            topk_merge_max_rows=0,
+            topk_merge_rider_bytes=0,
         ),
         call(
             group=moe_group,
@@ -268,6 +274,8 @@ def test_iris_preparation_handles_distinct_groups(monkeypatch):
             rank_in_group=0,
             pull_exchange_max_bytes=0,
             word_max_rows=0,
+            topk_merge_max_rows=0,
+            topk_merge_rider_bytes=0,
         ),
     ]
 
@@ -311,6 +319,8 @@ def test_iris_preparation_handles_moe_only_group(monkeypatch):
         rank_in_group=0,
         pull_exchange_max_bytes=0,
         word_max_rows=0,
+        topk_merge_max_rows=0,
+        topk_merge_rider_bytes=0,
     )
 
 
@@ -352,6 +362,8 @@ def test_iris_preparation_keeps_baseline_window_for_equal_tp4(monkeypatch):
         rank_in_group=0,
         pull_exchange_max_bytes=0,
         word_max_rows=0,
+        topk_merge_max_rows=0,
+        topk_merge_rider_bytes=0,
     )
 
 
@@ -822,6 +834,39 @@ def test_prepare_staged_projection(
     assert prealloc.call_count == 1
     with pytest.raises(RuntimeError, match="Cannot grow"):
         comm.prepare_staged_projection(16384)
+
+
+def test_a_forward_reload_keeps_the_prepared_communication_state(monkeypatch, request):
+    from tokenspeed_kernel.hot_reload import SourceTracker, reload_modules
+
+    from tokenspeed.runtime.models import kimi_k3_comm
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm, K3MoeTailComm
+
+    # As prepare() and the first instance leave it; objects stand in for workspaces.
+    prepared = {
+        (K3AttnComm, "_prepared_hidden_size"): 7168,
+        (K3AttnComm, "attn_ar_fusion_ok"): True,
+        (K3AttnComm, "dummy_norm"): object(),
+        (K3AttnComm, "cute_ar"): object(),
+        (K3AttnComm, "staged_projection"): ("group", 8192),
+        (K3AttnComm, "iris_states"): {(0, 1): object()},
+        (K3MoeTailComm, "_routed_workspace"): object(),
+        (K3MoeTailComm, "_latent_tail"): object(),
+        (K3MoeTailComm, "_stage2_capacity"): 8192,
+        (K3MoeTailComm, "_multimem_group_name"): "group",
+        (K3MoeTailComm, "_workspace_config"): ((0, 1), 3584, 16, 1e-5),
+    }
+    for (owner, name), value in prepared.items():
+        monkeypatch.setattr(owner, name, value)
+    tracker = SourceTracker([kimi_k3_comm.__name__], loaded_at=time.time())
+    tracker.remember_bindings([kimi_k3_comm.__name__])
+
+    report = reload_modules(tracker.read([kimi_k3_comm.__name__]))
+    request.addfinalizer(report.revert)
+
+    assert kimi_k3_comm.K3MoeTailComm is K3MoeTailComm
+    for (owner, name), value in prepared.items():
+        assert vars(owner)[name] is value, f"{owner.__name__}.{name}"
 
 
 if __name__ == "__main__":

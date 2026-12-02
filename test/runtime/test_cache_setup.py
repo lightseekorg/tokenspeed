@@ -2150,6 +2150,7 @@ def test_the_receive_builds_the_pool_exactly_where_the_budget_left_it_out(
     server_args = SimpleNamespace(
         disaggregation_mode=mode,
         enable_external_encoder=False,
+        epd_embedding_budget_mib=None,
         mapping=SimpleNamespace(is_first_pp_rank=True),
     )
     facts = SimpleNamespace(

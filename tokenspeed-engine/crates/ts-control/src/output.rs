@@ -1277,6 +1277,10 @@ impl OutputProcessor {
             .push_back((rid.to_owned(), Instant::now()));
     }
 
+    pub(crate) fn has_pending_abort(&self, rid: &str) -> bool {
+        self.pending_aborts.iter().any(|(id, _)| id == rid)
+    }
+
     /// Drop aborts that waited too long for their request.
     pub fn sweep_pending_aborts(&mut self) {
         while let Some((_, at)) = self.pending_aborts.front() {
@@ -2138,7 +2142,10 @@ impl OutputProcessor {
             prompt_tokens: state.prompt_len,
             completion_tokens: state.output_ids.len() as i64,
             cached_tokens: state.cached_tokens,
-            reasoning_tokens: state.reasoning_tokens.map_or(0, |tokens| tokens.count()),
+            reasoning_tokens: state
+                .reasoning_tokens
+                .as_ref()
+                .map_or(0, |tokens| tokens.count()),
             output_logprobs,
             output_token_cumulative_probs,
             finish_details: state.finished_reason.as_ref().map(FinishReason::details),
@@ -2759,8 +2766,10 @@ mod tests {
             continues: String::new(),
             may_open: String::new(),
             schema_slot: String::new(),
+            bounded: None,
+            budget_slot: String::new(),
             markers: Some((1, 2)),
-            implicit_closer: None,
+            implicit_closer: vec![],
             boundary: None,
         };
         let mut state = RequestState::new(vec![1], 10, BTreeSet::new(), true, None, false);
@@ -3423,8 +3432,10 @@ mod tests {
             continues: String::new(),
             may_open: String::new(),
             schema_slot: String::new(),
+            bounded: None,
+            budget_slot: String::new(),
             markers: Some((0, 2)),
-            implicit_closer: None,
+            implicit_closer: vec![],
             boundary: None,
         };
         let state = p.states.get_mut("a").unwrap();
@@ -3436,7 +3447,7 @@ mod tests {
         let state = p.state("a").expect("still registered");
         assert_eq!(state.first_token_time, 0.0);
         assert_eq!(state.output_ids, vec![7]);
-        assert_eq!(state.reasoning_tokens.unwrap().count(), 1);
+        assert_eq!(state.reasoning_tokens.as_ref().unwrap().count(), 1);
     }
 
     #[test]

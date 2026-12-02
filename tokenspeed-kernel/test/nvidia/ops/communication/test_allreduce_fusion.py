@@ -97,10 +97,16 @@ def test_route_metadata_must_match_the_input_pattern(finalize):
 
 @pytest.mark.parametrize("tp_size", [4, 8, 16])
 @pytest.mark.parametrize(
-    ("capability", "large_m_protocol"),
-    [((10, 0), "HT"), ((10, 3), "HT"), ((10, 7), "BT")],
+    ("capability", "large_m_protocol", "bt_finalize"),
+    [
+        ((10, 0), "HT", (2, 256, 1)),
+        ((10, 3), "HT", (2, 256, 1)),
+        ((10, 7), "BT", (4, 128, 16)),
+    ],
 )
-def test_routes_follow_the_architecture(tp_size, capability, large_m_protocol):
+def test_routes_follow_the_architecture(
+    tp_size, capability, large_m_protocol, bt_finalize
+):
     config = pytest.importorskip("flashinfer.comm.mnnvl_cutedsl.config")
     from tokenspeed_kernel.thirdparty.flashinfer.allreduce_fusion import (
         allreduce_fusion_config,
@@ -115,10 +121,17 @@ def test_routes_follow_the_architecture(tp_size, capability, large_m_protocol):
         capacity_m=capacity,
         compute_capability=capability,
     )
+    rows = (1, 32, 33, 1024, 1025, capacity)
     expected = ["LL", "LL", "BT", "BT", large_m_protocol, large_m_protocol]
     for routes in (profile.finalize_routes, profile.all_reduce_routes):
-        rows = (1, 32, 33, 1024, 1025, capacity)
         assert [routes.select(m).protocol.name for m in rows] == expected
+    for m, protocol in zip(rows, expected):
+        if protocol == "BT":
+            tuning = profile.finalize_routes.select(m).preset
+            collective = tuning.collective
+            elements, threads = tuning.elements_per_thread, tuning.threads
+            assert (elements, threads, tuning.prefetch_group) == bt_finalize
+            assert (collective.reduction_threads, collective.rms_threads) == (224, 448)
     workspaces = {
         protocol.name: profile.protocol_capacity(protocol, capacity_m=capacity)
         for protocol in config.ProtocolKind

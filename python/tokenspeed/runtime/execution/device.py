@@ -491,6 +491,12 @@ class DeviceHandle:
     # Per-round work
     # ------------------------------------------------------------------
 
+    def record_embedding_read_fence(self):
+        """Fence the execution stream that scatters external embedding rows."""
+        event = self._executor.device_module.Event()
+        event.record(self._executor.execution_stream)
+        return event
+
     def retire_replay(self, retirement_id: int, slots: Sequence[int]) -> None:
         """Materialize old slots after settling drafting, ahead of their reuse."""
         event = None
@@ -613,11 +619,12 @@ class DeviceHandle:
             if len(page_ids)
         }
         # A retraction victim's live blocks in groups that defer their decode
-        # state, as (request slot, page id), whether or not its image was taken.
+        # state, as (n, 2) rows of (page, execution_slot),
+        # ordered ahead of any fresh-slot reset on the execution stream.
         folds = {
-            group_id: torch.from_numpy(pairs.copy())
-            for group_id, pairs in execution_plan.state_folds_arrays().items()
-            if len(pairs)
+            group_id: torch.from_numpy(rows.copy())
+            for group_id, rows in execution_plan.state_folds_arrays().items()
+            if len(rows)
         }
         fence = execution_plan.state_commit_fence
         peer = self._kv_transfer
@@ -1270,6 +1277,12 @@ class DeviceHandle:
                 )
             if any(controller.released for controller in controllers):
                 return False, "Resume weight storage before updating"
+            if any(not controller.owned_updates_enabled for controller in controllers):
+                return (
+                    False,
+                    "Peer expert weights are immutable for this model; "
+                    "restart to change the checkpoint",
+                )
         state = self._weight_memory
         if state is None:
             return True, "ready for weight update"
@@ -1853,7 +1866,11 @@ def build_device_side(
     from tokenspeed.runtime.layers.attention.dcp.cache import (
         prepare_prefix_history_transport,
     )
-    from tokenspeed.runtime.layers.attention.dcp.comm import prepare_decode_exchange
+    from tokenspeed.runtime.layers.attention.dcp.comm import (
+        gather_group_value_weight,
+        prepare_decode_exchange,
+        takes_group_value_weight,
+    )
     from tokenspeed.runtime.layers.attention.registry import (
         create_attn_components,
     )
@@ -1893,21 +1910,24 @@ def build_device_side(
             torch.device(server_args.device, gpu_id),
         )
         if server_args.mapping.attn.has_kvp:
-            # A fused decode value tail for the attentions that project as they merge.
-            value_heads = set()
-            # The DSA attentions' owned decode top-k gathers float words.
-            float_words = False
-            for runner in (target, draft):
-                if runner is None:
-                    continue
-                for module in runner.model.modules():
-                    if not isinstance(module, GlmDsaSparseAttentionMixin):
-                        continue
-                    float_words = True
-                    if module.owned_decode_value_weight() is not None:
-                        value_heads.add(module.num_local_heads)
+            dsa_attentions = [
+                module
+                for runner in (target, draft)
+                if runner is not None
+                for module in runner.model.modules()
+                if isinstance(module, GlmDsaSparseAttentionMixin)
+            ]
+            value_attentions = []
+            for attention in dsa_attentions:
+                weight = attention.owned_decode_value_weight()
+                if weight is not None:
+                    value_attentions.append((attention, weight))
+            value_heads = {
+                attention.num_local_heads for attention, _ in value_attentions
+            }
+            kvp_group = tuple(server_args.mapping.attn.kvp_group)
             prepare_decode_exchange(
-                tuple(server_args.mapping.attn.kvp_group),
+                kvp_group,
                 (
                     server_args.distributed_timeout_seconds
                     if server_args.distributed_timeout_seconds is not None
@@ -1915,8 +1935,14 @@ def build_device_side(
                 ),
                 value_heads=value_heads.pop() if len(value_heads) == 1 else None,
                 decode_rows=max_batch_size * decode_input_tokens,
-                float_words=float_words,
+                # The DSA attentions' owned decode top-k gathers float words.
+                float_words=bool(dsa_attentions),
             )
+            if takes_group_value_weight(kvp_group):
+                for attention, weight in value_attentions:
+                    attention.group_value_weight = gather_group_value_weight(
+                        weight, kvp_group, None
+                    )
         # Large startup batches can select RCCL while a later prefix hit selects
         # Iris. Prepare that small-batch route before the serving sync guard.
         groups = server_args.mapping.all_reduce_groups
@@ -2305,35 +2331,45 @@ def build_device_side(
             world_cpu_group=None,
             for_peer=True,
         )
-        transfer_contract = b""
-        mapping = server_args.mapping
-        topology = (
-            server_args.disaggregation_mode,
-            mapping.attn.tp_size,
-            mapping.attn.kvp_size,
+        from tokenspeed.runtime.layers.attention.kv_cache.recipes.transfer import (
+            CacheTransferSchema,
+            build_cache_transfer_schema,
         )
-        state_abi = attention.peer_state_abi
-        draft_supported = (
-            server_args.speculative_algorithm == "DFLASH" and state_abi is not None
-        )
-        if (draft_model_config is None or draft_supported) and topology in (
-            ("prefill", 8, 8),
-            ("decode", 1, 1),
-        ):
-            from tokenspeed.runtime.layers.attention.kv_cache.recipes.transfer import (
-                build_cache_transfer_schema,
-            )
-            from tokenspeed.runtime.pd.cache_protocol import CacheTransferContract
+        from tokenspeed.runtime.pd.cache_protocol import CacheTransferContract
 
-            transfer_contract = CacheTransferContract(
+        state_abi = attention.peer_state_abi
+        semantic_id = peer_semantic_id(
+            server_args.served_model_name,
+            model_config.revision,
+            server_args.weight_version,
+            state_abi,
+            paired_weights=draft_model_config is not None,
+        )
+        if semantic_id and (
+            draft_model_config is None or server_args.speculative_algorithm == "DFLASH"
+        ):
+            schema = build_cache_transfer_schema(
                 arena.plan,
-                tuple(arena.cache_group_specs),
-                build_cache_transfer_schema(
-                    arena.plan,
-                    model_config=model_config,
-                    draft_model_config=draft_model_config,
-                ),
-            ).to_wire_bytes()
+                model_config=model_config,
+                draft_model_config=draft_model_config,
+            )
+        else:
+            # The existing deployment identity includes attention topology and
+            # cache representation. No cross-layout read without a recipe ABI.
+            import hashlib
+
+            identity = [
+                "peer-same-layout-v1",
+                peer_deployment_id,
+                server_args.weight_version,
+                server_args.mapping.attn.tp_size,
+                server_args.mapping.attn.kvp_size,
+            ]
+            semantic_id = hashlib.sha256(json.dumps(identity).encode()).digest()
+            schema = CacheTransferSchema()
+        transfer_contract = CacheTransferContract(
+            arena.plan, tuple(arena.cache_group_specs), schema
+        ).to_wire_bytes()
         peer_geometry = build_peer_geometry(
             scheduler_group_ids=tuple(
                 spec.group_id for spec in arena.runtime_contract.group_specs
@@ -2347,17 +2383,7 @@ def build_device_side(
             device_regions=arena.registration_regions(),
             host_storage=host_cache.storage if host_cache is not None else None,
             transfer_contract=transfer_contract,
-            semantic_id=(
-                peer_semantic_id(
-                    server_args.served_model_name,
-                    model_config.revision,
-                    server_args.weight_version,
-                    state_abi,
-                    paired_weights=draft_model_config is not None,
-                )
-                if transfer_contract
-                else b""
-            ),
+            semantic_id=semantic_id,
             host_virtual_bounds=(
                 host_cache.ownership.host_virtual_counts
                 if host_cache is not None

@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 import torch.distributed as dist
@@ -114,6 +114,17 @@ def _unified_tail_applicable(
     )
 
 
+def _kept(owner: str, name: str, initial: Any) -> Any:
+    """Return ``initial``, or the live ``owner`` class's value on re-execution.
+
+    A forward reload re-executes this module and patches the live classes in
+    place from the new class bodies; keeping their prepared values keeps K3's
+    startup workspaces.
+    """
+    live = globals().get(owner)
+    return initial if live is None else vars(live).get(name, initial)
+
+
 def project_attention_partial(
     activation: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
 ) -> torch.Tensor:
@@ -136,15 +147,22 @@ class K3AttnComm:
     Layers reuse this state and supply their own weights at each call.
     """
 
-    _prepared_hidden_size: ClassVar[int | None] = None
-    attn_ar_fusion_ok: ClassVar[bool] = False
-    dummy_norm: ClassVar[RMSNorm | None] = None
-    cute_ar: ClassVar[Callable | None] = None
+    # Prepared once per process; a forward reload keeps the live class's state.
+    _prepared_hidden_size: ClassVar[int | None] = _kept(
+        "K3AttnComm", "_prepared_hidden_size", None
+    )
+    attn_ar_fusion_ok: ClassVar[bool] = _kept("K3AttnComm", "attn_ar_fusion_ok", False)
+    dummy_norm: ClassVar[RMSNorm | None] = _kept("K3AttnComm", "dummy_norm", None)
+    cute_ar: ClassVar[Callable | None] = _kept("K3AttnComm", "cute_ar", None)
     # The multimem staging group and row capacity of an o-projection past
     # _MULTIMEM_AR_MIN_TOKENS rows (NVIDIA), or None.
-    staged_projection: ClassVar[tuple[str, int] | None] = None
+    staged_projection: ClassVar[tuple[str, int] | None] = _kept(
+        "K3AttnComm", "staged_projection", None
+    )
     # Target and draft execute sequentially and share each group's fixed buffers.
-    iris_states: ClassVar[dict[tuple[int, ...], K3IrisState]] = {}
+    iris_states: ClassVar[dict[tuple[int, ...], K3IrisState]] = _kept(
+        "K3AttnComm", "iris_states", {}
+    )
 
     def __init__(self, *, mapping, hidden_size: int) -> None:
         self.mapping = mapping
@@ -324,6 +342,59 @@ class K3AttnComm:
             else:
                 reduced = all_reduce(partial, self.mapping.attn.tp_group)
         return (reduced, None) if prefix is None else (prefix, reduced)
+
+    def reduce_and_mix(
+        self,
+        partial: torch.Tensor,
+        prefix: torch.Tensor | None,
+        block_residual: torch.Tensor,
+        num_valid_blocks: int,
+        weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        *,
+        eps: float,
+        out_norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Reduce ``partial`` and finish its AttnRes mix in one collective.
+
+        Args:
+            partial: This rank's contiguous BF16 attention partial.
+            prefix: Residual prefix to add the reduced partial to, or None to
+                use the reduction itself as the residual.
+            block_residual: Block-major ``[blocks, rows, hidden]`` snapshots.
+            num_valid_blocks: Number of leading snapshots to mix.
+            weights: Score, score-normalization, and output-normalization
+                weights, in that order.
+            eps: Epsilon of the score RMS normalization.
+            out_norm_eps: Epsilon of the output RMS normalization.
+
+        Returns:
+            ``(residual, hidden)``, or None where the separate reduce and mix
+            are faster.
+        """
+        if (
+            self.iris_state is None
+            or self.iris_state.attnres is None
+            or global_server_args_dict.get("force_deterministic_rsag", False)
+            or global_server_args_dict.get("batch_invariant_collectives", False)
+        ):
+            return None
+        state = self.iris_state.attnres
+        if not state.bank_preferred(
+            partial.shape[0], num_valid_blocks
+        ) or not state.bank_supported(
+            partial, prefix, block_residual, num_valid_blocks, weights
+        ):
+            return None
+        hidden, residual = state.bank(
+            partial,
+            prefix,
+            block_residual,
+            num_valid_blocks,
+            weights,
+            score_eps=eps,
+            output_eps=out_norm_eps,
+        )
+        return residual, hidden
 
     def mix_for_moe(
         self,
@@ -607,11 +678,22 @@ class K3MoeTailComm:
     layer supplies its own normalization and projection weights.
     """
 
-    _routed_workspace: ClassVar[AllReduceFusionWorkspace | None] = None
-    _latent_tail: ClassVar[KimiK3LatentTailOp | None] = None
-    _stage2_capacity: ClassVar[int | None] = None
-    _multimem_group_name: ClassVar[str | None] = None
-    _workspace_config: ClassVar[tuple[tuple[int, ...], int, int, float] | None] = None
+    # Prepared once per process; a forward reload keeps the live class's state.
+    _routed_workspace: ClassVar[AllReduceFusionWorkspace | None] = _kept(
+        "K3MoeTailComm", "_routed_workspace", None
+    )
+    _latent_tail: ClassVar[KimiK3LatentTailOp | None] = _kept(
+        "K3MoeTailComm", "_latent_tail", None
+    )
+    _stage2_capacity: ClassVar[int | None] = _kept(
+        "K3MoeTailComm", "_stage2_capacity", None
+    )
+    _multimem_group_name: ClassVar[str | None] = _kept(
+        "K3MoeTailComm", "_multimem_group_name", None
+    )
+    _workspace_config: ClassVar[tuple[tuple[int, ...], int, int, float] | None] = _kept(
+        "K3MoeTailComm", "_workspace_config", None
+    )
 
     def __init__(
         self,
