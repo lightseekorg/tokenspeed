@@ -44,7 +44,7 @@ register_cuda_ci(
     est_time=600,
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*"],
-    disabled_on_runners_reason="The native fixture uses NVIDIA FlashInfer Cutlass.",
+    disabled_on_runners_reason="The native model fixture uses NVIDIA kernels.",
 )
 
 from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41Config
@@ -146,7 +146,7 @@ def _args(checkpoint, *, coordinated, adaptive):
         "--ep-size",
         "2" if coordinated else "1",
         "--moe-backend",
-        "flashinfer_cutlass",
+        "triton",
         "--speculative-algorithm",
         "DSPARK",
         "--speculative-num-draft-tokens",

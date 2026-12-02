@@ -46,6 +46,9 @@ from tokenspeed.runtime.execution.drafter.dummy import DummyDrafter
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import (
     ForwardStepRunner,
+)
+from tokenspeed.runtime.execution.forward_step import logger as forward_logger
+from tokenspeed.runtime.execution.forward_step import (
     mega_moe_stages_whole_batches,
 )
 from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
@@ -485,8 +488,13 @@ def test_independent_replay_report_is_not_suppressed_by_drafter_report(caplog):
     wrapper.requires_forward_coordination = False
     wrapper.dp_local_graph = True
     wrapper.global_rank = 0
-    with caplog.at_level("INFO", logger="tokenspeed.runtime.execution.forward_step"):
-        _run(wrapper, ForwardMode.DECODE)
+    # The colorful logger does not propagate to pytest's root handler.
+    forward_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level("INFO", logger=forward_logger.name):
+            _run(wrapper, ForwardMode.DECODE)
+    finally:
+        forward_logger.removeHandler(caplog.handler)
     text = caplog.text
     assert "Local DP decode graph replay:" in text
     assert "Independent DP decode graph replayed:" in text
