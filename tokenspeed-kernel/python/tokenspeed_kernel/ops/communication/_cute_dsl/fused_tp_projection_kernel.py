@@ -5153,11 +5153,15 @@ class FusedTPProjectionKernel:
         warp = tid // 32
         lane = tid % 32
         valid_rows, width = source.shape
-        groups_per_row = width // 128
+        group_width = 128
+        if cutlass.const_expr(not self.quantized and self.row_parallel):
+            shard_width = width // len(input_peers)
+            group_width = min(128, shard_width & -shard_width)
+        groups_per_row = width // group_width
         # Eight lanes quantize one 128-channel group in large row buckets.
         # Wider loads reduce loop overhead without mixing neighboring scales.
         values_per_lane = (16 if self.large_row_bucket else 4) if self.quantized else 8
-        lanes_per_group = 128 // values_per_lane
+        lanes_per_group = group_width // values_per_lane
         groups_per_warp = 32 // lanes_per_group
         input_values = cute.make_rmem_tensor((values_per_lane,), source.element_type)
         input_copy = cute.make_copy_atom(
@@ -5191,7 +5195,7 @@ class FusedTPProjectionKernel:
                     first_input = cute.make_tensor(
                         source.iterator
                         + cute.assume(
-                            cutlass.Int64(first_group) * 128
+                            cutlass.Int64(first_group) * group_width
                             + (lane % lanes_per_group) * values_per_lane,
                             divby=values_per_lane,
                         ),
@@ -5205,7 +5209,7 @@ class FusedTPProjectionKernel:
                 source.iterator
                 + cute.assume(
                     cutlass.Int64(row) * width
-                    + cutlass.Int64(k_group) * 128
+                    + cutlass.Int64(k_group) * group_width
                     + (lane % lanes_per_group) * values_per_lane,
                     divby=values_per_lane,
                 ),
@@ -5222,7 +5226,7 @@ class FusedTPProjectionKernel:
                         next_input = cute.make_tensor(
                             source.iterator
                             + cute.assume(
-                                cutlass.Int64(next_group) * 128
+                                cutlass.Int64(next_group) * group_width
                                 + (lane % lanes_per_group) * values_per_lane,
                                 divby=values_per_lane,
                             ),
@@ -5306,17 +5310,17 @@ class FusedTPProjectionKernel:
                 send = cutlass.Boolean(True)
                 if cutlass.const_expr(self.row_parallel):
                     peer_width = width // len(input_peers)
-                    peer_group = k_group % (peer_width // 128)
-                    send = k_group // (peer_width // 128) == (rank + peer) % len(
-                        input_peers
-                    )
+                    peer_group = k_group % (peer_width // group_width)
+                    send = k_group // (peer_width // group_width) == (
+                        rank + peer
+                    ) % len(input_peers)
                 if send:
                     target = cute.make_tensor(
                         input_peers[peer].iterator
                         + cute.assume(
                             (cutlass.Int64(rank) * rows + cutlass.Int64(row))
                             * peer_width
-                            + cutlass.Int64(peer_group) * 128
+                            + cutlass.Int64(peer_group) * group_width
                             + (lane % lanes_per_group) * values_per_lane,
                             divby=values_per_lane,
                         ),
@@ -6109,7 +6113,8 @@ class FusedTPProjectionKernel:
             else (64 if packed_reduce or self.reduction_rows == 64 else 128)
         )
         vectors_per_row = reduction_columns // 8
-        column_tiles = width // reduction_columns
+        column_tiles = cute.ceil_div(width, reduction_columns)
+        has_column_tail = width % reduction_columns != 0
         reduction_rows = self.reduction_rows
         # One GEMM row tile spans 128/reduction_rows reduction row tiles.
         # Cover the same producer row band before advancing output columns.
@@ -6222,7 +6227,11 @@ class FusedTPProjectionKernel:
                             column_tile * reduction_columns
                             + (vector % vectors_per_row) * 8
                         )
-                        if vector < reduction_rows * vectors_per_row and row < rows:
+                        if (
+                            vector < reduction_rows * vectors_per_row
+                            and row < rows
+                            and (not has_column_tail or column < width)
+                        ):
                             row_offset = (
                                 cutlass.Int64(row) if wide_offsets else row
                             ) * width + column
@@ -6248,7 +6257,11 @@ class FusedTPProjectionKernel:
                                 column_tile * reduction_columns
                                 + (vector % vectors_per_row) * 8
                             )
-                            if vector < reduction_rows * vectors_per_row and row < rows:
+                            if (
+                                vector < reduction_rows * vectors_per_row
+                                and row < rows
+                                and (not has_column_tail or column < width)
+                            ):
                                 for producer in cutlass.range_constexpr(world):
                                     packed_fragment = cute.recast_tensor(
                                         fragments[item][producer], cutlass.Uint32
@@ -6296,7 +6309,11 @@ class FusedTPProjectionKernel:
                             column_tile * reduction_columns
                             + (vector % vectors_per_row) * 8
                         )
-                        if vector < reduction_rows * vectors_per_row and row < rows:
+                        if (
+                            vector < reduction_rows * vectors_per_row
+                            and row < rows
+                            and (not has_column_tail or column < width)
+                        ):
                             row_offset = (
                                 cutlass.Int64(row) if wide_offsets else row
                             ) * width + column

@@ -318,28 +318,36 @@ per-rank gather of 120 KiB takes 6.7 us (NCCL 23.6 us), 944 KiB 18.1 us
 7.38 MiB 124 us (137 us).
 
 
-## BF16 TP4 column projection
+## BF16 TP4 projections
 
-`create_fused_tp_column_projection_state` prepares the BF16 TP4 implementation
-on SM100/SM103 with NVLink multicast. It accepts ordinary contiguous local
-inputs and returns the owner's receive-buffer view. Every rank supplies the
+The column and row projection factories share a persistent BF16 TP4 GEMM on
+SM100/SM103 with NVLink multicast. Both accept ordinary contiguous local
+inputs. Column projection returns the owner's receive-buffer view; row
+projection writes a caller-owned output. Every rank supplies the
 same physical row counts, including empty owners. Calls are serialized on one
 stream, and consumers must finish before that workspace is reused. Input
 exchange runs inside the GEMM launch; there is no separate input or output copy
 kernel. Other weight formats
 and group sizes retain the existing implementation.
 
-Dedicated warps multicast local input rows in K groups while a
-persistent two-CTA BF16 GEMM computes. Output subtiles go directly to each
-owner's receive buffer. Each K group's completion is aggregated locally; its
-last sender publishes a ready epoch to peers. A local-grid join and cross-rank
-exit barrier complete the output stores before return. Local row counters reset
-only after all local work retires; ready epochs advance across calls and graph
-replays. Owner offsets align to 32 rows.
+Column projection multicasts input K groups while GEMM computes. Each group's
+last sender publishes its ready epoch. Output subtiles go directly to each
+token owner's receive buffer; a local-grid join and cross-rank exit barrier
+complete its stores. Owner offsets align to 32 rows.
+
+Row projection retains its input all-to-all, row buckets, producer-major
+partial buffers and consumption acknowledgements. Each CTA enters the existing
+reduction queue after its own GEMM tiles retire, so completed partials can be
+reduced while other CTAs continue computing. BF16 partials are summed in FP32
+in rank order and rounded to BF16. Negative zero is reserved for in-band
+readiness; producers canonicalize zero values before publication.
 
 A shape-derived wave rule picks the smallest token tile whose GEMM wave count
-equals that of the largest supported tile. All reachable tile variants compile
-and warm during preparation. Runtime row counts do not specialize the kernel.
+equals that of the largest candidate tile. Row projections that fit one wave
+at width 256 consider widths up to 160, exposing partials earlier to reduction;
+larger row GEMMs and column projections retain candidates up to width 256.
+All reachable variants compile and warm during preparation. Runtime row counts
+do not specialize the kernel.
 Prepare before graph capture and close collectively after destroying graphs;
 release/resume rebuilds the symmetric workspace through the existing
 communication lifecycle.

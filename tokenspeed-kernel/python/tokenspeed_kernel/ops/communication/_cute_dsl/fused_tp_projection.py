@@ -97,6 +97,8 @@ class FusedTPProjectionState:
         quantized: bool,
     ) -> None:
         device_arch = torch.cuda.get_device_capability(device)
+        bf16_tp4_row = row_parallel and not quantized and group.size() == 4
+        output_alignment = 8 if bf16_tp4_row else group.size() * 128
         column_96 = (
             not quantized
             and not row_parallel
@@ -108,15 +110,16 @@ class FusedTPProjectionState:
             or max_rows < 1
             or input_size < 128
             or input_size % 128
-            or output_size < group.size() * 128
-            or (output_size % (group.size() * 128) and not column_96)
+            or output_size < output_alignment
+            or (output_size % output_alignment and not column_96)
             or device_arch not in ((10, 0), (10, 3))
         ):
             raise ValueError(
                 "Fused TP projection requires aligned widths and TP2/4/8 SM100/SM103 GPUs"
             )
         if row_parallel and (
-            group.size() not in (2, 4) or input_size % (128 * group.size())
+            group.size() not in (2, 4)
+            or input_size % ((64 if bf16_tp4_row else 128) * group.size())
         ):
             raise ValueError("Row projection requires TP2/4 and aligned input shards")
         self.row_parallel = row_parallel
@@ -306,10 +309,8 @@ class FusedTPProjectionState:
             device_arch == (10, 3)
             and not quantized
             and self.world_size == 4
-            and (
-                column_96
-                or (row_parallel and input_size == 12288 and output_size == 7168)
-            )
+            and not row_parallel
+            and column_96
         )
         cooperative_cluster_n = (
             2 if not row_parallel and self.input_multicast_ptr else 1
@@ -325,6 +326,14 @@ class FusedTPProjectionState:
             active = torch.tensor(active, dtype=torch.int32, device=device)
             dist.all_reduce(active, op=dist.ReduceOp.MIN, group=group)
             cluster_ctas = int(active.item()) // 4 * 4
+        if bf16_tp4_row:
+            active = (
+                utils.HardwareInfo(device_id=device.index).get_max_active_clusters(2)
+                * 2
+            )
+            active = torch.tensor(active, dtype=torch.int32, device=device)
+            dist.all_reduce(active, op=dist.ReduceOp.MIN, group=group)
+            cluster_ctas = int(active.item())
         column_512_ctas = 0
         if column_96 and self.input_multicast_ptr and 512 in self.row_views:
             active_pairs = utils.HardwareInfo(
@@ -419,30 +428,58 @@ class FusedTPProjectionState:
                     and resident_ctas == 152
                 ):
                     tile_n = 256
-            kernel = FusedTPProjectionKernel(
-                cutlass.Float32,
-                cooperative_bf16,
-                (tile_m, tile_n),
-                cluster_shape,
-                row_parallel=row_parallel,
-                accumulator_groups=(
-                    2
-                    if (row_parallel or self.world_size == 4)
-                    and rows >= 128
-                    and tile_n != 96
-                    else 1
-                ),
-                use_input_multicast=bool(self.input_multicast_ptr),
-                prefetch_weights=(
-                    not quantized
-                    and self.world_size == 4
-                    and (
-                        rows == 128
-                        or (cooperative_projection and row_parallel and rows == 512)
-                    )
-                ),
-                quantized=quantized,
-            )
+            if bf16_tp4_row:
+                from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection_kernel import (
+                    Bf16TPRowProjectionKernel,
+                    ceil_div,
+                    pick_tile_n,
+                )
+
+                resident_ctas = cluster_ctas
+                num_clusters = resident_ctas // 2
+                packed_tokens = rows * self.world_size
+                single_wave_at_256 = (
+                    ceil_div(self.shard_size, 256) * ceil_div(packed_tokens, 256)
+                    <= num_clusters
+                )
+                # Smaller single-wave tiles expose partials to reduction sooner.
+                max_tile_n = 160 if single_wave_at_256 else 256
+                kernel = Bf16TPRowProjectionKernel(
+                    rows,
+                    resident_ctas,
+                    pick_tile_n(
+                        self.shard_size,
+                        packed_tokens,
+                        num_clusters,
+                        max_tile_n=max_tile_n,
+                    ),
+                    self.rank,
+                )
+            else:
+                kernel = FusedTPProjectionKernel(
+                    cutlass.Float32,
+                    cooperative_bf16,
+                    (tile_m, tile_n),
+                    cluster_shape,
+                    row_parallel=row_parallel,
+                    accumulator_groups=(
+                        2
+                        if (row_parallel or self.world_size == 4)
+                        and rows >= 128
+                        and tile_n != 96
+                        else 1
+                    ),
+                    use_input_multicast=bool(self.input_multicast_ptr),
+                    prefetch_weights=(
+                        not quantized
+                        and self.world_size == 4
+                        and (
+                            rows == 128
+                            or (cooperative_projection and row_parallel and rows == 512)
+                        )
+                    ),
+                    quantized=quantized,
+                )
             input_dtypes = (
                 (torch.bfloat16, torch.float8_e4m3fn)
                 if row_parallel and quantized

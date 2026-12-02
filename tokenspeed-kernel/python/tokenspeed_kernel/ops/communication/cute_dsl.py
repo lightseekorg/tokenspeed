@@ -251,6 +251,21 @@ def fused_tp_row_projection_supported(
         Whether this fixed schedule can be prepared. The caller must separately
         agree on peer-memory reachability and eligibility across the group.
     """
+    if (
+        current_platform().is_nvidia
+        and device.type == "cuda"
+        and group_size == 4
+        and max_rows >= 1
+        and dtype == torch.bfloat16
+        and weight_dtype == torch.bfloat16
+    ):
+        return (
+            input_size > 0
+            and input_size % (group_size * 64) == 0
+            and output_size > 0
+            and output_size % 8 == 0
+            and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
+        )
     return (
         current_platform().is_nvidia
         and device.type == "cuda"

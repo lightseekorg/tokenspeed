@@ -31,7 +31,7 @@ from cutlass.cute.runtime import from_dlpack
 from tokenspeed_kernel.ops.communication._cuda.symmetric_memory import (
     empty_owned_symmetric,
 )
-from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_column_projection_kernel import (
+from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection_kernel import (
     CHUNK_K,
     CONTROL_WORDS,
     GROUP_K,
@@ -40,28 +40,14 @@ from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_column_projection_ker
     RANK,
     ROW_ALIGN,
     TP_SIZE,
-    Bf16TPColumnProjectionKernel,
+    Bf16TPProjectionKernel,
+    ceil_div,
+    pick_tile_n,
 )
-
-# Token tile widths; the MMA tile is 256 weight rows by one of these.
-TILE_N_CHOICES = (64, 96, 128, 160, 192, 224, 256)
 
 
 def _aligned_rows(rows: int) -> int:
     return (rows + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
-
-
-def pick_tile_n(shard_rows: int, packed_tokens: int, num_clusters: int) -> int:
-    """Smallest token tile with no more GEMM waves than the largest tile.
-
-    Each wave gives every 2-CTA cluster one 256 x tile_n tile; at the fewest
-    waves, a narrower tile shortens each one.
-    """
-    m_tiles = -(-shard_rows // 256)
-    waves = {
-        n: -(-m_tiles * -(-packed_tokens // n) // num_clusters) for n in TILE_N_CHOICES
-    }
-    return min(n for n in TILE_N_CHOICES if waves[n] == waves[TILE_N_CHOICES[-1]])
 
 
 def bf16_tp_column_projection_supported(
@@ -74,7 +60,7 @@ def bf16_tp_column_projection_supported(
         and output_size > 0
         and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
         and input_size % CHUNK_K == 0
-        and -(-input_size // CHUNK_K // GROUP_K) <= MAX_GROUPS
+        and ceil_div(input_size, CHUNK_K * GROUP_K) <= MAX_GROUPS
         and output_size % (TP_SIZE * 8) == 0
     )
 
@@ -170,7 +156,7 @@ class Bf16TPColumnProjectionState:
         self.num_ctas = int(clusters.item()) * 2
         tiles = sorted(
             {
-                pick_tile_n(self.shard_size, packed, self.num_ctas // 2)
+                pick_tile_n(self.shard_size, packed, self.num_ctas // 2, max_tile_n=256)
                 for packed in range(ROW_ALIGN, TP_SIZE * self.capacity + 1, ROW_ALIGN)
             }
         )
@@ -183,7 +169,9 @@ class Bf16TPColumnProjectionState:
         dist.barrier(group=group)
         self.compiled = {}
         for tile_n in tiles:
-            kernel = Bf16TPColumnProjectionKernel(self.capacity, self.num_ctas, tile_n)
+            kernel = Bf16TPProjectionKernel(
+                self.capacity, self.num_ctas, tile_n, row_parallel=False
+            )
             args = self._arguments(warm_inputs, weight, warm_rows)
             self.compiled[tile_n] = cute.compile(kernel, *args, options="--opt-level=2")
             # Warm every launch before capture; the call also advances epochs
@@ -203,6 +191,8 @@ class Bf16TPColumnProjectionState:
             from_dlpack(
                 inputs.view(-1).view(inputs.shape), assumed_align=16
             ).mark_compact_shape_dynamic(mode=0, stride_order=(0, 1)),
+            None,
+            None,
             *(cutlass.Int32(rows) for rows in owner_rows),
             cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream),
         )
@@ -261,7 +251,9 @@ class Bf16TPColumnProjectionState:
         if max(owner_rows) == 0:
             return output
         packed = sum(_aligned_rows(rows) for rows in owner_rows)
-        tile_n = pick_tile_n(self.shard_size, packed, self.num_ctas // 2)
+        tile_n = pick_tile_n(
+            self.shard_size, packed, self.num_ctas // 2, max_tile_n=256
+        )
         self.compiled[tile_n](*self._arguments(inputs, weight, owner_rows))
         return output
 

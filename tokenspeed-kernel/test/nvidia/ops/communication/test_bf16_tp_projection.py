@@ -31,10 +31,12 @@ import torch.multiprocessing as mp
 
 
 @torch.no_grad()
-def _worker(rank, rendezvous, input_size, output_size, capacity):
+def _worker(rank, rendezvous, input_size, output_size, capacity, row_parallel):
     from tokenspeed_kernel.ops.communication.cute_dsl import (
         create_fused_tp_column_projection_state,
+        create_fused_tp_row_projection_state,
         cute_dsl_fused_bf16_dp_column_linear,
+        cute_dsl_fused_bf16_dp_row_linear,
     )
 
     spec = importlib.util.spec_from_file_location(
@@ -53,7 +55,17 @@ def _worker(rank, rendezvous, input_size, output_size, capacity):
         device_id=device,
         timeout=timedelta(seconds=120),
     )
-    state = create_fused_tp_column_projection_state(
+    factory = (
+        create_fused_tp_row_projection_state
+        if row_parallel
+        else create_fused_tp_column_projection_state
+    )
+    project = (
+        cute_dsl_fused_bf16_dp_row_linear
+        if row_parallel
+        else cute_dsl_fused_bf16_dp_column_linear
+    )
+    state = factory(
         dist.group.WORLD,
         device,
         capacity,
@@ -63,15 +75,22 @@ def _worker(rank, rendezvous, input_size, output_size, capacity):
     )
     print(f"rank {rank}: state compiled", flush=True)
     torch.manual_seed(42 + rank)
-    weight = torch.randint(-3, 4, (output_size // 4, input_size), device=device).to(
-        torch.bfloat16
+    weight_shape = (
+        (output_size, input_size // 4)
+        if row_parallel
+        else (output_size // 4, input_size)
+    )
+    weight = (
+        torch.randint(-3, 4, weight_shape, device=device).to(torch.bfloat16).div_(8)
     )
     parts = [torch.empty_like(weight) for _ in range(4)]
     dist.all_gather(parts, weight)
-    full_weight = torch.cat(parts).float()
+    full_weight = torch.cat(parts).float() if not row_parallel else None
     # Exactly represented FP32 sums isolate transport, padding and synchronization.
-    source = torch.randint(-3, 4, (capacity, input_size), device=device).to(
-        torch.bfloat16
+    source = (
+        torch.randint(-3, 4, (capacity, input_size), device=device)
+        .to(torch.bfloat16)
+        .div_(8)
     )
     patterns = [
         (32,) * 4,
@@ -83,13 +102,20 @@ def _worker(rank, rendezvous, input_size, output_size, capacity):
     ]
     for counts in patterns:
         x = source[: counts[rank]]
-        expected = (source[: counts[rank]].float() @ full_weight.T).to(torch.bfloat16)
+        out = source.new_empty((counts[rank], output_size)) if row_parallel else None
+        if row_parallel:
+            expected = torch.zeros((counts[rank], output_size), device=device)
+            for peer in range(4):
+                shard = x[:, peer * (input_size // 4) : (peer + 1) * (input_size // 4)]
+                partial = (shard.float() @ parts[peer].float().T).to(torch.bfloat16)
+                expected.add_(partial.float())
+            expected = expected.to(torch.bfloat16)
+        else:
+            expected = (x.float() @ full_weight.T).to(torch.bfloat16)
 
         def forward():
             with helper.assert_no_cute_compile():
-                return cute_dsl_fused_bf16_dp_column_linear(
-                    state, x, weight, None, counts, None
-                )
+                return project(state, x, weight, None, counts, out)
 
         for _ in range(2):
             result = forward()
@@ -106,18 +132,45 @@ def _worker(rank, rendezvous, input_size, output_size, capacity):
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
         del graph, result, x
         print(f"rank {rank}: rows {counts} exact", flush=True)
+    if row_parallel:
+        # Cancellation distinguishes the public rank-ordered FP32 reduction.
+        x = source.new_zeros((32, input_size))
+        x[:, :: input_size // 4] = x.new_tensor((2**26, 1, -(2**26), 1))
+        w = torch.zeros_like(weight)
+        w[:, 0] = 1
+        out = source.new_empty((32, output_size))
+        project(state, x, w, None, (32,) * 4, out)
+        torch.testing.assert_close(out, torch.ones_like(out), rtol=0, atol=0)
     state.close()
     dist.destroy_process_group()
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="requires four NVLink GPUs")
-@pytest.mark.parametrize(
-    "input_size,output_size,capacity",
-    [(256, 1024, 64), (7168, 14592, 128), (7168, 49664, 128)],
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 4
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="requires four NVLink SM100/SM103 GPUs",
 )
-def test_changing_rows_and_graphs(tmp_path, input_size, output_size, capacity):
+@pytest.mark.parametrize(
+    "input_size,output_size,capacity,row_parallel",
+    [
+        (256, 1024, 64, False),
+        (7168, 14592, 128, False),
+        (7168, 49664, 128, False),
+        (768, 528, 64, True),
+        (12288, 7168, 192, True),
+    ],
+)
+def test_changing_rows_and_graphs(
+    tmp_path, input_size, output_size, capacity, row_parallel
+):
     mp.spawn(
         _worker,
-        args=(f"file://{tmp_path}/rendezvous", input_size, output_size, capacity),
+        args=(
+            f"file://{tmp_path}/rendezvous",
+            input_size,
+            output_size,
+            capacity,
+            row_parallel,
+        ),
         nprocs=4,
     )
