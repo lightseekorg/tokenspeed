@@ -28,19 +28,12 @@
 
 """Input publication, receive reuse and in-band reduction for TP projections."""
 
-import math
 from typing import Union
 
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as utils
 from cutlass._mlir.dialects import llvm
-from cutlass.cute.nvgpu import cpasync
 from cutlass.cutlass_dsl import dsl_user_op
-from tokenspeed_kernel.thirdparty.cute_dsl.mega_moe.ptx_helpers import (
-    cp_async_bulk_s2g,
-    tma_load_1d,
-)
 
 _RECEIVE_CLEAR_ROWS = 256
 
@@ -202,473 +195,6 @@ def _row_bucket(rows: int, row_parallel: bool, world_size: int) -> int:
 
 
 class TPProjectionCommunication:
-    @cute.jit
-    def copy_column_prefix_packets(
-        self,
-        atom,
-        tensor,
-        peers,
-        rank,
-        block,
-        warp,
-        lane,
-        scratch,
-        barriers,
-    ):
-        # Each packet is 32 consecutive rows in one K256 receive slab.
-        # The local-input CTAs can proceed directly to GEMM.
-        workers = self.num_ctas // 8 * 4
-        worker = block // 8 * 4 + block % 4
-        # Only two warps use the prefix scratch slots.
-        for step in cutlass.range_constexpr(cute.ceil_div(112, 2 * workers)):
-            job = (warp + 2 * step) * workers + worker
-            if block % 8 >= 4 and warp < 2 and job < 112:
-                slab = job // 8
-                row_tile = job % 8
-                source = cute.local_tile(tensor, (32, 256), (row_tile, slab, 0))
-                slot = scratch + warp * (32 * 256)
-                shared = cute.make_tensor(
-                    slot, cute.make_layout((32, 256), stride=(256, 1))
-                )
-                local, remote = cpasync.tma_partition(
-                    atom,
-                    0,
-                    cute.make_layout(1),
-                    cute.group_modes(shared, 0, 2),
-                    cute.group_modes(source, 0, 2),
-                )
-                barrier = barriers + warp
-                if lane == 0:
-                    cute.arch.mbarrier_init(barrier, 1)
-                    cute.arch.mbarrier_init_fence()
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    cute.arch.mbarrier_arrive_and_expect_tx(barrier, 32 * 256 * 2)
-                cute.arch.sync_warp()
-                cute.copy(atom, remote, local, tma_bar_ptr=barrier)
-                if lane == 0:
-                    cute.arch.mbarrier_wait(barrier, 0)
-                    offset = (
-                        cutlass.Int64(slab) * (2048 * 256)
-                        + (cutlass.Int64(rank) * 512 + row_tile * 32) * 256
-                    )
-                    for peer in cutlass.range_constexpr(1, len(peers)):
-                        cp_async_bulk_s2g(
-                            peers[peer].iterator + offset,
-                            slot,
-                            cutlass.Int32(32 * 256 * 2),
-                        )
-                    cute.arch.cp_async_bulk_commit_group()
-                    cute.arch.cp_async_bulk_wait_group(0, read=False)
-                    cute.arch.fence_proxy("async.global")
-
-    @cute.jit
-    def copy_column_tail_packets(
-        self,
-        atom,
-        tensor,
-        peers,
-        rank,
-        block,
-        lane,
-        scratch,
-        barrier,
-        first_slab: cutlass.Constexpr,
-        slab_count: cutlass.Constexpr,
-    ):
-        for step in cutlass.range_constexpr(
-            cute.ceil_div(slab_count * 16, self.num_ctas)
-        ):
-            packet = block + step * self.num_ctas
-            if packet < slab_count * 16:
-                slab = first_slab + packet // 16
-                row_tile = 16 + packet % 16
-                source = cute.local_tile(tensor, (16, 256), (row_tile, slab, 0))
-                shared = cute.make_tensor(
-                    scratch, cute.make_layout((16, 256), stride=(256, 1))
-                )
-                local, remote = cpasync.tma_partition(
-                    atom,
-                    0,
-                    cute.make_layout(1),
-                    cute.group_modes(shared, 0, 2),
-                    cute.group_modes(source, 0, 2),
-                )
-                if lane == 0:
-                    cute.arch.mbarrier_init(barrier, 1)
-                    cute.arch.mbarrier_init_fence()
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    cute.arch.mbarrier_arrive_and_expect_tx(barrier, 16 * 256 * 2)
-                cute.arch.sync_warp()
-                cute.copy(atom, remote, local, tma_bar_ptr=barrier)
-                if lane == 0:
-                    cute.arch.mbarrier_wait(barrier, 0)
-                    offset = (
-                        cutlass.Int64(slab) * (2048 * 256)
-                        + (cutlass.Int64(rank) * 512 + row_tile * 16) * 256
-                    )
-                    for peer in cutlass.range_constexpr(1, len(peers)):
-                        cp_async_bulk_s2g(
-                            peers[peer].iterator + offset,
-                            scratch,
-                            cutlass.Int32(16 * 256 * 2),
-                        )
-                    cute.arch.cp_async_bulk_commit_group()
-                    cute.arch.cp_async_bulk_wait_group(0, read=False)
-                    cute.arch.fence_proxy("async.global")
-
-    @cute.jit
-    def copy_column_panel(
-        self,
-        source,
-        input_peers,
-        rank,
-        block,
-        segment: cutlass.Constexpr,
-        group_threads: cutlass.Constexpr,
-        group_thread,
-    ):
-        width = source.shape[1]
-        # The initial all-CTA copy sends both first-band prefix panels.
-        panel_width = (3584, 0, 1472, 2112, 2304, 1280, 1792, 1792)[segment]
-        panel_offset = (0, 2304, 3584, 5056, 0, 2304, 3584, 5376)[segment]
-        panel_vectors = panel_width // 8
-        layout = cute.make_layout(8)
-        read = cute.make_copy_atom(
-            cute.nvgpu.CopyG2ROp(), self.a_dtype, num_bits_per_copy=128
-        )
-        store = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(), self.a_dtype, num_bits_per_copy=128
-        )
-        fragment = cute.make_rmem_tensor((8,), self.a_dtype)
-        for vector in cutlass.range(
-            block * group_threads + group_thread,
-            256 * panel_vectors,
-            self.num_ctas * group_threads,
-        ):
-            row = (segment // 4) * 256 + vector // panel_vectors
-            column = panel_offset + vector % panel_vectors * 8
-            offset = cute.assume(cutlass.Int64(row) * width + column, divby=8)
-            fragment.fill(0)
-            if row < source.shape[0]:
-                src = cute.make_tensor(source.iterator + offset, layout)
-                cute.copy(read, src, fragment)
-            target_offset = cute.assume(
-                cutlass.Int64(column // 256) * (2048 * 256)
-                + (cutlass.Int64(rank) * 512 + row) * 256
-                + column % 256,
-                divby=8,
-            )
-            for peer in cutlass.range_constexpr(len(input_peers)):
-                if peer != 0 or source.shape[0] != 512:
-                    dst = cute.make_tensor(
-                        input_peers[peer].iterator + target_offset, layout
-                    )
-                    cute.copy(store, fragment, dst)
-
-    @cute.jit
-    def finish_column_input(
-        self,
-        source,
-        input_peers,
-        flags,
-        notify_address,
-        rank,
-        block,
-        worker_warp,
-        tail_atom,
-        tail_tensor,
-        tail_scratch,
-        tail_barrier,
-    ):
-        epoch = cute.arch.load(
-            flags.iterator + 16 + block, cutlass.Int64, sem="acquire", scope="gpu"
-        )
-        lane = cute.arch.lane_idx()
-        if lane == 0:
-            init_epoch = cute.arch.load(
-                flags.iterator, cutlass.Int64, sem="acquire", scope="gpu"
-            )
-            while init_epoch < epoch:
-                init_epoch = cute.arch.load(
-                    flags.iterator, cutlass.Int64, sem="acquire", scope="gpu"
-                )
-        cute.arch.sync_warp()
-        for segment in cutlass.range_constexpr(2, 8):
-            use_tma = cutlass.Boolean(False)
-            if cutlass.const_expr(segment >= 4):
-                use_tma = source.shape[0] == 512
-            if use_tma:
-                # The epilogue can retire the first band while the scale
-                # warp sends the second band through its own shared slot.
-                if worker_warp == 4:
-                    self.copy_column_tail_packets(
-                        tail_atom,
-                        tail_tensor,
-                        input_peers,
-                        rank,
-                        block,
-                        lane,
-                        tail_scratch,
-                        tail_barrier + (segment - 4),
-                        (0, 0, 0, 0, 0, 9, 14, 21)[segment],
-                        (0, 0, 0, 0, 9, 5, 7, 7)[segment],
-                    )
-            else:
-                self.copy_column_panel(
-                    source,
-                    input_peers,
-                    rank,
-                    block,
-                    segment,
-                    160,
-                    worker_warp * 32 + lane,
-                )
-                self.input_copy_join.arrive_and_wait()
-            if worker_warp == 4 and lane == 0:
-                # Each group of CTAs increments an eight-bit count. Pack the
-                # seven counts into one word, without carries between them.
-                shift = 8 * (segment - 1)
-                counters = cute.arch.atomic_add(
-                    flags.iterator + 1,
-                    cutlass.Int64(1 << shift),
-                    sem="acq_rel",
-                    scope="gpu",
-                )
-                if (counters >> shift) & 255 == self.num_ctas - 1:
-                    _publish_input_epoch(
-                        notify_address + cutlass.Int64((12 + rank) * 8),
-                        epoch * 8 + segment,
-                    )
-                    if cutlass.const_expr(segment == 7):
-                        _publish_input_epoch(
-                            notify_address + cutlass.Int64((4 + rank) * 8), epoch
-                        )
-
-    @cute.jit
-    def await_column_panel(self, tile_m, panel, flags):
-        if cute.arch.lane_idx() == 0:
-            epoch = cute.arch.load(
-                flags.iterator + 16 + self.cta_index(),
-                cutlass.Int64,
-                sem="acquire",
-                scope="gpu",
-            )
-            row = tile_m * self.cta_tile_shape_mnk[0]
-            owner = row // 512
-            row_band = row % 512 // 256
-            address = flags.iterator + 12 + owner
-            progress = epoch * 8 + row_band * 4 + panel
-            arrival = cute.arch.load(address, cutlass.Int64, sem="acquire", scope="sys")
-            while arrival < progress:
-                arrival = cute.arch.load(
-                    address, cutlass.Int64, sem="acquire", scope="sys"
-                )
-        cute.arch.sync_warp()
-        cute.arch.fence_proxy("async.global")
-
-    @cute.jit
-    def copy_row_input_bulk(
-        self,
-        source,
-        input_peers,
-        rank,
-        block,
-        rows: cutlass.Constexpr,
-        smem,
-        mbarrier,
-    ):
-        # One warp stages each peer's contiguous K shard. Rows are strided
-        # at the source and contiguous within each destination shard.
-        warp = cute.arch.warp_idx()
-        lane = cute.arch.lane_idx()
-        width = source.shape[1]
-        shard_width = width // len(input_peers)
-        base_rows = rows // self.num_ctas
-        remainder = rows % self.num_ctas
-        begin = block * base_rows + min(block, remainder)
-        count = base_rows + cutlass.Int32(block < remainder)
-        if warp < len(input_peers) and lane == 0:
-            shard = (rank + warp) % len(input_peers)
-            scratch = smem + warp * shard_width * (base_rows + 1)
-            barrier = mbarrier + warp
-            bytes_per_row = shard_width * 2
-            bytes_total = count * bytes_per_row
-            cute.arch.mbarrier_init(barrier, 1)
-            cute.arch.mbarrier_init_fence()
-            cute.arch.fence_proxy("async.shared", space="cta")
-            cute.arch.mbarrier_arrive_and_expect_tx(barrier, bytes_total)
-            for offset in cutlass.range(count):
-                tma_load_1d(
-                    scratch + offset * shard_width,
-                    source.iterator
-                    + cutlass.Int64(begin + offset) * width
-                    + shard * shard_width,
-                    barrier,
-                    cutlass.Int32(bytes_per_row),
-                )
-            cute.arch.mbarrier_wait(barrier, 0)
-            target = input_peers[0].iterator
-            for peer in cutlass.range_constexpr(1, len(input_peers)):
-                if warp == peer:
-                    target = input_peers[peer].iterator
-            cp_async_bulk_s2g(
-                target + (cutlass.Int64(rank) * rows + begin) * shard_width,
-                scratch,
-                bytes_total,
-            )
-            cute.arch.cp_async_bulk_commit_group()
-            cute.arch.cp_async_bulk_wait_group(0, read=False)
-            cute.arch.fence_proxy("async.global")
-
-    @cute.jit
-    def copy_row_band(
-        self,
-        source,
-        input_peers,
-        rank,
-        block,
-        worker,
-        band: cutlass.Constexpr,
-        scratch_base,
-        barriers,
-    ):
-        if worker < 4:
-            lane = cute.arch.lane_idx()
-            begin = band * 256 + block + min(block, 104)
-            count = 1 + cutlass.Int32(block < 104)
-            width = source.shape[1]
-            shard_width = width // 4
-            shard = (rank + worker) % 4
-            target = input_peers[0].iterator
-            for peer in cutlass.range_constexpr(1, 4):
-                if worker == peer:
-                    target = input_peers[peer].iterator
-            source_offset = cutlass.Int64(begin) * width + shard * shard_width
-            destination = target + cute.assume(
-                (cutlass.Int64(rank) * 512 + begin) * shard_width, divby=8
-            )
-            if begin + count <= source.shape[0]:
-                if lane == 0:
-                    scratch_rows = 1 if band == 1 else 2
-                    scratch = scratch_base + worker * scratch_rows * shard_width
-                    barrier = barriers + worker
-                    row_bytes = shard_width * 2
-                    cute.arch.mbarrier_init(barrier, 1)
-                    cute.arch.mbarrier_init_fence()
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    if cutlass.const_expr(band == 1):
-                        # Four one-row slots fit in the two epilogue stages.
-                        for offset in cutlass.range(count):
-                            cute.arch.mbarrier_arrive_and_expect_tx(barrier, row_bytes)
-                            tma_load_1d(
-                                scratch,
-                                source.iterator + source_offset + offset * width,
-                                barrier,
-                                cutlass.Int32(row_bytes),
-                            )
-                            cute.arch.mbarrier_wait(barrier, offset % 2)
-                            cp_async_bulk_s2g(
-                                destination + offset * shard_width,
-                                scratch,
-                                cutlass.Int32(row_bytes),
-                            )
-                            cute.arch.cp_async_bulk_commit_group()
-                            cute.arch.cp_async_bulk_wait_group(0, read=True)
-                    else:
-                        transfer_bytes = count * row_bytes
-                        cute.arch.mbarrier_arrive_and_expect_tx(barrier, transfer_bytes)
-                        for offset in cutlass.range(count):
-                            tma_load_1d(
-                                scratch + offset * shard_width,
-                                source.iterator + source_offset + offset * width,
-                                barrier,
-                                cutlass.Int32(row_bytes),
-                            )
-                        cute.arch.mbarrier_wait(barrier, 0)
-                        cp_async_bulk_s2g(destination, scratch, transfer_bytes)
-                        cute.arch.cp_async_bulk_commit_group()
-                    cute.arch.cp_async_bulk_wait_group(0, read=False)
-                    cute.arch.fence_proxy("async.global")
-            else:
-                read = cute.make_copy_atom(
-                    cute.nvgpu.CopyG2ROp(), self.a_dtype, num_bits_per_copy=128
-                )
-                store = cute.make_copy_atom(
-                    cute.nvgpu.CopyUniversalOp(), self.a_dtype, num_bits_per_copy=128
-                )
-                fragment = cute.make_rmem_tensor((8,), self.a_dtype)
-                layout = cute.make_layout(8)
-                for vector in cutlass.range(lane, count * (shard_width // 8), 32):
-                    row = vector // (shard_width // 8)
-                    column = vector % (shard_width // 8) * 8
-                    fragment.fill(0)
-                    if begin + row < source.shape[0]:
-                        offset = cute.assume(
-                            source_offset + row * width + column, divby=8
-                        )
-                        cute.copy(
-                            read,
-                            cute.make_tensor(source.iterator + offset, layout),
-                            fragment,
-                        )
-                    out_offset = cute.assume(vector * 8, divby=8)
-                    cute.copy(
-                        store,
-                        fragment,
-                        cute.make_tensor(destination + out_offset, layout),
-                    )
-
-    @cute.jit
-    def finish_row_band(
-        self, source, input_peers, flags, notice, rank, block, worker, smem, barriers
-    ):
-        epoch = cute.arch.load(
-            flags.iterator + 16 + block, cutlass.Int64, sem="acquire", scope="gpu"
-        )
-        lane = cute.arch.lane_idx()
-        if lane == 0:
-            started = cute.arch.load(
-                flags.iterator, cutlass.Int64, sem="acquire", scope="gpu"
-            )
-            while started < epoch:
-                started = cute.arch.load(
-                    flags.iterator, cutlass.Int64, sem="acquire", scope="gpu"
-                )
-        cute.arch.sync_warp()
-        self.copy_row_band(source, input_peers, rank, block, worker, 1, smem, barriers)
-        self.row_band_join.arrive_and_wait()
-        if worker == 0 and lane == 0:
-            arrivals = cute.arch.atomic_add(
-                flags.iterator + 3, cutlass.Int64(1), sem="acq_rel", scope="gpu"
-            )
-            if arrivals == self.num_ctas - 1:
-                _publish_input_epoch(
-                    notice + cutlass.Int64((self.epoch_bank_offset + rank * 16) * 8),
-                    epoch,
-                )
-            cute.arch.mbarrier_arrive(barriers + 4)
-
-    @cute.jit
-    def await_row_band(self, tile_m, flags):
-        if cute.arch.lane_idx() == 0:
-            epoch = cute.arch.load(
-                flags.iterator + 16 + self.cta_index(),
-                cutlass.Int64,
-                sem="acquire",
-                scope="gpu",
-            )
-            band = tile_m // 2
-            slot = self.epoch_bank_offset + band // 2 * 16
-            if band % 2 == 0:
-                slot += 2
-            address = flags.iterator + slot
-            arrived = cute.arch.load(address, cutlass.Int64, sem="acquire", scope="sys")
-            while arrived < epoch:
-                arrived = cute.arch.load(
-                    address, cutlass.Int64, sem="acquire", scope="sys"
-                )
-        cute.arch.sync_warp()
-        cute.arch.fence_proxy("async.global")
 
     @cute.jit
     def stage_input(
@@ -685,10 +211,6 @@ class TPProjectionCommunication:
         peer_ack: tuple,
         notify_address: cutlass.Int64,
         receive: cute.Tensor,
-        input_smem: cute.Pointer,
-        input_mbarrier: cute.Pointer,
-        prefix_atom: Union[cute.CopyAtom, None],
-        prefix_tensor: Union[cute.Tensor, None],
     ):
         # Quantize BF16 once, or forward the supplied FP8 values and scales.
         # Both formats use the same publication and workspace-reuse protocol.
@@ -739,76 +261,16 @@ class TPProjectionCommunication:
                             address, cutlass.Int64, sem="acquire", scope="sys"
                         )
                 cute.arch.barrier()
-        if cutlass.const_expr(self.column_tiled_input):
-            if source.shape[0] == 512:
-                self.copy_column_prefix_packets(
-                    prefix_atom,
-                    prefix_tensor,
-                    input_peers,
-                    rank,
-                    block,
-                    warp,
-                    lane,
-                    input_smem,
-                    input_mbarrier,
-                )
-            else:
-                self.copy_column_panel(
-                    source,
-                    input_peers,
-                    rank,
-                    block,
-                    0,
-                    self.threads_per_cta,
-                    tid,
-                )
-        elif cutlass.const_expr(self.row_pipelined_input):
-            self.copy_row_band(
-                source,
-                input_peers,
-                rank,
-                block,
-                warp,
-                0,
-                input_smem,
-                input_mbarrier,
-            )
-        elif cutlass.const_expr(
-            not self.quantized
-            and self.row_parallel
-            and rows == 512
-            and width == 12288
-            and self.mma_tiler[:2] == (256, 128)
-            and self.cluster_shape_mn == (2, 1)
-            and len(input_peers) == 4
-            and self.num_ctas == 152
-        ):
-            if valid_rows == rows:
-                self.copy_row_input_bulk(
-                    source, input_peers, rank, block, rows, input_smem, input_mbarrier
-                )
-            else:
-                self.copy_input_payload(
-                    source,
-                    weight,
-                    source_scales,
-                    rows,
-                    input_peers,
-                    scale_peers,
-                    rank,
-                    receive,
-                )
-        else:
-            self.copy_input_payload(
-                source,
-                weight,
-                source_scales,
-                rows,
-                input_peers,
-                scale_peers,
-                rank,
-                receive,
-            )
+        self.copy_input_payload(
+            source,
+            weight,
+            source_scales,
+            rows,
+            input_peers,
+            scale_peers,
+            rank,
+            receive,
+        )
         # The CTA barrier orders every writer before its leader's release.
         # CTA zero joins these device-local arrivals, then publishes one
         # system-release epoch for remote input consumers.
@@ -820,7 +282,7 @@ class TPProjectionCommunication:
                 sem="release",
                 scope="gpu",
             )
-        publisher = 4 if self.column_tiled_input else 0
+        publisher = 0
         if block == publisher:
             if cutlass.const_expr(blocks < self.num_cta_flags):
                 # Keep inactive CTA epochs current when prepared buckets use
@@ -833,9 +295,6 @@ class TPProjectionCommunication:
                         scope="gpu",
                     )
             required = tid < blocks
-            if cutlass.const_expr(self.column_tiled_input):
-                if source.shape[0] == 512:
-                    required = tid < blocks and tid % 8 >= 4
             if required:
                 arrival = cute.arch.load(
                     flags.iterator + 16 + tid,
@@ -865,37 +324,8 @@ class TPProjectionCommunication:
                         sem="relaxed",
                         scope="gpu",
                     )
-                if cutlass.const_expr(self.column_tiled_input):
-                    cute.arch.store(
-                        flags.iterator + 1, cutlass.Int64(0), sem="relaxed", scope="gpu"
-                    )
-                    _publish_input_epoch(
-                        notify_address + cutlass.Int64((12 + rank) * 8), epoch * 8
-                    )
-                    cute.arch.store(flags.iterator, epoch, sem="release", scope="gpu")
-                elif cutlass.const_expr(self.row_pipelined_input):
-                    cute.arch.store(
-                        flags.iterator + 3, cutlass.Int64(0), sem="relaxed", scope="gpu"
-                    )
-                    _publish_input_epoch(
-                        notify_address
-                        + cutlass.Int64((self.epoch_bank_offset + rank * 16 + 2) * 8),
-                        epoch,
-                    )
-                    cute.arch.store(flags.iterator, epoch, sem="release", scope="gpu")
-                elif cutlass.const_expr(
-                    self.native_input_multicast and not self.row_parallel
-                ):
-                    # Column buckets use four spare header words; CTA counters
-                    # start at 16, and row buckets keep their separate banks.
-                    cute.arch.store(flags.iterator, epoch, sem="relaxed", scope="gpu")
-                    _publish_input_epoch(
-                        notify_address + cutlass.Int64((4 + rank) * 8), epoch
-                    )
-                elif cutlass.const_expr(
-                    self.row_parallel
-                    and self.use_input_multicast
-                    and (rows >= 160 or self.native_input_multicast)
+                if cutlass.const_expr(
+                    self.row_parallel and self.use_input_multicast and (rows >= 160)
                 ):
                     cute.arch.store(flags.iterator, epoch, sem="relaxed", scope="gpu")
                     if cutlass.const_expr(len(input_peers) == 2):
@@ -1133,9 +563,7 @@ class TPProjectionCommunication:
                         scale_peers[peer][
                             rank * rows + scale_row, group % peer_groups, 0
                         ] = scale
-        if cutlass.const_expr(
-            self.prefetch_weights and not (self.use_2cta_instrs and self.row_parallel)
-        ):
+        if cutlass.const_expr(self.prefetch_weights):
             if warp == self.scale_warp_id:
                 # Each lane requests a separate128-byte weight cache line.
                 for line in cutlass.range(
@@ -1240,15 +668,10 @@ class TPProjectionCommunication:
             # below orders every TMA/scale producer after all required owners.
             lane = cute.arch.lane_idx()
             owner = (rank + lane) % len(peer_flags)
-            if cutlass.const_expr(self.native_input_multicast):
-                # The state already reserves one local multicast cache line
-                # per owner. Keep SYS acquire for the cross-GPU publisher.
-                address = flags.iterator + self.epoch_bank_offset + owner * 16
-            else:
-                address = peer_flags[0].iterator
-                for peer in cutlass.range_constexpr(len(peer_flags)):
-                    if lane == peer:
-                        address = peer_flags[peer].iterator
+            address = peer_flags[0].iterator
+            for peer in cutlass.range_constexpr(len(peer_flags)):
+                if lane == peer:
+                    address = peer_flags[peer].iterator
             if (
                 lane < len(peer_flags)
                 and owner >= first_owner
@@ -1267,8 +690,6 @@ class TPProjectionCommunication:
                     owner = (rank + peer) % len(peer_flags)
                     if owner >= first_owner and owner < first_owner + owners_per_tile:
                         column_input_address = peer_flags[peer].iterator
-                        if cutlass.const_expr(self.native_input_multicast):
-                            column_input_address = flags.iterator + 4 + owner
                         arrival = cute.arch.load(
                             column_input_address,
                             cutlass.Int64,
@@ -1307,24 +728,15 @@ class TPProjectionCommunication:
         width = output.shape[1]
         rows = peers[1].shape[0]
         valid_rows = output.shape[0]
-        native_row_ack = self.row_parallel and self.native_input_multicast
-        kernel_end_join = self.native_output_multicast or native_row_ack
-        if cutlass.const_expr(self.native_output_multicast):
-            # Input publication already advanced this stable CTA epoch.
-            epoch = cute.arch.load(
-                local_input_flags.iterator + 16 + block,
-                cutlass.Int64,
-                sem="acquire",
-                scope="gpu",
-            )
-        else:
-            epoch = cute.arch.load(
-                ready.iterator + 16 + block,
-                cutlass.Int64,
-                sem="acquire",
-                scope=self.ready_flag_scope,
-            ) + cutlass.Int64(1)
-            cute.arch.barrier()
+        native_row_ack = self.row_parallel and False
+        kernel_end_join = native_row_ack
+        epoch = cute.arch.load(
+            ready.iterator + 16 + block,
+            cutlass.Int64,
+            sem="acquire",
+            scope=self.ready_flag_scope,
+        ) + cutlass.Int64(1)
+        cute.arch.barrier()
         if tid == 0:
             cute.arch.store(
                 ready.iterator + 16 + block,
@@ -1332,32 +744,7 @@ class TPProjectionCommunication:
                 sem="release" if not self.row_parallel or native_row_ack else "relaxed",
                 scope=self.ready_flag_scope,
             )
-        if cutlass.const_expr(self.native_output_multicast):
-            if block == 0:
-                # Only active CTAs publish before this point. The final ack
-                # advances inactive flag slots when prepared grids differ.
-                if tid < blocks:
-                    output_ready_arrival = cute.arch.load(
-                        ready.iterator + 16 + tid,
-                        cutlass.Int64,
-                        sem="acquire",
-                        scope="gpu",
-                    )
-                    while output_ready_arrival < epoch:
-                        output_ready_arrival = cute.arch.load(
-                            ready.iterator + 16 + tid,
-                            cutlass.Int64,
-                            sem="acquire",
-                            scope="gpu",
-                        )
-                cute.arch.barrier()
-                if tid == 0:
-                    _publish_input_epoch(
-                        notify_address + cutlass.Int64((8 + rank) * 8), epoch
-                    )
-                # The flat-copy acquire below also joins this publication
-                # and retires every producer's input reads for empty owners.
-        elif cutlass.const_expr(native_row_ack):
+        if cutlass.const_expr(native_row_ack):
             if block == 0:
                 # A stride change needs all old GEMMs retired. Receive reuse
                 # additionally waits for the destination owner's next input.
@@ -1391,22 +778,6 @@ class TPProjectionCommunication:
         copy_out = cute.make_copy_atom(
             cute.nvgpu.CopyUniversalOp(), self.c_dtype, num_bits_per_copy=128
         )
-        if cutlass.const_expr(self.row_pipelined_input):
-            if input_output_overlap:
-                # An overlapping output can cover input rows another CTA is
-                # still staging. Acquire this owner's final input publication.
-                if tid == 0:
-                    address = (
-                        local_input_flags.iterator + self.epoch_bank_offset + rank * 16
-                    )
-                    arrival = cute.arch.load(
-                        address, cutlass.Int64, sem="acquire", scope="sys"
-                    )
-                    while arrival < epoch:
-                        arrival = cute.arch.load(
-                            address, cutlass.Int64, sem="acquire", scope="sys"
-                        )
-                cute.arch.barrier()
         if cutlass.const_expr(self.row_parallel):
             if cutlass.const_expr(not self.concurrent_reduction):
                 if cutlass.const_expr(self.gemm_ctas == self.num_ctas):
@@ -1431,59 +802,6 @@ class TPProjectionCommunication:
                         live_rows,
                         False,
                     )
-        elif cutlass.const_expr(self.native_output_multicast):
-            # Native producer notices cover their complete output. Join them
-            # once, then copy the contiguous owner buffer without column tiles.
-            copy_output = cutlass.Boolean(True)
-            if cutlass.const_expr(self.column_tiled_input):
-                copy_output = output.iterator.toint() != peers[1].iterator.toint()
-            # A borrowed output is read only after kernel completion. CTA zero
-            # can wait for all producers while the other CTAs retire.
-            if (copy_output or block == 0) and tid < len(peer_ready):
-                native_copy_arrival = cute.arch.load(
-                    local_input_flags.iterator + 8 + tid,
-                    cutlass.Int64,
-                    sem="acquire",
-                    scope="sys",
-                )
-                while native_copy_arrival < epoch:
-                    native_copy_arrival = cute.arch.load(
-                        local_input_flags.iterator + 8 + tid,
-                        cutlass.Int64,
-                        sem="acquire",
-                        scope="sys",
-                    )
-            if copy_output:
-                cute.arch.barrier()
-                fragments = tuple(
-                    cute.make_rmem_tensor((8,), self.c_dtype) for _ in range(4)
-                )
-                copy_vector_count = cutlass.Int64(valid_rows) * (width // 8)
-                copy_stripes = cute.ceil_div(
-                    rows * (width // 8), blocks * self.threads_per_cta * 4
-                )
-                for stripe in cutlass.range_constexpr(copy_stripes):
-                    base = (
-                        cutlass.Int64(block) * self.threads_per_cta
-                        + tid
-                        + stripe * blocks * self.threads_per_cta * 4
-                    )
-                    for item in cutlass.range_constexpr(4):
-                        vector = base + item * blocks * self.threads_per_cta
-                        if vector < copy_vector_count:
-                            source = cute.make_tensor(
-                                peers[1].iterator + cute.assume(vector * 8, divby=8),
-                                cute.make_layout((8,), stride=(1,)),
-                            )
-                            cute.copy(copy_in, source, fragments[item])
-                    for item in cutlass.range_constexpr(4):
-                        vector = base + item * blocks * self.threads_per_cta
-                        if vector < copy_vector_count:
-                            target = cute.make_tensor(
-                                output.iterator + cute.assume(vector * 8, divby=8),
-                                cute.make_layout((8,), stride=(1,)),
-                            )
-                            cute.copy(copy_out, fragments[item], target)
         else:
             values = cute.make_rmem_tensor((8,), self.c_dtype)
             # M is the contiguous scheduler coordinate. Each copy CTA handles a
@@ -1496,12 +814,8 @@ class TPProjectionCommunication:
             world = len(peer_ready)
             shard_width = width // world
             # The prepared buffer bounds valid rows even for a ragged owner.
-            wide_offsets = self.mma_tiler[1] == 96 or rows * width > (1 << 31)
-            copy_columns = 96 if self.mma_tiler[1] == 96 else 128
-            if cutlass.const_expr(self.native_output_multicast):
-                # Rank readiness covers every producer tile; use whole copy
-                # tiles even when the final GEMM tile is only partly stored.
-                copy_columns = math.gcd(copy_columns, shard_width)
+            wide_offsets = rows * width > 1 << 31
+            copy_columns = 128
             copy_vectors = copy_columns // 8
             n_tiles = shard_width // copy_columns
             producer_groups = blocks // world
@@ -1542,14 +856,6 @@ class TPProjectionCommunication:
                                             + 16
                                             + producer_block
                                         )
-                                        if cutlass.const_expr(
-                                            self.native_output_multicast
-                                        ):
-                                            column_ready_address = (
-                                                local_input_flags.iterator
-                                                + 8
-                                                + producer
-                                            )
                                         count = cute.arch.load(
                                             column_ready_address,
                                             cutlass.Int64,
@@ -1604,9 +910,7 @@ class TPProjectionCommunication:
                                 cute.make_layout((8,), stride=(1,)),
                             )
                             cute.copy(copy_out, fragments[item], target)
-        # Native column copies and native row reductions join at kernel end.
-        # Their local counters are diagnostics after that boundary. Row reuse
-        # permission was already published after the complete GEMM join.
+        # Rows join at kernel end; columns retire their local copy here.
         if cutlass.const_expr(not kernel_end_join):
             cute.arch.barrier()
         if tid == 0:
@@ -1650,9 +954,7 @@ class TPProjectionCommunication:
             if tid == 0:
                 # Native paths join these diagnostic updates at kernel end;
                 # other paths have already joined local consumption above.
-                if cutlass.const_expr(
-                    self.row_parallel or self.native_output_multicast
-                ):
+                if cutlass.const_expr(self.row_parallel):
                     # These counters are diagnostic on the native MC path.
                     cute.arch.store(
                         ready.iterator,
@@ -1732,7 +1034,7 @@ class TPProjectionCommunication:
                     destination = next_destination
                 offset = (
                     (cutlass.Int64(local_row) if wide_offsets else local_row) * width
-                    + tile_n * self.mma_tiler[1]
+                    + tile_n * 128
                     + subtile * self.epi_tile[1]
                 )
                 target = cute.make_tensor(
@@ -1756,7 +1058,7 @@ class TPProjectionCommunication:
             row_base = tile_m * self.mma_tiler[0] % rows
             offset = (
                 (cutlass.Int64(row_base) if wide_offsets else row_base) * width
-                + tile_n * self.mma_tiler[1]
+                + tile_n * 128
                 + subtile * self.epi_tile[1]
             )
             target = cute.make_tensor(
@@ -1829,78 +1131,28 @@ class TPProjectionCommunication:
         reduction_group_m = self.cache_group_m * (
             self.mma_tiler[0] // reduction_rows if self.concurrent_reduction else 1
         )
-        if cutlass.const_expr(self.row_pipelined_input):
-            reduction_group_m = 2
         row_tiles = cute.ceil_div(rows, reduction_rows)
-        overlapped_wide_reduction = (
-            packed_reduce
-            and self.row_pipelined_input
-            and self.mma_tiler[1] == 256
-            and self.static_native_reduction
-        )
         fragment = cute.make_rmem_tensor((8,), self.c_dtype)
         accum = cute.make_rmem_tensor((8,), cutlass.Float32)
-        if cutlass.const_expr(overlapped_wide_reduction):
-            assert row_tiles * column_tiles == 448 and self.num_ctas == 152
-            block = self.cta_index()
-            if cutlass.const_expr(warp_reduction):
-                tile = block
-                tile_limit = block + 1
-                tile_stride = cutlass.Int32(1)
-            else:
-                tile = self.num_ctas + block
-                tile_stride = cutlass.Int32(self.num_ctas)
-                tile_limit = cutlass.Int32(row_tiles * column_tiles)
-                if block == 0:
-                    tile = tile_limit
-                elif 144 <= block < 146:
-                    # CTA zero publishes completion. The two shortest
-                    # reducers each take one of its two remaining jobs.
-                    tile_limit += 2
-        elif cutlass.const_expr(self.static_native_reduction and not warp_reduction):
-            # CTAs with one fewer GEMM tile can start reducing earlier.
-            gemm_tiles = cute.ceil_div(
-                world * rows, self.cta_tile_shape_mnk[0]
-            ) * cute.ceil_div(width, self.cta_tile_shape_mnk[1])
-            extra_ctas = gemm_tiles % self.num_ctas
-            tile_limit = cutlass.Int32(row_tiles * column_tiles)
-            tile_stride = cutlass.Int32(self.num_ctas)
-            tile = self.cta_index()
-            if cutlass.const_expr(extra_ctas > 0):
-                short_ctas = self.num_ctas - extra_ctas
-                early_tiles = (4 if packed_reduce else 2) * short_ctas
-                if tile >= extra_ctas:
-                    tile = tile - extra_ctas
-                    tile_stride = cutlass.Int32(short_ctas)
-                    tile_limit = cutlass.Int32(
-                        min(early_tiles, row_tiles * column_tiles)
-                    )
-                else:
-                    tile = early_tiles + tile
-                    tile_stride = cutlass.Int32(extra_ctas)
-        else:
-            if tid == 0:
+        if tid == 0:
+            queue_epoch = cute.arch.load(
+                ready.iterator + 2, cutlass.Int64, sem="acquire", scope="gpu"
+            )
+            while queue_epoch < epoch:
+                _queue_poll_backoff()
                 queue_epoch = cute.arch.load(
                     ready.iterator + 2, cutlass.Int64, sem="acquire", scope="gpu"
                 )
-                while queue_epoch < epoch:
-                    _queue_poll_backoff()
-                    queue_epoch = cute.arch.load(
-                        ready.iterator + 2, cutlass.Int64, sem="acquire", scope="gpu"
-                    )
-            self.reduction_barrier(warp_reduction)
-            if tid == 0:
-                queue_shared[0, 0] = cute.arch.atomic_add(
-                    ready.iterator + 1, cutlass.Int64(1), sem="relaxed", scope="gpu"
-                ).to(cutlass.Int32)
-            self.reduction_barrier(warp_reduction)
-            tile = queue_shared[0, 0]
-            tile_limit = cutlass.Int32(row_tiles * column_tiles)
+        self.reduction_barrier(warp_reduction)
+        if tid == 0:
+            queue_shared[0, 0] = cute.arch.atomic_add(
+                ready.iterator + 1, cutlass.Int64(1), sem="relaxed", scope="gpu"
+            ).to(cutlass.Int32)
+        self.reduction_barrier(warp_reduction)
+        tile = queue_shared[0, 0]
+        tile_limit = cutlass.Int32(row_tiles * column_tiles)
         while tile < tile_limit:
             job = tile
-            if cutlass.const_expr(overlapped_wide_reduction and not warp_reduction):
-                if tile >= 448:
-                    job = self.num_ctas + (tile - 448) * self.num_ctas
             row_tile = job % row_tiles
             column_tile = job // row_tiles
             if cutlass.const_expr(reduction_group_m > 0):
@@ -2088,16 +1340,10 @@ class TPProjectionCommunication:
                                     cute.make_layout((8,), stride=(1,)),
                                 )
                                 cute.copy(copy_out, fragment, target)
-            if cutlass.const_expr(
-                overlapped_wide_reduction
-                or (self.static_native_reduction and not warp_reduction)
-            ):
-                tile += tile_stride
-            else:
-                self.reduction_barrier(warp_reduction)
-                if tid == 0:
-                    queue_shared[0, 0] = cute.arch.atomic_add(
-                        ready.iterator + 1, cutlass.Int64(1), sem="relaxed", scope="gpu"
-                    ).to(cutlass.Int32)
-                self.reduction_barrier(warp_reduction)
-                tile = queue_shared[0, 0]
+            self.reduction_barrier(warp_reduction)
+            if tid == 0:
+                queue_shared[0, 0] = cute.arch.atomic_add(
+                    ready.iterator + 1, cutlass.Int64(1), sem="relaxed", scope="gpu"
+                ).to(cutlass.Int32)
+            self.reduction_barrier(warp_reduction)
+            tile = queue_shared[0, 0]

@@ -125,7 +125,6 @@ def create_fused_tp_column_projection_state(
         input_size,
         output_size,
         row_parallel=False,
-        quantized=weight_dtype == torch.float8_e4m3fn,
     )
 
 
@@ -172,7 +171,6 @@ def create_fused_tp_row_projection_state(
         input_size,
         output_size,
         row_parallel=True,
-        quantized=weight_dtype == torch.float8_e4m3fn,
     )
 
 
@@ -755,7 +753,7 @@ if current_platform().is_nvidia:
         priority=Priority.SPECIALIZED,
     )
     def cute_dsl_fused_bf16_dp_column_linear(
-        state: "FusedTPProjectionState | Bf16TPColumnProjectionState",
+        state: "Bf16TPColumnProjectionState",
         inputs: torch.Tensor,
         weight: torch.Tensor,
         weight_scales: None,
@@ -781,30 +779,24 @@ if current_platform().is_nvidia:
             out. Borrowed receive views remain valid until the next call on
             that state. Destroy graphs before closing state collectively.
         """
-        from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection import (
-            Bf16TPColumnProjectionState,
-        )
-
-        if isinstance(state, Bf16TPColumnProjectionState):
-            if weight_scales is not None:
-                raise ValueError(
-                    "BF16 column projection does not accept quantization scales"
-                )
-            if (
-                out.shape != (inputs.shape[0], state.output_size)
-                or out.dtype != torch.bfloat16
-                or out.device != state.device
-                or not out.is_contiguous()
-            ):
-                raise ValueError(
-                    "BF16 column projection out must be contiguous BF16 local rows "
-                    "with the full output width on the state device"
-                )
-            result = state.run(inputs, weight, owner_rows)
-            if out.data_ptr() != result.data_ptr():
-                out.copy_(result)
-            return out
-        return state.run(inputs, weight, weight_scales, owner_rows, out)
+        if weight_scales is not None:
+            raise ValueError(
+                "BF16 column projection does not accept quantization scales"
+            )
+        if (
+            out.shape != (inputs.shape[0], state.output_size)
+            or out.dtype != torch.bfloat16
+            or out.device != state.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                "BF16 column projection out must be contiguous BF16 local rows "
+                "with the full output width on the state device"
+            )
+        result = state.run(inputs, weight, owner_rows)
+        if out.data_ptr() != result.data_ptr():
+            out.copy_(result)
+        return out
 
     @register_kernel(
         "communication",
@@ -826,7 +818,7 @@ if current_platform().is_nvidia:
         priority=Priority.SPECIALIZED,
     )
     def cute_dsl_fused_bf16_dp_row_linear(
-        state: "FusedTPProjectionState | Bf16TPRowProjectionState",
+        state: "Bf16TPRowProjectionState",
         inputs: torch.Tensor,
         weight: torch.Tensor,
         weight_scales: None,

@@ -299,17 +299,10 @@ class Bf16TPRowCommunication(TPProjectionCommunication):
     ):
         self.row_parallel = True
         self.quantized = False
-        # Transport copy scheduling is independent of the GEMM's MMA cluster.
-        self.use_2cta_instrs = False
         self.mma_tiler = (128, 128, 1)
-        self.column_tiled_input = False
-        self.row_pipelined_input = False
-        self.native_input_multicast = False
-        self.native_output_multicast = False
         self.input_phase_clear = False
         self.transposed_input_scales = False
         self.concurrent_reduction = False
-        self.static_native_reduction = False
         self.cache_group_m = 0
         self.skip_padded_tiles = False
         self.split_accumulator = False
@@ -702,10 +695,6 @@ class Bf16TPProjectionKernel:
                 peer_ack,
                 notify,
                 peers[1],
-                None,
-                None,
-                None,
-                None,
             )
         else:
             rank = Int32(control[self.column_control.rank])

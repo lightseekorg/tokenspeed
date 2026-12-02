@@ -334,8 +334,7 @@ borrowed intermediates avoid the copy into an independently owned output.
 `bf16_tp_projection.py` owns BF16 column/row buffers and preparation;
 `bf16_tp_projection_kernel.py` contains their shared GEMM and fused launches.
 `tp_projection_communication.py` holds shared publication and reduction methods.
-The existing `fused_tp_projection.py` / `fused_tp_projection_kernel.py` pair
-continues to serve FP8 and retains the original BF16 implementation.
+The `fused_tp_projection.py` / `fused_tp_projection_kernel.py` pair serves FP8.
 
 Column projection multicasts input K groups while GEMM computes. Each group's
 last sender publishes its ready epoch. Output subtiles go directly to each
