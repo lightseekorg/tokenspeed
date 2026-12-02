@@ -28,14 +28,14 @@
 use std::collections::BTreeSet;
 
 use ts_pd::{BootstrapInfo, EmbeddingItem};
-use ts_scheduler::{profile, RequestSpec};
+use ts_scheduler::{RequestSpec, profile};
 use ts_wire::{SamplingParams, StrOrList, TokenizedGenerateReqInput};
 
 use crate::{
     grammar::{ReasoningGrammar, ThinkingBudgetTokens},
     request::{
-        LogprobRequest, ReasoningTokens, RequestState, MAX_CACHE_SESSION_ID_BYTES,
-        MAX_STOP_TOKEN_IDS,
+        LogprobRequest, MAX_CACHE_SESSION_ID_BYTES, MAX_STOP_TOKEN_IDS, ReasoningTokens,
+        RequestState,
     },
     sampling,
 };
@@ -243,11 +243,20 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
     };
     let view = request_view(&request, limits);
     let bootstrap = bootstrap_info(&request);
-    let metric_multimodal = limits.multimodal.then(|| {
-        request
-            .multimodal_inputs
-            .as_ref()
-            .is_some_and(|inputs| !inputs.mm_items.is_empty())
+    let metric_media = limits.multimodal.then(|| {
+        use ts_metrics::RequestMedia;
+        match request.multimodal_inputs.as_ref() {
+            Some(inputs)
+                if inputs
+                    .mm_items
+                    .iter()
+                    .any(|item| item.modality == ts_wire::Modality::Video) =>
+            {
+                RequestMedia::Video
+            }
+            Some(inputs) if !inputs.mm_items.is_empty() => RequestMedia::Multimodal,
+            _ => RequestMedia::Text,
+        }
     });
     let prompt_len = view.input_len;
     let embeddings = request
@@ -353,7 +362,7 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         params.stream_interval,
         request.return_logprob,
     );
-    state.metric_multimodal = metric_multimodal;
+    state.metric_media = metric_media;
     state.reasoning_tokens = limits
         .reasoning_usage
         .as_ref()
@@ -1557,11 +1566,21 @@ mod tests {
             multimodal: true,
             ..limits()
         };
-        for (items, expected) in [(vec![], false), (vec![image(vec![(0, 1)], None)], true)] {
+        use ts_metrics::RequestMedia;
+        let img = image(vec![(0, 1)], None);
+        let mut video = image(vec![(2, 3)], None);
+        video.modality = ts_wire::Modality::Video;
+        for (items, expected) in [
+            (vec![], RequestMedia::Text),
+            (vec![img.clone()], RequestMedia::Multimodal),
+            (vec![video.clone()], RequestMedia::Video),
+            (vec![img.clone(), video.clone()], RequestMedia::Video),
+            (vec![video, img], RequestMedia::Video),
+        ] {
             let Some(Admitted::Run(admission)) = admit(with_images(items), &limits) else {
                 panic!("expected admission");
             };
-            assert_eq!(admission.state.metric_multimodal, Some(expected));
+            assert_eq!(admission.state.metric_media, Some(expected));
         }
         let Some(Admitted::Run(admission)) = admit(
             request("text", vec![1, 2], SamplingParams::default()),
@@ -1569,7 +1588,7 @@ mod tests {
         ) else {
             panic!("expected admission");
         };
-        assert_eq!(admission.state.metric_multimodal, Some(false));
+        assert_eq!(admission.state.metric_media, Some(RequestMedia::Text));
     }
 
     #[test]

@@ -359,7 +359,7 @@ pub struct RequestState {
     /// say.
     pub created_time: f64,
     /// Request modality retained after encoder inputs are consumed.
-    pub metric_multimodal: Option<bool>,
+    pub metric_media: Option<ts_metrics::RequestMedia>,
     /// When this role's first output token existed (wall-clock seconds), 0
     /// until then. On a decode role this is normally the first local decode
     /// output; a remote prefill's bootstrap token alone does not stamp it,
@@ -453,7 +453,7 @@ impl RequestState {
             submitted_at: None,
             decode_ready_at: None,
             created_time: 0.0,
-            metric_multimodal: None,
+            metric_media: None,
             first_token_time: 0.0,
             stream_output_timing: None,
             timings: None,

@@ -27,14 +27,14 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use ts_scheduler::{profile, ForwardBatchView, ForwardEvent, ForwardEventKind, SchedulerAbortView};
+use ts_scheduler::{ForwardBatchView, ForwardEvent, ForwardEventKind, SchedulerAbortView, profile};
 
 use ts_wire::output::FinishDetails;
 
 use crate::{
     codec::{Reader, Writer},
     request::{AbortCode, FinishReason, InputLogprobs, RequestState},
-    request_stats::{self, wall_seconds, RequestTimings},
+    request_stats::{self, RequestTimings, wall_seconds},
     request_timing::EventStamp,
 };
 
@@ -544,8 +544,8 @@ pub struct RequestMetrics {
     pub peer_stops: Vec<(String, Option<Instant>, Option<Instant>, bool)>,
     /// Time from request creation to its first output token.
     pub ttft_seconds: Vec<f64>,
-    /// Classified observations: kind, value, and whether the request has media.
-    pub classified_samples: Vec<(ts_metrics::RequestMetricKind, f64, bool)>,
+    /// Classified observations: kind, value, and normalized request media type.
+    pub classified_samples: Vec<(ts_metrics::RequestMetricKind, f64, ts_metrics::RequestMedia)>,
     /// Time from request creation to its end (role-specific end boundary).
     pub request_seconds: Vec<f64>,
     /// Decode phase: first token to request end (plain and decode roles).
@@ -598,7 +598,7 @@ pub struct OutputProcessor {
     prompt_tokens: u64,
     cache_hit_tokens: u64,
     ttft_seconds: Vec<f64>,
-    classified_samples: Vec<(ts_metrics::RequestMetricKind, f64, bool)>,
+    classified_samples: Vec<(ts_metrics::RequestMetricKind, f64, ts_metrics::RequestMedia)>,
     request_seconds: Vec<f64>,
     decode_seconds: Vec<f64>,
     tpot_seconds: Vec<f64>,
@@ -765,7 +765,7 @@ impl OutputProcessor {
             }
             // Cache and prompt totals feed the derived cache metrics.
             self.prompt_tokens += state.prompt_len.max(0) as u64;
-            if let Some(mm) = state.metric_multimodal {
+            if let Some(mm) = state.metric_media {
                 self.classified_samples.push((
                     ts_metrics::RequestMetricKind::PromptTokens,
                     state.prompt_len.max(0) as f64,
@@ -867,7 +867,7 @@ impl OutputProcessor {
             return;
         }
         self.ttft_seconds.push((first - created).max(0.0));
-        if let Some(mm) = state.metric_multimodal {
+        if let Some(mm) = state.metric_media {
             self.classified_samples.push((
                 ts_metrics::RequestMetricKind::Ttft,
                 (first - created).max(0.0),
@@ -2087,10 +2087,10 @@ impl OutputProcessor {
         metrics_enabled: bool,
         role: Role,
         samples: &'a mut Vec<f64>,
-        classified: &'a mut Vec<(ts_metrics::RequestMetricKind, f64, bool)>,
+        classified: &'a mut Vec<(ts_metrics::RequestMetricKind, f64, ts_metrics::RequestMedia)>,
     ) -> Option<(
         &'a mut Vec<f64>,
-        &'a mut Vec<(ts_metrics::RequestMetricKind, f64, bool)>,
+        &'a mut Vec<(ts_metrics::RequestMetricKind, f64, ts_metrics::RequestMedia)>,
         f64,
     )> {
         (metrics_enabled && role != Role::Prefill).then(|| (samples, classified, wall_seconds()))
@@ -2107,7 +2107,7 @@ impl OutputProcessor {
         metrics_enabled: bool,
         tpot_observation: Option<(
             &mut Vec<f64>,
-            &mut Vec<(ts_metrics::RequestMetricKind, f64, bool)>,
+            &mut Vec<(ts_metrics::RequestMetricKind, f64, ts_metrics::RequestMedia)>,
             f64,
         )>,
     ) -> Option<StreamedOutput> {
@@ -2152,7 +2152,7 @@ impl OutputProcessor {
                 if let Some(timing) = &mut state.stream_output_timing {
                     let seconds = (now - timing.last_output).max(0.0) / n_new as f64;
                     samples.push(seconds);
-                    if let Some(mm) = state.metric_multimodal {
+                    if let Some(mm) = state.metric_media {
                         classified.push((ts_metrics::RequestMetricKind::Tpot, seconds, mm));
                     }
                     timing.last_output = now;
@@ -3135,9 +3135,13 @@ mod tests {
     #[test]
     fn classified_tpot_follows_noninitial_output_chunks() {
         use ts_metrics::RequestMetricKind;
-        for mm in [false, true] {
+        for mm in [
+            ts_metrics::RequestMedia::Text,
+            ts_metrics::RequestMedia::Multimodal,
+            ts_metrics::RequestMedia::Video,
+        ] {
             let mut state = RequestState::new(vec![1, 2], 10, BTreeSet::new(), true, None, false);
-            state.metric_multimodal = Some(mm);
+            state.metric_media = Some(mm);
             state.output_ids = vec![7];
             let mut samples = Vec::new();
             let mut classified = Vec::new();
@@ -3168,7 +3172,11 @@ mod tests {
     fn classified_request_samples_preserve_role_boundaries() {
         use ts_metrics::RequestMetricKind;
         for role in [Role::Plain, Role::Prefill, Role::Decode] {
-            for multimodal in [false, true] {
+            for multimodal in [
+                ts_metrics::RequestMedia::Text,
+                ts_metrics::RequestMedia::Multimodal,
+                ts_metrics::RequestMedia::Video,
+            ] {
                 let mut p = OutputProcessor::new(
                     None,
                     1,
@@ -3181,7 +3189,7 @@ mod tests {
                 );
                 register(&mut p, "classified", 4, 8, &[]);
                 let mut state = p.states.remove("classified").unwrap();
-                state.metric_multimodal = Some(multimodal);
+                state.metric_media = Some(multimodal);
                 state.created_time = 100.0;
                 state.first_token_time = 100.25;
                 state.output_ids = vec![7];

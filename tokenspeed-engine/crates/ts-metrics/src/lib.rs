@@ -44,6 +44,28 @@ pub enum RequestMetricKind {
     PromptTokens,
 }
 
+/// Stable classification captured from normalized request media at admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestMedia {
+    /// No media items.
+    Text,
+    /// Non-video media; retains the existing multimodal label.
+    Multimodal,
+    /// At least one video item, including pre-extracted video frames.
+    Video,
+}
+
+impl RequestMedia {
+    /// Bounded label shared by Prometheus and output reporters.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Multimodal => "multimodal",
+            Self::Video => "video",
+        }
+    }
+}
+
 mod peer;
 pub use peer::{PeerMetrics, QueuedPeerRead};
 mod encoder;
@@ -1196,20 +1218,19 @@ impl EngineMetrics {
         }
     }
 
-    /// One request's time to its first token on this role.
-    /// Observe one request sample with a bounded media-presence label.
+    /// Observe one request sample with a bounded media-type label.
     pub fn observe_classified_request(
         &self,
         kind: RequestMetricKind,
         value: f64,
-        multimodal: bool,
+        media: RequestMedia,
     ) {
         if value.is_finite() && value >= 0.0 {
             let labels = [
                 &self.labels[0][..],
                 &self.labels[1][..],
                 &self.labels[2][..],
-                if multimodal { "multimodal" } else { "text" },
+                media.label(),
             ];
             self.classified_request[match kind {
                 RequestMetricKind::Ttft => 0,
@@ -1220,6 +1241,7 @@ impl EngineMetrics {
         }
     }
 
+    /// One request's time to its first token on this role.
     pub fn observe_time_to_first_token(&self, seconds: f64) {
         if seconds >= 0.0 && seconds.is_finite() {
             self.time_to_first_token.observe(&self.labels(), seconds);
