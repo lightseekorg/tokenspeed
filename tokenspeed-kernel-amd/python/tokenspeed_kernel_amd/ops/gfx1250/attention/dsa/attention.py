@@ -157,6 +157,7 @@ def _dsa_selected_dense_wmma_kernel(
     partial_m,
     partial_l,
     partial_acc,
+    lse_out,
     stride_q_t: tl.int64,
     stride_q_h: tl.int64,
     stride_lora_t: tl.int64,
@@ -169,6 +170,8 @@ def _dsa_selected_dense_wmma_kernel(
     stride_pa_t: tl.int64,
     stride_pa_s: tl.int64,
     stride_pa_h: tl.int64,
+    stride_lse_t: tl.int64,
+    stride_lse_h: tl.int64,
     stride_topk_t: tl.int64,
     total_slots: tl.int32,
     num_heads: gl.constexpr,
@@ -184,7 +187,12 @@ def _dsa_selected_dense_wmma_kernel(
     KV_SPLITS: gl.constexpr,
     RETURN_LSE: gl.constexpr,
 ):
-    """Wave32 WMMA attention with a two-stage selected-row TDM pipeline."""
+    """Wave32 WMMA attention with a two-stage selected-row TDM pipeline.
+
+    Split launches leave online-softmax partials for the reduce; an unsplit
+    launch writes the normalized output, and with ``RETURN_LSE`` the
+    natural-log LSE the reduce would have.
+    """
 
     WARP_SIZE: gl.constexpr = 32
     NUM_WARPS: gl.constexpr = gl.num_warps()
@@ -428,7 +436,7 @@ def _dsa_selected_dense_wmma_kernel(
         0, BLOCK_H, layout=gl.SliceLayout(1, q_lora_load_layout)
     )
     d_out = gl.arange(0, KV_LORA_RANK, layout=gl.SliceLayout(0, q_lora_load_layout))
-    if KV_SPLITS > 1 or RETURN_LSE:
+    if KV_SPLITS > 1:
         stats_base = (
             token.to(tl.int64) * stride_pm_t
             + split_id.to(tl.int64) * stride_pm_s
@@ -476,6 +484,21 @@ def _dsa_selected_dense_wmma_kernel(
             )
         else:
             gl.store(out + output_offsets, result, mask=output_mask)
+        if RETURN_LSE:
+            m_out = gl.convert_layout(m_i, gl.SliceLayout(1, q_lora_load_layout))
+            l_out = gl.convert_layout(l_i, gl.SliceLayout(1, q_lora_load_layout))
+            lse = gl.where(
+                l_out > 0.0,
+                (m_out + gl.log2(l_out)) / _INV_LN2,
+                -float("inf"),
+            )
+            gl.store(
+                lse_out
+                + token.to(tl.int64) * stride_lse_t
+                + h_out.to(tl.int64) * stride_lse_h,
+                lse,
+                mask=h_out < num_heads,
+            )
 
 
 @gluon.constexpr_function
@@ -1380,7 +1403,7 @@ def _run_dense(
         )
     else:
         num_kv_splits = 1
-    needs_reduce = num_kv_splits > 1 or return_lse
+    needs_reduce = num_kv_splits > 1
     if needs_reduce:
         partial_m, partial_l, partial_acc = _split_partials(
             q, num_kv_splits, kv_lora_rank
@@ -1398,6 +1421,7 @@ def _run_dense(
         partial_m,
         partial_l,
         partial_acc,
+        lse_arg,
         q.stride(0),
         q.stride(1),
         dense.stride(0),
@@ -1410,6 +1434,8 @@ def _run_dense(
         partial_acc.stride(0) if needs_reduce else 0,
         partial_acc.stride(1) if needs_reduce else 0,
         partial_acc.stride(2) if needs_reduce else 0,
+        lse_arg.stride(0) if lse is not None else 0,
+        lse_arg.stride(1) if lse is not None else 0,
         topk_slots.stride(0),
         dense.shape[0],
         q.shape[1],

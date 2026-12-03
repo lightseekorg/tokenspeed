@@ -2926,6 +2926,87 @@ def test_dsa_gfx1250_decode_block_h(
     )
 
 
+# K3.1 under KVP8: a rank attends all 96 gathered query heads over the slots it
+# owns of a 2048-slot selection and hands the partials combine an output and
+# its natural-log LSE. 16 rows split, and the reduce writes both; 48 rows fill
+# the GPU unsplit, and the attention kernel writes both itself.
+@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 dense decode LSE")
+@pytest.mark.parametrize(("tokens", "expected_splits"), ((16, 4), (48, 1)))
+def test_dsa_gfx1250_decode_lse_split_and_unsplit(
+    tokens: int, expected_splits: int
+) -> None:
+    device = "cuda"
+    heads, topk, pages = 96, 2048, 64
+    softmax_scale = 192**-0.5
+    generator = _generator(device, 1203 + tokens)
+    cache = torch.randn(
+        (pages, 64, 1, 576), device=device, dtype=torch.bfloat16, generator=generator
+    ).to(torch.float8_e4m3fn)
+    q = torch.randn(
+        (tokens, heads, 576), device=device, dtype=torch.bfloat16, generator=generator
+    ).to(torch.float8_e4m3fn)
+    topk_slots = torch.randint(
+        0,
+        pages * 64,
+        (tokens, topk),
+        device=device,
+        dtype=torch.int32,
+        generator=generator,
+    )
+    topk_lens = torch.randint(
+        0, 320, (tokens,), device=device, dtype=torch.int32, generator=generator
+    )
+    # An empty row, an all-invalid live row, a full-width row, -1 holes.
+    topk_lens[:3] = torch.tensor([0, 5, topk], device=device, dtype=torch.int32)
+    topk_slots[1, :5] = -1
+    topk_slots[4::7, ::5] = -1
+    assert (
+        gfx1250_dsa_backend._select_num_kv_splits(
+            num_tokens=tokens,
+            num_heads=heads,
+            topk_width=topk,
+            max_seqlen_k=pages * 64,
+            block_h=16,
+            block_k=64,
+            kv_lora_rank=512,
+        )
+        == expected_splits
+    )
+
+    out, lse = gluon_dsa_decode(
+        q=q,
+        kv_cache=cache,
+        sparse_kv_cache=None,
+        topk_slots=topk_slots,
+        topk_lens=topk_lens,
+        max_seqlen_k=pages * 64,
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        softmax_scale=softmax_scale,
+        page_size=64,
+        return_lse=True,
+    )
+
+    keys = cache.view(-1, 576).float()
+    want_out = torch.zeros((tokens, heads, 512), device=device)
+    want_lse = torch.full((tokens, heads), -torch.inf, device=device)
+    for row in range(tokens):
+        live = topk_slots[row, : int(topk_lens[row])]
+        row_keys = keys[live[live >= 0].long()]
+        if row_keys.shape[0]:
+            scores = q[row].float() @ row_keys.T * softmax_scale
+            want_lse[row] = torch.logsumexp(scores, dim=-1)
+            want_out[row] = torch.softmax(scores, dim=-1) @ row_keys[:, :512]
+    assert out.shape == (tokens, heads, 512) and out.dtype == torch.bfloat16
+    error = out.float() - want_out
+    assert error.abs().max() < 0.15
+    assert error.square().mean().sqrt() <= 0.02 * want_out.square().mean().sqrt()
+    # The empty and all-invalid rows are zero output with a -inf LSE.
+    assert not out[:2].any()
+    torch.testing.assert_close(lse, want_lse, atol=2e-4, rtol=1e-5)
+
+
 @pytest.mark.skipif(
     not (is_cdna4() or is_cdna5()),
     reason="GLM-5.3-Flash BF16 decode requires AMD CDNA4 or CDNA5",
