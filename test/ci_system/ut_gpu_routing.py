@@ -69,8 +69,7 @@ def main() -> None:
     parser.add_argument("--b200-runner-label", required=True)
     parser.add_argument("--gb200-dispatchers", type=int, default=0)
     parser.add_argument("--gb300-dispatchers", type=int, default=0)
-    parser.add_argument("--b200-packs", type=int, default=0)
-    parser.add_argument("--run-id", type=int, default=0)
+    parser.add_argument("--b200-fallback", required=True, choices=("true", "false"))
     args = parser.parse_args()
     local, packed = route_unit_tests(
         json.load(sys.stdin),
@@ -82,8 +81,7 @@ def main() -> None:
         packed["include"],
         args.gb200_dispatchers,
         args.gb300_dispatchers,
-        args.b200_packs,
-        args.run_id,
+        args.b200_fallback == "true",
     )
     for name, matrix in (("unit", local), ("gb200_unit", packed)):
         print(f"{name}_matrix={json.dumps(matrix, separators=(',', ':'))}")
@@ -91,24 +89,19 @@ def main() -> None:
 
 
 def route_pack_dispatchers(
-    packs: list[dict], gb200: int, gb300: int, b200: int = 0, run_id: int = 0
+    packs: list[dict], gb200: int, gb300: int, b200: bool
 ) -> list[dict]:
-    # Prefer packs that cannot get a GB200 dispatcher. If dispatchers are free
-    # but compute nodes are full, the candidates discover that on GB200 first.
-    # Bound candidates too: excess packs must not queue behind borrowed work.
-    slots = min(max(gb300, 0), 2)
-    b200_slots = min(max(b200, 0), 4)
-    first = min(max(gb200, 0), max(len(packs) - slots - b200_slots, 0))
-    # Keep overflow candidates bounded. Small matrices may try both backends;
-    # larger matrices assign the GB300 allowance before the B200 candidates.
-    b200_first = max(first, min(first + slots, len(packs) - b200_slots))
+    # Bound probes by idle dispatchers, not the Slurm compute-node limit.
+    # Prefer packs that cannot get a GB200 dispatcher. ARC schedules each
+    # B200 fallback task independently without reserving a whole pack.
+    slots = max(gb300, 0)
+    first = min(max(gb200, 0), max(len(packs) - slots, 0))
     return [
         {
             **pack,
             "try_gb200": index < gb200,
             "try_gb300": first <= index < first + slots,
-            "try_b200": b200_first <= index < b200_first + b200_slots,
-            "b200_slot": (run_id + index) % 4,
+            "try_b200": b200,
         }
         for index, pack in enumerate(packs)
     ]
