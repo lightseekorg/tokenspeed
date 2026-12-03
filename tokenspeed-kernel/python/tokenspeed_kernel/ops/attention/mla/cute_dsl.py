@@ -155,6 +155,11 @@ class DcpValueTail:
 
     Built by :func:`create_dcp_value_tail`; holds ``2 * ranks * rows * heads``
     partial rows of 1 KiB in symmetric memory.
+
+    Attributes:
+        mailbox: The group's symmetric-memory mailboxes and call count.
+        project: Whether :meth:`serves` admits projecting calls; when false,
+            the tail serves merges only (:meth:`merge`).
     """
 
     def __init__(self, mailbox, *, project: bool) -> None:
@@ -290,10 +295,11 @@ def create_dcp_value_tail(
         eligible: The caller's own verdict for this rank, voted on with the rest.
 
     Returns:
-        The tail, or None on every rank. On SM107 it only merges: its
-        projection is ``cute_dsl_mla_project_value``'s, which SM107's
-        ``mla_project_value`` does not run, so projecting there keeps the
-        unfused path's bits.
+        The tail, or None on every rank. On SM107 the tail only merges and
+        leaves the projection to ``mla_project_value``, which keeps the
+        unfused numerics: the tail would project as
+        ``cute_dsl_mla_project_value``, which SM107's ``mla_project_value``
+        does not run.
     """
     from tokenspeed_kernel.ops.communication.fabric import multicast_reachable
 

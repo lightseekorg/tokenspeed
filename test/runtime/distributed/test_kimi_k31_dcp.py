@@ -124,7 +124,7 @@ def _dense_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
 def _prepare_value_tail():
     """Prepare the KVP group's decode exchange with the fused value tail.
 
-    As the device setup does; returns patches that count the tail's
+    As the device setup does; returns the tail and patches that count its
     projecting calls and its merges.
     """
     from unittest import mock
@@ -147,6 +147,7 @@ def _prepare_value_tail():
         group, 120, value_heads=_HEADS, decode_rows=64, float_words=True
     )
     return (
+        comm._VALUE_TAILS[group],
         mock.patch.object(
             DcpValueTail, "__call__", autospec=True, side_effect=DcpValueTail.__call__
         ),
@@ -211,13 +212,13 @@ def _selection_case(
     run = dict(prompt=prompt, spec_width=spec_width, blocks=blocks)
     if value_tail:
         assert sharded[0].owned_decode_value_weight() is not None
-        projecting, merging = _prepare_value_tail()
+        tail, projecting, merging = _prepare_value_tail()
         with projecting as tail_calls, merging as merge_calls:
             *outputs, (slots, counts) = _prefill_then_decode_twice(
                 *sharded, hidden, **run
             )
-        # An owned top-k's decode projects in the tail; otherwise the tail merges.
-        if sharded[2].takes_owned_decode_topk(sharded[0].attn_mqa):
+        # A projecting tail fuses an owned top-k; else it merges, then projection runs.
+        if tail.project and sharded[2].takes_owned_decode_topk(sharded[0].attn_mqa):
             assert tail_calls.call_count
         else:
             assert merge_calls.call_count
