@@ -14,6 +14,17 @@ that defers decode state raises a row whose state it could not complete to
 `REQUEST_ENDED_INCOMPLETE`; the control plane publishes such a state only on
 `REQUEST_ENDED` and stops on the incomplete report.
 
+Masked gathers use an in-range input address for inactive lanes, including
+the short prompt-length slice and the packed output tokens.
+
+# Accepted frontier
+
+The frontier advances each live slot by its extend input length or its
+accepted decode length. On Ascend, a device branch skips padding rows
+before computing a cache address, so they cannot access the cache or
+alias a live row's update. The update stays on the execution stream for
+graph capture and replay.
+
 # Block-table rows
 
 `expand_block_table_rows` rebuilds the scheduler's block-table rows on the

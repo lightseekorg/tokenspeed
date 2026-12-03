@@ -34,27 +34,30 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize(
-    "batch,extends,outputs,width",
+    "batch,extends,outputs,width,outside_pool",
     [
-        (9, 0, 0, 8),
-        (12, 5, 3, 8),
-        (6, 6, 0, 1),
-        (6, 6, 6, 1),
-        (1, 0, 0, 1),
-        (200, 70, 70, 5),
+        (9, 0, 0, 8, False),
+        (8, 1, 0, 3, False),
+        (8, 1, 1, 3, True),
+        (12, 5, 3, 8, False),
+        (6, 6, 0, 1, False),
+        (6, 6, 6, 1, False),
+        (1, 0, 0, 1, False),
+        (200, 70, 70, 5, False),
     ],
 )
 @pytest.mark.parametrize("capture", [False, True])
 @pytest.mark.parametrize("stop_count", [0, 16])
 @pytest.mark.parametrize("implementation", ["public", "triton"])
 def test_stop_conditions_match_cpu(
-    batch, extends, outputs, width, capture, stop_count, implementation
+    batch, extends, outputs, width, capture, stop_count, implementation, outside_pool
 ):
     gen = torch.Generator().manual_seed(batch + width)
     pool = batch + 4
     slots = torch.randperm(pool - 1, generator=gen)[:batch].to(torch.int64)
+    padding_index = -1 if outside_pool else pool - 1
     if batch > 1:
-        slots[-2:] = pool - 1  # repeated graph padding
+        slots[-2:] = padding_index
     valid = torch.randint(0, 50, (pool,), generator=gen, dtype=torch.int32)
     limits = valid + torch.randint(
         0, width + 3, (pool,), generator=gen, dtype=torch.int32
@@ -69,7 +72,7 @@ def test_stop_conditions_match_cpu(
     accepts = torch.randint(0, width + 1, (batch,), generator=gen, dtype=torch.int32)
     accepts[:extends] = 1
     inputs = torch.full((batch,), width, dtype=torch.int32)
-    prompts = (valid[slots[:extends]] + inputs[:extends]).clone()
+    prompts = (valid[slots[:extends].clamp_min(0)] + inputs[:extends]).clone()
     prompts[::2] += 3
     initial = [
         slots,
@@ -89,7 +92,7 @@ def test_stop_conditions_match_cpu(
         num_extends=extends,
         num_prefill_outputs=outputs,
         decode_width=width,
-        padding_index=pool - 1,
+        padding_index=padding_index,
     )
     if implementation == "triton":
         # Restrict the solution while retaining capability filtering: a plugin
@@ -105,7 +108,7 @@ def test_stop_conditions_match_cpu(
         if implementation == "public":
             apply_stop_conditions(*device, **kwargs)
         else:
-            kernel(*device, extends, outputs, width, pool - 1)
+            kernel(*device, extends, outputs, width, padding_index)
 
     run()  # compile before capture
     if capture:
