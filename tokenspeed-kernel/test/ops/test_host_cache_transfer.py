@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, call, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -1732,8 +1733,6 @@ def test_load_block_transfers_columnar_matches_legacy_and_validates(
     with legacy tuple input, error handling for invalid batches, empty batch
     clearing, and staging counts/offsets on a 12,000-block batch.
     """
-    import numpy as np
-
     geometry = _sample_geometry(host_transfer_contract)
     BlockTransferBatch = host_transfer_contract.BlockTransferBatch
     workspace_col = host_transfer_contract.HostTransferWorkspace()

@@ -25,6 +25,7 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 
+import numpy as np
 import pytest
 import torch
 
@@ -778,7 +779,6 @@ def test_copy_batch_timing_is_shared_and_reports_unsupported_device():
 
 def test_copy_batch_timing_validates_block_transfer_batch_group_count():
     """Verify PendingCopyTiming counts batches and validates group counts."""
-    import numpy as np
     from tokenspeed_kernel.ops.kvcache.host_transfer import BlockTransferBatch
 
     from tokenspeed.runtime.cache.transfer.layout import CacheField, CacheGroupLayout
