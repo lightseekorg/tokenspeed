@@ -28,6 +28,9 @@ Stages in plan order (each module's docstring gives the math):
   sublayer's post, the FFN sublayer's mixes and input collapse.
 * ``moe_input.py``: nrm, xq: the FFN norm and the MoE input's encodings.
 * ``router.py``: router, topk: the router logits and the expert selection.
+* ``shared.py``: shu, sha, shd: the shared expert.
+* ``experts.py``: up, down, red: the routed experts, the MoE output and its
+  all-reduce (the launch's output).
 
 The peer regions' copy of a launch is ``parity``, which alternates from one
 launch to the next on every rank.
@@ -42,9 +45,11 @@ from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+    experts,
     moe_input,
     router,
     seam,
+    shared,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import Dims
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
@@ -64,6 +69,12 @@ BASES = {
     "xq": 208,
     "router": 0,
     "topk": 240,
+    "shu": 160,
+    "sha": 220,
+    "shd": 0,
+    "up": 0,
+    "down": 0,
+    "red": 0,
 }
 
 
@@ -76,7 +87,13 @@ def ffn_plan(dims: Dims, rows: int, chain: int) -> Plan:
             f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
         )
     H = dims.hidden
-    regions = seam.regions(H) + moe_input.regions(H) + router.regions(H)
+    regions = (
+        seam.regions(H)
+        + moe_input.regions(H)
+        + router.regions(H)
+        + shared.regions(H, dims.inter)
+        + experts.regions(H, dims.inter)
+    )
 
     def bases(*names):
         return {k: BASES[k] for k in names}
@@ -85,6 +102,8 @@ def ffn_plan(dims: Dims, rows: int, chain: int) -> Plan:
         seam.stages(bases("aput", "seam", "mix"), rows, H)
         + moe_input.stages(bases("nrm", "xq"), rows, H)
         + router.stages(bases("router", "topk"), rows, H)
+        + shared.stages(bases("shu", "sha", "shd"), rows, H, dims.inter)
+        + experts.stages(bases("up", "down", "red"), rows, H, dims.inter)
     )
     return Plan(
         grid=GRID,
@@ -93,8 +112,8 @@ def ffn_plan(dims: Dims, rows: int, chain: int) -> Plan:
         rows=rows,
         chain=chain,
         world=dims.world,
-        peers=seam.PEERS,
-        flags=seam.FLAGS,
+        peers=seam.PEERS + experts.PEERS,
+        flags=seam.FLAGS + experts.FLAGS,
         dims=dims,
     )
 
@@ -111,6 +130,8 @@ def gluon_deepseek_v41_ffn_gfx950(
     seam_ops,
     norm_ops,
     router_ops,
+    shared_ops,
+    expert_ops,
     trace_buf,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
@@ -126,6 +147,10 @@ def gluon_deepseek_v41_ffn_gfx950(
     ops = seam.SeamOps(*seam_ops)
     nops = moe_input.NormOps(*norm_ops)
     rops = router.RouterOps(*router_ops)
+    sops = shared.SharedOps(*shared_ops)
+    eops = experts.ExpertOps(*expert_ops)
+    G: gl.constexpr = schedule.grid(PLAN)
+    INTER: gl.constexpr = D.inter
     if schedule.has_stage(PLAN, "aput"):
         task, active = schedule.stage_task(PLAN, "aput")
         if active:
@@ -154,6 +179,30 @@ def gluon_deepseek_v41_ffn_gfx950(
         task, active = schedule.stage_task(PLAN, "topk")
         if active:
             router.topk_stage(mb.row(task), rops, H, "topk")
+    if schedule.has_stage(PLAN, "shu"):
+        task, active = schedule.stage_task(PLAN, "shu")
+        if active:
+            shared.shu_stage(mb, task, sops, H, INTER, "shu")
+    if schedule.has_stage(PLAN, "sha"):
+        task, active = schedule.stage_task(PLAN, "sha")
+        if active:
+            shared.sha_stage(mb, task, INTER, "sha")
+    if schedule.has_stage(PLAN, "shd"):
+        task, active = schedule.stage_task(PLAN, "shd")
+        if active:
+            shared.shd_stage(mb, task, sops, H, INTER, "shd")
+    if schedule.has_stage(PLAN, "up"):
+        task, rounds = schedule.stage_rounds(PLAN, "up")
+        for i in range(rounds):
+            experts.up_stage(mb, task + i * G, eops, H, INTER, "up")
+    if schedule.has_stage(PLAN, "down"):
+        task, rounds = schedule.stage_rounds(PLAN, "down")
+        for i in range(rounds):
+            experts.down_stage(mb, task + i * G, eops, H, INTER, RANK, "down")
+    if schedule.has_stage(PLAN, "red"):
+        task, active = schedule.stage_task(PLAN, "red")
+        if active:
+            experts.red_stage(mb, task, eops, H, "red")
     trace.flush(table, trace_buf)
 
 
@@ -169,6 +218,8 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
     seam_ops: tuple,
     norm_ops: tuple,
     router_ops: tuple,
+    shared_ops: tuple,
+    expert_ops: tuple,
     trace_buf: torch.Tensor | None,
 ) -> None:
     """Run one FFN launch of ``plan`` on this rank.
@@ -185,6 +236,8 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
         seam_ops: ``seam.SeamOps``'s fields in order.
         norm_ops: ``moe_input.NormOps``'s fields in order.
         router_ops: ``router.RouterOps``'s fields in order.
+        shared_ops: ``shared.SharedOps``'s fields in order.
+        expert_ops: ``experts.ExpertOps``'s fields in order.
         trace_buf: None, or int64 ``[grid, trace.EVENTS, num_warps]``.
     """
     if scratch.dtype != torch.int64 or scratch.numel() < plan.scratch_pairs:
@@ -198,6 +251,8 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
         seam_ops,
         norm_ops,
         router_ops,
+        shared_ops,
+        expert_ops,
         trace_buf,
         plan.key,
         rank,

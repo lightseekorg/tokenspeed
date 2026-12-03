@@ -98,6 +98,8 @@ def test_moe_input_and_routing_match_regular_kernels(rows):
         seam_ops=(dummy,) * 12,
         norm_ops=(norm_w,),
         router_ops=(gate_w, bias),
+        shared_ops=(dummy,) * 4,
+        expert_ops=(dummy,) * 5 + (0,) * 8,
         trace_buf=None,
     )
     torch.cuda.synchronize()

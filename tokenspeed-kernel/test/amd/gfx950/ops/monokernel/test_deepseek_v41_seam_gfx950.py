@@ -106,6 +106,7 @@ def _worker(rank, port, rows, chain):
             pre_out = torch.zeros(rows, 4, device=device)
             post_out = torch.zeros(rows, 4, device=device)
             comb_out = torch.zeros(rows, 4, 4, device=device)
+            dummy = torch.zeros(1, device=device)
             dist.barrier()
             layer.launch_gluon_deepseek_v41_ffn_gfx950(
                 plan,
@@ -129,6 +130,10 @@ def _worker(rank, port, rows, chain):
                     post_out,
                     comb_out,
                 ),
+                norm_ops=(dummy,),
+                router_ops=(dummy, dummy),
+                shared_ops=(dummy,) * 4,
+                expert_ops=(dummy,) * 5 + (0,) * 8,
                 trace_buf=None,
             )
             torch.cuda.synchronize()
