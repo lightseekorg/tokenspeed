@@ -1811,25 +1811,144 @@ class _StagedGlobalPage(NamedTuple):
     expected_tail_index: torch.Tensor
 
 
-class _ReplayWriteBackOp:
-    """Minimal WriteBackOp stand-in for Host-L2 replay tests."""
+class _ScheduledReplayOps(NamedTuple):
+    """Real scheduler WriteBackOp and LoadBackOp instances for replay tests."""
 
-    def __init__(self, op_id, groups, src, dst):
-        self.op_ids = [op_id]
-        self.group_ids = [list(groups)]
-        self.src_pages = [[src] * len(groups)]
-        self.dst_pages = [[dst] * len(groups)]
-        self.source_pinned = [False]
+    write_back: Any
+    warmup_load: Any
+    replay_load: Any
+    src_page: int
+    dst_page: int
 
 
-class _ReplayLoadBackOp:
-    """Minimal LoadBackOp stand-in for Host-L2 replay tests."""
+def _advance_scheduler_plan(ts, scheduler, plan) -> None:
+    """Finish every forward and acknowledge every cache op emitted in plan."""
+    events = ts.ExecutionEvent()
+    count = 0
+    for forward in plan.forward:
+        for req_id in forward.request_ids:
+            ext = ts.ForwardEvent.ExtendResult()
+            ext.request_id = req_id
+            ext.tokens = [9001]
+            events.add_event(ext)
+            fin = ts.ForwardEvent.Finish()
+            fin.request_id = req_id
+            events.add_event(fin)
+            count += 2
+    for op in plan.cache:
+        if isinstance(op, ts.Cache.WriteBackOp):
+            for op_id in op.op_ids:
+                done = ts.Cache.WriteBackDoneEvent()
+                done.op_id = op_id
+                events.add_event(done)
+                count += 1
+        elif isinstance(op, ts.Cache.LoadBackOp):
+            for op_id in op.op_ids:
+                done = ts.Cache.LoadBackDoneEvent()
+                done.op_id = op_id
+                events.add_event(done)
+                count += 1
+    if count:
+        scheduler.advance(events)
 
-    def __init__(self, op_id, groups, src, dst):
-        self.op_ids = [op_id]
-        self.group_ids = [list(groups)]
-        self.src_pages = [[src] * len(groups)]
-        self.dst_pages = [[dst] * len(groups)]
+
+def _build_v41_scheduler_cache_ops(
+    ts, pool: DeepseekV41CachePool, executor, r1_group: int
+) -> _ScheduledReplayOps:
+    """Emit real scheduler WriteBackOp and LoadBackOp batches for the pool."""
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.scheduler_bridge import (
+        cache_group_config,
+    )
+
+    arena = pool.arena
+    contract = arena.runtime_contract
+    cfg = ts.SchedulerConfig()
+    cfg.num_device_pages = contract.num_lcm_blocks + 1
+    cfg.num_host_pages = executor.num_host_pages
+    cfg.num_snapshot_pages = 1
+    cfg.disable_l2_cache = False
+    cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.enable_l3_storage = False
+    cfg.max_scheduled_tokens = 2048
+    cfg.max_batch_size = 2
+    cfg.max_resident_requests = 2
+    cfg.prefix_granularity = arena.prefix_granularity
+    cfg.decode_input_tokens = 1
+    cfg.overlap_schedule_depth = 0
+    cfg.role = ts.SchedulerConfig.Role.Fused
+    cfg.disable_prefix_cache = False
+    cfg.cache_groups = [
+        cache_group_config(
+            spec,
+            total_pages=contract.group_page_counts[spec.group_id],
+            cache_blocks_per_lcm_block=contract.virtual_packing[spec.group_id],
+        )
+        for spec in arena.cache_group_specs
+    ]
+    cfg.host_group_packing = list(executor.host_group_packing)
+    scheduler = ts.Scheduler(cfg)
+
+    prefix = list(range(10, 10 + arena.prefix_granularity))
+    req = ts.RequestSpec()
+    req.request_id = "seed"
+    req.tokens = prefix
+    scheduler.submit_requests([req])
+    _advance_scheduler_plan(ts, scheduler, scheduler.next_execution_plan())
+    wb_plan = scheduler.next_execution_plan()
+    write_back = next(
+        op for op in wb_plan.cache if isinstance(op, ts.Cache.WriteBackOp)
+    )
+    _advance_scheduler_plan(ts, scheduler, wb_plan)
+
+    assert scheduler.clear_l1_cache()
+    warm_req = ts.RequestSpec()
+    warm_req.request_id = "warm"
+    warm_req.tokens = prefix + list(range(5000, 5032))
+    scheduler.submit_requests([warm_req])
+    warm_plan = scheduler.next_execution_plan()
+    warmup_load = next(
+        op for op in warm_plan.cache if isinstance(op, ts.Cache.LoadBackOp)
+    )
+    _advance_scheduler_plan(ts, scheduler, warm_plan)
+    _advance_scheduler_plan(ts, scheduler, scheduler.next_execution_plan())
+
+    assert scheduler.clear_l1_cache()
+    replay_req = ts.RequestSpec()
+    replay_req.request_id = "replay"
+    replay_req.tokens = prefix + list(range(6000, 6032))
+    scheduler.submit_requests([replay_req])
+    replay_plan = scheduler.next_execution_plan()
+    replay_load = next(
+        op for op in replay_plan.cache if isinstance(op, ts.Cache.LoadBackOp)
+    )
+
+    src_page, host_page = next(
+        (int(src), int(dst))
+        for gid, src, dst in zip(
+            write_back.group_ids[0],
+            write_back.src_pages[0],
+            write_back.dst_pages[0],
+            strict=True,
+        )
+        if gid == r1_group
+    )
+    dst_page = next(
+        int(dst)
+        for gid, src, dst in zip(
+            replay_load.group_ids[0],
+            replay_load.src_pages[0],
+            replay_load.dst_pages[0],
+            strict=True,
+        )
+        if gid == r1_group and int(src) == host_page
+    )
+    return _ScheduledReplayOps(
+        write_back=write_back,
+        warmup_load=warmup_load,
+        replay_load=replay_load,
+        src_page=src_page,
+        dst_page=dst_page,
+    )
 
 
 def _build_replay_causal_lm(
@@ -1990,30 +2109,41 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
     )
 
 
-def _stage_host_global_page_and_tail(harness, ts, *, owner_layer: int, hit: int):
+def _stage_host_global_page_and_tail(
+    harness, ts, ops: _ScheduledReplayOps, *, owner_layer: int, hit: int
+):
     """Warm layer waiters, write source page to L2, and build expected data."""
     backend = harness.backend
     pool = harness.pool
     handle = harness.handle
-    r1_group = harness.r1_group
 
     # Warm the transfer table and waiter kernels for every layer (both
     # owner_layer and the whole-load fallback layer_num - 1) before holding
     # back the load stream below.
-    handle.execute(
-        ts.ExecutionPlan(),
-        None,
-        cache_ops=[_ReplayLoadBackOp(1, [r1_group], 1, 3)],
-    )
+    handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.warmup_load])
     for layer_id in range(pool.layer_num):
         pool.layerwise_load_tracker.wait_for_layer(layer_id)
 
     torch.manual_seed(37)
-    src_slots = torch.arange(64, 128, dtype=torch.int32, device="cuda")
-    host_main_in = torch.randn(64, 512, dtype=torch.bfloat16, device="cuda")
-    host_index_in = torch.randn(64, 128, dtype=torch.bfloat16, device="cuda")
+    src_slots = torch.arange(
+        ops.src_page * 64, (ops.src_page + 1) * 64, dtype=torch.int32, device="cuda"
+    )
     raw_global = pool.arena.field(f"layer.{owner_layer}.global_kv")
     raw_index = pool.arena.field(f"layer.{owner_layer}.index_k")
+
+    new_main = torch.randn(hit, 512, dtype=torch.bfloat16, device="cuda") + 2.0
+    new_index = torch.randn(hit, 128, dtype=torch.bfloat16, device="cuda") - 2.0
+    dsv41.cache_scatter(new_main, raw_global, src_slots[:hit], backend.global_format)
+    dsv41.cache_scatter(new_index, raw_index, src_slots[:hit], backend.index_format)
+    expected_tail_main = dsv41.cache_gather(
+        raw_global, src_slots[:hit], backend.global_format, None
+    )
+    expected_tail_index = dsv41.cache_gather(
+        raw_index, src_slots[:hit], backend.index_format, None
+    )
+
+    host_main_in = torch.randn(64, 512, dtype=torch.bfloat16, device="cuda")
+    host_index_in = torch.randn(64, 128, dtype=torch.bfloat16, device="cuda")
     dsv41.cache_scatter(host_main_in, raw_global, src_slots, backend.global_format)
     dsv41.cache_scatter(host_index_in, raw_index, src_slots, backend.index_format)
     expected_hit_main = dsv41.cache_gather(
@@ -2022,27 +2152,16 @@ def _stage_host_global_page_and_tail(harness, ts, *, owner_layer: int, hit: int)
     expected_hit_index = dsv41.cache_gather(
         raw_index, src_slots[:hit], backend.index_format, None
     )
-
-    ref_slots = torch.arange(4 * 64, 4 * 64 + hit, dtype=torch.int32, device="cuda")
-    new_main = torch.randn(hit, 512, dtype=torch.bfloat16, device="cuda") + 2.0
-    new_index = torch.randn(hit, 128, dtype=torch.bfloat16, device="cuda") - 2.0
-    dsv41.cache_scatter(new_main, raw_global, ref_slots, backend.global_format)
-    dsv41.cache_scatter(new_index, raw_index, ref_slots, backend.index_format)
-    expected_tail_main = dsv41.cache_gather(
-        raw_global, ref_slots, backend.global_format, None
-    )
-    expected_tail_index = dsv41.cache_gather(
-        raw_index, ref_slots, backend.index_format, None
-    )
     torch.cuda.synchronize()
 
-    handle.execute(
-        ts.ExecutionPlan(),
-        None,
-        cache_ops=[_ReplayWriteBackOp(2, [r1_group], 1, 1)],
-    )
+    handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.write_back])
     torch.cuda.synchronize()
-    assert sorted(int(ack.op_id) for ack in handle.poll_cache_results()) == [1, 2]
+    expected_acks = sorted(
+        int(op_id) for op_id in (*ops.warmup_load.op_ids, *ops.write_back.op_ids)
+    )
+    assert sorted(int(ack.op_id) for ack in handle.poll_cache_results()) == (
+        expected_acks
+    )
     return _StagedGlobalPage(
         raw_global=raw_global,
         raw_index=raw_index,
@@ -2157,7 +2276,7 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
     from tokenspeed.runtime.utils.common import maybe_inference_mode
 
     owner_layer = 20
-    page, hit, bucket = 2, 32, 32
+    hit, bucket = 32, 32
     harness = _build_v41_replay_harness(declared=declared, bucket=bucket)
     backend = harness.backend
     pool = harness.pool
@@ -2165,87 +2284,85 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
     owner = harness.owner
 
     try:
-        with (
-            patch.object(ts.Cache, "WriteBackOp", _ReplayWriteBackOp),
-            patch.object(ts.Cache, "LoadBackOp", _ReplayLoadBackOp),
-        ):
-            staged = _stage_host_global_page_and_tail(
-                harness, ts, owner_layer=owner_layer, hit=hit
-            )
-            tables = _tables("cuda")
-            tables[R1][0, 0] = page
-            meta = _extend(backend, tables, [hit], [hit], [0], [64])
-            tail_slots = backend.cache_slots(
-                R1, meta.positions, meta.request_indices, ForwardMode.EXTEND
-            )
+        ops = _build_v41_scheduler_cache_ops(
+            ts, pool, harness.executor, harness.r1_group
+        )
+        page = ops.dst_page
+        staged = _stage_host_global_page_and_tail(
+            harness, ts, ops, owner_layer=owner_layer, hit=hit
+        )
+        tables = _tables("cuda")
+        tables[R1][0, 0] = page
+        meta = _extend(backend, tables, [hit], [hit], [0], [64])
+        tail_slots = backend.cache_slots(
+            R1, meta.positions, meta.request_indices, ForwardMode.EXTEND
+        )
 
-            def write_step() -> None:
-                if declared:
-                    backend.write_global_slots(
-                        owner_layer,
-                        staged.new_main,
-                        staged.new_index,
-                        meta.positions,
-                        tail_slots,
-                        main_rope_cache=None,
-                    )
-                else:
-                    # Bypass the fence, as an undeclared pool accessor may.
-                    dsv41.cache_scatter(
-                        staged.new_main,
-                        staged.raw_global,
-                        tail_slots,
-                        backend.global_format,
-                    )
-                    dsv41.cache_scatter(
-                        staged.new_index,
-                        staged.raw_index,
-                        tail_slots,
-                        backend.index_format,
-                    )
-
-            harness.inner_model.write_step = write_step
-            with patch.object(
-                pool,
-                "layerwise_load_tracker",
-                pool.layerwise_load_tracker if tracker_at_capture else None,
-            ):
-                owner.capture(None, entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
-
-            pool.arena.zero_blocks({R1: np.asarray([page])})
-            with torch.cuda.stream(harness.executor.load_stream):
-                torch.cuda._sleep(200_000_000)
-            handle.execute(
-                ts.ExecutionPlan(),
-                None,
-                cache_ops=[_ReplayLoadBackOp(3, [harness.r1_group], 1, page)],
-            )
-            replay_ids = torch.ones(bucket, dtype=torch.int64, device="cuda")
-            expected_result = harness.inner_model.embed_tokens(replay_ids) * 2
-            with maybe_inference_mode():
-                result = owner.replay(
-                    harness.ctx,
-                    replay_ids,
-                    buckets=(bucket, None),
+        def write_step() -> None:
+            if declared:
+                backend.write_global_slots(
+                    owner_layer,
+                    staged.new_main,
+                    staged.new_index,
+                    meta.positions,
+                    tail_slots,
+                    main_rope_cache=None,
+                )
+            else:
+                # Bypass the fence, as an undeclared pool accessor may.
+                dsv41.cache_scatter(
+                    staged.new_main,
+                    staged.raw_global,
+                    tail_slots,
+                    backend.global_format,
+                )
+                dsv41.cache_scatter(
+                    staged.new_index,
+                    staged.raw_index,
+                    tail_slots,
+                    backend.index_format,
                 )
 
-            assert not harness.executor.load_stream.query()
-            torch.cuda.synchronize()
-            assert [int(ack.op_id) for ack in handle.poll_cache_results()] == [3]
-            assert torch.equal(result, expected_result)
-            _assert_global_page_contents(
-                backend, staged, page=page, hit=hit, tail_slots=tail_slots
-            )
-            _assert_replay_wait_scope(
-                harness,
+        harness.inner_model.write_step = write_step
+        with patch.object(
+            pool,
+            "layerwise_load_tracker",
+            pool.layerwise_load_tracker if tracker_at_capture else None,
+        ):
+            owner.capture(None, entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
+
+        pool.arena.zero_blocks({R1: np.asarray([page])})
+        with torch.cuda.stream(harness.executor.load_stream):
+            torch.cuda._sleep(200_000_000)
+        handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.replay_load])
+        replay_ids = torch.ones(bucket, dtype=torch.int64, device="cuda")
+        expected_result = harness.inner_model.embed_tokens(replay_ids) * 2
+        with maybe_inference_mode():
+            result = owner.replay(
+                harness.ctx,
                 replay_ids,
-                expected_result,
-                bucket=bucket,
-                per_layer=tracker_at_capture and declared,
+                buckets=(bucket, None),
             )
-            assert pool.layerwise_load_tracker.consumer_indices
-            handle.execute(ts.ExecutionPlan(), None, cache_ops=[])
-            assert pool.layerwise_load_tracker.consumer_indices == ()
+
+        assert not harness.executor.load_stream.query()
+        torch.cuda.synchronize()
+        assert [int(ack.op_id) for ack in handle.poll_cache_results()] == [
+            int(op_id) for op_id in ops.replay_load.op_ids
+        ]
+        assert torch.equal(result, expected_result)
+        _assert_global_page_contents(
+            backend, staged, page=page, hit=hit, tail_slots=tail_slots
+        )
+        _assert_replay_wait_scope(
+            harness,
+            replay_ids,
+            expected_result,
+            bucket=bucket,
+            per_layer=tracker_at_capture and declared,
+        )
+        assert pool.layerwise_load_tracker.consumer_indices
+        handle.execute(ts.ExecutionPlan(), None, cache_ops=[])
+        assert pool.layerwise_load_tracker.consumer_indices == ()
     finally:
         owner.release_graphs()
         handle.shutdown_cache()
