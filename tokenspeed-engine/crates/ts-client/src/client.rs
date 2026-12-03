@@ -826,17 +826,24 @@ impl EngineClient {
             .or_default()
             .clone();
         let _turn = turn.lock().await;
-        if let Some(reason) = self.shared.closed() {
-            return Err(Error::Unavailable(reason));
-        }
         let (done, replies) = oneshot::channel();
-        lock(&self.shared.controls).insert(
-            tag,
-            ControlWaiter {
-                replies: Vec::new(),
-                done,
-            },
-        );
+        {
+            // `close` publishes its reason and then clears this map, so the
+            // check shares a lock with the insert: a close landing between
+            // the two would leave a waiter nobody completes. `generate` holds
+            // `requests` the same way.
+            let mut controls = lock(&self.shared.controls);
+            if let Some(reason) = self.shared.closed() {
+                return Err(Error::Unavailable(reason));
+            }
+            controls.insert(
+                tag,
+                ControlWaiter {
+                    replies: Vec::new(),
+                    done,
+                },
+            );
+        }
         let frames = EngineRequest::Control(Box::new(request)).to_frames();
         for engine in 0..self.shared.engines.len() {
             if let Err(error) = self.shared.send(engine, frames.clone()).await {
