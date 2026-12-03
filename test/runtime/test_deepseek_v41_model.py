@@ -34,6 +34,7 @@ import math
 import os
 import re
 import sys
+import time
 import weakref
 from contextlib import contextmanager
 from copy import copy
@@ -51,6 +52,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from tokenspeed_kernel.numerics.torch.residual import torch_mhc_mixes
 from tokenspeed_kernel.ops.gemm import (
+    dsv4_linear_fp32,
     fp8_projection,
     grouped_fp8_projection,
     grouped_fp8_projection_quantize_fp8,
@@ -290,7 +292,10 @@ class _Backend:
     def decoder_view(self):
         return self.view
 
-    def compress(self, owner, content, scores, mode, norm_weight, norm_eps):
+    def compress(
+        self, owner, content, scores, mode, norm_weight, norm_eps, pair_plan=None
+    ):
+        assert pair_plan is None
         assert content.dtype == scores.dtype == torch.float32
         positions, requests = self.meta.positions, self.meta.request_indices
         self.projections[owner] = (content.clone(), scores.clone())
@@ -348,8 +353,10 @@ class _Backend:
         fused_decode_groups,
         out_rope_cache,
         key_rows=None,
+        fp8_out=None,
     ):
         assert key_rows is None
+        assert fp8_out is None
         self.calls.append(
             (
                 layer_id,
@@ -1551,7 +1558,9 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
             reduce_output,
             hidden_codes=None,
             hidden_scales=None,
+            decoder_view=None,
         ):
+            assert decoder_view is None
             assert reduce_output and hidden_codes is None and hidden_scales is None
             return x.sin() if keep is None else x[keep].sin()
 
@@ -2429,6 +2438,47 @@ def test_decoder_narrowing_projects_global_from_all_rows_then_runs_the_tail(
     assert torch.isfinite(actual).all()
 
 
+def test_published_ced_source_narrows_and_lands_decoder_rows(monkeypatch):
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    model = DeepseekV41Model(
+        _config(), _mapping(0, 1, 1), None, "model", host_table=False
+    )
+    model.dspark_capture_layers = (19, 20)
+    # Exercise the published-source branch on CPU without fused CUDA weights.
+    monkeypatch.setattr(model, "_decoder_starts_at_source", lambda ctx: True)
+    source = model.allocate_decoder_state(9)
+    target = model.allocate_decoder_state(9)
+    for activation in (source.hidden, source.pre_mix, *source.captured):
+        activation.normal_()
+    source.hashes = torch.arange(9).view(9, 1, 1)
+    source.engram_token_mask = torch.ones(9, dtype=torch.bool)
+
+    backend, tables = _backend("cpu", 2), _tables("cpu")
+    ctx = _ctx(backend, 7, ForwardMode.EXTEND)
+    ctx.bs = ctx.num_extends = 2
+    for prompts, outputs, keep in (
+        ([4, 3], 2, list(range(7))),
+        ([5, 3], 1, [3, 4, 5, 6]),
+        ([5, 4], 0, []),
+    ):
+        meta = _extend(backend, tables, [4, 3], [0, 0], [0, 0], prompts)
+        source.positions[:7].copy_(meta.positions)
+        ctx.output_layout = ForwardOutputLayout(2, outputs, 0, 1)
+        narrowed = model.narrowing_forward(source, ctx)
+        assert narrowed.rows == len(keep)
+        assert narrowed.hashes is None and narrowed.engram_token_mask is None
+        narrowed.land_into(target)
+        for original, landed in zip(
+            (source.hidden, source.pre_mix, source.positions, *source.captured),
+            (target.hidden, target.pre_mix, target.positions, *target.captured),
+            strict=True,
+        ):
+            torch.testing.assert_close(
+                landed[: len(keep)], original[keep], rtol=0, atol=0
+            )
+            assert not landed[len(keep) :].any()
+
+
 def test_staged_forward_pads_like_the_prefill_graph(monkeypatch):
     """The four stages compose to ``forward`` under the prefill graph's padding
     contract: the narrowing stage accepts an encoder state padded past the
@@ -3070,6 +3120,50 @@ def test_cuda_fp8_weight_update_preserves_graph(monkeypatch):
             torch.testing.assert_close(captured, expected, rtol=0, atol=0)
     finally:
         pdl_enabled(previous_pdl)
+
+
+def _capture_prefill_stage_with_pinned_allocator(_rank):
+    from tokenspeed.runtime.execution.breakable_cuda_graph import (
+        BreakableCapture,
+        active_forward,
+    )
+
+    backend = _backend("cuda", 1)
+    tables = _tables("cuda")
+    capacity = 16
+
+    def batch(rows):
+        _extend(backend, tables, [rows], [0], [0], [rows])
+        return _ctx(backend, rows, ForwardMode.EXTEND)
+
+    ctx = batch(capacity)
+    backend.prepare_prefill_stage(ctx, capacity, decoder=False)
+    counts = torch.empty_like(backend.prefill_stage.counts)
+    torch.cuda.synchronize()
+    graph = BreakableCapture(run_segments_while_capturing=True)
+    with active_forward(ctx), graph:
+        for _ in range(8):
+            # Queue work ahead of the upload, then leave the next capture
+            # segment open while the pinned allocator polls outstanding copies.
+            torch.cuda._sleep(5_000_000)
+            backend.prepare_prefill_stage(ctx, capacity, decoder=False)
+            time.sleep(0.005)
+            counts.copy_(backend.prefill_stage.counts)
+
+    with active_forward(batch(3)):
+        graph.replay()
+    assert counts.tolist() == [3, 3]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None, reason="requires CUDA"
+)
+def test_prefill_stage_descriptor_capture_with_pinned_allocator(monkeypatch):
+    # The spawned process reads the service's host allocator setting at startup.
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.delenv("PYTORCH_HIP_ALLOC_CONF", raising=False)
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "pinned_use_background_threads:True")
+    torch.multiprocessing.spawn(_capture_prefill_stage_with_pinned_allocator, nprocs=1)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -5113,3 +5207,133 @@ def test_mega_moe_takes_the_shared_expert_once(monkeypatch, caplog, case):
         shared.down_proj.weight_scale_inv,
     )
     assert all(t.data_ptr() == p.data_ptr() for t, p in zip(tensors, params))
+
+
+class _TinyCompressorAndLayerWarmupModel(BaseCausalLM):
+    """Real compressor and decoder layer behind V4.1 post_quant_warmup."""
+
+    def __init__(self, config):
+        mapping = _mapping(0, 1, 1)
+        super().__init__(config=SimpleNamespace(), mapping=mapping, encoder_only=True)
+        self.compressor = v41.DeepseekV41Compressor(config, 2, "compressor")
+        self.layer = DeepseekV41DecoderLayer(
+            config,
+            mapping,
+            0,
+            0,
+            None,
+            "layers.0",
+            None,
+            None,
+            None,
+        )
+        _initialize(self)
+
+    def post_load_weights(self):
+        DeepseekV41ForCausalLM.post_load_weights(self)
+
+    def post_quant_warmup(self):
+        DeepseekV41ForCausalLM.post_quant_warmup(self)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_post_quant_warmup_warms_mhc_and_caches_compressor_kernels(monkeypatch):
+    """Warm compressor and MegaMHC layers, checking zero compressor CuTe JITs.
+
+    Runs ``post_quant_warmup`` across a real ratio-2 compressor and decoder
+    layer, then verifies that subsequent off-bucket ``dsv4_linear_fp32``
+    compressor calls trigger zero CuTe-DSL compilations and match FP32
+    reference outputs. DeepGEMM MegaMHC calls are exercised during warmup and
+    separate unit tests; they are not tracked by ``assert_no_cute_compile``.
+    """
+    import importlib.util
+    from contextlib import nullcontext
+
+    from tokenspeed_kernel.thirdparty.cute_dsl.ll_bf16 import ll_bf16_router
+
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    monkeypatch.setitem(global_server_args_dict, "dense_gemm_backend", "auto")
+    monkeypatch.setattr(v41, "_max_forward_tokens", lambda: 64)
+    config = _config()
+    config.hidden_size = 1024
+    config.num_attention_heads = config.o_groups = 4
+    config.q_lora_rank = config.o_lora_rank = 64
+    config.moe_intermediate_size = 256
+    config.engram_layer_ids = []
+
+    with torch.device("cuda"):
+        model = _TinyCompressorAndLayerWarmupModel(config)
+
+    compile_check = nullcontext()
+    if current_platform().is_nvidia and ll_bf16_router.is_available():
+        helper_path = (
+            Path(__file__).resolve().parents[2]
+            / "tokenspeed-kernel"
+            / "test"
+            / "utils.py"
+        )
+        helper_spec = importlib.util.spec_from_file_location(
+            "v41_model_kernel_test_utils", helper_path
+        )
+        helper = importlib.util.module_from_spec(helper_spec)
+        helper_spec.loader.exec_module(helper)
+        ll_bf16_router._dotprod.clear()
+        ll_bf16_router._splitk.clear()
+        compile_check = helper.assert_no_cute_compile()
+
+    model.post_quant_warmup()
+
+    weight = model.compressor.wkv_wgate.weight
+    with compile_check:
+        for tokens in (1, 5, 16, 17, 24, 32, 64):
+            x = torch.randn(
+                (tokens, config.hidden_size), dtype=torch.bfloat16, device="cuda"
+            )
+            out = dsv4_linear_fp32(x, weight, override=None, solution=None)
+            ref = F.linear(x.float(), weight.float())
+            torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+def test_mega_mhc_warmup_counts_cover_decode_and_dynamic_prefill_buckets():
+    """Verify MegaMHC warmup counts scale dynamically beyond 8192 tokens."""
+    assert v41._mega_mhc_warmup_counts(0) == []
+    assert v41._mega_mhc_warmup_counts(1) == [1]
+    assert v41._mega_mhc_warmup_counts(16) == list(range(1, 17))
+    assert v41._mega_mhc_warmup_counts(64) == [*range(1, 17), 24, 32, 48, 64]
+    counts_20k = v41._mega_mhc_warmup_counts(20000)
+    assert counts_20k == sorted(set(counts_20k))
+    assert counts_20k[0] == 1 and counts_20k[-1] == 20000
+    for expected in (
+        1,
+        16,
+        24,
+        32,
+        48,
+        64,
+        96,
+        128,
+        768,
+        4096,
+        6144,
+        8192,
+        12288,
+        16384,
+        20000,
+    ):
+        assert expected in counts_20k
+
+
+def test_warmup_mega_mhc_stops_after_ineligible_probe(monkeypatch):
+    """Stop MegaMHC warmup after m=1 when the kernel is ineligible."""
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    config = _config()
+    config.hidden_size = 1024
+    config.num_attention_heads = config.o_groups = 4
+    config.q_lora_rank = config.o_lora_rank = 64
+    config.moe_intermediate_size = 256
+    config.engram_layer_ids = []
+    model = _TinyCompressorAndLayerWarmupModel(config)
+    # CPU layers are ineligible for MegaMHC; a 10M-token limit would OOM if
+    # _warmup_mega_mhc allocated full buffers instead of probing m=1 first.
+    v41._warmup_mega_mhc([model.layer], max_tokens=10_000_000)

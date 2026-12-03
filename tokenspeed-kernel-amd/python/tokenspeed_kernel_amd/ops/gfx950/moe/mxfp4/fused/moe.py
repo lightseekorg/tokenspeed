@@ -27,9 +27,12 @@ precomputed top-k."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from typing import NamedTuple, Optional
 
 import torch
+from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import triton
 from tokenspeed_kernel_amd.ops.gfx950.moe._common import (
     FnSpecs,
@@ -97,6 +100,8 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.warp_decode import (
     _warp_decode_precomputed_situ_dedup_stage1_kernel,
     _warp_decode_precomputed_situ_sorted_stage1_kernel,
     _warp_decode_precomputed_situ_stage1_kernel,
+    _warp_decode_sorted_fused_kernel,
+    _warp_decode_sorted_stage1_splitk_kernel,
     _warp_decode_sorted_stage2_fp8_mxfp4_kernel,
     _warp_decode_stage2_fp8_mxfp4_kernel,
 )
@@ -262,10 +267,10 @@ _PRECOMPUTED_MFMA_MIN_M = 4
 # a batch fills those tiles. Speculative decode never does: with EAGLE3 the
 # decode width is concurrency x num_draft_tokens, so a Kimi-K3 batch of 8 is 32
 # rows spread over hundreds of experts and the tiles are almost entirely
-# padding, so speculative-verify widths take the warp decode. The bound follows
-# the Iris K3 fused decode rows to 192, so 48 requests' 4-token verify stays
-# here.
-_SITU_WARP_DECODE_MAX_M = 192
+# padding, so speculative-verify widths take the warp decode. 288 keeps 48
+# requests' 6-token verify here, where the sorted tiles still beat package
+# prefill.
+_SITU_WARP_DECODE_MAX_M = 288
 
 
 _ROUTE_OWNED_MIN_M = 1
@@ -316,15 +321,26 @@ _A8W4_STAGE2_NUM_WARPS = 1
 # 2..16-row route-direct batches run repeated experts once (verify routes overlap ~28%).
 _A8W4_STAGE1_DEDUP_MIN_M = 2
 _A8W4_STAGE1_DEDUP_MAX_M = 16
-# From two 4-token verify requests, sorted expert tiles beat the per-route decode.
-_A8W4_SORTED_MIN_CONCURRENCY = 2
-_A8W4_SORTED_MIN_DRAFT_TOKENS = 4
-_A8W4_SORTED_STAGE1_MIN_M = _A8W4_SORTED_MIN_CONCURRENCY * _A8W4_SORTED_MIN_DRAFT_TOKENS
+# From two rows, sorted expert tiles beat the per-route decode.
+_A8W4_SORTED_STAGE1_MIN_M = 2
 # The decode rows that sort their routes by expert, padding each expert to a
 # multiple of this block; a sort made upstream in that layout replaces their own.
 A8W4_SORTED_DECODE_ROWS = range(_A8W4_SORTED_STAGE1_MIN_M, _SITU_WARP_DECODE_MAX_M + 1)
 A8W4_SORT_BLOCK_SIZE = 16
-_A8W4_SORTED_XCD_SWIZZLE = 1
+# From this many rows, N16 W13 splits K across a CTA's warps
+# (register-streamed, no LDS ring).
+_A8W4_SORTED_STAGE1_SPLITK_MIN_M = 24
+_A8W4_SORTED_STAGE1_SPLIT_K = 4
+_A8W4_SORTED_STAGE1_SPLITK_BLOCK_N = 64
+# Deal the valid 16-row blocks' tiles to this many XCDs in contiguous runs, so
+# a block's tiles and an expert's blocks share one L2.
+_A8W4_SORTED_VALID_XCDS = 8
+# These rows run W13 and W2 of the N16 sorted decode in one launch, ordered by
+# ready counters; larger batches fill the GPU with either stage alone.
+_A8W4_SORTED_FUSED_ROWS = range(16, 49)
+_SORTED_READY_STRIDE = 32  # int32 words: each block's counters own a 128-byte line
+_SORTED_READY: dict[torch.device, torch.Tensor] = {}
+_SORTED_READY_REGION: Callable[[], AbstractContextManager[object]] = nullcontext
 _A8W4_SORTED_STAGE2_N_TILES = 4
 # Through this many tokens, 64-column warp tiles spread W2 over more programs.
 _A8W4_SORTED_STAGE2_NARROW_MAX_M = 48
@@ -414,6 +430,59 @@ def _n16_situ_bank(w13_weight, w2_weight, w13_mx_scale, w2_mx_scale):
     if not isinstance(w13_weight, torch.Tensor) or w13_weight.ndim != 6:
         return None
     return n16_mxfp4_shape(w13_weight, w13_mx_scale, w2_weight, w2_mx_scale)
+
+
+def set_sorted_ready_region(
+    region: Callable[[], AbstractContextManager[object]],
+) -> None:
+    """Allocate the one-launch sorted decode's ready counters inside ``region()``.
+
+    The counters are process-wide and keep their values across calls, so a
+    runtime that releases memory passes a scope that preserves their storage,
+    before the first decode.
+
+    Args:
+        region: Zero-argument factory returning the context manager entered
+            when the persistent ready-counter storage is first allocated.
+    """
+    global _SORTED_READY_REGION
+    _SORTED_READY_REGION = region
+
+
+def _sorted_ready_counters(device: torch.device, blocks: int) -> torch.Tensor | None:
+    """The ready counters of the one-launch sorted decode, else None.
+
+    Every launch leaves each counter at a multiple of the kernel's period, so
+    the device's launches share one buffer;
+    they must not run concurrently (the routed experts stay on the forward
+    stream). The buffer is allocated outside graph capture, at the first eager
+    call, for the largest decode batch, inside the region
+    :func:`set_sorted_ready_region` registered.
+    """
+    ready = _SORTED_READY.get(device)
+    if ready is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
+            _max_padded_route_capacity,
+        )
+
+        max_blocks = (
+            _max_padded_route_capacity(
+                _SITU_WARP_DECODE_MAX_M * 16, 896, A8W4_SORT_BLOCK_SIZE
+            )
+            // A8W4_SORT_BLOCK_SIZE
+        )
+        with _SORTED_READY_REGION():
+            ready = torch.zeros(
+                max(max_blocks, blocks) * _SORTED_READY_STRIDE,
+                dtype=torch.int32,
+                device=device,
+            )
+        _SORTED_READY[device] = ready
+    if ready.numel() < blocks * _SORTED_READY_STRIDE:
+        return None
+    return ready
 
 
 def gluon_mxfp4_fp8_precomputed_situ(
@@ -593,6 +662,10 @@ def gluon_mxfp4_fp8_precomputed_situ(
             1, 2
         )
         w2_scale = w2_mx_scale.view(num_local_experts, N // 32, -1).transpose(1, 2)
+        # N16 stage 2 narrows its expert-scaled weight and scale byte offsets
+        # to int32 for faster buffer loads. Reject a bank that could wrap them.
+        if w2_raw.numel() >= 1 << 31 or w2_scale.numel() * 4 >= 1 << 31:
+            raise ValueError("N16 W2 weight and scale offsets must fit int32")
         # The N16 decode paths read only the expert stride of each bank.
         w13_strides = (w13_raw.stride(0), two_i, 1)
         w2_strides = (w2_raw.stride(0), N, 1)
@@ -728,8 +801,36 @@ def gluon_mxfp4_fp8_precomputed_situ(
             dtype=torch.float8_e4m3fn,
             device=hidden_states.device,
         )
-        grid = (int(sorted_expert_ids.shape[0]) * triton.cdiv(two_i, block_n),)
-        _warp_decode_precomputed_situ_sorted_stage1_kernel[grid](
+    sorted_ready = None
+    if (
+        use_sorted_route_tiles
+        and M in _A8W4_SORTED_FUSED_ROWS
+        and w_layout == W_LAYOUT_N16.value
+    ):
+        sorted_ready = _sorted_ready_counters(
+            hidden_states.device, int(sorted_expert_ids.shape[0])
+        )
+    split_k = _A8W4_SORTED_STAGE1_SPLIT_K
+    # One step ahead in the fused launch: fewer registers keep more programs
+    # of both stages resident.
+    prefetch = 1 if sorted_ready is not None else 2
+    use_splitk = (
+        use_sorted_route_tiles
+        and (sorted_ready is not None or M >= _A8W4_SORTED_STAGE1_SPLITK_MIN_M)
+        and w_layout == W_LAYOUT_N16.value
+        and D % (128 * split_k) == 0
+        and D // (128 * split_k) >= prefetch
+        and i_dim % (_A8W4_SORTED_STAGE1_SPLITK_BLOCK_N // 2) == 0
+        and x_fp8.stride(1) == 1
+        and split_k == num_warps
+    )
+    if use_splitk and sorted_ready is None:
+        _warp_decode_sorted_stage1_splitk_kernel[
+            (
+                int(sorted_expert_ids.shape[0])
+                * (2 * i_dim // _A8W4_SORTED_STAGE1_SPLITK_BLOCK_N),
+            )
+        ](
             x_fp8.view(torch.uint8),
             w13_raw,
             w13_scale,
@@ -741,34 +842,66 @@ def gluon_mxfp4_fp8_precomputed_situ(
             D,
             i_dim,
             x_fp8.stride(0),
-            x_fp8.stride(1),
             w13_strides[0],
-            w13_strides[1],
-            w13_strides[2],
             w13_scale.stride(0),
-            w13_scale.stride(-2),
-            w13_scale.stride(-1),
             inter.stride(0),
-            inter.stride(1),
             x_scale,
             inter_scale,
-            dummy_bias,
             TOPK=TOPK,
-            BLOCK_K=block_k,
-            BLOCK_N=block_n,
-            BLOCK_M=16,
-            NUM_BUFFERS=num_buffers,
-            NUM_WARPS=num_warps,
-            W_LAYOUT=w_layout,
-            EVEN_K=even_k,
-            HAS_BIAS=False,
+            K_ITERS=D // (128 * split_k),
+            SPLIT_K=split_k,
+            PREFETCH=prefetch,
+            BLOCK_N=_A8W4_SORTED_STAGE1_SPLITK_BLOCK_N,
             SITU_BETA=float(situ_beta),
             SITU_LINEAR_BETA=float(situ_linear_beta),
             EXPERT_START=expert_start,
             NUM_LOCAL_EXPERTS=num_local_experts,
-            XCD_SWIZZLE=_A8W4_SORTED_XCD_SWIZZLE,
-            num_warps=num_warps,
+            VALID_XCDS=_A8W4_SORTED_VALID_XCDS,
+            num_warps=split_k,
         )
+    elif use_sorted_route_tiles:
+        if sorted_ready is None:
+            grid = (int(sorted_expert_ids.shape[0]) * triton.cdiv(two_i, block_n),)
+            _warp_decode_precomputed_situ_sorted_stage1_kernel[grid](
+                x_fp8.view(torch.uint8),
+                w13_raw,
+                w13_scale,
+                sorted_ids,
+                sorted_expert_ids,
+                num_valid_ids,
+                inter,
+                M,
+                D,
+                i_dim,
+                x_fp8.stride(0),
+                x_fp8.stride(1),
+                w13_strides[0],
+                w13_strides[1],
+                w13_strides[2],
+                w13_scale.stride(0),
+                w13_scale.stride(-2),
+                w13_scale.stride(-1),
+                inter.stride(0),
+                inter.stride(1),
+                x_scale,
+                inter_scale,
+                dummy_bias,
+                TOPK=TOPK,
+                BLOCK_K=block_k,
+                BLOCK_N=block_n,
+                BLOCK_M=16,
+                NUM_BUFFERS=num_buffers,
+                NUM_WARPS=num_warps,
+                W_LAYOUT=w_layout,
+                EVEN_K=even_k,
+                HAS_BIAS=False,
+                SITU_BETA=float(situ_beta),
+                SITU_LINEAR_BETA=float(situ_linear_beta),
+                EXPERT_START=expert_start,
+                NUM_LOCAL_EXPERTS=num_local_experts,
+                VALID_XCDS=_A8W4_SORTED_VALID_XCDS,
+                num_warps=num_warps,
+            )
     else:
         grid = (M * triton.cdiv(two_i, block_n) * TOPK,)
         stage1_kernel = (
@@ -825,45 +958,112 @@ def gluon_mxfp4_fp8_precomputed_situ(
         sorted_stage2_block_n = sorted_stage2_num_warps * (
             64 if M <= _A8W4_SORTED_STAGE2_NARROW_MAX_M else 128
         )
-        sorted_stage2_programs = int(sorted_expert_ids.shape[0]) * triton.cdiv(
-            N, sorted_stage2_block_n
-        )
-        _warp_decode_sorted_stage2_fp8_mxfp4_kernel[(sorted_stage2_programs,)](
-            inter,
-            w2_raw,
-            w2_scale,
-            sorted_ids,
-            sorted_weights,
-            sorted_expert_ids,
-            num_valid_ids,
-            partial,
-            M,
-            N,
-            n_phys_w2,
-            i_dim,
-            inter.stride(0),
-            inter.stride(1),
-            w2_strides[0],
-            w2_strides[1],
-            w2_strides[2],
-            w2_scale.stride(0),
-            w2_scale.stride(-2),
-            w2_scale.stride(-1),
-            partial.stride(0),
-            partial.stride(1),
-            inter_scale,
-            I_PACKED=i_dim // 2,
-            TOPK=TOPK,
-            BLOCK_M=16,
-            BLOCK_K=128,
-            BLOCK_N=sorted_stage2_block_n,
-            NUM_WARPS_N=sorted_stage2_num_warps,
-            W_LAYOUT=w_layout,
-            EXPERT_START=expert_start,
-            NUM_LOCAL_EXPERTS=num_local_experts,
-            XCD_SWIZZLE=_A8W4_SORTED_XCD_SWIZZLE,
-            num_warps=sorted_stage2_num_warps,
-        )
+        sorted_blocks = int(sorted_expert_ids.shape[0])
+        sorted_stage2_programs = sorted_blocks * triton.cdiv(N, sorted_stage2_block_n)
+        if sorted_ready is not None:
+            if use_splitk:
+                block_n = _A8W4_SORTED_STAGE1_SPLITK_BLOCK_N
+            num_n1 = triton.cdiv(two_i, block_n)
+            _warp_decode_sorted_fused_kernel[
+                (sorted_blocks * num_n1 + sorted_stage2_programs,)
+            ](
+                x_fp8.view(torch.uint8),
+                w13_raw,
+                w13_scale,
+                w2_raw,
+                w2_scale,
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                inter,
+                partial,
+                sorted_ready,
+                M,
+                D,
+                N,
+                i_dim,
+                sorted_blocks,
+                x_fp8.stride(0),
+                x_fp8.stride(1),
+                w13_strides[0],
+                w13_strides[1],
+                w13_strides[2],
+                w13_scale.stride(0),
+                w13_scale.stride(-2),
+                w13_scale.stride(-1),
+                inter.stride(0),
+                inter.stride(1),
+                w2_strides[0],
+                w2_strides[1],
+                w2_strides[2],
+                w2_scale.stride(0),
+                w2_scale.stride(-2),
+                w2_scale.stride(-1),
+                partial.stride(0),
+                partial.stride(1),
+                x_scale,
+                inter_scale,
+                dummy_bias,
+                TOPK=TOPK,
+                BLOCK_K1=block_k,
+                BLOCK_N1=block_n,
+                NUM_BUFFERS=num_buffers,
+                NUM_WARPS=num_warps,
+                BLOCK_N2=sorted_stage2_block_n,
+                EVEN_K=even_k,
+                SITU_BETA=float(situ_beta),
+                SITU_LINEAR_BETA=float(situ_linear_beta),
+                EXPERT_START=expert_start,
+                NUM_LOCAL_EXPERTS=num_local_experts,
+                DIRECT_STORE=True,
+                READY_STRIDE=_SORTED_READY_STRIDE,
+                I_PACKED=i_dim // 2,
+                NUM_N1=num_n1,
+                STAGE1_SPLITK=use_splitk,
+                K_ITERS=D // (128 * split_k),
+                PREFETCH=prefetch,
+                VALID_XCDS=_A8W4_SORTED_VALID_XCDS,
+                num_warps=num_warps,
+                **extern_compile_options(),
+            )
+        else:
+            _warp_decode_sorted_stage2_fp8_mxfp4_kernel[(sorted_stage2_programs,)](
+                inter,
+                w2_raw,
+                w2_scale,
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                partial,
+                M,
+                N,
+                n_phys_w2,
+                i_dim,
+                inter.stride(0),
+                inter.stride(1),
+                w2_strides[0],
+                w2_strides[1],
+                w2_strides[2],
+                w2_scale.stride(0),
+                w2_scale.stride(-2),
+                w2_scale.stride(-1),
+                partial.stride(0),
+                partial.stride(1),
+                inter_scale,
+                I_PACKED=i_dim // 2,
+                TOPK=TOPK,
+                BLOCK_M=16,
+                BLOCK_K=128,
+                BLOCK_N=sorted_stage2_block_n,
+                NUM_WARPS_N=sorted_stage2_num_warps,
+                W_LAYOUT=w_layout,
+                EXPERT_START=expert_start,
+                NUM_LOCAL_EXPERTS=num_local_experts,
+                VALID_XCDS=_A8W4_SORTED_VALID_XCDS,
+                num_warps=sorted_stage2_num_warps,
+            )
         if defer_topk_reduce:
             # Without EP all routes are local, so every slot row is written.
             return partial

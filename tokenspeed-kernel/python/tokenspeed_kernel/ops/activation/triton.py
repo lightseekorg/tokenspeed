@@ -1355,6 +1355,47 @@ def _rmsnorm_gated_kernel(
     tl.store(out_row + idx, y.to(out_ptr.dtype.element_ty), mask=mask_h[:, None])
 
 
+@triton.jit(do_not_specialize=["total_rows"])
+def _rmsnorm_gated_rows_kernel(
+    x_ptr,
+    gate_ptr,
+    weight_ptr,
+    out_ptr,
+    eps,
+    gate_stride,
+    total_rows,
+    num_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    """``_rmsnorm_gated_kernel`` over ``BLOCK_R`` (token, head) rows per program.
+
+    Heads are not padded to a power of two. One wave over ``BLOCK_R`` rows,
+    the per-token kernel's per-wave share of its padded heads, lays a head's
+    values on lanes as that kernel does, so the sums of squares (and every
+    output bit) match it.
+    """
+    rows = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
+    mask = rows < total_rows
+    rows = rows.to(tl.int64)
+    offs_d = tl.arange(0, head_dim)
+    gate_rows = (rows // num_heads) * gate_stride + (rows % num_heads) * head_dim
+    idx = rows[:, None] * head_dim + offs_d[None, :]
+    w = tl.load(weight_ptr + offs_d).to(tl.float32)
+    g = tl.load(
+        gate_ptr + gate_rows[:, None] + offs_d[None, :], mask=mask[:, None], other=0.0
+    ).to(tl.float32)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+        tl.extra.cuda.gdc_wait()
+    x = tl.load(x_ptr + idx, mask=mask[:, None], other=0.0).to(tl.float32)
+    var = tl.sum(x * x, axis=1) / head_dim
+    rsig = tl.math.rsqrt(var + eps)
+    y = x * rsig[:, None] * w[None, :] * tl.sigmoid(g)
+    tl.store(out_ptr + idx, y.to(out_ptr.dtype.element_ty), mask=mask[:, None])
+
+
 def rmsnorm_gated_sigmoid(
     x: torch.Tensor,
     gate: torch.Tensor,
@@ -1383,6 +1424,26 @@ def rmsnorm_gated_sigmoid(
     assert x.is_contiguous() and gate.shape == x.shape and gate.stride(-1) == 1
     out = torch.empty_like(x)
     pdl_kwargs = {"launch_pdl": True} if enable_pdl else {}
+    block_h = triton.next_power_of_2(num_heads)
+    # Below four padded heads the per-token kernel splits a head across waves.
+    if current_platform().is_amd and block_h >= 4:
+        total_rows = x.shape[0] * num_heads
+        _rmsnorm_gated_rows_kernel[(triton.cdiv(total_rows, block_h // 4),)](
+            x,
+            gate,
+            weight,
+            out,
+            eps,
+            gate.stride(0),
+            total_rows,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            BLOCK_R=block_h // 4,
+            ENABLE_PDL=enable_pdl,
+            num_warps=1,
+            **pdl_kwargs,
+        )
+        return out
     _rmsnorm_gated_kernel[(x.shape[0],)](
         x,
         gate,
@@ -1392,7 +1453,7 @@ def rmsnorm_gated_sigmoid(
         gate.stride(0),
         num_heads=num_heads,
         head_dim=head_dim,
-        BLOCK_H=triton.next_power_of_2(num_heads),
+        BLOCK_H=block_h,
         ENABLE_PDL=enable_pdl,
         num_warps=4,
         **pdl_kwargs,

@@ -50,6 +50,10 @@ row count on the capture stream before capture, inside the normal runtime
 warmup. Use `tokenspeed_kernel.workspace.capture_session(graph)` when capturing
 standalone calls. Captured plans live with their graph owner. Graphs sharing
 a plan must replay in order; concurrent streams need their own warmed plans.
+The runtime registers its CPU-backed workspace allocation region for retained
+plans and their lazily created row metadata. Weight release/resume preserves
+these buffers' addresses and contents; standalone kernel calls use the ordinary
+Torch allocator unless they register a region.
 
 The adapter tests check both solutions against an FP32 reference. From the
 repo root:
@@ -267,6 +271,16 @@ scoring launch and selection, features included; the candidates leaf serves
 KVP decode and prefill. The prefill leaf gathers its workspace rows from the
 plane and takes no rows (`index_k_workspace_rows`), so query-context-parallel
 prefill refuses an mxfp4 plane at construction.
+
+`--indexer-logits-dtype bfloat16` selects BF16 head-weight reduction and
+logits for DeepGEMM's Blackwell FP8 and MXFP4 indexers, in prefill and decode.
+The default is `float32`. Top-k reads BF16 directly, and tiling counts two
+bytes per logit; KVP communicates only the selected scores, still in FP32.
+Explicit BF16 uses separate scoring and top-k because the fused FP8 scorers
+have fixed FP32 numerics.
+Scorers declare supported precisions through the `logits_dtype` trait and
+receive that dtype explicitly. The DSA entry points enforce it even for
+forced kernel overrides.
 
 `dsa_prefill_topk` also takes the index keys as rows already in
 workspace-row order instead of a plane (the query-context-parallel history

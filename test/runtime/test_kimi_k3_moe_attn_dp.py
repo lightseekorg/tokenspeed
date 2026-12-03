@@ -349,11 +349,12 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         num_global_tokens,
         max_num_tokens_per_gpu,
         do_finalize,
+        defer_topk_reduce,
     ):
         events.append("experts")
         assert num_global_tokens == 2 * capacity
         assert max_num_tokens_per_gpu == capacity
-        assert do_finalize
+        assert do_finalize and not defer_topk_reduce
         assert routing.router_logits is None
         if nvfp4:
             torch.testing.assert_close(routed[0], packed.reshape(-1, width // 2))

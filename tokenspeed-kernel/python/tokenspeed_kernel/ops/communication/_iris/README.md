@@ -62,6 +62,17 @@ reduce-scatter slots, and other workgroups reduce, all-gather and finish the
 attention boundary. The tail uses its own region, with each workgroup's epoch
 as the stage.
 
+Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
+output and mix AttnRes in one launch (`iris_k3attn_bank_twoshot`): the
+partials reduce into the bank's own Lamport mailbox, and per-row finishers
+wait for their row's reduced blocks, score the block snapshots, fold the mix
+and apply the output norm, writing the residual and the MoE input. It serves
+up to 288 rows, as far as the producer-direct heap allows, and stays off from
+192 rows with ten or more valid blocks, where the separate reduce and mix are
+faster. The gathered MoE tail's finishers likewise mix the next layer's
+attention input over its snapshots and store the residual into the snapshot a
+block-write layer owes, so that layer skips its own mix.
+
 `residual_rmsnorm.py` reduces BF16 rows fused with the residual add and
 RMSNorm, for callers that prepare it per group and width (draft layers). Each
 row has an owner that receives the partials, reduces, and pushes the reduced

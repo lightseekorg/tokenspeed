@@ -86,8 +86,7 @@ impl Progress {
             .name("ts-peer-shards".into())
             .spawn(move || {
                 if let Some(w) = wake {
-                    w.0.set(thread::current())
-                        .expect("one registered peer worker");
+                    w.register();
                 }
                 let mut run = || -> Result<(), PeerError> {
                     while !stopped.load(Ordering::Acquire) {
@@ -121,13 +120,13 @@ impl Progress {
                             continue;
                         };
                         let mut c = control.lock();
-                        let report = c.report(Vec::new());
+                        let report = c.report();
                         let reports = if let Some((m, g)) = mesh.as_mut() {
                             m.all_gather(g, &report)?
                         } else {
                             vec![report]
                         };
-                        let (_, reports) = Control::unpack(&reports)?;
+                        let reports = Control::unpack(&reports)?;
                         let mut round = PeerRound {
                             now_us: now,
                             ..PeerRound::default()

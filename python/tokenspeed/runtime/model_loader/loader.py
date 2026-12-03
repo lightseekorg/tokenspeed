@@ -842,12 +842,12 @@ class DummyModelLoader(BaseModelLoader):
                 post_quant_warmup()
 
             # Post-processing can replace parameters (new layouts or dtypes);
-            # give those random values as well. This also overwrites the
-            # values a floating-point parameter's dummy initializer set, so a
-            # copy post-processing derived from such a parameter does not
-            # match it afterwards. Skip composite peer-weight views: finalize
-            # already copied and distributed the initialized owned shards and
-            # shared staging pools must not be overwritten across layers.
+            # give those random values as well. Parameters with custom dummy
+            # initializers keep their values, so post-processing copies and
+            # coupled quantized operands remain consistent. Skip composite
+            # peer-weight views: finalize already copied and distributed the
+            # initialized owned shards and shared staging pools must not be
+            # overwritten across layers.
             from tokenspeed.runtime.layers.moe.peer_weights import (
                 peer_weights_controller_for,
             )

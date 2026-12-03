@@ -1138,6 +1138,17 @@ class RopeScaling:
         return scaling
 
 
+def deepseek_yarn_native_positions(rope_scaling: dict[str, Any] | None) -> int | None:
+    """Return the unpadded DeepSeek YaRN table size, if applicable."""
+    if (
+        rope_scaling is None
+        or RopeScaling.type_from_dict(rope_scaling) != "deepseek_yarn"
+    ):
+        return None
+    scaling = RopeScaling.from_dict(rope_scaling)
+    return math.ceil(scaling.original_max_position_embeddings * scaling.factor)
+
+
 @dataclasses.dataclass(frozen=True)
 class _RopeCommonArgs:
     """Constructor arguments every rotary embedding shares."""

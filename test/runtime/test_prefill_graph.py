@@ -83,7 +83,9 @@ class TestPrefillCaptureArgsTest:
             combinations = [
                 (bucket, bs)
                 for bucket in buckets
-                for bs in resolve_prefill_capture_batch_sizes(config, bucket)
+                for bs in resolve_prefill_capture_batch_sizes(
+                    config, bucket, allow_empty_slots=False
+                )
             ]
             assert (combinations) == (
                 [
@@ -180,19 +182,37 @@ class TestPrefillCaptureArgsTest:
         with pytest.raises((TypeError), match=("prefill_graph_capture_batch_sizes")):
             ModelExecutorConfig(**config_args)
 
-        # Unset captures 4 requests, never more than max_num_seqs.
-        for sizes, max_num_seqs, expected in (
-            (None, 4, [4]),
-            (None, 2, [2]),
-            ([1, 2, 4], 4, [1, 2, 4]),
+        for sizes, max_num_seqs, dp_size, bucket, dense, indexed in (
+            (None, 64, 1, 2048, [4], [64]),
+            (None, 64, 1, 32, [4], [32]),
+            (None, 64, 2, 2048, [4], [32]),
+            (None, 2, 1, 1024, [2], [2]),
+            ([1, 2, 4], 64, 1, 2048, [1, 2, 4], [4]),
         ):
-            with subtests.test(capture_batch_sizes=sizes, max_num_seqs=max_num_seqs):
+            with subtests.test(
+                capture_batch_sizes=sizes,
+                max_num_seqs=max_num_seqs,
+                dp_size=dp_size,
+                token_bucket=bucket,
+            ):
                 config = ModelExecutorConfig(
                     **{**config_args, "max_num_seqs": max_num_seqs},
+                    data_parallel_size=dp_size,
                     prefill_graph_capture_batch_sizes=sizes,
                 )
                 assert (config.prefill_graph_capture_batch_sizes) is (sizes)
-                assert (resolve_prefill_capture_batch_sizes(config, 1024)) == (expected)
+                assert (
+                    resolve_prefill_capture_batch_sizes(
+                        config, bucket, allow_empty_slots=False
+                    )
+                    == dense
+                )
+                assert (
+                    resolve_prefill_capture_batch_sizes(
+                        config, bucket, allow_empty_slots=True
+                    )
+                    == indexed
+                )
 
 
 class TestPrefillCaptureStreamTest:
@@ -791,6 +811,7 @@ class TestDummyGroupTablesTest:
         assert (ib.input_start_offsets_buf[0].item()) == (0)
         assert (ib.input_start_offsets_buf[bs].item()) == (num_tokens)
         assert ib.active_request_mask_buf[:bs].all().item()
+        assert ctx.is_prefill_graph_dummy
         assert (ctx.attn_backend) is (pg.attn_backend)
         assert (ctx.token_to_kv_pool) is (pg.token_to_kv_pool)
         seen["ctx"] = ctx
@@ -1799,7 +1820,8 @@ class TestPrefillRoleGraphsTest:
             return self.prefill_graph.PrefillGraph(
                 model_runner=model_runner,
                 attn_backend=SimpleNamespace(
-                    admits_prefill_graph=lambda tokens, bs, mode: True
+                    prefill_graph_allows_empty_slots=False,
+                    admits_prefill_graph=lambda tokens, bs, mode: True,
                 ),
                 token_to_kv_pool=_fake_pool(runtime_contract=object()),
                 input_buffers=object(),

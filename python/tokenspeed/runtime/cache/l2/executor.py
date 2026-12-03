@@ -49,6 +49,8 @@ so under KVP each rank copies exactly the blocks it owns.
 
 from __future__ import annotations
 
+import math
+import mmap
 import os
 import threading
 from collections.abc import Iterable, Sequence
@@ -69,6 +71,7 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed.runtime.cache.host_allocation import (
     HOST_BUFFER_ALIGNMENT_BYTES,
     host_register_enabled,
+    registered_host_bytes,
 )
 from tokenspeed.runtime.cache.host_storage import (
     HostCacheStorage,
@@ -213,6 +216,8 @@ class HostCacheExecutor:
         l2_tier: bool,
         host_ratio: float,
         host_size_gb: float,
+        host_register_chunk_bytes: int,
+        host_register_serialize: bool,
         host_headroom_bytes: int | None = None,
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
@@ -239,6 +244,8 @@ class HostCacheExecutor:
             host_size_gb: L2 size in decimal gigabytes; overrides the ratio
                 when positive. Alignment may reduce whole blocks to avoid a
                 larger pinned bucket; one that exceeds Host memory is refused.
+            host_register_chunk_bytes: L2 registration chunk bytes; zero uses PyTorch.
+            host_register_serialize: Whether to serialize L2 registration across workers.
             snapshot_pool: The retraction snapshot pool's knobs as
                 ``ServerArgs`` resolved them, sized here against this
                 rank's layout (``resolve_retraction_pool``); a disabled
@@ -344,11 +351,23 @@ class HostCacheExecutor:
         share_bytes, share_source = host_memory_share(
             nprocs_per_node=nprocs_per_node, headroom_bytes=host_headroom_bytes
         )
+        chunked_registration = host_register_chunk_bytes > 0
+        if host_register_chunk_bytes < 0:
+            raise ValueError("Host registration chunk size must be nonnegative")
+        if chunked_registration and (not l2_tier or not current_platform().is_nvidia):
+            raise ValueError("Chunked Host registration requires NVIDIA CUDA L2")
+        if host_register_serialize and not chunked_registration:
+            raise ValueError("Serialized registration requires a positive chunk size")
         align_host_buffer = l2_tier and (
-            block_alignment > 1
+            chunked_registration
+            or block_alignment > 1
             or (current_platform().is_nvidia and host_register_enabled())
         )
-        alignment_padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align_host_buffer else 0
+        alignment_padding = (
+            HOST_BUFFER_ALIGNMENT_BYTES - 1
+            if align_host_buffer and not chunked_registration
+            else 0
+        )
         # Size each buffer using the effective pinned allocator configuration.
         pool_pinned_bytes = pinned_host_bytes(snapshot_bytes) + pinned_host_bytes(
             arena_bytes
@@ -382,14 +401,20 @@ class HostCacheExecutor:
                         host_lcm_blocks = aligned_blocks
         # The L2 blocks every rank's share holds beside the pool. Agreeing on
         # it is also a barrier: no rank pins before every rank read its share.
-        fitting_l2_blocks = (
-            largest_pinned_fit(
-                share_bytes - pool_pinned_bytes,
-                block_bytes=host_lcm_block_bytes,
-                padding_bytes=alignment_padding,
+        if chunked_registration:
+            room = max(0, share_bytes - pool_pinned_bytes)
+            fitting_l2_blocks = (
+                room // mmap.PAGESIZE * mmap.PAGESIZE
+            ) // host_lcm_block_bytes
+        else:
+            fitting_l2_blocks = (
+                largest_pinned_fit(
+                    share_bytes - pool_pinned_bytes,
+                    block_bytes=host_lcm_block_bytes,
+                    padding_bytes=alignment_padding,
+                )
+                // host_lcm_block_bytes
             )
-            // host_lcm_block_bytes
-        )
         if host_size_gb <= 0:
             # PP stages can cross different buckets; agree on the ratio's count.
             fitting_l2_blocks = min(fitting_l2_blocks, aligned_l2_blocks)
@@ -438,6 +463,19 @@ class HostCacheExecutor:
                     "--retraction-snapshot-ratio rather than "
                     "--retraction-snapshot-host-gb"
                 )
+        if chunked_registration:
+            unit = math.lcm(host_lcm_block_bytes, mmap.PAGESIZE)
+            effective_chunk_bytes = host_register_chunk_bytes // unit * unit
+            # PP stages can need different units. All ranks must reject a
+            # too-small limit before any peer allocates or joins later collectives.
+            if _min_over_ranks(effective_chunk_bytes, world_cpu_group) == 0:
+                raise ValueError(
+                    "Host registration chunk must fit a page-aligned group of "
+                    "LCM blocks on every rank: "
+                    f"limit={host_register_chunk_bytes} bytes, "
+                    f"this rank requires at least {unit} bytes"
+                )
+            host_register_chunk_bytes = effective_chunk_bytes
         validate_host_group_packing(
             self.host_group_packing,
             cpu_group=world_cpu_group,
@@ -445,7 +483,11 @@ class HostCacheExecutor:
         l2_bytes = host_lcm_blocks * host_lcm_block_bytes
         # Both tiers count against the one check, at the sizes they pin.
         l2_allocation_bytes = l2_bytes + alignment_padding
-        l2_pinned_bytes = pinned_host_bytes(l2_allocation_bytes)
+        l2_pinned_bytes = (
+            registered_host_bytes(l2_bytes)
+            if chunked_registration
+            else pinned_host_bytes(l2_allocation_bytes)
+        )
         check_host_memory(
             l2_pinned_bytes + pool_pinned_bytes,
             share_bytes=share_bytes,
@@ -469,6 +511,8 @@ class HostCacheExecutor:
                 num_host_lcm_blocks=host_lcm_blocks,
                 block_alignment=block_alignment,
                 align_host_buffer=align_host_buffer,
+                register_chunk_bytes=host_register_chunk_bytes,
+                register_serialize=host_register_serialize,
             )
             # Scheduler block ids on both ends of every L2 copy to this rank's
             # local ids.
@@ -495,6 +539,8 @@ class HostCacheExecutor:
                 num_host_lcm_blocks=snapshot_lcm_blocks,
                 block_alignment=block_alignment,
                 align_host_buffer=False,
+                register_chunk_bytes=0,
+                register_serialize=False,
             )
             self.snapshot_block_owners = BlockOwnerTranslation.for_host_pool(
                 self.layout,
@@ -688,17 +734,21 @@ class HostCacheExecutor:
             self._write_staging.acquire(min_staging_bytes, device)
             self._load_staging.acquire(min_staging_bytes, device)
 
-        if (snapshot_lcm_blocks or device.type == "npu") and io_backend == "kernel":
+        if (
+            l2_tier or snapshot_lcm_blocks or device.type == "npu"
+        ) and io_backend == "kernel":
             self._warmup_restore_transfers()
 
     def _warmup_restore_transfers(self) -> None:
-        """Warm each Host tier's unflagged H2D restore, preserving Device bytes."""
+        """Warm each Host tier's unflagged and layer-ready transfers cleanly."""
         # Host blocks must still be unassigned for this scratch round trip.
         # Warm one field-bearing group at a time so compact Host-parent writes
         # never overlap while every group's alignment variant compiles at init.
         group_indices = [
             i for i, group in enumerate(self.layout.groups) if group.fields
         ]
+        if not group_indices or self.layout.num_lcm_blocks < 1:
+            return
         for storage, geometry, lane in (
             (self.host_storage, self._transfer_geometry, self._restore_l2_lane),
             (
@@ -707,7 +757,7 @@ class HostCacheExecutor:
                 self._restore_pool_lane,
             ),
         ):
-            if storage is None:
+            if storage is None or storage.num_host_lcm_blocks < 1:
                 continue
             launch = dict(
                 device_buffers=self.layout.buffers,
@@ -717,10 +767,67 @@ class HostCacheExecutor:
                 prerequisite_stream=device_module.current_stream(),
                 backend=self.transfer_backend,
             )
+            warmed_layer_ready = False
             for group_index in group_indices:
                 lane.start_d2h([(group_index, 1, 1)], **launch)
                 lane.start_h2d([(group_index, 1, 1)], **launch)
                 self.load_stream.synchronize()
+                if (
+                    not warmed_layer_ready
+                    and storage is self.host_storage
+                    and self._load_workspaces
+                    and geometry.layer_slices
+                ):
+                    warmed_layer_ready = True
+                    self._warmup_l2_layer_ready(group_index, storage, geometry)
+
+    def _warmup_l2_layer_ready(self, group_index: int, storage, geometry) -> None:
+        """Warm the L2 layer-ready H2D kernel and layer spin waiter at init."""
+        workspace = self._load_workspaces[0]
+        device = self.layout.buffers[0].device
+        num_blocks, _ = workspace.load_block_transfers(
+            [(group_index, 1, 1)], geometry=geometry
+        )
+        with (
+            device_module.stream(self.load_stream),
+            self._memory_saver_adapter.named_region("cache_transfer"),
+        ):
+            mode = workspace.prepare_backend(
+                self.layout.buffers,
+                storage.host_buffer,
+                backend=self.transfer_backend,
+            )
+            if mode.layer_ready:
+                if mode.uses_device_tables:
+                    workspace.commit_block_transfers(
+                        num_blocks, device, non_blocking=False
+                    )
+                flags = workspace.prepare_layer_ready(
+                    len(geometry.layer_slices), device
+                )
+                transfer_cache_blocks(
+                    "h2d",
+                    self.layout.buffers,
+                    storage.host_buffer,
+                    geometry,
+                    workspace,
+                    self.load_stream,
+                    num_blocks=num_blocks,
+                    geometry_offset=0,
+                    num_geometry_rows=geometry.num_field_rows,
+                    backend=self.transfer_backend,
+                    layer_ready_flags=flags,
+                    grid_cap=None,
+                )
+                self.load_stream.synchronize()
+                # transfer_cache_blocks released every layer slot to 1, so this
+                # returns after one load.
+                wait_layer_ready(flags, 0)
+                if flags.numel() > 1:
+                    # Warm the non-16-byte-aligned slice class (4-byte offset)
+                    # used by multi-tracker consumer views.
+                    wait_layer_ready(flags[1:], 0)
+                device_module.current_stream().synchronize()
 
     def submit_write_backs(
         self, cache_ops: Sequence, *, prerequisite_stream, fence_stream

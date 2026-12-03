@@ -112,6 +112,7 @@ from tokenspeed.runtime.layers.quantization.utils import (
     block_dequant,
     should_exclude_quant_module,
 )
+from tokenspeed.runtime.layers.quantization.w8a16_fp8_block import W8A16Fp8BlockConfig
 from tokenspeed.runtime.layers.rotary_embedding import get_rope, yarn_get_mscale
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -225,7 +226,8 @@ class DeepseekV3MLP(GatedMLP):
     activation, all-gathered along its channels, so every output element is
     one full-K GEMM result and the layer's tail moves rows instead of
     summing partials (``CommManager(dense_batch_invariant=True)``). The
-    layout needs a dense TP group and unquantized weights.
+    layout needs a dense TP group and BF16 computation. Weight-only block FP8
+    keeps the full-K reduction and BF16 activation, including in down_proj.
     """
 
     def __init__(
@@ -258,9 +260,11 @@ class DeepseekV3MLP(GatedMLP):
                 raise ValueError(
                     "the batch-invariant dense layout needs a dense TP group"
                 )
-            if quant_config is not None:
+            if quant_config is not None and not isinstance(
+                quant_config, W8A16Fp8BlockConfig
+            ):
                 raise ValueError(
-                    "the batch-invariant dense layout needs an unquantized down_proj"
+                    "the batch-invariant dense layout needs an unquantized or W8A16 down_proj"
                 )
 
         gate_up_proj = MergedColumnParallelLinear(
@@ -283,7 +287,7 @@ class DeepseekV3MLP(GatedMLP):
                 tp_size=tp_size,
                 tp_rank=tp_rank,
                 tp_group=tp_group,
-                quant_config=None,
+                quant_config=quant_config,
                 prefix=add_prefix("down_proj", prefix),
             )
         else:

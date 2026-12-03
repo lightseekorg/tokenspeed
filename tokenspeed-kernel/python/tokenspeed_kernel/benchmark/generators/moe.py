@@ -58,6 +58,8 @@ _IMPLEMENTED_MODEL_PROFILES = frozenset(
     {
         "dsv41_flash_tp4",
         "glm53_flash_tp4",
+        "glm53_tp4",
+        "glm53_tp8",
         "kimi_k3_tp8",
         "muse_spark_tp4",
         "muse_spark_tp8",
@@ -470,6 +472,8 @@ def _make_mxfp4_weights(
         num_experts=num_experts,
         num_local_experts=num_local_experts,
         quant_config=None,
+        # Mirrors the runtime layer field: no fused shared expert.
+        _moe_backend_state=None,
     )
 
 
