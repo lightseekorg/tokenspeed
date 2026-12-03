@@ -148,3 +148,76 @@ def test_kv_allocation_without_toggle(adapter, allocator, monkeypatch, reason):
     ):
         events.append("allocate")
     assert events == ["allocate"]
+
+
+@pytest.mark.parametrize(
+    ("missing", "env", "value", "kv_scope", "warns"),
+    [
+        (
+            "_set_allocator_settings",
+            "PYTORCH_ALLOC_CONF",
+            "expandable_segments:True",
+            True,
+            True,
+        ),
+        (
+            "get_allocator_backend",
+            "PYTORCH_CUDA_ALLOC_CONF",
+            "max_split_size_mb:128, EXPANDABLE_SEGMENTS : tRuE",
+            True,
+            True,
+        ),
+        (
+            "expandable_segments",
+            "PYTORCH_ALLOC_CONF",
+            "expandable_segments:True",
+            True,
+            True,
+        ),
+        (
+            "PYTORCH_CUDA_ALLOC_CONF",
+            "PYTORCH_ALLOC_CONF",
+            "expandable_segments:True",
+            True,
+            True,
+        ),
+        (
+            "expandable_segments",
+            "PYTORCH_ALLOC_CONF",
+            "expandable_segments:False",
+            True,
+            False,
+        ),
+        (
+            "expandable_segments",
+            "PYTORCH_ALLOC_CONF",
+            "expandable_segments:True",
+            False,
+            False,
+        ),
+    ],
+)
+def test_missing_allocator_support_warning(
+    adapter, allocator, monkeypatch, caplog, missing, env, value, kv_scope, warns
+):
+    settings, events = allocator
+    for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(env, value)
+    if missing in settings:
+        del settings[missing]
+    else:
+        monkeypatch.delattr(torch.cuda.memory, missing)
+    with adapter._non_expandable_allocation(empty_cache=kv_scope):
+        assert not events
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == adapter.__name__ and r.levelname == "WARNING"
+    ]
+    if warns:
+        assert len(warnings) == 1
+        assert "cannot temporarily disable expandable_segments" in warnings[0]
+        assert "RDMA registration" in warnings[0]
+    else:
+        assert not warnings
