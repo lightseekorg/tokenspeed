@@ -3189,13 +3189,36 @@ def _projected_value_supported(tokens: int, *, gated: bool) -> bool:
     )
 
 
-@pytest.mark.skipif(not is_cdna4(), reason="the projected DSA decode is gfx950's")
+@pytest.mark.skipif(
+    not (is_cdna4() or is_cdna5()),
+    reason="the projected DSA decode is gfx950's and gfx1250's",
+)
 @pytest.mark.parametrize(
     ("tokens", "gated"), ((1, True), (8, True), (31, True), (8, False))
 )
 def test_dsa_decode_projected_value_matches_decode_then_projection(
     tokens: int, gated: bool
 ) -> None:
+    _check_projected_value(tokens, gated=gated)
+
+
+@pytest.mark.skipif(not is_cdna5(), reason="gfx1250's projected DSA decode routes")
+@pytest.mark.parametrize(
+    ("num_kv_splits", "k_major"), ((1, True), (2, False), (4, True), (16, False))
+)
+def test_gfx1250_dsa_decode_projected_value_split_routes_match_decode_then_projection(
+    monkeypatch: pytest.MonkeyPatch, num_kv_splits: int, k_major: bool
+) -> None:
+    # One key split projects after the core's own merge, more in the
+    # projecting reduction; a contiguous weight takes the projection's other
+    # loads. The decode and the projected decode read the same split count.
+    monkeypatch.setattr(
+        gfx1250_dsa_backend, "_select_num_kv_splits", lambda **_: num_kv_splits
+    )
+    _check_projected_value(8, gated=True, k_major=k_major)
+
+
+def _check_projected_value(tokens: int, *, gated: bool, k_major: bool = True) -> None:
     device = "cuda"
     num_heads = 12
     num_slots = 4096
@@ -3229,14 +3252,16 @@ def test_dsa_decode_projected_value_matches_decode_then_projection(
         topk_slots[row, :length] = torch.randperm(
             num_slots, device=device, generator=generator
         )[:length]
-    # The projected decode reads W_UV only as this K-major view of a
-    # contiguous [heads, value, rank] weight.
+    # The runtime's W_UV is this K-major view of a contiguous [heads, value,
+    # rank] weight.
     value_weight = _randn_bf16(
         (num_heads, value_head_dim, kv_lora_rank),
         device=device,
         generator=generator,
         scale=0.05,
     ).transpose(1, 2)
+    if not k_major:
+        value_weight = value_weight.contiguous()
     gate = (
         _randn_bf16(
             (tokens, num_heads * value_head_dim),

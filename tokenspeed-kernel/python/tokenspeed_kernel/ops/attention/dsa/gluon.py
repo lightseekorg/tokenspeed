@@ -89,7 +89,13 @@ if current_platform().is_amd:
         launch_gluon_dsa_prefill_union_gfx950 as _dsa_prefill_union_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.attention import (
+        gluon_dsa_decode_projected_value_supported_gfx1250,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.attention import (
         launch_gluon_dsa_decode_gfx1250 as _dsa_decode_gfx1250_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.attention import (
+        launch_gluon_dsa_decode_projected_value_gfx1250 as _dsa_decode_projected_value_gfx1250_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.attention import (
         launch_gluon_dsa_prefill_gfx1250 as _dsa_prefill_gfx1250_impl,
@@ -1049,6 +1055,55 @@ if current_platform().is_amd:
     def gluon_dsa_decode_lse_gfx1250(*args, enable_pdl: bool = False, **kwargs):
         kwargs.pop("kv_seq_lens", None)
         return _dsa_decode_gfx1250_impl(*args, **kwargs)
+
+    @register_kernel(
+        "attention",
+        "dsa_decode_projected_value",
+        name="gluon_dsa_decode_projected_value_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(q=dense_tensor_format(torch.float8_e4m3fn)),
+                format_signature(q=dense_tensor_format(torch.float8_e5m2)),
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "q_len": frozenset(range(1, 9)),
+            "qk_nope_head_dim": frozenset({128, 192, 256}),
+            "kv_lora_rank": frozenset({512}),
+            "qk_rope_head_dim": frozenset({0, 64}),
+            "page_size": frozenset({64}),
+            "topk": _DSA_FULL_TOPK_WIDTHS,
+            "logit_cap": frozenset({False}),
+            "topk_layout": frozenset({"global_slots"}),
+            "gate_kind": frozenset({"none", "sigmoid"}),
+            "problem_filter": frozenset(
+                {
+                    traits_problem_filter(
+                        gluon_dsa_decode_projected_value_supported_gfx1250,
+                        "tokens",
+                        "heads",
+                        "topk",
+                        "q_dtype",
+                        "kv_dtype",
+                        "kv_lora_rank",
+                        "qk_rope_head_dim",
+                        "value_head_dim",
+                    )
+                }
+            ),
+        },
+    )
+    def gluon_dsa_decode_projected_value_gfx1250(**kwargs):
+        """``gluon_dsa_decode_gfx1250``'s dense core, its split reduction
+        projecting the merged latents onto the gated values."""
+        return _dsa_decode_projected_value_gfx1250_impl(**kwargs)
 
     @register_kernel(
         "attention",
