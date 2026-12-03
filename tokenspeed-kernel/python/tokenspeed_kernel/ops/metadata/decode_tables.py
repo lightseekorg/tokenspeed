@@ -24,7 +24,7 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.platform import CapabilityRequirement
+from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import (
@@ -276,3 +276,50 @@ def triton_prepare_decode_tables(
         CAPACITY=tables.shape[2],
         BLOCK=256,
     )
+
+
+if current_platform().is_npu:
+    from tokenspeed_kernel_npu.ops.decode_tables import (
+        prepare_decode_tables as _npu_prepare_decode_tables,
+    )
+    from tokenspeed_kernel_npu.ops.decode_tables import (
+        prepare_decode_tables_available as _npu_prepare_decode_tables_available,
+    )
+
+    @register_kernel(
+        "metadata",
+        "prepare_decode_tables",
+        name="npu_prepare_decode_tables",
+        solution="flash_npu",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=format_signatures("tables", "dense", {torch.int32}),
+        priority=Priority.SPECIALIZED,
+        availability=_npu_prepare_decode_tables_available,
+    )
+    def npu_prepare_decode_tables(
+        sources,
+        tables,
+        locations,
+        lengths,
+        actual_bs,
+        tokens_per_req,
+        ratios,
+        atom_pages_per_block,
+        pages,
+        page_sizes,
+        targets,
+    ):
+        """Ascend C implementation of :func:`prepare_decode_tables`."""
+        _npu_prepare_decode_tables(
+            sources,
+            tables,
+            locations,
+            lengths,
+            actual_bs,
+            tokens_per_req,
+            ratios,
+            atom_pages_per_block,
+            pages,
+            page_sizes,
+            targets,
+        )
