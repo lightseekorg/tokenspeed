@@ -414,6 +414,7 @@ def test_cuda_canonical_mxfp8_does_not_recompile_per_batch():
         host_gather.canonicalize_mxfp8_table(
             padded_table, start_row=0, end_row=32, device="cuda:0"
         )
+    torch.cuda.synchronize()
     exp_padded_c, exp_padded_s = _quantized_rows(
         padded_raw, torch.arange(32, dtype=torch.int64).unsqueeze(1)
     )
