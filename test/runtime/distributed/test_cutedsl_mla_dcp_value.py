@@ -31,12 +31,16 @@ import sys
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest import mock
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.mla.cute_dsl import DcpValueTail
 
 _TEST_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_TEST_DIR))  # ``ci_system``
@@ -103,7 +107,7 @@ def _leaf(rank: int, *, kvp: bool, dtype, queries: int, draft: bool, blocks: int
     return leaf
 
 
-def _prepare_value_tail(group: tuple[int, ...], rows: int) -> DcpValueTail:
+def _prepare_value_tail(group: tuple[int, ...], rows: int) -> "DcpValueTail":
     """Prepare the group's decode exchange and value tail like device setup."""
     from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
 
