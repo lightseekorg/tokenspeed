@@ -917,6 +917,46 @@ def test_prefill_count_weights_survive_release_and_resume():
 
 
 @torch.inference_mode()
+def _check_packed_mhc_weights_on_cuda():
+    from test.runtime.test_deepseek_v41_model import (
+        _capture_mhc_step,
+        _packed_mhc_layer_case,
+    )
+
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.region(tag="weights", enable_cpu_backup=True):
+        layer, forward = _packed_mhc_layer_case(16, None, ForwardMode.DECODE, True)
+        layer.prepare_decode_mhc_weights()
+    graph, output = _capture_mhc_step(forward, saver)
+    assert {"hc_attn_packed_weight", "hc_ffn_packed_weight"}.isdisjoint(
+        layer.state_dict()
+    )
+    expected = output.cpu()
+    # Each captured join must read its own buffer, including after reload and sleep.
+    for weight in (layer.hc_attn_packed_weight, layer.hc_ffn_packed_weight):
+        weight.zero_()
+        graph.replay()
+        assert not torch.equal(output.cpu(), expected)
+        layer.prepare_decode_mhc_weights()
+        torch.cuda.synchronize()
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        assert _ordinary_cuda_bytes() == 0
+        saver.resume(tag="weights")
+        graph.replay()
+        torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+def test_packed_mhc_weights_survive_repeated_memory_release():
+    from test.runtime.test_deepseek_v41_model import _require_packed_mhc
+
+    _require_packed_mhc()
+    _run_with_cuda_memory_saver(_check_packed_mhc_weights_on_cuda, timeout=180)
+
+
+@torch.inference_mode()
 def _check_gdn_prefill_state_pages_on_cuda():
     from tokenspeed_kernel.ops.attention.gdn import gdn_chunk_prefill
     from tokenspeed_kernel.ops.attention.gdn.triton import prepare_prefill_state_inputs
