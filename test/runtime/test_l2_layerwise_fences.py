@@ -314,7 +314,11 @@ def host_cache(request, io_backend):
     model_executor._cache_runtime_contract = arena.runtime_contract
     model_executor._cache_kvp_rank = 0
     model_executor.drafter = None
-    handle = DeviceHandle(model_executor, host_cache_executor=executor)
+    handle = DeviceHandle(
+        model_executor,
+        host_cache_executor=executor,
+        fence_l2_transfers_before_forward=False,
+    )
     handle.bind_forward_thread()
     group = [layout.group_id for layout in executor.layout.groups].index(group_id)
     try:
@@ -352,10 +356,12 @@ def host_cache(request, io_backend):
                 pool=pool,
                 draft_pool=draft_pool,
                 executor=executor,
+                model_executor=model_executor,
                 handle=handle,
                 execution_stream=model_executor.execution_stream,
                 group=group,
                 LoadBackOp=LoadBackOp,
+                WriteBackOp=WriteBackOp,
             )
     finally:
         handle.shutdown_cache()
@@ -812,6 +818,74 @@ def test_a_load_lands_after_the_forwards_in_flight(host_cache):
     assert not cache.execution_stream.query()
     torch.cuda.synchronize()
     assert [int(ack.op_id) for ack in cache.handle.poll_cache_results()] == [3]
+    loaded = k_rows[page * page_size : (page + 1) * page_size].view(torch.uint8)
+    assert torch.equal(loaded, host_rows)
+
+
+@pytest.mark.parametrize("io_backend", ["kernel", "direct"])
+@pytest.mark.parametrize(
+    "host_cache", [("mha", "full_attention")], ids=["mha"], indirect=True
+)
+def test_cooperative_forward_fences_kernel_l2_load_and_leaves_direct_dma_overlapped(
+    host_cache, io_backend
+):
+    """DeviceHandle fences kernel-IO loads before cooperative forwards."""
+    from tokenspeed.runtime.execution.device import DeviceHandle
+    from tokenspeed.runtime.execution.types import PlannedForward
+
+    cache = host_cache
+    page_size = cache.arena.prefix_granularity
+    page = 2
+    k_rows, _ = cache.pool.get_kv_buffer(0)
+    host_rows = k_rows[page_size : 2 * page_size].view(torch.uint8).clone()
+    cache.arena.zero_blocks({"full_attention": np.asarray([page])})
+    seen = torch.full_like(host_rows, 0xFF)
+    torch.cuda.synchronize()
+
+    def _run_forward(*_args, **_kwargs):
+        cache.execution_stream.wait_stream(cache.model_executor.default_stream)
+        with torch.cuda.stream(cache.execution_stream):
+            seen.copy_(
+                k_rows[page * page_size : (page + 1) * page_size].view(torch.uint8)
+            )
+        return None
+
+    cache.model_executor.execute_forward_op = _run_forward
+    fenced_handle = DeviceHandle(
+        cache.model_executor,
+        host_cache_executor=cache.executor,
+        fence_l2_transfers_before_forward=True,
+    )
+    fenced_handle.bind_forward_thread()
+    planned = PlannedForward(
+        forward_op=None,
+        admission_ids=(),
+        sampling_params_list=[],
+        dp_metadata=None,
+        grammar_inputs=None,
+        multimodal_context=None,
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=(),
+    )
+
+    with torch.cuda.stream(cache.executor.load_stream):
+        torch.cuda._sleep(_HOLD_BACK_CYCLES)
+    fenced_handle.execute(
+        cache.ts.ExecutionPlan(),
+        planned,
+        cache_ops=[cache.LoadBackOp(3, [cache.group], 1, page)],
+    )
+    cache.execution_stream.synchronize()
+    if io_backend == "kernel":
+        assert torch.equal(seen, host_rows)
+    else:
+        assert not cache.executor.load_stream.query()
+        assert torch.all(seen == 0)
+    torch.cuda.synchronize()
+    assert [int(ack.op_id) for ack in fenced_handle.poll_cache_results()] == [3]
     loaded = k_rows[page * page_size : (page + 1) * page_size].view(torch.uint8)
     assert torch.equal(loaded, host_rows)
 
