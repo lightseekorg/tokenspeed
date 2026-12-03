@@ -61,20 +61,44 @@ MAX_ROWS = 48
 RMS_EPS = 1e-20  # the checkpoint's rms_norm_eps
 HC_EPS = 1e-6
 
+# The stages in plan order: every CTA walks them in this order, so a stage
+# that waits on a late input must not come before work its CTAs could run
+# sooner. The shared expert's projection streams while the router and top-k
+# run; the expert stages come before the shared expert's down projection,
+# which waits on its SiLU stage; the mixes (an output only) come last.
+ORDER = (
+    "aput",
+    "seam",
+    "nrm",
+    "xq",
+    "router",
+    "shu",
+    "topk",
+    "sha",
+    "up",
+    "shd",
+    "down",
+    "red",
+    "mix",
+)
+
 BASES = {
     "aput": 0,
     "seam": 96,
-    "mix": 0,
-    "nrm": 200,
-    "xq": 208,
+    "nrm": 0,
+    "xq": 200,
     "router": 0,
-    "topk": 240,
-    "shu": 160,
-    "sha": 220,
-    "shd": 0,
+    # The shared expert's projection (180 tasks) on CTAs 211 .. 134.
+    "shu": 211,
+    # On CTAs that run no shu task before it: the routes are on the
+    # experts' critical path.
+    "topk": 140,
+    "sha": 160,
     "up": 0,
+    "shd": 0,
     "down": 0,
-    "red": 0,
+    "red": 96,
+    "mix": 200,
 }
 
 
@@ -98,13 +122,17 @@ def ffn_plan(dims: Dims, rows: int, chain: int) -> Plan:
     def bases(*names):
         return {k: BASES[k] for k in names}
 
-    stages = (
-        seam.stages(bases("aput", "seam", "mix"), rows, H)
-        + moe_input.stages(bases("nrm", "xq"), rows, H)
-        + router.stages(bases("router", "topk"), rows, H)
-        + shared.stages(bases("shu", "sha", "shd"), rows, H, dims.inter)
-        + experts.stages(bases("up", "down", "red"), rows, H, dims.inter)
-    )
+    by_name = {
+        stage.name: stage
+        for stage in (
+            seam.stages(bases("aput", "seam", "mix"), rows, H)
+            + moe_input.stages(bases("nrm", "xq"), rows, H)
+            + router.stages(bases("router", "topk"), rows, H)
+            + shared.stages(bases("shu", "sha", "shd"), rows, H, dims.inter)
+            + experts.stages(bases("up", "down", "red"), rows, H, dims.inter)
+        )
+    }
+    stages = tuple(by_name[name] for name in ORDER)
     return Plan(
         grid=GRID,
         stages=stages,
@@ -150,59 +178,74 @@ def gluon_deepseek_v41_ffn_gfx950(
     sops = shared.SharedOps(*shared_ops)
     eops = experts.ExpertOps(*expert_ops)
     G: gl.constexpr = schedule.grid(PLAN)
+    # A scheduling barrier between stages keeps each stage's loads and
+    # registers in its own region: without them the scheduler interleaved
+    # stages' code and the whole kernel spilled.
     INTER: gl.constexpr = D.inter
     if schedule.has_stage(PLAN, "aput"):
         task, active = schedule.stage_task(PLAN, "aput")
         if active:
             seam.aput_stage(mb, task, ops, H, RANK, "aput")
+    gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "seam"):
         task, active = schedule.stage_task(PLAN, "seam")
         if active:
             seam.seam_stage(mb, task, ops, H, "seam")
-    if schedule.has_stage(PLAN, "mix"):
-        task, active = schedule.stage_task(PLAN, "mix")
-        if active:
-            seam.mix_stage(mb.row(task), task, ops, H, RMS_EPS_C, HC_EPS_C, "mix")
+    gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "nrm"):
         task, active = schedule.stage_task(PLAN, "nrm")
         if active:
             moe_input.nrm_stage(mb.row(task), H, RMS_EPS_C, "nrm")
+    gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "xq"):
         task, active = schedule.stage_task(PLAN, "xq")
         if active:
             moe_input.xq_stage(mb, task, nops, H, "xq")
+    gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "router"):
         task, active = schedule.stage_task(PLAN, "router")
         if active:
             router.router_stage(mb, task, rops, H, "router")
-    if schedule.has_stage(PLAN, "topk"):
-        task, active = schedule.stage_task(PLAN, "topk")
-        if active:
-            router.topk_stage(mb.row(task), rops, H, "topk")
+    gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "shu"):
         task, active = schedule.stage_task(PLAN, "shu")
         if active:
             shared.shu_stage(mb, task, sops, H, INTER, "shu")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "topk"):
+        task, active = schedule.stage_task(PLAN, "topk")
+        if active:
+            router.topk_stage(mb.row(task), rops, H, "topk")
+    gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "sha"):
         task, active = schedule.stage_task(PLAN, "sha")
         if active:
             shared.sha_stage(mb, task, INTER, "sha")
-    if schedule.has_stage(PLAN, "shd"):
-        task, active = schedule.stage_task(PLAN, "shd")
-        if active:
-            shared.shd_stage(mb, task, sops, H, INTER, "shd")
+    gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "up"):
         task, rounds = schedule.stage_rounds(PLAN, "up")
         for i in range(rounds):
             experts.up_stage(mb, task + i * G, eops, H, INTER, "up")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "shd"):
+        task, active = schedule.stage_task(PLAN, "shd")
+        if active:
+            shared.shd_stage(mb, task, sops, H, INTER, "shd")
+    gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "down"):
         task, rounds = schedule.stage_rounds(PLAN, "down")
         for i in range(rounds):
             experts.down_stage(mb, task + i * G, eops, H, INTER, RANK, "down")
+    gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "red"):
         task, active = schedule.stage_task(PLAN, "red")
         if active:
             experts.red_stage(mb, task, eops, H, "red")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "mix"):
+        task, active = schedule.stage_task(PLAN, "mix")
+        if active:
+            seam.mix_stage(mb.row(task), task, ops, H, RMS_EPS_C, HC_EPS_C, "mix")
     trace.flush(table, trace_buf)
 
 

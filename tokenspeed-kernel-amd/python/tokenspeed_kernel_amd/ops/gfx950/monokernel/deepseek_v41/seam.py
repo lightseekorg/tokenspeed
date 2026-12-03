@@ -131,6 +131,12 @@ def _cols_layout(num_warps):
 
 
 @gluon.constexpr_function
+def _mix_layout(num_warps):
+    """``[RP, 32 partials, 32 columns]`` for the mixes' broadcast products."""
+    return gl.BlockedLayout([1, 1, 8], [1, 16, 4], [num_warps, 1, 1], [2, 1, 0])
+
+
+@gluon.constexpr_function
 def _words_layout(num_warps):
     """``[RP, 16]`` words: 4 consecutive words (8 columns) a lane."""
     return gl.BlockedLayout([1, 4], [16, 4], [num_warps, 1], [1, 0])
@@ -214,6 +220,27 @@ def seam_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
     comb = ()
     for k in gl.static_range(HC * HC):
         comb += (gl.load(ops.comb + rc * (HC * HC) + k)[:, None],)
+    # The mixes' weights of these columns, [partial, stream, column]:
+    # partial 1 + j is mix j (0 and SP - 1 are the squares).
+    ml: gl.constexpr = _mix_layout(gl.num_warps())
+    wj = gl.arange(0, 32, gl.SliceLayout(1, gl.SliceLayout(0, ml)))
+    wc = task * COLUMNS + gl.arange(
+        0, COLUMNS, gl.SliceLayout(0, gl.SliceLayout(0, ml))
+    )
+    wmix = (wj >= 1) & (wj <= MIXES)
+    fn = ()
+    for s in gl.static_range(HC):
+        fn += (
+            gl.load(
+                ops.fn
+                + (gl.minimum(gl.maximum(wj - 1, 0), MIXES - 1) * (HC * H) + s * H)[
+                    :, None
+                ]
+                + wc[None, :],
+                mask=wmix[:, None],
+                other=0.0,
+            ),
+        )
     # Wait for every rank's partial of these columns.
     fl: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     src = gl.arange(0, W, fl)
@@ -259,21 +286,29 @@ def seam_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
         mask=(wr < R)[:, None],
     )
     mb.raise_flag("yflag", task)
-    # Partial sums: y^2, the 24 mixes and res'^2.
-    sums = gl.sum(y * y, axis=1)
+    # Partial sums: y^2, the 24 mixes and res'^2, one [RP, 32] tile
+    # (partial k of row r), put at once.
+    sums = gl.zeros([RP, 32], gl.float32, gl.SliceLayout(2, ml))
+    for s in gl.static_range(HC):
+        o3 = gl.convert_layout(outs[s], gl.SliceLayout(1, ml))
+        sums += gl.sum(o3[:, None, :] * fn[s][None, :, :], axis=2)
+    pk = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(2, ml)))[None, :]
+    yy = gl.convert_layout(
+        gl.sum(y * y, axis=1), gl.SliceLayout(1, gl.SliceLayout(2, ml))
+    )
     sq = gl.zeros([RP], gl.float32, gl.SliceLayout(1, cl))
     for s in gl.static_range(HC):
         sq += gl.sum(outs[s] * outs[s], axis=1)
-    rp = gl.arange(0, RP, gl.SliceLayout(1, cl))
-    base = mb.row_offset(rp) + task * SP
-    mb.put("sp", base, sums, mask=rp < R)
-    mb.put("sp", base + SP - 1, sq, mask=rp < R)
-    for j in gl.static_range(MIXES):
-        m = gl.zeros([RP], gl.float32, gl.SliceLayout(1, cl))
-        for s in gl.static_range(HC):
-            w = gl.load(ops.fn + j * (HC * H) + s * H + c)
-            m += gl.sum(outs[s] * w[None, :], axis=1)
-        mb.put("sp", base + 1 + j, m, mask=rp < R)
+    sq = gl.convert_layout(sq, gl.SliceLayout(1, gl.SliceLayout(2, ml)))
+    sums = gl.where(pk == 0, yy[:, None], sums)
+    sums = gl.where(pk == SP - 1, sq[:, None], sums)
+    pr = gl.arange(0, RP, gl.SliceLayout(1, gl.SliceLayout(2, ml)))[:, None]
+    mb.put(
+        "sp",
+        mb.row_offset(pr) + task * SP + pk,
+        sums,
+        mask=(pr < R) & (pk < SP),
+    )
     mb.stamp(STAGE, trace.END)
 
 
