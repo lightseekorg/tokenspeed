@@ -35,7 +35,20 @@ from slurm_submit import (
     render_script,
     write_report,
 )
-from ut_gpu_routing import route_unit_tests
+from ut_gpu_routing import route_pack_dispatchers, route_unit_tests
+
+
+def test_only_spare_dispatcher_candidates_visit_gb300():
+    packs = [{"name": f"pack-{i}"} for i in range(8)]
+    routed = route_pack_dispatchers(packs, 0, 1)
+    assert [p["name"] for p in routed if p["try_gb300"]] == ["pack-0"]
+    assert not any(p["try_gb200"] for p in routed)
+    # Full compute allocations can coexist with idle dispatchers. Only two
+    # candidates probe GB200 and then borrow; all others keep its normal queue.
+    routed = route_pack_dispatchers(packs, 18, 9)
+    assert sum(p["try_gb300"] for p in routed) == 2
+    assert all(p["try_gb200"] for p in routed)
+    assert not any(p["try_gb300"] for p in route_pack_dispatchers(packs, 18, 0))
 
 
 def test_switch_preserves_selection_and_packs_four_with_remainder():
@@ -174,7 +187,10 @@ def test_finish_requires_the_selected_unit_branch(tmp_path):
     )
 
 
-def test_slurm_executes_declared_runner_with_inherited_arc_alias(tmp_path):
+@pytest.mark.parametrize("effective_runner", ["b200-1gpu", "gb300-1gpu"])
+def test_slurm_executes_declared_runner_with_inherited_arc_alias(
+    tmp_path, effective_runner
+):
     """Exercise pipeline validation through the generated Slurm shell."""
     commands = tmp_path / "bin"
     commands.mkdir()
@@ -194,10 +210,16 @@ os.execv(sys.executable, [sys.executable, *args, "--dry-run"])
         "test/ci/ut/ut-tokenspeed-kernel-part-ii.yaml",
         "ut-tokenspeed-kernel-part-ii",
         "ut",
-        "b200-1gpu",
+        effective_runner,
         1,
+        declared_runner="b200-1gpu" if effective_runner == "gb300-1gpu" else None,
     )
     script = render_script(task, source, tmp_path / "runs", tmp_path / "cache", "image")
+    # Replace GPU device nodes at the same boundary as the fake srun above.
+    devices = tmp_path / "devices"
+    devices.mkdir()
+    (devices / "nvidia0").touch()
+    script = script.replace("/dev/nvidia", str(devices / "nvidia"))
     result = subprocess.run(
         ["bash", "-c", script],
         cwd=Path(__file__).resolve().parents[2],
@@ -208,11 +230,12 @@ os.execv(sys.executable, [sys.executable, *args, "--dry-run"])
             "PATH": f"{commands}:{os.environ['PATH']}",
             "TOKENSPEED_B200_RUNNER_LABEL": "b200v2",
             "SLURM_JOB_ID": "123",
+            "SLURM_JOB_GPUS": "0",
             "SLURM_TMPDIR": str(tmp_path),
         },
     )
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["runner"] == "b200-1gpu"
+    assert json.loads(result.stdout)["runner"] == effective_runner
 
 
 @pytest.mark.parametrize("failure", ["exit", "missing", "optional"])

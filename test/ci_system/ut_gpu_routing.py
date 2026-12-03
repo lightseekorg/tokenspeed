@@ -61,6 +61,8 @@ def main() -> None:
     parser.add_argument("--backend-1gpu", required=True, choices=("b200", "gb200"))
     parser.add_argument("--backend-2gpu", required=True, choices=("b200", "gb200"))
     parser.add_argument("--b200-runner-label", required=True)
+    parser.add_argument("--gb200-dispatchers", type=int, default=0)
+    parser.add_argument("--gb300-dispatchers", type=int, default=0)
     args = parser.parse_args()
     local, packed = route_unit_tests(
         json.load(sys.stdin),
@@ -68,9 +70,28 @@ def main() -> None:
         args.backend_2gpu,
         args.b200_runner_label,
     )
+    packed["include"] = route_pack_dispatchers(
+        packed["include"], args.gb200_dispatchers, args.gb300_dispatchers
+    )
     for name, matrix in (("unit", local), ("gb200_unit", packed)):
         print(f"{name}_matrix={json.dumps(matrix, separators=(',', ':'))}")
         print(f"{name}_has_tasks={str(bool(matrix['include'])).lower()}")
+
+
+def route_pack_dispatchers(packs: list[dict], gb200: int, gb300: int) -> list[dict]:
+    # Prefer packs that cannot get a GB200 dispatcher. If dispatchers are free
+    # but compute nodes are full, the candidates discover that on GB200 first.
+    # Bound candidates too: excess packs must not queue behind borrowed work.
+    slots = min(max(gb300, 0), 2)
+    first = min(max(gb200, 0), max(len(packs) - slots, 0))
+    return [
+        {
+            **pack,
+            "try_gb200": index < gb200,
+            "try_gb300": first <= index < first + slots,
+        }
+        for index, pack in enumerate(packs)
+    ]
 
 
 if __name__ == "__main__":
