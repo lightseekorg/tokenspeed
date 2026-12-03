@@ -41,19 +41,17 @@ const MAX_TRANSIENT_RETRIES: u8 = 16;
 
 static LOGGED_BOUNCE_FALLBACK: AtomicBool = AtomicBool::new(false);
 
-/// Per-piece O_DIRECT capability discovered on the first I/O against each
-/// registered piece (`Chunk::piece`):
-/// - `Unknown`: not yet probed on this worker.
-/// - `Direct`: raw `pread`/`pwrite` succeeded; any later `EFAULT` propagates as
-///   `IoError::Os(EFAULT)` without touching the caller address.
-/// - `Bounce`: the piece's first raw `O_DIRECT` I/O returned `EFAULT` on a
-///   mapped range (e.g.
-///   device-pinned `VM_PFNMAP`/`VM_IO` host memory registered via
-///   `Executor::start`); stage subsequent chunks for this piece through the
-///   worker's anonymous mmap bounce buffer.
+/// Per-piece O_DIRECT routing on a psync worker (`Chunk::piece`):
+/// - `Direct`: try raw `pread`/`pwrite`. If `O_DIRECT` returns `EFAULT` on a
+///   mapped range (e.g. device-pinned `VM_PFNMAP`/`VM_IO` host memory or a
+///   mid-piece VMA boundary), demote the piece to `Bounce` and retry the
+///   remaining suffix through the worker's anonymous mmap bounce buffer. An
+///   `EFAULT` on an unmapped range propagates `IoError::Os(EFAULT)` without
+///   touching the caller address.
+/// - `Bounce`: stage subsequent chunks for this piece through the worker's
+///   anonymous mmap bounce buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PieceIoState {
-    Unknown,
     Direct,
     Bounce,
 }
@@ -134,22 +132,19 @@ fn transfer(
 ) -> Result<(), IoError> {
     let piece_idx = usize::from(chunk.piece);
     if piece_idx >= piece_states.len() {
-        piece_states.resize(piece_idx + 1, PieceIoState::Unknown);
+        piece_states.resize(piece_idx + 1, PieceIoState::Direct);
     }
     match piece_states[piece_idx] {
-        PieceIoState::Direct => transfer_raw(fd, chunk, issue_direct).1,
         PieceIoState::Bounce => {
             let buf = ensure_bounce(bounce, max_io_bytes.max(chunk.len))?;
             transfer_bounced(fd, chunk, buf)
         }
-        PieceIoState::Unknown => match transfer_raw(fd, chunk, issue_direct) {
-            (_, Ok(())) => {
-                piece_states[piece_idx] = PieceIoState::Direct;
-                Ok(())
-            }
+        PieceIoState::Direct => match transfer_raw(fd, chunk, issue_direct) {
+            (_, Ok(())) => Ok(()),
             (moved, Err(IoError::Os(libc::EFAULT))) => {
-                // Device-pinned memory can reject direct I/O while remaining
-                // CPU-mapped. Check coverage before copying through staging.
+                // Device-pinned memory (including mid-piece VMA boundaries) can
+                // reject direct I/O while remaining CPU-mapped. Check coverage
+                // before copying through staging.
                 if !is_range_mapped(chunk.address, chunk.len) {
                     return Err(IoError::Os(libc::EFAULT));
                 }
@@ -159,7 +154,7 @@ fn transfer(
                     tracing::warn!(
                         bounce_bytes = buf_size,
                         piece = piece_idx,
-                        "psync O_DIRECT hit EFAULT on first access (device-pinned VM_PFNMAP/VM_IO memory); \
+                        "psync O_DIRECT hit EFAULT on mapped memory (device-pinned VM_PFNMAP/VM_IO); \
                          staging piece through per-worker anonymous mmap bounce buffer"
                     );
                 }
@@ -309,7 +304,7 @@ mod tests {
     use super::*;
     use crate::{
         dispatch::Limits,
-        executor::{CloseError, CloseFailure, Executor, Io, Job, Pieces, SubmitError},
+        executor::{CloseError, Executor, Io, Job, Pieces, SubmitError},
     };
 
     struct ScratchFile(PathBuf);
@@ -392,7 +387,9 @@ mod tests {
         exited.recv_timeout(timeout).unwrap();
         assert!(executor.broken());
         assert_eq!(executor.submit(read, |_| {}), Err(SubmitError::Closed));
-        assert_eq!(executor.close(timeout), Err(CloseError));
+        let err = executor.close(timeout).unwrap_err();
+        assert_eq!(err, CloseError::WorkerPanic);
+        assert!(err.is_memory_safe_to_unmap());
         assert!(!shared.unretired());
     }
 
@@ -467,8 +464,10 @@ mod tests {
         release_tx.send(()).unwrap();
 
         assert_eq!(done.recv_timeout(timeout).unwrap(), Err(IoError::Cancelled));
-        assert_eq!(executor.close(timeout), Err(CloseError));
-        assert_eq!(executor.close_failure(), Some(CloseFailure::WorkerPanic));
+        let err = executor.close(timeout).unwrap_err();
+        assert_eq!(err, CloseError::WorkerPanic);
+        assert!(err.is_memory_safe_to_unmap());
+        assert_eq!(executor.close_failure(), Some(CloseError::WorkerPanic));
         assert!(!shared.unretired());
         let mut actual = vec![0; payload.len()];
         memory.read_at(0, &mut actual);
@@ -667,7 +666,7 @@ mod tests {
         assert_eq!(states, vec![PieceIoState::Direct]);
         assert!(bounce.is_none());
 
-        // A later EFAULT on a Direct piece (e.g. invalid address) must return
+        // A later EFAULT on an unmapped address in a Direct piece must return
         // Os(EFAULT) cleanly without trying to copy into a bounce buffer.
         let bad_chunk = Chunk {
             job: 2,
@@ -688,6 +687,65 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, IoError::Os(libc::EFAULT));
         assert!(bounce.is_none());
+        assert_eq!(states, vec![PieceIoState::Direct]);
+    }
+
+    #[test]
+    fn mid_piece_mapped_efault_after_direct_success_demotes_to_bounce() {
+        let scratch = ScratchFile::new("mid-piece-efault");
+        let len = ALIGNMENT;
+        let file = DiskFile::create(&scratch.0, (2 * len) as u64).unwrap();
+        let mut memory = Memory::map(2 * len).unwrap();
+        let first = vec![0x3cu8; len];
+        let second = vec![0x9au8; len];
+        memory.write_at(0, &first);
+        memory.write_at(len, &second);
+
+        let mut bounce = None;
+        let mut states = Vec::new();
+        // First chunk succeeds directly on piece 0.
+        transfer(
+            file.raw_fd(),
+            Chunk {
+                job: 1,
+                direction: Direction::Write,
+                file_offset: 0,
+                address: memory.address(),
+                len,
+                piece: 0,
+            },
+            &mut bounce,
+            &mut states,
+            len,
+            issue,
+        )
+        .unwrap();
+        assert_eq!(states, vec![PieceIoState::Direct]);
+        assert!(bounce.is_none());
+
+        // Second chunk on the same piece hits EFAULT on mapped memory (simulating
+        // a mid-piece VMA boundary into device-pinned memory) and demotes to bounce.
+        transfer(
+            file.raw_fd(),
+            Chunk {
+                job: 2,
+                direction: Direction::Write,
+                file_offset: len as u64,
+                address: memory.address() + len,
+                len,
+                piece: 0,
+            },
+            &mut bounce,
+            &mut states,
+            len,
+            |_, _| Err(io::Error::from_raw_os_error(libc::EFAULT)),
+        )
+        .unwrap();
+        assert_eq!(states, vec![PieceIoState::Bounce]);
+        assert!(bounce.is_some());
+        let disk = std::fs::read(&scratch.0).unwrap();
+        assert_eq!(&disk[..len], &first);
+        assert_eq!(&disk[len..], &second);
     }
 
     #[test]
@@ -716,6 +774,6 @@ mod tests {
             Err(IoError::Os(libc::EFAULT))
         );
         assert!(bounce.is_none());
-        assert_eq!(states, [PieceIoState::Unknown]);
+        assert_eq!(states, [PieceIoState::Direct]);
     }
 }

@@ -211,12 +211,57 @@ pub enum SubmitError {
     Closed,
 }
 
-/// Shutdown failed because of a timeout, unretired I/O, a worker or callback
-/// failure, or a close call from a worker. The registered memory must stay
-/// mapped.
+/// Why [`Executor::close`] did not complete cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("disk executor shutdown failed")]
-pub struct CloseError;
+pub enum CloseError {
+    /// This caller's wait deadline expired before shutdown finished.
+    /// Another [`Executor::close`] call can still confirm shutdown.
+    #[error("timed out waiting for disk executor shutdown")]
+    TimedOut,
+    /// Called from an executor worker thread, which cannot wait for itself.
+    /// Shutdown was initiated; another thread can call [`Executor::close`] to
+    /// confirm it.
+    #[error("disk executor close called from a worker thread")]
+    CalledFromWorker,
+    /// All workers exited and all kernel I/O retired, so registered memory is
+    /// safe to unmap, but a backend error broke down the executor.
+    #[error("disk backend broke down; all I/O retired")]
+    BackendBreakdown,
+    /// All workers exited and all kernel I/O retired, so registered memory is
+    /// safe to unmap, but a worker thread panicked.
+    #[error("a disk worker panicked; all I/O retired")]
+    WorkerPanic,
+    /// All workers exited and all kernel I/O retired, so registered memory is
+    /// safe to unmap, but a cancellation callback panicked.
+    #[error("a disk cancellation callback panicked; all I/O retired")]
+    CallbackPanic,
+    /// Kernel I/O or fixed-buffer registrations could not be proven retired.
+    /// Registered memory must stay mapped for the life of the process.
+    #[error("kernel I/O remains unretired; registered memory must stay mapped")]
+    Unretired,
+    /// The background thread reaper could not start, so worker threads could
+    /// not be joined. Registered memory must stay mapped for the life of the
+    /// process.
+    #[error("disk thread reaper failed to start; registered memory must stay mapped")]
+    ReaperFailed,
+}
+
+impl CloseError {
+    /// Whether calling [`Executor::close`] again (from a non-worker thread)
+    /// may still observe completed shutdown.
+    pub fn is_retryable(self) -> bool {
+        matches!(self, Self::TimedOut | Self::CalledFromWorker)
+    }
+
+    /// Whether all workers exited and all kernel I/O retired, making it safe
+    /// for the caller to unmap registered memory.
+    pub fn is_memory_safe_to_unmap(self) -> bool {
+        matches!(
+            self,
+            Self::BackendBreakdown | Self::WorkerPanic | Self::CallbackPanic
+        )
+    }
+}
 
 /// Default budget for draining kernel I/O during shutdown.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -328,7 +373,7 @@ struct LifecycleState {
     worker_ids: Vec<thread::ThreadId>,
     callbacks_done: bool,
     closer: Option<thread::ThreadId>,
-    failure: Option<CloseFailure>,
+    failure: Option<CloseError>,
     #[cfg(test)]
     reaper_spawn_error: Option<io::Error>,
 }
@@ -342,27 +387,14 @@ enum Shutdown {
     ReaperFailed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(super) enum CloseFailure {
-    #[error("kernel I/O remains unretired")]
-    Unretired,
-    #[error("a disk worker panicked")]
-    WorkerPanic,
-    #[error("a cancellation callback panicked")]
-    CallbackPanic,
-    #[error("the disk backend stopped after a failure")]
-    BackendBreakdown,
-    #[error("the disk thread reaper could not start")]
-    ReaperStart,
-}
-
 impl Executor {
     /// Start running jobs between `file` and `memory`, a list of `(address,
     /// size)` regions. Keep the registered regions valid and mapped until
-    /// [`Executor::close`] returns `Ok(())`. After a timeout, close can be
-    /// called again to confirm shutdown. A permanent failure requires the
-    /// regions to stay mapped for the life of the process. Until a job's
-    /// completion callback runs or close succeeds,
+    /// [`Executor::close`] returns `Ok(())` or a drained fault where
+    /// [`CloseError::is_memory_safe_to_unmap`] is true. After a timeout, close
+    /// can be called again to confirm shutdown. An unretired or reaper failure
+    /// requires the regions to stay mapped for the life of the process. Until a
+    /// job's completion callback runs or shutdown confirms retirement,
     /// each submitted [`Io`] needs matching CPU permissions and access:
     /// writable and exclusive for reads from disk, readable and unchanged
     /// for writes to disk.
@@ -568,9 +600,13 @@ impl Executor {
     /// and for worker joins within their own timeout. A callback on the
     /// closing thread can re-enter and wait for the workers.
     /// A caller whose deadline expires before shutdown completes receives
-    /// [`CloseError`] and can call close again. An executor worker can initiate
-    /// shutdown and receives [`CloseError`] because it cannot wait for itself.
-    /// Permanent shutdown failures are reported to subsequent callers.
+    /// [`CloseError::TimedOut`] and can call close again. An executor worker
+    /// can initiate shutdown and receives [`CloseError::CalledFromWorker`]
+    /// because it cannot wait for itself. Once all workers exit and all kernel
+    /// I/O retires, any recorded breakdown or panic returns a drained fault
+    /// ([`CloseError::is_memory_safe_to_unmap`] is true). Unretired kernel I/O
+    /// or reaper start failure returns [`CloseError::Unretired`] or
+    /// [`CloseError::ReaperFailed`], requiring registered memory to stay mapped.
     pub fn close(&self, timeout: Duration) -> Result<(), CloseError> {
         let start = Instant::now();
         let current = thread::current().id();
@@ -597,24 +633,31 @@ impl Executor {
                         notice.callback_panicked = callback_panicked;
                     }
                     Err(payload) => {
+                        tracing::error!(
+                            panic = dispatch::panic_message(payload.as_ref()),
+                            "disk cancellation callback panicked during close"
+                        );
                         dispatch::discard_panic(payload);
                     }
                 }
             }
             state = self.lifecycle.state.lock();
         }
-        if state.worker_ids.contains(&current) || state.shutdown == Shutdown::ReaperFailed {
-            return Err(CloseError);
+        if state.worker_ids.contains(&current) {
+            return Err(CloseError::CalledFromWorker);
+        }
+        if state.shutdown == Shutdown::ReaperFailed {
+            return Err(state.failure.unwrap_or(CloseError::ReaperFailed));
         }
         loop {
             if state.shutdown == Shutdown::Closed
                 && (state.callbacks_done || state.closer == Some(current))
             {
-                return state.failure.map_or(Ok(()), |_| Err(CloseError));
+                return state.failure.map_or(Ok(()), Err);
             }
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
-                return Err(CloseError);
+                return Err(CloseError::TimedOut);
             }
             self.lifecycle.changed.wait_for(&mut state, remaining);
         }
@@ -622,6 +665,16 @@ impl Executor {
 
     fn start_reaper(&self, state: &mut LifecycleState) {
         if state.threads.is_empty() {
+            let queues = self.shared.queues.lock();
+            let abandoned = queues.has_inflight();
+            let broken = queues.broken();
+            drop(queues);
+            if abandoned || self.shared.unretired() {
+                self.shared.mark_unretired();
+                state.failure = Some(CloseError::Unretired);
+            } else if broken {
+                state.failure.get_or_insert(CloseError::BackendBreakdown);
+            }
             state.shutdown = Shutdown::Closed;
             return;
         }
@@ -637,11 +690,15 @@ impl Executor {
                     let threads = std::mem::take(&mut lifecycle.state.lock().threads);
                     for worker in threads {
                         if let Err(payload) = worker.join() {
+                            tracing::error!(
+                                panic = dispatch::panic_message(payload.as_ref()),
+                                "disk worker thread panicked"
+                            );
                             lifecycle
                                 .state
                                 .lock()
                                 .failure
-                                .get_or_insert(CloseFailure::WorkerPanic);
+                                .get_or_insert(CloseError::WorkerPanic);
                             lifecycle.changed.notify_all();
                             dispatch::discard_panic(payload);
                         }
@@ -653,9 +710,9 @@ impl Executor {
                     let mut state = lifecycle.state.lock();
                     if abandoned || shared.unretired() {
                         shared.mark_unretired();
-                        state.failure = Some(CloseFailure::Unretired);
+                        state.failure = Some(CloseError::Unretired);
                     } else if broken {
-                        state.failure.get_or_insert(CloseFailure::BackendBreakdown);
+                        state.failure.get_or_insert(CloseError::BackendBreakdown);
                     }
                     state.worker_ids.clear();
                     state.shutdown = Shutdown::Closed;
@@ -668,13 +725,15 @@ impl Executor {
         let result = spawn();
         if let Err(error) = result {
             tracing::error!(%error, "starting the disk thread reaper failed");
-            state.failure.get_or_insert(CloseFailure::ReaperStart);
+            if state.failure != Some(CloseError::Unretired) {
+                state.failure = Some(CloseError::ReaperFailed);
+            }
             state.shutdown = Shutdown::ReaperFailed;
         }
     }
 
     #[cfg(test)]
-    pub(super) fn close_failure(&self) -> Option<CloseFailure> {
+    pub(super) fn close_failure(&self) -> Option<CloseError> {
         self.lifecycle.state.lock().failure
     }
 }
@@ -703,7 +762,7 @@ impl Drop for CancellationNotice<'_> {
     fn drop(&mut self) {
         let mut state = self.lifecycle.state.lock();
         if !self.completed || self.callback_panicked {
-            state.failure.get_or_insert(CloseFailure::CallbackPanic);
+            state.failure.get_or_insert(CloseError::CallbackPanic);
         }
         state.callbacks_done = true;
         state.closer = None;
@@ -727,9 +786,9 @@ impl Drop for ExitNotice<'_> {
         if unretired || panicking {
             let mut state = self.lifecycle.state.lock();
             if unretired {
-                state.failure = Some(CloseFailure::Unretired);
+                state.failure = Some(CloseError::Unretired);
             } else {
-                state.failure.get_or_insert(CloseFailure::WorkerPanic);
+                state.failure.get_or_insert(CloseError::WorkerPanic);
             }
             self.lifecycle.changed.notify_all();
         }
@@ -738,14 +797,20 @@ impl Drop for ExitNotice<'_> {
 
 impl Drop for Executor {
     /// Attempt bounded shutdown. Failure leaves any unretired resources
-    /// retained and requires the registered memory to stay mapped.
+    /// retained and requires the registered memory to stay mapped unless the
+    /// error confirms all workers exited and all I/O retired.
     fn drop(&mut self) {
-        if self.close(CLOSE_TIMEOUT).is_err() {
-            let failure = self.lifecycle.state.lock().failure;
-            tracing::error!(
-                ?failure,
-                "disk executor shutdown did not confirm it is safe to unmap memory"
-            );
+        match self.close(CLOSE_TIMEOUT) {
+            Ok(()) => {}
+            Err(error) if error.is_memory_safe_to_unmap() => {
+                tracing::warn!(%error, "disk executor closed after a drained fault");
+            }
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "disk executor shutdown did not confirm it is safe to unmap memory"
+                );
+            }
         }
     }
 }
@@ -874,7 +939,7 @@ mod tests {
             Duration::from_secs(10),
         );
         assert!(!wait.timed_out());
-        assert_eq!(state.failure, Some(CloseFailure::WorkerPanic));
+        assert_eq!(state.failure, Some(CloseError::WorkerPanic));
     }
 
     #[test]
@@ -903,11 +968,14 @@ mod tests {
         done.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(executor.broken());
         assert!(matches!(report.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        assert_eq!(executor.close(Duration::from_secs(10)), Err(CloseError));
+        let err = executor.close(Duration::from_secs(10)).unwrap_err();
+        assert_eq!(err, CloseError::Unretired);
+        assert!(!err.is_retryable());
+        assert!(!err.is_memory_safe_to_unmap());
         assert!(executor.shared.unretired());
-        assert_eq!(executor.close_failure(), Some(CloseFailure::Unretired));
+        assert_eq!(executor.close_failure(), Some(CloseError::Unretired));
         for _ in 0..2 {
-            assert_eq!(executor.close(Duration::ZERO), Err(CloseError));
+            assert_eq!(executor.close(Duration::ZERO), Err(CloseError::Unretired));
         }
     }
 
@@ -919,8 +987,10 @@ mod tests {
         let second_close = executor.close(Duration::ZERO);
         release_tx.send(()).unwrap();
         done.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(first_close, Err(CloseError));
-        assert_eq!(second_close, Err(CloseError));
+        assert_eq!(first_close, Err(CloseError::TimedOut));
+        assert_eq!(second_close, Err(CloseError::TimedOut));
+        assert!(CloseError::TimedOut.is_retryable());
+        assert!(!CloseError::TimedOut.is_memory_safe_to_unmap());
         assert_eq!(executor.close(Duration::from_secs(5)), Ok(()));
         assert_eq!(executor.close(Duration::ZERO), Ok(()));
     }
@@ -988,7 +1058,9 @@ mod tests {
 
             report_tx.send(()).unwrap();
             let (result, elapsed) = inner.recv_timeout(timeout + timeout).unwrap();
-            assert_eq!(result, Err(CloseError));
+            assert_eq!(result, Err(CloseError::CalledFromWorker));
+            assert!(CloseError::CalledFromWorker.is_retryable());
+            assert!(!CloseError::CalledFromWorker.is_memory_safe_to_unmap());
             assert!(elapsed < timeout / 2, "{elapsed:?}");
             if !already_closing {
                 assert_eq!(
@@ -1047,9 +1119,15 @@ mod tests {
         );
         release_tx.send(()).unwrap();
         exited.recv_timeout(timeout).unwrap();
-        assert_eq!(closed.recv_timeout(timeout).unwrap(), Err(CloseError));
+        let err = closed.recv_timeout(timeout).unwrap().unwrap_err();
+        assert_eq!(err, CloseError::CallbackPanic);
+        assert!(!err.is_retryable());
+        assert!(err.is_memory_safe_to_unmap());
         closer.join().unwrap();
-        assert_eq!(executor.close(Duration::ZERO), Err(CloseError));
+        assert_eq!(
+            executor.close(Duration::ZERO),
+            Err(CloseError::CallbackPanic)
+        );
     }
 
     #[test]
@@ -1065,12 +1143,18 @@ mod tests {
 
         let timeout = Duration::from_secs(10);
         let started = Instant::now();
-        assert_eq!(executor.close(timeout), Err(CloseError));
+        let err = executor.close(timeout).unwrap_err();
+        assert_eq!(err, CloseError::ReaperFailed);
+        assert!(!err.is_retryable());
+        assert!(!err.is_memory_safe_to_unmap());
         let elapsed = started.elapsed();
         assert!(elapsed < timeout / 2, "{elapsed:?}");
         assert_eq!(cancelled.try_recv().unwrap(), Err(IoError::Cancelled));
         assert!(!executor.lifecycle.state.lock().threads.is_empty());
-        assert_eq!(executor.close(Duration::ZERO), Err(CloseError));
+        assert_eq!(
+            executor.close(Duration::ZERO),
+            Err(CloseError::ReaperFailed)
+        );
     }
 
     #[test]
@@ -1091,7 +1175,7 @@ mod tests {
         dropped.try_recv().unwrap();
         assert_eq!(
             lifecycle.state.lock().failure,
-            Some(CloseFailure::CallbackPanic)
+            Some(CloseError::CallbackPanic)
         );
     }
 
@@ -1137,7 +1221,10 @@ mod tests {
         let closer = executor.clone();
         let thread = thread::spawn(move || closer.close(Duration::from_secs(10)));
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(executor.close(Duration::from_millis(10)), Err(CloseError));
+        assert_eq!(
+            executor.close(Duration::from_millis(10)),
+            Err(CloseError::TimedOut)
+        );
         assert_eq!(
             executor.submit(write_job(), |_| {}),
             Err(SubmitError::Closed)
@@ -1155,7 +1242,7 @@ mod tests {
         queue_write(&executor, move |_| thread::sleep(timeout));
         let result = executor.close(timeout);
         release_tx.send(()).unwrap();
-        assert_eq!(result, Err(CloseError));
+        assert_eq!(result, Err(CloseError::TimedOut));
         assert_eq!(executor.close(Duration::from_secs(5)), Ok(()));
     }
 
@@ -1223,7 +1310,7 @@ mod tests {
         release_tx.send(()).unwrap();
         exited.recv_timeout(Duration::from_secs(10)).unwrap();
         closer.join().unwrap();
-        assert_eq!(result.unwrap(), Err(CloseError));
+        assert_eq!(result.unwrap(), Err(CloseError::TimedOut));
     }
 
     #[test]
@@ -1315,7 +1402,7 @@ mod tests {
                 .changed
                 .wait_while_for(&mut state, |state| state.failure.is_none(), timeout);
         assert!(!wait.timed_out());
-        assert_eq!(state.failure, Some(CloseFailure::WorkerPanic));
+        assert_eq!(state.failure, Some(CloseError::WorkerPanic));
         drop(state);
         executor
             .spawn("test-unretired-worker".to_owned(), |shared| {
@@ -1325,17 +1412,38 @@ mod tests {
         let mut state = lifecycle.state.lock();
         let wait = lifecycle.changed.wait_while_for(
             &mut state,
-            |state| state.failure == Some(CloseFailure::WorkerPanic),
+            |state| state.failure == Some(CloseError::WorkerPanic),
             timeout,
         );
         assert!(!wait.timed_out());
-        assert_eq!(state.failure, Some(CloseFailure::Unretired));
+        assert_eq!(state.failure, Some(CloseError::Unretired));
         state.reaper_spawn_error = Some(io::Error::from_raw_os_error(libc::EAGAIN));
         drop(state);
 
         let started = Instant::now();
-        assert_eq!(executor.close(timeout), Err(CloseError));
+        assert_eq!(executor.close(timeout), Err(CloseError::Unretired));
         assert!(started.elapsed() < timeout / 2);
-        assert_eq!(executor.close_failure(), Some(CloseFailure::Unretired));
+        assert_eq!(executor.close_failure(), Some(CloseError::Unretired));
+    }
+
+    #[test]
+    fn reaper_spawn_failure_overrides_drained_worker_panic_to_unsafe() {
+        let (executor, _) = executor_with_worker(|_| panic!("first worker panic"));
+        let timeout = Duration::from_secs(10);
+        let lifecycle = &executor.lifecycle;
+        let mut state = lifecycle.state.lock();
+        let wait =
+            lifecycle
+                .changed
+                .wait_while_for(&mut state, |state| state.failure.is_none(), timeout);
+        assert!(!wait.timed_out());
+        assert_eq!(state.failure, Some(CloseError::WorkerPanic));
+        state.reaper_spawn_error = Some(io::Error::from_raw_os_error(libc::EAGAIN));
+        drop(state);
+
+        let err = executor.close(timeout).unwrap_err();
+        assert_eq!(err, CloseError::ReaperFailed);
+        assert!(!err.is_memory_safe_to_unmap());
+        assert_eq!(executor.close_failure(), Some(CloseError::ReaperFailed));
     }
 }

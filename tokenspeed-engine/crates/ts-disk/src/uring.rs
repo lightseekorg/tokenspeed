@@ -66,7 +66,6 @@ struct InFlight {
 enum PieceRoute {
     Fixed(u16),
     DirectUnfixed,
-    DirectConfirmed,
     BounceFixed(u16),
     BounceUnfixed,
 }
@@ -79,7 +78,7 @@ impl PieceRoute {
     fn fixed_index(self) -> Option<u16> {
         match self {
             Self::Fixed(index) | Self::BounceFixed(index) => Some(index),
-            Self::DirectUnfixed | Self::DirectConfirmed | Self::BounceUnfixed => None,
+            Self::DirectUnfixed | Self::BounceUnfixed => None,
         }
     }
 }
@@ -118,8 +117,10 @@ impl Buffers {
         depth: usize,
         max_io_bytes: usize,
         mut register: impl FnMut(&[libc::iovec]) -> io::Result<()>,
-        unregister: impl FnMut() -> io::Result<()>,
+        mut unregister: impl FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
+        let mut register = |iovecs: &[libc::iovec]| retry_eintr(|| register(iovecs));
+        let unregister = || retry_eintr(&mut unregister);
         match register(buffers) {
             Ok(()) => {
                 let piece_routes = (0..buffers.len())
@@ -286,10 +287,19 @@ fn map_bounce_pool(depth: usize, max_io_bytes: usize) -> io::Result<Memory> {
     Memory::map(bytes)
 }
 
+fn retry_eintr<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
+            result => return result,
+        }
+    }
+}
+
 fn is_unfixed_fallback_errno(errno: Option<i32>) -> bool {
     matches!(
         errno,
-        Some(libc::ENOMEM | libc::EINVAL | libc::E2BIG | libc::EPERM)
+        Some(libc::ENOMEM | libc::EINVAL | libc::E2BIG | libc::EPERM | libc::EOPNOTSUPP)
     )
 }
 
@@ -322,6 +332,11 @@ fn probe_piece(
 
 /// Register all candidates if possible, or keep the largest prefix in size
 /// order that the kernel accepts. Return the length of the registered prefix.
+///
+/// Uses bulk registration and binary search instead of
+/// `IORING_RSRC_REGISTER_SPARSE` with `IORING_REGISTER_BUFFERS_UPDATE` so
+/// production Linux 5.10 kernels (which predate sparse fixed-buffer
+/// registration added in Linux 5.19) remain supported.
 fn register_candidates(
     candidates: &mut [FixedCandidate],
     skip_full_registration: bool,
@@ -406,7 +421,7 @@ type TestCompletion = dyn FnMut(&Shared, InFlight, i32) + Send;
 type TestWait = dyn FnMut(&IoUring, &mut usize) -> io::Result<usize> + Send;
 
 #[cfg(test)]
-type TestUnregister = dyn FnOnce(&IoUring) -> io::Result<()> + Send;
+type TestUnregister = dyn FnMut(&IoUring) -> io::Result<()> + Send;
 
 struct RingTeardown<'a> {
     ring: Option<Ring>,
@@ -455,6 +470,11 @@ impl Drop for RingTeardown<'_> {
         if ring.buffers.registered_fixed {
             match ring.unregister_buffers() {
                 Ok(()) => ring.buffers.registered_fixed = false,
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    // ENXIO means the kernel already has no fixed buffers
+                    // registered on this ring.
+                    ring.buffers.registered_fixed = false;
+                }
                 Err(error) => {
                     // The kernel may still hold the fixed buffers, including the bounce pool.
                     self.shared.mark_unretired();
@@ -567,10 +587,10 @@ impl Ring {
 
     fn unregister_buffers(&mut self) -> io::Result<()> {
         #[cfg(test)]
-        if let Some(unregister) = self.unregister.take() {
-            return unregister(&self.ring);
+        if let Some(mut unregister) = self.unregister.take() {
+            return retry_eintr(|| unregister(&self.ring));
         }
-        self.ring.submitter().unregister_buffers()
+        retry_eintr(|| self.ring.submitter().unregister_buffers())
     }
 
     pub(crate) fn run(self, shared: &Shared) {
@@ -749,7 +769,6 @@ impl Ring {
             for (user_data, result) in completions {
                 let (slot, mut inflight) =
                     self.take_data_completion(shared, requests, user_data, result);
-                let piece = usize::from(inflight.chunk.piece);
                 let outcome = match self.data_outcome(slot, inflight, result) {
                     Err(IoError::Os(libc::EINTR | libc::EAGAIN))
                         if inflight.retries < MAX_TRANSIENT_RETRIES =>
@@ -759,7 +778,6 @@ impl Ring {
                     }
                     Err(IoError::Os(libc::EFAULT))
                         if inflight.route == PieceRoute::DirectUnfixed
-                            && self.buffers.piece_routes[piece] != PieceRoute::DirectConfirmed
                             && is_range_mapped(inflight.chunk.address, inflight.chunk.len) =>
                     {
                         match self.buffers.demote_to_bounce(
@@ -895,12 +913,6 @@ impl Ring {
                 done: inflight.done + n,
             });
         }
-        let piece = usize::from(inflight.chunk.piece);
-        if inflight.route == PieceRoute::DirectUnfixed
-            && self.buffers.piece_routes[piece] == PieceRoute::DirectUnfixed
-        {
-            self.buffers.piece_routes[piece] = PieceRoute::DirectConfirmed;
-        }
         Ok(())
     }
 
@@ -991,9 +1003,7 @@ mod tests {
     use super::*;
     use crate::{
         dispatch::Limits,
-        executor::{
-            new_eventfd, CloseError, CloseFailure, Executor, Io, Job, JobReport, SubmitError,
-        },
+        executor::{new_eventfd, CloseError, Executor, Io, Job, JobReport, SubmitError},
     };
 
     const DEPTH: usize = 2;
@@ -1287,7 +1297,7 @@ mod tests {
     fn registration_limits_and_permission_errors_allow_unfixed_io() {
         let direct = test_iovec(ALIGNMENT, PIECE_LEN);
         let bounced = test_iovec(8 * ALIGNMENT, PIECE_LEN);
-        for errno in [libc::EPERM, libc::EINVAL, libc::E2BIG] {
+        for errno in [libc::EPERM, libc::EINVAL, libc::E2BIG, libc::EOPNOTSUPP] {
             let buffers = Buffers::register(
                 &[direct, bounced],
                 DEPTH,
@@ -1888,15 +1898,23 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_direct_piece_propagates_efault_without_bouncing() {
-        let scratch = ScratchFile::new("confirmed-direct-efault");
-        let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
-        let memory = Memory::map(ALIGNMENT).unwrap();
+    fn mid_piece_mapped_efault_after_direct_success_demotes_to_bounce() {
+        let scratch = ScratchFile::new("mid-piece-mapped-efault");
+        let file = DiskFile::create(&scratch.0, (2 * ALIGNMENT) as u64).unwrap();
+        let mut memory = Memory::map(2 * ALIGNMENT).unwrap();
+        let first_payload = vec![0x42u8; ALIGNMENT];
+        let second_payload = vec![0x99u8; ALIGNMENT];
+        memory.write_at(0, &first_payload);
+        memory.write_at(ALIGNMENT, &second_payload);
         let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
         let mut ring = unfixed_ring(&file, &pieces, false);
-        ring.request_range = Some(Box::new(|inflight, address, len| {
-            if inflight.chunk.direction == Direction::Read {
-                assert_eq!(inflight.route, PieceRoute::DirectConfirmed);
+        let mut fault_injected = false;
+        ring.request_range = Some(Box::new(move |inflight, address, len| {
+            // First chunk succeeds directly; a later chunk on the same piece
+            // (e.g. past a mid-piece VMA boundary into device-pinned memory)
+            // hits EFAULT on DirectUnfixed and must demote to bounce.
+            if inflight.chunk.file_offset == ALIGNMENT as u64 && !inflight.route.bounced() {
+                assert!(!std::mem::replace(&mut fault_injected, true));
                 (0, len)
             } else {
                 (address, len)
@@ -1904,13 +1922,137 @@ mod tests {
         }));
         let copies = ring.bounce_copies.clone();
         let worker = Worker::start(ring);
-        let io = read_job(memory.address(), 0, ALIGNMENT).ios[0];
-        assert_eq!(worker.run(&pieces, Direction::Write, io), Ok(()));
+        let first_io = Io {
+            file_offset: 0,
+            address: memory.address(),
+            len: ALIGNMENT,
+        };
+        let second_io = Io {
+            file_offset: ALIGNMENT as u64,
+            address: memory.address() + ALIGNMENT,
+            len: ALIGNMENT,
+        };
+        assert_eq!(worker.run(&pieces, Direction::Write, first_io), Ok(()));
+        assert_eq!(copies.load(Ordering::Relaxed), 0);
+        assert_eq!(worker.run(&pieces, Direction::Write, second_io), Ok(()));
+        assert_eq!(copies.load(Ordering::Relaxed), 1);
+        let disk = std::fs::read(&scratch.0).unwrap();
+        assert_eq!(&disk[..ALIGNMENT], &first_payload);
+        assert_eq!(&disk[ALIGNMENT..], &second_payload);
+    }
+
+    #[test]
+    fn unmapped_efault_after_direct_success_propagates_without_bouncing() {
+        let scratch = ScratchFile::new("unmapped-after-direct");
+        let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+        let mut memory = Memory::map(2 * ALIGNMENT).unwrap();
+        memory.write_at(0, &vec![0x5au8; ALIGNMENT]);
+        let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+        let ring = unfixed_ring(&file, &pieces, false);
+        let copies = ring.bounce_copies.clone();
+        let worker = Worker::start(ring);
+        let first_io = Io {
+            file_offset: 0,
+            address: memory.address(),
+            len: ALIGNMENT,
+        };
+        assert_eq!(worker.run(&pieces, Direction::Write, first_io), Ok(()));
+        assert_eq!(copies.load(Ordering::Relaxed), 0);
+        // Unmap the second page after startup and verify EFAULT propagates
+        // without trying to bounce-copy an unmapped address.
+        let second_addr = memory.address() + ALIGNMENT;
+        // SAFETY: second_addr..second_addr+ALIGNMENT is the second half of `memory`.
         assert_eq!(
-            worker.run(&pieces, Direction::Read, io),
+            unsafe { libc::munmap(second_addr as *mut libc::c_void, ALIGNMENT) },
+            0
+        );
+        let second_io = Io {
+            file_offset: 0,
+            address: second_addr,
+            len: ALIGNMENT,
+        };
+        assert_eq!(
+            worker.run(&pieces, Direction::Write, second_io),
             Err(IoError::Os(libc::EFAULT))
         );
         assert_eq!(copies.load(Ordering::Relaxed), 0);
+        // Leak `memory` so Drop does not double-munmap the second page.
+        std::mem::forget(memory);
+    }
+
+    #[test]
+    fn eintr_during_register_and_unregister_is_retried() {
+        let input = [
+            test_iovec(ALIGNMENT, PIECE_LEN),
+            test_iovec(8 * ALIGNMENT, PIECE_LEN),
+        ];
+        let mut register_calls = 0usize;
+        let mut unregister_calls = 0usize;
+        let buffers = Buffers::register(
+            &input,
+            DEPTH,
+            MAX_IO_BYTES,
+            |iovecs| {
+                register_calls += 1;
+                // Inject EINTR on bulk registration, first probe, and final registration.
+                if matches!(register_calls, 1 | 3 | 6) {
+                    return Err(io::Error::from_raw_os_error(libc::EINTR));
+                }
+                if iovecs.iter().any(|iov| iov.iov_base == input[1].iov_base) {
+                    return Err(io::Error::from_raw_os_error(libc::EFAULT));
+                }
+                Ok(())
+            },
+            || {
+                unregister_calls += 1;
+                if unregister_calls == 1 {
+                    return Err(io::Error::from_raw_os_error(libc::EINTR));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(unregister_calls >= 2);
+        assert_eq!(
+            buffers.piece_routes,
+            [PieceRoute::Fixed(0), PieceRoute::BounceFixed(1)]
+        );
+        assert!(buffers.registered_fixed);
+    }
+
+    #[test]
+    fn teardown_unregister_retries_eintr_and_accepts_enxio() {
+        for first_err in [libc::EINTR, libc::ENXIO] {
+            let scratch = ScratchFile::new(&format!("teardown-unregister-{first_err}"));
+            let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+            let memory = Memory::map(ALIGNMENT).unwrap();
+            let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+            let mut ring =
+                Ring::with_buffer_registration(&file, &pieces, DEPTH, MAX_IO_BYTES, |_, iovecs| {
+                    if iovecs[0].iov_base as usize == memory.address() {
+                        return Err(io::Error::from_raw_os_error(libc::EFAULT));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let ring_lifetime = Arc::downgrade(&ring.bounce_copies);
+            let mut calls = 0usize;
+            ring.unregister = Some(Box::new(move |_| {
+                calls += 1;
+                if calls == 1 {
+                    Err(io::Error::from_raw_os_error(first_err))
+                } else {
+                    Ok(())
+                }
+            }));
+            let (executor, shared) = ring_executor(&file, &pieces);
+            let file_lifetime = spawn_ring(&executor, file, ring);
+
+            assert_eq!(executor.close(Duration::from_secs(10)), Ok(()));
+            assert!(!shared.unretired());
+            assert!(ring_lifetime.upgrade().is_none());
+            assert!(file_lifetime.upgrade().is_none());
+        }
     }
 
     #[test]
@@ -2040,7 +2182,9 @@ mod tests {
         shared.wake();
         spawn_ring(&executor, file, ring);
         wait_for_breakdown(&shared);
-        assert_eq!(executor.close(Duration::from_secs(10)), Err(CloseError));
+        let err = executor.close(Duration::from_secs(10)).unwrap_err();
+        assert_eq!(err, CloseError::BackendBreakdown);
+        assert!(err.is_memory_safe_to_unmap());
         if fixed {
             assert!(unregistered.try_recv().unwrap());
         } else {
@@ -2073,7 +2217,9 @@ mod tests {
         let (executor, shared) = ring_executor(&file, &pieces);
         let file_lifetime = spawn_ring(&executor, file, ring);
 
-        assert_eq!(executor.close(Duration::from_secs(10)), Err(CloseError));
+        let err = executor.close(Duration::from_secs(10)).unwrap_err();
+        assert_eq!(err, CloseError::Unretired);
+        assert!(!err.is_memory_safe_to_unmap());
         assert!(shared.unretired());
         assert!(ring_lifetime.upgrade().is_some());
         assert!(file_lifetime.upgrade().is_some());
@@ -2092,7 +2238,9 @@ mod tests {
         shared.wake();
         spawn_ring(&executor, file, ring);
         wait_for_breakdown(&shared);
-        assert_eq!(executor.close(Duration::from_secs(10)), Err(CloseError));
+        let err = executor.close(Duration::from_secs(10)).unwrap_err();
+        assert_eq!(err, CloseError::BackendBreakdown);
+        assert!(err.is_memory_safe_to_unmap());
         assert!(!shared.unretired());
         assert!(ring_lifetime.upgrade().is_none());
     }
@@ -2118,11 +2266,14 @@ mod tests {
             .unwrap();
         spawn_ring(&executor, file, ring);
         wait_for_breakdown(&shared);
-        assert_eq!(executor.close(Duration::from_secs(10)), Err(CloseError));
-        assert_eq!(executor.close(Duration::ZERO), Err(CloseError));
+        assert_eq!(
+            executor.close(Duration::from_secs(10)),
+            Err(CloseError::Unretired)
+        );
+        assert_eq!(executor.close(Duration::ZERO), Err(CloseError::Unretired));
         assert!(executor.broken());
         assert!(shared.unretired());
-        assert_eq!(executor.close_failure(), Some(CloseFailure::Unretired));
+        assert_eq!(executor.close_failure(), Some(CloseError::Unretired));
         assert!(matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)));
         assert!(ring_lifetime.upgrade().is_some());
         std::mem::forget(memory);
@@ -2159,11 +2310,10 @@ mod tests {
 
         let timeout = Duration::from_secs(10);
         assert_eq!(done.recv_timeout(timeout).unwrap(), Ok(()));
-        assert_eq!(executor.close(timeout), Err(CloseError));
-        assert_eq!(
-            executor.close_failure(),
-            Some(CloseFailure::BackendBreakdown)
-        );
+        let err = executor.close(timeout).unwrap_err();
+        assert_eq!(err, CloseError::BackendBreakdown);
+        assert!(err.is_memory_safe_to_unmap());
+        assert_eq!(executor.close_failure(), Some(CloseError::BackendBreakdown));
         assert!(!shared.unretired());
         assert!(ring_lifetime.upgrade().is_none());
         assert!(file_lifetime.upgrade().is_none());
@@ -2210,7 +2360,9 @@ mod tests {
         let file_lifetime = spawn_ring(&executor, file, ring);
 
         wait_for_breakdown(&shared);
-        assert_eq!(executor.close(Duration::from_secs(10)), Err(CloseError));
+        let err = executor.close(Duration::from_secs(10)).unwrap_err();
+        assert_eq!(err, CloseError::BackendBreakdown);
+        assert!(err.is_memory_safe_to_unmap());
         assert_eq!(done.try_recv(), Ok(Ok(())));
         assert!(!shared.unretired());
         assert!(ring_lifetime.upgrade().is_none());
@@ -2261,7 +2413,9 @@ mod tests {
             fault.recv_timeout(timeout).unwrap(),
             Err(IoError::Os(libc::EFAULT))
         );
-        assert_eq!(executor.close(timeout), Err(CloseError));
+        let err = executor.close(timeout).unwrap_err();
+        assert_eq!(err, CloseError::BackendBreakdown);
+        assert!(err.is_memory_safe_to_unmap());
         assert!(!shared.unretired());
     }
 
@@ -2307,8 +2461,10 @@ mod tests {
         assert!(shared.queues.lock().has_inflight());
         reap_tx.send(()).unwrap();
         assert_eq!(done.recv_timeout(timeout).unwrap(), Err(IoError::Cancelled));
-        assert_eq!(executor.close(timeout), Err(CloseError));
-        assert_eq!(executor.close_failure(), Some(CloseFailure::WorkerPanic));
+        let err = executor.close(timeout).unwrap_err();
+        assert_eq!(err, CloseError::WorkerPanic);
+        assert!(err.is_memory_safe_to_unmap());
+        assert_eq!(executor.close_failure(), Some(CloseError::WorkerPanic));
         assert!(!shared.unretired());
         assert!(ring_lifetime.upgrade().is_none());
         assert!(file_lifetime.upgrade().is_none());
@@ -2346,11 +2502,14 @@ mod tests {
             callback.recv_timeout(Duration::from_secs(10)).unwrap(),
             Ok(())
         );
-        assert_eq!(executor.close(Duration::from_secs(10)), Err(CloseError));
+        assert_eq!(
+            executor.close(Duration::from_secs(10)),
+            Err(CloseError::Unretired)
+        );
         assert!(shared.unretired());
         assert!(ring_lifetime.upgrade().is_some());
         assert!(file_lifetime.upgrade().is_some());
-        assert_eq!(executor.close(Duration::ZERO), Err(CloseError));
+        assert_eq!(executor.close(Duration::ZERO), Err(CloseError::Unretired));
         std::mem::forget(memory);
     }
 
@@ -2388,7 +2547,9 @@ mod tests {
         );
         assert!(executor.broken());
         assert_eq!(executor.submit(first, |_| {}), Err(SubmitError::Closed));
-        assert_eq!(executor.close(timeout), Err(CloseError));
+        let err = executor.close(timeout).unwrap_err();
+        assert_eq!(err, CloseError::WorkerPanic);
+        assert!(err.is_memory_safe_to_unmap());
         assert!(!shared.unretired());
         assert!(ring_lifetime.upgrade().is_none());
         assert!(file_lifetime.upgrade().is_none());
@@ -2425,7 +2586,9 @@ mod tests {
                 Err(IoError::Cancelled)
             );
         }
-        assert_eq!(executor.close(timeout), Err(CloseError));
+        let err = executor.close(timeout).unwrap_err();
+        assert_eq!(err, CloseError::WorkerPanic);
+        assert!(err.is_memory_safe_to_unmap());
         assert!(ring_lifetime.upgrade().is_none());
     }
 

@@ -37,10 +37,11 @@
 //! has.
 //!
 //! The registered memory must stay mapped until [`Executor::close`] returns
-//! `Ok(())`. After a caller wait timeout returns [`CloseError`], call close
-//! again to confirm shutdown. If the executor is dropped or shut down
-//! without a successful close, keep the memory mapped for the life of the
-//! process.
+//! `Ok(())` or a drained fault where [`CloseError::is_memory_safe_to_unmap`]
+//! is true. After a caller wait timeout returns [`CloseError::TimedOut`], call
+//! close again to confirm shutdown. If the executor is dropped or shut down
+//! with unretired I/O or reaper start failure, keep the memory mapped for the
+//! life of the process.
 
 // The crate is the boundary to the kernel's I/O interfaces: it reads and
 // writes memory by address.

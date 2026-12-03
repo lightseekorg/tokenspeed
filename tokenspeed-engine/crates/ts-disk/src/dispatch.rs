@@ -55,6 +55,10 @@ pub(crate) fn report(finished: Finished) -> bool {
             if first_panic.is_none() {
                 first_panic = Some(payload);
             } else {
+                tracing::error!(
+                    panic = panic_message(payload.as_ref()),
+                    "additional disk completion callback panicked"
+                );
                 discard_panic(payload);
             }
         }
@@ -65,13 +69,28 @@ pub(crate) fn report(finished: Finished) -> bool {
     if !thread::panicking() {
         panic::resume_unwind(payload);
     }
+    tracing::error!(
+        panic = panic_message(payload.as_ref()),
+        "disk completion callback panicked while thread is already unwinding"
+    );
     discard_panic(payload);
     true
+}
+
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        msg
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.as_str()
+    } else {
+        "<non-string panic payload>"
+    }
 }
 
 pub(crate) fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
     // A panic payload can have a destructor that panics as well.
     if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        tracing::error!("disk panic payload panicked during Drop; leaking payload");
         std::mem::forget(payload);
     }
 }

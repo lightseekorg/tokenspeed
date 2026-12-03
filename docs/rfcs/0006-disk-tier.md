@@ -113,30 +113,31 @@ explicitly.
 
 - **io_uring** uses one thread and registers the Host pool and peer push ring
   as fixed buffers in pieces of at most 1 GiB. Each request stays within one
-  piece. If bulk registration returns `EFAULT`, `ENOMEM`, `EINVAL`, `E2BIG`, or
-  `EPERM`, the executor probes the first 4 KiB of each piece. A piece that returns
-  `EFAULT` uses a shared anonymous bounce pool. If combined registration of the
-  remaining candidates and the pool returns `EFAULT`, the executor probes the
-  partially checked pieces in full to detect mapping boundaries beyond the
-  first page. A probe that returns `ENOMEM`, `EINVAL`, `E2BIG`, or `EPERM` leaves
-  its piece out of fixed registration. If combined registration returns any of
-  those four errors, the executor searches for the largest prefix the kernel
-  accepts, ordered by ascending buffer size. The shared bounce pool wins size
-  ties, and direct pieces of equal size are ordered by piece index. Fixed
-  indices follow piece order with the bounce pool last if selected. Other
-  direct pieces use non-fixed `O_DIRECT`. Bounce I/O also uses non-fixed
-  requests when its pool is unselected or exceeds 1 GiB. Other registration
-  errors stop startup. The ring uses an ordinary file descriptor and a
-  dedicated submission thread without SQPOLL.
+  piece. If bulk registration returns `EFAULT`, `ENOMEM`, `EINVAL`, `E2BIG`,
+  `EPERM`, or `EOPNOTSUPP`, the executor probes the first 4 KiB of each piece. A
+  piece that returns `EFAULT` uses a shared anonymous bounce pool. If combined
+  registration of the remaining candidates and the pool returns `EFAULT`, the
+  executor probes the partially checked pieces in full to detect mapping
+  boundaries beyond the first page. A probe that returns `ENOMEM`, `EINVAL`,
+  `E2BIG`, `EPERM`, or `EOPNOTSUPP` leaves its piece out of fixed registration.
+  If combined registration returns any of those five errors, the executor
+  searches for the largest prefix the kernel accepts, ordered by ascending buffer
+  size. The shared bounce pool wins size ties, and direct pieces of equal size
+  are ordered by piece index. Fixed indices follow piece order with the bounce
+  pool last if selected. Other direct pieces use non-fixed `O_DIRECT`. Bounce
+  I/O also uses non-fixed requests when its pool is unselected or exceeds 1 GiB.
+  Transient `EINTR` on buffer registration or unregistration is retried; other
+  registration errors stop startup. The ring uses an ordinary file descriptor
+  and a dedicated submission thread without SQPOLL.
 - **psync** uses a pool of threads calling `pread`/`pwrite` for hosts whose
   policy refuses io_uring.
 
-For non-fixed direct I/O, both backends confirm a piece after the first full
-chunk transfer succeeds. Psync tracks confirmation per worker. On an
-`EFAULT` before confirmation, the backend checks that the entire chunk is
-still mapped before switching the piece to bounce I/O and retrying from the
-completed offset. It allocates a bounce pool on demand if needed. An `EFAULT`
-on an unmapped chunk or after confirmation propagates `IoError::Os(EFAULT)`.
+For non-fixed direct I/O on either backend, if `O_DIRECT` returns `EFAULT` on a
+mapped range (for example, device-pinned memory or a mid-piece VMA boundary),
+the backend checks that the entire chunk is still mapped, allocates a bounce
+pool on demand if needed, switches the piece to bounce I/O, and retries from the
+completed offset. An `EFAULT` on an unmapped chunk propagates
+`IoError::Os(EFAULT)` without touching the caller address.
 
 Reads go ahead of writes; on `io_uring`, read SQEs are tagged best-effort
 priority 0 (`IOPRIO_CLASS_BE`, level 0) and write SQEs best-effort priority 7
@@ -155,23 +156,28 @@ queued work. Each caller's deadline starts on entry and includes time spent
 in cancellation callbacks, which the first closer delivers synchronously.
 Worker joins run in the background. A cancellation callback on the closing
 thread can call `close` again to wait for the workers. A close from an
-executor worker returns `CloseError` without waiting for its own exit. A wait
-deadline that expires before shutdown completes also returns `CloseError`
-to that caller. A subsequent close can succeed after clean shutdown.
-Unretired I/O, a worker or cancellation callback panic, backend breakdown,
-or reaper start failure persists across calls. After a wake poll fails, the
-io_uring worker reaps available data completions without issuing new work
-or retries. Ring teardown unregisters fixed buffers when registration
-succeeded. If unregistering fails or data requests remain unretired, the
-ring, its bounce pool, and the backing file descriptor stay alive for the
-life of the process. Active psync workers hold their bounce buffers until
-their transfers return. Callers pass buffer addresses as integers and keep
-the registered regions mapped until close succeeds, or for the life of
-the process if shutdown fails permanently.
-From submission until the job's completion callback runs or close succeeds,
-a disk read requires a writable buffer with exclusive access for the
-executor. A disk write requires readable memory whose contents stay
-unchanged and can be shared with other readers.
+executor worker returns `CloseError::CalledFromWorker` without waiting for its
+own exit. A wait deadline that expires before shutdown completes returns
+`CloseError::TimedOut` to that caller; a subsequent close can still succeed
+after clean shutdown. Once all workers exit and all kernel I/O retires, any
+recorded breakdown or panic returns a drained fault (`BackendBreakdown`,
+`WorkerPanic`, or `CallbackPanic`) for which
+`CloseError::is_memory_safe_to_unmap()` is true. Caught worker and callback
+panics are logged before being discarded. After a wake poll fails, the io_uring
+worker reaps available data completions without issuing new work or retries.
+Ring teardown unregisters fixed buffers when registration succeeded (retrying
+`EINTR` and treating `ENXIO` as already unregistered). If unregistering fails or
+data requests remain unretired, the ring, its bounce pool, and the backing file
+descriptor stay alive for the life of the process and `close` returns
+`CloseError::Unretired` (or `CloseError::ReaperFailed` if the reaper thread
+could not start). Active psync workers hold their bounce buffers until their
+transfers return. Callers pass buffer addresses as integers and keep the
+registered regions mapped until `close` returns `Ok(())` or an error with
+`is_memory_safe_to_unmap() == true`, or for the life of the process otherwise.
+From submission until the job's completion callback runs or shutdown confirms
+retirement, a disk read requires a writable buffer with exclusive access for the
+executor. A disk write requires readable memory whose contents stay unchanged
+and can be shared with other readers.
 
 ### Cleaning
 
