@@ -266,6 +266,16 @@ the hidden size to be multiples of 128. Other widths, SiTU experts and DeepEP
 all-to-all layouts keep `marlin`. `--moe-mxfp4-fp8-activation` selects its
 W4A8 variant.
 
+### Mixed MoE TP and EP
+
+With `--all2all-backend none` and no attention DP, `--ep-size` and
+`--moe-tp-size` can both exceed one, for example `--ep-size 2 --moe-tp-size 4`
+with `--tensor-parallel-size 8`. Each EP rank then holds its share of the
+routed experts, split over its MoE TP ranks along their intermediate size, and
+the MoE's TP x EP all-reduce sums both partials, so each GPU stores the same
+expert bytes as under MoE TP8. Startup fails when the selected routed-expert
+kernel cannot run the split, for example with MegaMoE.
+
 ### Kimi-K3 attention DP with MoE EP
 
 With `none`, `agrs`, or `flashinfer` transport and attention DP greater than one,

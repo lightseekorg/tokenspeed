@@ -155,6 +155,27 @@ tensor ops per MoE layer per forward). Their arguments must follow the
 compile-time parameter rule: token count, top-k, and table width are runtime
 arguments or bucketed, never `constexpr`.
 
+## Mixed MoE TP and EP
+
+Without an all-to-all every rank of the MoE TP x EP group holds every token.
+The rank at EP coordinate `e` and MoE TP coordinate `t` runs the routes to its
+contiguous experts `[e * E_local, (e + 1) * E_local)` on its `t`-th shard of
+their intermediate size, and the caller's TP x EP all-reduce sums the EP and
+TP partials together. An apply kernel can declare `supports_mixed_tp_ep={True}`
+when its partial depends on nothing else: it drops routes outside the expert
+range itself and reads the per-partition intermediate size from the local
+weights. FlashInfer CUTLASS takes both coordinates through its parallelism
+config and adds the FC2 bias on TP rank 0 only. `MoELayer` refuses MoE TP > 1
+with EP > 1 on a kernel that does not declare it.
+
+It declares it only once a TP2 x EP2 shard sum has matched one unsharded
+layer on GPU (`test/runtime/test_moe_mixed_tp_ep.py`). These kernels declare
+it: FlashInfer TRT-LLM MXFP4 SiTU, NVFP4 (SiLU and SiTU) and FP8 block-scale,
+FlashInfer CUTLASS BF16, Triton BF16 routes and MXFP4, and Marlin MXFP4. The
+all-to-all kernels (DeepEP, Gluon Petit) and MegaMoE own the EP exchange, and
+the gfx950 Gluon EP kernels are tuned for fixed EP sizes at MoE TP 1, so none
+of them declares it.
+
 ## FlashInfer adapters (`flashinfer.py`)
 
 ### TRT-LLM MXFP4 activation
