@@ -20,7 +20,12 @@
 # SOFTWARE.
 
 """Score a request's verify rows together over its compact owned Index-K
-pages: every key tile is read once for all of the group's rows."""
+pages: every key tile is read once for all of the group's rows.
+
+Two plane formats: FP8 queries over fp8_scaled pages (one FP32 scale per key,
+applied after the head sum), and mxfp4 queries over mxfp4 pages (DSV4.1's
+68-byte rows: each page's E2M1 code bytes, then one word of four UE8M0 scales
+per row), whose query and key scales the scaled WMMA applies."""
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
@@ -32,6 +37,7 @@ _PAGE_SIZE = 64
 _HEAD_DIM = 128
 _HEADS = 32
 _ROW_BYTES = _HEAD_DIM + 4
+_MXFP4_ROW_BYTES = _HEAD_DIM // 2 + 4
 _BLOCK_N = 128
 _MAX_GROUP = 8
 # Programs per compute unit sharing a decode call's key tiles: two beat one
@@ -40,16 +46,17 @@ _PROGRAMS_PER_CU = 2
 
 
 @gluon.constexpr_function
-def _rows_wmma_layout(NUM_WARPS: gl.constexpr):
+def _rows_wmma_layout(NUM_WARPS: gl.constexpr, INSTR_K: gl.constexpr):
     """``[ROWS * 32, BLOCK_N]`` scores with 16-row tile ``t`` in warp
-    ``t % NUM_WARPS``."""
+    ``t % NUM_WARPS``. INSTR_K is 64 for the FP8 WMMA and for packed E2M1
+    operands, 128 for the scaled WMMA's accumulator."""
     warp_bases = [[1 << i, 0] for i in range(NUM_WARPS.bit_length() - 1)]
     return gl.amd.AMDWMMALayout(
         version=3,
         transposed=False,
         warp_bases=warp_bases,
         reg_bases=[],
-        instr_shape=[16, 16, 64],
+        instr_shape=[16, 16, INSTR_K],
     )
 
 
@@ -166,26 +173,53 @@ def _score_run(
     BLOCK_N: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     WORKSPACE: gl.constexpr,
+    MXFP4: gl.constexpr,
 ):
     """Score request ``request``'s group rows over keys ``[candidate_start,
-    candidate_end)``, each row storing the keys in its ``[begins, ends)``."""
-    wmma_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS)
-    dot_a_layout: gl.constexpr = gl.DotOperandLayout(0, wmma_layout, k_width=16)
-    dot_b_layout: gl.constexpr = gl.DotOperandLayout(1, wmma_layout, k_width=16)
+    candidate_end)``, each row storing the keys in its ``[begins, ends)``.
+    MXFP4: ``q`` holds E2M1 code bytes, ``q_scales`` their UE8M0 scale bytes
+    (strides in bytes), and ``index_k_fp8`` and ``index_k_scale`` the plane's
+    bytes."""
+    operand_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 64)
+    wmma_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 128 if MXFP4 else 64)
+    dot_a_layout: gl.constexpr = gl.DotOperandLayout(0, operand_layout, k_width=16)
+    dot_b_layout: gl.constexpr = gl.DotOperandLayout(1, operand_layout, k_width=16)
     out_layout: gl.constexpr = gl.BlockedLayout(
         [1, BLOCK_N // 32], [1, 32], [NUM_WARPS, 1], [1, 0]
     )
     col_layout: gl.constexpr = gl.SliceLayout(0, out_layout)
     m_layout: gl.constexpr = gl.SliceLayout(1, wmma_layout)
+    # A row's code bytes; an mxfp4 row also has one UE8M0 scale per group.
+    KEY_BYTES: gl.constexpr = HEAD_DIM // 2 if MXFP4 else HEAD_DIM
+    GROUPS: gl.constexpr = HEAD_DIM // 32
 
-    key_dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(1, dot_b_layout))[:, None]
+    key_dims = gl.arange(0, KEY_BYTES, layout=gl.SliceLayout(1, dot_b_layout))[:, None]
     key_columns = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, dot_b_layout))
     columns = gl.arange(0, BLOCK_N, layout=col_layout)
+    if MXFP4:
+        key_scale_layout: gl.constexpr = gl.amd.cdna5.get_wmma_scale_layout(
+            dot_b_layout, [BLOCK_N, GROUPS]
+        )
+        scale_columns = gl.arange(
+            0, BLOCK_N, layout=gl.SliceLayout(1, key_scale_layout)
+        )
+        scale_groups = gl.arange(0, GROUPS, layout=gl.SliceLayout(0, key_scale_layout))[
+            None, :
+        ]
+        # A page's scale words follow its rows of codes; byte offsets.
+        scale_base: gl.constexpr = PAGE_SIZE * KEY_BYTES
+        scale_page_units: gl.constexpr = PAGE_STRIDE_BYTES
+        scale_row_units: gl.constexpr = GROUPS
+    else:
+        scale_columns = columns
+        # FP32 offsets: a page's scales follow its rows of keys.
+        scale_base: gl.constexpr = (PAGE_SIZE * HEAD_DIM) // 4
+        scale_page_units: gl.constexpr = PAGE_STRIDE_BYTES // 4
+        scale_row_units: gl.constexpr = 1
     # Every tile's key and scale offsets come from page lookups. Each tile's
     # lookups are issued a tile ahead, the first before the query, so a tile
     # waits on one round of loads (keys and scales together) rather than on
     # the lookups before them.
-    scale_base: gl.constexpr = (PAGE_SIZE * HEAD_DIM) // 4
     key_offsets = _key_page_offsets(
         pages,
         candidate_start + key_columns,
@@ -194,28 +228,26 @@ def _score_run(
         pages_stride,
         PAGE_SIZE,
         PAGE_STRIDE_BYTES,
-        HEAD_DIM,
+        KEY_BYTES,
         WORKSPACE,
     )
     scale_offsets = _key_page_offsets(
         pages,
-        candidate_start + columns,
-        candidate_start + columns < candidate_end,
+        candidate_start + scale_columns,
+        candidate_start + scale_columns < candidate_end,
         table_row,
         pages_stride,
         PAGE_SIZE,
-        PAGE_STRIDE_BYTES // 4,
-        1,
+        scale_page_units,
+        scale_row_units,
         WORKSPACE,
     )
 
-    # Positive FP8 query scales fold into the head weights; padding rows
-    # weigh nothing.
     q_load_layout: gl.constexpr = gl.BlockedLayout(
-        [1, 16], [32 // (HEAD_DIM // 16), HEAD_DIM // 16], [NUM_WARPS, 1], [1, 0]
+        [1, 16], [32 // (KEY_BYTES // 16), KEY_BYTES // 16], [NUM_WARPS, 1], [1, 0]
     )
     m = gl.arange(0, ROWS * 32, layout=gl.SliceLayout(1, q_load_layout))
-    dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, q_load_layout))
+    dims = gl.arange(0, KEY_BYTES, layout=gl.SliceLayout(0, q_load_layout))
     q_local, q_heads = _query_heads(m, NUM_WARPS)
     q_rows = request * group_size + q_local
     q_valid = (q_local < group_size) & (q_rows < num_rows)
@@ -239,12 +271,35 @@ def _score_run(
         mask=w_valid,
         other=0.0,
     ).to(gl.float32)
-    head_weights *= gl.amd.cdna5.buffer_load(
-        q_scales,
-        (w_rows * stride_qs_row + w_heads * stride_qs_head).to(gl.int32),
-        mask=w_valid,
-        other=0.0,
-    )
+    if MXFP4:
+        query_scale_layout: gl.constexpr = gl.amd.cdna5.get_wmma_scale_layout(
+            dot_a_layout, [ROWS * 32, GROUPS]
+        )
+        s_local, s_heads = _query_heads(
+            gl.arange(0, ROWS * 32, layout=gl.SliceLayout(1, query_scale_layout)),
+            NUM_WARPS,
+        )
+        s_rows = request * group_size + s_local
+        s_valid = (s_local < group_size) & (s_rows < num_rows)
+        s_groups = gl.arange(0, GROUPS, layout=gl.SliceLayout(0, query_scale_layout))
+        query_scales = gl.amd.cdna5.buffer_load(
+            q_scales,
+            (
+                (s_rows * stride_qs_row + s_heads * stride_qs_head)[:, None]
+                + s_groups[None, :]
+            ).to(gl.int32),
+            mask=s_valid[:, None],
+            other=0,
+        )
+    else:
+        # Positive FP8 query scales fold into the head weights; padding rows
+        # weigh nothing.
+        head_weights *= gl.amd.cdna5.buffer_load(
+            q_scales,
+            (w_rows * stride_qs_row + w_heads * stride_qs_head).to(gl.int32),
+            mask=w_valid,
+            other=0.0,
+        )
 
     row_offsets = rows * logits_stride
     for tile_start in range(candidate_start, candidate_end, BLOCK_N):
@@ -257,9 +312,17 @@ def _score_run(
             mask=key_valid[None, :],
             other=0.0,
         )
-        key_scales = gl.amd.cdna5.buffer_load(
-            index_k_scale, scale_base + scale_offsets, mask=valid, other=0.0
-        )
+        if MXFP4:
+            key_scales = gl.amd.cdna5.buffer_load(
+                index_k_scale,
+                scale_base + scale_offsets[:, None] + scale_groups,
+                mask=(tile_start + scale_columns < candidate_end)[:, None],
+                other=0,
+            )
+        else:
+            key_scales = gl.amd.cdna5.buffer_load(
+                index_k_scale, scale_base + scale_offsets, mask=valid, other=0.0
+            )
         next_start = tile_start + BLOCK_N
         key_offsets = _key_page_offsets(
             pages,
@@ -269,25 +332,36 @@ def _score_run(
             pages_stride,
             PAGE_SIZE,
             PAGE_STRIDE_BYTES,
-            HEAD_DIM,
+            KEY_BYTES,
             WORKSPACE,
         )
         scale_offsets = _key_page_offsets(
             pages,
-            next_start + columns,
-            next_start + columns < candidate_end,
+            next_start + scale_columns,
+            next_start + scale_columns < candidate_end,
             table_row,
             pages_stride,
             PAGE_SIZE,
-            PAGE_STRIDE_BYTES // 4,
-            1,
+            scale_page_units,
+            scale_row_units,
             WORKSPACE,
         )
-        head_scores = gl.amd.cdna5.wmma(
-            query,
-            key,
-            gl.zeros([ROWS * 32, BLOCK_N], gl.float32, layout=wmma_layout),
-        )
+        if MXFP4:
+            head_scores = gl.amd.cdna5.wmma_scaled(
+                query,
+                query_scales,
+                "e2m1",
+                key,
+                key_scales,
+                "e2m1",
+                gl.zeros([ROWS * 32, BLOCK_N], gl.float32, layout=wmma_layout),
+            )
+        else:
+            head_scores = gl.amd.cdna5.wmma(
+                query,
+                key,
+                gl.zeros([ROWS * 32, BLOCK_N], gl.float32, layout=wmma_layout),
+            )
         head_scores = gl.maximum(head_scores, 0.0, propagate_nan=tl.PropagateNan.ALL)
         contributions = gl.reshape(
             head_scores * head_weights[:, None],
@@ -295,7 +369,10 @@ def _score_run(
         )
         scores = gl.sum(gl.sum(contributions, axis=3), axis=1)
         scores = gl.convert_layout(gl.reshape(scores, [ROWS, BLOCK_N]), out_layout)
-        scores = scores * (key_scales * model_scale)[None, :]
+        if MXFP4:
+            scores = scores * model_scale
+        else:
+            scores = scores * (key_scales * model_scale)[None, :]
         finite = (scores == scores) & (gl.abs(scores) != float("inf"))
         scores = gl.where(finite, scores, -float("inf"))
         gl.amd.cdna5.buffer_store(
@@ -339,6 +416,7 @@ def _owned_rows_logits_kernel(
     NUM_WARPS: gl.constexpr,
     SEQ_LENS: gl.constexpr,
     WORKSPACE: gl.constexpr,
+    MXFP4: gl.constexpr,
 ):
     # Program (i, j): request i's rows over the j-th run of its key span.
     # SEQ_LENS: ``lengths`` holds each request's sequence length, of which
@@ -409,6 +487,7 @@ def _owned_rows_logits_kernel(
         BLOCK_N,
         NUM_WARPS,
         WORKSPACE,
+        MXFP4,
     )
 
 
@@ -443,6 +522,7 @@ def _balanced_rows_logits_kernel(
     NUM_WARPS: gl.constexpr,
     SEQ_LENS: gl.constexpr,
     REQUESTS: gl.constexpr,
+    MXFP4: gl.constexpr,
 ):
     # Every program scores an equal share of all requests' key tiles, taken
     # in request order, so a share may finish one request's span and start
@@ -558,8 +638,59 @@ def _balanced_rows_logits_kernel(
                 BLOCK_N,
                 NUM_WARPS,
                 False,
+                MXFP4,
             )
         before += (span_end + BLOCK_N - 1) // BLOCK_N
+
+
+def _plane_format(
+    q: torch.Tensor, q_scales: torch.Tensor | None, index_k_cache: torch.Tensor
+) -> str | None:
+    """``"fp8"`` for FP8 queries over a packed FP8 plane, ``"mxfp4"`` for mxfp4
+    queries (E2M1 code bytes and int32 UE8M0 scale words) over an mxfp4 plane,
+    each of 32 heads by 128, else None."""
+    if q_scales is None or q.dim() != 3 or q.shape[1] != _HEADS or q.stride(-1) != 1:
+        return None
+    if q.dtype == torch.float8_e4m3fn and q.shape[2] == _HEAD_DIM:
+        plane_format, row_bytes = "fp8", _ROW_BYTES
+    elif (
+        q.dtype == torch.uint8
+        and q.shape[2] == _HEAD_DIM // 2
+        and q_scales.dtype == torch.int32
+        and q_scales.shape == q.shape[:2]
+    ):
+        plane_format, row_bytes = "mxfp4", _MXFP4_ROW_BYTES
+    else:
+        return None
+    if index_k_cache.dim() != 2 or index_k_cache.shape[1] != row_bytes:
+        return None
+    if not index_k_cache.is_contiguous():
+        return None
+    return plane_format
+
+
+def _plane_inputs(q, q_scales, index_k_cache):
+    """The kernels' query, query-scale, key and key-scale operands, the
+    query-scale strides, its plane's row bytes and whether it is mxfp4."""
+    if q.dtype == torch.uint8:
+        scales = q_scales.contiguous()
+        return (
+            (q, scales.view(torch.uint8), index_k_cache, index_k_cache),
+            (scales.stride(0) * 4, scales.stride(1) * 4),
+            _MXFP4_ROW_BYTES,
+            True,
+        )
+    return (
+        (
+            q,
+            q_scales,
+            index_k_cache.view(torch.float8_e4m3fn),
+            index_k_cache.view(torch.float32),
+        ),
+        (q_scales.stride(0), q_scales.stride(1)),
+        _ROW_BYTES,
+        False,
+    )
 
 
 def owned_rows_logits_supported(
@@ -573,17 +704,14 @@ def owned_rows_logits_supported(
     query_group_size: int,
 ) -> bool:
     """Whether :func:`launch_gluon_dsa_owned_rows_logits_gfx1250` scores these
-    rows: FP8 queries of 32 heads in complete groups of at most eight rows,
-    over packed FP8 pages, every offset within int32."""
-    if q.dtype != torch.float8_e4m3fn or q_scales is None:
-        return False
-    if q.dim() != 3 or q.shape[1:] != (_HEADS, _HEAD_DIM) or q.stride(-1) != 1:
+    rows: FP8 queries over packed FP8 pages or mxfp4 queries over mxfp4 pages
+    (:func:`_plane_format`), in complete groups of at most eight rows, every
+    offset within int32."""
+    if _plane_format(q, q_scales, index_k_cache) is None:
         return False
     if not 1 <= query_group_size <= _MAX_GROUP or q.shape[0] % query_group_size:
         return False
-    if page_size != _PAGE_SIZE or index_k_cache.dim() != 2:
-        return False
-    if index_k_cache.shape[1] != _ROW_BYTES or not index_k_cache.is_contiguous():
+    if page_size != _PAGE_SIZE:
         return False
     logits_bytes = q.shape[0] * pages.shape[1] * page_size * 4
     return all(
@@ -624,32 +752,29 @@ def _launch_rows_logits(
     if device_index is None:
         device_index = torch.cuda.current_device()
     programs = _PROGRAMS_PER_CU * _device_compute_units(device_index)
-    inputs = (
-        q,
-        q_scales,
-        index_k_cache.view(torch.float8_e4m3fn),
-        index_k_cache.view(torch.float32),
-        weights,
+    operands, q_scale_strides, row_bytes, mxfp4 = _plane_inputs(
+        q, q_scales, index_k_cache
     )
+    inputs = (*operands, weights)
     scalars = (
         q.stride(0),
         q.stride(1),
         weights.stride(0),
         weights.stride(1),
-        q_scales.stride(0),
-        q_scales.stride(1),
+        *q_scale_strides,
         pages.stride(0),
         logits.stride(0),
         float(softmax_scale),
     )
     meta = dict(
         PAGE_SIZE=page_size,
-        PAGE_STRIDE_BYTES=page_size * _ROW_BYTES,
+        PAGE_STRIDE_BYTES=page_size * row_bytes,
         HEAD_DIM=_HEAD_DIM,
         ROWS=group_rows,
         BLOCK_N=_BLOCK_N,
         NUM_WARPS=num_warps,
         SEQ_LENS=seq_lens,
+        MXFP4=mxfp4,
         num_warps=num_warps,
     )
     if requests == 1:
@@ -776,15 +901,12 @@ def prefill_rows_logits_supported(
     logits_rows: int,
 ) -> bool:
     """Whether :func:`launch_gluon_dsa_prefill_rows_logits_gfx1250` scores
-    ``logits_rows``-row chunks of these prefill rows: FP8 queries of 32 heads
-    over a packed FP8 plane, every offset (and every slot) within int32."""
-    if q.dtype != torch.float8_e4m3fn or q_scales is None:
+    ``logits_rows``-row chunks of these prefill rows: FP8 queries over a packed
+    FP8 plane or mxfp4 queries over an mxfp4 plane (:func:`_plane_format`),
+    every offset (and every slot) within int32."""
+    if _plane_format(q, q_scales, index_k_cache) is None:
         return False
-    if q.dim() != 3 or q.shape[1:] != (_HEADS, _HEAD_DIM) or q.stride(-1) != 1:
-        return False
-    if page_size != _PAGE_SIZE or index_k_cache.dim() != 2:
-        return False
-    if index_k_cache.shape[1] != _ROW_BYTES or not index_k_cache.is_contiguous():
+    if page_size != _PAGE_SIZE:
         return False
     return all(
         nbytes < 2**31
@@ -832,11 +954,11 @@ def launch_gluon_dsa_prefill_rows_logits_gfx1250(
     splits = max(
         1, min(triton.cdiv(programs, groups), triton.cdiv(width, _PREFILL_BLOCK_N))
     )
+    operands, q_scale_strides, row_bytes, mxfp4 = _plane_inputs(
+        q, q_scales, index_k_cache
+    )
     _owned_rows_logits_kernel[(groups, splits)](
-        q,
-        q_scales,
-        index_k_cache.view(torch.float8_e4m3fn),
-        index_k_cache.view(torch.float32),
+        *operands,
         weights,
         row_starts,
         row_ends,
@@ -849,19 +971,19 @@ def launch_gluon_dsa_prefill_rows_logits_gfx1250(
         q.stride(1),
         weights.stride(0),
         weights.stride(1),
-        q_scales.stride(0),
-        q_scales.stride(1),
+        *q_scale_strides,
         0,
         logits.stride(0),
         float(softmax_scale),
         PAGE_SIZE=page_size,
-        PAGE_STRIDE_BYTES=page_size * _ROW_BYTES,
+        PAGE_STRIDE_BYTES=page_size * row_bytes,
         HEAD_DIM=_HEAD_DIM,
         ROWS=_PREFILL_ROWS,
         BLOCK_N=_PREFILL_BLOCK_N,
         NUM_WARPS=_PREFILL_WARPS,
         SEQ_LENS=False,
         WORKSPACE=True,
+        MXFP4=mxfp4,
         num_warps=_PREFILL_WARPS,
     )
     return logits
