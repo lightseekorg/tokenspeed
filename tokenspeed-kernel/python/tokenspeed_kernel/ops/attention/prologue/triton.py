@@ -39,7 +39,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     RopeStyle,
     Rotary,
 )
-from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
+from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg, apply_rope
 from tokenspeed_kernel.ops.embedding.triton import apply_rope_mla_set_kv_buffer_triton
 from tokenspeed_kernel.ops.kvcache.triton import (
     _fp4_value_scale_offset,
@@ -959,8 +959,16 @@ def triton_gqa_prologue(
     cache_format = cache.format
     fp4 = cache_format is KVCacheFormat.FP4
     platform = current_platform()
-    if fp4 and platform.is_amd and q.dtype == torch.float16 and norm is not None:
-        # Match the composite RMSNorm reduction before RoPE and FP4 packing.
+    if (
+        fp4
+        and platform.is_amd
+        and q.dtype == torch.float16
+        and norm is not None
+        and rotary is not None
+        and rotary.style is RopeStyle.GPTJ
+        and rotary.mrope is None
+    ):
+        # Use the same FP16 head steps as the composite before Triton packs KV.
         q, k = qk_rmsnorm(
             q.flatten(1),
             k,
@@ -969,7 +977,16 @@ def triton_gqa_prologue(
             norm.eps,
             weight_offset=norm.weight_offset,
         )
+        q, k = apply_rope(
+            rotary.positions,
+            q,
+            k,
+            cache.head_dim,
+            rotary.cos_sin_cache,
+            is_neox=False,
+        )
         norm = None
+        rotary = None
     # A query to convert takes the copying path even when prepared.
     prepared = (
         platform.is_cdna4
