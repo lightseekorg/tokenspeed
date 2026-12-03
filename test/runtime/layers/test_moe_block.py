@@ -164,9 +164,11 @@ def test_fused_router_topk_selects_like_router_and_topk() -> None:
 
 
 def test_fusions_off_keep_router_and_shared_expert() -> None:
-    block = _block((MoEBlockFusion.ROUTER_TOPK,), None)
-    # Softmax routing has no fused router kernel, and an unquantized shared
-    # expert stays outside the routed launch.
+    block = _block(
+        (MoEBlockFusion.ROUTER_TOPK, MoEBlockFusion.SHARED_EXPERT_IN_ROUTED), None
+    )
+    # Softmax routing has no fused router kernel, and BF16 routed experts
+    # cannot take the shared expert into their launch.
     assert not block.router_topk_fused
     block.process_weights_after_loading(block)
     assert not block.shared_expert_fused

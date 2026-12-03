@@ -92,6 +92,7 @@ class MoEBlock(nn.Module):
         self.router_topk_fused = (
             MoEBlockFusion.ROUTER_TOPK in fusions
             and config.uses_sigmoid_bias_topk
+            and config.custom_routing_function is None
             and (config.output_format or TopKOutputFormat.STANDARD)
             == TopKOutputFormat.STANDARD
             and not topk.simulate_routing
@@ -209,8 +210,11 @@ class MoEBlock(nn.Module):
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         # Checked per call: a model may disable deferral after construction.
+        # A routed launch that took the shared expert finalizes its rows itself.
         deferred = (
-            self.finalize_add_shared and self.experts.supports_deferred_cuda_finalize
+            self.finalize_add_shared
+            and self.experts.supports_deferred_cuda_finalize
+            and not self.shared_expert_fused
         )
 
         # Warm the shared-expert branch serially on its capture stream, then
