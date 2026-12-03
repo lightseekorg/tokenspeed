@@ -442,18 +442,18 @@ measured no faster with tile 32 in serving, and tile 64 leads from 768 rows, so
 other buckets keep the full tuner.
 
 On SM107 the 128- and 256-token buckets (65-256 decode rows) keep tile 16
-instead; the 512-token bucket keeps tile 32. The following table compares
-decode-step latency for Kimi-K3.1 Pro at TP8 on two nodes of four SM107 GPUs
-(DSpark with an 8-token verify window, synthetic acceptance 2.32, greedy,
-6k-token context), measured against tile 8 at 128 tokens (the tuner's pick) and
-tile 32 at 256 tokens, over two server sessions per policy that share every
-other tuned tactic:
+instead; the 512-token bucket keeps tile 32. The table below compares
+decode-step latency for Kimi-K3.1 Pro at TP8 on two nodes of four SM107 GPUs.
+The runs used DSpark with an 8-token verify window, synthetic acceptance 2.32,
+greedy sampling and a 6k-token context. The baseline is tile 8 at 128 tokens
+(the tuner's pick) and tile 32 at 256 tokens. Each policy ran two server
+sessions that share every other tuned tactic:
 
 | requests | decode rows | before (ms/step) | tile 16 (ms/step) | change |
 |---|---|---|---|---|
-| 16 | 128 | 25.15 | 24.78 | -1.45% |
-| 24 | 192 | 29.81 | 29.59 | -0.75% |
-| 32 | 256 | 35.95 | 35.63 | -0.89% |
+| 16 | 128 | 25.15 | 24.78 | &minus;1.45% |
+| 24 | 192 | 29.81 | 29.59 | &minus;0.75% |
+| 32 | 256 | 35.95 | 35.63 | &minus;0.89% |
 
 Other architectures keep the policy above, since the GB300 routings favored
 tile 32 at 256 rows.
