@@ -49,6 +49,7 @@ mod http;
 pub mod layout;
 mod net;
 mod prefill;
+pub mod readiness;
 mod status;
 mod wire;
 
@@ -66,7 +67,7 @@ pub use batch::BatchRows;
 pub use bootstrap::{BootstrapServer, Registry};
 pub use control::{
     BootstrapInfo, EmbeddingChunk, EmbeddingItem, EmbeddingReceiver, EmbeddingSender, LandedItem,
-    LandedRequest, PdError, PdEvent, RemotePrefill, TransferPeer,
+    LandedItems, PdError, PdEvent, Readiness, Received, RemotePrefill, TransferPeer,
 };
 pub use decode::{DecodeConfig, DecodeOutbox, DecodePeer};
 pub use layout::{

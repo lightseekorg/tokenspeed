@@ -408,7 +408,7 @@ def _resolve_attn_side(
             is_qwen4_exp=False,
             is_qsa=False,
             is_inkling=False,
-            is_dspark=False,
+            is_dspark=any(a in _DSPARK_DRAFT_ARCHITECTURES for a in architectures),
             model_profile=model_config.model_profile,
         )
     text_config = getattr(hf_config, "text_config", hf_config)
@@ -434,6 +434,11 @@ def _resolve_attn_side(
         is_dspark=is_dspark,
         model_profile=None,
     )
+
+
+def resolve_model_linear_attention(model_config: ModelConfig) -> str | None:
+    """Resolve the linear-attention backend name from a profile or architecture."""
+    return _resolve_attn_side(model_config, requested_backend=None).linear_attention
 
 
 def _check_pd_support(

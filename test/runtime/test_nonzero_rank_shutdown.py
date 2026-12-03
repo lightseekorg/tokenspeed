@@ -80,6 +80,7 @@ if __name__ == "__main__":
     )
     engine.PortArgs = NS(init_new=lambda args: NS(metrics_producer_configs=None))
     engine._SCHEDULER_EXIT_GRACE_S = float(os.environ.get("EXIT_GRACE_S", "30"))
+    engine._SCHEDULER_CLEANUP_JOIN_S = float(os.environ.get("CLEANUP_JOIN_S", "5"))
     supervise = engine._supervise_schedulers
 
     def supervise_and_report(*args, **kwargs):
@@ -212,7 +213,8 @@ def test_signal_stops_schedulers_then_node(tmp_path, name):
 
 
 def test_stuck_scheduler_is_killed_after_the_grace_period(tmp_path):
-    with node_rank_1(tmp_path, "stuck", EXIT_GRACE_S="2") as (node, _, report, tree):
+    waits = {"EXIT_GRACE_S": "2", "CLEANUP_JOIN_S": "0.1"}
+    with node_rank_1(tmp_path, "stuck", **waits) as (node, _, report, tree):
         assert report == {"waiting": True}
         start = time.monotonic()
         node.send_signal(signal.SIGTERM)

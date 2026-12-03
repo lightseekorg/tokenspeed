@@ -286,7 +286,9 @@ if current_platform().is_amd:
     def gluon_dsa_prefill_topk_fp8_rows_gfx950(
         *args, logits_dtype: torch.dtype, **kwargs
     ):
-        return _dsa_prefill_topk_fp8_rows_impl(*args, **kwargs)
+        return _dsa_prefill_topk_fp8_rows_impl(
+            *args, warm_variants=is_warming_up(), **kwargs
+        )
 
     @register_kernel(
         "attention",
@@ -321,7 +323,9 @@ if current_platform().is_amd:
     def gluon_dsa_prefill_topk_mxfp4_rows_gfx950(
         *args, logits_dtype: torch.dtype, **kwargs
     ):
-        return _dsa_prefill_topk_fp8_rows_impl(*args, **kwargs)
+        return _dsa_prefill_topk_fp8_rows_impl(
+            *args, warm_variants=is_warming_up(), **kwargs
+        )
 
     # BF16 plane scorers; radix ties are not lowest-index, so not batch_invariant.
     @register_kernel(

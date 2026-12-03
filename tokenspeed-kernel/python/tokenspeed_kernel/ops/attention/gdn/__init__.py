@@ -125,6 +125,27 @@ class GdnChunkPrefillResult:
 
 
 @dataclass(frozen=True)
+class GdnPrefillStatePages:
+    """Recurrent-state pages read and written by a GDN prefill scan.
+
+    The index tensors are contiguous int32 or int64 vectors on the pool
+    device with one entry per sequence.
+    Repeated adjacent offsets denote an empty slot. With read and write
+    indices of ``-1``, the slot has no scan work and touches no state.
+
+    Args:
+        pool: K-last state pool ``[num_pages, num_v_heads, head_v_dim, head_dim]``.
+        read_indices: Device block ids in sequence order. ``-1`` starts from zero.
+        write_indices: Device block ids in sequence order. ``-1`` skips the write.
+            A page written by one sequence must not be read or written by another.
+    """
+
+    pool: torch.Tensor
+    read_indices: torch.Tensor
+    write_indices: torch.Tensor
+
+
+@dataclass(frozen=True)
 class GdnStateCheckpoints:
     """Recurrent states a chunk prefill stores from inside its scan.
 
@@ -137,9 +158,9 @@ class GdnStateCheckpoints:
     Args:
         every_n_tokens: Interval in tokens; a positive multiple of
             ``GDN_STATE_CHECKPOINT_GRANULARITY``, the scan's chunk size.
-        states: Caller-allocated K-last float32 buffer ``[total, num_v_heads,
-            head_v_dim, head_dim]`` with ``total = sum(len_i //
-            every_n_tokens)``; the kernel overwrites it.
+        states: Caller-allocated K-last buffer ``[total, num_v_heads,
+            head_v_dim, head_dim]`` with ``total = sum(len_i // every_n_tokens)``.
+            Uses float32 for dense state and the pool dtype for indexed state.
         cu_starts: ``[num_seqs + 1]`` int32 cumulative per-sequence counts on
             the device of ``states``.
     """
@@ -285,6 +306,59 @@ def gdn_chunk_prefill_stores_state_checkpoints(
     return True
 
 
+def gdn_chunk_prefill_supports_state_pages(
+    dtype: torch.dtype,
+    *,
+    state_dtype: torch.dtype,
+    head_dim: int,
+    value_head_dim: int,
+    num_q_heads: int,
+    num_v_heads: int,
+    qk_l2norm: bool,
+    state_checkpoints: bool,
+) -> bool:
+    """Check whether the selected scan can read and write the state pool.
+
+    Args:
+        dtype: Q/K/V dtype.
+        state_dtype: Recurrent-state pool dtype.
+        head_dim: Query and key head dimension.
+        value_head_dim: Value head dimension.
+        num_q_heads: Query and key head count.
+        num_v_heads: Value head count.
+        qk_l2norm: Whether to L2-normalize Q/K in the scan.
+        state_checkpoints: Whether the scan stores in-forward checkpoints.
+
+    Returns:
+        True when indexing the state pool preserves kernel selection.
+    """
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    signature = _attention_format_signature(q=probe, k=probe, v=probe)
+    traits = _chunk_prefill_traits(
+        head_dim,
+        value_head_dim,
+        num_q_heads,
+        num_v_heads,
+        False,
+        qk_l2norm,
+        state_checkpoints,
+    )
+    try:
+        dense = select_kernel(
+            "attention", "gdn_chunk_prefill", signature, traits=traits
+        )
+        indexed = select_kernel(
+            "attention",
+            "gdn_chunk_prefill",
+            signature,
+            features=frozenset({"state_pages"}),
+            traits={**traits, "state_dtype": state_dtype},
+        )
+    except NoKernelFoundError:
+        return False
+    return dense.name == indexed.name
+
+
 def gdn_chunk_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -293,7 +367,7 @@ def gdn_chunk_prefill(
     beta: torch.Tensor,
     *,
     scale: float | None,
-    initial_state: torch.Tensor,
+    initial_state: torch.Tensor | GdnPrefillStatePages,
     cu_seqlens: torch.Tensor,
     qk_l2norm: bool = False,
     output_final_state: bool = True,
@@ -311,10 +385,9 @@ def gdn_chunk_prefill(
         g: Log-space forget gate shaped ``[1, total_tokens, num_v_heads]``.
         beta: Beta gate shaped ``[1, total_tokens, num_v_heads]``.
         scale: Attention scale. ``None`` lets the implementation use its default.
-        initial_state: Recurrent state, K-last: ``[batch, num_v_heads,
-            head_v_dim, head_dim]``. This matches flashinfer's native GDN
-            decode/MTP layout (and the runtime's SSM state pool); backends
-            whose own math is FLA-native (e.g. Triton) transpose internally.
+        initial_state: Dense recurrent state, K-last ``[batch, num_v_heads,
+            head_v_dim, head_dim]``, or a pool and its per-sequence read and
+            write indices. Indexed state requires ``output_final_state=True``.
         cu_seqlens: Cumulative sequence lengths for variable-length prefill.
         qk_l2norm: Whether the selected kernel should L2-normalize Q/K.
         output_final_state: Whether to return the final recurrent state.
@@ -327,9 +400,8 @@ def gdn_chunk_prefill(
         solution: Optional kernel solution to force through normal selection.
 
     Returns:
-        ``GdnChunkPrefillResult`` with output, final state (K-last, same
-        layout as ``initial_state``), and optional backend-native recurrent
-        checkpoints (also K-last).
+        ``GdnChunkPrefillResult`` with output, final state (the updated pool
+        for indexed state), and optional backend-native recurrent checkpoints.
     """
     head_dim = q.shape[-1]
     value_head_dim = v.shape[-1]
@@ -348,11 +420,20 @@ def gdn_chunk_prefill(
         qk_l2norm,
         state_checkpoints is not None,
     )
+    features = None
+    if isinstance(initial_state, GdnPrefillStatePages):
+        if not output_final_state or output_h:
+            raise ValueError(
+                "indexed GDN prefill requires final state and does not return h"
+            )
+        features = frozenset({"state_pages"})
+        traits = {**traits, "state_dtype": initial_state.pool.dtype}
     signature = _attention_format_signature(q=q, k=k, v=v)
     kernel = select_kernel(
         "attention",
         "gdn_chunk_prefill",
         signature,
+        features=features,
         traits=traits,
         solution=solution,
         override=override,
@@ -1580,6 +1661,7 @@ __all__ = [
     "GDN_TREE_VERIFY_CHUNKED_MAX_NODES",
     "GdnCheckpointLayout",
     "GdnChunkPrefillResult",
+    "GdnPrefillStatePages",
     "GDN_STATE_CHECKPOINT_GRANULARITY",
     "GdnChainVerifyForm",
     "GdnStateCheckpoints",
@@ -1590,6 +1672,7 @@ __all__ = [
     "gdn_chunk_prefill",
     "gdn_chunk_prefill_capturable",
     "gdn_chunk_prefill_stores_state_checkpoints",
+    "gdn_chunk_prefill_supports_state_pages",
     "gdn_decode_step",
     "gdn_decode_mtp",
     "gdn_decode_supports",

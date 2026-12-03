@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import functools
 import math
+from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
@@ -351,6 +352,32 @@ def _dsa_store_output(
     )
 
 
+@gluon.jit
+def _copy_kv_to_shared(dest, kv, offsets, mask, KV_WIDE: gl.constexpr):
+    """Copy cache elements at int64 ``offsets`` from ``kv`` to ``dest``,
+    zeros where ``mask`` is false. A buffer copy reaches 2**32 bytes through
+    uint32 offsets, so a cache spanning more takes 64-bit pointers
+    (``KV_WIDE``)."""
+    if KV_WIDE:
+        gl.amd.cdna4.async_copy.global_load_to_shared(
+            dest, kv + offsets, mask=mask, other=0.0
+        )
+    else:
+        gl.amd.cdna4.buffer.load_to_shared(
+            dest,
+            gl.amd.cdna4.buffer.make_buffer_descriptor(kv, 0xFFFFFFFF),
+            offsets.to(gl.uint32),
+            mask=mask,
+        )
+
+
+def _kv_needs_wide_offsets(kv: torch.Tensor) -> bool:
+    """Whether a byte offset into ``kv`` reaches 2**32, i.e.
+    ``_copy_kv_to_shared``'s ``KV_WIDE``."""
+    last = sum((size - 1) * stride for size, stride in zip(kv.shape, kv.stride()))
+    return (last + 1) * kv.element_size() >= 2**32
+
+
 # The split count and LSE strides follow the batch; output strides stay 16-aligned.
 @gluon.jit(
     do_not_specialize=(
@@ -408,7 +435,15 @@ def _dsa_dense_mfma_kv_kernel(
     SPLIT_KV: gl.constexpr,
     STORE_LSE: gl.constexpr,
     Q_LOCAL_HEADS: gl.constexpr,
+    O_UNIT: gl.constexpr,
+    KV_WIDE: gl.constexpr,
 ):
+    # Records rows are 514 elements apart: their strides arrive in O_UNIT
+    # elements so the stores can still be proven 4-byte aligned.
+    stride_o_t = stride_o_t * O_UNIT
+    stride_o_h = stride_o_h * O_UNIT
+    stride_o_s = stride_o_s * O_UNIT
+    stride_o_r = stride_o_r * O_UNIT
     # CDNA4 exposes the FP8 MFMA at K=32. Keeping FP8 operands native halves
     # the score/value instruction count and avoids per-tile BF16 expansion.
     instr_k: gl.constexpr = 32 if NATIVE_FP8 else 16
@@ -691,6 +726,12 @@ def _dsa_dense_mfma_kv_kernel(
     valid_mma = split_has_tiles & (offs_tile_mma < valid_len) & (topk_pos_mma >= 0)
     # Reuse the score-column index load for the KV gather.
     smem_topk = gl.allocate_shared_memory(gl.int32, [TILE_K], layout=sh_topk)
+    # Native inputs stage each next tile's indices with the current tile's
+    # keys (64-wide slots keep the copy coalesced).
+    blk_idx: gl.constexpr = gl.BlockedLayout([1], [64], [4], [0])
+    local_offs_idx = gl.arange(0, 64, layout=blk_idx)
+    if not CONVERT_INPUTS:
+        smem_idx = gl.allocate_shared_memory(gl.int32, [2, 64], layout=sh_topk)
     # Keep one-tile rows free of an initial shared-index handoff. Longer
     # rows reuse the staged score-column indices inside the tile loop.
     topk_pos_klora = gl.amd.cdna4.buffer_load(
@@ -749,19 +790,20 @@ def _dsa_dense_mfma_kv_kernel(
             ).to(smem_dtype)
             smem_krope.index(0).store(k_rope)
     else:
-        gl.amd.cdna4.async_copy.buffer_load_to_shared(
-            dest=smem_klora.index(0),
-            ptr=kv,
-            offsets=klora_offs.to(tl.int32),
-            mask=valid_klora[None, :],
+        _copy_kv_to_shared(
+            smem_klora.index(0), kv, klora_offs, valid_klora[None, :], KV_WIDE
         )
         if HAS_ROPE:
-            gl.amd.cdna4.async_copy.buffer_load_to_shared(
-                dest=smem_krope.index(0),
-                ptr=kv,
-                offsets=krope_offs.to(tl.int32),
-                mask=valid_krope[None, :],
+            _copy_kv_to_shared(
+                smem_krope.index(0), kv, krope_offs, valid_krope[None, :], KV_WIDE
             )
+        idx_next_offs = first_tile_base + TILE_K + local_offs_idx
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            dest=smem_idx.index(1),
+            ptr=topk_indices,
+            offsets=topk_base.to(tl.int32) + idx_next_offs,
+            mask=idx_next_offs < TOPK,
+        )
         gl.amd.cdna4.async_copy.commit_group()
         gl.amd.cdna4.async_copy.wait_group(1)
     if HAS_ROPE:
@@ -793,20 +835,12 @@ def _dsa_dense_mfma_kv_kernel(
             next_offs_krope = next_base + local_offs_krope
             next_offs_mma = next_base + local_offs_mma
             next_buf = 1 - cur_buf
-            topk_pos_krope_next = gl.amd.cdna4.buffer_load(
-                ptr=topk_indices,
-                offsets=topk_base.to(tl.int32) + next_offs_krope,
-                mask=next_offs_krope < TOPK,
-                other=-1,
-            )
-            topk_pos_mma_next = gl.amd.cdna4.buffer_load(
-                ptr=topk_indices,
-                offsets=topk_base.to(tl.int32) + next_offs_mma,
-                mask=next_offs_mma < TOPK,
-                other=-1,
-            )
-            smem_topk.store(topk_pos_mma_next)
-            topk_pos_klora_next = smem_topk.load(gl.SliceLayout(0, blk_klora))
+            # This tile's keys and the next tile's indices.
+            gl.amd.cdna4.async_copy.wait_group(0)
+            idx_smem = smem_idx.index(next_buf).slice(0, TILE_K)
+            topk_pos_klora_next = idx_smem.load(gl.SliceLayout(0, blk_klora))
+            topk_pos_krope_next = idx_smem.load(gl.SliceLayout(0, blk_krope))
+            topk_pos_mma_next = idx_smem.load(gl.SliceLayout(0, softmax_layout))
             valid_klora_next = (next_offs_klora < valid_len) & (
                 topk_pos_klora_next >= 0
             )
@@ -822,21 +856,29 @@ def _dsa_dense_mfma_kv_kernel(
             krope_offs_next = safe_krope_next[None, :].to(tl.int64) * stride_kv_t + (
                 D_V + offs_r_krope[:, None]
             ).to(tl.int64)
-            gl.amd.cdna4.async_copy.buffer_load_to_shared(
-                dest=smem_klora.index(next_buf),
-                ptr=kv,
-                offsets=klora_offs_next.to(tl.int32),
-                mask=valid_klora_next[None, :],
+            _copy_kv_to_shared(
+                smem_klora.index(next_buf),
+                kv,
+                klora_offs_next,
+                valid_klora_next[None, :],
+                KV_WIDE,
             )
             if HAS_ROPE:
-                gl.amd.cdna4.async_copy.buffer_load_to_shared(
-                    dest=smem_krope.index(next_buf),
-                    ptr=kv,
-                    offsets=krope_offs_next.to(tl.int32),
-                    mask=valid_krope_next[None, :],
+                _copy_kv_to_shared(
+                    smem_krope.index(next_buf),
+                    kv,
+                    krope_offs_next,
+                    valid_krope_next[None, :],
+                    KV_WIDE,
                 )
+            idx_next_offs = next_base + TILE_K + local_offs_idx
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
+                dest=smem_idx.index(cur_buf),
+                ptr=topk_indices,
+                offsets=topk_base.to(tl.int32) + idx_next_offs,
+                mask=idx_next_offs < TOPK,
+            )
             gl.amd.cdna4.async_copy.commit_group()
-            gl.amd.cdna4.async_copy.wait_group(1)
 
         klora_smem_cur = smem_klora.index(cur_buf)
         if HAS_ROPE:
@@ -1074,6 +1116,7 @@ def _dsa_sparse_prefill_fp8_kernel(
     NATIVE_E5M2: gl.constexpr,
     SPLIT_KV: gl.constexpr,
     STORE_LSE: gl.constexpr,
+    KV_WIDE: gl.constexpr,
 ):
     """Native-FP8 sparse MLA for prefill rows, one key tile at a time.
 
@@ -1266,18 +1309,8 @@ def _dsa_sparse_prefill_fp8_kernel(
         krope_offs = gl.where(valid_r, idx_r, 0)[None, :].to(tl.int64) * stride_kv_t + (
             D_V + offs_r_krope[:, None]
         ).to(tl.int64)
-        gl.amd.cdna4.async_copy.buffer_load_to_shared(
-            dest=smem_klora,
-            ptr=kv,
-            offsets=klora_offs.to(tl.int32),
-            mask=valid_k[None, :],
-        )
-        gl.amd.cdna4.async_copy.buffer_load_to_shared(
-            dest=smem_krope,
-            ptr=kv,
-            offsets=krope_offs.to(tl.int32),
-            mask=valid_r[None, :],
-        )
+        _copy_kv_to_shared(smem_klora, kv, klora_offs, valid_k[None, :], KV_WIDE)
+        _copy_kv_to_shared(smem_krope, kv, krope_offs, valid_r[None, :], KV_WIDE)
         gl.amd.cdna4.async_copy.commit_group()
         idx_m = _load_selected(topk_indices, idx_row, idx_base + local_offs_mma, TOPK)
         valid_mma = live & ((tile * TILE_K + local_offs_mma) < valid_len) & (idx_m >= 0)
@@ -1452,6 +1485,7 @@ def _dsa_dense_mfma_records_reduce_kernel(
     topk_lens,
     # Split s of head r * LOCAL_HEADS + h sits at records[s, r, token, h]
     # (its LSE likewise); split 0 is the record, which the merge overwrites.
+    # Value strides count pairs of elements.
     stride_s,
     stride_r,
     stride_t,
@@ -1471,6 +1505,11 @@ def _dsa_dense_mfma_records_reduce_kernel(
     BLOCK_H: tl.constexpr,
     D_V: tl.constexpr,
 ):
+    # Pairs keep the value accesses provably 4-byte aligned.
+    stride_s = stride_s * 2
+    stride_r = stride_r * 2
+    stride_t = stride_t * 2
+    stride_h = stride_h * 2
     token_idx = tl.program_id(0)
     valid_len = tl.load(topk_lens + token_idx).to(tl.int32)
     total_tiles = tl.cdiv(tl.minimum(tl.maximum(valid_len, 0), topk_width), tile_k)
@@ -2094,6 +2133,410 @@ def _select_num_kv_splits(
     )
 
 
+def _row_records_metadata(grid, kernel, args):
+    # Capacity bound: every program gathers each of its row's TOPK keys.
+    tokens, programs = grid[0], grid[1]
+    heads, topk, d_v = args["num_heads"], args["TOPK"], args["D_V"]
+    dim = d_v + args["D_ROPE"]
+    return {
+        "name": kernel.name,
+        "flops8": 2 * tokens * heads * topk * (dim + d_v),
+        "bytes": tokens
+        * (
+            topk * 4
+            + programs * topk * dim * args["kv"].element_size()
+            + heads * dim * args["q"].element_size()
+            + heads * (d_v * args["out"].element_size() + 4)
+        ),
+    }
+
+
+@gluon.jit(
+    launch_metadata=_row_records_metadata,
+    do_not_specialize=("stride_o_r", "stride_lse_r"),
+)
+def gluon_dsa_decode_dcp_records_row_gfx950(
+    q,
+    kv,
+    topk_indices,
+    topk_lens,
+    out,
+    partial_lse,
+    stride_q_t: tl.int64,
+    stride_q_h: tl.int64,
+    stride_q_r: tl.int64,
+    stride_kv_t: tl.int64,
+    # Record strides count pairs of elements, keeping the stores provably
+    # 4-byte aligned.
+    stride_o_t: tl.int64,
+    stride_o_h: tl.int64,
+    stride_o_r: tl.int64,
+    stride_lse_t: tl.int64,
+    stride_lse_h: tl.int64,
+    stride_lse_r: tl.int64,
+    stride_topk_t: tl.int64,
+    scale: tl.float32,
+    num_heads: tl.int32,
+    TOPK: gl.constexpr,
+    D_V: gl.constexpr,
+    D_ROPE: gl.constexpr,
+    Q_LOCAL_HEADS: gl.constexpr,
+    BLOCK_H: gl.constexpr,
+    HEADS_PER_PROGRAM: gl.constexpr,
+    TILE_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    PV_WARPS_M: gl.constexpr,
+    PV_WARPS_N: gl.constexpr,
+    KV_WIDE: gl.constexpr,
+):
+    """DCP records of one decode row's HEADS_PER_PROGRAM heads (padded to
+    BLOCK_H), FP8 query and cache. Each key tile is gathered once for all of
+    them through a NUM_BUFFERS-deep LDS ring; the indices of the tile
+    NUM_BUFFERS - 1 later land with each tile. Scores run with the waves
+    over heads, so the online softmax stays inside a wave."""
+    NUM_WARPS: gl.constexpr = PV_WARPS_M * PV_WARPS_N
+    IDX_SLOTS: gl.constexpr = 2 * NUM_BUFFERS - 1
+    smem_dtype: gl.constexpr = gl.float8e4nv
+    fp8_max: gl.constexpr = 448.0
+    stride_o_t = stride_o_t * 2
+    stride_o_h = stride_o_h * 2
+    stride_o_r = stride_o_r * 2
+
+    mfma_qk: gl.constexpr = gl.amd.cdna4.AMDMFMALayout(
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=True,
+        warps_per_cta=[NUM_WARPS, 1],
+    )
+    mfma_acc: gl.constexpr = gl.amd.cdna4.AMDMFMALayout(
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=True,
+        warps_per_cta=[PV_WARPS_M, PV_WARPS_N],
+    )
+    dot_q: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0, parent=mfma_qk, k_width=16
+    )
+    dot_k: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1, parent=mfma_qk, k_width=16
+    )
+    dot_p: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0, parent=mfma_acc, k_width=8
+    )
+    dot_v: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1, parent=mfma_acc, k_width=8
+    )
+    row_qk: gl.constexpr = gl.SliceLayout(1, mfma_qk)
+    col_qk: gl.constexpr = gl.SliceLayout(0, mfma_qk)
+    blk_klora: gl.constexpr = gl.BlockedLayout(
+        size_per_thread=[16, 1],
+        threads_per_warp=[32, 2],
+        warps_per_cta=[1, NUM_WARPS],
+        order=[0, 1],
+    )
+    blk_krope: gl.constexpr = gl.BlockedLayout(
+        size_per_thread=[4, 1],
+        threads_per_warp=[16, 4],
+        warps_per_cta=[1, NUM_WARPS],
+        order=[0, 1],
+    )
+    blk_idx: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    sh_klora: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[1024, 32]], [D_V, TILE_K], [0, 1]
+    )
+    sh_krope: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=16, per_phase=2, max_phase=8, order=[0, 1]
+    )
+    sh_probs: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[1024, 32]], [BLOCK_H, TILE_K], [1, 0]
+    )
+    sh_vec: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=1, per_phase=1, max_phase=1, order=[0]
+    )
+
+    token_idx = gl.program_id(axis=0)
+    head_base = gl.program_id(axis=1) * HEADS_PER_PROGRAM
+    valid_len = gl.minimum(
+        gl.maximum(gl.load(topk_lens + token_idx).to(tl.int32), 0), TOPK
+    )
+    num_tiles = gl.maximum(gl.cdiv(valid_len, TILE_K), 1)
+    topk_base = (token_idx.to(tl.int64) * stride_topk_t).to(tl.int32)
+
+    smem_klora = gl.allocate_shared_memory(
+        smem_dtype, [NUM_BUFFERS, D_V, TILE_K], layout=sh_klora
+    )
+    smem_krope = gl.allocate_shared_memory(
+        smem_dtype, [NUM_BUFFERS, D_ROPE, TILE_K], layout=sh_krope
+    )
+    # 64-wide index slots keep their copies coalesced.
+    smem_idx = gl.allocate_shared_memory(gl.int32, [IDX_SLOTS, 64], layout=sh_vec)
+    smem_probs = gl.allocate_shared_memory(
+        smem_dtype, [BLOCK_H, TILE_K], layout=sh_probs
+    )
+
+    offs_v_klora = gl.arange(0, D_V, layout=gl.SliceLayout(1, blk_klora))
+    offs_r_krope = gl.arange(0, D_ROPE, layout=gl.SliceLayout(1, blk_krope))
+    local_klora = gl.arange(0, TILE_K, layout=gl.SliceLayout(0, blk_klora))
+    local_krope = gl.arange(0, TILE_K, layout=gl.SliceLayout(0, blk_krope))
+    local_mma = gl.arange(0, TILE_K, layout=col_qk)
+    local_idx = gl.arange(0, 64, layout=blk_idx)
+
+    # The query in registers: head r * Q_LOCAL_HEADS + h of the rank-major query.
+    offs_hq = gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, dot_q))
+    mask_hq = (offs_hq < HEADS_PER_PROGRAM) & (head_base + offs_hq < num_heads)
+    offs_hq = head_base + offs_hq
+    q_rows = (
+        token_idx.to(tl.int64) * stride_q_t
+        + (offs_hq // Q_LOCAL_HEADS).to(tl.int64) * stride_q_r
+        + (offs_hq % Q_LOCAL_HEADS).to(tl.int64) * stride_q_h
+    )
+    offs_dq = gl.arange(0, 128, layout=gl.SliceLayout(0, dot_q))
+    q_offs = (q_rows[:, None] + offs_dq[None, :].to(tl.int64)).to(tl.int32)
+    q_mask = mask_hq[:, None]
+    q0 = gl.amd.cdna4.buffer_load(ptr=q, offsets=q_offs, mask=q_mask, other=0.0)
+    q1 = gl.amd.cdna4.buffer_load(ptr=q, offsets=q_offs + 128, mask=q_mask, other=0.0)
+    q2 = gl.amd.cdna4.buffer_load(ptr=q, offsets=q_offs + 256, mask=q_mask, other=0.0)
+    q3 = gl.amd.cdna4.buffer_load(ptr=q, offsets=q_offs + 384, mask=q_mask, other=0.0)
+    offs_rq = gl.arange(0, D_ROPE, layout=gl.SliceLayout(0, dot_q))
+    q_r = gl.amd.cdna4.buffer_load(
+        ptr=q,
+        offsets=(q_rows[:, None] + (D_V + offs_rq[None, :]).to(tl.int64)).to(tl.int32),
+        mask=q_mask,
+        other=0.0,
+    )
+
+    # The first NUM_BUFFERS - 1 tiles' indices, then their gathers; each
+    # gather's group carries the indices of the tile NUM_BUFFERS - 1 later.
+    for s in gl.static_range(NUM_BUFFERS - 1):
+        own = s * TILE_K + local_idx
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            dest=smem_idx.index(s),
+            ptr=topk_indices,
+            offsets=topk_base + own,
+            mask=own < TOPK,
+        )
+    gl.amd.cdna4.async_copy.commit_group()
+    gl.amd.cdna4.async_copy.wait_group(0)
+    for s in gl.static_range(NUM_BUFFERS - 1):
+        _dsa_row_gather_tile(
+            kv,
+            topk_indices,
+            smem_klora.index(s),
+            smem_krope.index(s),
+            smem_idx.index(s),
+            smem_idx.index((s + NUM_BUFFERS - 1) % IDX_SLOTS),
+            s * TILE_K,
+            (s + NUM_BUFFERS - 1) * TILE_K,
+            True,
+            topk_base,
+            valid_len,
+            stride_kv_t,
+            offs_v_klora,
+            offs_r_krope,
+            local_klora,
+            local_krope,
+            local_idx,
+            TOPK,
+            D_V,
+            TILE_K,
+            blk_klora,
+            blk_krope,
+            KV_WIDE,
+        )
+
+    offs_h = gl.arange(0, BLOCK_H, layout=row_qk)
+    mask_h = (offs_h < HEADS_PER_PROGRAM) & (head_base + offs_h < num_heads)
+    offs_h = head_base + offs_h
+    m_i = gl.full([BLOCK_H], float("-inf"), dtype=gl.float32, layout=row_qk)
+    l_i = gl.full([BLOCK_H], 0.0, dtype=gl.float32, layout=row_qk)
+    acc0 = gl.zeros([BLOCK_H, 128], dtype=gl.float32, layout=mfma_acc)
+    acc1 = gl.zeros([BLOCK_H, 128], dtype=gl.float32, layout=mfma_acc)
+    acc2 = gl.zeros([BLOCK_H, 128], dtype=gl.float32, layout=mfma_acc)
+    acc3 = gl.zeros([BLOCK_H, 128], dtype=gl.float32, layout=mfma_acc)
+
+    for t in range(num_tiles):
+        buf = t % NUM_BUFFERS
+        # Tile t and the indices of tile t + NUM_BUFFERS - 1 have landed.
+        gl.amd.cdna4.async_copy.wait_group(NUM_BUFFERS - 2)
+        pos_mma = smem_idx.index(t % IDX_SLOTS).slice(0, TILE_K).load(col_qk)
+        # Issued every iteration (masked past the end) so each group holds
+        # the same copies and the wait counts stay exact.
+        nt = t + NUM_BUFFERS - 1
+        _dsa_row_gather_tile(
+            kv,
+            topk_indices,
+            smem_klora.index(nt % NUM_BUFFERS),
+            smem_krope.index(nt % NUM_BUFFERS),
+            smem_idx.index(nt % IDX_SLOTS),
+            smem_idx.index((nt + NUM_BUFFERS - 1) % IDX_SLOTS),
+            nt * TILE_K,
+            (nt + NUM_BUFFERS - 1) * TILE_K,
+            nt < num_tiles,
+            topk_base,
+            valid_len,
+            stride_kv_t,
+            offs_v_klora,
+            offs_r_krope,
+            local_klora,
+            local_krope,
+            local_idx,
+            TOPK,
+            D_V,
+            TILE_K,
+            blk_klora,
+            blk_krope,
+            KV_WIDE,
+        )
+
+        klora = smem_klora.index(buf)
+        scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma_qk)
+        scores = gl.amd.cdna4.mfma(q0, klora.slice(0, 128, 0).load(dot_k), scores)
+        scores = gl.amd.cdna4.mfma(q1, klora.slice(128, 128, 0).load(dot_k), scores)
+        scores = gl.amd.cdna4.mfma(q2, klora.slice(256, 128, 0).load(dot_k), scores)
+        scores = gl.amd.cdna4.mfma(q3, klora.slice(384, 128, 0).load(dot_k), scores)
+        scores = gl.amd.cdna4.mfma(q_r, smem_krope.index(buf).load(dot_k), scores)
+
+        valid = (t * TILE_K + local_mma < valid_len) & (pos_mma >= 0)
+        scores = gl.where(
+            valid[None, :] & mask_h[:, None], scores * scale, float("-inf")
+        )
+        m_new = gl.maximum(m_i, gl.max(scores, axis=1))
+        safe_m = gl.where(m_new > float("-inf"), m_new, 0.0)
+        alpha = gl.exp(m_i - safe_m)
+        p = gl.exp(scores - safe_m[:, None])
+        l_i = alpha * l_i + gl.sum(p, axis=1)
+        m_i = m_new
+
+        # FP8 probabilities scaled into the format's range; the output
+        # divides the scale back out with the denominator.
+        smem_probs.store((p * fp8_max).to(smem_dtype))
+        p_dot = smem_probs.load(dot_p)
+        alpha_acc = gl.convert_layout(alpha, gl.SliceLayout(1, mfma_acc))[:, None]
+        acc0 = gl.amd.cdna4.mfma(
+            p_dot, klora.slice(0, 128, 0).permute([1, 0]).load(dot_v), acc0 * alpha_acc
+        )
+        acc1 = gl.amd.cdna4.mfma(
+            p_dot,
+            klora.slice(128, 128, 0).permute([1, 0]).load(dot_v),
+            acc1 * alpha_acc,
+        )
+        acc2 = gl.amd.cdna4.mfma(
+            p_dot,
+            klora.slice(256, 128, 0).permute([1, 0]).load(dot_v),
+            acc2 * alpha_acc,
+        )
+        acc3 = gl.amd.cdna4.mfma(
+            p_dot,
+            klora.slice(384, 128, 0).permute([1, 0]).load(dot_v),
+            acc3 * alpha_acc,
+        )
+
+    gl.amd.cdna4.async_copy.wait_group(0)
+    l_acc = gl.convert_layout(l_i, gl.SliceLayout(1, mfma_acc))
+    inv_l = gl.where(l_acc > 0.0, 1.0 / (l_acc * fp8_max), 0.0)[:, None]
+    offs_ho = gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, mfma_acc))
+    mask_ho = (offs_ho < HEADS_PER_PROGRAM) & (head_base + offs_ho < num_heads)
+    offs_ho = head_base + offs_ho
+    o_rows = (
+        token_idx.to(tl.int64) * stride_o_t
+        + (offs_ho // Q_LOCAL_HEADS).to(tl.int64) * stride_o_r
+        + (offs_ho % Q_LOCAL_HEADS).to(tl.int64) * stride_o_h
+    )
+    offs_vo = gl.arange(0, 128, layout=gl.SliceLayout(0, mfma_acc))
+    o_offs = (o_rows[:, None] + offs_vo[None, :].to(tl.int64)).to(tl.int32)
+    o_mask = mask_ho[:, None]
+    out_ty = out.dtype.element_ty
+    gl.amd.cdna4.buffer_store(
+        stored_value=(acc0 * inv_l).to(out_ty), ptr=out, offsets=o_offs, mask=o_mask
+    )
+    gl.amd.cdna4.buffer_store(
+        stored_value=(acc1 * inv_l).to(out_ty),
+        ptr=out,
+        offsets=o_offs + 128,
+        mask=o_mask,
+    )
+    gl.amd.cdna4.buffer_store(
+        stored_value=(acc2 * inv_l).to(out_ty),
+        ptr=out,
+        offsets=o_offs + 256,
+        mask=o_mask,
+    )
+    gl.amd.cdna4.buffer_store(
+        stored_value=(acc3 * inv_l).to(out_ty),
+        ptr=out,
+        offsets=o_offs + 384,
+        mask=o_mask,
+    )
+    lse = gl.where(l_i > 0.0, m_i + gl.log(l_i), float("-inf"))
+    lse_offs = (
+        token_idx.to(tl.int64) * stride_lse_t
+        + (offs_h // Q_LOCAL_HEADS).to(tl.int64) * stride_lse_r
+        + (offs_h % Q_LOCAL_HEADS).to(tl.int64) * stride_lse_h
+    ).to(tl.int32)
+    gl.amd.cdna4.buffer_store(
+        stored_value=lse, ptr=partial_lse, offsets=lse_offs, mask=mask_h
+    )
+
+
+@gluon.jit
+def _dsa_row_gather_tile(
+    kv,
+    topk_indices,
+    klora_dest,
+    krope_dest,
+    idx_src,
+    idx_dest,
+    base_k,
+    ahead_k,
+    issue,
+    topk_base,
+    valid_len,
+    stride_kv_t,
+    offs_v_klora,
+    offs_r_krope,
+    local_klora,
+    local_krope,
+    local_idx,
+    TOPK: gl.constexpr,
+    D_V: gl.constexpr,
+    TILE_K: gl.constexpr,
+    blk_klora: gl.constexpr,
+    blk_krope: gl.constexpr,
+    KV_WIDE: gl.constexpr,
+):
+    """Gather one key tile from its staged indices, stage the indices of a
+    later tile, and commit both as one group."""
+    idx_tile = idx_src.slice(0, TILE_K)
+    pos_klora = idx_tile.load(gl.SliceLayout(0, blk_klora))
+    pos_krope = idx_tile.load(gl.SliceLayout(0, blk_krope))
+    ok_klora = (base_k + local_klora < valid_len) & (pos_klora >= 0) & issue
+    ok_krope = (base_k + local_krope < valid_len) & (pos_krope >= 0) & issue
+    _copy_kv_to_shared(
+        klora_dest,
+        kv,
+        gl.where(ok_klora, pos_klora, 0)[None, :].to(tl.int64) * stride_kv_t
+        + offs_v_klora[:, None].to(tl.int64),
+        ok_klora[None, :],
+        KV_WIDE,
+    )
+    _copy_kv_to_shared(
+        krope_dest,
+        kv,
+        gl.where(ok_krope, pos_krope, 0)[None, :].to(tl.int64) * stride_kv_t
+        + (D_V + offs_r_krope[:, None]).to(tl.int64),
+        ok_krope[None, :],
+        KV_WIDE,
+    )
+    ahead = ahead_k + local_idx
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
+        dest=idx_dest,
+        ptr=topk_indices,
+        offsets=topk_base + ahead,
+        mask=(ahead < TOPK) & issue,
+    )
+    gl.amd.cdna4.async_copy.commit_group()
+
+
 # Each split of a KVP decode's records row runs at least this many of its live
 # key tiles. A rank owns about an eighth of each row's top-k, which the
 # launch's split count, sized for full rows, would spread a tile or less per
@@ -2103,6 +2546,118 @@ _RECORDS_MIN_SPLIT_TILES = 2
 # launch's split rows spread over the CUs, enough that a large launch of
 # one-split rows exits in few programs.
 _RECORDS_REDUCE_HEADS = 2
+
+
+# From this many decode rows, records take the row kernel: each program
+# gathers a key tile once for 32 or 48 heads, where the dense core's 16-head
+# programs gather it once per group. Fewer rows leave CUs idle without the
+# dense core's head and key splits.
+_ROW_RECORDS_MIN_TOKENS = 64
+
+
+class _RowRecordsConfig(NamedTuple):
+    block_h: int
+    heads: int
+    pv_warps_m: int
+    pv_warps_n: int
+    num_buffers: int
+
+
+# By rows of 96 heads on 256 CUs: up to a program per CU, three 32-head
+# programs per row while they fit, else two of 48; past that, 32-head programs
+# two per CU with four waves, then four per CU with two waves. Every config
+# keeps a two-deep ring.
+_ROW_RECORDS_CONFIGS = (
+    (85, _RowRecordsConfig(32, 32, 1, 4, 2)),
+    (128, _RowRecordsConfig(64, 48, 2, 2, 2)),
+    (170, _RowRecordsConfig(32, 32, 1, 4, 2)),
+    (None, _RowRecordsConfig(32, 32, 2, 1, 2)),
+)
+
+
+def _row_records_config(tokens: int) -> _RowRecordsConfig:
+    for bound, config in _ROW_RECORDS_CONFIGS:
+        if bound is None or tokens <= bound:
+            return config
+    raise AssertionError("the last row records config takes any row count")
+
+
+def _use_row_records(
+    *,
+    tokens: int,
+    heads: int,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+) -> bool:
+    return (
+        tokens >= _ROW_RECORDS_MIN_TOKENS
+        and heads % _row_records_config(tokens).heads == 0
+        and q_dtype == kv_dtype == torch.float8_e4m3fn
+        and kv_lora_rank == 512
+        and qk_rope_head_dim == 64
+    )
+
+
+def _launch_row_records(
+    q: torch.Tensor,
+    dense_kv: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor,
+    *,
+    softmax_scale: float,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    workspace: torch.Tensor | None,
+) -> torch.Tensor:
+    ranks, tokens, local_heads, _ = q.shape
+    heads = ranks * local_heads
+    planes = (ranks, tokens, local_heads, kv_lora_rank // 2 + 1)
+    if workspace is None:
+        records = torch.empty(planes, dtype=torch.int32, device=q.device)
+    else:
+        records = workspace[: math.prod(planes)].view(planes)
+    # A record is the head's output bits, then its LSE word.
+    stage_out = records.view(torch.bfloat16)
+    partial_lse = records.view(torch.float32)[..., -1]
+    stride_o_r, stride_o_t, stride_o_h = stage_out.stride()[:3]
+    stride_lse_r, stride_lse_t, stride_lse_h = partial_lse.stride()
+    config = _row_records_config(tokens)
+    gluon_dsa_decode_dcp_records_row_gfx950[(tokens, heads // config.heads)](
+        q,
+        dense_kv,
+        topk_slots,
+        topk_lens,
+        stage_out,
+        partial_lse,
+        q.stride(1),
+        q.stride(2),
+        q.stride(0),
+        dense_kv.stride(0),
+        stride_o_t // 2,
+        stride_o_h // 2,
+        stride_o_r // 2,
+        stride_lse_t,
+        stride_lse_h,
+        stride_lse_r,
+        topk_slots.stride(0),
+        softmax_scale,
+        heads,
+        TOPK=topk_slots.shape[1],
+        D_V=kv_lora_rank,
+        D_ROPE=qk_rope_head_dim,
+        Q_LOCAL_HEADS=local_heads,
+        BLOCK_H=config.block_h,
+        HEADS_PER_PROGRAM=config.heads,
+        TILE_K=32,
+        NUM_BUFFERS=config.num_buffers,
+        PV_WARPS_M=config.pv_warps_m,
+        PV_WARPS_N=config.pv_warps_n,
+        KV_WIDE=_kv_needs_wide_offsets(dense_kv),
+        num_warps=config.pv_warps_m * config.pv_warps_n,
+    )
+    return records
 
 
 def _records_split_tiles(
@@ -2352,6 +2907,7 @@ def _launch_dense_kv(
         num_kv_splits,
     )
     store_lse = (lse is not None or records) and num_kv_splits == 1
+    kv_wide = _kv_needs_wide_offsets(kv_cache)
     if is_prefill and native_fp8 and qk_rope_head_dim == 64 and not records:
         _dsa_sparse_prefill_fp8_kernel[grid](
             *buffers,
@@ -2366,18 +2922,24 @@ def _launch_dense_kv(
             NATIVE_E5M2=q.dtype == torch.float8_e5m2,
             SPLIT_KV=num_kv_splits > 1,
             STORE_LSE=store_lse,
+            KV_WIDE=kv_wide,
             num_warps=4,
             # Four CTAs per CU: their LDS fits, and 128 VGPRs hold the loop.
             waves_per_eu=4,
         )
     else:
+        o_unit = 2 if records else 1
         _dsa_dense_mfma_kv_kernel[grid](
             *buffers,
             stride_q_t,
             stride_q_h,
             stride_q_r,
-            *scalars,
-            stride_o_r,
+            kv_cache.stride(0),
+            stride_o_t // o_unit,
+            stride_o_h // o_unit,
+            stride_o_s // o_unit,
+            *scalars[4:],
+            stride_o_r // o_unit,
             stride_lse_r,
             split_tiles,
             TOPK=topk_slots.shape[1],
@@ -2394,6 +2956,8 @@ def _launch_dense_kv(
             STORE_LSE=store_lse,
             # A model's heads per rank: one more binary for the records.
             Q_LOCAL_HEADS=q_local_heads if records else 0,
+            O_UNIT=o_unit,
+            KV_WIDE=kv_wide,
             BLOCK_H=16,
             TILE_K=tile_k,
             num_warps=4,
@@ -2408,10 +2972,10 @@ def _launch_dense_kv(
             stage_out,
             partial_lse,
             topk_lens,
-            stride_o_s,
-            stride_o_r,
-            stride_o_t,
-            stride_o_h,
+            stride_o_s // 2,
+            stride_o_r // 2,
+            stride_o_t // 2,
+            stride_o_h // 2,
             stride_lse_s,
             stride_lse_r,
             stride_lse_t,
@@ -3119,6 +3683,24 @@ def launch_gluon_dsa_decode_dcp_records_gfx950(
         >= 2**31
     ):
         q = q.contiguous()
+    if _use_row_records(
+        tokens=tokens,
+        heads=ranks * local_heads,
+        q_dtype=q.dtype,
+        kv_dtype=dense_kv.dtype,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+    ):
+        return _launch_row_records(
+            q,
+            dense_kv,
+            topk_slots.contiguous(),
+            topk_lens.contiguous(),
+            softmax_scale=float(softmax_scale) * float(k_scale),
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            workspace=workspace,
+        )
     return _launch_dense_kv(
         q,
         dense_kv,

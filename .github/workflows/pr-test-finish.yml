@@ -26,6 +26,8 @@ on:
       - ".github/workflows/nvidia-b200-tests.yml"
       - ".github/workflows/nvidia-arm-tests.yml"
       - ".github/workflows/run-ci-task-matrix.yml"
+      - ".github/workflows/run-ut-pack.yml"
+      - ".github/workflows/run-slurm-ut-pack.yml"
 
 permissions:
   contents: read

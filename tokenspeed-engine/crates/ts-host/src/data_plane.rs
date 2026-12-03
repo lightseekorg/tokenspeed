@@ -52,13 +52,13 @@ use pyo3::{
     prelude::*,
     types::{PyBytes, PyList, PyTuple},
 };
-use ts_control::eplb::SlotMoves;
+use ts_control::eplb::{ExpertLoad, SlotMoves};
 use ts_control::{
     event_loop::{DataPlane, DataPlaneError, Dispatch, DpRound},
     ingress::Admission,
     output::{ForwardResult, HistorySeeds, LogprobPlan, NgramWindows},
 };
-use ts_pd::LandedRequest;
+use ts_pd::LandedItems;
 use ts_scheduler::{profile, CacheEvent, CacheEventKind, ExecutionPlan};
 use ts_wire::{control::ProfileReq, ControlRequest, Wire};
 
@@ -83,9 +83,13 @@ struct Execution {
 }
 
 /// EPD: one landed item as the data plane's `epd_publish` takes it: the
-/// item's index, its slot or None, the first row received, how many, the
-/// image's rows, and whether they are this rank's shard.
-type PyLandedItem = (usize, Option<usize>, i64, i64, i64, bool);
+/// item's index, its slot or None, the first row received, how many, and the
+/// image's rows.
+type PyLandedItem = (usize, Option<usize>, i64, i64, i64);
+
+/// EPD: an admitted request's items whose rows to rebuild, as the data
+/// plane's `epd_rebuild` takes it: the request and its items' indices.
+type PyRebuild = (String, Vec<usize>);
 
 /// An operation for the forward thread.
 enum Op {
@@ -151,8 +155,11 @@ enum Op {
     SnapshotExpertLoad {
         reply: mpsc::SyncSender<Result<ExpertLoad, String>>,
     },
-    /// EPD: landed embeddings to publish onto their items.
-    EpdPublish(Vec<LandedRequest>),
+    SetExpertRecording(bool),
+    /// EPD: landed rows to copy out of their slots onto their items.
+    EpdPublish(Vec<LandedItems>),
+    /// EPD: an admitted request's shard rows to rebuild from the replica.
+    EpdRebuild(Vec<PyRebuild>),
     ApplyExpertPlacement {
         layer_ids: Vec<usize>,
         rows: Vec<Vec<i32>>,
@@ -183,15 +190,13 @@ impl Op {
             Op::ResumeMemory { .. } => "Op::ResumeMemory",
             Op::FinishMemoryResume { .. } => "Op::FinishMemoryResume",
             Op::SnapshotExpertLoad { .. } => "Op::SnapshotExpertLoad",
+            Op::SetExpertRecording(_) => "Op::SetExpertRecording",
             Op::EpdPublish(_) => "Op::EpdPublish",
+            Op::EpdRebuild(_) => "Op::EpdRebuild",
             Op::ApplyExpertPlacement { .. } => "Op::ApplyExpertPlacement",
         }
     }
 }
-
-/// Route counters `[layers, physical]` and the placement they were counted
-/// under.
-type ExpertLoad = (Vec<Vec<i64>>, Vec<Vec<i32>>);
 
 struct AdmitRow {
     rid: String,
@@ -635,8 +640,24 @@ impl DataPlane for PythonDataPlane {
         self.queue(Op::AttachGrammars(grammars.to_vec()))
     }
 
-    fn epd_publish(&mut self, landed: &[LandedRequest]) -> Result<(), DataPlaneError> {
+    fn epd_reserve(&mut self, admission: u64, rows: &[i64]) -> Result<bool, DataPlaneError> {
+        self.query(|plane| {
+            plane
+                .call_method1("epd_reserve", (admission, rows.to_vec()))?
+                .extract()
+        })
+    }
+
+    fn epd_rollback(&mut self, admission: u64) -> Result<(), DataPlaneError> {
+        self.query(|plane| plane.call_method1("epd_rollback", (admission,)).map(|_| ()))
+    }
+
+    fn epd_publish(&mut self, landed: &[LandedItems]) -> Result<(), DataPlaneError> {
         self.queue(Op::EpdPublish(landed.to_vec()))
+    }
+
+    fn epd_rebuild(&mut self, requests: &[(String, Vec<usize>)]) -> Result<(), DataPlaneError> {
+        self.queue(Op::EpdRebuild(requests.to_vec()))
     }
 
     /// A completion query: the copies' events, read on this thread.
@@ -650,6 +671,10 @@ impl DataPlane for PythonDataPlane {
 
     fn snapshot_expert_load(&mut self) -> Result<ExpertLoad, DataPlaneError> {
         self.ask(|reply| Op::SnapshotExpertLoad { reply })
+    }
+
+    fn set_expert_recording(&mut self, enabled: bool) -> Result<(), DataPlaneError> {
+        self.queue(Op::SetExpertRecording(enabled))
     }
 
     fn apply_expert_placement(
@@ -772,12 +797,14 @@ fn forward_loop(
                 Op::SnapshotExpertLoad { reply } => {
                     let _ = reply.send(Err(failure));
                 }
-                Op::Admit(_)
+                Op::SetExpertRecording(_)
+                | Op::Admit(_)
                 | Op::Execute(_)
                 | Op::Committed(_)
                 | Op::Release(..)
                 | Op::Land { .. }
                 | Op::EpdPublish(_)
+                | Op::EpdRebuild(_)
                 | Op::AttachGrammars(_) => {}
             }
             continue;
@@ -1036,7 +1063,6 @@ fn run(
                                 item.row_start,
                                 item.row_count,
                                 item.rows,
-                                item.sharded,
                             )
                         })
                         .collect();
@@ -1045,6 +1071,16 @@ fn run(
                 .collect();
             plane
                 .call_method1("epd_publish", (landed,))
+                .map_err(python)?;
+        }
+        Op::SetExpertRecording(enabled) => {
+            plane
+                .call_method1("set_expert_recording", (enabled,))
+                .map_err(python)?;
+        }
+        Op::EpdRebuild(requests) => {
+            plane
+                .call_method1("epd_rebuild", (requests,))
                 .map_err(python)?;
         }
         Op::SnapshotExpertLoad { reply } => {

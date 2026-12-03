@@ -32,7 +32,7 @@ from tokenspeed_kernel.numerics.torch.attention.dsa import (
     torch_dsa_sparse_attention,
     torch_dsa_workspace_index_topk,
 )
-from utils import assert_no_triton_compile, is_cdna4, is_cdna5
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4, is_cdna5
 
 if not (is_cdna4() or is_cdna5()):
     pytest.skip(
@@ -898,6 +898,166 @@ def test_dsa_prefill_topk_selects_largest_values_on_ragged_rows(cols: int) -> No
         )
 
 
+def _check_prefill_topk_selection(
+    logits: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    out: torch.Tensor,
+    lens_out: torch.Tensor,
+    topk: int,
+) -> None:
+    lengths = (row_ends - row_starts).clamp_min(0).tolist()
+    torch.testing.assert_close(
+        lens_out.cpu(), torch.tensor([min(n, topk) for n in lengths], dtype=torch.int32)
+    )
+    for row, length in enumerate(lengths):
+        start = int(row_starts[row])
+        selected = out[row, : min(length, topk)].long()
+        assert torch.unique(selected).numel() == selected.numel()
+        assert ((selected >= start) & (selected < start + length)).all()
+        assert (out[row, min(length, topk) :] == -1).all()
+        torch.testing.assert_close(
+            torch.sort(logits[row, selected], descending=True).values,
+            torch.topk(logits[row, start : start + length], min(length, topk)).values,
+            rtol=0.0,
+            atol=0.0,
+        )
+
+
+def _sampled_topk_logits(
+    distribution: str, rows: int, cols: int, gen: torch.Generator
+) -> torch.Tensor:
+    if distribution == "recent":
+        # Scores rising toward the newest keys.
+        return _multi_cta_topk_logits("spread", rows, cols, gen) + torch.linspace(
+            0.0, 3.0, cols, device="cuda"
+        )
+    if distribution == "clustered":
+        # Dense runs of large scores, which a sparse sample sees only in part.
+        logits = _multi_cta_topk_logits("spread", rows, cols, gen)
+        starts = torch.randint(0, cols - 1024, (rows, 6), device="cuda", generator=gen)
+        columns = (starts.unsqueeze(-1) + torch.arange(1024, device="cuda")).flatten(1)
+        return logits.scatter_add_(
+            1, columns, torch.full(columns.shape, 2.5, device="cuda")
+        )
+    return _multi_cta_topk_logits(distribution, rows, cols, gen)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the sampled prefill top-k is gfx950's")
+@pytest.mark.parametrize(
+    "distribution",
+    ("spread", "crowded", "one_prefix", "integers", "ulp_ties", "recent", "clustered"),
+)
+def test_dsa_prefill_sampled_topk_selects_largest_values_on_ragged_rows(
+    distribution: str,
+) -> None:
+    topk = 2048
+    cols = 98304
+    cap = dsa_topk_backend._SAMPLED_TOPK_CAP
+    min_len = dsa_topk_backend._SAMPLED_TOPK_MIN_LEN
+    # At most topk keys, rows that are their own list, rows too short to
+    # sample, the shortest sampled rows (overlapping middle lines), long rows.
+    lengths = (1500, topk + 1, cap, cap + 1, min_len - 1, min_len, 21503)
+    lengths += (cols - 77, cols - 5)
+    starts = (0, 100, 7, 0, 3, 0, 1000, 0, 5)
+    rows = len(lengths)
+    gen = _generator("cuda", cols + len(distribution))
+    logits = _sampled_topk_logits(distribution, rows, cols, gen)
+    row_starts = torch.tensor(starts, device="cuda", dtype=torch.int32)
+    row_ends = row_starts + torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    out = torch.empty((rows, topk), device="cuda", dtype=torch.int32)
+    lens_out = torch.empty((rows,), device="cuda", dtype=torch.int32)
+
+    dsa_topk_backend._dsa_sampled_topk_indices(
+        logits,
+        row_starts,
+        row_ends,
+        topk=topk,
+        out=out,
+        lens_out=lens_out,
+        compile_only=False,
+    )
+
+    _check_prefill_topk_selection(logits, row_starts, row_ends, out, lens_out, topk)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the sampled prefill top-k is gfx950's")
+@pytest.mark.parametrize("placement", ("on_sampled_lines", "between_sampled_lines"))
+def test_dsa_prefill_sampled_topk_falls_back_when_the_sample_misjudges_the_row(
+    placement: str,
+) -> None:
+    # Large scores only where the sample looks pass fewer than topk keys; only
+    # where it does not, more than CAP. Both rows take the exact radix.
+    topk = 2048
+    cols = 98304
+    head = dsa_topk_backend._SAMPLED_TOPK_HEAD
+    lines = dsa_topk_backend._SAMPLED_TOPK_MID_BLOCKS
+    middle = cols - head - dsa_topk_backend._SAMPLED_TOPK_TAIL
+    stride = (middle - 16) // (lines - 1)
+    line_starts = head + ((torch.arange(lines) * stride) & -4)
+    if placement == "on_sampled_lines":
+        columns = line_starts[:400]
+    else:
+        columns = (line_starts[:500, None] + 16 + torch.arange(4)).flatten()
+    gen = _generator("cuda", 41)
+    logits = torch.randn((1, cols), device="cuda", generator=gen)
+    logits[0, columns.cuda()] = 10.0 + torch.rand(
+        columns.numel(), device="cuda", generator=gen
+    )
+    row_starts = torch.zeros((1,), device="cuda", dtype=torch.int32)
+    row_ends = torch.full((1,), cols, device="cuda", dtype=torch.int32)
+    out = torch.empty((1, topk), device="cuda", dtype=torch.int32)
+    lens_out = torch.empty((1,), device="cuda", dtype=torch.int32)
+
+    dsa_topk_backend._dsa_sampled_topk_indices(
+        logits,
+        row_starts,
+        row_ends,
+        topk=topk,
+        out=out,
+        lens_out=lens_out,
+        compile_only=False,
+    )
+
+    _check_prefill_topk_selection(logits, row_starts, row_ends, out, lens_out, topk)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the sampled prefill top-k is gfx950's")
+def test_dsa_prefill_topk_warmup_covers_the_sampled_kernel() -> None:
+    # Startup warms from one narrow batch; wide batches with fewer and more
+    # rows than CUs then sample at both residencies without compiling.
+    topk = 2048
+    gen = _generator("cuda", 29)
+
+    def run(shape: tuple[int, int], warm_variants: bool = False) -> None:
+        rows, cols = shape
+        logits = torch.randn((rows, cols), device="cuda", generator=gen)
+        row_starts = torch.zeros((rows,), device="cuda", dtype=torch.int32)
+        row_ends = torch.full((rows,), cols, device="cuda", dtype=torch.int32)
+        out = torch.empty((rows, topk), device="cuda", dtype=torch.int32)
+        lens_out = torch.empty((rows,), device="cuda", dtype=torch.int32)
+        dsa_topk_backend._dsa_topk_indices(
+            logits,
+            row_starts,
+            row_ends,
+            topk=topk,
+            out=out,
+            lens_out=lens_out,
+            warm_variants=warm_variants,
+        )
+        _check_prefill_topk_selection(
+            logits[:2], row_starts[:2], row_ends[:2], out[:2], lens_out[:2], topk
+        )
+
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    assert_warmup_covers(
+        (dsa_topk_backend._dsa_sampled_topk_kernel,),
+        lambda: run((4, 8192), warm_variants=True),
+        run,
+        ((40, 98304), (cus + 8, 65536)),
+    )
+
+
 def test_dsa_decode_topk_keeps_late_values_above_threshold() -> None:
     page_size = 64
     cols = 16384
@@ -1257,6 +1417,7 @@ def test_dsa_decode_topk_multi_cta_selects_the_one_block_set(
         plan=dsa_topk_backend._oneblock_launch_plan(cols, is_decode=True),
         out=oneblock_out,
         lens_out=oneblock_lens,
+        compile_only=False,
     )
     oneblock_selections = _check_decode_topk_selection(
         logits,
@@ -1573,13 +1734,17 @@ def test_dsa_persistent_topk_atomics_reach_l2_before_arrival(is_decode) -> None:
         "lens_out",
     )
     signature = {name: "*i32" for name in pointers}
-    signature.update(logits="*fp32", logits_stride="i32", block_table_cols="i32")
+    signature.update(
+        logits="*fp32",
+        logits_stride="i32",
+        block_table_cols="i32",
+        groups_per_row="i32",
+    )
     constexprs = {
         "out_stride": 2048,
         "page_size": 64,
         "q_len_per_req": 1,
         "IS_DECODE": is_decode,
-        "GROUPS_PER_ROW": 4,
         "TOPK": 2048,
         "BLOCK_N": 8192,
     }
@@ -3028,3 +3193,102 @@ def test_dsa_glm52_selected_attention_cases(case: _DSACase) -> None:
     assert out.shape == (tokens, case.num_heads, case.kv_lora_rank)
     assert out.dtype == torch.bfloat16
     torch.testing.assert_close(out.float(), ref.float(), rtol=8e-2, atol=8e-2)
+
+
+@pytest.mark.skipif(
+    not is_cdna4(), reason="the cache offset widths are specific to gfx950"
+)
+@pytest.mark.parametrize("wide", (False, True), ids=("uint32", "pointer"))
+def test_dsa_fp8_reads_cache_rows_past_2gib(
+    wide: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A serving latent cache spans more than 2**31 bytes. Keys past that
+    offset read exactly as the same keys at the cache's start."""
+    device = "cuda"
+    kv_lora_rank, qk_rope_head_dim, qk_nope_head_dim = 512, 64, 128
+    dim = kv_lora_rank + qk_rope_head_dim
+    ctx, topk = 1000, 2048
+    num_slots = 2**31 // dim + ctx
+    if wide:
+        monkeypatch.setattr(
+            gfx950_dsa_backend, "_kv_needs_wide_offsets", lambda kv_cache: True
+        )
+    gen = _generator(device, 7)
+    kv_cache = torch.empty((num_slots, dim), device=device, dtype=torch.float8_e4m3fn)
+    # E4M3 NaN wherever no key lives.
+    kv_cache.view(torch.uint8).fill_(0x7F)
+    rows = torch.arange(ctx, device=device, dtype=torch.int32)
+    values = _randn_bf16((ctx, dim), device=device, generator=gen).to(
+        torch.float8_e4m3fn
+    )
+    kv_cache[rows.long()] = values
+    kv_cache[(num_slots - ctx + rows).long()] = values
+    softmax_scale = 1.0 / math.sqrt(qk_nope_head_dim + qk_rope_head_dim)
+    sizes = {
+        "kv_lora_rank": kv_lora_rank,
+        "qk_rope_head_dim": qk_rope_head_dim,
+        "qk_nope_head_dim": qk_nope_head_dim,
+        "softmax_scale": softmax_scale,
+        "page_size": 64,
+    }
+
+    def selection(first: int, tokens: int) -> tuple[torch.Tensor, torch.Tensor]:
+        slots = torch.full((tokens, topk), -1, device=device, dtype=torch.int32)
+        slots[:, :ctx] = first + rows
+        return slots, torch.full((tokens,), ctx, device=device, dtype=torch.int32)
+
+    for launch, tokens in ((gluon_dsa_decode, 2), (gluon_dsa_prefill, 64)):
+        q = _randn_bf16((tokens, 8, dim), device=device, generator=gen).to(
+            torch.float8_e4m3fn
+        )
+        low, high = (
+            launch(
+                q=q,
+                kv_cache=kv_cache,
+                sparse_kv_cache=None,
+                topk_slots=slots,
+                topk_lens=lens,
+                max_seqlen_k=ctx,
+                **sizes,
+            )
+            for slots, lens in (
+                selection(0, tokens),
+                selection(num_slots - ctx, tokens),
+            )
+        )
+        ref = torch_dsa_sparse_attention(
+            q,
+            values[:, :kv_lora_rank],
+            values[:, kv_lora_rank:],
+            *selection(0, tokens),
+            softmax_scale,
+        )
+        torch.testing.assert_close(low.float(), ref.float(), rtol=8e-2, atol=8e-2)
+        torch.testing.assert_close(high, low, rtol=0.0, atol=0.0)
+
+    # Two rows take the dense core's records, 96 rows of 96 heads the row
+    # records.
+    for tokens, local_heads in ((2, 8), (96, 12)):
+        q = _randn_bf16((8, tokens, local_heads, dim), device=device, generator=gen).to(
+            torch.float8_e4m3fn
+        )
+        assert gfx950_dsa_backend._use_row_records(
+            tokens=tokens,
+            heads=8 * local_heads,
+            q_dtype=q.dtype,
+            kv_dtype=kv_cache.dtype,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+        ) == (tokens == 96)
+        low, high = (
+            gfx950_dsa_backend.launch_gluon_dsa_decode_dcp_records_gfx950(
+                q=q, kv_cache=kv_cache, topk_slots=slots, topk_lens=lens, **sizes
+            )
+            for slots, lens in (
+                selection(0, tokens),
+                selection(num_slots - ctx, tokens),
+            )
+        )
+        assert torch.isfinite(low.view(torch.bfloat16)[..., :kv_lora_rank]).all()
+        assert torch.isfinite(low.view(torch.float32)[..., -1]).all()
+        torch.testing.assert_close(high, low, rtol=0, atol=0)

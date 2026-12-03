@@ -113,6 +113,13 @@ zeros absent routes. A kernel declaring `deferred_output_is_token_order` writes
 each route it owns to row `token * topk + slot`; with EP > 1 the other rows are
 stale, so `gather_moe_routes` still zeros them.
 
+`moe_finalize_add_shared` finalizes the routes of a kernel declaring
+`deferred_finalize_is_slot_sum`: one FMA per route in FP32 slot order, one BF16
+rounding, then an optional shared-expert row added and rounded again. Every
+provider computes the same bits. The portable Triton kernel takes a row map or
+token order; on gfx950 token-order routes up to 8192 columns and top-8 take
+`gluon_moe_finalize_add_shared_gfx950`.
+
 The solution modules register these operations. Shared Triton helpers live in
 `_triton/`, and the CuTe DSL routed reduction lives in `_cute_dsl/`. They use
 the same registry and public dispatchers as the other MoE operations.
@@ -136,6 +143,13 @@ the replica choice: two gathers and a modulo over `[tokens, top_k]`, in
 tensor ops, graph-capturable. Every id must be a real expert in
 `[0, num_logical)`; the runtime masks zero experts and padded slots around
 the call and counts the mapped ids into its load counters afterwards.
+
+With online EPLB, V4.1 MegaMoE stages logical top-k IDs directly into its
+symmetric buffer. The input staging kernel hashes the local token row to a
+replica and increments its physical slot counter for live recording rows.
+Only the first hidden-dimension tile handles routes. Short sampling windows
+use a device flag, and CUDA graph replay reads the current replica tables
+and row mask at stable addresses.
 
 `block_scaled_topk` takes the layer's `ExpertDispatch` and makes the same
 choice inside its own launch: the tables are constant within a forward, so it
@@ -990,10 +1004,12 @@ CUDA graph. Every rank must run the same batches, since each mailbox is shared
 by the group. Other row counts and every non-decode forward keep the TRT-LLM
 MoE.
 
-At 5-8 rows the routing kernel lets the experts launch as it starts, and the
-shared expert runs on a highest-priority side stream that the tail never waits
-for: the tail polls the shared rows from their mailbox. Those tails keep their
-release after the output multicast: a release at entry lets kernels in that can
+The routing kernel lets the experts launch as it starts at 1-2, 5-8, 16, and 64
+rows. At 32 rows the experts also wait for the shared expert's gate/up half, so
+the release stays at the routing kernel's end. At 5-8 rows the shared expert
+runs on a highest-priority side stream that the tail never waits for: the tail
+polls the shared rows from their mailbox. Those tails keep their release after
+the output multicast: a release at entry lets kernels in that can
 hold the SMs the side stream still needs. The forward rejoins that side stream once
 at its end (`KimiK3DecodeMoE.join`), since a CUDA graph capture fails while a
 forked stream is not joined. These only reorder work; the outputs are the same

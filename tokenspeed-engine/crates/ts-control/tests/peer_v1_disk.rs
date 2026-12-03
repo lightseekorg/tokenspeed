@@ -47,7 +47,7 @@ use ts_control::{
         },
         read::Arena,
         registered::{Member, Replica as RegisteredReplica},
-        Peer, PeerListener, PeerProgress, PeerSettings, PeerTransfers,
+        Peer, PeerListener, PeerSettings, PeerTransfers,
     },
 };
 use ts_disk::{Backend, ExecutorConfig, Memory};
@@ -198,6 +198,7 @@ fn make_scheduler(
     device_lcm_pages: usize,
     with_disk: bool,
     versioned_shards: bool,
+    host_landing: bool,
 ) -> Scheduler {
     interpreter();
     let (snap_pages, max_retract) = if width == 8 {
@@ -233,6 +234,11 @@ fn make_scheduler(
         )
     };
     let vs = if versioned_shards { "True" } else { "False" };
+    let (tier, credits, ready_timeout) = if host_landing {
+        ("Host", 8, 2_000_000)
+    } else {
+        ("Device", 0, 0)
+    };
     let role = if width == 8 { "P" } else { "Fused" };
     Python::attach(|py| {
         let code = format!(
@@ -273,9 +279,9 @@ cfg.peer_config = ts.PeerConfig(
     hard_pin_us=10_000_000,
     lookup_timeout_us=2_000_000,
     min_fetch_tokens={PAGE},
-    landing_tier=ts.PeerLandingTier.Device,
-    max_host_landing_blocks=0,
-    host_ready_timeout_us=0,
+    landing_tier=ts.PeerLandingTier.{tier},
+    max_host_landing_blocks={credits},
+    host_ready_timeout_us={ready_timeout},
     versioned_shards={vs},
 )
 result = ts.Scheduler(cfg)
@@ -492,9 +498,10 @@ impl MultiRankReplica {
             semantic,
             push_us,
             quarantine_us,
-            0,
+            100,
             custom_pusher,
             None,
+            false,
         )
     }
 
@@ -514,8 +521,9 @@ impl MultiRankReplica {
         retirement_bound_ms: u32,
         custom_pusher: Option<Arc<dyn PagePusher>>,
         disk_enabled_flags: Option<Vec<Arc<AtomicBool>>>,
+        host_landing: bool,
     ) -> Self {
-        let mut listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+        let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
         let name = format!("127.0.0.1:{}", listener.port());
         let fail_writes = Arc::new(AtomicBool::new(false));
         let state_bytes = (STATE_GLOBAL_HEADS / width) * STATE_HEAD_BYTES;
@@ -661,15 +669,13 @@ impl MultiRankReplica {
 
         let contract_wire = hybrid_contract_wire(width, device_lcm_pages);
         let registered = Arc::new(
-            RegisteredReplica::register(semantic, &contract_wire, &member_blobs)
+            RegisteredReplica::register(semantic, &contract_wire, &member_blobs, versioned_shards)
                 .expect("registered replica"),
         );
-        listener.set_registered_layout(registered.clone());
-        let v1_channel = listener.versioned_channel();
 
         let mut ranks = Vec::with_capacity(width);
         let mut listener_opt = Some(listener);
-        let mut channel_opt = Some(v1_channel);
+
         for (rank, (disk, push)) in disks.into_iter().zip(push_eps).enumerate() {
             let sched = Arc::new(Mutex::new(make_scheduler(
                 &name,
@@ -678,6 +684,7 @@ impl MultiRankReplica {
                 device_lcm_pages,
                 with_disk,
                 versioned_shards,
+                host_landing,
             )));
             let pusher: Arc<dyn PagePusher> = if let Some(custom) = custom_pusher.clone() {
                 custom
@@ -689,24 +696,17 @@ impl MultiRankReplica {
             } else {
                 push
             };
-            let mut peer = Peer::start(
+
+            let peer = Peer::start(
                 peer_settings(&name, incarnation, push_us, quarantine_us),
-                PeerProgress::Coordinated,
                 rank,
-                geometries.clone(),
+                registered.clone(),
                 listener_opt.take(),
                 sched.clone(),
                 PeerTransfers {
                     reader: Arc::new(arena.clone()),
                     pusher,
                 },
-            )
-            .unwrap();
-            peer.enable_versioned(
-                registered.clone(),
-                name.clone(),
-                incarnation,
-                channel_opt.take(),
                 retirement_bound_ms,
             )
             .unwrap();
@@ -1039,8 +1039,8 @@ fn verify_landed_bytes(
         if dst.group_id == 0 {
             // KV full_history: reader rank = (dst.block_id - 1) % 8,
             // holder rank = (src.block_id - 1) % holder.width.
-            let reader_rank = ((dst.block_id - 1) as usize) % 8;
-            let local_dst = 1 + ((dst.block_id - 1) as u64) / 8;
+            let reader_rank = ((dst.block_id - 1) as usize) % reader.width;
+            let local_dst = 1 + ((dst.block_id - 1) as u64) / reader.width as u64;
             let holder_rank = ((src.block_id - 1) as usize) % holder.width;
             let expected = &holder.on_disk[&(holder_rank, 0, src.block_id)];
             let dst_addr = reader.ranks[reader_rank].kv_dev_base + local_dst * BLOCK_BYTES as u64;
@@ -1052,16 +1052,17 @@ fn verify_landed_bytes(
             );
         } else if dst.group_id == 1 {
             // State checkpoint: replicated across all 8 reader ranks with TP8 head slicing.
-            for reader_rank in 0..8 {
+            let state_bytes = STATE_GLOBAL_HEADS * STATE_HEAD_BYTES / reader.width;
+            for reader_rank in 0..reader.width {
                 let dst_addr = reader.ranks[reader_rank].st_dev_base
-                    + (dst.block_id as u64) * STATE_HEAD_BYTES as u64;
-                let actual = arena.read_bytes(dst_addr, STATE_HEAD_BYTES);
+                    + (dst.block_id as u64) * state_bytes as u64;
+                let actual = arena.read_bytes(dst_addr, state_bytes);
                 let expected = if holder.width == 1 {
                     let full_state = &holder.on_disk[&(0, 1, src.block_id)];
-                    let lo = reader_rank * STATE_HEAD_BYTES;
-                    full_state[lo..lo + STATE_HEAD_BYTES].to_vec()
+                    let lo = reader_rank * state_bytes;
+                    full_state[lo..lo + state_bytes].to_vec()
                 } else {
-                    holder.on_disk[&(reader_rank, 1, src.block_id)][..STATE_HEAD_BYTES].to_vec()
+                    holder.on_disk[&(reader_rank, 1, src.block_id)][..state_bytes].to_vec()
                 };
                 assert_eq!(
                     actual, expected,
@@ -1140,6 +1141,59 @@ fn tp8_kvp8_holder_disk_to_tp8_kvp8_reader_hybrid() {
 
 #[test]
 fn tp1_kvp1_holder_disk_to_tp8_kvp8_reader_hybrid_cross_layout() {
+    verify_single_holder_landing(8);
+}
+
+#[test]
+fn single_member_reader_reuses_disk_pages_under_the_registered_protocol() {
+    verify_single_holder_landing(1);
+}
+
+#[test]
+fn single_member_reader_lands_on_host_before_prefill() {
+    let arena = Arena::new(ARENA_BASE_OFFSET as usize + 2 * 0x80_000);
+    let semantic = [0x5A; 32];
+    let mut holder =
+        MultiRankReplica::start(1, 10, 11, true, false, ARENA_BASE_OFFSET, &arena, semantic);
+    let mut reader = MultiRankReplica::start_with_full_options(
+        1,
+        11,
+        11,
+        true,
+        false,
+        true,
+        ARENA_BASE_OFFSET + 0x80_000,
+        &arena,
+        semantic,
+        5_000_000,
+        10_000,
+        0,
+        None,
+        None,
+        true,
+    );
+    let prefix: Vec<i32> = (1..=4 * PAGE).collect();
+    holder.run_to_finish("host-seed", prefix.clone());
+    let mut prompt = prefix.clone();
+    prompt.extend(80_000..80_000 + PAGE);
+    reader.submit_requests(&[req_spec("host-read", prompt, &holder.name)]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        holder.round();
+        let (rows, _) = reader.round();
+        if let Some((_, landed)) = rows.into_iter().find(|(rid, _)| rid == "host-read") {
+            assert_eq!(landed, prefix.len() as i32);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    reader.finish_request("host-read");
+    holder.assert_no_leaked_pins();
+    reader.assert_no_leaked_pins();
+}
+
+fn verify_single_holder_landing(reader_width: usize) {
     let semantic = [0x5A; 32];
     let arena = Arena::new(ARENA_BASE_OFFSET as usize + 10 * 0x80_000);
     // TP1/KVP1 Decode holder: 11 LCM device pages (10 usable KV/State blocks),
@@ -1147,7 +1201,7 @@ fn tp1_kvp1_holder_disk_to_tp8_kvp8_reader_hybrid_cross_layout() {
     let mut holder =
         MultiRankReplica::start(1, 10, 11, true, false, ARENA_BASE_OFFSET, &arena, semantic);
     let mut reader = MultiRankReplica::start(
-        8,
+        reader_width,
         11,
         READER_DEVICE_LCM,
         false,
@@ -1195,7 +1249,7 @@ fn v1_disk_push_write_fault_quarantines_then_unfreezes_and_releases_holder() {
     let arena = Arena::new(ARENA_BASE_OFFSET as usize + 10 * 0x80_000);
     let mut holder =
         MultiRankReplica::start(1, 20, 11, true, false, ARENA_BASE_OFFSET, &arena, semantic);
-    let quarantine_us = 250_000;
+    let quarantine_us = 1_000_000;
     let mut reader = MultiRankReplica::start_with_options(
         8,
         21,
@@ -1215,10 +1269,8 @@ fn v1_disk_push_write_fault_quarantines_then_unfreezes_and_releases_holder() {
     holder.run_to_finish("fault-seed", prefix.clone());
     holder.evict_all_device_and_host(30_000, 4, 6);
 
-    // Inject RDMA write fault on the holder's push writer -> Message::Unknown ->
-    // ReadRetirement::Unknown -> reader emits FetchFrozen and holds both reader
-    // targets and holder pins through `quarantine_us`, then emits TargetRetired
-    // + Release(Abort) so neither side leaks KV blocks.
+    // An unknown write freezes the reader target. Once the push returns,
+    // the holder can close the lease while the target remains quarantined.
     holder.fail_writes.store(true, Ordering::Release);
     let mut prompt = prefix.clone();
     prompt.extend(70_000..70_000 + PAGE);
@@ -1243,12 +1295,16 @@ fn v1_disk_push_write_fault_quarantines_then_unfreezes_and_releases_holder() {
         );
         std::thread::sleep(Duration::from_millis(2));
     }
-    // Immediately after fallback (still inside the 250ms quarantine window),
-    // reader targets stay frozen and holder Disk blocks remain pinned.
-    assert!(
-        holder.ranks[0].scheduler.lock().peer_stats().pinned_blocks > 0,
-        "unknown write retirement must keep holder Disk blocks pinned during quarantine"
-    );
+    let close_deadline = Instant::now() + Duration::from_secs(3);
+    while holder.ranks[0].scheduler.lock().peer_stats().pinned_blocks > 0 {
+        holder.round();
+        reader.round();
+        assert!(
+            Instant::now() < close_deadline,
+            "holder did not close after abort"
+        );
+        std::thread::yield_now();
+    }
     for r in &reader.ranks {
         let stats = r.scheduler.lock().peer_stats();
         assert_eq!(stats.frozen_targets, 1, "rank {} frozen_targets", r.rank);
@@ -1292,7 +1348,14 @@ fn dead_holder_unanswered_cancel_unfreezes_reader_after_budget_and_quarantine() 
         retry_budget: Duration,
     }
     impl PagePusher for SilentHolderPusher {
-        fn push(&self, _: &str, _: &str, _: Duration, _: Vec<PushItem>) -> Result<(), String> {
+        fn push(
+            &self,
+            _: (u64, u64),
+            _: &str,
+            _: &str,
+            _: Duration,
+            _: Vec<PushItem>,
+        ) -> Result<(), String> {
             Err("unused in v1".into())
         }
         fn start_push_many(
@@ -1587,12 +1650,13 @@ struct ToggleDiskPusher {
 impl PagePusher for ToggleDiskPusher {
     fn push(
         &self,
+        offer: (u64, u64),
         endpoint: &str,
         session: &str,
         budget: Duration,
         items: Vec<PushItem>,
     ) -> Result<(), String> {
-        self.inner.push(endpoint, session, budget, items)
+        self.inner.push(offer, endpoint, session, budget, items)
     }
 
     fn push_many(
@@ -1667,6 +1731,7 @@ fn non_leader_member_disk_quarantine_truncates_offers_to_device_host_and_reports
         0,
         None,
         Some(flags.clone()),
+        false,
     );
     let prom_dir = std::env::temp_dir().join(format!(
         "ts-peer-quar-prom-{}-{}",
