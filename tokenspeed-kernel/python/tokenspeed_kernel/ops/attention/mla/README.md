@@ -54,7 +54,10 @@ builds a group's Lamport mailboxes in symmetric memory, and a
   `+inf` as `-inf`, the eight-lane max and sum of the Triton reduction,
   `ex2.approx` and `div.full` weights, and the sources added in rank order with
   unfused products. The BF16 merge then goes through the projection and gate
-  of `cute_dsl_mla_project_value`, so a call is the bits of the four launches.
+  in the warp-MMA order of `cute_dsl_mla_project_value`, so a call is the bits
+  of the four launches while `mla_project_value` keeps that kernel
+  (`ceil(rows / 16) * heads <= SM count`); past that, its persistent GEMM sums
+  in another order.
 - Successive calls alternate the two parities by a call count in device
   memory, so a rank stores into a parity only after every peer finished
   reading the call before. The grid holds at most one CTA per SM, so every
