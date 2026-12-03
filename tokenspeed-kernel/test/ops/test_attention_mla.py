@@ -1292,8 +1292,33 @@ def test_mla_project_value_amd_projects_token_major_rows_in_place(
     )
 
 
-def test_mla_project_value_nvidia_fallback_writes_projection_directly(
+@pytest.mark.parametrize("batch", [129, 2048])
+def test_mla_project_value_cdna5_prefill_fallback_keeps_contiguous_bits(
+    device: str,
+    batch: int,
+) -> None:
+    if not platform.is_cdna5:
+        pytest.skip("the strided prefill fallback is CDNA5's")
+    from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
+
+    torch.manual_seed(97 + batch)
+    attention = torch.randn(batch, 12, 512, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(12, 128, 512, device=device, dtype=torch.bfloat16)
+    weight = weight.transpose(1, 2)
+    gate = torch.randn(batch, 3648, device=device, dtype=torch.bfloat16)[:, -1536:]
+
+    out = mla_project_value(attention, weight, gate=gate)
+
+    expected = torch.bmm(attention.transpose(0, 1).contiguous(), weight)
+    expected = expected.transpose(0, 1).reshape(batch, 1536).contiguous()
+    sigmoid_mul(expected, gate)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("arch", ["nvidia", "cdna5"])
+def test_mla_project_value_fallback_writes_projection_directly(
     monkeypatch: pytest.MonkeyPatch,
+    arch: str,
 ) -> None:
     import tokenspeed_kernel.ops.attention.mla as attention_ops
     from tokenspeed_kernel.selection import NoKernelFoundError
@@ -1318,7 +1343,7 @@ def test_mla_project_value_nvidia_fallback_writes_projection_directly(
     monkeypatch.setattr(
         attention_ops,
         "current_platform",
-        lambda: SimpleNamespace(is_nvidia=True),
+        lambda: SimpleNamespace(is_nvidia=arch == "nvidia", is_cdna5=arch == "cdna5"),
     )
     monkeypatch.setattr(torch, "bmm", record_bmm)
     attention = torch.randn(2, 3, 4)

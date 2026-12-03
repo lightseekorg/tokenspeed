@@ -687,8 +687,12 @@ def test_attention_mix_window(monkeypatch, rows, is_cdna4, eligible):
         operation.assert_not_called()
 
 
+@pytest.mark.parametrize("override", [None, "triton"])
+@pytest.mark.parametrize("largem", [False, True])
 @pytest.mark.parametrize("publisher", [None, 0, 1])
-def test_attention_projection_publishes_or_falls_back_to_mm(monkeypatch, publisher):
+def test_attention_projection_publishes_or_falls_back_to_mm(
+    monkeypatch, publisher, largem, override
+):
     from tokenspeed.runtime.models import kimi_k3_comm as module
 
     activation = torch.empty((8192, 1536), dtype=torch.bfloat16, device="meta")
@@ -701,10 +705,19 @@ def test_attention_projection_publishes_or_falls_back_to_mm(monkeypatch, publish
         for index in range(2)
     }
     gemm = Mock(return_value=out)
+    large_m = Mock(return_value=out if largem else None)
     monkeypatch.setattr(module.K3AttnComm, "iris_states", states)
     monkeypatch.setattr(module, "mm", gemm)
+    monkeypatch.setattr(module, "_try_gluon_largem_gfx1250", large_m)
+    monkeypatch.setattr(
+        module, "resolve_kernel_override", lambda family, mode, default: override
+    )
     assert module.project_attention_partial(activation, weight, out) is out
-    if publisher is None:
+    if publisher is None and override is None:
+        large_m.assert_called_once_with(activation, weight, out=out)
+    else:
+        large_m.assert_not_called()
+    if publisher is None and (override is not None or not largem):
         gemm.assert_called_once_with(activation, weight, bias=None, out=out)
     else:
         gemm.assert_not_called()
