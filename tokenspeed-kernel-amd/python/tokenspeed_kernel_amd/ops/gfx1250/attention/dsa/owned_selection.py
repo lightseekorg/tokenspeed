@@ -21,6 +21,8 @@
 """A KVP rank's share of a global top-k, selected in one Wave32 launch
 straight from every rank's gathered candidate scores."""
 
+import functools
+
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
@@ -35,6 +37,15 @@ _WARP_SIZE = 32
 _NUM_WARPS = 16
 # A row's candidates from every rank stay in registers: 32 per lane.
 _MAX_COLUMNS = 32 * _WARP_SIZE * _NUM_WARPS
+# Past a row per CU, capping VGPRs at 128 (8 waves per SIMD) lets two rows
+# share a CU: 288 rows 28.8 -> 23.2 us, 4096 rows 252 -> 202 us on MI455X.
+# Up to a row per CU the few spills that costs measured up to 0.6 us slower.
+_SHARED_CU_WAVES_PER_EU = 8
+
+
+@functools.cache
+def _num_cus(device: int) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
 
 
 @gluon.jit
@@ -303,5 +314,8 @@ def gluon_dsa_select_owned_from_gathered_gfx1250(
             MAX_BUCKETS=1 << max(_RADIX_SCHEDULE),
             REPLICAS=_FIRST_PASS_REPLICAS,
             num_warps=_NUM_WARPS,
+            waves_per_eu=(
+                _SHARED_CU_WAVES_PER_EU if rows > _num_cus(scores.device.index) else 0
+            ),
         )
     return out, lens_out

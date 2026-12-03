@@ -228,12 +228,14 @@ def _merged_then_compacted(table, virtual_blocks, positions, scores, q_len, topk
 
 # Eight ranks, 16 requests of 4 verify rows, top-2048: K3.1's KVP8 decode.
 # The score bands that stress the radix passes and the tie quota run there.
+# 48 requests of 6 verify rows put more rows than CUs on gfx1250.
 @pytest.mark.parametrize(
     "degree,rows,q_len,topk,band",
     [(2, 64, 4, 512, "uniform"), (4, 64, 4, 2048, "uniform")]
     + [(8, 64, 4, topk, "uniform") for topk in (512, 2048)]
     + [(8, 7, 1, 2048, "uniform")]
-    + [(8, 64, 4, 2048, band) for band in ("tied", "narrow", "single")],
+    + [(8, 64, 4, 2048, band) for band in ("tied", "narrow", "single")]
+    + [(8, 288, 6, 2048, band) for band in ("uniform", "tied")],
 )
 def test_owned_selection_is_each_ranks_share_of_the_merge(
     degree, rows, q_len, topk, band
