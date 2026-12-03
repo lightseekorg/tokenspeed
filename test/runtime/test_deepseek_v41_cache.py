@@ -1680,6 +1680,8 @@ def test_pool_strides_owner_fences_and_no_redundant_fields():
     waited: list[int] = []
 
     class _Tracker:
+        """Records the layer index each cache-pool accessor waits on."""
+
         def wait_for_layer(self, layer_index: int) -> None:
             waited.append(layer_index)
 
@@ -1712,6 +1714,8 @@ def test_pool_strides_owner_fences_and_no_redundant_fields():
     dspark_waited: list[int] = []
 
     class _DsparkTracker:
+        """Records the layer index each DSpark accessor waits on."""
+
         def wait_for_layer(self, layer_index: int) -> None:
             dspark_waited.append(layer_index)
 
@@ -1746,6 +1750,7 @@ class _PassThroughLogits(torch.nn.Module):
     """Logits processor returning hidden states unchanged for replay checks."""
 
     def forward(self, input_ids, hidden, lm_head, metadata, aux):
+        """Return the replayed hidden states unchanged as the logits."""
         return hidden
 
 
@@ -1966,12 +1971,15 @@ def _build_replay_causal_lm(
         """BaseCausalLM test wrapper binding the local inner model."""
 
         def resolve_model(self, config, mapping, quant_config, prefix):
+            """Return the global-write inner model under test."""
             return inner
 
         def resolve_lm_head(self, config, quant_config, prefix):
+            """Return an identity LM head so outputs stay hidden states."""
             return torch.nn.Identity()
 
         def resolve_logits_processor(self, config):
+            """Return the pass-through logits processor for replay checks."""
             return _PassThroughLogits()
 
     return _ReplayCausalLM(PretrainedConfig(), Mapping(rank=0, world_size=1)), inner
