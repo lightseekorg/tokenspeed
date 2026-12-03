@@ -2576,7 +2576,7 @@ def test_prologue_kernels_constrain_only_traits_the_entries_state(monkeypatch):
     ids=["interleaved-mrope", "non-power-of-two-mrope", "gptj-fp8-query", "no-rope"],
 )
 def test_fp4_gqa_prologue_matches_composite(
-    inline_scales, tokens, dim, rope_dim, style, mrope, dtype, query_dtype
+    inline_scales, tokens, dim, rope_dim, style, mrope, dtype, query_dtype, monkeypatch
 ):
     hq, hkv = 4, 2
     q_with_gate = qkv(tokens, hq * 2, hkv, dim, seed=41, dtype=dtype)
@@ -2601,7 +2601,7 @@ def test_fp4_gqa_prologue_matches_composite(
     # Separate V scales interleave groups of four slots.
     cache_rows = max(16, ((tokens + 3) // 4) * 4)
 
-    def run(solution):
+    def run(solution, q_input=q, k_input=k, norm_input=norm, rotary_input=rotary):
         # The allocator can leave padding between token rows, including for
         # FlatKV heads whose packed byte width is not a multiple of 16.
         width = dim // 2 + (dim // 16 if inline_scales else 0)
@@ -2618,11 +2618,11 @@ def test_fp4_gqa_prologue_matches_composite(
             )
             scales = FP4BlockScales(k=scale_pages[0], v=scale_pages[1])
         out = gqa_prologue(
-            q,
-            k,
+            q_input,
+            k_input,
             v,
-            norm=norm,
-            rotary=rotary,
+            norm=norm_input,
+            rotary=rotary_input,
             cache=HeadKVCache(keys, values, scales, loc),
             query_dtype=query_dtype,
             return_kv=True,
@@ -2637,14 +2637,53 @@ def test_fp4_gqa_prologue_matches_composite(
     fields = ("Q", "K", "V", "K payload", "V payload")
     if not inline_scales:
         fields += ("K scales", "V scales")
+    fused, reference = run("triton"), run("composite")
     mismatches = [
         field
-        for field, fused, reference in zip(
-            fields, run("triton"), run("composite"), strict=True
-        )
-        if not bytes_equal(fused, reference)
+        for field, actual, expected in zip(fields, fused, reference, strict=True)
+        if not bytes_equal(actual, expected)
     ]
-    assert not mismatches, f"Triton and composite differ in: {', '.join(mismatches)}"
+    details = ""
+    if "K" in mismatches and current_platform().is_cdna4 and dtype == torch.float16:
+        from tokenspeed_kernel.ops.attention.prologue import triton as gqa_triton
+
+        def k_diff(actual, expected):
+            actual_bits = actual.contiguous().view(torch.int16)
+            expected_bits = expected.contiguous().view(torch.int16)
+            bad = (actual_bits != expected_bits).nonzero()
+            first = bad[:8]
+            indices = tuple(first.T)
+            return (
+                len(bad),
+                first.tolist(),
+                actual_bits[indices].tolist(),
+                expected_bits[indices].tolist(),
+            )
+
+        fused_norm = run("triton", rotary_input=None)[1]
+        standalone_norm = run("composite", rotary_input=None)[1]
+        q_norm, k_norm = qk_rmsnorm(
+            q.flatten(1),
+            k,
+            norm.q_weight,
+            norm.k_weight,
+            norm.eps,
+            weight_offset=norm.weight_offset,
+        )
+        rope_only = run("triton", q_norm, k_norm, norm_input=None)[1]
+        with monkeypatch.context() as patch:
+            patch.setattr(gqa_triton, "_block_tokens", lambda *_: 4)
+            rows_four = run("triton")[1]
+        details = (
+            f"\nK differences (count, coordinates, actual bits, expected bits): "
+            f"full={k_diff(fused[1], reference[1])}; "
+            f"norm only={k_diff(fused_norm, standalone_norm)}; "
+            f"RoPE only on reference norm={k_diff(rope_only, reference[1])}; "
+            f"four-row fused tile={k_diff(rows_four, reference[1])}"
+        )
+    assert (
+        not mismatches
+    ), f"Triton and composite differ in: {', '.join(mismatches)}{details}"
 
 
 @pytest.mark.parametrize("tokens", [2, 257], ids=["small", "prefill"])
