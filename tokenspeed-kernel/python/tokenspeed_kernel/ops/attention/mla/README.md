@@ -61,7 +61,18 @@ all-to-all and `combine_dcp_attention_partials`: the runtime's head-sharded
 `combine_attention_partials` takes it for BF16 partials without a sink where
 the group prepared a tail, so a decode whose model projects after the merge
 still exchanges and merges in one launch. Merges and projecting calls share
-the mailbox and its call count.
+the mailbox and its call count. A merge of more rows than the mailbox holds,
+such as a prefill's, streams through it in launches of its capacity, so a
+prefill takes the same path without a larger mailbox.
+
+Eight ranks over two nodes of compute capability 10.7, 12 heads per rank, the
+decode-sized 512-row mailbox, microseconds per call:
+
+| rows | merge, streamed | dispatch, all-to-all, combine |
+|-----:|-----:|-----:|
+| 2048 | 250 | 406 |
+| 4096 | 504 | 775 |
+| 8192 | 1017 | 1462 |
 
 On GB300, eight ranks over two nodes, 12 heads per rank, CUDA graphs of
 back-to-back calls, microseconds per call:
