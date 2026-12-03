@@ -43,6 +43,7 @@ from collections.abc import Sequence
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.gemm import mv_fp8_weight
+from tokenspeed_kernel.ops.sampling.triton import domino_merge_pool, domino_shard_pool
 from typing_extensions import override
 
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -324,30 +325,25 @@ class DFlash2Domino(DFlash):
         bs, num_slots, _ = hidden.shape
         pool = self.pool_size
         logits = self._head_logits(hidden.reshape(bs * num_slots, -1))
-        logits = logits[:, : self._head_columns].unflatten(0, (bs, num_slots))
-        best = torch.topk(logits.amax(dim=1), pool, dim=-1, sorted=False).indices
-        scores = logits.gather(2, best[:, None, :].expand(-1, num_slots, -1))
         if self._pool_buffers is None:
+            logits = logits[:, : self._head_columns].unflatten(0, (bs, num_slots))
+            best = torch.topk(logits.amax(dim=1), pool, dim=-1, sorted=False).indices
+            scores = logits.gather(2, best[:, None, :].expand(-1, num_slots, -1))
             return best, scores.float()
         staged, landing = self._pool_buffers
         processor = self.logits_processor
         tp_size = int(processor.tp_size)
-        rows = staged[:bs].view(bs, num_slots + 1, pool)
-        rows[:, :num_slots].copy_(scores)
-        rows[:, num_slots].copy_(best + self._head_start)
+        domino_shard_pool(
+            logits, num_slots, self._head_columns, self._head_start, staged[:bs]
+        )
         gathered = gather_topk_pairs(
             staged[:bs], landing[: tp_size * bs], tp_size, processor.tp_group
         )
-        gathered = (
-            gathered.unflatten(-1, (num_slots + 1, pool))
-            .permute(1, 2, 0, 3)
-            .reshape(bs, num_slots + 1, tp_size * pool)
-        )
-        scores, ids = gathered[:, :num_slots], gathered[:, num_slots]
-        best = torch.topk(scores.amax(dim=1), pool, dim=-1, sorted=False).indices
-        return (
-            ids.gather(1, best).to(torch.int64),
-            scores.gather(2, best[:, None, :].expand(-1, num_slots, -1)),
+        return domino_merge_pool(
+            gathered,
+            logits.dtype,
+            logits.new_empty((bs, pool), dtype=torch.int64),
+            logits.new_empty((bs, num_slots, pool), dtype=torch.float32),
         )
 
     @override

@@ -35,6 +35,8 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
+from tokenspeed_kernel.ops.sampling.triton import domino_merge_pool, domino_shard_pool
+
 from tokenspeed.runtime.configs.model_config import _is_dflash2_mla
 from tokenspeed.runtime.execution.drafter import dflash2_domino as domino_drafter
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
@@ -581,7 +583,10 @@ def _pool_drafter(
     bs = logits.shape[0] // num_slots
     width = (num_slots + 1) * pool
     drafter._head_columns, drafter._head_start = columns, rank * columns
-    drafter._pool_buffers = (torch.empty(bs, width), torch.empty(tp_size * bs, width))
+    drafter._pool_buffers = (
+        logits.new_empty(bs, width, dtype=torch.float32),
+        logits.new_empty(tp_size * bs, width, dtype=torch.float32),
+    )
     drafter._head_logits = lambda rows: padded
     drafter.logits_processor = SimpleNamespace(
         tp_size=tp_size, tp_group=tuple(range(tp_size))
@@ -594,10 +599,13 @@ def _by_token(ids: torch.Tensor, scores: torch.Tensor):
     return ids.gather(1, order), scores.gather(2, order[:, None, :].expand_as(scores))
 
 
+@_CUDA_ONLY
 def test_sharded_heads_exchange_the_whole_vocabularys_pool() -> None:
     bs, num_slots, pool, vocab, tp_size = 3, 4, 6, 32, 4
     torch.manual_seed(2)
-    logits = torch.randn(bs * num_slots, vocab).to(torch.bfloat16)
+    # Distinct integers, exact in BF16, so the whole head's pool is unique.
+    logits = torch.randperm(bs * num_slots * vocab) - bs * num_slots * vocab // 2
+    logits = logits.view(bs * num_slots, vocab).to("cuda", torch.bfloat16)
     hidden = torch.empty(bs, num_slots, 1)
     whole = _by_token(
         *_pool_drafter(logits, pool, num_slots, 1, None)._candidate_pool(hidden)
@@ -611,7 +619,7 @@ def test_sharded_heads_exchange_the_whole_vocabularys_pool() -> None:
     def record(rank):
         def gather(rows, landing, tp, group):
             staged[rank] = rows.clone()
-            return torch.zeros(tp, *rows.shape)
+            return rows.new_zeros(tp, *rows.shape)
 
         return gather
 
@@ -627,6 +635,38 @@ def test_sharded_heads_exchange_the_whole_vocabularys_pool() -> None:
             ids, scores = _by_token(*drafter._candidate_pool(hidden))
             assert torch.equal(ids, whole[0])
             assert torch.equal(scores, whole[1])
+
+
+@_CUDA_ONLY
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_the_pool_kernels_keep_the_lowest_ids_among_equal_logits(dtype) -> None:
+    bs, num_slots, pool, columns, tp_size = 3, 7, 300, 1500, 4
+    torch.manual_seed(13)
+    # 80 distinct values, so many logits tie at the edge of every pool.
+    shape = (tp_size, bs * num_slots, columns + 5)
+    logits = (torch.randint(-40, 40, shape, device="cuda") / 4).to(dtype)
+    width = (num_slots + 1) * pool
+    staged = torch.empty(tp_size, bs, width, device="cuda")
+    for rank in range(tp_size):
+        domino_shard_pool(
+            logits[rank], num_slots, columns, rank * columns, staged[rank]
+        )
+    whole = logits[..., :columns].float().view(tp_size, bs, num_slots, columns)
+    whole = whole.permute(1, 2, 0, 3).reshape(bs, num_slots, tp_size * columns)
+    ranked = torch.sort(-whole.amax(1), dim=-1, stable=True).indices[:, :pool]
+    expected = ranked.sort(dim=-1).values
+    # Rank-major rows, and the prepared gather's interleaved ones.
+    for gathered in (staged, staged.transpose(0, 1).contiguous().transpose(0, 1)):
+        ids, scores = domino_merge_pool(
+            gathered,
+            dtype,
+            torch.empty(bs, pool, dtype=torch.int64, device="cuda"),
+            torch.empty(bs, num_slots, pool, device="cuda"),
+        )
+        assert torch.equal(ids, expected)
+        assert torch.equal(
+            scores, whole.gather(2, expected[:, None, :].expand(-1, num_slots, -1))
+        )
 
 
 def test_the_token_table_projects_every_embedding_row(monkeypatch) -> None:

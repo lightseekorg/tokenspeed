@@ -20,6 +20,10 @@
 
 """Triton sampling kernel entry points."""
 
+from tokenspeed_kernel.ops.sampling.triton.domino_pool import (
+    domino_merge_pool,
+    domino_shard_pool,
+)
 from tokenspeed_kernel.ops.sampling.triton.domino_rollout import (
     domino_context_attention,
     domino_correction,
@@ -97,8 +101,10 @@ __all__ = [
     "dflash2_sample_path",
     "domino_context_attention",
     "domino_correction",
+    "domino_merge_pool",
     "domino_project",
     "domino_score",
+    "domino_shard_pool",
     "domino_slot_attention",
     "domino_start_streams",
     "domino_take_best",
