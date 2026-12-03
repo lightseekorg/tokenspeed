@@ -723,6 +723,36 @@ nvidia--Kimi-K3-NVFP4/f8c5234a0a880bcc6cbf779a315e7ee2f405b812
 Inferact--Kimi-K3-DSpark/cf6b8244620e7ea4b0651d214f28e89eac75bed6
 ```
 
+### Packed UT overflow to GB300
+
+The NVIDIA B200 workflow prefers GB200 for its configured 1-GPU and 2-GPU
+packs. Before dispatch, it checks idle dispatcher counts using the repository's
+`TOKENSPEED_CI_RUNNER_READ_TOKEN` secret (organization **Self-hosted runners:
+read** permission). At most two candidate packs per
+workflow try the spare route; all others keep the normal GB200 queue.
+Candidates with a free GB200 dispatcher first check Slurm idle capacity there
+before submitting. If either layer is full, the pack may borrow an idle GB300
+node. If neither cluster can admit it immediately, it
+returns to the normal GB200 queue. Set the repository variable
+`TOKENSPEED_CI_UT_PACK_GB300_FALLBACK=false` to keep all packs on GB200. Missing
+runner-list permission also retains that route.
+
+Both pack sizes share a **two-node GB300 limit across workflow runs**. Every
+GB300 dispatcher must use the same `TS_CI_ARTIFACT_ROOT` on a filesystem that
+supports shared `flock` locks. Admission holds that lock while checking and
+submitting; all nonterminal jobs marked `tokenspeed-ut-pack-gb300` count,
+including pending/completing jobs and jobs whose dispatcher exited. Other GB300
+workloads keep their existing scheduling. Each pack still uses one exclusive
+four-GPU node, with four 1-GPU slots or two 2-GPU slots.
+
+Capacity snapshots cannot reserve a GitHub runner or a Slurm node. Admission
+checks Slurm again on the selected dispatcher. GB300 admission uses idle nodes
+and actual scheduling: Slurm's test-only start estimate can miss backfill
+opportunities. If a borrowed job still cannot start after 60 seconds, it is
+withdrawn only while pending and only a confirmed
+never-started job returns to GB200. A started or failed test is never rerun on
+another cluster. Reports retain the exact source SHA and effective GPU runner.
+
 ### B300 DeepSWE
 
 `B300 DeepSWE` is a manual, single-node 8-GPU workflow for Kimi K3. It starts
