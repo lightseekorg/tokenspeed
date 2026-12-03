@@ -28,6 +28,8 @@ against these structs by its conformance fixtures.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import msgspec
 import pytest
 
@@ -222,6 +224,45 @@ def test_ready_response_is_map_encoded():
     raw_engine_ready = msgspec.msgpack.decode(zmq_wire.encode(engine_ready))
     assert raw_engine_ready["dtype"] == "float16"
     assert raw_engine_ready["multimodal_encoder_dtype"] == "bfloat16"
+
+
+@pytest.mark.parametrize(
+    "mode, dp_size, window",
+    [("null", 1, 2), ("prefill", 1, 2), ("decode", 1, 8), ("decode", 2, 14)],
+)
+def test_a_decode_engines_window_counts_its_extra_slots(mode, dp_size, window):
+    """A frontend keeps at most max_num_seqs requests on an engine, and a
+    decode engine's extra resident slots per attention-DP rank take requests
+    whose KV is still landing."""
+    from transformers import PretrainedConfig
+
+    server_args = SimpleNamespace(
+        model="m",
+        served_model_name=None,
+        kv_parallel_size=1,
+        max_num_seqs=2,
+        chunked_prefill_size=8192,
+        disaggregation_mode=mode,
+        disaggregation_decode_extra_slots=6,
+    )
+    ready = zmq_wire.engine_ready_response(
+        server_args=server_args,
+        model_config=SimpleNamespace(
+            context_len=256,
+            vocab_size=128,
+            dtype="bfloat16",
+            hf_config=PretrainedConfig(),
+        ),
+        geometry=SimpleNamespace(num_device_pages=16, prefix_granularity=64),
+        multimodal_encoder_dtype=None,
+        world_size=dp_size,
+        dp_size=dp_size,
+        attn_tp_size=1,
+        dp_rank=0,
+        kv_cache_size_tokens=1024,
+        bootstrap=None,
+    )
+    assert msgspec.msgpack.decode(zmq_wire.encode(ready))["max_num_seqs"] == window
 
 
 def test_an_encode_server_registers_its_role_bootstrap_and_model_facts():
