@@ -110,7 +110,6 @@ class _PrimTSQSARunner:
         self._device = device
         self._sm_count = torch.cuda.get_device_properties(device).multi_processor_count
         self._workspace: torch.Tensor | None = None
-        self._plan_sm_scale: torch.Tensor | None = None
         self._plans: dict[tuple[int, int], OrderedDict[tuple, _PrimTSQSAPlan]] = {}
         self._captured_plans: WeakValueDictionary[tuple, _PrimTSQSAPlan] = (
             WeakValueDictionary()
@@ -125,7 +124,6 @@ class _PrimTSQSARunner:
         metadata: QSASparseMetadata,
         *,
         max_rows: int,
-        device_scale: bool,
     ) -> None:
         """Prepare native group and scheduler variants without binding model KV."""
         q_heads, head_dim = q.shape[1:]
@@ -144,7 +142,6 @@ class _PrimTSQSARunner:
             metadata.block_table.shape[1],
             metadata.query_positions.dtype,
             max_rows,
-            device_scale,
         )
         if key in self._warmed:
             return
@@ -177,11 +174,6 @@ class _PrimTSQSARunner:
         # Keep scratch plans and their workspace out of serving/graph state.
         scratch_workspace = QSAWorkspace()
         scratch_runner = _get_runner(scratch_workspace, self._device)
-        scratch_scale = (
-            torch.ones((1,), dtype=torch.float32, device=self._device)
-            if device_scale
-            else 1.0
-        )
         for group_size in _warmup_group_sizes(q_heads, kv_heads, max_rows):
             for routes in route_counts:
                 scratch_metadata = QSASparseMetadata(
@@ -201,7 +193,7 @@ class _PrimTSQSARunner:
                     scratch_v,
                     scratch_metadata,
                     group_size=group_size,
-                    scale=scratch_scale,
+                    scale=1.0,
                     v_scale=1.0,
                 )
         self._warmed.add(key)
@@ -213,7 +205,7 @@ class _PrimTSQSARunner:
         v_cache: torch.Tensor,
         metadata: QSASparseMetadata,
         *,
-        scale: float | torch.Tensor,
+        scale: float,
         v_scale: float,
     ) -> torch.Tensor:
         lengths = tuple(
@@ -253,12 +245,11 @@ class _PrimTSQSARunner:
         metadata: QSASparseMetadata,
         *,
         group_size: int,
-        scale: float | torch.Tensor,
+        scale: float,
         v_scale: float,
     ) -> torch.Tensor:
         q = q.contiguous()
         out_dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
-        device_scale = isinstance(scale, torch.Tensor)
         page_size = metadata.page_size
         # HND is the logical ABI; PrimTS accepts the underlying NHD strides.
         cache_shape = (-1, page_size, k_cache.shape[1], k_cache.shape[2])
@@ -280,7 +271,6 @@ class _PrimTSQSARunner:
             metadata.query_start_loc,
             metadata.block_size,
             group_size,
-            device_scale,
         )
         binding = (k.data_ptr(), v.data_ptr())
         plans = self._plans.setdefault(binding, OrderedDict())
@@ -331,12 +321,6 @@ class _PrimTSQSARunner:
                 # inference tensor outside its original inference-mode scope.
                 with torch.inference_mode():
                     self._workspace.zero_()
-            # Plan for the scale type while run() supplies each forward's value.
-            if device_scale and self._plan_sm_scale is None:
-                with metadata.workspace.allocation_region():
-                    self._plan_sm_scale = torch.ones(
-                        (1,), dtype=torch.float32, device=self._device
-                    )
             wrapper = QTokenKvBlockSparsePagedTSWrapper()
             wrapper.plan(
                 len(offsets) - 1,
@@ -355,7 +339,6 @@ class _PrimTSQSARunner:
                 share_pattern_across_kv_heads=True,
                 count_current_block_in_topk=True,
                 mask_type="causal",
-                sm_scale=self._plan_sm_scale if device_scale else None,
                 q_dtype=q.dtype,
                 kv_dtype=k.dtype,
                 out_dtype=out_dtype,
@@ -415,7 +398,7 @@ def qsa_attention(
     v_cache: torch.Tensor,
     metadata: QSASparseMetadata,
     *,
-    scale: float | torch.Tensor,
+    scale: float,
     v_scale: float,
 ) -> torch.Tensor:
     """Run grouped causal QSA attention with paged K/V and logical IDs.
@@ -434,11 +417,6 @@ def qsa_attention(
     runner = _get_runner(metadata.workspace, q.device)
     if is_autotuning() or (q.dtype == torch.float8_e4m3fn and is_warming_up()):
         runner.warmup(
-            q,
-            k_cache,
-            v_cache,
-            metadata,
-            max_rows=get_autotune_max_num_tokens(),
-            device_scale=isinstance(scale, torch.Tensor),
+            q, k_cache, v_cache, metadata, max_rows=get_autotune_max_num_tokens()
         )
     return runner.run(q, k_cache, v_cache, metadata, scale=scale, v_scale=v_scale)

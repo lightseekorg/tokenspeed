@@ -177,18 +177,16 @@ def test_prims_qsa_fp8_queries_match_reference_and_replay(device):
 
     k_ref, v_ref = k.bfloat16(), v.bfloat16()
 
-    def expected(q_scale):
-        return torch_qsa_fp8_single_tile(q, k_ref, v_ref, slots, q_scale / 32, 0.75)
-
-    q_scale = torch.tensor(0.25, dtype=torch.float32, device=device)
-    torch.testing.assert_close(run(0.25), expected(0.25), atol=5e-3, rtol=1e-2)
-    torch.testing.assert_close(run(q_scale), expected(0.25), atol=5e-3, rtol=1e-2)
+    expected = torch_qsa_fp8_single_tile(q, k_ref, v_ref, slots, 0.25 / 32, 0.75)
+    torch.testing.assert_close(run(0.25), expected, atol=5e-3, rtol=1e-2)
+    with pytest.raises(TypeError, match="Python scalar"):
+        run(torch.tensor(0.25, dtype=torch.float32, device=device))
     graph = torch.cuda.CUDAGraph()
     with capture_session(graph), torch.cuda.graph(graph):
-        output = run(q_scale)
-    q_scale.fill_(0.5)
+        output = run(0.25)
+    output.zero_()
     graph.replay()
-    torch.testing.assert_close(output, expected(0.5), atol=5e-3, rtol=1e-2)
+    torch.testing.assert_close(output, expected, atol=5e-3, rtol=1e-2)
 
 
 @pytest.mark.parametrize("shared_candidates", [False, True])

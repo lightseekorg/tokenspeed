@@ -43,7 +43,7 @@ def flashinfer_prims_qsa_sparse_attention(
     k_scale: float | torch.Tensor | None,
     v_scale: float | torch.Tensor | None,
     sparse_metadata: QSASparseMetadata,
-    q_scale: float | torch.Tensor | None = None,
+    q_scale: float | None = None,
 ) -> torch.Tensor:
     """Use logical candidates to reuse KV within request-local query groups.
 
@@ -69,8 +69,12 @@ def flashinfer_prims_qsa_sparse_attention(
 
     if sparse_metadata is None:
         raise ValueError("PrimTS QSA requires logical selection metadata")
-    if isinstance(k_scale, torch.Tensor) or isinstance(v_scale, torch.Tensor):
-        raise TypeError("PrimTS QSA requires Python scalar K/V scales")
+    if (
+        isinstance(q_scale, torch.Tensor)
+        or isinstance(k_scale, torch.Tensor)
+        or isinstance(v_scale, torch.Tensor)
+    ):
+        raise TypeError("PrimTS QSA requires Python scalar Q/K/V scales")
     softmax_scale = scale * (1.0 if k_scale is None else k_scale)
     if q_scale is not None:
         softmax_scale *= q_scale

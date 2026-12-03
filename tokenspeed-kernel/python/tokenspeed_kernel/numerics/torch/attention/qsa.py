@@ -168,7 +168,7 @@ def torch_qsa_fp8_single_tile(
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
     selected_slots: torch.Tensor,
-    scale: float | torch.Tensor,
+    scale: float,
     v_scale: float,
 ) -> torch.Tensor:
     """Reference for PrimTS E4M3 probabilities with one softmax tile per row.

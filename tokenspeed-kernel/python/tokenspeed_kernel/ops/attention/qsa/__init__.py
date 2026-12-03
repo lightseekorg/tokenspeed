@@ -200,7 +200,7 @@ def qsa_sparse_attention(
     override: str | None,
     solution: str | None,
     sparse_metadata: QSASparseMetadata | None,
-    q_scale: float | torch.Tensor | None = None,
+    q_scale: float | None = None,
 ) -> torch.Tensor:
     """Attend to a per-query list of physical QSA KV-cache slots.
 
@@ -230,8 +230,7 @@ def qsa_sparse_attention(
         sparse_metadata: Logical representation of the same slots, enabling
             grouped attention kernels. Pass ``None`` explicitly for direct-slot
             kernels. FP8 queries require logical metadata for PrimTS.
-        q_scale: Positive query descale required for E4M3 FP8 Q. Pass a Python
-            scalar or a contiguous FP32 scalar tensor on the query device.
+        q_scale: Positive Python scalar query descale required for E4M3 FP8 Q.
 
     Returns:
         Attention output shaped
@@ -256,14 +255,13 @@ def qsa_sparse_attention(
     if fp8_q != (q_scale is not None):
         raise ValueError("QSA q_scale is required for FP8 queries only")
     if isinstance(q_scale, torch.Tensor):
-        if (
-            q_scale.device != q.device
-            or q_scale.dtype != torch.float32
-            or q_scale.shape not in ((), (1,))
-            or not q_scale.is_contiguous()
-        ):
-            raise ValueError("QSA q_scale must be an FP32 scalar on the query device")
-    elif q_scale is not None and (not math.isfinite(q_scale) or q_scale <= 0):
+        raise TypeError("QSA q_scale must be a Python scalar")
+    if q_scale is not None and (
+        isinstance(q_scale, bool)
+        or not isinstance(q_scale, (int, float))
+        or not math.isfinite(q_scale)
+        or q_scale <= 0
+    ):
         raise ValueError("QSA q_scale must be finite and positive")
     if selected_slots.ndim != 2 or selected_slots.shape[0] != q.shape[0]:
         raise ValueError("QSA selected slots must have one row per query token")
