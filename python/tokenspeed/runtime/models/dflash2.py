@@ -509,7 +509,19 @@ class DFlash2DraftModel(DFlashDraftModel):
         self.final_logit_softcapping = float(
             nested.get("final_logit_softcapping") or 0.0
         )
-        self.candidate_selector = CandidateSelector(
+        self.candidate_selector = self._build_candidate_selector(dtype, prefix)
+        # The state that the monokernel layers share (--decode-monokernel),
+        # set when enable_draft_monokernels packs them after loading. None
+        # runs every forward on the regular code.
+        self.monokernel_state: DFlash2MonokernelState | None = None
+
+    def _build_candidate_selector(
+        self, dtype: torch.dtype, prefix: str
+    ) -> CandidateSelector | None:
+        """The head that scores each step's candidates; None for a draft
+        whose drafter proposes its block another way."""
+        config = self.config
+        return CandidateSelector(
             hidden_size=int(config.hidden_size),
             vocab_size=int(config.vocab_size),
             rank=int(_dflash2_config_value(config, "selector_rank")),
@@ -517,10 +529,6 @@ class DFlash2DraftModel(DFlashDraftModel):
             params_dtype=dtype,
             prefix=add_prefix("candidate_selector", prefix),
         )
-        # The state that the monokernel layers share (--decode-monokernel),
-        # set when enable_draft_monokernels packs them after loading. None
-        # runs every forward on the regular code.
-        self.monokernel_state: DFlash2MonokernelState | None = None
 
     def set_block_size(self, block_size: int) -> None:
         """Lay the convolutions out for the launch's verify width.

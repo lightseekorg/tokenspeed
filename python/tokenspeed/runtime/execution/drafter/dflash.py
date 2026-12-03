@@ -1054,19 +1054,31 @@ class DFlash(BaseDrafter):
             )
         with torch.inference_mode():
             ctx_hidden = model.project_target_hidden(target_hidden)
-            if decode_only and self._fused_kv_enabled:
-                self._write_native_cache_fused(
-                    ctx_hidden, target_positions, target_cache_locs
-                )
-                return
-            # The draft model owns its KV layout (GQA k/v vs MLA latent).
-            model.write_context_kv(
-                ctx_hidden,
-                target_positions,
-                target_cache_locs,
-                self.token_to_kv_pool,
-                attn_backend=self.attn_backend,
+            self._write_context(
+                ctx_hidden, target_positions, target_cache_locs, decode_only
             )
+
+    def _write_context(
+        self,
+        ctx_hidden: torch.Tensor,
+        target_positions: torch.Tensor,
+        target_cache_locs: torch.Tensor,
+        decode_only: bool,
+    ) -> None:
+        """Write projected context rows to the draft's KV cache."""
+        if decode_only and self._fused_kv_enabled:
+            self._write_native_cache_fused(
+                ctx_hidden, target_positions, target_cache_locs
+            )
+            return
+        # The draft model owns its KV layout (GQA k/v vs MLA latent).
+        self.draft_model_runner.model.write_context_kv(
+            ctx_hidden,
+            target_positions,
+            target_cache_locs,
+            self.token_to_kv_pool,
+            attn_backend=self.attn_backend,
+        )
 
     def warmup_extend(self, num_tokens: int) -> None:
         """Write the context of ``num_tokens`` rows of zero taps, as an extend
