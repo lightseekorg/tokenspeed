@@ -197,6 +197,23 @@ through SM107: on SM107 FlashInfer builds `fused_moe_trtllm_sm107`, whose
 MXFP8 x MXFP4 SiTU cubins cover the same tile configurations as SM100's. The
 SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply`) stay on SM100 and SM103.
 
+With precomputed routes, the SiTU kernel plans the routes in the launch that
+quantizes its input to MXFP8 (`triton_mxfp8_quantize_routing`), and FlashInfer
+runs only the expert GEMMs from that routing slot
+(`trtllm_fp4_block_scale_routed_moe(routing_metadata=...)`). The slot holds
+what FlashInfer's routing kernel would write, with each expert's routes in
+token order; the expert outputs and their combination do not depend on that
+order. Up to 8,192 routes (512 rows at top-16) are planned this way, while
+autotuning, larger batches, and calls FlashInfer serves with no routing tile
+keep FlashInfer's routing. FlashInfer's own slot allocator stops at top-8 and
+512 experts, so the adapter sizes the slot itself. Under PDL the launch waits
+for its predecessor first and releases the expert GEMMs only once every
+program's stores are visible, since they read the tile metadata before their
+own wait. On SM107, a Kimi K3 TP8
+expert call (896 experts, top-16, 3,584-wide latent) takes 4.2 us less at
+128 rows and 5.3 us less at 512 rows under graph replay: one 3.0 or 4.9 us
+launch replaces 8.0 or 9.6 us of quantize and routing kernels.
+
 ### Opt-in SM90 block-FP8 grouped MoE
 
 `prepare_sm90_fp8_moe(mode=...)` prepares a callable before warmup and graph
@@ -440,6 +457,23 @@ on a single expert, and tile 32 takes 157.4 us at 256 rows (tile 16: 164.7 us, t
 8: 205.0 us) and 209.0 us at 512 rows (tile 16: 235.9 us). The 128-token bucket
 measured no faster with tile 32 in serving, and tile 64 leads from 768 rows, so
 other buckets keep the full tuner.
+
+On SM107 the 128- and 256-token buckets (65-256 decode rows) keep tile 16
+instead; the 512-token bucket keeps tile 32. The following table compares
+decode-step latency for Kimi-K3.1 Pro at TP8 on two nodes of four SM107 GPUs.
+The runs used DSpark with an 8-token verify window, synthetic acceptance 2.32,
+greedy sampling, and a 6k-token context. The baseline is tile 8 at 128 tokens
+(the tuner's pick) and tile 32 at 256 tokens. Each policy ran two server
+sessions that share every other tuned tactic:
+
+| Requests | Decode rows | Baseline (milliseconds per step) | Tile 16 (milliseconds per step) | Change |
+|---|---|---|---|---|
+| 16 | 128 | 25.15 | 24.78 | &minus;1.45% |
+| 24 | 192 | 29.81 | 29.59 | &minus;0.75% |
+| 32 | 256 | 35.95 | 35.63 | &minus;0.89% |
+
+Other architectures keep the preceding policy, since the GB300 routings favored
+tile 32 at 256 rows.
 
 ### NVFP4 squared ReLU
 
