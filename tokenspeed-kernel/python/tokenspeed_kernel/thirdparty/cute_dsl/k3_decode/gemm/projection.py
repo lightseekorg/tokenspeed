@@ -17,6 +17,7 @@ from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import (
     _SMEM_CAPACITY_BYTES,
     _max_ab_stages_for,
 )
+from tokenspeed_kernel.platform import pdl_enabled
 
 from ..common.host import architecture
 from ..common.host import stream as current_stream
@@ -34,7 +35,7 @@ def matrix_view(tensor, *, output=False):
 
 
 @cache
-def compile_projection(tactic, output_dtype, arch, *, device_weight_map):
+def compile_projection(tactic, output_dtype, arch, *, device_weight_map, enable_pdl):
     """Code-only cache; weights, descriptors and activation pointers stay private."""
 
     def fake(leading, dtype=cutlass.BFloat16):
@@ -44,7 +45,9 @@ def compile_projection(tactic, output_dtype, arch, *, device_weight_map):
 
     y = fake(0, cutlass.Float32 if output_dtype == torch.float32 else cutlass.BFloat16)
     split = SplitKTactic(*tactic)
-    kernel = SplitKGemm(tactic=split, device_weight_map=device_weight_map)
+    kernel = SplitKGemm(
+        tactic=split, device_weight_map=device_weight_map, enable_pdl=enable_pdl
+    )
     args = (fake(1), fake(1), y, y, cutlass.Int64(0), make_fake_stream())
     return cute.experimental.compile(kernel, *args, options=f"--gpu-arch={arch}")
 
@@ -68,7 +71,9 @@ def project(x, weight, out, tactic):
         ``out``.
     """
     arch = architecture(x.device)
-    code = compile_projection(tactic, out.dtype, arch, device_weight_map=False)
+    code = compile_projection(
+        tactic, out.dtype, arch, device_weight_map=False, enable_pdl=pdl_enabled()
+    )
     y = matrix_view(out, output=True)
     weight_view, stream = matrix_view(weight), current_stream(x.device)
     code(weight_view, matrix_view(x), y, y, cutlass.Int64(0), stream)
@@ -108,6 +113,7 @@ class PreparedProjection:
             raise ValueError(f"unsupported projection output dtype {output_dtype}")
         self.weight, self.device = weight, weight.device
         self.output_dtype, self.policies = output_dtype, dict(policies)
+        self.enable_pdl = pdl_enabled()
         self.weight_view = matrix_view(weight)
         self.kernels, self.extra, self.maps = {}, {}, {}
 
@@ -115,7 +121,13 @@ class PreparedProjection:
         arch, dtype = architecture(self.device), self.output_dtype
         with torch.accelerator.device_index(self.device.index):
             for batch, tactic in self.policies.items():
-                code = compile_projection(tactic, dtype, arch, device_weight_map=True)
+                code = compile_projection(
+                    tactic,
+                    dtype,
+                    arch,
+                    device_weight_map=True,
+                    enable_pdl=self.enable_pdl,
+                )
                 self.kernels[batch] = code
                 self.extra[batch] = self.weight_map(tactic[0])
         return self

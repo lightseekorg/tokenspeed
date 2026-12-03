@@ -44,6 +44,7 @@ from tokenspeed_kernel.ops.communication._cute_dsl.bf16_tp_projection_kernel imp
 from tokenspeed_kernel.ops.communication._cute_dsl.tp_projection_communication import (
     _row_bucket,
 )
+from tokenspeed_kernel.platform import pdl_enabled
 
 
 def _aligned_rows(rows: int) -> int:
@@ -133,6 +134,7 @@ class Bf16TPColumnProjectionState:
         self.shard_size = output_size // self.world_size
         self.capacity = capacity
         self.closed = False
+        self.enable_pdl = pdl_enabled()
         self.inputs = empty_owned_symmetric(
             (self.world_size * self.capacity, input_size),
             dtype=torch.bfloat16,
@@ -202,6 +204,7 @@ class Bf16TPColumnProjectionState:
                 world_size=self.world_size,
                 row_parallel=False,
                 use_input_multicast=True,
+                enable_pdl=self.enable_pdl,
             )
             args = self._arguments(warm_inputs, weight, warm_rows)
             self.compiled[tile_n] = cute.compile(kernel, *args, options="--opt-level=2")
@@ -345,6 +348,7 @@ class Bf16TPRowProjectionState:
         if self.world_size * self.capacity + 255 > 2**31 - 1:
             raise ValueError("BF16 TP packed rows must fit int32 TMA coordinates")
         self.closed = False
+        self.enable_pdl = pdl_enabled()
         active = torch.tensor(
             utils.HardwareInfo(device_id=device.index).get_max_active_clusters(2) * 2,
             dtype=torch.int32,
@@ -460,6 +464,7 @@ class Bf16TPRowProjectionState:
                 self.rank,
                 world_size=self.world_size,
                 use_input_multicast=bool(self.input_multicast_ptr),
+                enable_pdl=self.enable_pdl,
             )
             inputs = torch.zeros(
                 (rows, input_size), dtype=torch.bfloat16, device=device
