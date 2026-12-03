@@ -109,6 +109,7 @@ def _host_mxfp8_row_gather_kernel(
     index_stride_column,
     table_stride,
     dim: tl.constexpr,
+    block_dim: tl.constexpr,
     rows_per_program: tl.constexpr,
     is_sorted: tl.constexpr,
     canonical: tl.constexpr,
@@ -145,33 +146,41 @@ def _host_mxfp8_row_gather_kernel(
     host_rows = tl.cast(
         table_ptr + tl.where(valid, idx, 0) * table_stride, tl.pointer_type(tl.uint8)
     )
-    cols = tl.arange(0, dim)
-    groups = tl.arange(0, dim // 32)
-    codes = tl.load(host_rows[:, None] + cols[None, :], mask=valid[:, None], other=0)
+    cols = tl.arange(0, block_dim)
+    groups = tl.arange(0, block_dim // 32)
+    col_mask = cols < dim
+    group_mask = groups < (dim // 32)
+    codes = tl.load(
+        host_rows[:, None] + cols[None, :],
+        mask=valid[:, None] & col_mask[None, :],
+        other=0,
+    )
     if canonical:
         exponents = tl.load(
             host_rows[:, None] + dim + groups[None, :],
-            mask=valid[:, None],
+            mask=valid[:, None] & group_mask[None, :],
             other=floor_exponent,
         )
         tl.store(
             codes_ptr + dst[:, None] * dim + cols[None, :],
             codes,
-            mask=live[:, None],
+            mask=live[:, None] & col_mask[None, :],
         )
         tl.store(
             scales_ptr + dst[:, None] * (dim // 32) + groups[None, :],
             exponents,
-            mask=live[:, None],
+            mask=live[:, None] & group_mask[None, :],
         )
     else:
         exponents = tl.load(
-            host_rows[:, None] + dim + groups[None, :], mask=valid[:, None], other=0
+            host_rows[:, None] + dim + groups[None, :],
+            mask=valid[:, None] & group_mask[None, :],
+            other=0,
         )
         scale = (exponents.to(tl.int32) << 23).to(tl.float32, bitcast=True)
         values = tl.reshape(
             codes.to(tl.float8e4nv, bitcast=True).to(tl.float32),
-            (rows_per_program, dim // 32, 32),
+            (rows_per_program, block_dim // 32, 32),
         ) * tl.expand_dims(scale, 2)
         amax = tl.maximum(tl.max(tl.abs(values), 2), 1.0e-4)
         bits = (amax * (1.0 / 448.0)).to(tl.int32, bitcast=True)
@@ -180,13 +189,15 @@ def _host_mxfp8_row_gather_kernel(
         quantized = (values * tl.expand_dims(inverse_scale, 2)).to(tl.float8e4nv)
         tl.store(
             codes_ptr + dst[:, None] * dim + cols[None, :],
-            tl.reshape(quantized.to(tl.uint8, bitcast=True), (rows_per_program, dim)),
-            mask=live[:, None],
+            tl.reshape(
+                quantized.to(tl.uint8, bitcast=True), (rows_per_program, block_dim)
+            ),
+            mask=live[:, None] & col_mask[None, :],
         )
         tl.store(
             scales_ptr + dst[:, None] * (dim // 32) + groups[None, :],
             exponent.to(tl.uint8),
-            mask=live[:, None],
+            mask=live[:, None] & group_mask[None, :],
         )
 
 
@@ -198,6 +209,7 @@ def _canonicalize_mxfp8_table_kernel(
     end_row,
     table_stride,
     dim: tl.constexpr,
+    block_dim: tl.constexpr,
     rows_per_program: tl.constexpr,
 ):
     # Canonicalize [codes | scales] rows in place to the group-32 UE8M0
@@ -212,16 +224,24 @@ def _canonicalize_mxfp8_table_kernel(
     host_rows = tl.cast(
         table_ptr + tl.where(live, row, 0) * table_stride, tl.pointer_type(tl.uint8)
     )
-    cols = tl.arange(0, dim)
-    groups = tl.arange(0, dim // 32)
-    codes = tl.load(host_rows[:, None] + cols[None, :], mask=live[:, None], other=0)
+    cols = tl.arange(0, block_dim)
+    groups = tl.arange(0, block_dim // 32)
+    col_mask = cols < dim
+    group_mask = groups < (dim // 32)
+    codes = tl.load(
+        host_rows[:, None] + cols[None, :],
+        mask=live[:, None] & col_mask[None, :],
+        other=0,
+    )
     exponents = tl.load(
-        host_rows[:, None] + dim + groups[None, :], mask=live[:, None], other=0
+        host_rows[:, None] + dim + groups[None, :],
+        mask=live[:, None] & group_mask[None, :],
+        other=0,
     )
     scale = (exponents.to(tl.int32) << 23).to(tl.float32, bitcast=True)
     values = tl.reshape(
         codes.to(tl.float8e4nv, bitcast=True).to(tl.float32),
-        (rows_per_program, dim // 32, 32),
+        (rows_per_program, block_dim // 32, 32),
     ) * tl.expand_dims(scale, 2)
     amax = tl.maximum(tl.max(tl.abs(values), 2), 1.0e-4)
     bits = (amax * (1.0 / 448.0)).to(tl.int32, bitcast=True)
@@ -230,13 +250,13 @@ def _canonicalize_mxfp8_table_kernel(
     quantized = (values * tl.expand_dims(inverse_scale, 2)).to(tl.float8e4nv)
     tl.store(
         host_rows[:, None] + cols[None, :],
-        tl.reshape(quantized.to(tl.uint8, bitcast=True), (rows_per_program, dim)),
-        mask=live[:, None],
+        tl.reshape(quantized.to(tl.uint8, bitcast=True), (rows_per_program, block_dim)),
+        mask=live[:, None] & col_mask[None, :],
     )
     tl.store(
         host_rows[:, None] + dim + groups[None, :],
         exponent.to(tl.uint8),
-        mask=live[:, None],
+        mask=live[:, None] & group_mask[None, :],
     )
 
 
@@ -251,6 +271,7 @@ def _copy_duplicate_rows_kernel(
     scales_ptr,
     n_entries,
     dim: tl.constexpr,
+    block_dim: tl.constexpr,
     rows_per_program: tl.constexpr,
 ):
     # Copy each sorted run's output row, written by its first entry, to the
@@ -263,22 +284,27 @@ def _copy_duplicate_rows_kernel(
     duplicate = live & (head != entry)
     src = tl.load(dst_ptr + head, mask=duplicate, other=0).to(tl.int64)
     dst = tl.load(dst_ptr + entry, mask=duplicate, other=0).to(tl.int64)
-    cols = tl.arange(0, dim)
-    groups = tl.arange(0, dim // 32)
+    cols = tl.arange(0, block_dim)
+    groups = tl.arange(0, block_dim // 32)
+    col_mask = cols < dim
+    group_mask = groups < (dim // 32)
     codes = tl.load(
-        codes_ptr + src[:, None] * dim + cols[None, :], mask=duplicate[:, None]
+        codes_ptr + src[:, None] * dim + cols[None, :],
+        mask=duplicate[:, None] & col_mask[None, :],
     )
     tl.store(
-        codes_ptr + dst[:, None] * dim + cols[None, :], codes, mask=duplicate[:, None]
+        codes_ptr + dst[:, None] * dim + cols[None, :],
+        codes,
+        mask=duplicate[:, None] & col_mask[None, :],
     )
     scales = tl.load(
         scales_ptr + src[:, None] * (dim // 32) + groups[None, :],
-        mask=duplicate[:, None],
+        mask=duplicate[:, None] & group_mask[None, :],
     )
     tl.store(
         scales_ptr + dst[:, None] * (dim // 32) + groups[None, :],
         scales,
-        mask=duplicate[:, None],
+        mask=duplicate[:, None] & group_mask[None, :],
     )
 
 
@@ -297,6 +323,7 @@ def _launch_mxfp8_row_gather(
     canonical: bool,
 ) -> None:
     dim = table.shape[1] // 33 * 32
+    block_dim = _next_power_of_2(dim)
     entries = indices.shape[0] * indices.shape[1]
     if entries == 0:
         return
@@ -317,6 +344,7 @@ def _launch_mxfp8_row_gather(
             index_stride_column=indices.stride(1),
             table_stride=table.stride(0),
             dim=dim,
+            block_dim=block_dim,
             rows_per_program=1,
             is_sorted=False,
             canonical=canonical,
@@ -346,6 +374,7 @@ def _launch_mxfp8_row_gather(
                 index_stride_column=0,
                 table_stride=table.stride(0),
                 dim=dim,
+                block_dim=block_dim,
                 rows_per_program=_ROWS_PER_PROGRAM,
                 is_sorted=True,
                 canonical=canonical,
@@ -359,6 +388,7 @@ def _launch_mxfp8_row_gather(
                 scales,
                 1,
                 dim=dim,
+                block_dim=block_dim,
                 rows_per_program=_ROWS_PER_PROGRAM,
             )
         return
@@ -384,6 +414,7 @@ def _launch_mxfp8_row_gather(
         index_stride_column=0,
         table_stride=table.stride(0),
         dim=dim,
+        block_dim=block_dim,
         rows_per_program=_ROWS_PER_PROGRAM,
         is_sorted=True,
         canonical=canonical,
@@ -396,6 +427,7 @@ def _launch_mxfp8_row_gather(
         scales,
         entries,
         dim=dim,
+        block_dim=block_dim,
         rows_per_program=_ROWS_PER_PROGRAM,
     )
     if is_warming_up():
@@ -414,6 +446,7 @@ def _launch_mxfp8_row_gather(
             index_stride_column=indices.stride(1),
             table_stride=table.stride(0),
             dim=dim,
+            block_dim=block_dim,
             rows_per_program=1,
             is_sorted=False,
             canonical=canonical,
@@ -498,6 +531,7 @@ def triton_host_canonicalize_mxfp8_table(
         None. Rewrites ``table[start_row:end_row]`` in place.
     """
     dim = table.shape[1] // 33 * 32
+    block_dim = _next_power_of_2(dim)
     if start_row >= end_row:
         return
     table_ptr = current_platform().device_visible_data_ptr(table)
@@ -512,6 +546,7 @@ def triton_host_canonicalize_mxfp8_table(
                 end_row=chunk_end,
                 table_stride=table_stride,
                 dim=dim,
+                block_dim=block_dim,
                 rows_per_program=_ROWS_PER_PROGRAM,
             )
 

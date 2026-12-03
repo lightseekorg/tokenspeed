@@ -334,18 +334,19 @@ def test_cpu_canonicalize_mxfp8_table_exhaustive_matches_reference():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("dim", [96, 256])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("sorted_path", [False, True])
 def test_cuda_canonical_mxfp8_row_gather_matches_mxfp8_row_gather(
-    index_dtype, sorted_path
+    dim, index_dtype, sorted_path
 ):
     """Verify canonical and on-demand MXFP8 gathers match on CUDA.
 
-    Checks bit-for-bit parity across unsorted and sorted paths for int32 and
-    int64 indices, including out-of-range row IDs.
+    Checks bit-for-bit parity across power-of-two and non-power-of-two widths
+    (D divisible by 32), unsorted and sorted paths, and int32/int64 indices.
     """
     generator = torch.Generator().manual_seed(11 if sorted_path else 10)
-    raw = _mxfp8_table(97, 256, generator).pin_memory()
+    raw = _mxfp8_table(97, dim, generator).pin_memory()
     canonical = raw.clone().pin_memory()
     ptr = canonical.data_ptr()
     host_gather.canonicalize_mxfp8_table(canonical, device="cuda:0")
