@@ -108,6 +108,20 @@ def _prepare_mxfp8_row_gather(
     codes: torch.Tensor | None,
     scales: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate MXFP8 gather inputs and return the output tensors.
+
+    Args:
+        table: uint8 ``[rows, D + D / 32]`` packed table with unit inner
+            stride and D divisible by 32.
+        indices: CUDA int32/int64 ``[tokens, columns]`` row ids.
+        codes: Contiguous E4M3 ``[tokens, columns * D]`` output, or None to
+            allocate one on ``indices.device``.
+        scales: Contiguous uint8 ``[tokens, columns * D / 32]`` output, or
+            None to allocate one. Pass both outputs or neither.
+
+    Returns:
+        The validated or newly allocated ``(codes, scales)`` pair.
+    """
     dim = _validate_mxfp8_table(table)
     if indices.ndim != 2 or indices.dtype not in (torch.int32, torch.int64):
         raise TypeError("MXFP8 row gather takes int32/int64 [tokens, columns] ids")
