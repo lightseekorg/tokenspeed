@@ -836,6 +836,77 @@ if current_platform().is_amd:
     ):
         return _dsa_prefill_topk_standard_gfx1250_impl(*args, **kwargs)
 
+    # mxfp4 queries over packed mxfp4 pages: the grouped rows scorer's scaled
+    # WMMA, which takes 32 heads.
+    @register_kernel(
+        "attention",
+        "dsa_decode_topk",
+        name="gluon_dsa_decode_topk_mxfp4_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=MXFP4_INDEX_QUERY_FORMAT,
+                    weights=dense_tensor_format(weight_dtype),
+                )
+                for weight_dtype in (torch.bfloat16, torch.float32)
+            }
+        ),
+        priority=Priority.SPECIALIZED + 1,
+        traits={
+            "logits_dtype": frozenset({torch.float32}),
+            "q_len": frozenset(range(1, 9)),
+            "index_heads": frozenset({32}),
+            "head_dim": frozenset({128}),
+            "page_size": frozenset({64}),
+            "topk": _DSA_FULL_TOPK_WIDTHS,
+            "index_k_format": frozenset({"mxfp4"}),
+            "index_k_layout": frozenset({"packed"}),
+        },
+    )
+    def gluon_dsa_decode_topk_mxfp4_gfx1250(*args, logits_dtype: torch.dtype, **kwargs):
+        return _dsa_decode_topk_standard_gfx1250_impl(*args, **kwargs)
+
+    @register_kernel(
+        "attention",
+        "dsa_prefill_topk",
+        name="gluon_dsa_prefill_topk_mxfp4_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=MXFP4_INDEX_QUERY_FORMAT,
+                    weights=dense_tensor_format(weight_dtype),
+                )
+                for weight_dtype in (torch.bfloat16, torch.float32)
+            }
+        ),
+        priority=Priority.SPECIALIZED + 1,
+        traits={
+            "logits_dtype": frozenset({torch.float32}),
+            "index_heads": frozenset({32}),
+            "head_dim": frozenset({128}),
+            "page_size": frozenset({64}),
+            "topk": _DSA_PREFILL_TOPK_WIDTHS,
+            "index_k_format": frozenset({"mxfp4"}),
+            "index_k_layout": frozenset({"packed"}),
+        },
+    )
+    def gluon_dsa_prefill_topk_mxfp4_gfx1250(
+        *args, logits_dtype: torch.dtype, **kwargs
+    ):
+        return _dsa_prefill_topk_standard_gfx1250_impl(*args, **kwargs)
+
     @register_kernel(
         "attention",
         "dsa_decode_topk",
@@ -1271,6 +1342,12 @@ if current_platform().is_amd:
                 softmax_scale=softmax_scale,
                 query_group_size=query_group_size,
             )
+        elif index_k_format == "mxfp4":
+            raise ValueError(
+                "gfx1250 mxfp4 index candidates take 32-head queries over a "
+                "packed plane, query groups of at most 8 rows, every offset "
+                "within int32"
+            )
         else:
             scores = launch_gluon_dsa_owned_page_logits_gfx1250(
                 q.contiguous(),
@@ -1311,6 +1388,36 @@ if current_platform().is_amd:
             lengths=lengths,
             scores_out=scores_out,
         )
+
+    # mxfp4 queries over packed mxfp4 pages take the grouped rows scorer.
+    register_kernel(
+        "attention",
+        "dsa_index_candidates",
+        name="gluon_dsa_index_candidates_mxfp4_gfx1250",
+        solution="gluon",
+        features={INDEX_CANDIDATE_PAGES_FEATURE, INDEX_CANDIDATE_SCORES_OUT_FEATURE},
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            format_signature(
+                q=MXFP4_INDEX_QUERY_FORMAT,
+                weights=dense_tensor_format(dtype),
+            )
+            for dtype in (torch.bfloat16, torch.float32)
+        ),
+        traits={
+            "logits_dtype": frozenset({torch.float32}),
+            "index_heads": frozenset({32}),
+            "head_dim": frozenset({128}),
+            "page_size": frozenset({64}),
+            "index_k_format": frozenset({"mxfp4"}),
+            "index_k_layout": frozenset({"packed"}),
+        },
+        priority=Priority.SPECIALIZED,
+    )(gluon_dsa_index_candidates_gfx1250)
 
     # mxfp4 queries over mxfp4 pages take the same owned-page scorer.
     register_kernel(
