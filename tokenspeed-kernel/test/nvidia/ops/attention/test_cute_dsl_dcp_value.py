@@ -133,6 +133,8 @@ def _worker(rank, degree, port):
         gen = torch.Generator(device=device).manual_seed(77 + rank)
         w_uv = torch.randn((HEADS, VALUE, LATENT), device=device, generator=gen)
         w_uv = (w_uv / 16).to(torch.bfloat16).transpose(1, 2)
+        # SM107's tail refuses every projection and only merges.
+        projects = torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
         failures = []
         # Back-to-back calls of changing sizes alternate the parities; merges
         # and projecting calls share them.
@@ -142,13 +144,15 @@ def _worker(rank, degree, port):
             if seed % 2:
                 gate = torch.randn((batch, HEADS * VALUE), device=device, generator=gen)
                 gate = gate.to(torch.bfloat16)
-            expected = _reference(rows, lse, w_uv, gate, degree)
-            out = torch.full_like(expected, 7)
-            assert tail.serves(rows, lse, w_uv, gate, out)
-            tail(rows, lse, w_uv, gate, out)
-            torch.cuda.synchronize()
-            if not _same_bits(out, expected):
-                failures.append(("eager", batch, seed))
+            out = torch.full(
+                (batch, HEADS * VALUE), 7, dtype=torch.bfloat16, device=device
+            )
+            assert tail.serves(rows, lse, w_uv, gate, out) == projects
+            if projects:
+                tail(rows, lse, w_uv, gate, out)
+                torch.cuda.synchronize()
+                if not _same_bits(out, _reference(rows, lse, w_uv, gate, degree)):
+                    failures.append(("eager", batch, seed))
             assert tail.serves_merge(rows, lse)
             if not _same_bits(tail.merge(rows, lse), _merged(rows, lse, degree)):
                 failures.append(("merge", batch, seed))
@@ -160,7 +164,8 @@ def _worker(rank, degree, port):
                 out = torch.empty(
                     (batch, HEADS * VALUE), dtype=torch.bfloat16, device=device
                 )
-                tail(rows, lse, w_uv, None, out)
+                if projects:
+                    tail(rows, lse, w_uv, None, out)
         torch.cuda.synchronize()
         rows, lse = _partials(CAP + 1, degree, rank, device, 40)
         out = torch.empty((CAP + 1, HEADS * VALUE), dtype=torch.bfloat16, device=device)
@@ -177,15 +182,17 @@ def _worker(rank, degree, port):
         side = torch.cuda.Stream(device)
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
-            assert tail.serves(rows, lse, w_uv, gate, out)
-            tail(rows, lse, w_uv, gate, out)
+            if projects:
+                tail(rows, lse, w_uv, gate, out)
+            tail.merge(rows, lse)
         torch.cuda.current_stream().wait_stream(side)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             for _ in range(3):
-                assert tail.serves(rows, lse, w_uv, gate, out)
-            tail(rows, lse, w_uv, gate, out)
+                assert tail.serves(rows, lse, w_uv, gate, out) == projects
+            if projects:
+                tail(rows, lse, w_uv, gate, out)
             latent = tail.merge(rows, lse)
         for seed in (60, 61):
             fresh_rows, fresh_lse = _partials(batch, degree, rank, device, seed)
@@ -195,7 +202,9 @@ def _worker(rank, degree, port):
             dist.barrier()
             graph.replay()
             torch.cuda.synchronize()
-            if not _same_bits(out, _reference(rows, lse, w_uv, gate, degree)):
+            if projects and not _same_bits(
+                out, _reference(rows, lse, w_uv, gate, degree)
+            ):
                 failures.append(("graph", batch, seed))
             if not _same_bits(latent, _merged(rows, lse, degree)):
                 failures.append(("graph merge", batch, seed))
@@ -269,12 +278,9 @@ def _timeout_worker(rank, degree, port):
     verdict = torch.zeros(1, dtype=torch.int64)
     if rank == 0:
         rows, lse = _partials(8, degree, rank, device, 0)
-        w_uv = torch.zeros((HEADS, VALUE, LATENT), device=device)
-        w_uv = w_uv.to(torch.bfloat16).transpose(1, 2)
-        out = torch.empty((8, HEADS * VALUE), dtype=torch.bfloat16, device=device)
         start = time.monotonic()
         try:
-            tail(rows, lse, w_uv, None, out)
+            tail.merge(rows, lse)
             torch.cuda.synchronize()
         except RuntimeError:
             waited = time.monotonic() - start

@@ -126,8 +126,10 @@ def _case(rank: int, dtype, queries: int, draft: bool, value_tail: bool):
 
     Every weight layout and gate projects bit for bit as ``mla_project_value``
     on the merged latent; the fused tail runs only when ``value_tail``
-    prepared it and the weight is k-major. ``queries`` rows per request, as a
-    draft step (``draft``) or a plain decode, over a ``dtype`` cache.
+    prepared it, the weight is k-major and the tail projects (not on SM107,
+    whose tail only merges and leaves the projection to ``mla_project_value``).
+    ``queries`` rows per request, as a draft step (``draft``) or a plain
+    decode, over a ``dtype`` cache.
     """
     from tokenspeed_kernel.ops.attention.mla import mla_project_value
     from tokenspeed_kernel.ops.attention.mla.cute_dsl import DcpValueTail
@@ -135,6 +137,8 @@ def _case(rank: int, dtype, queries: int, draft: bool, value_tail: bool):
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     device = torch.device("cuda", rank)
+    # SM107's tail only merges; mla_project_value projects there.
+    projects = torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
     context, batch, blocks = 700, 3, 8
     leaf = _leaf(
         rank, kvp=True, dtype=dtype, queries=queries, draft=draft, blocks=blocks
@@ -205,19 +209,29 @@ def _case(rank: int, dtype, queries: int, draft: bool, value_tail: bool):
                 ),
             )
             out = torch.full_like(expected, float("nan"))
-            with mock.patch.object(
-                DcpValueTail,
-                "__call__",
-                autospec=True,
-                side_effect=DcpValueTail.__call__,
-            ) as tail_calls:
+            with (
+                mock.patch.object(
+                    DcpValueTail,
+                    "__call__",
+                    autospec=True,
+                    side_effect=DcpValueTail.__call__,
+                ) as tail_calls,
+                mock.patch.object(
+                    DcpValueTail,
+                    "merge",
+                    autospec=True,
+                    side_effect=DcpValueTail.merge,
+                ) as merge_calls,
+            ):
                 result = forward(
                     value_weight=weight, output_gate=output_gate, projected_output=out
                 )
             assert result is out
             assert torch.equal(out.view(torch.int16), expected.view(torch.int16)), name
-            fused = value_tail and name == "k-major"
+            fused = value_tail and name == "k-major" and projects
             assert tail_calls.call_count == int(fused), name
+            # An unfused projection follows the tail's merge.
+            assert merge_calls.call_count == int(value_tail and not fused), name
 
     # Without a KVP merge there is nothing to project into.
     plain = _leaf(
@@ -294,8 +308,12 @@ def test_a_kvp_decode_projects_its_merged_values_bit_for_bit(
 ):
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         pytest.skip("requires two GPUs")
-    if value_tail and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("the fused decode value tail runs on SM100 and SM103")
+    if value_tail and torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+    ):
+        pytest.skip("the decode value tail runs on SM100, SM103 and SM107")
     mp.spawn(
         _worker,
         args=(f"file://{tmp_path / 'rendezvous'}", dtype, queries, draft, value_tail),

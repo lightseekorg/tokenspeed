@@ -51,6 +51,11 @@ builds a group's Lamport mailboxes in symmetric memory, and a
   whose mailbox would hold 2^31 or more elements get no tail, since the merge
   addresses it with int32 offsets.
 
+On SM107 the tail only merges (`DcpValueTail.serves` refuses every
+projection): it projects as `cute_dsl_mla_project_value`, which SM107's
+`mla_project_value` does not select, so a fused projection there would change
+the projected bits.
+
 `DcpValueTail.merge` stops at the merged BF16 latent, the bits of the records
 all-to-all and `combine_dcp_attention_partials`: the runtime's head-sharded
 `combine_attention_partials` takes it for BF16 partials without a sink where

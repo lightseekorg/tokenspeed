@@ -151,14 +151,15 @@ class DcpValueTail:
     to their head owners through Lamport mailboxes, which merge them as
     ``combine_dcp_attention_partials`` does and project them as
     ``cute_dsl_mla_project_value`` does, in one launch; :meth:`merge` stops
-    at the merged latent.
+    at the merged latent. A tail that does not ``project`` serves merges only.
 
     Built by :func:`create_dcp_value_tail`; holds ``2 * ranks * rows * heads``
     partial rows of 1 KiB in symmetric memory.
     """
 
-    def __init__(self, mailbox) -> None:
+    def __init__(self, mailbox, *, project: bool) -> None:
         self.mailbox = mailbox
+        self.project = project
 
     def serves(
         self,
@@ -170,13 +171,14 @@ class DcpValueTail:
     ) -> bool:
         """Whether :meth:`__call__` serves these tensors.
 
-        Only sizes, dtypes, and the weight's layout decide, which every rank
-        of a call shares.
+        Only the tail's ``project``, sizes, dtypes, and the weight's layout
+        decide, which every rank of a call shares.
         """
         box = self.mailbox
         rows = partials.shape[0]
         return (
-            partials.dtype == torch.bfloat16
+            self.project
+            and partials.dtype == torch.bfloat16
             and partials.dim() == 3
             and partials.shape[1:] == (box.size * box.heads, _LATENT)
             and 0 < rows <= box.cap
@@ -224,7 +226,8 @@ class DcpValueTail:
     def serves_merge(self, partials: torch.Tensor, lse: torch.Tensor) -> bool:
         """Whether :meth:`merge` serves these partials.
 
-        Only sizes and dtypes decide, which every rank of a call shares.
+        Only sizes, dtypes and the LSE's unit inner stride decide, which every
+        rank of a call shares.
         """
         box = self.mailbox
         return (
@@ -287,7 +290,10 @@ def create_dcp_value_tail(
         eligible: The caller's own verdict for this rank, voted on with the rest.
 
     Returns:
-        The tail, or None on every rank.
+        The tail, or None on every rank. On SM107 it only merges: its
+        projection is ``cute_dsl_mla_project_value``'s, which SM107's
+        ``mla_project_value`` does not run, so projecting there keeps the
+        unfused path's bits.
     """
     from tokenspeed_kernel.ops.communication.fabric import multicast_reachable
 
@@ -328,5 +334,7 @@ def create_dcp_value_tail(
     if not ok:
         return None
     return DcpValueTail(
-        DcpValueMailbox(group, device, heads=heads, cap=rows, timeout_ns=timeout_ns)
+        DcpValueMailbox(group, device, heads=heads, cap=rows, timeout_ns=timeout_ns),
+        # It projects as cute_dsl_mla_project_value, not as SM107's mla_project_value.
+        project=torch.cuda.get_device_capability(device) in ((10, 0), (10, 3)),
     )
