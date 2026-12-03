@@ -20,7 +20,7 @@
 
 """Block geometry shared by the DSpark and DFlash speculative families.
 
-A block drafter's width defaults to the checkpoint it was trained at. DSpark
+A block drafter's width defaults to the one its checkpoint was trained at. DSpark
 stores the drafted-token count; DFlash/DFlash2 store the verify width, which is
 the drafts plus the anchor row. A launch may draft fewer tokens, and a DFlash
 launch also more.
@@ -225,8 +225,8 @@ def validate_block_widths(
         num_steps: The requested ``speculative_num_steps``.
         num_draft_tokens: The requested ``speculative_num_draft_tokens``.
         allow_shorter: Also accept fewer steps than the checkpoint drafts, for
-            drafters that size their block from the launch width. Families in
-            ``_DRAFTS_PAST_BLOCK`` then accept more steps too.
+            drafters that size their block from the launch width. Families
+            that ``_DRAFTS_PAST_BLOCK`` marks True then accept more steps too.
 
     Raises:
         ValueError: The requested widths are not the ones the checkpoint was
