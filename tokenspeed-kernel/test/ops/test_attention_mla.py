@@ -1323,24 +1323,30 @@ def test_mla_project_value_cdna5_prefill_fallback_keeps_contiguous_bits(
 
 
 @pytest.mark.parametrize("gated", [False, True], ids=["no-gate", "strided-gate"])
-@pytest.mark.parametrize("batch", [1, 8, 48, 129, 288, 2048])
+@pytest.mark.parametrize(
+    ("heads", "batch"),
+    [(12, 1), (12, 8), (12, 48), (12, 129), (12, 288), (12, 2048)]
+    + [(96, 6), (96, 192), (96, 288)],
+)
 def test_mla_project_value_cdna5_grouped_k_major(
     device: str,
+    heads: int,
     batch: int,
     gated: bool,
 ) -> None:
     if not platform.is_cdna5:
         pytest.skip("the grouped WMMA value projection is CDNA5's")
 
-    torch.manual_seed(131 + batch)
-    attention = torch.randn(batch, 12, 512, device=device, dtype=torch.bfloat16)
-    weight = torch.randn(12, 128, 512, device=device, dtype=torch.bfloat16)
+    torch.manual_seed(131 + batch + heads)
+    width = heads * 128
+    attention = torch.randn(batch, heads, 512, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(heads, 128, 512, device=device, dtype=torch.bfloat16)
     weight = weight.transpose(1, 2)
     gate = None
     if gated:
-        gate = torch.randn(batch, 3648, device=device, dtype=torch.bfloat16)
-        gate = gate[:, -1536:]
-    out = torch.empty(batch, 1536, device=device, dtype=torch.bfloat16)
+        gate = torch.randn(batch, 2 * width + 576, device=device, dtype=torch.bfloat16)
+        gate = gate[:, -width:]
+    out = torch.empty(batch, width, device=device, dtype=torch.bfloat16)
     kernel = "gluon_grouped_mla_project_value_gfx1250"
 
     returned = mla_project_value(attention, weight, gate=gate, out=out, override=kernel)
@@ -1353,7 +1359,7 @@ def test_mla_project_value_cdna5_grouped_k_major(
 
     assert returned.data_ptr() == out.data_ptr()
     expected = torch.einsum("bhl,hlv->bhv", attention.float(), weight.float())
-    expected = expected.reshape(batch, 1536).to(torch.bfloat16)
+    expected = expected.reshape(batch, width).to(torch.bfloat16)
     if gate is not None:
         expected = expected.float() * torch.sigmoid(gate.float())
     torch.testing.assert_close(out.float(), expected.float(), atol=0.125, rtol=0.016)

@@ -1025,7 +1025,8 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 1,
         traits={
-            "num_q_heads": frozenset({12, 16}),
+            # 96: every head of a KVP group of eight that projects first.
+            "num_q_heads": frozenset({12, 16, 96}),
             "value_head_dim": frozenset({128}),
             "kv_lora_rank": frozenset({512}),
             "gate_kind": frozenset({"none", "sigmoid"}),
