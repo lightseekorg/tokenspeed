@@ -171,21 +171,18 @@ def test_sampling_with_nan_detection_is_graph_safe(verify, implicit_cap, top_k):
 
 
 @pytest.mark.parametrize("verify", [False, True], ids=["sample", "verify"])
-@pytest.mark.parametrize("logprobs", [False, True], ids=["no_logprobs", "logprobs"])
-def test_ascend_full_dispatches_prepare_sampling_scores_dtype(
-    monkeypatch, verify, logprobs
-):
+def test_ascend_full_routes_through_prepare_sampling_scores(monkeypatch, verify):
     import tokenspeed.runtime.sampling.backends.ascend_full as ascend_full
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
-    seen = []
+    calls = []
     real_prepare = ascend_full.prepare_sampling_scores
 
     def spy_prepare(*args, **kwargs):
-        seen.append(args[0].dtype)
+        calls.append((args[0].dtype, args[-1] is not None))
         return real_prepare(*args, **kwargs)
 
     monkeypatch.setattr(ascend_full, "prepare_sampling_scores", spy_prepare)
@@ -204,7 +201,7 @@ def test_ascend_full_dispatches_prepare_sampling_scores_dtype(
             max_req_pool_size=1,
             vocab_size=vocab,
             device="npu",
-            enable_output_logprobs=logprobs,
+            enable_output_logprobs=False,
             enable_tp_sync=False,
         )
     )
@@ -225,4 +222,4 @@ def test_ascend_full_dispatches_prepare_sampling_scores_dtype(
         backend.verify(output, info, candidates, tree=None)
     else:
         backend.sample(output, info)
-    assert seen == [torch.float32 if logprobs else torch.bfloat16]
+    assert calls == [(torch.float32, verify)]

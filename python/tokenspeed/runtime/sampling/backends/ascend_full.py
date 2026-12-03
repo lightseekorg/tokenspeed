@@ -207,9 +207,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # The executor's NanGuard audits and sanitizes these logits before
         # sampling. A second host-side tensor truth test cannot be captured.
-        logits = logits_output.next_token_logits
-        if sampling_info.vocab_mask is not None or self.config.enable_output_logprobs:
-            logits = logits.float()
+        logits = logits_output.next_token_logits.float()
         if sampling_info.vocab_mask is not None:
             sampling_info.apply_vocab_mask(
                 logits=logits, vocab_mask=sampling_info.vocab_mask
@@ -325,9 +323,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             accept_length_local = self._accept_length_buf[:local_bs]
 
         accept_index_local.fill_(-1)
-        logits = logits_output.next_token_logits
-        if vocab_mask is not None or self.config.enable_output_logprobs:
-            logits = logits.float()
+        logits = logits_output.next_token_logits.float()
         expected_rows = local_bs * num_tokens_per_req
         if logits.shape[0] != expected_rows:
             raise RuntimeError(
