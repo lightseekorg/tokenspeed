@@ -869,6 +869,7 @@ class TestAttnResTests:
             moe_tail=None,
             _fused_attnres_graph_available=mock.Mock(return_value=False),
             _mix_into_attention=mock.Mock(return_value=(h, prefix)),
+            _mix_partial_args=mock.Mock(return_value=None),
             prev_valid_blocks=1,
             is_block_write_layer=False,
             _mlp_slot=3,
@@ -1045,6 +1046,7 @@ class TestAttnResTests:
                     moe_tail=None,
                     _fused_attnres_graph_available=mock.Mock(return_value=False),
                     _mix_into_attention=mock.Mock(return_value=(h, prefix)),
+                    _mix_partial_args=mock.Mock(return_value=None),
                     prev_valid_blocks=1,
                     is_block_write_layer=False,
                     _mlp_slot=3,
@@ -1229,6 +1231,173 @@ class TestAttnResTests:
             combine.assert_called_once()
             assert (h) is (combine.return_value)
 
+    def test_fast_mix_combine_launches_the_hoisted_partials(self):
+        prefix = torch.zeros(4, _HIDDEN, dtype=torch.bfloat16)
+        scratch = (object(), object(), object())
+        partials = tuple(object() for _ in range(6))
+        layer = SimpleNamespace(
+            _fast_attention_mix=lambda _hidden: True,
+            is_block_write_layer=False,
+            _attn_wp=object(),
+            input_layernorm=SimpleNamespace(weight=object()),
+            self_attention_res_norm=SimpleNamespace(variance_epsilon=_EPS),
+        )
+        mix = kimi_k3.KimiLinearDecoderLayer._mix_into_attention
+
+        with (
+            mock.patch.object(kimi_k3, "attnres_combine") as combine,
+            mock.patch.object(kimi_k3, "attnres_combine_partial_dual") as fused,
+            mock.patch.object(kimi_k3, "_sliced_scratch", return_value=scratch),
+        ):
+            h, prefix_sum = mix(layer, prefix, object(), None, partials)
+
+        combine.assert_not_called()
+        assert (h) is (fused.return_value)
+        assert (prefix_sum) is (prefix)
+        args = fused.call_args.args
+        assert (len(args)) == (12)
+        assert (args[0]) is (prefix)
+        assert (args[1]) is (layer._attn_wp)
+        assert (args[2]) is (layer.input_layernorm.weight)
+        assert (args[3]) == (_EPS)
+        assert (args[4]) is (scratch)
+        assert (args[5].shape) == (prefix.shape)
+        assert all(a is b for a, b in zip(args[6:], partials))
+
+    def test_mix_partial_args_only_where_the_partials_follow_the_combine(
+        self, subtests
+    ):
+        """The combine takes the hoisted partials only where ``forward``
+        would launch them on the main stream right after it."""
+        hidden_states = SimpleNamespace(shape=(8, _HIDDEN), is_cuda=True)
+        block_residual = object()
+        partials = tuple(object() for _ in range(6))
+        for case, setup, capture, fork_threshold, expected in (
+            ("hoisted", {}, False, 0, True),
+            ("graph below the fork threshold", {}, True, 16, True),
+            ("forked to the aux stream", {}, True, 0, False),
+            ("premixed", {"premixed": object()}, False, 0, False),
+            ("block write", {"is_block_write_layer": True}, False, 0, False),
+            ("not hoisted", {"_hoist_next_mlp": False}, False, 0, False),
+            ("no fast mix", {"fast_mix": False}, False, 0, False),
+            ("next layer mixes alone", {"fallback": None}, False, 0, False),
+            ("projection produces them", {"projection": True}, False, 0, False),
+        ):
+            with subtests.test(case=case):
+                layer = SimpleNamespace(
+                    is_block_write_layer=setup.get("is_block_write_layer", False),
+                    _hoist_next_mlp=setup.get("_hoist_next_mlp", True),
+                    _fast_attention_mix=mock.Mock(
+                        return_value=setup.get("fast_mix", True)
+                    ),
+                    _next_fallback_attnres_partial_args=mock.Mock(
+                        return_value=setup.get("fallback", partials)
+                    ),
+                    self_attn=SimpleNamespace(
+                        can_fuse_attnres_partials=mock.Mock(
+                            return_value=setup.get("projection", False)
+                        )
+                    ),
+                )
+                with (
+                    mock.patch.object(
+                        kimi_k3, "ATTNRES_STREAM_FORK_THRESHOLD", fork_threshold
+                    ),
+                    mock.patch.object(
+                        kimi_k3, "get_is_capture_mode", return_value=capture
+                    ),
+                ):
+                    result = kimi_k3.KimiLinearDecoderLayer._mix_partial_args(
+                        layer, hidden_states, block_residual, setup.get("premixed")
+                    )
+                assert (result) is (partials if expected else None)
+
+    def test_combined_partials_skip_their_own_launch(self, subtests):
+        class Fork:
+            @contextmanager
+            def scope(self, *, enable):
+                assert not enable
+                yield self
+
+            @contextmanager
+            def branch(self):
+                yield
+
+        h = SimpleNamespace(shape=(8, _HIDDEN), is_cuda=True)
+        prefix = torch.zeros(8, _HIDDEN, dtype=torch.bfloat16)
+        weight = mock.Mock()
+        weight.reshape.return_value = weight
+        next_layer = SimpleNamespace(
+            _attn_wp=object(),
+            _mlp_wp=object(),
+            _mlp_slot=2,
+            _fused_attnres_graph_available=mock.Mock(return_value=False),
+        )
+        for combined in (False, True):
+            with subtests.test(combined=combined):
+                partials = tuple(object() for _ in range(6)) if combined else None
+                layer = SimpleNamespace(
+                    _premixed_input=None,
+                    moe_tail=None,
+                    _fused_attnres_graph_available=mock.Mock(return_value=False),
+                    _mix_partial_args=mock.Mock(return_value=partials),
+                    _mix_into_attention=mock.Mock(return_value=(h, prefix)),
+                    prev_valid_blocks=1,
+                    is_block_write_layer=False,
+                    _mlp_slot=0,
+                    _mlp_split=True,
+                    _next_attn_mix=(next_layer, 1),
+                    _hoist_next_mlp=True,
+                    _mlp_wp=object(),
+                    mlp_res_proj=SimpleNamespace(weight=weight),
+                    mlp_res_norm=SimpleNamespace(
+                        weight=object(), variance_epsilon=_EPS
+                    ),
+                    post_attention_layernorm=SimpleNamespace(weight=object()),
+                    self_attn=mock.Mock(
+                        return_value=object(),
+                        can_fuse_attnres_partials=mock.Mock(return_value=False),
+                    ),
+                    comm_manager=object(),
+                    k3_comm=SimpleNamespace(
+                        attn_ar_fusion_ok=False,
+                        acquire_projection_output=mock.Mock(return_value=None),
+                        fused_attnres_reduce_available=mock.Mock(return_value=True),
+                    ),
+                    attn_fork=Fork(),
+                    _reduce_attn_accumulate=mock.Mock(
+                        return_value=(prefix, torch.ones_like(prefix))
+                    ),
+                    is_moe_layer=False,
+                    mlp=mock.Mock(return_value=torch.zeros_like(prefix)),
+                )
+                hidden_states, block_residual = object(), torch.zeros(1, 8, _HIDDEN)
+                with (
+                    mock.patch.object(
+                        kimi_k3, "get_is_capture_mode", return_value=False
+                    ),
+                    mock.patch.object(
+                        kimi_k3, "_sliced_scratch", return_value=object()
+                    ),
+                    mock.patch.object(kimi_k3, "attnres_partial") as partial,
+                    mock.patch.object(kimi_k3, "attnres_partial_dual") as dual,
+                ):
+                    kimi_k3.KimiLinearDecoderLayer.forward(
+                        layer, object(), hidden_states, object(), block_residual
+                    )
+
+                layer._mix_partial_args.assert_called_once_with(
+                    hidden_states, block_residual, None
+                )
+                layer._mix_into_attention.assert_called_once_with(
+                    hidden_states, block_residual, None, partials
+                )
+                partial.assert_not_called()
+                assert (dual.call_count) == (0 if combined else 1)
+                assert layer.self_attn.call_args.kwargs["attnres_partial_args"] is None
+                if combined:
+                    layer.self_attn.can_fuse_attnres_partials.assert_not_called()
+
     def test_moe_layer_hands_the_next_attention_mix_to_its_tail(self, subtests):
         class Fork:
             @contextmanager
@@ -1274,6 +1443,7 @@ class TestAttnResTests:
                     moe_tail=None,
                     _fused_attnres_graph_available=mock.Mock(return_value=False),
                     _mix_into_attention=mock.Mock(return_value=(h, prefix)),
+                    _mix_partial_args=mock.Mock(return_value=None),
                     prev_valid_blocks=1,
                     is_block_write_layer=False,
                     _mlp_slot=3,
@@ -1317,7 +1487,7 @@ class TestAttnResTests:
                 assert (residual) is (block_residual)
                 # Our own premixed input is consumed once.
                 layer._mix_into_attention.assert_called_once_with(
-                    hidden_states, block_residual, premixed
+                    hidden_states, block_residual, premixed, None
                 )
                 assert layer._premixed_input is None
                 next_layer._fused_attnres_graph_available.assert_called_once_with(
