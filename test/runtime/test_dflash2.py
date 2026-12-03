@@ -547,6 +547,58 @@ def test_grouped_conv_matches_a_block_local_reference(
     torch.testing.assert_close(actual, expected)
 
 
+def _draft_with_convs(block_size: int):
+    model = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    model.block_size = block_size
+    model.layers = [
+        SimpleNamespace(
+            attention_conv=DFlashGroupedConv(
+                16, taps=2, group_size=4, block_size=block_size
+            ),
+            mlp_conv=DFlashGroupedConv(16, taps=2, group_size=4, block_size=block_size),
+        )
+        for _ in range(2)
+    ]
+    return model
+
+
+def _conv_block_sizes(model) -> list[int]:
+    return [
+        conv.block_size
+        for layer in model.layers
+        for conv in (layer.attention_conv, layer.mlp_conv)
+    ]
+
+
+def test_every_conv_takes_the_launch_verify_width() -> None:
+    """Each conv mixes the rows of one request's block, so a launch wider
+    than the checkpoint's block (K3.1's block-5 DFlash2 drafting 7 tokens)
+    lays them out at its own verify width."""
+    model = _draft_with_convs(5)
+    model.set_block_size(8)
+    assert model.block_size == 8
+    assert _conv_block_sizes(model) == [8] * 4
+
+    with pytest.raises(ValueError, match=r"conv_kernel_size=2"):
+        model.set_block_size(1)
+    assert _conv_block_sizes(model) == [8] * 4
+
+
+def test_the_drafter_hands_its_verify_width_to_the_draft() -> None:
+    model = mock.Mock()
+    model.config = SimpleNamespace(dflash_config={"selector_top_k": 4}, vocab_size=32)
+
+    def base_init(self, *args, **kwargs) -> None:
+        self.model = model
+        self.spec_num_tokens = self.verify_width = self.draft_query_width = 8
+        self.device = torch.device("cpu")
+        self.input_buffers = SimpleNamespace(max_bs=2)
+
+    with mock.patch.object(DFlash, "__init__", base_init):
+        DFlash2()
+    model.set_block_size.assert_called_once_with(8)
+
+
 def test_candidate_selector_edges_match_the_official_equation() -> None:
     torch.manual_seed(1)
     batch, steps, top_k, vocab, rank = 2, 3, 4, 19, 5

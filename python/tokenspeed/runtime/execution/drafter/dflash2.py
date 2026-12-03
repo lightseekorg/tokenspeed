@@ -69,6 +69,7 @@ class DFlash2(DFlash):
             )
         if self.draft_query_width != self.spec_num_tokens:
             raise ValueError("DFlash2 requires the anchor-plus-mask DFlash layout.")
+        self.model.set_block_size(self.verify_width)
 
         config = self.model.config
         nested = getattr(config, "dflash_config", {}) or {}

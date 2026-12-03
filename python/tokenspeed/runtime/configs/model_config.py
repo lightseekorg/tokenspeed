@@ -605,7 +605,8 @@ def _apply_block_spec_widths(
         server_args: Server args whose speculative widths are checked, or set
             when they were left at their defaults. Explicit widths may draft
             fewer tokens than the checkpoint's block, except for DeepSeek V4.1
-            DSpark, whose drafter always drafts the whole block.
+            DSpark, whose drafter always drafts the whole block; DFlash ones
+            may also draft more.
         hf_config: The draft checkpoint's config.
         hf_text_config: Its text config, searched first.
 

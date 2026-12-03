@@ -522,6 +522,28 @@ class DFlash2DraftModel(DFlashDraftModel):
         # runs every forward on the regular code.
         self.monokernel_state: DFlash2MonokernelState | None = None
 
+    def set_block_size(self, block_size: int) -> None:
+        """Lay the convolutions out for the launch's verify width.
+
+        They are built at the checkpoint's block_size, but each one mixes the
+        rows of one request's block, and a launch may draft a shorter or a
+        wider block than the checkpoint's (``validate_block_widths``).
+        """
+        block_size = int(block_size)
+        convs = [
+            conv
+            for layer in self.layers
+            for conv in (layer.attention_conv, layer.mlp_conv)
+        ]
+        taps = max(conv.taps for conv in convs)
+        if taps > block_size:
+            raise ValueError(
+                f"conv_kernel_size={taps} must be in [1, block_size={block_size}]."
+            )
+        for conv in convs:
+            conv.block_size = block_size
+        self.block_size = block_size
+
     def run_decoder(
         self,
         positions: torch.Tensor,

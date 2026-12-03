@@ -130,8 +130,8 @@ def _resolve_block_geometry(
         ``(verify_width, draft_block_size)``.
 
     Raises:
-        ValueError: The verify width leaves no room for a draft, or drafts
-            more than the checkpoint's block.
+        ValueError: The verify width leaves no room for a draft, or a DSpark
+            one drafts more than the checkpoint's block.
     """
     verify_width = int(spec_num_tokens)
     if verify_width < 2:
