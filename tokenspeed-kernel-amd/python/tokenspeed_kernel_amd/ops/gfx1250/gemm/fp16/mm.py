@@ -201,6 +201,7 @@ def _wmma_tdm_dense_kernel(
     EVEN_N: gl.constexpr,
     ADD3: gl.constexpr,
     GROUPS: gl.constexpr,
+    NUM_XCDS: gl.constexpr = 1,
 ):
     """CDNA5 dense projection with an optional add3 epilogue.
 
@@ -218,7 +219,25 @@ def _wmma_tdm_dense_kernel(
     """
     pid_n = gl.program_id(0)
     pid_split = gl.program_id(1)
-    off_m = gl.program_id(2) * BLOCK_M
+    pid_m = gl.program_id(2)
+    if NUM_XCDS > 1:
+        # Workgroups are dispatched round-robin over the XCDs. Give each XCD a
+        # contiguous run of tiles with a column strip's row tiles adjacent, so
+        # they read its B through one L2.
+        column_programs = gl.num_programs(0)
+        row_tiles = gl.num_programs(2)
+        num_tiles = column_programs * SPLIT_K * row_tiles
+        pid = pid_n + column_programs * (pid_split + SPLIT_K * pid_m)
+        xcd = pid % NUM_XCDS
+        tile = (
+            xcd * (num_tiles // NUM_XCDS)
+            + gl.minimum(xcd, num_tiles % NUM_XCDS)
+            + pid // NUM_XCDS
+        )
+        pid_m = tile % row_tiles
+        pid_split = tile // row_tiles % SPLIT_K
+        pid_n = tile // row_tiles // SPLIT_K
+    off_m = pid_m * BLOCK_M
     if GROUPS > 1:
         n_tiles = gl.cdiv(N, BLOCK_N)
         group = pid_n // n_tiles
@@ -567,6 +586,7 @@ def _launch_wmma_tdm_dense_tiles(
     warp_bases: tuple[tuple[int, int], ...],
     addends: tuple[torch.Tensor, torch.Tensor] | None = None,
     fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_xcds: int = 1,
 ) -> None:
     """Launch one dense WMMA grid over every ``block_m``-row tile of ``A``.
 
@@ -663,6 +683,7 @@ def _launch_wmma_tdm_dense_tiles(
         EVEN_N=n % block_n == 0,
         ADD3=addends is not None,
         GROUPS=groups,
+        NUM_XCDS=num_xcds,
         num_warps=1 << len(warp_bases),
         num_stages=1,
         waves_per_eu=1,
@@ -811,6 +832,10 @@ def _launch_dense_mid_m(
         warp_bases=warp_bases,
         split_k=1 if split_k is None else split_k,
         num_buffers=num_buffers,
+        # A column strip's row tiles then share its B reads in one L2. Cold
+        # weights at 96-288 rows: 1.06-1.44x on 17 of 21 K3.1 projection cases
+        # (qkvfab 288 rows 33.4 -> 23.2 us), at most 3% slower on the others.
+        num_xcds=_LARGEM_NUM_XCDS,
     )
 
 
