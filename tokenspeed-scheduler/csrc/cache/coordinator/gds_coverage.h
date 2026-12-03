@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "cache/coordinator/recovery_index.h"
+#include "core/profile_span.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -44,10 +45,13 @@ struct RecoveryInterval {
 class RecoveryLayout {
 public:
     explicit RecoveryLayout(std::span<const RecoveryIndex::Leaf> leaves) : positions_(leaves.size()) {
+        ProfileSpan profile_span{"RecoveryLayout::Build"};
         const auto n = leaves.size();
-        std::vector<std::vector<std::size_t>> children(n);
+        // Preserve child order without allocating a vector for every KV leaf.
+        std::vector<std::size_t> first_child(n, n), last_child(n, n), next_sibling(n, n);
         parents_.assign(n, n);
         heads_.resize(n);
+        by_key_.reserve(n);
         for (std::size_t i = 0; i < n; ++i) by_key_.emplace(leaves[i].key, i);
         std::vector<std::size_t> roots;
         for (std::size_t i = 0; i < n; ++i) {
@@ -56,17 +60,23 @@ public:
                 roots.push_back(i);
             else {
                 parents_[i] = parent->second;
-                children[parent->second].push_back(i);
+                const auto p = parent->second;
+                if (first_child[p] == n)
+                    first_child[p] = i;
+                else
+                    next_sibling[last_child[p]] = i;
+                last_child[p] = i;
             }
         }
         std::vector<std::size_t> order = roots;
+        order.reserve(n);
         for (std::size_t i = 0; i < order.size(); ++i)
-            order.insert(order.end(), children[order[i]].begin(), children[order[i]].end());
+            for (auto child = first_child[order[i]]; child != n; child = next_sibling[child]) order.push_back(child);
         FatalCheck(order.size() == n, "recovery dependencies form a forest");
         std::vector<std::size_t> sizes(n, 1), heavy(n, n);
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
             const auto v = *it;
-            for (auto child : children[v]) {
+            for (auto child = first_child[v]; child != n; child = next_sibling[child]) {
                 sizes[v] += sizes[child];
                 if (heavy[v] == n || sizes[child] > sizes[heavy[v]]) heavy[v] = child;
             }
@@ -80,7 +90,7 @@ public:
             for (; v != n; v = heavy[v]) {
                 heads_[v] = head;
                 positions_[v] = position++;
-                for (auto child : children[v])
+                for (auto child = first_child[v]; child != n; child = next_sibling[child])
                     if (child != heavy[v]) stack.emplace_back(child, child);
             }
         }

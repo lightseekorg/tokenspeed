@@ -28,6 +28,7 @@
 #include <list>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 #include <utility>
 
 #include "cache/coordinator/cache_store.h"
@@ -336,11 +337,94 @@ struct RecoveryIndex::View::State {
     const Impl* index;
     std::unordered_map<const Impl::Node*, tokenspeed::Counts> counts;
     std::unordered_map<ContentHash, Entry> routes;
+    std::unordered_set<CacheKey, CacheKeyHash> required_device_keys;
+    std::uint64_t rejection_route_updates{0};
+    std::size_t rejection_point_count{0};
+    struct CountUndo {
+        const Impl::Node* node;
+        std::optional<tokenspeed::Counts> previous;
+    };
+    struct RouteUndo {
+        ContentHash hash;
+        std::optional<Entry> previous;
+    };
+    std::vector<std::variant<CountUndo, RouteUndo>> undo;
+    std::vector<std::size_t> transactions;
 
     explicit State(const Impl& index) : index{&index} {}
+    State(const State& other) : index{other.index}, counts{other.counts}, routes{other.routes} {}
+    void RefreshRejections() {
+        if (rejection_route_updates == index->route_updates && rejection_point_count == index->records.size()) return;
+        required_device_keys.clear();
+        rejection_route_updates = index->route_updates;
+        rejection_point_count = index->records.size();
+    }
+    void RequireDevicePrefix(const Impl::Record& record, const Impl::Node& leaf) {
+        const auto group = leaf.key.last.group_id;
+        if (index->store.GroupIsState(group) || !index->store.Groups()[group].Matcher().IsPrefixClosed()) return;
+        // An earlier missing full-history key forces an at-least-as-long Host
+        // suffix. Failure at this key therefore proves the earlier required
+        // keys cannot leave either, until residency or the survivor set changes.
+        if (required_device_keys.empty()) required_device_keys.reserve(index->leaves.size());
+        std::vector<const Impl::Node*> pending;
+        pending.reserve(record.roots[group].size() + 32);
+        for (const auto& root : record.roots[group]) pending.push_back(root.get());
+        while (!pending.empty()) {
+            const auto* node = pending.back();
+            pending.pop_back();
+            if (node->first > leaf.first) continue;
+            if (node->left) {
+                pending.push_back(node->left.get());
+                pending.push_back(node->right.get());
+            } else {
+                required_device_keys.insert(node->key.last);
+            }
+        }
+    }
     const tokenspeed::Counts& Counts(const Impl::Node& node) const {
         const auto found = counts.find(&node);
         return found == counts.end() ? node.counts : found->second;
+    }
+    void SetCounts(const Impl::Node& node, const tokenspeed::Counts& value) {
+        const auto previous = counts.find(&node);
+        if ((previous == counts.end() ? node.counts : previous->second) == value) return;
+        if (!transactions.empty()) {
+            undo.emplace_back(
+                CountUndo{&node, previous == counts.end() ? std::nullopt : std::optional{previous->second}});
+        }
+        if (previous == counts.end())
+            counts.emplace(&node, value);
+        else
+            previous->second = value;
+    }
+    void SetRoute(const ContentHash& hash, Entry value) {
+        const auto previous = routes.find(hash);
+        if (!transactions.empty()) {
+            undo.emplace_back(
+                RouteUndo{hash, previous == routes.end() ? std::nullopt : std::optional{previous->second}});
+        }
+        if (previous == routes.end())
+            routes.emplace(hash, std::move(value));
+        else
+            previous->second = std::move(value);
+    }
+    void Rollback(std::size_t mark) {
+        while (undo.size() > mark) {
+            auto& change = undo.back();
+            if (auto* count = std::get_if<CountUndo>(&change)) {
+                if (count->previous)
+                    counts.insert_or_assign(count->node, *count->previous);
+                else
+                    counts.erase(count->node);
+            } else {
+                auto& route = std::get<RouteUndo>(change);
+                if (route.previous)
+                    routes.insert_or_assign(route.hash, std::move(*route.previous));
+                else
+                    routes.erase(route.hash);
+            }
+            undo.pop_back();
+        }
     }
     std::int32_t Missing(const Impl::Node& node, std::int32_t first, std::int32_t end, std::size_t column,
                          bool allow_device_copy) const {
@@ -363,6 +447,21 @@ RecoveryIndex::View& RecoveryIndex::View::operator=(const View& other) {
 RecoveryIndex::View::View(View&&) noexcept = default;
 RecoveryIndex::View& RecoveryIndex::View::operator=(View&&) noexcept = default;
 
+RecoveryIndex::View::Transaction::Transaction(View& view)
+    : state_{view.state_.get()}, mark_{state_->undo.size()}, depth_{state_->transactions.size()} {
+    state_->transactions.push_back(mark_);
+}
+RecoveryIndex::View::Transaction::~Transaction() {
+    _assert(state_->transactions.size() == depth_ + 1, "recovery trials retire in reverse order");
+    if (!committed_) state_->Rollback(mark_);
+    state_->required_device_keys.clear();
+    state_->transactions.pop_back();
+    if (state_->transactions.empty()) state_->undo.clear();
+}
+void RecoveryIndex::View::Transaction::Commit() {
+    committed_ = true;
+}
+
 bool RecoveryIndex::View::Present(const CacheKey& key, CacheTier tier) const {
     const auto found = state_->index->ranges.find(Impl::RangeKey{key, 0});
     if (found == state_->index->ranges.end()) return false;
@@ -370,7 +469,12 @@ bool RecoveryIndex::View::Present(const CacheKey& key, CacheTier tier) const {
 }
 
 void RecoveryIndex::View::Apply(std::span<const Change> changes) {
+    ApplyAndReport(changes);
+}
+
+std::vector<ContentHash> RecoveryIndex::View::ApplyAndReport(std::span<const Change> changes) {
     ProfileSpan profile_span{"RecoveryIndex::View::Apply"};
+    state_->required_device_keys.clear();
     std::array<std::unordered_set<const Impl::Node*>, 32> levels;
     std::unordered_set<const Impl::Record*> affected;
     for (const auto& change : changes) {
@@ -381,44 +485,55 @@ void RecoveryIndex::View::Apply(std::span<const Change> changes) {
         if (values[PhysicalColumn(change.tier)] == change.present) continue;
         values[PhysicalColumn(change.tier)] = change.present;
         UpdateUnions(values, node->pending);
-        state_->counts[node.get()] = values;
+        state_->SetCounts(*node, values);
         levels[0].insert(node.get());
     }
     for (auto& level : levels) {
         for (const auto* node : level) {
             affected.insert(node->watchers.begin(), node->watchers.end());
             if (node->left) {
-                auto& values = state_->counts[node];
+                auto values = state_->Counts(*node);
                 for (std::size_t c = 0; c < values.size(); ++c)
                     values[c] = state_->Counts(*node->left)[c] + state_->Counts(*node->right)[c];
+                state_->SetCounts(*node, values);
             }
             for (const auto* parent : node->parents) levels[parent->key.level].insert(parent);
         }
     }
+    std::vector<ContentHash> changed;
     for (const auto* record : affected) {
-        state_->routes[record->hash] = state_->index->Resolve(
+        auto route = state_->index->Resolve(
             *record, false,
             [&](const Impl::Node& node, auto first, auto end, auto column, bool copy) {
                 return state_->Missing(node, first, end, column, copy);
             },
             [&](const Impl::Node& node) -> const tokenspeed::Counts& { return state_->Counts(node); });
+        if (route == At(record->hash)) continue;
+        state_->SetRoute(record->hash, std::move(route));
+        changed.push_back(record->hash);
     }
+    return changed;
 }
 
 bool RecoveryIndex::View::TryRemoveDeviceCopy(const CacheKey& key) {
     ProfileSpan profile_span{"RecoveryIndex::View::TryRemoveDeviceCopy"};
+    state_->RefreshRejections();
     const auto found = state_->index->ranges.find(Impl::RangeKey{key, 0});
     if (found == state_->index->ranges.end()) return true;
     const auto leaf = found->second.lock();
     const auto& counts = state_->Counts(*leaf);
     if (counts[kDevice] == 0) return true;
+    if (state_->required_device_keys.contains(key)) return false;
     const bool backed = counts[kHostDiskPending] != 0;
     // Most pressure candidates have no backup. Follow a single parent chain
     // to the first live consumer without allocating a trial's working sets.
     if (!backed)
         for (const auto* node = leaf.get(); node; node = node->parents.size() == 1 ? node->parents.front() : nullptr)
             for (const auto* record : node->watchers)
-                if (At(record->hash).Available()) return false;
+                if (At(record->hash).Available()) {
+                    state_->RequireDevicePrefix(*record, *leaf);
+                    return false;
+                }
 
     std::vector<const Impl::Node*> nodes{leaf.get()};
     std::unordered_set<const Impl::Node*> ancestors{leaf.get()};
@@ -429,12 +544,20 @@ bool RecoveryIndex::View::TryRemoveDeviceCopy(const CacheKey& key) {
     std::vector<const Impl::Record*> affected;
     std::unordered_set<const Impl::Record*> seen;
     std::vector<Entry> routes;
-    for (const auto* node : nodes) {
-        for (const auto* record : node->watchers) {
+    // Broad shared ranges and recent consumers are more likely to expose an
+    // incomplete suffix. Check them first; a successful release still checks
+    // every affected route before any overlay mutation.
+    for (auto node_it = nodes.rbegin(); node_it != nodes.rend(); ++node_it) {
+        const auto* node = *node_it;
+        for (auto record_it = node->watchers.rbegin(); record_it != node->watchers.rend(); ++record_it) {
+            const auto* record = *record_it;
             if (!At(record->hash).Available()) continue;
             // Every watching point requires this key. No backup means a
             // definite loss; stop before walking the rest of its consumers.
-            if (!backed) return false;
+            if (!backed) {
+                state_->RequireDevicePrefix(*record, *leaf);
+                return false;
+            }
             if (!seen.insert(record).second) continue;
             auto route = state_->index->Resolve(
                 *record, false,
@@ -447,7 +570,10 @@ bool RecoveryIndex::View::TryRemoveDeviceCopy(const CacheKey& key) {
                                : missing;
                 },
                 [&](const Impl::Node& node) -> const tokenspeed::Counts& { return state_->Counts(node); });
-            if (!route.Available()) return false;
+            if (!route.Available()) {
+                state_->RequireDevicePrefix(*record, *leaf);
+                return false;
+            }
             affected.push_back(record);
             routes.push_back(std::move(route));
         }
@@ -457,9 +583,9 @@ bool RecoveryIndex::View::TryRemoveDeviceCopy(const CacheKey& key) {
     for (const auto* node : nodes) {
         auto values = state_->Counts(*node);
         --values[kDevice];
-        state_->counts[node] = values;
+        state_->SetCounts(*node, values);
     }
-    for (std::size_t i = 0; i < affected.size(); ++i) state_->routes[affected[i]->hash] = std::move(routes[i]);
+    for (std::size_t i = 0; i < affected.size(); ++i) state_->SetRoute(affected[i]->hash, std::move(routes[i]));
     return true;
 }
 

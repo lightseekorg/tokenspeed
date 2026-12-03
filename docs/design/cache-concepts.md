@@ -3848,6 +3848,21 @@ eligibility, heavy-path coordinates, coverage and selection remain plan-local.
 The no-Host planner retains its versioned heap and explicit block fallback.
 There is no persistent selection heap or constant-time pressure guarantee.
 
+Preservation trials use nested undo journals for the route overlay, physical
+removals, reserved Host blocks, logical losses and diagnostic boundaries. An
+inner commit remains undoable by its outer trial. Each tier keeps one
+incremental capacity shadow, including Host reservations by bucket, instead
+of replaying every earlier victim for each fit. A recovery-view copy is an
+independent snapshot and does not copy active trial lifetimes.
+
+Changed recovery identities refresh only their coverage contributions. Route
+snapshots are immutable; count arrays are copied only when selected paths or
+logical survivors change. Unchanged recovery results reuse their coverage.
+Publication previews still rebuild because they may introduce routes outside
+the resident index. Heavy-path layout construction uses compact child links,
+and the candidate census shares one location lookup with held-State checks.
+These structures remain plan-local and observe current ownership on each plan.
+
 Host placement builds coverage before a pressure trial's snapshot, so a
 rejected trial restores the same coverage rather than rebuilding it for the
 next demand. Demand alone does not change coverage; residency and survivor
@@ -3879,6 +3894,17 @@ passes. Required keys without backups fail before route resolution. One
 physical capacity shadow tracks relief incrementally; trials neither clone
 the growing plan nor scan unrelated checkpoints. LRU and no-pressure admission
 are unchanged.
+
+Failed full-history releases also prove a required Device prefix for their
+available consumer: a missing earlier key would require an at-least-as-long
+Host suffix, so it cannot be safer. A view remembers only those rejected keys,
+and never infers this ordering for State or sliding-window groups. Successful
+copy releases preserve the consumer and can reuse that proof; an overlay
+update, transaction retirement or resident index change invalidates it.
+The proof expires with the view. Eligible releases still validate every
+affected recovery result before changing residency. Checking broad shared
+ranges and recent consumers first exposes incomplete suffixes sooner without
+changing the accepted placements.
 
 Remaining preservation trials may reserve Host capacity. Failure to preserve
 cache content is not itself an admission failure or fresh rejection: the

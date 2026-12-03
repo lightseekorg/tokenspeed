@@ -1,5 +1,54 @@
 # CPU benchmarks
 
+## Hybrid GDS pressure planning
+
+`tokenspeed_scheduler_hybrid_policy_benchmark` builds real cache metadata and
+measures read-only admission plans. Build it in Release with tests enabled,
+then supply all arguments explicitly:
+
+```text
+POLICY HOST_MODE POINTS ITERATIONS KV_BLOCKS CHECKPOINT_PAGES BRANCHES WARMUPS
+```
+
+Policies are `lru` and `gds`. Host modes are `none`, `blocked`, `free`,
+`mirrored`, `partial`, `mixed`, and `mixed_blocked`. Each independent branch
+publishes `POINTS / BRANCHES` checkpoints, spaced by `CHECKPOINT_PAGES` pages;
+points must divide evenly across branches. A page represents four tokens.
+Full and State are separate groups. The synthetic GDS cost is D=0.25/E=0.
+
+`mirrored` copies all KV and State to Host; `partial` copies the first half of
+each branch. Mixed modes keep every State on Host, remove its Device copy,
+and back up only the first half of each branch's KV. All points remain
+recoverable, with zero Device-ready points. `mixed_blocked` also pins the
+unused Host capacity; placement can reclaim eligible Host backups. `blocked`
+pins Host with no published backups, and `free` starts with 16 Host parents.
+
+For a small chain and a larger mixed population:
+
+```bash
+tokenspeed_scheduler_hybrid_policy_benchmark gds blocked 1024 30 64 1 1 2
+tokenspeed_scheduler_hybrid_policy_benchmark gds mixed 1536 3 64 110 3 0
+```
+
+The latter has 1536 recovery points and 170496 distinct dependency leaves
+across three histories, each at most 225280 tokens long. It approximates
+metadata scale and mixed residency; it is not a captured serving workload.
+It does not reproduce the model's cache geometry, PD topology, or KV payload.
+
+Setup and mirroring are untimed. The explicit warmup count precedes paired wall/CPU samples;
+stdout reports microsecond percentiles, leaf counts, initial readiness and a
+signature of sorted Device/Host victims, copies, logical losses, rejections
+and watermarks. Raw samples go to stderr as
+`sample_us,index,wall_us,cpu_us`. Plans are not committed. Alternate baseline
+and candidate on the same available CPU and use at least three cycles. Use
+30 samples per cycle for short workloads; for slow plans, report the reduced
+sample count and do not interpret sparse P95/P99 values as stable tail latency.
+Retain flags, source/binary hashes and peak RSS.
+
+LRU's signature covers Device victims; Host settlement happens at commit.
+Model numerics and NPU TTFT need separate serving validation using the same
+PD configuration as calibration and the original workload.
+
 ## Admission with a full prefix cache
 
 `tokenspeed_scheduler_full_cache_benchmark` measures a batch of long requests
