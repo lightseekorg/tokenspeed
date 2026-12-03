@@ -445,12 +445,13 @@ class ProducerLamport:
 
     WORLD_SIZE = 8
     ALL_REDUCE_WORLD_SIZES = (2, 4, 8)
-    # gfx1250 generic cap: Lamport measured fastest up to 128 rows of Kimi K3's
-    # paired MoE payload (7168 + 3584 BF16 per row, 2.6 MiB). It is a size
-    # budget, not a shape requirement; whole-tile payloads of any model qualify.
-    # The mailbox holds NUM_STAGES * world_size copies of the largest payload,
-    # so the full cap costs 63 MiB per rank at TP8.
-    ALL_REDUCE_MAX_NUMEL = 128 * 10752
+    # gfx1250 generic cap, a payload size measured on MI455X: up to 2688 KiB
+    # Lamport takes 0.5-0.9x RCCL's time at TP2, TP4 and TP8 (two trays); at
+    # TP4 it only ties RCCL from there to ~5.5 MiB and loses beyond, so the cap
+    # sits at the crossover. Whole-tile payloads of any shape qualify. The
+    # mailbox holds NUM_STAGES * world_size copies of the largest payload, so
+    # the full cap costs 63 MiB per rank at TP8.
+    ALL_REDUCE_MAX_NUMEL = (2688 << 10) // 2
     BLOCK_ELEMENTS = 512
     NUM_STAGES = 3
     NUM_SUBGROUPS = 1
@@ -458,7 +459,11 @@ class ProducerLamport:
 
     @staticmethod
     def supported(world_size: int, dtype: torch.dtype) -> bool:
-        """Whether K3's TP8 MoE window can use Lamport."""
+        """Whether K3's CDNA4 TP8 MoE window can use Lamport.
+
+        This is K3's own six-row window; generic all-reduces size their
+        mailbox with ``all_reduce_numel`` instead.
+        """
         return (
             current_platform().is_cdna4
             and world_size == ProducerLamport.WORLD_SIZE
@@ -620,8 +625,10 @@ def _iris_subgroup_any(flags):
     the whole lane mask only on wave64 (CDNA4) targets.
 
     Wave32 targets reduce the flags instead, since their lanes can hold
-    several; the reduction spans the workgroup. A per-element copy carries the
-    memory clobber there.
+    several; the reduction spans the workgroup. Without a clobber, LLVM hoisted
+    the peer reads out of the retry loop on wave32 (the gfx1250 Lamport codegen
+    test checks they stay in it), so a per-element v_mov copy, which does no
+    work, carries the memory clobber there.
 
     Args:
         flags: On wave64, exactly one int32 per lane (the instruction takes one

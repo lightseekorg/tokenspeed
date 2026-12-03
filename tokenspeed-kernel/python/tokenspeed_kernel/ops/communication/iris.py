@@ -326,14 +326,7 @@ class IrisAllReduce:
         assert tensor.dtype == self.dtype
         assert 0 < tensor.numel() <= self.staged_max_numel
         if self.lamport is not None and self.lamport.can_run(tensor.numel()):
-            # Vector accesses need an aligned tensor; ranks keep the same
-            # collective when a caller supplies an element-aligned view.
-            if tensor.data_ptr() % self.lamport.TRANSACTION_BYTES:
-                aligned = tensor.clone()
-                self.lamport.run(aligned, aligned)
-                tensor.copy_(aligned)
-            else:
-                self.lamport.run(tensor, tensor)
+            self._lamport_in_place(tensor)
         elif (
             self.tuned_staged is not None
             and tensor.numel() == self.tuned_staged.slots.shape[1]
@@ -357,6 +350,21 @@ class IrisAllReduce:
 
     def owns_outputs(self, tensors: tuple[torch.Tensor, ...]) -> bool:
         return self.producer is not None and self.producer.owns(tensors)
+
+    def _lamport_in_place(self, tensor: torch.Tensor) -> None:
+        """Reduce ``tensor`` in place through the Lamport mailbox.
+
+        Lamport's vector accesses need a 16-byte-aligned tensor. A view that is
+        only element-aligned goes through an aligned copy instead of another
+        protocol: the choice must depend on the payload size alone, so every
+        rank runs the same collective.
+        """
+        if tensor.data_ptr() % self.lamport.TRANSACTION_BYTES == 0:
+            self.lamport.run(tensor, tensor)
+            return
+        aligned = tensor.clone()
+        self.lamport.run(aligned, aligned)
+        tensor.copy_(aligned)
 
     def all_reduce_symmetric(
         self, tensors: tuple[torch.Tensor, ...]

@@ -55,9 +55,9 @@ advances a three-stage counter. Fusions sharing the one-shot mailbox keep its
 per-512-element stage counters; the TP8 two-shot owns its mailboxes and
 counters.
 On gfx1250, generic BF16 all-reduces at TP2, TP4 and TP8 own such a mailbox,
-sized from the prepared capacities up to 128 x 10752 elements. Staged and
-producer-direct payloads of whole 512-element tiles within it reduce through
-Lamport, and larger producer-direct payloads keep the pull. The choice depends
+sized from the prepared capacities up to 2688 KiB, the measured crossover with
+RCCL. Staged and producer-direct payloads of whole 512-element tiles within it
+reduce through Lamport, and larger producer-direct payloads keep the pull. The choice depends
 only on the payload size, so every rank picks the same protocol. The pull
 reads peer memory, which is slow across trays, so for a group spanning trays
 `AutoBackend` hands out producer-direct outputs only while the mailbox serves
