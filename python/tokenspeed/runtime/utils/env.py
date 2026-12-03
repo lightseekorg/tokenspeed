@@ -361,6 +361,10 @@ class Envs:
     # Independent projection groups retain attention's local token ownership.
     TOKENSPEED_KIMI_K3_QKV_PROJ_TP_SIZE = EnvInt(1)
     TOKENSPEED_KIMI_K3_O_PROJ_TP_SIZE = EnvInt(1)
+    # A KVP decode that projects its values as it merges projects every
+    # gathered head's partial first, so the exchange carries 128-wide values
+    # instead of 512-wide latents; every rank holds its group's w_vc.
+    TOKENSPEED_KVP_PROJECT_FIRST = EnvBool(False)
 
     # Scheduler
     # The ts-host binary each engine rank runs; by default the one installed

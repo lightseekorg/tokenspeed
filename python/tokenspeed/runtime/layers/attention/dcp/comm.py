@@ -69,12 +69,15 @@ class ValueProjection:
     """An MLA decode's value projection, which a KVP combine may apply as it merges.
 
     ``out = (latent @ weight) * sigmoid(gate)`` per local head, as
-    ``mla_project_value`` computes it.
+    ``mla_project_value`` computes it. ``group_weight``, the ``weight`` of
+    every group rank's heads in gathered-head order, lets the combine project
+    each partial before the exchange instead.
     """
 
     weight: torch.Tensor
     gate: torch.Tensor | None
     out: torch.Tensor
+    group_weight: torch.Tensor | None = None
 
 
 def prepare_decode_exchange(
@@ -448,7 +451,10 @@ def combine_project_attention_partials(
 
     The combine is :func:`combine_attention_partials`'s. A group with a
     prepared fused value tail runs both in one launch, bit for bit; otherwise
-    the combine and ``mla_project_value`` run in turn.
+    the combine and ``mla_project_value`` run in turn. With
+    ``projection.group_weight`` every partial is projected first, so the
+    exchange and combine carry value rows a quarter of the latent's width;
+    the merge is linear, so only rounding differs.
 
     Args:
         local_output: This rank's partials of every gathered head,
@@ -469,6 +475,26 @@ def combine_project_attention_partials(
         return tail(
             local_output, lse, projection.weight, projection.gate, projection.out
         )
+    if projection.group_weight is not None:
+        tokens, gathered_heads, _ = local_output.shape
+        values = mla_project_value(
+            local_output.to(projection.out.dtype), projection.group_weight
+        )
+        combined = combine_attention_partials(
+            values.view(tokens, gathered_heads, -1),
+            lse,
+            group=group,
+            rank=rank,
+            sink=None,
+            keep_all_heads=False,
+        )
+        out = projection.out
+        out.copy_(combined.view(out.shape))
+        if projection.gate is not None:
+            from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
+
+            sigmoid_mul(out, projection.gate)
+        return out
     latent = combine_attention_partials(
         local_output,
         lse,

@@ -1893,6 +1893,8 @@ def build_device_side(
             torch.device(server_args.device, gpu_id),
         )
         if server_args.mapping.attn.has_kvp:
+            kvp_group = tuple(server_args.mapping.attn.kvp_group)
+            project_first = envs.TOKENSPEED_KVP_PROJECT_FIRST.get()
             # A fused decode value tail for the attentions that project as they merge.
             value_heads = set()
             # The DSA attentions' owned decode top-k gathers float words.
@@ -1906,8 +1908,10 @@ def build_device_side(
                     float_words = True
                     if module.owned_decode_value_weight() is not None:
                         value_heads.add(module.num_local_heads)
+                        if project_first:
+                            module.prepare_group_value_weight(kvp_group)
             prepare_decode_exchange(
-                tuple(server_args.mapping.attn.kvp_group),
+                kvp_group,
                 (
                     server_args.distributed_timeout_seconds
                     if server_args.distributed_timeout_seconds is not None

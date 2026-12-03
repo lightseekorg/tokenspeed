@@ -54,7 +54,7 @@ from transformers import PretrainedConfig
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.distributed.comm_manager import CommManager
-from tokenspeed.runtime.distributed.comm_ops import all_gather_single
+from tokenspeed.runtime.distributed.comm_ops import all_gather, all_gather_single
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     break_point,
     current_valid_rows,
@@ -1971,7 +1971,10 @@ class GlmDsaSparseAttentionMixin:
             value_weight = None
         if value_weight is not None:
             owned["value_projection"] = ValueProjection(
-                weight=value_weight, gate=output_gate, out=output
+                weight=value_weight,
+                gate=output_gate,
+                out=output,
+                group_weight=self._group_value_weight,
             )
         attn_output = self.attn_mqa(
             Q,
@@ -1997,6 +2000,25 @@ class GlmDsaSparseAttentionMixin:
         values project after it.
         """
         return None
+
+    # Every KVP group rank's owned_decode_value_weight, once gathered.
+    _group_value_weight: torch.Tensor | None = None
+
+    def prepare_group_value_weight(self, group: tuple[int, ...]) -> None:
+        """Gather ``owned_decode_value_weight`` from every rank of the KVP
+        ``group``, in gathered-head order, so the decode combine projects each
+        partial before the exchange (``ValueProjection.group_weight``).
+
+        Collective over ``group``: every rank calls it at the same point,
+        before graph capture and before the KV cache is sized.
+        """
+        weight = self.owned_decode_value_weight()
+        if weight is None:
+            return
+        k_major = weight.transpose(1, 2).is_contiguous()
+        stored = weight.transpose(1, 2) if k_major else weight.contiguous()
+        gathered = all_gather(stored, group, dim=0)
+        self._group_value_weight = gathered.transpose(1, 2) if k_major else gathered
 
     def project_latent_values(
         self,
