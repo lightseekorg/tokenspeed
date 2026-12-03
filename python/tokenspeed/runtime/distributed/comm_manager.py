@@ -716,8 +716,7 @@ class CommManager:
     # ---- Fused allreduce+norm ----
 
     def use_all_reduce_norm_fusion(self, is_moe: bool) -> bool:
-        """Whether an all-reduce in the ``is_moe`` layer layout may fuse with
-        the norm after it."""
+        """Whether the ``is_moe`` layout's all-reduce may fuse with the next norm."""
         from tokenspeed.runtime.utils.env import global_server_args_dict
 
         # A query-sharded model's rows are never replicated at the
@@ -730,9 +729,10 @@ class CommManager:
         )
 
     def should_fuse(self, num_tokens: int) -> bool:
-        """Whether this layer's own all-reduces fuse with the norm after them:
-        after attention, after the MLP (``post_mlp_fused`` then leaves the
-        reduction to the next layer's input norm) and at the final norm.
+        """Whether this layer's all-reduces fuse with the following norm.
+
+        They fuse after attention, after the MLP (``post_mlp_fused`` then leaves
+        the reduction to the next layer's input norm) and at the final norm.
 
         The trainer-order switches veto it at the point that relies on the
         veto, not only in ``resolve_numerics``: the unfused boundary norm needs
@@ -743,8 +743,7 @@ class CommManager:
         return self._should_fuse(num_tokens, is_moe=self.is_moe)
 
     def should_fuse_input(self, num_tokens: int) -> bool:
-        """Whether this layer's input norm completes the all-reduce that the
-        producer of its input left pending.
+        """Whether the input norm completes the producer's pending all-reduce.
 
         The producer decided by its own layout: the previous layer in
         ``post_mlp_fused``, so a layer whose MLP layout differs (a MoE layer

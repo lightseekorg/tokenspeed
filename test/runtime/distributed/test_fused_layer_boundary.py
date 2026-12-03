@@ -70,6 +70,14 @@ def _reference(x, attn, mlp, norm_weights):
 
 
 def _forward(rank, mapping, layers, x, attn, mlp, norm_weights, fusion):
+    """This rank's pass of the layer stack, returning the final-norm hidden states.
+
+    ``layers`` gives each layer's ``is_moe``: a dense MLP multiplies this rank's
+    partial weight, as the attention output projection does, and a MoE MLP the
+    whole weight, so a dense-to-MoE or MoE-to-dense boundary changes the layout
+    of the producer whose all-reduce the next input norm completes. ``fusion``
+    sets ``enable_allreduce_fusion`` for the whole pass.
+    """
     from tokenspeed.runtime.distributed.comm_manager import CommManager
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -124,6 +132,12 @@ def _forward(rank, mapping, layers, x, attn, mlp, norm_weights, fusion):
 
 
 def _worker(rank, port, layers, num_tokens):
+    """One spawned rank: run ``layers`` over ``num_tokens`` in both fusion modes.
+
+    Each rank builds the same random inputs, runs the stack unfused and fused,
+    compares both results with the single-rank fp32 reference and then destroys
+    its process group.
+    """
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager as pg_manager,
