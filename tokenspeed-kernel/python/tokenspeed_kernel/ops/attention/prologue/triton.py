@@ -129,6 +129,18 @@ def _row_inv_rms(
 
 
 @triton.jit
+def _amd_fma_to_fp16(x, scale, addend):
+    return tl.inline_asm_elementwise(
+        "v_fma_mixlo_f16 $0, $1, $2, $3",
+        constraints="=v,v,v,v",
+        args=[x, scale, addend],
+        dtype=tl.float16,
+        is_pure=True,
+        pack=1,
+    ).to(tl.float32)
+
+
+@triton.jit
 def _gqa_prologue_tile(
     src,
     weight_ptr,
@@ -142,6 +154,7 @@ def _gqa_prologue_tile(
     eps: tl.constexpr,
     HAS_NORM: tl.constexpr,
     ROUND_BEFORE_ROPE: tl.constexpr,
+    DIRECT_FP16_ROUNDING: tl.constexpr,
     IS_NEOX: tl.constexpr,
     BLOCK: tl.constexpr,
     HALF_BLOCK: tl.constexpr,
@@ -174,17 +187,34 @@ def _gqa_prologue_tile(
         # Adding +0.0 would turn a -0.0 weight into +0.0.
         if weight_offset != 0.0:
             w, w1, w2 = w + weight_offset, w1 + weight_offset, w2 + weight_offset
-        rows = rows * inv_rms[:, None] * w[None, :]
-        x1 = x1 * inv_rms[:, None] * w1[None, :]
-        x2 = x2 * inv_rms[:, None] * w2[None, :]
-        if ROUND_BEFORE_ROPE:
-            dtype = src.dtype.element_ty
-            rows = rows.to(dtype).to(tl.float32)
-            x1 = x1.to(dtype).to(tl.float32)
-            x2 = x2.to(dtype).to(tl.float32)
-    # The association the CUDA embedding.rope kernel compiles to.
-    o1 = tl.fma(x1, cos, -x2 * sin)
-    o2 = tl.fma(x2, cos, x1 * sin)
+        rows = rows * inv_rms[:, None]
+        x1 = x1 * inv_rms[:, None]
+        x2 = x2 * inv_rms[:, None]
+        if ROUND_BEFORE_ROPE and DIRECT_FP16_ROUNDING:
+            # On gfx950, qk_rmsnorm rounds the final multiply directly to
+            # FP16. Use its negative-zero addend to preserve signed zero.
+            rows = _amd_fma_to_fp16(rows, w[None, :], -0.0)
+            x1 = _amd_fma_to_fp16(x1, w1[None, :], -0.0)
+            x2 = _amd_fma_to_fp16(x2, w2[None, :], -0.0)
+        else:
+            rows = rows * w[None, :]
+            x1 = x1 * w1[None, :]
+            x2 = x2 * w2[None, :]
+            if ROUND_BEFORE_ROPE:
+                dtype = src.dtype.element_ty
+                rows = rows.to(dtype).to(tl.float32)
+                x1 = x1.to(dtype).to(tl.float32)
+                x2 = x2.to(dtype).to(tl.float32)
+    if half_rotary > 0 and DIRECT_FP16_ROUNDING:
+        # On gfx950, embedding.rope rounds the FMA directly to FP16.
+        # Fusing more token rows can otherwise introduce an FP32 rounding.
+        cos = cos.to(tl.float32)
+        o1 = _amd_fma_to_fp16(x1, cos, -x2 * sin)
+        o2 = _amd_fma_to_fp16(x2, cos, x1 * sin)
+    else:
+        # The association the CUDA embedding.rope kernel compiles to.
+        o1 = tl.fma(x1, cos, -x2 * sin)
+        o2 = tl.fma(x2, cos, x1 * sin)
     return rows, o1, o2, i1, i2, half_mask
 
 
@@ -364,6 +394,7 @@ def _gqa_prologue_kernel(
     eps: tl.constexpr,
     HAS_NORM: tl.constexpr,
     ROUND_BEFORE_ROPE: tl.constexpr,
+    DIRECT_FP16_ROUNDING: tl.constexpr,
     IS_NEOX: tl.constexpr,
     MROPE_ROWS: tl.constexpr,
     INTERLEAVED: tl.constexpr,
@@ -435,6 +466,7 @@ def _gqa_prologue_kernel(
             eps,
             HAS_NORM,
             ROUND_BEFORE_ROPE,
+            DIRECT_FP16_ROUNDING,
             IS_NEOX,
             BLOCK,
             HALF_BLOCK,
@@ -488,6 +520,7 @@ def _gqa_prologue_kernel(
             eps,
             HAS_NORM,
             ROUND_BEFORE_ROPE,
+            DIRECT_FP16_ROUNDING,
             IS_NEOX,
             BLOCK,
             HALF_BLOCK,
@@ -1017,6 +1050,11 @@ def triton_gqa_prologue(
             and (q.dim() != 3 or q.stride(1) % 2 == 0)
         )
         kernel = _gqa_prologue_fp4_parallel_kernel if parallel else _gqa_prologue_kernel
+        launch_options = {"launch_pdl": True} if enable_pdl else {}
+        if not parallel:
+            launch_options["DIRECT_FP16_ROUNDING"] = (
+                fp4 and platform.is_cdna4 and q.dtype == torch.float16
+            )
         kernel_launcher(
             kernel,
             (triton.cdiv(num_tokens, block_t), num_q_heads + num_kv_heads),
@@ -1080,7 +1118,7 @@ def triton_gqa_prologue(
             HALF_BLOCK=max(triton.next_power_of_2(half_rotary), 1),
             ENABLE_PDL=enable_pdl,
             num_warps=4,
-            **({"launch_pdl": True} if enable_pdl else {}),
+            **launch_options,
         )
     return GQAPrologueOutput(
         q=q_out, k=k_out if return_kv else None, v=v if return_kv else None
