@@ -127,10 +127,7 @@ class _Harness:
             dtype=torch.bool,
             device=DEV,
         )
-        # Executor's per-row request-end buffer passed to bind_request_stop_flags;
-        # KDA reads only the stop flags and leaves this buffer untouched.
-        self.request_ends = torch.zeros(config.max_bs, dtype=torch.int32, device=DEV)
-        self.backend.bind_request_stop_flags(self.stopped, self.request_ends)
+        self.backend.bind_request_stop_flags(self.stopped)
         # The executor's per-row slot vectors, adjacent as in InputBuffers so
         # one upload stages a forward's rows (stage_rows): each row's
         # execution slot, the padding slot past the batch, then each row's
@@ -2208,7 +2205,6 @@ def test_permuted_execution_slots_commit_like_request_row_slots():
         lengths[9] += max(1, accepted[0])
 
     assert not permuted.backend._replay_length[[0, rows - 1]].any()
-    assert not permuted.request_ends.any()
 
 
 @pytest.mark.parametrize(
@@ -2680,52 +2676,3 @@ def test_fold_deferred_state_handles_subset_groups_and_varied_victim_counts():
                 dense[others], before[layer][others], atol=0, rtol=0
             )
     assert harness.backend._replay_length[[2, 3]].flatten().tolist() == [0, 0]
-
-
-@pytest.mark.parametrize("bad_delta", [-1, 1])
-def test_fold_deferred_state_raises_on_invalid_count_without_corrupting_state(
-    bad_delta,
-):
-    """Out-of-range replay_length aborts fold_deferred_state without corrupting pages or clearing counts."""
-    harness = _Harness(draft_tokens=T, seed=1509)
-    pool = harness.pool
-    _seed_retained_history(harness, slot=2, length=3)
-    bad_count = -1 if bad_delta < 0 else harness.backend._retained_capacity + 1
-    harness.backend._replay_length[2].fill_(bad_count)
-    before = {
-        layer: pool.get_component(layer, "recurrent_state").clone()
-        for layer in harness.layer_ids
-    }
-    folds = {
-        group_id: torch.tensor([[2 + group, 2]], dtype=torch.int32)
-        for group, group_id in enumerate(_STATE_GROUPS)
-    }
-    with pytest.raises(RuntimeError, match="outside valid range"):
-        harness.backend.fold_deferred_state(folds, stream=torch.cuda.current_stream())
-    for layer in harness.layer_ids:
-        torch.testing.assert_close(
-            pool.get_component(layer, "recurrent_state"), before[layer], atol=0, rtol=0
-        )
-    assert int(harness.backend._replay_length[2].item()) == bad_count
-
-    # Repair the count and verify a subsequent fold succeeds cleanly.
-    harness.backend._replay_length[2].fill_(3)
-    expected = {
-        layer: _logical_state(
-            harness,
-            layer,
-            [2 + _STATE_GROUPS.index(pool.state_group_by_layer[layer])],
-            [2],
-        )
-        for layer in harness.layer_ids
-    }
-    harness.backend.fold_deferred_state(folds, stream=torch.cuda.current_stream())
-    for layer in harness.layer_ids:
-        page = 2 + _STATE_GROUPS.index(pool.state_group_by_layer[layer])
-        torch.testing.assert_close(
-            pool.get_component(layer, "recurrent_state")[[page]].float(),
-            expected[layer],
-            atol=2e-6,
-            rtol=2e-5,
-        )
-    assert int(harness.backend._replay_length[2].item()) == 0

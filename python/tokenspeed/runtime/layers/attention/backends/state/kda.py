@@ -476,12 +476,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         return frozenset(self._state_groups())
 
     @override
-    def bind_request_stop_flags(
-        self, stopped: torch.Tensor, request_ends: torch.Tensor
-    ) -> None:
-        # The decode commit reads only the stop flags: it folds an ended
-        # request's records in the same launch, so it never raises a row of
-        # request_ends.
+    def bind_request_stop_flags(self, stopped: torch.Tensor) -> None:
         if stopped.ndim != 1 or stopped.dtype != torch.bool:
             raise ValueError("request stop flags must be a bool vector")
         self._request_stopped = stopped
@@ -494,7 +489,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
 
         Each group in ``state_folds`` maps to an ``(n, 2)`` int32 CPU tensor of
         ``(page_id, execution_slot)``. Clears the listed execution slots' shared
-        counts once after the checked cross-layer fold completes.
+        counts once after the cross-layer fold completes.
         """
         if self._retained_records is None or not state_folds:
             return
@@ -515,26 +510,23 @@ class KdaAttnBackend(CapacityPrefillBackend):
             return
         num_starts = len(group_starts)
         with stream_scope(stream):
-            # One pinned H2D copy of CSR group starts, pages, execution slots
-            # and a zeroed INT32 (3,) fault record keeps retraction at 4 ops.
+            # One pinned H2D copy of CSR group starts, pages and execution slots
+            # keeps retraction asynchronous at 3 ops.
             packed = torch.cat(
                 (
                     torch.tensor(group_starts, dtype=torch.int32),
                     *page_parts,
                     *slot_parts,
-                    torch.zeros(3, dtype=torch.int32),
                 )
             )
             packed = packed.pin_memory().to(self.device, non_blocking=True)
             pages = packed[num_starts : num_starts + total_rows]
-            slots = packed[num_starts + total_rows : num_starts + 2 * total_rows]
-            fault_record = packed[-3:]
+            slots = packed[num_starts + total_rows :]
             self._materialize_retained_rows(
                 packed[:num_starts],
                 pages,
                 slots,
                 max_group_rows=max_group_rows,
-                fault_record=fault_record,
             )
             kda_reset_retained_length(
                 self._replay_length,
@@ -550,9 +542,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
         record_slots: torch.Tensor,
         *,
         max_group_rows: int,
-        fault_record: torch.Tensor | None = None,
     ) -> None:
-        """Launch the checked cross-layer fold over CSR-grouped ``(page, slot)`` rows."""
+        """Launch the cross-layer fold over CSR-grouped ``(page, slot)`` rows."""
         correction, key, decay = self._retained_records.unbind(2)
         _, _, heads, capacity, dim = correction.shape
         self._batched_materialize_kernel(
@@ -571,8 +562,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
             num_heads=heads,
             head_dim=dim,
             recurrent_state_dtype=self._retained_state_dtype,
-            check_fault=True,
-            fault_record=fault_record,
         )
 
     def _prepare_prefill_state_inputs(
@@ -597,15 +586,11 @@ class KdaAttnBackend(CapacityPrefillBackend):
             # Extend rows lead the forward; padding rows read the padding slot.
             slots = self._execution_slots[: live_indices.numel()]
             history = self._history_for_rows(layer_id, live_indices, slots)
-            # No host check, so a prefill never waits on the device: the
-            # commit keeps every count within the history, and the retraction
-            # fold (fold_deferred_state) still checks the counts it reads.
             kda_materialize_retained_state(
                 recurrent,
                 history=history,
                 source_indices=source_indices,
                 recurrent_layout=self.kda_recurrent_layout,
-                check_fault=False,
             )
             # The scan starts from the gathered logical state and stores a
             # dense one into the live page, so these rows' execution slots
@@ -730,19 +715,26 @@ class KdaAttnBackend(CapacityPrefillBackend):
                     torch.zeros(2, dtype=torch.int32, device=self.device),
                     self._decode_execution_slots[:1],
                 )
-                # The checked fold launch, as fold_deferred_state runs it; its
-                # one host read here happens before serving starts.
+                # Compile the retraction fold and reset launches before serving.
+                pad_page = torch.full(
+                    (1,), self.pad_slot_id, dtype=torch.int32, device=self.device
+                )
+                pad_slot = torch.zeros(1, dtype=torch.int32, device=self.device)
                 self._materialize_retained_rows(
                     torch.zeros(
                         len(self._replay_group_ids) + 1,
                         dtype=torch.int32,
                         device=self.device,
                     ),
-                    torch.full(
-                        (1,), self.pad_slot_id, dtype=torch.int32, device=self.device
-                    ),
-                    torch.zeros(1, dtype=torch.int32, device=self.device),
+                    pad_page,
+                    pad_slot,
                     max_group_rows=1,
+                )
+                kda_reset_retained_length(
+                    self._replay_length,
+                    write_indices=pad_page,
+                    record_slots=pad_slot,
+                    page_count=self._state_page_count(),
                 )
 
         self._replay_workspace_ready = True

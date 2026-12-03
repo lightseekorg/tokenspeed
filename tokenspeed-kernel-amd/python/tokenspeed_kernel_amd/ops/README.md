@@ -2674,14 +2674,11 @@ carried record slot's count once (`eff + acceptance`, or `0` if stopped).
 Uncarried rows (padding, masked overlap, invalid pages) keep their counts.
 
 Prefill materializes gathered dense inputs via `retained_materialize_kernel`
-(unchecked) and clears counts once after the last layer via
-`retained_reset_length_kernel`. Retraction folds all layers' victims in one
-checked `retained_batched_materialize_kernel` launch over CSR group slices,
-followed by one reset. Both kernels use wave64 on gfx950 and wave32 on gfx1250,
-skip out-of-range counts, and with `CHECK_FAULT=True` record the first fault
-via `gl.atomic_cas` into an ephemeral or caller-zeroed `fault_record` INT32
-`(3,)` triple so the host raises `RuntimeError`. Counts carry no generation
-stamp.
+and clears counts once after the last layer via `retained_reset_length_kernel`.
+Retraction folds all layers' victims asynchronously in one
+`retained_batched_materialize_kernel` launch over CSR group slices, followed by
+one reset. Both kernels use wave64 on gfx950 and wave32 on gfx1250 and skip
+out-of-range counts without modifying state. Counts carry no generation stamp.
 
 
 ## Transform

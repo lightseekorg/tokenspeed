@@ -21,9 +21,6 @@
 """Retained serving contract: batched prepare, public verify, gathered endpoints,
 batched commit."""
 
-import re
-import threading
-
 import pytest
 import torch
 from kda_retained_reference import prepare_history
@@ -189,15 +186,8 @@ def _launch_fold(
     length,
     *,
     state_dtype=torch.float32,
-    **kwargs,
 ):
-    """Run one batched fold, checked unless kwargs say otherwise.
-
-    The routing lists become INT32 vectors, max_group_rows is the longest
-    group slice, and the geometry is that of the
-    [slots, layers, heads, capacity, dim] records. kwargs (check_fault,
-    fault_record) pass through to the launch.
-    """
+    """Run one batched fold over INT32 CSR routing lists."""
     slots, _, heads, capacity, dim = records[0].shape
 
     def vector(values):
@@ -219,7 +209,6 @@ def _launch_fold(
         num_heads=heads,
         head_dim=dim,
         recurrent_state_dtype=state_dtype,
-        **kwargs,
     )
 
 
@@ -293,180 +282,6 @@ def test_materialize_rectangular_rows_use_request_slots_and_keep_counts(layout):
         page_count=8,
     )
     assert history.length[:, 0].tolist() == [0, 0, 0]
-
-
-class _FaultCase:
-    """A fold and a gather of one history whose slot 2 count is switchable.
-
-    Row 0 owns slot 2; ``bad`` lies outside the history and ``good`` within it.
-    """
-
-    def __init__(self, capacity=8, bad=9, good=3):
-        self.history = _history(capacity=capacity)
-        self.capacity, self.bad, self.good = capacity, bad, good
-        self.pages = torch.tensor([3, 4, 5, 6], device="cuda", dtype=torch.int32)
-        self.state = torch.randn(8, 2, 128, 128, device="cuda", dtype=torch.float32)
-        self.gathered = torch.randn(4, 2, 128, 128, device="cuda", dtype=torch.float32)
-        self.state_base = self.state.clone()
-        self.gathered_base = self.gathered.clone()
-        self.args = _fold_page_args(self.state, self.history, self.pages)
-        self.fold = _resolve_fold()
-        self.history.length[2] = bad
-
-    def run(self, **kwargs):
-        self.fold(**self.args, **kwargs)
-        kda.kda_materialize_retained_state(
-            self.gathered,
-            history=self.history,
-            source_indices=self.pages,
-            recurrent_layout="v_major",
-            **kwargs,
-        )
-
-    def restore(self):
-        self.state.copy_(self.state_base)
-        self.gathered.copy_(self.gathered_base)
-
-    def assert_untouched(self):
-        torch.testing.assert_close(self.state, self.state_base, atol=0, rtol=0)
-        torch.testing.assert_close(self.gathered, self.gathered_base, atol=0, rtol=0)
-
-    def message(self):
-        return re.escape(
-            f"length {self.bad} for record slot 2 is outside valid range "
-            f"[0, {self.capacity}]"
-        )
-
-    def run_valid_checked(self):
-        """Run a valid checked fold and gather and check their results."""
-        self.restore()
-        self.history.length[2] = self.good
-        self.run()
-        expected = self.state_base.clone()
-        expected[3] = _endpoint(self.state_base[3], self.history, 2, self.good)
-        torch.testing.assert_close(self.state, expected, atol=2e-6, rtol=2e-6)
-        expected = self.gathered_base.clone()
-        expected[0] = _endpoint(self.gathered_base[0], self.history, 2, self.good)
-        torch.testing.assert_close(self.gathered, expected, atol=2e-6, rtol=2e-6)
-        self.restore()
-        self.history.length[2] = self.bad
-
-
-def test_unchecked_and_captured_faults_never_reach_a_checked_launch():
-    """Faults no host check reads leave later checked launches clean.
-
-    check_fault=False and CUDA graph capture launch without a host check;
-    neither may raise, modify state or make a later valid checked launch
-    raise. A checked fault raises with its own slot, count and capacity, and
-    a valid checked launch after it succeeds.
-    """
-    case = _FaultCase()
-    case.run_valid_checked()
-
-    case.run(check_fault=False)
-    torch.cuda.synchronize()
-    case.assert_untouched()
-    case.run_valid_checked()
-
-    # A launch captured with or without a check cannot run one on the host.
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        case.run()
-        case.run(check_fault=False)
-    case.assert_untouched()
-    # An eager checked launch between capture and the first replay.
-    case.run_valid_checked()
-    graph.replay()
-    torch.cuda.synchronize()
-    case.assert_untouched()
-    case.run_valid_checked()
-    # A replay that reads valid counts still folds them, once per captured
-    # launch.
-    case.history.length[2] = case.good
-    graph.replay()
-    torch.cuda.synchronize()
-    expected = case.state_base.clone()
-    for _ in range(2):
-        expected[3] = _endpoint(expected[3], case.history, 2, case.good)
-    torch.testing.assert_close(case.state, expected, atol=1e-5, rtol=1e-5)
-    case.restore()
-    case.history.length[2] = case.bad
-
-    with pytest.raises(RuntimeError, match=case.message()):
-        case.fold(**case.args)
-    with pytest.raises(RuntimeError, match=case.message()):
-        kda.kda_materialize_retained_state(
-            case.gathered,
-            history=case.history,
-            source_indices=case.pages,
-            recurrent_layout="v_major",
-        )
-    case.assert_untouched()
-    case.run_valid_checked()
-
-
-def test_checked_faults_on_concurrent_streams_stay_with_their_launch():
-    """Checked launches on separate streams and threads never share a fault."""
-    cases = [_FaultCase(), _FaultCase(capacity=16, bad=17, good=5), _FaultCase()]
-    valid = cases[2]
-    # Compile both checked entry points for each capacity before the threads
-    # start. Valid counts run the fold and the gather alike; a faulting fold
-    # would raise before its gather compiles.
-    for case in cases:
-        case.run_valid_checked()
-    valid.history.length[2] = valid.good
-    expected_state = valid.state_base.clone()
-    expected_state[3] = _endpoint(valid.state_base[3], valid.history, 2, valid.good)
-    expected_gathered = valid.gathered_base.clone()
-    expected_gathered[0] = _endpoint(
-        valid.gathered_base[0], valid.history, 2, valid.good
-    )
-    torch.cuda.synchronize()
-
-    barrier = threading.Barrier(len(cases))
-    failures = []
-
-    def worker(case, stream):
-        try:
-            with torch.cuda.stream(stream):
-                barrier.wait()
-                for _ in range(16):
-                    if case is valid:
-                        case.restore()
-                        case.run()
-                        torch.testing.assert_close(
-                            case.state, expected_state, atol=2e-6, rtol=2e-6
-                        )
-                        torch.testing.assert_close(
-                            case.gathered, expected_gathered, atol=2e-6, rtol=2e-6
-                        )
-                        continue
-                    with pytest.raises(RuntimeError, match=case.message()):
-                        case.fold(**case.args)
-                    with pytest.raises(RuntimeError, match=case.message()):
-                        kda.kda_materialize_retained_state(
-                            case.gathered,
-                            history=case.history,
-                            source_indices=case.pages,
-                            recurrent_layout="v_major",
-                        )
-                stream.synchronize()
-        except BaseException as error:
-            failures.append(error)
-
-    threads = [
-        threading.Thread(target=worker, args=(case, torch.cuda.Stream()))
-        for case in cases
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    torch.cuda.synchronize()
-    assert not failures, failures
-    for case in cases[:2]:
-        case.assert_untouched()
-        case.run_valid_checked()
 
 
 def _fold(base, records, slot, layer, count):
@@ -629,7 +444,7 @@ def _resolve_commit():
 
 @pytest.mark.parametrize("window", [1, 4])
 @pytest.mark.parametrize("padded", [False, True])
-def test_batched_retained_commit_packed_groups_and_stamps(window, padded):
+def test_batched_retained_commit_packed_groups_and_padding(window, padded):
     args, keepalive, actual, expected = _commit_case(window)
     if not padded:
         # Trim the trailing padding row when testing an unpadded batch.
@@ -1163,12 +978,18 @@ def test_retained_commit_does_not_specialize_dynamic_metadata():
     args["accepted_length"].fill_(1)
     commit(**args)
     kernels, _ = _kernels()
-    # A mixed forward's decode rows follow its extend rows in the request rows:
-    # their contiguous view starts one INT32 past a 16-byte boundary.
+    # A mixed forward's decode rows follow its extend rows in both request_slots
+    # and accepted_length: their contiguous views start one INT32 past a 16-byte
+    # boundary.
     rows = torch.zeros(5, device="cuda", dtype=torch.int32)[1:]
     rows.copy_(args["request_slots"])
     assert rows.data_ptr() % 16 != 0
-    offset = dict(args, request_slots=rows)
+    accepted_offset = torch.ones(5, device="cuda", dtype=torch.int32)[1:]
+    accepted_offset.copy_(args["accepted_length"])
+    assert accepted_offset.data_ptr() % 16 != 0
+    offset_slots = dict(args, request_slots=rows)
+    offset_accepted = dict(args, accepted_length=accepted_offset)
+    offset_both = dict(args, accepted_length=accepted_offset, request_slots=rows)
     slots = args["request_slots"]
     strided = dict(args, request_slots=torch.stack((slots, slots), 1)[:, 0])
     shorter = dict(
@@ -1183,7 +1004,9 @@ def test_retained_commit_does_not_specialize_dynamic_metadata():
     with assert_no_triton_compile(
         kernels.retained_batched_conv_kernel, kernels.retained_batched_publish_kernel
     ):
-        commit(**offset)
+        commit(**offset_slots)
+        commit(**offset_accepted)
+        commit(**offset_both)
         commit(**strided)
         commit(**shorter)
         # Serving packs each [groups, batch] page table contiguously at the
@@ -1576,18 +1399,15 @@ def test_batched_materialize_multi_group_varied_victims_matches_reference(state_
 
 
 @pytest.mark.parametrize("bad_count", [-1, 17])
-def test_materialize_invalid_count_raises_and_leaves_state_untouched(bad_count):
-    """Invalid replay_length raises RuntimeError on host without corrupting state.
-
-    A valid checked launch after the fault succeeds.
-    """
+def test_materialize_invalid_count_leaves_state_untouched(bad_count):
+    """Out-of-range replay_length leaves dense state untouched without failing."""
     capacity = 16
     history = _history(capacity=capacity)
     history.length[:, 0] = torch.tensor(
         [0, bad_count, 2], dtype=torch.int32, device="cuda"
     )
 
-    # 1. Single-layer gathered materialize
+    # 1. Single-layer gathered materialize skips out-of-range counts cleanly.
     reads = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
     history_sub = kda.KdaRetainedHistory(
         history.correction,
@@ -1599,16 +1419,15 @@ def test_materialize_invalid_count_raises_and_leaves_state_untouched(bad_count):
     )
     gathered = torch.randn(2, 2, 128, 128, device="cuda", dtype=torch.float32)
     before = gathered.clone()
-    with pytest.raises(RuntimeError, match="outside valid range"):
-        kda.kda_materialize_retained_state(
-            gathered,
-            history=history_sub,
-            source_indices=reads,
-            recurrent_layout="v_major",
-        )
+    kda.kda_materialize_retained_state(
+        gathered,
+        history=history_sub,
+        source_indices=reads,
+        recurrent_layout="v_major",
+    )
     torch.testing.assert_close(gathered[0], before[0], atol=0, rtol=0)
 
-    # 2. Batched materialize of slot 1 into page 2
+    # 2. Batched materialize skips out-of-range counts cleanly.
     state = torch.randn(6, 2, 128, 128, device="cuda", dtype=torch.float32)
     state_before = state.clone()
     records = tuple(
@@ -1621,115 +1440,98 @@ def test_materialize_invalid_count_raises_and_leaves_state_untouched(bad_count):
             _fold_descriptors([state]), [0], [0, 1], [2], [1], records, history.length
         )
 
-    with pytest.raises(RuntimeError, match="outside valid range"):
-        fold()
+    fold()
     torch.testing.assert_close(state, state_before, atol=0, rtol=0)
 
-    # A valid checked launch after a caught fault succeeds.
+    # A valid count folds normally afterward.
     history.length[1] = 2
     expected = _fold(state[2], records, 1, 0, 2)
     fold()
     torch.testing.assert_close(state[2], expected, atol=2e-6, rtol=2e-6)
 
 
-def test_batched_materialize_records_faults_in_a_caller_zeroed_fault_record():
-    """A checked fold writes its fault into a caller-zeroed fault_record.
-
-    An unchecked fold leaves a valid record untouched, and a malformed record
-    raises ValueError whether or not the launch is checked or has work.
-    """
-    torch.manual_seed(43)
-    state = torch.randn(4, 2, 128, 128, device="cuda", dtype=torch.float32)
-    state_before = state.clone()
-    records = _fold_records(2, 1, scale=0.2, decay=0.85)
-    capacity = records[0].shape[3]
-    replay_length = torch.tensor(
-        [[0], [capacity + 1]], dtype=torch.int32, device="cuda"
-    )
-    descriptors = _fold_descriptors([state])
-
-    def fold(fault_record, group_starts=(0, 1), pages=(2,), slots=(1,), **kwargs):
-        _launch_fold(
-            descriptors,
-            [0],
-            list(group_starts),
-            list(pages),
-            list(slots),
-            records,
-            replay_length,
-            fault_record=fault_record,
-            **kwargs,
-        )
-
-    def zeroed():
-        return torch.zeros(3, dtype=torch.int32, device="cuda")
-
-    fault_record = zeroed()
-    with pytest.raises(RuntimeError, match="outside valid range"):
-        fold(fault_record)
-    assert fault_record.tolist() == [1, 1, capacity + 1]
-    torch.testing.assert_close(state, state_before, atol=0, rtol=0)
-
-    fault_record = zeroed()
-    fold(fault_record, check_fault=False)
-    torch.cuda.synchronize()
-    assert fault_record.tolist() == [0, 0, 0]
-    torch.testing.assert_close(state, state_before, atol=0, rtol=0)
-
-    replay_length[1] = 2
-    expected = _fold(state[2], records, 1, 0, 2)
-    fault_record = zeroed()
-    fold(fault_record)
-    assert fault_record.tolist() == [0, 0, 0]
-    torch.testing.assert_close(state[2], expected, atol=2e-6, rtol=2e-6)
-
-    malformed = (
-        torch.zeros(4, dtype=torch.int32, device="cuda"),
-        torch.zeros(3, dtype=torch.int64, device="cuda"),
-        torch.zeros(3, dtype=torch.int32),
-        torch.zeros(6, dtype=torch.int32, device="cuda")[::2],
-    )
-    state_before = state.clone()
-    for bad in malformed:
-        for check_fault in (True, False):
-            with pytest.raises(ValueError, match="fault_record"):
-                fold(bad, check_fault=check_fault)
-        with pytest.raises(ValueError, match="fault_record"):
-            fold(bad, group_starts=(0, 0), pages=(), slots=())
-    torch.testing.assert_close(state, state_before, atol=0, rtol=0)
-
-
 def test_batched_materialize_reuses_compilation_across_group_sizes():
-    """Varying group counts, victim row counts and buffer sizes must reuse one compiled kernel."""
+    """Varying group counts, victim counts and packed-slice alignments reuse one compile."""
     from tokenspeed_kernel.ops.attention.kda import _retained
 
     kernels, _ = _retained._kernels()
+    fold = _resolve_fold()
     states = [
         torch.randn(8, 2, 128, 128, device="cuda", dtype=torch.float32)
         for _ in range(3)
     ]
     descriptors = _fold_descriptors(states)
     records = _fold_records(6, 3, scale=0.1, decay=0.9)
+    slots_n, _, heads, capacity, dim = records[0].shape
     replay_length = torch.tensor(
         [[1], [2], [3], [4], [0], [2]], dtype=torch.int32, device="cuda"
     )
 
-    # Warm once with 2 groups and max_group_rows=1.
+    # Warm once with freshly allocated, 16-byte-aligned tensors (as startup
+    # warmup does) for both batched materialize and length reset.
     _launch_fold(
         descriptors, [0, 1, 0], [0, 1, 2], [1, 2], [0, 1], records, replay_length
     )
+    kda.kda_reset_retained_length(
+        replay_length,
+        write_indices=torch.tensor([0], dtype=torch.int32, device="cuda"),
+        record_slots=torch.tensor([0], dtype=torch.int32, device="cuda"),
+        page_count=states[0].shape[0],
+    )
 
-    # Re-run with 3 groups and larger unequal victim counts: zero new compilations.
-    with assert_no_triton_compile(kernels.retained_batched_materialize_kernel):
-        _launch_fold(
-            descriptors,
-            [0, 1, 2],
-            [0, 3, 3, 5],
-            [3, 4, 5, 6, 7],
-            [2, 3, 4, 5, 0],
-            records,
-            replay_length,
-        )
+    # Re-run with varied group counts, victim counts, and the packed CSR buffer
+    # slices fold_deferred_state produces (where pages and record_slots start
+    # at 4-byte offsets that shift with group count and victim count).
+    packed_cases = [
+        ([0, 0, 0], [0, 1], [1], [0]),
+        ([0, 1, 0], [0, 1, 3], [1, 2, 3], [0, 1, 2]),
+        ([0, 1, 2], [0, 3, 3, 5], [3, 4, 5, 6, 7], [2, 3, 4, 5, 0]),
+    ]
+    saw_unaligned_pages = False
+    saw_unaligned_slots = False
+    with assert_no_triton_compile(
+        kernels.retained_batched_materialize_kernel,
+        kernels.retained_reset_length_kernel,
+    ):
+        for groups, group_starts, pages_list, slots_list in packed_cases:
+            num_starts = len(group_starts)
+            total_rows = len(pages_list)
+            packed = torch.tensor(
+                [*group_starts, *pages_list, *slots_list],
+                dtype=torch.int32,
+                device="cuda",
+            )
+            starts_t = packed[:num_starts]
+            pages_t = packed[num_starts : num_starts + total_rows]
+            slots_t = packed[num_starts + total_rows :]
+            saw_unaligned_pages |= pages_t.data_ptr() % 16 != 0
+            saw_unaligned_slots |= slots_t.data_ptr() % 16 != 0
+            fold(
+                descriptors=descriptors,
+                group_indices=torch.tensor(groups, dtype=torch.int32, device="cuda"),
+                group_starts=starts_t,
+                pages=pages_t,
+                record_slots=slots_t,
+                max_group_rows=max(
+                    b - a for a, b in zip(group_starts, group_starts[1:])
+                ),
+                record_slot_count=slots_n,
+                retained_correction=records[0],
+                retained_key=records[1],
+                retained_decay=records[2],
+                replay_length=replay_length,
+                history_capacity=capacity,
+                num_heads=heads,
+                head_dim=dim,
+                recurrent_state_dtype=torch.float32,
+            )
+            kda.kda_reset_retained_length(
+                replay_length,
+                write_indices=pages_t,
+                record_slots=slots_t,
+                page_count=states[0].shape[0],
+            )
+    assert saw_unaligned_pages and saw_unaligned_slots
 
 
 def test_batched_materialize_handles_large_64bit_state_offsets():

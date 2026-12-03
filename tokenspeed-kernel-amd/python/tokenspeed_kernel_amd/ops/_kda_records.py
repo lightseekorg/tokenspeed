@@ -244,7 +244,6 @@ def retained_materialize_kernel(
     length,
     sources,
     record_slots,
-    fault,
     state_strides,
     u_strides,
     k_strides,
@@ -258,7 +257,6 @@ def retained_materialize_kernel(
     CAPACITY: gl.constexpr,
     V_MAJOR: gl.constexpr,
     BLOCK: gl.constexpr,
-    CHECK_FAULT: gl.constexpr,
     WAVE: gl.constexpr,
 ):
     row, head = gl.program_id(0).to(gl.int64), gl.program_id(1).to(gl.int64)
@@ -267,15 +265,7 @@ def retained_materialize_kernel(
     if not ((source > 0) & (slot >= 0) & (slot < slots)):
         return
     count = gl.load(length + slot * length_stride)
-    if count == 0:
-        return
-    if count < 0 or count > CAPACITY:
-        # The first fault sets the flag and records its slot and count; an
-        # unchecked launch leaves fault untouched.
-        if CHECK_FAULT:
-            if gl.atomic_cas(fault, 0, 1, sem="relaxed", scope="gpu") == 0:
-                gl.store(fault + 1, slot.to(gl.int32))
-                gl.store(fault + 2, count.to(gl.int32))
+    if count <= 0 or count > CAPACITY:
         return
     offsets = gl.program_id(2) * BLOCK + gl.arange(
         0, BLOCK, layout=gl.BlockedLayout([1], [WAVE], [4], [0])
@@ -331,6 +321,8 @@ def retained_materialize_kernel(
     gl.store(ptr, value.to(state.dtype.element_ty), mask=mask)
 
 
+# Retraction folds pack CSR starts, pages and slots into one buffer, so
+# indices and record_slots may start at any element.
 @gluon.jit(
     launch_metadata=kda_records_launch_metadata,
     do_not_specialize=[
@@ -341,6 +333,7 @@ def retained_materialize_kernel(
         "slot_count",
         "pages",
     ],
+    do_not_specialize_on_alignment=["indices", "record_slots"],
 )
 def retained_reset_length_kernel(
     length,
@@ -535,12 +528,12 @@ _BATCHED_RUNTIME_ARGUMENTS = [
 ]
 
 
-# A mixed forward's decode rows follow its extend rows, so request_slots may
-# start at any element.
+# A mixed forward's decode rows follow its extend rows, so accepted and
+# request_slots may start at any element.
 @gluon.jit(
     launch_metadata=kda_records_launch_metadata,
     do_not_specialize=_BATCHED_RUNTIME_ARGUMENTS,
-    do_not_specialize_on_alignment=["request_slots"],
+    do_not_specialize_on_alignment=["accepted", "request_slots"],
 )
 def retained_batched_conv_kernel(
     descriptors,
@@ -692,8 +685,9 @@ def retained_batched_conv_kernel(
         "length_stride",
         "stopped_count",
     ],
-    # A mixed forward's decode rows follow its extend rows in the request rows.
-    do_not_specialize_on_alignment=["request_slots"],
+    # A mixed forward's decode rows follow its extend rows, so accepted and
+    # request_slots may start at any element.
+    do_not_specialize_on_alignment=["accepted", "request_slots"],
 )
 def retained_batched_publish_kernel(
     descriptors,
@@ -815,9 +809,12 @@ _MATERIALIZE_RUNTIME_ARGUMENTS = [
 ]
 
 
+# Retraction folds pack CSR starts, pages and slots into one buffer, so
+# these slices may start at any element.
 @gluon.jit(
     launch_metadata=kda_records_launch_metadata,
     do_not_specialize=_MATERIALIZE_RUNTIME_ARGUMENTS,
+    do_not_specialize_on_alignment=["group_starts", "pages", "record_slots"],
 )
 def retained_batched_materialize_kernel(
     descriptors,
@@ -829,7 +826,6 @@ def retained_batched_materialize_kernel(
     correction,
     retained_key,
     retained_decay,
-    fault,
     group_count,
     group_start_stride,
     page_stride,
@@ -843,14 +839,12 @@ def retained_batched_materialize_kernel(
     STATE: gl.constexpr,
     HEADS: gl.constexpr,
     DIM: gl.constexpr,
-    CHECK_FAULT: gl.constexpr,
     BLOCK: gl.constexpr,
     WAVE: gl.constexpr,
 ):
     """Fold CSR-grouped retracted victim records into ``state[page]`` in place.
 
-    Counts outside ``[0, CAPACITY]`` leave state untouched and, when
-    ``CHECK_FAULT`` is enabled, record the first ``(slot, count)`` via CAS.
+    Counts outside ``(0, CAPACITY]`` leave state untouched.
     """
     layer, local_row = gl.program_id(0).to(gl.int64), gl.program_id(1).to(gl.int64)
     base = descriptors + layer * _DESCRIPTOR_COLUMNS
@@ -871,17 +865,9 @@ def retained_batched_materialize_kernel(
     if not ((page > 0) & (page < pages_cap) & (slot >= 0) & (slot < record_slot_count)):
         return
     count = gl.load(replay_length + slot * length_stride)
-    if count == 0:
+    if count <= 0 or count > CAPACITY:
         return
-    if count < 0 or count > CAPACITY:
-        # The first fault sets the flag and records its slot and count; an
-        # unchecked launch leaves fault untouched.
-        if CHECK_FAULT:
-            if gl.atomic_cas(fault, 0, 1, sem="relaxed", scope="gpu") == 0:
-                gl.store(fault + 1, slot.to(gl.int32))
-                gl.store(fault + 2, count.to(gl.int32))
-        return
-    # A no-op at run time: the fault check returned for counts past CAPACITY,
+    # A no-op at run time: the guard above returned for counts past CAPACITY,
     # but the compiler does not carry that bound past the branch, so this
     # minimum is what bounds the fold loop's trip count by CAPACITY.
     count = gl.minimum(count, CAPACITY)

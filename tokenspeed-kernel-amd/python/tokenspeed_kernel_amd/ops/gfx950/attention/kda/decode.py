@@ -175,8 +175,6 @@ def _kda_value_panels(vectors, D: gl.constexpr, VALUE_LAYOUT: gl.constexpr):
         "query_stride",
         "slot_count",
         "slot_stride",
-        "u_channel_stride",
-        "k_channel_stride",
         "d_page_stride",
         "d_head_stride",
         "d_pos_stride",

@@ -9,10 +9,8 @@ all passed positionally. Device leaves must preserve EOS, token budgets,
 speculative width truncation, stopped requests, unfinished prefill and padding
 semantics, without host tensor reads during graph capture or replay. Every row
 also gets its `request_ends` entry: `REQUEST_ENDED` once the device ended its
-request (in this forward or an earlier one), else 0, padding included. A commit
-that defers decode state raises a row whose state it could not complete to
-`REQUEST_ENDED_INCOMPLETE`; the control plane publishes such a state only on
-`REQUEST_ENDED` and stops on the incomplete report.
+request (in this forward or an earlier one), else 0, padding included; the
+control plane publishes a deferred decode state only on `REQUEST_ENDED`.
 
 # Block-table rows
 

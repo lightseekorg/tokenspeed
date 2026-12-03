@@ -628,10 +628,9 @@ request (`request_ends`, written by the sampling epilogue's stop conditions).
 A request the device did not end gets `forward::Abort` rather than
 `forward::Finish`, so it publishes nothing, as for a numerically corrupted
 forward, and the slot's next admission clears the count
-(`reset_request_workspace`). A deferring backend may report `CommitError::IncompleteDecodeState` if an ended
-request cannot be completed. KDA never reports one: its commit reads only the
-stop flags, folds ending requests in the same launch, and ignores rows no KDA
-layer carries (graph padding or masked overlap rows).
+(`reset_request_workspace`). KDA's commit reads the stop flags, folds ending
+requests in the same launch, and ignores rows no KDA layer carries (graph
+padding or masked overlap rows).
 
 A retraction publishes and images the victim's computed frontier. The
 backend declares its State groups as deferring their decode state
@@ -639,7 +638,7 @@ backend declares its State groups as deferring their decode state
 and the scheduler lists a decoded victim's live block in each of them, the
 one its decode steps write in place, in the plan's `state_folds`, by execution
 slot. Before the plan's stores, copies, zeroing and forward, the data plane
-folds all listed slots across all layers in one checked launch, then clears
+folds all listed slots across all layers in one asynchronous launch, then clears
 their counts once (`DeviceHandle.execute`, `fold_deferred_state`). The list does not depend on the image: a retraction
 whose image the split refuses after the publication aborts the victim, but its
 publication stands, and the fold completes it before any reader. A

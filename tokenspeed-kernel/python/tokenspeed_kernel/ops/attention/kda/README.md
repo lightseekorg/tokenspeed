@@ -145,7 +145,7 @@ Prefill keeps the capacity-aware scan, native state layout, prepared CuTe plans,
 and cuDNN graph paths. Each layer's retained source is gathered and
 reconstructed in FP32 from the rows' counts before its scan
 (`kda_materialize_retained_state` on the gathered rows, either recurrent
-layout, with `check_fault=False`). Every layer
+layout). Every layer
 reads the same counts, so `kda_reset_retained_length` clears them once, in a
 launch ordered after the last KDA layer's gather; it skips padding rows (a
 live page at or below 0, or at or past the pool's `page_count`) as the gather
@@ -155,18 +155,11 @@ retraction stores its image or anything reads the endpoint it published,
 in place in one 2D tiled launch over CSR group slices of pages and execution
 slots, and `kda_reset_retained_length` then clears the slots' counts once.
 
-Both materialization entry points skip rows/pages with counts outside
-`[0, capacity]`. With `check_fault=True` (default, disabled automatically
-during CUDA graph capture), the kernel records the first fault `(flag, slot,
-count)` via atomic CAS into an ephemeral or caller-zeroed `fault_record`
-INT32 `(3,)` triple and the host raises `RuntimeError`. Prefill runs with
-`check_fault=False` (no host sync); retraction fold runs checked with a
-caller-zeroed `fault_record` packed in its H2D metadata copy. Counts carry no
-generation stamp.
+Both materialization entry points run asynchronously and skip rows/pages with
+counts outside `(0, capacity]`. Counts carry no generation stamp.
 
 Retained numerical tests cover accepted-prefix rounds, boundary materialization,
-the fold at a request's end, batched retraction folds, checked and unchecked
-fault reporting (including concurrent streams and graph capture),
+the fold at a request's end, batched retraction folds, out-of-range count skips,
 private/shared pages, graph metadata refresh, strided arenas, 64-bit page
 offsets, FP32/BF16 base, norm fusion and scalar compile reuse. AMD uses the
 same retained contract through its registered Gluon kernels and the shared

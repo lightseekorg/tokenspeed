@@ -38,52 +38,6 @@ def _kernels():
     return retained, {}
 
 
-# Checked materialization kernels record the first out-of-range count into an
-# ephemeral or caller-zeroed INT32 (flag, slot, count) triple via atomic CAS.
-# Unchecked launches (check_fault=False or during CUDA graph capture) compile
-# with CHECK_FAULT=False and never allocate or write a fault triple.
-
-
-def _fault_record(
-    device: torch.device,
-    *,
-    check_fault: bool,
-    fault_record: torch.Tensor | None = None,
-):
-    """Return the zeroed fault triple for a checked launch, else None.
-
-    A caller-supplied fault_record is validated even when unused, and must be
-    zeroed by the caller before the launch.
-    """
-    if fault_record is not None and (
-        fault_record.shape != (3,)
-        or fault_record.dtype != torch.int32
-        or not fault_record.is_contiguous()
-        or fault_record.device != device
-    ):
-        raise ValueError(
-            "retained fault_record must be a contiguous INT32 tensor of shape "
-            "(3,) on the launch device"
-        )
-    if not check_fault or (
-        device.type == "cuda" and torch.cuda.is_current_stream_capturing()
-    ):
-        return None
-    if fault_record is not None:
-        return fault_record
-    return torch.zeros(3, dtype=torch.int32, device=device)
-
-
-def _raise_on_fault(fault: torch.Tensor, capacity: int) -> None:
-    """Raise for a fault the launch's own triple holds."""
-    flag, slot, count = fault.tolist()
-    if flag:
-        raise RuntimeError(
-            f"retained history length {count} for record slot {slot} "
-            f"is outside valid range [0, {capacity}]"
-        )
-
-
 def _check_descriptors(descriptors) -> int:
     """Validate the per-layer descriptor table and return its layer count."""
     if (
@@ -125,12 +79,10 @@ def materialize(
     history,
     source_indices,
     recurrent_layout,
-    check_fault: bool = True,
 ):
     """Apply accepted retained records to gathered state rows in place.
 
-    Out-of-range counts leave rows unchanged and raise RuntimeError when
-    check_fault=True (suppressed during CUDA graph capture).
+    Out-of-range counts leave rows unchanged.
     """
     slots, heads, capacity, values = history.correction.shape
     keys = history.key.shape[-1]
@@ -153,7 +105,6 @@ def materialize(
     if rows == 0:
         return
     kernels, options = _kernels()
-    fault = _fault_record(recurrent.device, check_fault=check_fault)
     kernels.retained_materialize_kernel[(rows, heads, triton.cdiv(keys * values, 256))](
         recurrent,
         history.correction,
@@ -162,7 +113,6 @@ def materialize(
         history.length,
         source_indices,
         history.record_slots,
-        history.length if fault is None else fault,
         recurrent.stride(),
         history.correction.stride(),
         history.key.stride(),
@@ -176,12 +126,9 @@ def materialize(
         CAPACITY=capacity,
         V_MAJOR=recurrent_layout == "v_major",
         BLOCK=256,
-        CHECK_FAULT=fault is not None,
         num_warps=4,
         **options,
     )
-    if fault is not None:
-        _raise_on_fault(fault, capacity)
 
 
 def reset_length(length, *, write_indices, record_slots, page_count):
@@ -533,16 +480,11 @@ def batched_materialize(
     num_heads,
     head_dim,
     recurrent_state_dtype,
-    check_fault: bool = True,
-    fault_record: torch.Tensor | None = None,
 ):
     """Fold every layer's retracted victim records in place in one CSR launch.
 
     ``group_starts`` (length ``groups + 1``) slices 1D ``pages`` and
-    ``record_slots`` per group. Out-of-range counts leave state unchanged and
-    raise RuntimeError when ``check_fault=True`` (suppressed during CUDA graph
-    capture), recording into optional caller-zeroed INT32 ``(3,)``
-    ``fault_record`` when provided.
+    ``record_slots`` per group. Out-of-range counts leave state unchanged.
     """
     if num_heads <= 0 or head_dim <= 0 or history_capacity <= 0:
         raise ValueError(
@@ -584,13 +526,7 @@ def batched_materialize(
     _check_records(records, replay_length, shape, descriptors.device)
     if any(x.device != descriptors.device for x in (*routing, *records)):
         raise ValueError("retained materialization tensors must share a device")
-    empty = not layers or max_group_rows == 0 or pages.numel() == 0
-    fault = _fault_record(
-        descriptors.device,
-        check_fault=check_fault and not empty,
-        fault_record=fault_record,
-    )
-    if empty:
+    if not layers or max_group_rows == 0 or pages.numel() == 0:
         return
     kernels, options = _kernels()
     group_count = group_starts.numel() - 1
@@ -614,7 +550,6 @@ def batched_materialize(
         record_slots,
         replay_length,
         *records,
-        replay_length if fault is None else fault,
         group_count,
         group_starts.stride(0),
         pages.stride(0),
@@ -626,9 +561,6 @@ def batched_materialize(
         STATE=states[recurrent_state_dtype],
         HEADS=num_heads,
         DIM=head_dim,
-        CHECK_FAULT=fault is not None,
         num_warps=4,
         **tile_kwargs,
     )
-    if fault is not None:
-        _raise_on_fault(fault, history_capacity)

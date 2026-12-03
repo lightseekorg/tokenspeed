@@ -765,13 +765,11 @@ def kda_materialize_retained_state(
     history: KdaRetainedHistory,
     source_indices: torch.Tensor,
     recurrent_layout: str,
-    check_fault: bool = True,
 ) -> None:
     """Apply accepted retained history to gathered dense state in place.
 
     Leaves ``history.length`` unchanged (clear once after the last layer via
-    ``kda_reset_retained_length``). Out-of-range counts skip the row and raise
-    ``RuntimeError`` when ``check_fault=True`` (suppressed during graph capture).
+    ``kda_reset_retained_length``). Out-of-range counts leave the row untouched.
     """
     from tokenspeed_kernel.ops.attention.kda._retained import materialize
 
@@ -780,7 +778,6 @@ def kda_materialize_retained_state(
         history=history,
         source_indices=source_indices,
         recurrent_layout=recurrent_layout,
-        check_fault=check_fault,
     )
 
 
@@ -853,9 +850,7 @@ def resolve_kda_batched_retained_materialize(
     """Resolve the cross-layer in-place fold for retracted victim pages.
 
     Returns a callable or ``None`` if unsupported. Folds CSR-grouped victim
-    rows in place, leaving out-of-range counts untouched and raising
-    ``RuntimeError`` on checked launches (using optional caller-zeroed INT32
-    ``(3,)`` ``fault_record``).
+    rows in place, leaving out-of-range counts untouched.
     """
     return _resolve_batched_retained(
         "kda_retained_materialize",
