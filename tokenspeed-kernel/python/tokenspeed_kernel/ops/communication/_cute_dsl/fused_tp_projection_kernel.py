@@ -1015,74 +1015,9 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         """
         smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
-        if cutlass.const_expr(self.enable_pdl):
-            cute.arch.griddepcontrol_wait()
-        # The retired tile-info buffer broadcasts reduction jobs after all
-        # GEMM roles have joined. Only CTA zero initializes the device queue.
-        if cutlass.const_expr(self.row_parallel):
-            if (
-                cute.arch.block_idx()[0] == 0
-                and cute.arch.block_idx()[1] == 0
-                and cute.arch.block_idx()[2] == 0
-                and cute.arch.thread_idx()[0] == 0
-            ):
-                queue_epoch = cute.arch.load(
-                    input_flags.iterator + 16, cutlass.Int64, sem="acquire", scope="gpu"
-                ) + cutlass.Int64(1)
-                cute.arch.store(
-                    ready.iterator + 1, cutlass.Int64(0), sem="relaxed", scope="gpu"
-                )
-                if cutlass.const_expr(self.dynamic_gemm):
-                    cute.arch.store(
-                        ready.iterator + 3,
-                        cutlass.Int64(self.gemm_ctas),
-                        sem="relaxed",
-                        scope="gpu",
-                    )
-                cute.arch.store(
-                    ready.iterator + 2, queue_epoch, sem="release", scope="gpu"
-                )
-        if cutlass.const_expr(not (self.large_row_bucket and len(peer_ready) == 2)):
-            self.stage_input(
-                input_source,
-                weight_input,
-                input_scales,
-                peers[1].shape[0],
-                input_peers,
-                scale_peers,
-                input_flags,
-                rank,
-                peer_ack,
-                input_multicast_ptr,
-                peers[1],
-            )
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
         lane_idx = cute.arch.lane_idx()
-
-        #
-        # Prefetch tma desc
-        #
-        if warp_idx == self.tma_warp_id:
-            cpasync.prefetch_descriptor(tma_atom_a)
-            cpasync.prefetch_descriptor(tma_atom_b)
-            cpasync.prefetch_descriptor(tma_atom_c)
-
-        # Overlap TP2 descriptor fetches with quantization in large row buckets.
-        if cutlass.const_expr(self.large_row_bucket and len(peer_ready) == 2):
-            self.stage_input(
-                input_source,
-                weight_input,
-                input_scales,
-                peers[1].shape[0],
-                input_peers,
-                scale_peers,
-                input_flags,
-                rank,
-                peer_ack,
-                input_multicast_ptr,
-                peers[1],
-            )
 
         #
         # Setup cta/thread coordinates
@@ -1449,6 +1384,71 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         # Cluster wait before tensor memory alloc
         #
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
+
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
+        # The retired tile-info buffer broadcasts reduction jobs after all
+        # GEMM roles have joined. Only CTA zero initializes the device queue.
+        if cutlass.const_expr(self.row_parallel):
+            if (
+                cute.arch.block_idx()[0] == 0
+                and cute.arch.block_idx()[1] == 0
+                and cute.arch.block_idx()[2] == 0
+                and cute.arch.thread_idx()[0] == 0
+            ):
+                queue_epoch = cute.arch.load(
+                    input_flags.iterator + 16, cutlass.Int64, sem="acquire", scope="gpu"
+                ) + cutlass.Int64(1)
+                cute.arch.store(
+                    ready.iterator + 1, cutlass.Int64(0), sem="relaxed", scope="gpu"
+                )
+                if cutlass.const_expr(self.dynamic_gemm):
+                    cute.arch.store(
+                        ready.iterator + 3,
+                        cutlass.Int64(self.gemm_ctas),
+                        sem="relaxed",
+                        scope="gpu",
+                    )
+                cute.arch.store(
+                    ready.iterator + 2, queue_epoch, sem="release", scope="gpu"
+                )
+        if cutlass.const_expr(not (self.large_row_bucket and len(peer_ready) == 2)):
+            self.stage_input(
+                input_source,
+                weight_input,
+                input_scales,
+                peers[1].shape[0],
+                input_peers,
+                scale_peers,
+                input_flags,
+                rank,
+                peer_ack,
+                input_multicast_ptr,
+                peers[1],
+            )
+        #
+        # Prefetch tma desc
+        #
+        if warp_idx == self.tma_warp_id:
+            cpasync.prefetch_descriptor(tma_atom_a)
+            cpasync.prefetch_descriptor(tma_atom_b)
+            cpasync.prefetch_descriptor(tma_atom_c)
+
+        # Overlap TP2 descriptor fetches with quantization in large row buckets.
+        if cutlass.const_expr(self.large_row_bucket and len(peer_ready) == 2):
+            self.stage_input(
+                input_source,
+                weight_input,
+                input_scales,
+                peers[1].shape[0],
+                input_peers,
+                scale_peers,
+                input_flags,
+                rank,
+                peer_ack,
+                input_multicast_ptr,
+                peers[1],
+            )
 
         # Reserve a small initial group for reduction while the rest
         # compute. GEMM CTAs join the same queue when their tiles retire.
@@ -3487,9 +3487,8 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
             sInfo,
             input_multicast_ptr,
             live_rows,
+            self.enable_pdl,
         )
-        if cutlass.const_expr(self.enable_pdl):
-            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def scheduler_block_idx(self):

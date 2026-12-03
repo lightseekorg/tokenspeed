@@ -260,12 +260,12 @@ __global__ __launch_bounds__(Threads, 1) void lamport_a2a(
       }
     }
   }
-  end_epoch<NRanks>(control, epoch, peers, rank, capacity);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   if (enable_pdl) {
     cudaTriggerProgrammaticLaunchCompletion();
   }
 #endif
+  end_epoch<NRanks>(control, epoch, peers, rank, capacity);
 }
 
 // Medium messages use more resident warps, avoid staging self-owned words,
@@ -331,12 +331,12 @@ __global__ __launch_bounds__(Threads, 1) void paired_a2a(
       output[dst] = uint32_t(v[step]);
     }
   }
-  end_epoch<NRanks>(control, epoch, peers, rank, capacity);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   if (enable_pdl) {
     cudaTriggerProgrammaticLaunchCompletion();
   }
 #endif
+  end_epoch<NRanks>(control, epoch, peers, rank, capacity);
 }
 
 static uintptr_t effective_addr(TensorView tensor) {

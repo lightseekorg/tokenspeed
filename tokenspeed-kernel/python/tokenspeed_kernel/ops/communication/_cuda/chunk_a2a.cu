@@ -167,12 +167,12 @@ __global__ __launch_bounds__(1024, 1) void chunk_a2a(
   if constexpr (Quantize)
     pad_a2a_fp8<NRanks>(reinterpret_cast<uint32_t *>(output), scales, rows,
                         channels);
-  end_epoch(control, epoch);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   if (enable_pdl) {
     cudaTriggerProgrammaticLaunchCompletion();
   }
 #endif
+  end_epoch(control, epoch);
 }
 static uintptr_t effective_addr(TensorView tensor) {
   const auto base = reinterpret_cast<uintptr_t>(tensor.data_ptr());

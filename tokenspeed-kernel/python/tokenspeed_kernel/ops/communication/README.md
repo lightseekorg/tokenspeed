@@ -337,8 +337,9 @@ borrowed intermediates avoid the copy into an independently owned output.
 The `fused_tp_projection.py` / `fused_tp_projection_kernel.py` pair serves FP8.
 
 Native projections and TP collectives follow the process PDL policy, including
-`--disable-pdl`. They wait before accessing preceding results or shared control
-state and signal dependent launches at the end of their work.
+`--disable-pdl`. Independent setup precedes the wait on preceding results or
+shared control state. Output writers signal dependent launches before workspace
+cleanup.
 
 Column projection multicasts input K groups while GEMM computes. Each group's
 last sender publishes its ready epoch. Output subtiles go directly to each

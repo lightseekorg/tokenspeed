@@ -112,14 +112,14 @@ __global__ void allgather_fp8_quantize_lamport_kernel(
     int padding = padded_rows - NRanks * rows;
     scales[(i / padding) * padded_rows + NRanks * rows + i % padding] = 1.f;
   }
-  // Retain the existing three-buffer rotation and clear-size tracking. Calls
-  // sharing this state must be serialized; the output buffers are borrowed.
-  comm.update(NRanks * rows * hidden);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   if (enable_pdl) {
     cudaTriggerProgrammaticLaunchCompletion();
   }
 #endif
+  // Retain the existing three-buffer rotation and clear-size tracking. Calls
+  // sharing this state must be serialized; the output buffers are borrowed.
+  comm.update(NRanks * rows * hidden);
 }
 
 void allgather_fp8_quantize(TensorView input, TensorView output, TensorView scales,
