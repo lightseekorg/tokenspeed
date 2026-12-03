@@ -209,6 +209,7 @@ class Kimi3MoEExecutionPlan:
             mapping.moe.ep_size > 1
             and use_trtllm
             and current_platform().is_blackwell
+            and mapping.pp_size == 1
             and mapping.attn.dp_size == 1
         ):
             _log_decode_chain_needs_ep1(mapping.moe.ep_size)

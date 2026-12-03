@@ -171,10 +171,11 @@ with EP > 1 on a kernel that does not declare it.
 It declares it only once a TP2 x EP2 shard sum has matched one unsharded
 layer on GPU (`test/runtime/test_moe_mixed_tp_ep.py`). These kernels declare
 it: FlashInfer TRT-LLM MXFP4 SiTU, NVFP4 (SiLU and SiTU) and FP8 block-scale,
-FlashInfer CUTLASS BF16, Triton BF16 routes and MXFP4, and Marlin MXFP4. The
-all-to-all kernels (DeepEP, Gluon Petit) and MegaMoE own the EP exchange, and
-the gfx950 Gluon EP kernels are tuned for fixed EP sizes at MoE TP 1, so none
-of them declares it.
+FlashInfer CUTLASS BF16, Triton BF16 routes, and Marlin MXFP4. Triton MXFP4
+adds its FC2 bias on every TP rank, so it does not declare it. The all-to-all
+kernels (DeepEP, Gluon Petit) and MegaMoE own the EP exchange, and the gfx950
+Gluon EP kernels are tuned for fixed EP sizes at MoE TP 1, so none of them
+declares it.
 
 ## FlashInfer adapters (`flashinfer.py`)
 

@@ -192,13 +192,6 @@ CASES = [
         "precomputed_topk",
     ),
     Case(
-        "triton_mxfp4_precomputed_moe_apply",
-        MoeBackend.TRITON,
-        "mxfp4",
-        "swiglu",
-        "precomputed_topk",
-    ),
-    Case(
         "marlin_mxfp4_precomputed_moe_apply",
         MoeBackend.MARLIN,
         "mxfp4",

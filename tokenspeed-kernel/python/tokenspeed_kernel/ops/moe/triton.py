@@ -990,7 +990,6 @@ def triton_mxfp4_moe_weights(plan: dict, w: torch.nn.Module) -> None:
         "supports_deferred_finalize": frozenset({False, True}),
         "supports_ep": frozenset({False, True}),
         "supports_all_to_all_ep": frozenset({False}),
-        "supports_mixed_tp_ep": frozenset({True}),
         "ispp_alignment": frozenset({32, 128}),
         "internal_activation_dtype": frozenset({"input", "mxfp4"}),
         "supports_bias": frozenset({False, True}),
