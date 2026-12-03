@@ -26,7 +26,7 @@ producers do. Inputs are serving-shaped: q|k|v,
 f_a and beta are column views of one packed projection row, records view padded
 payload rows, and pages include padding (0 and -1). Destinations start as
 sentinels, so equality on whole tensors also checks that nothing outside the
-write set changes. Key records, stamps and retained rows must match exactly;
+write set changes. Key records and retained rows must match exactly;
 the gate projection sums in a different order, so a raw gate may differ by one
 BF16 step and outputs and corrections by what that step propagates. The fused
 output norm is checked against the norm kernel on the plain output.
@@ -72,11 +72,11 @@ HEADS, DIM, RANK = 12, 128, 128
 WIDTH = HEADS * DIM
 # q|k|v|g, f_a, beta and padding, as in the Kimi-K3 TP8 projection row.
 PROJECTION = 4 * WIDTH + RANK + HEADS + 4
-CORRECTION_FILL, KEY_GATE_FILL, STAMP_FILL, ORIGINAL_FILL = 13.0, 5.0, -7, 3.0
+CORRECTION_FILL, KEY_GATE_FILL, ORIGINAL_FILL = 13.0, 5.0, 3.0
 CORRECTION_ROW_PAD, KEY_GATE_ROW_PAD = 16, 32
 
 
-def _inputs(batch, window, *, seed, lower_bound=-5.0, metadata=True, f_a_pitch=0):
+def _inputs(batch, window, *, seed, lower_bound=-5.0, f_a_pitch=0):
     """Request 1 has padding page 0 and request 2 page -1 (zero history)."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
 
@@ -91,16 +91,6 @@ def _inputs(batch, window, *, seed, lower_bound=-5.0, metadata=True, f_a_pitch=0
         state_indices[1] = 0
         state_indices[2] = -1
     slots = batch + 2
-    record_metadata = None
-    if metadata:
-        record_metadata = torch.stack(
-            [
-                torch.randperm(slots, device="cuda")[:batch],
-                torch.randint(1, 99, (batch,), device="cuda"),
-                torch.randint(0, 1000, (batch,), device="cuda"),
-            ],
-            1,
-        ).to(torch.int64)
     return dict(
         mixed_qkv=projection[:, : 3 * WIDTH],
         out_gate=projection[:, 3 * WIDTH : 4 * WIDTH],
@@ -117,7 +107,6 @@ def _inputs(batch, window, *, seed, lower_bound=-5.0, metadata=True, f_a_pitch=0
         query_start_loc=torch.arange(
             0, rows + 1, window, device="cuda", dtype=torch.int32
         ),
-        record_metadata=record_metadata,
         slots=slots,
         window=window,
         lower_bound=lower_bound,
@@ -167,20 +156,15 @@ def _records(x, *, original, capacity, correction_stride=1, history_length=0):
             shape, device="cuda", generator=gen
         )
         history.length.fill_(history_length)
-    stamps = torch.full(
-        (x["slots"], capacity, 2), STAMP_FILL, device="cuda", dtype=torch.int64
-    )
     retained = torch.full(
         (rows, 3 * WIDTH + 8), ORIGINAL_FILL, device="cuda"
     ).bfloat16()
     records = KdaRetainedRecords(
         original_qkv=retained[:, : 3 * WIDTH] if original else None,
         history=history,
-        metadata=x["record_metadata"],
-        stamps=stamps if x["record_metadata"] is not None else None,
         query_start_loc=x["query_start_loc"],
     )
-    return records, (correction_rows, key_gate_rows, stamps, retained)
+    return records, (correction_rows, key_gate_rows, retained)
 
 
 def _verify(x, records, output_norm, *, override=None, **producers):
@@ -233,7 +217,7 @@ def _split(x, capacity, *, correction_stride=1, history_length=0):
         num_heads=HEADS,
         head_dim=DIM,
         draft_token_num=x["window"],
-        original_qkv=buffers[3][:, : 3 * WIDTH],
+        original_qkv=buffers[2][:, : 3 * WIDTH],
         query_start_loc=x["query_start_loc"],
     )
     g_raw = F.linear(x["f_a_out"], x["f_b_weight"])
@@ -277,10 +261,9 @@ def _gate_input_step(x, decays_ref):
 
 
 def _assert_matches(x, expected, actual, capacity):
-    out_ref, (corr_ref, kg_ref, stamps_ref, kept_ref) = expected
-    out, (corr, kg, stamps, kept) = actual
+    out_ref, (corr_ref, kg_ref, kept_ref) = expected
+    out, (corr, kg, kept) = actual
     assert torch.equal(kept, kept_ref)
-    assert torch.equal(stamps, stamps_ref)
     key_cols = torch.cat(
         [
             torch.arange(base, base + DIM)
@@ -359,11 +342,6 @@ def test_far_pages_of_a_pool_past_int32_verify_like_near_ones():
         assert torch.equal(got, want)
 
 
-def test_fused_window_without_metadata_records_by_request():
-    x = _inputs(4, 8, seed=40, metadata=False)
-    _assert_matches(x, _split(x, 8), _fused(x, 8), 8)
-
-
 @pytest.mark.parametrize("layout", ["f_a rows", "conv weights", "correction channels"])
 def test_strided_or_unaligned_inputs_match_split_producers(layout):
     x = _inputs(3, 8, seed=41, f_a_pitch=int(layout == "f_a rows"))
@@ -434,7 +412,7 @@ def test_serving_batches_reuse_one_compiled_kernel(packed, monkeypatch):
     monkeypatch.setattr(
         window_kernel,
         "_compile",
-        lambda *args: copy_records.append(args[-1]) or compile_kernel(*args),
+        lambda *args: copy_records.append(args[-2]) or compile_kernel(*args),
     )
     buckets = _compile_buckets(8, packed=packed)
     assert any(copies for *_, copies in buckets) == packed
@@ -648,20 +626,15 @@ def _packed_records(x, capacity, history_length, first_slot=0):
         history.decay[own, :, accepted] = 0.7 + 0.25 * torch.rand(
             shape, device="cuda", generator=gen
         )
-    stamps = torch.full(
-        (slots, capacity, 2), STAMP_FILL, device="cuda", dtype=torch.int64
-    )
     retained = torch.full(
         (rows, 3 * WIDTH + 8), ORIGINAL_FILL, device="cuda"
     ).bfloat16()
     records = KdaRetainedRecords(
         original_qkv=retained[:, : 3 * WIDTH],
         history=history,
-        metadata=x["record_metadata"],
-        stamps=stamps,
         query_start_loc=x["query_start_loc"],
     )
-    return records, (storage[own], history.length[own], stamps, retained)
+    return records, (storage[own], history.length[own], retained)
 
 
 def _fused_packed(x, capacity, history_length, output_norm=None, first_slot=0):
@@ -844,7 +817,7 @@ def test_only_grids_of_one_cta_per_sm_copy_records_on_64_row_tiles():
 
     def copies(rows=64, ctas=sms, packed=True, window=4, capacity=16):
         return window_kernel._copies_records(
-            rows, ctas, packed, HEADS, window, capacity, True, True, True, True, device
+            rows, ctas, packed, HEADS, window, capacity, True, True, True, device
         )
 
     assert copies()

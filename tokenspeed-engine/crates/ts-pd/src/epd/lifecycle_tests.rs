@@ -314,6 +314,72 @@ fn a_native_write_error_does_not_acknowledge_retirement() {
     assert!(pool.iter().all(|&byte| byte == 0x5a));
 }
 
+#[test]
+fn sender_unsafe_retirement_timeout_reclaims_both_sides_after_write_error() {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let (server, mut sender) = sender(&library, &source);
+    sender.shared.state().unsafe_retirement_timeout = Some(Duration::from_millis(150));
+    let pool = vec![0x5a; BYTES];
+    let mut prefill = receiver(&library, &pool, Duration::from_secs(5), 1);
+    prefill.stage("uncertain-sender-timeout", &[item(&server, 110)]);
+    assert!(sender.begin(110));
+    publish(&mut prefill, &sender, 110);
+    sender.send(EmbeddingChunk {
+        source: 0,
+        ..chunk(&source, 110)
+    });
+    fail_receive(&mut prefill);
+    wait(|| {
+        prefill.release(&[]);
+        !prefill.awaiting_release()
+    });
+    assert_eq!(sender.concluded(), vec![110]);
+    // Both E's send slot and P's single receive slot are reusable for a fresh request.
+    prefill.stage("fresh-after-sender-timeout", &[item(&server, 111)]);
+    assert!(sender.begin(111));
+    publish(&mut prefill, &sender, 111);
+    sender.send(chunk(&source, 111));
+    land(&mut prefill);
+    assert_eq!(pool, source);
+    prefill.release(&[0]);
+    assert!(!prefill.awaiting_release());
+}
+
+#[test]
+fn receiver_unsafe_retirement_timeout_reclaims_stalled_slot_without_sender_ack() {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let (server, mut sender) = sender(&library, &source);
+    let pool = vec![0x5a; BYTES];
+    let mut prefill = receiver(&library, &pool, Duration::from_secs(5), 1);
+    prefill.set_unsafe_retirement_timeout(Some(Duration::from_millis(150)));
+    prefill.stage("uncertain-receiver-timeout", &[item(&server, 112)]);
+    assert!(sender.begin(112));
+    publish(&mut prefill, &sender, 112);
+    sender.send(EmbeddingChunk {
+        source: 0,
+        ..chunk(&source, 112)
+    });
+    fail_receive(&mut prefill);
+    wait(|| {
+        prefill.release(&[]);
+        !prefill.awaiting_release()
+    });
+    // Sender never opted in, so E still keeps room 112 unconcluded while P reclaimed its slot
+    // and keeps a slotless Retiring lease so Cancel retries continue until E acknowledges.
+    assert!(sender.concluded().is_empty());
+    assert!(prefill.has_slotless_retiring(112));
+    prefill.stage("fresh-after-receiver-timeout", &[item(&server, 113)]);
+    assert!(sender.begin(113));
+    publish(&mut prefill, &sender, 113);
+    sender.send(chunk(&source, 113));
+    land(&mut prefill);
+    assert_eq!(pool, source);
+    prefill.release(&[0]);
+    assert!(!prefill.awaiting_release());
+}
+
 enum FanoutFailure {
     NativeError,
     JobUnwind,

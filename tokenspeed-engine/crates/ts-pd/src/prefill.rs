@@ -275,8 +275,9 @@ struct State {
     // Queued and executing jobs that can still read source pages.
     pending_chunks: HashMap<u64, usize>,
     /// A native write error does not establish a remote DMA fence. Such a
-    /// room must never acknowledge cancellation and release its destinations.
-    uncertain: HashSet<u64>,
+    /// room must never acknowledge cancellation and release its destinations
+    /// unless the opt-in unsafe retirement timeout expires.
+    uncertain: HashMap<u64, Instant>,
     /// Cancelled room ids, retained until their associated cache identities
     /// retire. An empty set has not received a manifest yet: no TTL proves
     /// that a delayed manifest can no longer arrive. Failures/timeouts also
@@ -324,14 +325,44 @@ struct State {
 
 impl State {
     /// Take cancellation replies only after all writers retired with no
-    /// uncertain native write. Failure notices alone never release D pages.
+    /// uncertain native write (unless the opt-in unsafe retirement timeout
+    /// expired with no chunks still pending). Failure notices alone never
+    /// release D pages.
     #[allow(clippy::type_complexity)]
-    fn take_cancellation_replies(&mut self) -> Vec<((u64, String), (String, u16))> {
+    fn take_cancellation_replies(
+        &mut self,
+        unsafe_retirement_timeout: Option<Duration>,
+        now: Instant,
+    ) -> Vec<((u64, String), (String, u16))> {
+        if let Some(timeout) = unsafe_retirement_timeout {
+            let expired: Vec<u64> = self
+                .uncertain
+                .iter()
+                .filter(|(&room, since)| {
+                    !self.pending_chunks.contains_key(&room)
+                        && now.saturating_duration_since(**since) >= timeout
+                })
+                .map(|(&room, _)| room)
+                .collect();
+            if !expired.is_empty() {
+                for &room in &expired {
+                    self.uncertain.remove(&room);
+                }
+                let sample_rooms: Vec<u64> = expired.iter().copied().take(8).collect();
+                tracing::warn!(
+                    stage = "pd_kv_send",
+                    timeout_secs = timeout.as_secs_f64(),
+                    expired_rooms = expired.len(),
+                    ?sample_rooms,
+                    "event=ts_transfer_retirement_forced force-retiring uncertain PD KV room(s) after unsafe retirement timeout"
+                );
+            }
+        }
         let ready: Vec<_> = self
             .cancellation_replies
             .keys()
             .filter(|(room, _)| {
-                !self.pending_chunks.contains_key(room) && !self.uncertain.contains(room)
+                !self.pending_chunks.contains_key(room) && !self.uncertain.contains_key(room)
             })
             .cloned()
             .collect();
@@ -494,6 +525,7 @@ struct Shared {
     interval_fields: Vec<Option<BTreeSet<String>>>,
     /// Signaled when a layerwise room's bootstrap payload arrives.
     metadata_ready: Condvar,
+    unsafe_retirement_timeout: Option<Duration>,
 }
 
 impl Shared {
@@ -684,7 +716,9 @@ impl Shared {
     /// This also runs without any registered Prefill request: an unclaimed
     /// room's cancellation must not wait for the bootstrap TTL or a forward.
     fn flush_cancellations(&self) {
-        let replies = self.state().take_cancellation_replies();
+        let replies = self
+            .state()
+            .take_cancellation_replies(self.unsafe_retirement_timeout, Instant::now());
         for ((room, cache_id), (endpoint, port)) in replies {
             let _ = self.transport.sockets.send_coalesced(
                 &endpoint,
@@ -1205,7 +1239,7 @@ impl Shared {
             self.transport
                 .write_cache(&registration.session_id, &registration.cache_id, copies)
         {
-            self.state().uncertain.insert(room);
+            self.state().uncertain.insert(room, Instant::now());
             self.mark_session_failed(&registration.cache_id);
             return Err(format!(
                 "Mooncake transfer failed for {}:{}: {error}",
@@ -1940,6 +1974,7 @@ impl PrefillPeer {
             deferred: config.bootstrap_payload["decode_allocation_policy"] == "deferred",
             interval_fields,
             metadata_ready: Condvar::new(),
+            unsafe_retirement_timeout: crate::control::unsafe_retirement_timeout(),
         });
         let stop = Arc::new(AtomicBool::new(false));
         {
@@ -2649,6 +2684,7 @@ mod tests {
     #[test]
     fn cancellation_ack_waits_for_the_last_pending_chunk() {
         let mut state = State::default();
+        let now = Instant::now();
         let key = (4, "cache".to_owned());
         let route = ("decode".to_owned(), 7000);
         state.cancel_room(4, Some("cache"));
@@ -2656,30 +2692,61 @@ mod tests {
             .cancellation_replies
             .insert(key.clone(), route.clone());
         state.pending_chunks.insert(4, 2);
-        assert!(state.take_cancellation_replies().is_empty());
+        assert!(state.take_cancellation_replies(None, now).is_empty());
         *state.pending_chunks.get_mut(&4).unwrap() -= 1;
-        assert!(state.take_cancellation_replies().is_empty());
+        assert!(state.take_cancellation_replies(None, now).is_empty());
         state.pending_chunks.remove(&4);
-        assert_eq!(state.take_cancellation_replies(), [(key, route)]);
-        assert!(state.take_cancellation_replies().is_empty());
+        assert_eq!(state.take_cancellation_replies(None, now), [(key, route)]);
+        assert!(state.take_cancellation_replies(None, now).is_empty());
     }
 
     #[test]
     fn uncertain_writes_never_acknowledge_cancellation() {
         let mut state = State::default();
+        let now = Instant::now();
         let key = (5, "cache".to_owned());
         state.cancel_room(5, Some("cache"));
         state
             .cancellation_replies
             .insert(key.clone(), ("decode".to_owned(), 7000));
-        state.uncertain.insert(5);
+        state.uncertain.insert(5, now);
         state.pending_chunks.insert(5, 1);
-        assert!(state.take_cancellation_replies().is_empty());
+        assert!(state.take_cancellation_replies(None, now).is_empty());
         state.pending_chunks.remove(&5);
-        assert!(state.take_cancellation_replies().is_empty());
+        assert!(state.take_cancellation_replies(None, now).is_empty());
         state.clear(5);
-        assert!(state.take_cancellation_replies().is_empty());
+        assert!(state.take_cancellation_replies(None, now).is_empty());
         assert!(state.cancellation_replies.contains_key(&key));
+    }
+
+    #[test]
+    fn uncertain_writes_acknowledge_after_unsafe_retirement_timeout() {
+        let mut state = State::default();
+        let start = Instant::now();
+        let timeout = Some(Duration::from_secs(300));
+        let key = (6, "cache".to_owned());
+        let route = ("decode".to_owned(), 7000);
+        state.cancel_room(6, Some("cache"));
+        state
+            .cancellation_replies
+            .insert(key.clone(), route.clone());
+        state.uncertain.insert(6, start);
+        state.pending_chunks.insert(6, 1);
+        // Never force-retire while a chunk is still executing, even past timeout.
+        assert!(state
+            .take_cancellation_replies(timeout, start + Duration::from_secs(600))
+            .is_empty());
+        state.pending_chunks.remove(&6);
+        // Before timeout elapses, keep holding the cancellation ack.
+        assert!(state
+            .take_cancellation_replies(timeout, start + Duration::from_secs(299))
+            .is_empty());
+        // Once timeout elapses with no chunks pending, acknowledge cancellation.
+        assert_eq!(
+            state.take_cancellation_replies(timeout, start + Duration::from_secs(300)),
+            [(key, route)]
+        );
+        assert!(!state.uncertain.contains_key(&6));
     }
 }
 
