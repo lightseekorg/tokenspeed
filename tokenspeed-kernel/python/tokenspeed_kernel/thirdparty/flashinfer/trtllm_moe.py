@@ -177,7 +177,7 @@ def _require_tactic_hooks(runner_type: type) -> None:
         if not any(name in vars(base) for base in runner_type.__mro__):
             raise RuntimeError(
                 f"FlashInfer MoE runner no longer defines {name}; "
-                "review the private tile-32 adapter."
+                "review the private tile policy adapter."
             )
 
 
@@ -243,7 +243,7 @@ def _require_runner_rebinding(namespace: dict) -> None:
                 return
     raise RuntimeError(
         "FlashInfer MoE entrypoints no longer construct TrtllmMoERunner "
-        "through cloned globals; review the private tile-32 adapter."
+        "through cloned globals; review the private tile policy adapter."
     )
 
 
