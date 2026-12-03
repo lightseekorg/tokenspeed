@@ -7,6 +7,8 @@ repository's `.venv` / `venv`. Port 8000 must be free.
 The launcher requires `ts`, `curl`, and `setsid` in `PATH` and reports missing
 commands before preparing assets.
 
+Use the server script and cache settings for the CI run you want to reproduce.
+
 | CI run | Server script | KV cache | Host KVStore |
 | --- | --- | --- | --- |
 | GB300 manual (launcher default) | [attn_tp4_moe_ep4.sh](tokenspeed/configs/attn_tp4_moe_ep4.sh) | BF16 | Disabled |
@@ -55,6 +57,8 @@ Cached data is rebuilt when the source, tokenizer, or token budgets change.
 
 Both configurations warm up on conversations 68–69. EvalScope then advances
 the dataset offset by the conversation count at each concurrency level.
+
+Each entry in a sweep pairs a concurrency level with a conversation count and a starting dataset offset.
 
 | Sweep | Concurrency (`BENCH_PARALLELS`) | Conversations (`BENCH_NUMBERS`) | Dataset offsets |
 | --- | --- | --- | --- |
@@ -124,8 +128,9 @@ each concurrency level. Input tokens, including cached history, are excluded.
 
 Missing required metrics (including `Failed Requests`), failed requests,
 invalid TPOT, or missing concurrency results fail the run.
-To rebuild the CSV for the GB200 sweep above, pass the same result directory
-name and concurrency levels to the collector.
+
+To rebuild the CSV for [the GB200 sweep](#run-the-gb200-sweep), pass the
+original result directory, configuration name, and concurrency levels to the collector.
 
 ```bash
 python3 "$BENCH_DIR/collect_outputs.py" "$SWEEP_DIR" \
@@ -143,7 +148,8 @@ tokens/min/GPU must reach 90% of their respective `perf_reference` values.
 
 - [GB200 CI](../../ci/perf/qwen3.8-flash-next-nvfp4-tp4ep4-fp8kv-evalscope-agentic-gb200.yaml)
   checks four levels. Its references are the means from three six-level sweeps.
-  The four-level replay uses different conversations at 8, 16, and 32 as shown above.
+  The [replay workload table](#replay-workload) shows how the four-level sweep
+  changes the conversation offsets at concurrency 8, 16, and 32.
 - [GB300 CI](../../ci/perf/qwen3.8-flash-next-nvfp4-tp4ep4-evalscope-agentic.yaml)
   checks all six levels. Its initial references use the four-GPU SM103 measurements in
   [#2216](https://github.com/lightseekorg/tokenspeed/pull/2216), with throughput

@@ -71,7 +71,7 @@ def collect(
     sweep_dir: Path,
     *,
     expected_concurrencies: list[int],
-    config: str = CONFIG,
+    config: str,
 ) -> list[dict]:
     """Return CI-compatible metric rows, rejecting failed or incomplete sweeps."""
     rows = []
