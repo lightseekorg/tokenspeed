@@ -792,6 +792,14 @@ export pack_mem_per_task=$((node_memory / {slots_per_node}))
 ((pack_cpus_per_task > 0 && pack_mem_per_task > 0))
 pids=()
 """
+    if packed[0].task.runner.startswith("gb300-"):
+        # Concurrent cold imports race in the GB300 Enroot cache. Populate it
+        # once on this exclusive node before starting the independent steps.
+        script += f"""
+srun --nodes=1 --ntasks=1 --gres=none --kill-on-bad-exit=1 \\
+  --container-image={shlex.quote(image)} --no-container-entrypoint \\
+  --no-container-mount-home --container-remap-root true
+"""
     for slot, item in enumerate(packed):
         child = render_script(
             item.task,

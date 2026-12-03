@@ -166,6 +166,7 @@ jobs:
           set -euo pipefail
           # Read runner availability before jobs enter either dispatcher queue.
           # Keep the runner-read token out of checked-out Python code.
+          [ -n "$GH_TOKEN" ] || exit 1
           timeout 30 gh api "orgs/$GITHUB_REPOSITORY_OWNER/actions/runners?per_page=100" \
             --paginate --jq '.runners[] | select(.status == "online" and .busy == false) | .labels[].name' \
             > "$RUNNER_TEMP/idle-dispatcher-labels"
