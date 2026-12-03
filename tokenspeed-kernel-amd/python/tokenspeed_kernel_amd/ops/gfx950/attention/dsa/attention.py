@@ -2322,14 +2322,6 @@ def _decode_plan(*, num_tokens: int, returns_lse: bool, **schedule) -> tuple[int
         returns_lse=returns_lse,
     )
     if wide_key_tiles and not schedule["is_prefill"]:
-        # At 64 rows the TP4 verify benchmark is faster with 32-key tiles
-        # and the four-split schedule for 16 heads and 2048 selected keys.
-        if (num_tokens, schedule["num_heads"], schedule["topk_width"]) == (
-            64,
-            16,
-            2048,
-        ):
-            return _select_num_kv_splits(num_tokens=num_tokens, **schedule), False
         return (
             _wide_tile_decode_splits(
                 num_tokens=num_tokens,
