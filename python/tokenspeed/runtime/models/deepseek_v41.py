@@ -4398,6 +4398,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
 
     @classmethod
     def get_routed_expert_shape(cls, config) -> RoutedExpertShape:
+        """DeepSeek V4.1's routed-expert shape, read from ``config.text_config``."""
         return RoutedExpertShape(
             num_experts=config.text_config.n_routed_experts,
             top_k=config.text_config.num_experts_per_tok,

@@ -3509,19 +3509,23 @@ def _megamoe_config(
 @functools.cache
 def _largest_max_tokens_per_rank(profile: _Profile, world_size: int) -> int:
     """Largest per-rank capacity whose workspace fits, or 0 if none does."""
+    petit_kernel = _import_petit_kernel()
 
     def fits(tokens: int) -> bool:
         try:
             _megamoe_config(profile, world_size, tokens)
-        except ValueError:
+        except petit_kernel.ops.MegaMoeWorkspaceTooLarge:
             return False
         return True
 
-    block = _import_petit_kernel().MEGA_MOE_SORTED_TOKEN_BLOCK
-    # Invariant: low fits (or is 0) and high does not; both are block multiples.
+    block = petit_kernel.MEGA_MOE_SORTED_TOKEN_BLOCK
+    limit = petit_kernel.MEGA_MOE_MAX_TOKENS_PER_RANK
+    # Invariant: low fits (or is 0), and high does not or is past the largest
+    # encodable capacity; both are block multiples.
     low, high = 0, block
-    while fits(high):
+    while high <= limit and fits(high):
         low, high = high, high * 2
+    high = min(high, limit + block)
     while high - low > block:
         middle = (low + high) // 2 // block * block
         low, high = (middle, high) if fits(middle) else (low, middle)
@@ -3958,6 +3962,11 @@ def gluon_petit_mxfp4_megamoe_apply(
     state = w._moe_backend_state
     profile = state.profile
     workspace = _get_workspace(x.device, profile)
+    if num_tokens > workspace.config.max_tokens_per_rank:
+        raise ValueError(
+            f"Gluon Petit MegaMoE received {num_tokens} tokens on one rank; its "
+            f"workspace holds {workspace.config.max_tokens_per_rank}"
+        )
     inputs = _slice_inputs(workspace.inputs, num_tokens)
     if num_tokens:
         workspace.config.quantize(x.contiguous(), out=inputs)

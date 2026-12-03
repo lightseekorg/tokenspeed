@@ -555,7 +555,8 @@ class KimiK3ForConditionalGenerationNextN(nn.Module):
 
     @classmethod
     def get_routed_expert_shape(cls, config) -> RoutedExpertShape:
-        # The MTP decoder layer runs K3's MoE.
+        """The MTP draft's routed-expert shape: its decoder layer runs Kimi K3's
+        MoE, so the shape is K3's."""
         return KimiK3ForConditionalGeneration.get_routed_expert_shape(config)
 
     def get_embed_and_head(self) -> tuple[torch.Tensor | None, torch.Tensor | None]:

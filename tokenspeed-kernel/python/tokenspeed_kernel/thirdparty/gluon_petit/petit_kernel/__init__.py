@@ -86,8 +86,10 @@ class _MegaMoeTileShape(enum.IntEnum):
     n128 = 1
 
 
-# MegaMoE sorts routed tokens in 32-row blocks; capacities are multiples of it.
+# MegaMoE sorts routed tokens in 32-row blocks; capacities are multiples of it,
+# up to the 11-bit block count the solution id carries.
 MEGA_MOE_SORTED_TOKEN_BLOCK = 32
+MEGA_MOE_MAX_TOKENS_PER_RANK = 0x7FF * MEGA_MOE_SORTED_TOKEN_BLOCK
 
 
 class _MegaMoeProducerGeometry(enum.IntEnum):
@@ -169,11 +171,12 @@ def _make_mega_moe_solution_id(
     if (
         max_tokens_per_rank <= 0
         or max_tokens_per_rank % MEGA_MOE_SORTED_TOKEN_BLOCK
-        or max_tokens_per_rank // MEGA_MOE_SORTED_TOKEN_BLOCK > 0x7FF
+        or max_tokens_per_rank > MEGA_MOE_MAX_TOKENS_PER_RANK
     ):
         raise ValueError(
-            "MegaMoE max_tokens_per_rank must be a positive multiple of 32 at "
-            f"most 65504; got {max_tokens_per_rank}"
+            "MegaMoE max_tokens_per_rank must be a positive multiple of "
+            f"{MEGA_MOE_SORTED_TOKEN_BLOCK} at most {MEGA_MOE_MAX_TOKENS_PER_RANK}; "
+            f"got {max_tokens_per_rank}"
         )
     activation_function = _FusedMoeActivationFunction(activation_function)
     mfma = (

@@ -13,6 +13,10 @@ from tokenspeed_kernel._triton import gl as l
 from tokenspeed_kernel._triton import gluon as g
 
 
+class MegaMoEWorkspaceTooLarge(ValueError):
+    """The workspace for a token capacity does not fit 32-bit buffer offsets."""
+
+
 class WorkspaceState(NamedTuple):
     br_: object
     rank_id_: object
@@ -132,7 +136,7 @@ class MegaMoEWorkspace(DeviceTemplate):
             self.kLocalBytes64, self.kPageBytes
         )
         if reservation >= 1 << 32:
-            raise ValueError(
+            raise MegaMoEWorkspaceTooLarge(
                 f"MegaMoE workspace for {self.kMaxTokensPerRank} tokens per rank "
                 f"at {self.kNumRanks} ranks and {self.kNumExperts} experts needs "
                 f"{reservation} bytes, exceeding 32-bit offsets"

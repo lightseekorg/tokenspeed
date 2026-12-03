@@ -7112,8 +7112,9 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
     @classmethod
     def get_routed_expert_shape(cls, config: KimiK3Config) -> RoutedExpertShape:
+        """Kimi K3's routed-expert shape. Its latent MoE runs the routed experts
+        at ``routed_expert_hidden_size`` when set, else at ``hidden_size``."""
         text_config = config.text_config
-        # Latent MoE: routed experts run at routed_expert_hidden_size.
         return RoutedExpertShape(
             num_experts=text_config.num_experts,
             top_k=text_config.num_experts_per_token,

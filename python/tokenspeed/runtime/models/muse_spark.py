@@ -4261,6 +4261,8 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
 
     @classmethod
     def get_routed_expert_shape(cls, config: MuseSparkConfig) -> RoutedExpertShape:
+        """Muse Spark's routed-expert shape, at its MoE-specific hidden and
+        intermediate widths (``moe_hidden_size``, ``moe_intermediate_size``)."""
         return RoutedExpertShape(
             num_experts=config.num_local_experts,
             top_k=config.num_experts_per_tok,
