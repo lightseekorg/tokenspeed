@@ -247,7 +247,7 @@ def test_every_weight_the_warp_split_k_takes_gets_a_valid_tactic():
                 warp_tactic(rows, n, k, sms)  # raises on an invalid tactic
 
 
-def test_sm107_split_tactic_fills_the_sms_with_one_token_tile():
+def test_split_tactic_fills_the_sms_with_one_token_tile():
     """64-row weight tiles, one token tile, the deepest K split in {4, 2, 1}
     whose grid fits the SMs, and the deepest ring beside the split's mailbox."""
     from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.decode import (
@@ -268,21 +268,16 @@ def test_sm107_split_tactic_fills_the_sms_with_one_token_tile():
     assert split_tactic(32, 1536, 768, 212)[2] == 2
 
 
-def test_the_chain_binds_the_cluster_tactics_measured_on_its_gpu(projection):
-    """SM107 derives the cluster split-K tactic from the shape and the SM count;
-    other GPUs keep the GB300-swept bins."""
+def test_the_chain_binds_the_cluster_tactics_of_its_gpu(projection):
+    """The cluster split-K tactic follows from the shape and the SM count."""
     from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.decode import (
         split_tactic,
     )
 
     n = projection.weight.shape[0]
-    bound = projection.split.policies
-    if torch.cuda.get_device_capability(0) == (10, 7):
-        sms = torch.cuda.get_device_properties(0).multi_processor_count
-        assert bound == {b: split_tactic(b, n, HIDDEN, sms) for b in BATCHES}
-    else:
-        gb300 = (128, 32, 2, 5) if n == KDA_ROWS else (64, 32, 2, 8)
-        assert bound[32] == gb300
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    expected = {b: split_tactic(b, n, HIDDEN, sms) for b in BATCHES}
+    assert projection.split.policies == expected
 
 
 def test_unprepared_rows_and_other_operands_are_rejected(projection):
