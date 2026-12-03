@@ -120,6 +120,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         row_parallel: bool,
         accumulator_groups: int,
         use_input_multicast: bool,
+        enable_pdl: bool,
     ):
         """Initializes the configuration for a Blackwell blockwise dense GEMM kernel.
 
@@ -152,6 +153,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                 "Unsupported MMA tile or cluster shape for fused TP projection"
             )
         self.row_parallel = row_parallel
+        self.enable_pdl = enable_pdl
         self.quantized = True
         if accumulator_groups not in (1, 2):
             raise ValueError("Projection requires one or two accumulator warp groups")
@@ -959,6 +961,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
             fallback_cluster=fallback_cluster,
             stream=stream,
             min_blocks_per_mp=1,
+            use_pdl=self.enable_pdl,
         )
         return
 
@@ -1012,6 +1015,8 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         """
         smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
         # The retired tile-info buffer broadcasts reduction jobs after all
         # GEMM roles have joined. Only CTA zero initializes the device queue.
         if cutlass.const_expr(self.row_parallel):
@@ -3483,6 +3488,8 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
             input_multicast_ptr,
             live_rows,
         )
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def scheduler_block_idx(self):

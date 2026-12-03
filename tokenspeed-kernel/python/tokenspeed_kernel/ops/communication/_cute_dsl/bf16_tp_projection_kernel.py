@@ -389,8 +389,10 @@ class Bf16TPProjectionKernel:
         world_size: int,
         row_parallel: bool,
         use_input_multicast: bool,
+        enable_pdl: bool,
     ):
         self.row_parallel = row_parallel
+        self.enable_pdl = enable_pdl
         self.world_size = world_size
         self.column_control: ColumnControlLayout | None = None
         self.epilogue_op = lambda value: value
@@ -623,6 +625,7 @@ class Bf16TPProjectionKernel:
             block=[self.threads_per_cta, 1, 1],
             cluster=(*self.cluster_shape_mn, 1),
             stream=stream,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.jit
@@ -657,6 +660,8 @@ class Bf16TPProjectionKernel:
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.row_parallel):
             (
                 input_peers,
@@ -1217,6 +1222,8 @@ class Bf16TPProjectionKernel:
                 notify,
                 live_rows,
             )
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 def ceil_div(value: int, divisor: int) -> int:
@@ -1247,6 +1254,7 @@ class Bf16TPRowProjectionKernel(Bf16TPProjectionKernel):
         *,
         world_size: int,
         use_input_multicast: bool,
+        enable_pdl: bool,
     ) -> None:
         super().__init__(
             capacity,
@@ -1255,6 +1263,7 @@ class Bf16TPRowProjectionKernel(Bf16TPProjectionKernel):
             world_size=world_size,
             row_parallel=True,
             use_input_multicast=use_input_multicast,
+            enable_pdl=enable_pdl,
         )
         self.group_rank = rank
 

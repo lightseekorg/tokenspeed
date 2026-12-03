@@ -83,6 +83,7 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
     _unpack_bf16x4,
     _value_tile_rows,
 )
+from tokenspeed_kernel.platform import pdl_enabled
 
 __all__ = ["fused_verify_window", "fused_verify_window_supported"]
 
@@ -223,6 +224,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
         gated_norm: bool,
         smem_floor: int,
         copy_records: bool,
+        enable_pdl: bool,
     ) -> None:
         super().__init__(
             DIM,
@@ -234,6 +236,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
             factored,
             has_metadata,
         )
+        self.enable_pdl = enable_pdl
         self.heads = heads
         self.width = heads * DIM
         self.cluster = DIM // value_tile_rows
@@ -387,7 +390,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
             cluster=[self.cluster, 1, 1],
             smem=self.smem_bytes,
             stream=stream,
-            use_pdl=True,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.kernel
@@ -1077,6 +1080,7 @@ def _compile(
     index_dtype: torch.dtype,
     smem_floor: int,
     copy_records: bool,
+    enable_pdl: bool,
 ):
     tokens = cute.sym_int()
     slots = cute.sym_int()
@@ -1130,6 +1134,7 @@ def _compile(
         norm_dtype is not None,
         smem_floor,
         copy_records,
+        enable_pdl,
     )
     return cute.compile(
         kernel,
@@ -1194,6 +1199,7 @@ def _record_copy_smem(
         gated_norm,
         0,
         True,
+        False,
     ).smem_bytes
 
 
@@ -1443,6 +1449,7 @@ def fused_verify_window(
         state_indices.dtype,
         _smem_floor(ctas, mixed_qkv.device),
         copy_records,
+        pdl_enabled(),
     )
     kernel(
         mixed_qkv,

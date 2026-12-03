@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.communication._cuda.symmetric_memory import (
     empty_owned_symmetric,
 )
 from tokenspeed_kernel.ops.communication.fabric import group_has_fabric, host_identity
+from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.registry import register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -340,6 +341,7 @@ def tokenspeed_a2a_lamport(state, inputs, inverse, out: torch.Tensor | None):
             state.rank,
             state.blocks,
             inverse,
+            pdl_enabled(),
         )
         return output
     state.module.exchange(
@@ -354,6 +356,7 @@ def tokenspeed_a2a_lamport(state, inputs, inverse, out: torch.Tensor | None):
         state.rank,
         state.blocks,
         inverse,
+        pdl_enabled(),
     )
     return output
 
@@ -414,6 +417,7 @@ def tokenspeed_a2a_lamport_fp8_quantize(state, inputs):
             state.channels,
             state.rank,
             state.blocks,
+            pdl_enabled(),
         )
     else:
         state.module.exchange_fp8(
@@ -428,6 +432,7 @@ def tokenspeed_a2a_lamport_fp8_quantize(state, inputs):
             state.channels,
             state.rank,
             state.blocks,
+            pdl_enabled(),
         )
     return values, scales
 
@@ -501,5 +506,6 @@ def tokenspeed_a2a_lamport_fp8(state, inputs, input_scales, rows):
         state.channels,
         state.rank,
         state.blocks,
+        pdl_enabled(),
     )
     return values, scales

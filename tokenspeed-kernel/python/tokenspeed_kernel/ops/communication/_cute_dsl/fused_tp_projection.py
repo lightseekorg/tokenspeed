@@ -46,6 +46,7 @@ def _dynamic_row_tensor(tensor: torch.Tensor):
 from tokenspeed_kernel.ops.communication._cute_dsl.tp_projection_communication import (
     _row_bucket,
 )
+from tokenspeed_kernel.platform import pdl_enabled
 
 
 class FusedTPProjectionState:
@@ -95,6 +96,7 @@ class FusedTPProjectionState:
         if row_parallel and input_size % (128 * group.size()):
             raise ValueError("Row projection requires 128-aligned input shards")
         self.row_parallel = row_parallel
+        self.enable_pdl = pdl_enabled()
         self.gemm_input_size = (
             input_size // group.size() if row_parallel else input_size
         )
@@ -329,6 +331,7 @@ class FusedTPProjectionState:
                     2 if (row_parallel or self.world_size == 4) and rows >= 128 else 1
                 ),
                 use_input_multicast=bool(self.input_multicast_ptr),
+                enable_pdl=self.enable_pdl,
             )
             input_dtypes = (
                 (torch.bfloat16, torch.float8_e4m3fn)
