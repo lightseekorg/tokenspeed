@@ -134,3 +134,20 @@ gate or norm and quantization operations.
 The shared Triton MXFP4 index-row codec lives in `_triton_mxfp4.py`.
 KV-cache writers and attention implementations use the same arithmetic without
 importing attention backend registration from a cache helper.
+
+
+## NVFP4 expert conversion on load
+
+`nvfp4_to_mxfp8` consumes canonical, low-nibble-first E2M1 expert weights,
+linear E4M3 scales per 16 columns, and FP32 decode multipliers per row shard.
+Separate gate/up multipliers remain separate. It multiplies block and global
+scales in FP32, dequantizes, rounds to BF16, then quantizes groups of 32 to
+E4M3 with UE8M0 ceiling scales. This follows the NVFP4-to-BF16-to-MXFP8 load
+contract used by the vLLM MiniMax AMD path; it does not use checkpoint input
+calibration scales because execution dynamically quantizes activations.
+
+The Triton conversion writes the new weights and scales directly, without a
+full BF16 staging tensor. Its outputs are row-major; provider-specific weight
+shuffling is a separate load step. This is an enablement component, not yet a
+registered MiniMax AMD MoE execution path. Correctness and performance must be
+validated on the runner before connecting it to model loading.
