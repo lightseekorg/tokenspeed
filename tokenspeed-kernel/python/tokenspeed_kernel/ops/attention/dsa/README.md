@@ -698,14 +698,15 @@ matrix cores over a latent of 512 (all heads of a row in one 16-row MFMA
 block, keys split across programs, partials merged afterwards):
 
 - the 32-key-tile core (`_dsa_dense_mfma_kv_kernel`), double buffered: decode
-  batches below 32 rows, DCP records, mixed query/cache dtypes, and caches
+  batches below 32 rows, unprojected 64-row decode with 16 heads and 2048
+  selected keys, DCP records, mixed query/cache dtypes, and caches
   without RoPE;
 - the 64-key-tile core (`_dsa_sparse_prefill_fp8_kernel`), one tile in flight
   and four CTAs a CU: native-FP8 prefill, and native-FP8 decode batches from
   32 rows (`_WIDE_TILE_DECODE_MIN_ROWS`; an MTP verify of 8 requests of 6
   rows is 48 decode rows), which split for about 512 CTAs below 128 rows and
   1024 from 128 (a projected decode splits as below). From 32 rows it is
-  faster than the 32-key core, and from about 256 rows it streams the
+  generally faster than the 32-key core, and from about 256 rows it streams the
   selected rows at the HBM limit when rows share no keys. It places
   consecutive rows (a request's verify rows) on one XCD at about the same
   time, so keys they share hit its L2, the more so when those rows list their
