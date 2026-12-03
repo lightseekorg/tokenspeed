@@ -2194,7 +2194,7 @@ def test_qsa_passes_logical_selection_to_kernel(
         layer_num=1,
         rank=0,
     )
-    router.set_cache_pool(replacement)
+    root.set_cache_pool(replacement)
     ctx.token_to_kv_pool = replacement
     del k, v, pool
     gc.collect()
