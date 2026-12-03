@@ -2665,16 +2665,16 @@ if platform.is_nvidia:
             return torch.empty(size, dtype=torch.int32, device=topk_ids.device)
 
         return TrtllmMoERoutingMetadataSlot(
-            tile,
-            ints(1),
-            ints(routes),
-            ints(max_ctas * tile + 1),
-            topk_weights,
-            ints(max(2 * num_experts, 512)),
-            ints(num_experts),
-            ints(max_ctas),
-            ints(max_ctas),
-            ints(1),
+            tile_n=tile,
+            total_num_padded_tokens=ints(1),
+            expanded_idx_to_permuted_idx=ints(routes),
+            permuted_idx_to_token_idx=ints(max_ctas * tile + 1),
+            expert_weights=topk_weights,
+            expert_count_histogram=ints(max(2 * num_experts, 512)),
+            num_tokens_per_expert=ints(num_experts),
+            cta_idx_xy_to_batch_idx=ints(max_ctas),
+            cta_idx_xy_to_mn_limit=ints(max_ctas),
+            num_non_exiting_ctas=ints(1),
         )
 
     def _autotune_mxfp4_situ_moe(

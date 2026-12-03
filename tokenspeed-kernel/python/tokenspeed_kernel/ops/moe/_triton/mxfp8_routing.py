@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.moe._triton.block_scaled import _trigger_after_stores
 from tokenspeed_kernel.platform import current_platform
 
 # Routes one launch plans; every plan program reads all of them, at int32 offsets.
@@ -231,8 +232,6 @@ def _mxfp8_quantize_routing_kernel(
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-        # Dependents may launch now; their own wait still covers this grid's completion.
-        tl.extra.cuda.gdc_launch_dependents()
     pid = tl.program_id(0)
     if pid < quant_programs:
         _mxfp8_quantize_block(
@@ -262,6 +261,9 @@ def _mxfp8_quantize_routing_kernel(
             EXPERTS_PER_PROGRAM,
             MAX_EXPERT_CTAS,
         )
+    if ENABLE_PDL:
+        # Every program, quantize or plan, reaches here after its stores; none returns early.
+        _trigger_after_stores()
 
 
 def triton_mxfp8_quantize_routing(
@@ -294,7 +296,10 @@ def triton_mxfp8_quantize_routing(
             ``expanded_idx_to_permuted_idx``, ``permuted_idx_to_token_idx``,
             ``num_tokens_per_expert``, ``cta_idx_xy_to_batch_idx``,
             ``cta_idx_xy_to_mn_limit`` and ``num_non_exiting_ctas``.
-        enable_pdl: Launch with programmatic dependent launch (NVIDIA only).
+        enable_pdl: Launch with programmatic dependent launch (NVIDIA only):
+            the launch waits for its predecessor first and releases the expert
+            GEMM only once every program's stores are visible, since the GEMM
+            reads the tile metadata before its own wait.
 
     Returns:
         ``(x_fp8, x_scale)``: FP8 E4M3 ``[rows, hidden]`` and E8M0 scale bytes

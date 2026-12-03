@@ -76,16 +76,16 @@ def _slot(rows, top_k, num_experts, tile, weights):
         return torch.full((size,), -7, dtype=torch.int32, device="cuda")
 
     return TrtllmMoERoutingMetadataSlot(
-        tile,
-        ints(1),
-        ints(routes),
-        ints(max_ctas * tile + 1),
-        weights,
-        ints(max(2 * num_experts, 512)),
-        ints(num_experts),
-        ints(max_ctas),
-        ints(max_ctas),
-        ints(1),
+        tile_n=tile,
+        total_num_padded_tokens=ints(1),
+        expanded_idx_to_permuted_idx=ints(routes),
+        permuted_idx_to_token_idx=ints(max_ctas * tile + 1),
+        expert_weights=weights,
+        expert_count_histogram=ints(max(2 * num_experts, 512)),
+        num_tokens_per_expert=ints(num_experts),
+        cta_idx_xy_to_batch_idx=ints(max_ctas),
+        cta_idx_xy_to_mn_limit=ints(max_ctas),
+        num_non_exiting_ctas=ints(1),
     )
 
 
@@ -244,38 +244,61 @@ class _Experts(torch.nn.Module):
         self.activation_situ_linear_beta = 25.0
 
 
-@pytest.mark.parametrize("rows", [128, 512])
-@pytest.mark.parametrize("do_finalize", [True, False])
-def test_situ_apply_with_planned_routes_matches_flashinfer_routing(
-    rows, do_finalize, monkeypatch
-):
+@pytest.fixture(scope="module")
+def k3_experts():
     """K3's routing geometry (896 experts, top 16) on narrow experts."""
     num_experts, top_k, hidden, ispp = 896, 16, 256, 128
     generator = torch.Generator(device="cuda").manual_seed(29)
     raw = make_mxfp4_moe_weights(num_experts, hidden, ispp, generator, device="cuda")
     w = _Experts(raw, num_experts, top_k, hidden)
     flashinfer_moe.flashinfer_trtllm_mxfp4_situ_moe_weights({}, w)
-    x = _activations(rows, hidden, seed=rows) * 4
-    ids, weights = _routes(rows, top_k, num_experts, seed=rows + 1)
+    return w
 
-    ref_fp8, ref_scale = mxfp8_quantize(x, False, alignment=hidden)
+
+def _flashinfer_routed(w, x, ids, weights, do_finalize, enable_pdl):
+    """The expert call with FlashInfer quantizing and routing the routes."""
+    rows, hidden = x.shape
+    x_fp8, x_scale = mxfp8_quantize(x, False, alignment=hidden)
     output = (
         torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
         if do_finalize
         else None
     )
-    expected = flashinfer_moe._call_mxfp4_situ_moe(
+    return flashinfer_moe._call_mxfp4_situ_moe(
         w=w,
         router_logits=None,
         topk_weights=weights,
         topk_ids=ids,
-        x=ref_fp8,
-        hidden_states_scale=ref_scale.view(torch.float8_e4m3fn).reshape(rows, -1),
+        x=x_fp8,
+        hidden_states_scale=x_scale.view(torch.float8_e4m3fn).reshape(rows, -1),
         output=output,
-        enable_pdl=False,
+        enable_pdl=enable_pdl,
         do_finalize=do_finalize,
         routing_metadata=None,
     )
+
+
+def _assert_same_experts(actual, expected, do_finalize, routes):
+    if do_finalize:
+        assert torch.equal(actual, expected)
+        return
+    gemm2, route_weights, expanded = actual
+    ref_gemm2, ref_weights, ref_expanded = expected
+    assert torch.equal(route_weights, ref_weights)
+    assert torch.equal(
+        gemm2[expanded[:routes].long()], ref_gemm2[ref_expanded[:routes].long()]
+    )
+
+
+@pytest.mark.parametrize("rows", [128, 512])
+@pytest.mark.parametrize("do_finalize", [True, False])
+def test_situ_apply_with_planned_routes_matches_flashinfer_routing(
+    k3_experts, rows, do_finalize, monkeypatch
+):
+    w = k3_experts
+    x = _activations(rows, w.hidden_size, seed=rows) * 4
+    ids, weights = _routes(rows, w.top_k, w.num_experts, seed=rows + 1)
+    expected = _flashinfer_routed(w, x, ids, weights, do_finalize, enable_pdl=False)
 
     def unplanned(*args, **kwargs):
         raise AssertionError("the routes were not planned beside the quantize")
@@ -284,13 +307,72 @@ def test_situ_apply_with_planned_routes_matches_flashinfer_routing(
     actual = flashinfer_moe.flashinfer_trtllm_mxfp4_situ_moe_apply(
         {}, x, w, None, topk_weights=weights, topk_ids=ids, do_finalize=do_finalize
     )
-    if do_finalize:
-        assert torch.equal(actual, expected)
-        return
-    gemm2, route_weights, expanded = actual
-    ref_gemm2, ref_weights, ref_expanded = expected
-    assert torch.equal(route_weights, ref_weights)
-    assert torch.equal(
-        gemm2[expanded[: rows * top_k].long()],
-        ref_gemm2[ref_expanded[: rows * top_k].long()],
+    _assert_same_experts(actual, expected, do_finalize, rows * w.top_k)
+
+
+@pytest.mark.parametrize("rows", [128, 512])
+@pytest.mark.parametrize("do_finalize", [True, False])
+def test_pdl_expert_gemm_reads_the_planned_slot_after_its_stores(
+    k3_experts, rows, do_finalize
+):
+    """Under PDL the expert GEMM reads the tile metadata before its own wait.
+
+    Graph replay launches the GEMM as soon as the plan releases it, and the
+    slot is poisoned before each launch, so a GEMM released before the plan's
+    stores would read the poison instead of the routes.
+    """
+    w = k3_experts
+    x = _activations(rows, w.hidden_size, seed=rows) * 4
+    ids, weights = _routes(rows, w.top_k, w.num_experts, seed=rows + 2)
+    expected = _flashinfer_routed(w, x, ids, weights, do_finalize, enable_pdl=True)
+    output = (
+        torch.empty(rows, w.hidden_size, dtype=torch.bfloat16, device="cuda")
+        if do_finalize
+        else None
     )
+    slot = flashinfer_moe._mxfp4_situ_routing_slot(
+        w, x, ids, weights, output, do_finalize
+    )
+    metadata = (
+        slot.total_num_padded_tokens,
+        slot.expanded_idx_to_permuted_idx,
+        slot.permuted_idx_to_token_idx,
+        slot.num_tokens_per_expert,
+        slot.cta_idx_xy_to_batch_idx,
+        slot.cta_idx_xy_to_mn_limit,
+        slot.num_non_exiting_ctas,
+    )
+
+    def poisoned_launch():
+        for tensor in metadata:
+            tensor.fill_(-7)
+        x_fp8, x_scale = triton_mxfp8_quantize_routing(
+            x,
+            ids,
+            num_experts=w.num_experts,
+            local_expert_offset=0,
+            num_local_experts=w.num_experts,
+            routing=slot,
+            enable_pdl=True,
+        )
+        return flashinfer_moe._call_mxfp4_situ_moe(
+            w=w,
+            router_logits=None,
+            topk_weights=weights,
+            topk_ids=ids,
+            x=x_fp8,
+            hidden_states_scale=x_scale.view(torch.float8_e4m3fn).reshape(rows, -1),
+            output=output,
+            enable_pdl=True,
+            do_finalize=do_finalize,
+            routing_metadata=slot,
+        )
+
+    _assert_same_experts(poisoned_launch(), expected, do_finalize, rows * w.top_k)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = poisoned_launch()
+    for _ in range(5):
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_same_experts(actual, expected, do_finalize, rows * w.top_k)

@@ -184,7 +184,10 @@ token order; the expert outputs and their combination do not depend on that
 order. Up to 8,192 routes (512 rows at top-16) are planned this way, while
 autotuning, larger batches and calls FlashInfer serves with no routing tile
 keep FlashInfer's routing. FlashInfer's own slot allocator stops at top-8 and
-512 experts, so the adapter sizes the slot itself. On SM107, a Kimi K3 TP8
+512 experts, so the adapter sizes the slot itself. Under PDL the launch waits
+for its predecessor first and releases the expert GEMMs only once every
+program's stores are visible, since they read the tile metadata before their
+own wait. On SM107, a Kimi K3 TP8
 expert call (896 experts, top-16, 3,584-wide latent) takes 4.2 us less at
 128 rows and 5.3 us less at 512 rows under graph replay: one 3.0 or 4.9 us
 launch replaces 8.0 or 9.6 us of quantize and routing kernels.
