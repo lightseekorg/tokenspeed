@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import os
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Literal
@@ -214,7 +214,7 @@ class BlockTransferBatch:
     def __bool__(self) -> bool:
         return self.total_blocks > 0
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[tuple[int, int, int]]:
         """Yields ``(group, device_block, host_block)`` rows in group order."""
         for group_index, (device_ids, host_ids) in enumerate(
             zip(self.device_groups, self.host_groups)
