@@ -543,6 +543,16 @@ def _bmm_dense() -> torch.Tensor:
     return kernel_bmm(a, b)
 
 
+def _bmm_absorbed_query() -> torch.Tensor:
+    # K3.1 absorbs q_nope with a K-contiguous w_kc into the absorbed query.
+    q_nope = torch.empty((8, 12, 192), dtype=torch.bfloat16)[..., :128]
+    w_kc_t = torch.empty((12, 512, 128), dtype=torch.bfloat16)
+    absorbed = torch.empty((8, 12, 576), dtype=torch.bfloat16)
+    return kernel_bmm(
+        q_nope.transpose(0, 1), w_kc_t, out=absorbed[..., :512].transpose(0, 1)
+    )
+
+
 def _dsv4_linear_fp32() -> torch.Tensor:
     hidden_states = torch.empty((2, 4096), dtype=torch.bfloat16)
     weight = torch.empty((256, 4096), dtype=torch.bfloat16)
@@ -7256,6 +7266,15 @@ _CASES = [
         "bmm",
         "torch_bmm",
         _bmm_dense,
+    ),
+    _case(
+        _is_cdna5,
+        "cdna5",
+        "gemm",
+        "bmm",
+        "gluon_bmm_a16w16_k128_gfx1250",
+        _bmm_absorbed_query,
+        id_suffix="absorbed-query",
     ),
     _case(
         _is_cdna4,
