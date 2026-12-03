@@ -22,8 +22,9 @@ For a compact compatibility table, see
 | `--download-dir` | Hugging Face download/cache directory. |
 | `--hf-overrides` | JSON overrides for model configuration values. |
 
-When constructing `ServerArgs` in Python, remote code is disabled by default.
-Pass `trust_remote_code=True` to allow custom code from the model repository.
+When constructing `ServerArgs` or `ModelConfig` in Python, remote code is
+disabled by default. Pass `trust_remote_code=True` to allow custom code from
+the model repository.
 
 Safetensors checkpoints only need read permission. The loader does not create
 shared writable mappings of source shards. Models that need shared writable
