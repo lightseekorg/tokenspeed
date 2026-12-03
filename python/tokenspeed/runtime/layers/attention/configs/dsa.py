@@ -195,13 +195,16 @@ def dsa_padded_prefill_replay(
     server_args: ServerArgs, model_config: ModelConfig, is_draft: bool
 ) -> bool:
     """Whether the DSA target replays breakable prefill graphs (padded to a
-    token bucket) with its DSA attention at eager breaks.
+    token bucket) with model-owned padding-safe DSA execution.
 
-    The model declares the contract (``dsa_padded_prefill_replay``: every DSA
-    operation sits in one eager break that narrows a padded replay to its live
-    rows). The target admits it without pipeline stages, on the PD prefill role
-    with layerwise KV transfer off (its step counter turns the inline KDA route
-    off), and on the aggregated role, where a mixed round's decode rows ride in
+    The model declares the contract (``dsa_padded_prefill_replay``): DSA
+    operations either narrow to live rows in eager breaks, or use graph-stable
+    metadata refreshed from the live batch before their captured consumers.
+    Captured cache writes must mask padding before page-table addressing;
+    captured attention must exclude inactive rows. The target admits it without
+    pipeline stages, on the PD prefill role with layerwise KV transfer off
+    (its step counter turns the inline KDA route off), and on the aggregated
+    role, where a mixed round's decode rows ride in
     the narrowed break with the extend's. ``--disable-prefill-graph`` turns it
     off.
     """

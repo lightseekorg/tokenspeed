@@ -1176,6 +1176,9 @@ class PrefillGraph:
         graph: the inner model starts from the static input-embeds buffer, so a
         replay can take precomputed (e.g. merged multimodal) embeddings.
         """
+        self.attn_backend.prefill_graph_prologue(
+            num_tokens, self._ctx.bs, self._ctx.forward_mode
+        )
         input_ids, positions, model_kwargs = self._inner_inputs(num_tokens)
         return self.inner_model(
             input_ids,

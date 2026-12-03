@@ -333,7 +333,7 @@ class DSABackend(PagedAttentionBackend):
     default_kernel_page_size = DSA_SPARSE_PAGE_SIZE
     _make_dense_leaf = staticmethod(_make_dense_leaf)
 
-    # Opt-in only: a padded replay needs all DSA ops in a break narrowing to live rows.
+    # Opt-in only: the model must own padding-safe DSA reads and cache writes.
     cuda_graph_support = CudaGraphSupport(prefill_graph=False)
     # Owner-masked writes and KVP-merged cores (dcp/) let hybrid DSA layers shard KV.
     supports_mla_dcp = True
@@ -543,7 +543,7 @@ class DSABackend(PagedAttentionBackend):
             # restriction does not apply to it.
             self.cuda_graph_support = CudaGraphSupport(prefill_graph=True)
         elif spec.padded_prefill_replay:
-            # K3.1 narrows padded replays to live rows.
+            # The model owns live-row narrowing or padding-safe captured DSA.
             self.cuda_graph_support = CudaGraphSupport(prefill_graph=True)
             padded_replay_opt_in = True
         if len(self.qcp_group) > 1:

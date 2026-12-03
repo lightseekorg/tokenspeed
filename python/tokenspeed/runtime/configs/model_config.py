@@ -1020,7 +1020,7 @@ class ModelConfig:
         # hook names it (configure_dsa_attention: "fp8_scaled"); None for a
         # model without an indexer, and DSAConfig refuses None.
         self.index_k_format: str | None = None
-        # Rank-uniform: all DSA ops run in one eager break that narrows padded replays.
+        # Rank-uniform: the model owns padding-safe DSA execution on bucket replays.
         self.dsa_padded_prefill_replay: bool = False
 
         # MLA/DSA families carry per-head dimension metadata that does not

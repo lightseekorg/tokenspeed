@@ -895,10 +895,17 @@ over the target and draft `child_backends()` trees once
 (`resolve_cuda_graph_support`), logs every culprit class, and downgrades the
 two graph subsystems (`ForwardStepRunner.disable`, `PrefillGraph.disable`).
 `DSABackend` disables the prefill graph (rationale on the class) unless its
-consumer narrows a padded replay to the live rows in an eager break: a KPool
+consumer owns padding-safe DSA execution: a KPool
 instance (GLM-5.3-Flash), and Kimi-K3.1 on the prefill role and on the
 aggregated role, where a mixed round's decode rows ride in the narrowed break
-with the extend's (`DSAConfig.padded_prefill_replay`).
+with the extend's (`DSAConfig.padded_prefill_replay`). This declaration also
+admits model-owned captured DSA operations with stable metadata refreshed from
+the live batch before their consumers. Captured KV writes must mask inactive
+rows before page-table addressing; captured attention must exclude those rows.
+Request lengths, prefix lengths, write slots and page tables are live replay
+inputs, never constants from the capture batch. Other DSA operations may keep
+their eager breaks. Declaring this capability does not capture the host DSA
+leaf's ordinary variable-shape attention implementation.
 That instance declaration follows launch arguments, so the prefill role and
 Kimi-K3.1's aggregated role check at boot that every rank plans the same
 prefill graphs (`check_rank_uniform_prefill_plan`; keyed on the role and
@@ -2374,6 +2381,17 @@ bucket captures do. Layerwise PD transfer and data parallelism retain the
 ordinary route: host cache-step callbacks must remain live, and DP admission
 must stay rank-uniform. Retained metadata rejects a replacement cache pool; graph
 release and recapture remain the orchestrator's responsibility.
+
+Before the inner model in every ordinary warmup and capture, including DP,
+`PrefillGraph` calls `prefill_graph_prologue` on the backend tree. Composites
+forward it to their children. A backend may retain graph-stable model-owned
+storage and record a `run_eager` refresh before the first model segment. At
+replay that callback reads the live forward context and refreshes real request
+lengths, prefixes and cache tables; it must release temporary request tensors
+after their last consumer. This seam neither selects fixed-request-count
+inline metadata nor changes the ordinary capture plan, all-extend DP
+admission, or host cache-step callbacks. The model must not independently call
+`prepare_prefill_metadata(capture=True)` to override the owner's plan.
 
 Replay uses a captured request capacity and refreshes live counts, row
 identities and lengths. Capture requests have positive lengths and fit the

@@ -187,6 +187,23 @@ class SparseTopKShare:
 class CachePoolBinding:
     """A node's bound cache pool."""
 
+    def prefill_graph_prologue(
+        self, token_capacity: int, bs: int, forward_mode: ForwardMode
+    ) -> None:
+        """Prepare model-owned work before a breakable prefill capture.
+
+        The owner calls this before the inner model on every warmup and
+        capture, including ordinary attention-DP buckets. It does not admit
+        fixed-request-count inline variants or change DP graph admission.
+        A backend may record ``run_eager`` here to refresh live metadata
+        before the first captured segment on every replay. Such callbacks
+        must read the live forward context, not retain the capture batch's
+        lengths, page tables or temporary tensors. Composites fan out to
+        their children; leaves do nothing unless they override this seam.
+        """
+        for backend in self.child_backends():
+            backend.prefill_graph_prologue(token_capacity, bs, forward_mode)
+
     def preallocate_prefill_workspace(self, pool_options: object | None = None) -> int:
         """Allocate recipe-budgeted Prefill storage; options belong to its owner."""
         return sum(
