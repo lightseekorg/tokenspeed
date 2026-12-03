@@ -3224,6 +3224,28 @@ def _use_gluon_largem(m: int, k: int, n: int) -> bool:
     return (k, n) in _KIMI3_SHAPES and supports_gluon_mm_a16w16_prefill_gfx950(m, n, k)
 
 
+# Above the K3 decode chain; in situ the split-K won at 128 rows and tied at 256.
+_KIMI3_SHARED_SPLITK_ROWS = range(65, 129)
+
+
+def _try_cute_dsl_splitk_sm107(
+    activation: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor | None:
+    """Run K3's shared gate/up on the SM107 cluster split-K into a new BF16
+    output, or return None when the call is ineligible."""
+    tactic = splitk_projection_tactic(
+        activation,
+        weight,
+        None,
+        rows=_KIMI3_SHARED_SPLITK_ROWS,
+        max_ctas=SPLITK_PROJECTION_CTAS,
+    )
+    if tactic is None:
+        return None
+    out = activation.new_empty((activation.shape[0], weight.shape[0]))
+    return cute_dsl_splitk_projection(activation, weight, out, tactic)
+
+
 def _try_gluon_largem_gfx950(
     activation: torch.Tensor,
     weight: torch.Tensor,
@@ -4010,10 +4032,10 @@ def kimi3_shared_situ_projection(
         beta: Positive SiTU gate soft-clipping scale.
         linear_beta: Optional positive SiTU up-branch soft-clipping scale.
         out: Optional contiguous BF16 output shaped ``[M, 768]``.
-        solution: ``"auto"`` selects the fused gfx950 decode kernel, or the
-            Gluon large-M projection for measured prefill token counts, and
-            otherwise uses the portable Torch projection plus TokenSpeed SiTU
-            kernel.
+        solution: ``"auto"`` selects the fused gfx950 decode kernel, the
+            Gluon large-M projection for measured prefill token counts, or the
+            SM107 cluster split-K at its decode widths, and otherwise uses the
+            portable Torch projection plus TokenSpeed SiTU kernel.
 
     Returns:
         The local activated shared-expert rows shaped ``[M, 768]``.
@@ -4076,6 +4098,8 @@ def kimi3_shared_situ_projection(
             gate_up = _try_gluon_largem_gfx1250(hidden_states, gate_up_weight)
             if gate_up is None:
                 gate_up = _try_gluon_largem_gfx950(hidden_states, gate_up_weight)
+            if gate_up is None:
+                gate_up = _try_cute_dsl_splitk_sm107(hidden_states, gate_up_weight)
         if gate_up is None:
             gate_up = torch.nn.functional.linear(hidden_states, gate_up_weight)
     if gate_up.is_cuda:
@@ -4654,7 +4678,10 @@ import tokenspeed_kernel.ops.gemm.trtllm  # noqa: E402,F401
 from tokenspeed_kernel.ops.gemm.cuda import dsv3_router_gemm  # noqa: E402
 from tokenspeed_kernel.ops.gemm.cute_dsl import (  # noqa: E402
     cute_dsl_ll_bf16_router,
+    cute_dsl_splitk_projection,
     ll_bf16_router_supported,
+    SPLITK_PROJECTION_CTAS,
+    splitk_projection_tactic,
 )
 from tokenspeed_kernel.ops.gemm.flashinfer import (  # noqa: E402
     BF16_GEMM_MAX_M,
