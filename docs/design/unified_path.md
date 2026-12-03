@@ -505,8 +505,9 @@ MegaMoE skips in dispatch and combine; a filler row's MoE output is then
 zero, or the fused shared expert's alone. Eager forwards and ordinary prefill
 buckets see (1, 1) and route every row. DP CED stage replays reuse this pair
 with (live rows, stage bucket): each physical row is one counted token.
-Only padded stages update the pair and restore (1, 1) in a `finally`
-before eager narrowing or the next forward. Exact fits use (1, 1) directly.
+Each padded stage also marks the same live prefix in the expert load recording
+mask when recording is configured. Both filters are restored before eager
+narrowing or the next forward. Exact fits use (1, 1) directly.
 
 For full decode the pair counts requests, so one pair serves the replay's forwards
 of different rows per request, such as the DeepSeek V4.1 target's rows and
