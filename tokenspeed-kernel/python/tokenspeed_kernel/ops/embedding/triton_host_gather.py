@@ -190,8 +190,8 @@ def _host_mxfp8_row_gather_kernel(
         )
 
 
-# Row bounds vary per table and chunk; keep them out of the compile key.
-@triton.jit(do_not_specialize=["start_row", "end_row"])
+# Row bounds and table strides vary per table and chunk; exclude them from JIT.
+@triton.jit(do_not_specialize=["start_row", "end_row", "table_stride"])
 def _canonicalize_mxfp8_table_kernel(
     table_ptr,
     start_row,

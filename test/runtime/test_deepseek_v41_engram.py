@@ -683,28 +683,42 @@ def test_cuda_host_table_feeds_wkv_its_mxfp8_rows(alloc):
     )
 
     # Canonicalizing the shared host table in place preserves bit-for-bit output
-    # eagerly and under CUDA graph replay, with zero extra host allocation.
+    # eagerly and under CUDA graph replay when wkv keeps FP8 weights; BF16
+    # reference weights (e.g. Hopper) must skip canonicalization.
     packed_ptr = host.embed.packed.data_ptr()
-    assert host.prepare_mxfp8_rows(sync=True)
-    assert host.embed._mxfp8_canonical
-    assert host.embed.packed.data_ptr() == packed_ptr
-    with pytest.raises(RuntimeError, match="canonicalized"):
-        host.embed(ids, query_shard=None)
-    torch.testing.assert_close(
-        host(hidden, ids, mask, query_shard=None),
-        gpu(hidden, ids, mask, query_shard=None),
-        rtol=0,
-        atol=0,
-    )
-    torch.cuda.synchronize()
-    canonical_graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(canonical_graph):
-        canonical_captured = host(hidden, ids, mask, query_shard=None)
-    hashes.copy_(torch.randint(0, 72, (5, 2, 6), device="cuda:0"))
-    canonical_graph.replay()
-    torch.testing.assert_close(
-        canonical_captured, gpu(hidden, ids, mask, query_shard=None), rtol=0, atol=0
-    )
+    if host.wkv.weight.dtype == torch.float8_e4m3fn:
+        assert host.prepare_mxfp8_rows(sync=True)
+        assert host.embed._mxfp8_canonical
+        assert host.embed.packed.data_ptr() == packed_ptr
+        with pytest.raises(RuntimeError, match="canonicalized"):
+            host.embed(ids, query_shard=None)
+        torch.testing.assert_close(
+            host(hidden, ids, mask, query_shard=None),
+            gpu(hidden, ids, mask, query_shard=None),
+            rtol=0,
+            atol=0,
+        )
+        torch.cuda.synchronize()
+        canonical_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(canonical_graph):
+            canonical_captured = host(hidden, ids, mask, query_shard=None)
+        hashes.copy_(torch.randint(0, 72, (5, 2, 6), device="cuda:0"))
+        canonical_graph.replay()
+        torch.testing.assert_close(
+            canonical_captured,
+            gpu(hidden, ids, mask, query_shard=None),
+            rtol=0,
+            atol=0,
+        )
+    else:
+        assert not host.prepare_mxfp8_rows(sync=True)
+        assert not host.embed._mxfp8_canonical
+        torch.testing.assert_close(
+            host(hidden, ids, mask, query_shard=None),
+            gpu(hidden, ids, mask, query_shard=None),
+            rtol=0,
+            atol=0,
+        )
 
 
 def test_host_table_prepare_mxfp8_rows_canonicalizes_in_place(monkeypatch):
@@ -745,6 +759,28 @@ def test_host_table_prepare_mxfp8_rows_canonicalizes_in_place(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert not model.prepare_mxfp8_rows(sync=False)
     assert not model.embed._mxfp8_canonical
+
+    # An Fp8LinearMethod holding BF16 weights (e.g. Hopper reference path
+    # before process_weights_after_loading) must also leave the table
+    # uncanonicalized so BF16 forward continues to work.
+    bf16_wkv_model = DeepseekV41Engram(
+        _config(),
+        1,
+        _mapping(0, 1, 1),
+        v41_mxfp8_config(quant),
+        "model.layers.1.engram",
+        "cpu",
+        EngramHostAlloc("shared", "mmap", "writer"),
+    )
+    bf16_wkv_model.embed.weight_loader(bf16_wkv_model.embed.weight, codes)
+    bf16_wkv_model.embed.weight_loader(bf16_wkv_model.embed.scale, scales)
+    bf16_wkv_model.wkv.weight = torch.nn.Parameter(
+        bf16_wkv_model.wkv.weight.to(torch.bfloat16), requires_grad=False
+    )
+    bf16_wkv_model.embed._host_gpu_registered = True
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert not bf16_wkv_model.prepare_mxfp8_rows(sync=False)
+    assert not bf16_wkv_model.embed._mxfp8_canonical
     ids = torch.tensor([[0, 1, 2, 3, 4, 5]])
     bf16_before = model.embed(ids, query_shard=None)
     assert bf16_before.dtype == torch.bfloat16

@@ -1434,6 +1434,7 @@ class DeepseekV41Engram(nn.Module):
             self.embed.group is None
             and self.embed.has_full_packed_table
             and isinstance(self.wkv.quant_method, Fp8LinearMethod)
+            and self.wkv.weight.dtype == torch.float8_e4m3fn
             and torch.cuda.is_available()
             and self.embed._host_gpu_registered
         ):
@@ -1493,6 +1494,7 @@ class DeepseekV41Engram(nn.Module):
             and hash_ids.ndim == 2
             and self.embed.has_full_packed_table
             and isinstance(self.wkv.quant_method, Fp8LinearMethod)
+            and self.wkv.weight.dtype == torch.float8_e4m3fn
         ):
             # The table rows are MXFP8 already: hand wkv its quantized input
             # without the BF16 round trip. No collective runs on this path.

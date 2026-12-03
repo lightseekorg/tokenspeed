@@ -398,6 +398,11 @@ def test_cuda_canonical_mxfp8_does_not_recompile_per_batch():
     across unsorted and sorted paths trigger no Triton recompilation.
     """
     table = _mxfp8_table(64, 256, torch.Generator().manual_seed(13)).pin_memory()
+    padded_storage = torch.zeros(32, 320, dtype=torch.uint8).pin_memory()
+    padded_raw = _mxfp8_table(32, 256, torch.Generator().manual_seed(15))
+    padded_storage[:, :264].copy_(padded_raw)
+    padded_table = padded_storage[:, :264]
+    assert padded_table.stride(0) == 320
     host_gather.canonicalize_mxfp8_table(table, start_row=0, end_row=8, device="cuda:0")
     with assert_no_triton_compile(triton_host_gather._canonicalize_mxfp8_table_kernel):
         host_gather.canonicalize_mxfp8_table(
@@ -406,6 +411,14 @@ def test_cuda_canonical_mxfp8_does_not_recompile_per_batch():
         host_gather.canonicalize_mxfp8_table(
             table, start_row=37, end_row=64, device="cuda:0"
         )
+        host_gather.canonicalize_mxfp8_table(
+            padded_table, start_row=0, end_row=32, device="cuda:0"
+        )
+    exp_padded_c, exp_padded_s = _quantized_rows(
+        padded_raw, torch.arange(32, dtype=torch.int64).unsqueeze(1)
+    )
+    assert torch.equal(padded_table[:, :256], exp_padded_c)
+    assert torch.equal(padded_table[:, 256:], exp_padded_s)
 
     columns = 24
     base = triton_host_gather._SORT_MIN_ROWS // columns + 1
