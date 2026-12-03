@@ -135,10 +135,12 @@ def domino_project(
     n = out.shape[1]
     assert x.is_contiguous() and weight.is_contiguous() and out.is_contiguous()
     assert weight.shape == (k, 2 * n if gated else n) and _pow2(k)
-    block_n = 64 if gated or n > 256 else 32
+    # Narrow tiles spread the weight over more compute units; a long
+    # reduction takes the narrowest.
     block_k = min(k, 256)
+    block_n = 16 if k > block_k else 32
     assert n % block_n == 0 and (norm is None or k == block_k)
-    block_m = _DOT_ROWS if rows <= _DOT_ROWS else 2 * _DOT_ROWS
+    block_m = _DOT_ROWS
     if rows:
         _project_kernel[(triton.cdiv(rows, block_m), n // block_n)](
             x,
@@ -155,7 +157,7 @@ def domino_project(
             NORM=norm is not None,
             GATED=gated,
             RESIDUAL=residual,
-            num_warps=4,
+            num_warps=2,
         )
     return out
 
