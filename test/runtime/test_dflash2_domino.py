@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 from types import SimpleNamespace
@@ -39,6 +40,7 @@ from tokenspeed.runtime.execution.drafter import dflash2_domino as domino_drafte
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
 from tokenspeed.runtime.execution.drafter.dflash2_domino import DFlash2Domino
+from tokenspeed.runtime.models import dflash2_domino as domino_model
 from tokenspeed.runtime.models.dflash2 import DFlash2DraftModel
 from tokenspeed.runtime.models.dflash2_domino import (
     DFlash2DominoDraftModel,
@@ -152,16 +154,22 @@ def test_the_draft_refuses_corrector_layouts_it_does_not_serve(override) -> None
         _build_draft(_v2_config(**override))
 
 
-def _random_corrector(seed: int) -> tuple[DominoCorrector, torch.nn.Sequential]:
+def _random_corrector(
+    seed: int,
+    hidden: int = _HIDDEN,
+    config: dict = _CORRECTOR,
+    emb: int = _EMB,
+    vocab: int = _VOCAB,
+) -> tuple[DominoCorrector, torch.nn.Sequential]:
     torch.manual_seed(seed)
-    corrector = DominoCorrector(_HIDDEN, _CORRECTOR, _EPS)
+    corrector = DominoCorrector(hidden, config, _EPS)
     for name, param in corrector.named_parameters():
         if name.endswith("norm.weight"):
             torch.nn.init.normal_(param, 1.0, 0.2)
     embed_proj = torch.nn.Sequential(
-        torch.nn.Linear(_HIDDEN + _WIDTH, _EMB, bias=False),
+        torch.nn.Linear(hidden + corrector.width, emb, bias=False),
         torch.nn.SiLU(),
-        torch.nn.Linear(_EMB, _VOCAB, bias=False),
+        torch.nn.Linear(emb, vocab, bias=False),
     )
     return corrector, embed_proj
 
@@ -315,6 +323,118 @@ def test_the_rollout_takes_the_best_corrected_candidate_of_every_slot() -> None:
     scrambled[1, :3] = 1e4 * torch.randn_like(scrambled[1, :3])
     scrambled[2] = 1e4 * torch.randn_like(scrambled[2])
     assert torch.equal(domino_propose(plan, context=scrambled, **inputs), picks)
+
+
+_FUSED_HIDDEN, _FUSED_EMB, _FUSED_VOCAB = 48, 32, 300
+_FUSED_CORRECTOR = {
+    "context_attention": True,
+    "context_window": 32,
+    "d_model": 64,
+    "heads": 2,
+    "layers": 2,
+}
+
+
+def _fused_case(bs: int, num_slots: int, pool: int) -> SimpleNamespace:
+    """A BF16 corrector on the GPU, sized for the fused rollout, with inputs;
+    ``reference`` keeps the same values in FP32 on the CPU."""
+    corrector, embed_proj = _random_corrector(
+        11, _FUSED_HIDDEN, _FUSED_CORRECTOR, _FUSED_EMB, _FUSED_VOCAB
+    )
+    corrector.to(torch.bfloat16).float()
+    embed_proj.to(torch.bfloat16).float()
+    window, width = _FUSED_CORRECTOR["context_window"], corrector.width
+    torch.manual_seed(12)
+    embeddings = torch.randn(_FUSED_VOCAB, _FUSED_HIDDEN).bfloat16().float()
+    with torch.no_grad():
+        context = corrector.project_context(torch.randn(bs * window, _FUSED_HIDDEN))
+    context = context.view(bs, window, corrector.num_layers, 2 * width)
+    # Request 1 holds the last 8 rows of its window, request 2 none.
+    context_valid = torch.ones(bs, window, dtype=torch.bool)
+    context_valid[1, :-8] = False
+    context_valid[2] = False
+    reference = dict(
+        hidden=torch.randn(bs, num_slots, _FUSED_HIDDEN).bfloat16().float(),
+        anchors=torch.randint(_FUSED_VOCAB, (bs,)),
+        context=context.bfloat16().float(),
+        context_valid=context_valid,
+        base_scores=0.1 * torch.randn(bs, num_slots, pool),
+        candidate_ids=torch.stack(
+            [torch.randperm(_FUSED_VOCAB)[:pool] for _ in range(bs)]
+        ),
+    )
+    device = torch.device("cuda")
+    gpu_corrector = copy.deepcopy(corrector).to(device, torch.bfloat16)
+    gpu_head = copy.deepcopy(embed_proj).to(device, torch.bfloat16)
+    inputs = {name: t.to(device) for name, t in reference.items()}
+    for name in ("hidden", "context"):
+        inputs[name] = inputs[name].bfloat16()
+    with torch.no_grad():
+        inputs["token_table"] = F.linear(
+            embeddings.to(device).bfloat16(), gpu_corrector.input_token.weight
+        )
+        inputs["hidden_query"] = F.linear(
+            inputs["hidden"], gpu_corrector.input_hidden.weight
+        )
+    return SimpleNamespace(
+        corrector=corrector,
+        embed_proj=embed_proj,
+        plan=gpu_corrector.plan(num_slots, gpu_head),
+        embeddings=embeddings,
+        reference=reference,
+        inputs=inputs,
+    )
+
+
+@_CUDA_ONLY
+def test_the_fused_rollout_takes_the_best_corrected_candidate_of_every_slot() -> None:
+    case = _fused_case(bs=3, num_slots=7, pool=64)
+    eager = AssertionError("took the eager rollout")
+    with mock.patch.object(domino_model, "_domino_propose_eager", side_effect=eager):
+        picks = domino_propose(case.plan, **case.inputs).cpu()
+
+    candidate_ids = case.reference["candidate_ids"]
+    is_candidate = candidate_ids[:, None, :] == picks[..., None]
+    assert is_candidate.any(-1).all()
+    reference = _reference_scores(
+        case.corrector,
+        case.embed_proj,
+        embeddings=case.embeddings,
+        picks=picks,
+        **case.reference,
+    )
+    chosen = reference.gather(2, is_candidate.int().argmax(-1, keepdim=True))[..., 0]
+    # BF16 streams, rounded as the eager rollout rounds them, against FP64.
+    torch.testing.assert_close(chosen, reference.amax(-1), atol=5e-3, rtol=0)
+    base_best = candidate_ids.gather(1, case.reference["base_scores"].argmax(-1))
+    assert (picks != base_best).any()
+    scrambled = case.inputs["context"].clone()
+    scrambled[1, :-8] = 1e4 * torch.randn_like(scrambled[1, :-8])
+    scrambled[2] = 1e4 * torch.randn_like(scrambled[2])
+    inputs = {**case.inputs, "context": scrambled}
+    assert torch.equal(domino_propose(case.plan, **inputs).cpu(), picks)
+
+
+@_CUDA_ONLY
+def test_the_fused_rollout_replays_in_a_cuda_graph() -> None:
+    case = _fused_case(bs=3, num_slots=7, pool=64)
+    inputs, plan = case.inputs, case.plan
+    out = torch.zeros(3, 7, dtype=torch.int32, device="cuda")
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        domino_propose(plan, out=out, **inputs)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        domino_propose(plan, out=out, **inputs)
+
+    inputs["hidden"].copy_(torch.randn_like(inputs["hidden"]))
+    inputs["hidden_query"].copy_(torch.randn_like(inputs["hidden_query"]))
+    inputs["anchors"].copy_(torch.randint_like(inputs["anchors"], _FUSED_VOCAB))
+    inputs["base_scores"].copy_(torch.randn_like(inputs["base_scores"]))
+    graph.replay()
+    assert torch.equal(out.long(), domino_propose(plan, **inputs))
 
 
 def _ring_drafter(window: int, verify: int, num_slots: int) -> DFlash2Domino:

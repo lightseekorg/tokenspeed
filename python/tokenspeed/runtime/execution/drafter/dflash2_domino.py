@@ -366,7 +366,7 @@ class DFlash2Domino(DFlash):
         context, context_valid = self._context_window(bs)
         anchors = block_ids[:, 0].to(torch.int64).clamp(0, self.draft_vocab_size - 1)
         next_tokens[:, 0] = block_ids[:, 0]
-        next_tokens[:, 1:] = domino_propose(
+        domino_propose(
             self.rollout_plan,
             hidden=hidden,
             hidden_query=F.linear(hidden, self.corrector.input_hidden.weight),
@@ -376,5 +376,6 @@ class DFlash2Domino(DFlash):
             context_valid=context_valid,
             base_scores=base_scores,
             candidate_ids=candidate_ids,
+            out=next_tokens[:, 1:],
         )
         return next_tokens

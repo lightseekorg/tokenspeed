@@ -38,6 +38,15 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.ops.sampling.triton import (
+    domino_context_attention,
+    domino_correction,
+    domino_project,
+    domino_score,
+    domino_slot_attention,
+    domino_start_streams,
+    domino_take_best,
+)
 from torch import nn
 
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -313,8 +322,13 @@ def domino_propose(
     context_valid: torch.Tensor,
     base_scores: torch.Tensor,
     candidate_ids: torch.Tensor,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Propose ``[bs, slots]`` tokens greedily; slot 0 follows the anchor.
+
+    On a GPU, the rollout runs as kernels that fuse each projection with its
+    neighboring steps; they round as the eager path does but sum in another
+    order, so near-tied candidates may resolve differently.
 
     Args:
         plan: The corrector's weights for this many slots.
@@ -330,13 +344,132 @@ def domino_propose(
         base_scores: ``[bs, slots, pool]`` FP32 target-head logits of each
             slot at the block's candidates.
         candidate_ids: ``[bs, pool]`` int64 candidate token ids.
+        out: Optional ``[bs, slots]`` integer tensor to write the tokens to.
 
     Returns:
-        ``[bs, slots]`` int64 token ids.
+        ``[bs, slots]`` token ids: ``out`` if given, else int64.
     """
     bs, num_slots = hidden.shape[:2]
-    heads, head_dim, eps = plan.heads, plan.head_dim, plan.eps
     head_hidden = F.linear(hidden.float(), plan.head_hidden)
+    inputs = dict(
+        hidden_query=hidden_query,
+        head_hidden=head_hidden,
+        anchors=anchors,
+        token_table=token_table,
+        context=context,
+        context_valid=context_valid,
+        base_scores=base_scores,
+        candidate_ids=candidate_ids,
+    )
+    if hidden.is_cuda and _fused_steps_fit(plan, candidate_ids.shape[1]):
+        if out is None:
+            out = hidden.new_empty((bs, num_slots), dtype=torch.int64)
+        return _domino_propose_fused(plan, out=out, **inputs)
+    picks = _domino_propose_eager(plan, **inputs)
+    return picks if out is None else out.copy_(picks)
+
+
+def _fused_steps_fit(plan: DominoRolloutPlan, pool: int) -> bool:
+    def pow2(n: int) -> bool:
+        return n > 0 and n & (n - 1) == 0
+
+    inner = plan.blocks[0].down.shape[0]
+    sizes = (plan.width, inner, plan.context_cos.shape[0], pool, plan.head_out.shape[1])
+    return (
+        all(pow2(n) for n in sizes)
+        and pow2(plan.head_dim)
+        and plan.head_dim >= 32
+        and plan.width >= 64
+        and inner >= 64
+    )
+
+
+def _domino_propose_fused(
+    plan: DominoRolloutPlan,
+    *,
+    out: torch.Tensor,
+    hidden_query: torch.Tensor,
+    head_hidden: torch.Tensor,
+    anchors: torch.Tensor,
+    token_table: torch.Tensor,
+    context: torch.Tensor,
+    context_valid: torch.Tensor,
+    base_scores: torch.Tensor,
+    candidate_ids: torch.Tensor,
+) -> torch.Tensor:
+    """:func:`domino_propose` with each projection fused with its neighbors."""
+    bs, num_slots, width = hidden_query.shape
+    eps = plan.eps
+    streams = hidden_query.new_empty((2 * bs, width))
+    attended = torch.empty_like(streams)
+    qkv = hidden_query.new_empty((2 * bs, 3 * width))
+    act = hidden_query.new_empty((2 * bs, plan.blocks[0].down.shape[0]))
+    history = [
+        hidden_query.new_empty((bs, plan.heads, num_slots, 2 * plan.head_dim))
+        for _ in plan.blocks
+    ]
+    correction = head_hidden.new_empty((bs, plan.head_out.shape[1]))
+    scores = base_scores.new_empty((bs, candidate_ids.shape[1]))
+    valid = context_valid.contiguous()
+    domino_start_streams(anchors, token_table, hidden_query[:, 0], streams)
+    for i in range(num_slots):
+        for j, block in enumerate(plan.blocks):
+            domino_project(streams, block.qkv[i], qkv, norm=block.self_norm, eps=eps)
+            domino_slot_attention(qkv, history[j], i, attended)
+            domino_project(attended, block.self_out, streams, residual=True)
+            domino_context_attention(
+                streams,
+                block.cross_norm,
+                eps,
+                block.cross_query[i],
+                context[:, :, j],
+                valid,
+                plan.context_cos,
+                plan.context_sin,
+                attended,
+            )
+            domino_project(attended, block.cross_out, streams, residual=True)
+            domino_project(
+                streams, block.gate_up, act, norm=block.mlp_norm, eps=eps, gated=True
+            )
+            domino_project(act, block.down, streams, residual=True)
+        domino_correction(
+            streams,
+            plan.output_norm,
+            head_hidden[:, i],
+            plan.head_state,
+            eps,
+            correction,
+        )
+        domino_score(
+            correction, plan.head_out, candidate_ids, base_scores[:, i], scores
+        )
+        domino_take_best(
+            scores,
+            candidate_ids,
+            out[:, i],
+            token_table,
+            hidden_query[:, i + 1] if i + 1 < num_slots else None,
+            streams,
+        )
+    return out
+
+
+def _domino_propose_eager(
+    plan: DominoRolloutPlan,
+    *,
+    hidden_query: torch.Tensor,
+    head_hidden: torch.Tensor,
+    anchors: torch.Tensor,
+    token_table: torch.Tensor,
+    context: torch.Tensor,
+    context_valid: torch.Tensor,
+    base_scores: torch.Tensor,
+    candidate_ids: torch.Tensor,
+) -> torch.Tensor:
+    """:func:`domino_propose` one PyTorch op at a time; int64 tokens."""
+    bs, num_slots = hidden_query.shape[:2]
+    heads, head_dim, eps = plan.heads, plan.head_dim, plan.eps
     candidate_out = F.embedding(candidate_ids, plan.head_out).float()
     history = [
         hidden_query.new_empty((bs, heads, num_slots, 2 * head_dim))
