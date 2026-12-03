@@ -812,6 +812,12 @@ Install `flash-linear-attention` for the KDA layers, as for
 [Kimi K3](#kimi-k3), then serve with the DSpark draft on 8 Blackwell GPUs.
 On 2 nodes of 4 Vera Rubin (SM107) GPUs it serves with
 `--kv-parallel-size 8 --decode-context-parallel-size 8` added.
+There, adding `--ep-size 2 --moe-tp-size 4`
+([mixed MoE TP and EP](../serving/parallelism.md#mixed-moe-tp-and-ep)) cut the
+decode step by 3 to 5% at 16 to 64 concurrent requests and the time to first
+token of 8k- and 16k-token prompts by about 3.5%, but it turns off the Kimi-K3
+decode chain, which needs MoE EP 1, so 8 concurrent requests decode about 8%
+slower.
 For a deployment on 2 nodes with 4 GPUs each, start each node with the command
 below plus
 `--nnodes 2 --node-rank <rank> --dist-init-addr <first-node>:<port>`, where
