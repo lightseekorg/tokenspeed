@@ -1789,6 +1789,29 @@ def _attention_mla_decode_fp8q_unsupported_heads() -> object:
     )
 
 
+def _attention_mla_decode_windowed_k3(
+    q_dtype: torch.dtype, kv_dtype: torch.dtype
+) -> object:
+    # A DFlash2 draft block, flattened to one row per block position.
+    q = torch.empty((5, 1, 12, 576), dtype=q_dtype)
+    kv_cache = torch.empty((2, 64, 1, 576), dtype=kv_dtype)
+    page_table = torch.tensor([[0, 1]] * 5, dtype=torch.int32)
+    cache_seqlens = torch.full((5,), 128, dtype=torch.int32)
+    return _attention_mla_pkg.mla_decode_with_kvcache(
+        q=q,
+        kv_cache=kv_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        max_seqlen_k=300_000,
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        softmax_scale=192**-0.5,
+        window_left=1023,
+        noncausal_block_size=5,
+    )
+
+
 def _attention_mla_decode_projected_value_amd(
     heads: int = 12,
     *,
@@ -6373,6 +6396,25 @@ _CASES = [
         "mla_decode_with_kvcache",
         "triton_mla_decode_with_kvcache",
         _attention_mla_decode_fp8q_unsupported_heads,
+    ),
+    # Gluon MLA decode takes no window, so a windowed draft block stays on
+    # Triton.
+    *(
+        _case(
+            matches,
+            arch,
+            "attention",
+            "mla_decode_with_kvcache",
+            "triton_mla_decode_with_kvcache",
+            partial(_attention_mla_decode_windowed_k3, q_dtype, kv_dtype),
+            id_suffix=f"windowed-{name}",
+        )
+        for matches, arch in ((_is_cdna4, "cdna4"), (_is_cdna5, "cdna5"))
+        for name, q_dtype, kv_dtype in (
+            ("fp8xfp8", torch.float8_e4m3fn, torch.float8_e4m3fn),
+            ("bf16xfp8", torch.bfloat16, torch.float8_e4m3fn),
+            ("bf16xbf16", torch.bfloat16, torch.bfloat16),
+        )
     ),
     _case(
         _is_cdna4,
