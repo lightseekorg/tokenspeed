@@ -35,15 +35,23 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx1250.attention._common import _INV_LN2
+from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.project_value import (
+    launch_gluon_mla_project_value_gfx1250,
+)
 
 __all__ = [
+    "gluon_dsa_decode_projected_value_supported_gfx1250",
     "launch_gluon_dsa_decode_gfx1250",
+    "launch_gluon_dsa_decode_projected_value_gfx1250",
     "launch_gluon_dsa_prefill_gfx1250",
 ]
 
 _REGISTERED_TOPK_WIDTHS = (512, 1024, 2048, 2049, 2050, 2051)
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _GFX1250_COMPUTE_UNITS = 256
+# Value columns and warps of one projected-reduction program.
+_PROJECT_BLOCK_N = 64
+_PROJECT_NUM_WARPS = 8
 
 
 @gluon.constexpr_function
@@ -1000,6 +1008,135 @@ def _dsa_selected_wmma_reduce_kernel(
         )
 
 
+@gluon.jit
+def _dsa_selected_wmma_reduce_project_kernel(
+    partial_m,
+    partial_l,
+    partial_acc,
+    weight,
+    gate,
+    out,
+    stride_pm_t: tl.int64,
+    stride_pm_s: tl.int64,
+    stride_pm_h: tl.int64,
+    stride_pa_t: tl.int64,
+    stride_pa_s: tl.int64,
+    stride_pa_h: tl.int64,
+    stride_gate_t: tl.int64,
+    HEADS: gl.constexpr,
+    KV_SPLITS: gl.constexpr,
+    BLOCK_D: gl.constexpr,
+    VALUE: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    WEIGHT_K_MAJOR: gl.constexpr,
+    HAS_GATE: gl.constexpr,
+):
+    """``_dsa_selected_wmma_reduce_kernel`` then the value projection
+    (``gluon_mla_project_value_gfx1250``) in one launch, bit for bit.
+
+    A program merges one token's head as the reduction does, rounds the
+    latent to BF16 and projects it onto ``BLOCK_N`` value columns in the
+    projection's lane layout and reduction order. ``weight`` is ``[heads,
+    BLOCK_D, VALUE]``, contiguous or k-major; ``gate`` and ``out`` are
+    ``[tokens, heads * VALUE]`` rows.
+    """
+
+    WARP_SIZE: gl.constexpr = 32
+    NUM_WARPS: gl.constexpr = gl.num_warps()
+    SIZE_D: gl.constexpr = BLOCK_D // (WARP_SIZE * NUM_WARPS)
+    partial_layout: gl.constexpr = gl.BlockedLayout(
+        [KV_SPLITS, 1, SIZE_D],
+        [1, 1, WARP_SIZE],
+        [1, 1, NUM_WARPS],
+        [2, 1, 0],
+    )
+    split_head_layout: gl.constexpr = gl.SliceLayout(2, partial_layout)
+    output_layout: gl.constexpr = gl.SliceLayout(0, partial_layout)
+    partial_shared_layout: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=1, per_phase=1, max_phase=1, order=[2, 1, 0]
+    )
+    project_layout: gl.constexpr = gl.BlockedLayout(
+        [(BLOCK_N + NUM_WARPS - 1) // NUM_WARPS, BLOCK_D // WARP_SIZE],
+        [1, WARP_SIZE],
+        [NUM_WARPS, 1],
+        [1, 0],
+    )
+
+    num_pid_n: gl.constexpr = VALUE // BLOCK_N
+    pid = gl.program_id(0)
+    token_head = pid // num_pid_n
+    token = token_head // HEADS
+    head = token_head % HEADS
+    pid_n = pid % num_pid_n
+
+    partial_base = token.to(tl.int64) * stride_pa_t + head.to(tl.int64) * stride_pa_h
+    partial_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=partial_acc + partial_base,
+        shape=[KV_SPLITS, 1, BLOCK_D],
+        strides=[stride_pa_s, stride_pa_h, 1],
+        block_shape=[KV_SPLITS, 1, BLOCK_D],
+        layout=partial_shared_layout,
+    )
+    partial_smem = gl.allocate_shared_memory(
+        gl.float32,
+        [KV_SPLITS, 1, BLOCK_D],
+        partial_shared_layout,
+    )
+    gl.amd.cdna5.tdm.async_load(partial_desc, [0, 0, 0], partial_smem)
+
+    offs_n = pid_n * BLOCK_N + gl.arange(
+        0, BLOCK_N, layout=gl.SliceLayout(1, project_layout)
+    )
+    offs_k = gl.arange(0, BLOCK_D, layout=gl.SliceLayout(0, project_layout))
+    weight_n = offs_n[:, None].to(gl.int64)
+    weight_k = offs_k[None, :].to(gl.int64)
+    if WEIGHT_K_MAJOR:
+        weight_offsets = weight_n * BLOCK_D + weight_k
+    else:
+        weight_offsets = weight_k * VALUE + weight_n
+    value_weight = gl.amd.cdna5.buffer_load(
+        weight,
+        (head * BLOCK_D * VALUE + weight_offsets).to(gl.int32),
+    )
+    if HAS_GATE:
+        gate_raw = gl.load(
+            gate + token.to(tl.int64) * stride_gate_t + (head * VALUE + offs_n)
+        )
+
+    split_offsets = gl.arange(0, KV_SPLITS, layout=gl.SliceLayout(1, split_head_layout))
+    stats_base = (
+        token.to(tl.int64) * stride_pm_t
+        + split_offsets[:, None].to(tl.int64) * stride_pm_s
+        + head.to(tl.int64) * stride_pm_h
+    )
+    m_partial = gl.load(partial_m + stats_base)
+    l_partial = gl.load(partial_l + stats_base)
+    dead = l_partial == 0.0
+    m_max = gl.max(gl.where(dead, -float("inf"), m_partial), axis=0)
+    alpha = gl.where(dead, 0.0, gl.exp2(m_partial - m_max[None, :]))
+    l_total = gl.sum(l_partial * alpha, axis=0)
+
+    gl.amd.cdna5.tdm.async_wait(0)
+    acc_partial = partial_smem.load(partial_layout)
+    alpha_3d = gl.convert_layout(alpha, split_head_layout)[:, :, None]
+    dead_3d = gl.convert_layout(dead, split_head_layout)[:, :, None]
+    acc_partial = gl.where(dead_3d, 0.0, acc_partial)
+    acc_total = gl.sum(acc_partial * alpha_3d, axis=0)
+    denom = gl.convert_layout(l_total, gl.SliceLayout(1, output_layout))
+    denom = gl.where(denom > 0.0, denom, 1.0)
+    latent = (acc_total / denom[:, None]).to(gl.bfloat16)
+
+    attention = gl.convert_layout(latent, project_layout).to(gl.float32)
+    projected = gl.sum(value_weight.to(gl.float32) * attention, axis=1)
+    projected = projected.to(gl.bfloat16).to(gl.float32)
+    if HAS_GATE:
+        projected *= 1.0 / (1.0 + gl.exp(-gate_raw.to(gl.float32)))
+    gl.store(
+        out + token_head.to(tl.int64) * VALUE + offs_n,
+        projected.to(out.dtype.element_ty),
+    )
+
+
 def _flatten_query(q: torch.Tensor) -> torch.Tensor:
     if q.dim() == 3:
         return q
@@ -1203,7 +1340,13 @@ def _run_dense(
     split_kv: bool,
     out: torch.Tensor | None = None,
     return_lse: bool = False,
+    value_projection: (
+        tuple[torch.Tensor, torch.Tensor | None, torch.Tensor] | None
+    ) = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """The dense-cache decode; with ``value_projection`` (``weight``,
+    ``gate``, ``out``) its latent projected as
+    ``launch_gluon_mla_project_value_gfx1250`` would, returning that ``out``."""
     dense = _flatten_dense_cache(kv_cache)
     expected_dim = kv_lora_rank + qk_rope_head_dim
     if (
@@ -1286,6 +1429,35 @@ def _run_dense(
         num_warps=4,
         waves_per_eu=4 if is_fp8 else 0,
     )
+    if value_projection is not None and needs_reduce:
+        weight, gate, projected = value_projection
+        heads, _, value = weight.shape
+        _dsa_selected_wmma_reduce_project_kernel[
+            (q.shape[0] * heads * value // _PROJECT_BLOCK_N,)
+        ](
+            partial_m,
+            partial_l,
+            partial_acc,
+            weight,
+            projected if gate is None else gate,
+            projected,
+            partial_m.stride(0),
+            partial_m.stride(1),
+            partial_m.stride(2),
+            partial_acc.stride(0),
+            partial_acc.stride(1),
+            partial_acc.stride(2),
+            0 if gate is None else gate.stride(0),
+            HEADS=heads,
+            KV_SPLITS=num_kv_splits,
+            BLOCK_D=kv_lora_rank,
+            VALUE=value,
+            BLOCK_N=_PROJECT_BLOCK_N,
+            WEIGHT_K_MAJOR=weight.transpose(1, 2).is_contiguous(),
+            HAS_GATE=gate is not None,
+            num_warps=_PROJECT_NUM_WARPS,
+        )
+        return projected
     if needs_reduce:
         _dsa_selected_wmma_reduce_kernel[(q.shape[0], q.shape[1])](
             partial_m,
@@ -1308,6 +1480,11 @@ def _run_dense(
             OUTPUT_WITHIN_2GB=_output_within_2gb(out),
             RETURN_LSE=return_lse,
             num_warps=4 if kv_lora_rank == 128 else 8,
+        )
+    if value_projection is not None:
+        weight, gate, projected = value_projection
+        return launch_gluon_mla_project_value_gfx1250(
+            out, weight, gate=gate, out=projected
         )
     return (out, lse) if lse is not None else out
 
@@ -1548,6 +1725,142 @@ def launch_gluon_dsa_decode_gfx1250(
         result, lse = result
         return _finish(result, out), lse
     return _finish(result, out)
+
+
+def gluon_dsa_decode_projected_value_supported_gfx1250(
+    *,
+    tokens: int,
+    heads: int,
+    topk: int,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    value_head_dim: int,
+) -> bool:
+    """Whether :func:`launch_gluon_dsa_decode_projected_value_gfx1250` serves
+    this decode: an FP8 query over a dense cache of its dtype, a 512-rank
+    latent, and value heads in whole projection blocks."""
+    return (
+        tokens > 0
+        and heads > 0
+        and q_dtype in _FP8_DTYPES
+        and kv_dtype == q_dtype
+        and kv_lora_rank == 512
+        and qk_rope_head_dim in (0, 64)
+        and topk in _REGISTERED_TOPK_WIDTHS
+        and value_head_dim > 0
+        and value_head_dim % _PROJECT_BLOCK_N == 0
+    )
+
+
+def launch_gluon_dsa_decode_projected_value_gfx1250(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor,
+    max_seqlen_k: int,
+    qk_nope_head_dim: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    softmax_scale: float,
+    page_size: int,
+    value_weight: torch.Tensor,
+    *,
+    gate: torch.Tensor | None,
+    out: torch.Tensor,
+    q_len_per_req: int = 1,
+    k_scale: float = 1.0,
+) -> torch.Tensor:
+    """Dense-cache :func:`launch_gluon_dsa_decode_gfx1250` whose split
+    reduction projects each merged latent onto ``value_weight``, gated by
+    ``sigmoid(gate)``, in the same launch.
+
+    ``value_weight`` is ``[heads, kv_lora_rank, value]``, contiguous or
+    k-major; ``gate`` and ``out`` are ``[tokens, heads * value]``. Returns
+    ``out``, bit for bit what the decode then
+    ``launch_gluon_mla_project_value_gfx1250`` give. Raises ``ValueError``
+    for a decode :func:`gluon_dsa_decode_projected_value_supported_gfx1250`
+    refuses.
+    """
+    del q_len_per_req
+    if not gluon_dsa_decode_projected_value_supported_gfx1250(
+        tokens=q.shape[0],
+        heads=q.shape[1],
+        topk=topk_slots.shape[-1],
+        q_dtype=q.dtype,
+        kv_dtype=kv_cache.dtype,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        value_head_dim=value_weight.shape[-1],
+    ):
+        raise ValueError(
+            "gfx1250 projected DSA decode does not serve this size "
+            "(check gluon_dsa_decode_projected_value_supported_gfx1250 first)"
+        )
+    tokens, heads = q.shape[0], q.shape[1]
+    value = value_weight.shape[-1]
+    if (
+        tuple(value_weight.shape) != (heads, kv_lora_rank, value)
+        or value_weight.dtype != torch.bfloat16
+        or value_weight.device != q.device
+        or not (
+            value_weight.is_contiguous() or value_weight.transpose(1, 2).is_contiguous()
+        )
+    ):
+        raise ValueError(
+            "projected DSA decode requires a BF16 value weight "
+            f"{(heads, kv_lora_rank, value)}, contiguous or k-major"
+        )
+    rows = (tokens, heads * value)
+    if gate is not None and (
+        tuple(gate.shape) != rows
+        or gate.dtype != torch.bfloat16
+        or gate.device != q.device
+        or gate.stride(1) != 1
+    ):
+        raise ValueError(
+            f"projected DSA decode requires a BF16 gate {rows} with a "
+            "contiguous inner dimension"
+        )
+    if (
+        tuple(out.shape) != rows
+        or out.dtype != torch.bfloat16
+        or out.device != q.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError(f"projected DSA decode requires a contiguous BF16 out {rows}")
+    q, topk_slots, topk_lens = _prepare(
+        q,
+        topk_slots,
+        topk_lens,
+        max_seqlen_k=max_seqlen_k,
+        qk_nope_head_dim=qk_nope_head_dim,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        page_size=page_size,
+    )
+    block_h = _select_decode_block_h(
+        num_tokens=tokens,
+        num_heads=heads,
+        topk_width=topk_slots.shape[1],
+        max_seqlen_k=max_seqlen_k,
+        block_k=64,
+        kv_lora_rank=kv_lora_rank,
+    )
+    return _run_dense(
+        q,
+        kv_cache,
+        topk_slots,
+        topk_lens,
+        softmax_scale=float(softmax_scale) * float(k_scale),
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        block_h=block_h,
+        max_seqlen_k=max_seqlen_k,
+        split_kv=True,
+        value_projection=(value_weight, gate, out),
+    )
 
 
 def launch_gluon_dsa_prefill_gfx1250(
