@@ -315,6 +315,51 @@ class TestAutoBackendTopology:
             backend.acquire_all_reduce_outputs(((1,),), like, group) == "iris"
         ) is acquires
 
+    @pytest.mark.parametrize(
+        ("cdna5", "group", "lamport", "acquires"),
+        [
+            (True, tuple(range(8)), True, True),
+            (True, tuple(range(8)), False, False),
+            (True, (0, 1, 2, 3), False, True),
+            (False, (0, 1, 2, 3), False, True),
+        ],
+        ids=[
+            "gfx1250-trays-lamport",
+            "gfx1250-trays-past-lamport",
+            "gfx1250-node-local",
+            "gfx950-node-local",
+        ],
+    )
+    def test_producer_direct_spans_gfx1250_trays_only_through_lamport(
+        self, backend, monkeypatch, cdna5, group, lamport, acquires
+    ):
+        import tokenspeed.runtime.distributed.comm_backend.auto as auto
+
+        monkeypatch.setattr(
+            auto,
+            "current_platform",
+            lambda: SimpleNamespace(is_amd=True, is_cdna5=cdna5),
+        )
+        monkeypatch.setattr(backend, "_iris_maps_world", lambda: True)
+        backend._iris.can_acquire_outputs.return_value = True
+        backend._iris.lamport_serves.return_value = lamport
+        backend._iris.acquire_all_reduce_outputs.return_value = "iris"
+        like = torch.empty(1, dtype=torch.bfloat16)
+        shapes = ((3, 7168), (3, 3584))
+
+        # Past the mailbox, a payload spanning trays keeps ordinary outputs
+        # instead of feeding Iris's pull.
+        assert backend.can_acquire_all_reduce_outputs(shapes, like, group) is acquires
+        assert (
+            backend.acquire_all_reduce_outputs(shapes, like, group) == "iris"
+        ) is acquires
+        if cdna5 and len(group) == 8:
+            backend._iris.lamport_serves.assert_called_with(
+                3 * (7168 + 3584), group, torch.bfloat16
+            )
+        else:
+            backend._iris.lamport_serves.assert_not_called()
+
     def test_routing_off_amd_leaves_the_iris_module_unloaded(
         self, backend, monkeypatch
     ):

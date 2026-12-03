@@ -387,6 +387,16 @@ class IrisBackend(CommBackend):
     ) -> bool:
         return self.can_acquire_outputs(shapes, like, group, op=op)
 
+    def lamport_serves(self, numel: int, group: Group, dtype: torch.dtype) -> bool:
+        """Whether the group's prepared state reduces ``numel`` elements through
+        its Lamport mailbox rather than a pull."""
+        state = self.state(group, dtype)
+        return (
+            state is not None
+            and state.lamport is not None
+            and state.lamport.can_run(numel)
+        )
+
     def can_acquire_outputs(
         self,
         shapes: tuple[tuple[int, ...], ...],

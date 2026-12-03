@@ -29,6 +29,7 @@ implementation serves a collective; every public method asks it first.
 
 import enum
 import logging
+import math
 
 import torch
 from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
@@ -628,8 +629,26 @@ class AutoBackend(CommBackend):
         ):
             return False
         if current_platform().is_amd:
-            return self._iris.can_acquire_outputs(shapes, like, group, op=op)
+            return self._producer_direct_reaches(
+                shapes, like, group
+            ) and self._iris.can_acquire_outputs(shapes, like, group, op=op)
         return self._iris.can_acquire_all_reduce_outputs(shapes, like, group, op=op)
+
+    def _producer_direct_reaches(
+        self, shapes: tuple[tuple[int, ...], ...], like: torch.Tensor, group: Group
+    ) -> bool:
+        """Whether a producer-direct reduction across ``group`` beats RCCL.
+
+        Across gfx1250 trays only the Lamport mailbox's posted stores do: past
+        it, Iris falls back to a pull, which reads peer memory at fabric latency.
+        At TP8 over two trays a prefill all-reduce took ~0.9 ms in the pull and
+        0.07-0.35 ms in RCCL, so those payloads keep ordinary outputs and take
+        the ordinary all-reduce route.
+        """
+        if not (current_platform().is_cdna5 and self._group_spans_nodes(group)):
+            return True
+        numel = sum(math.prod(shape) for shape in shapes)
+        return self._iris.lamport_serves(numel, group, like.dtype)
 
     def acquire_all_reduce_outputs(
         self,
@@ -648,11 +667,9 @@ class AutoBackend(CommBackend):
             or self._trtllm_ar.has_trtllm_ar(group)
         ):
             return super().acquire_all_reduce_outputs(shapes, like, group, op=op)
-        if current_platform().is_amd and not self._iris.can_acquire_outputs(
-            shapes,
-            like,
-            group,
-            op=op,
+        if current_platform().is_amd and not (
+            self._producer_direct_reaches(shapes, like, group)
+            and self._iris.can_acquire_outputs(shapes, like, group, op=op)
         ):
             return super().acquire_all_reduce_outputs(shapes, like, group, op=op)
         return self._iris.acquire_all_reduce_outputs(
