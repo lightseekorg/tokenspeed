@@ -41,9 +41,10 @@ them: records dispatch, an all-to-all, `combine_dcp_attention_partials` and
 `mla_project_value`, four launches with the exchange between them.
 
 `create_dcp_value_tail` (NVIDIA SM100, SM103 and SM107, KVP groups of 2, 4 or 8)
-builds a group's Lamport mailboxes in symmetric memory, and a
-`DcpValueTail` call does all four in one launch
-(the vendored `DcpValue` of `thirdparty/cute_dsl/k3_decode/mla/dcp.py`):
+builds a group's Lamport mailboxes in symmetric memory. On SM100 and SM103 a
+`DcpValueTail` call does all four in one launch (the vendored `DcpValue` of
+`thirdparty/cute_dsl/k3_decode/mla/dcp.py`); on SM107 it does only the first
+three, the merge, as described below:
 
 - Every CTA first stores its share of the LSEs, then of the BF16 partial rows,
   into slot `[parity][rank]` of the owners' mailboxes with peer stores. An

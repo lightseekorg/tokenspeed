@@ -39,12 +39,12 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-if TYPE_CHECKING:
-    from tokenspeed_kernel.ops.attention.mla.cute_dsl import DcpValueTail
-
 _TEST_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_TEST_DIR))  # ``ci_system``
 from ci_system.ci_register import register_cuda_ci
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.mla.cute_dsl import DcpValueTail
 
 register_cuda_ci(est_time=120, suite="runtime-2gpu")
 
