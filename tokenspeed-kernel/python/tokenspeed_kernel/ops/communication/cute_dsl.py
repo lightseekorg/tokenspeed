@@ -214,10 +214,11 @@ def fused_tp_column_projection_supported(
         return bf16_tp_column_projection_supported(
             group_size, input_size, output_size, device
         )
+    # Each peer occupies one readiness-warp lane and one int32 mask bit.
     return (
         current_platform().is_nvidia
         and device.type == "cuda"
-        and group_size in (2, 4, 8)
+        and 1 < group_size <= 32
         and max_rows >= 1
         and dtype == torch.bfloat16
         and weight_dtype == torch.float8_e4m3fn
@@ -226,6 +227,7 @@ def fused_tp_column_projection_supported(
         and output_size >= group_size * 128
         and output_size % (group_size * 128) == 0
         and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
+        and group_size <= torch.cuda.get_device_properties(device).multi_processor_count
     )
 
 
@@ -269,17 +271,18 @@ def fused_tp_row_projection_supported(
         return bf16_tp_row_projection_supported(
             group_size, input_size, output_size, device
         )
+    # Each peer occupies one readiness-warp lane and one int32 mask bit.
     return (
         current_platform().is_nvidia
         and device.type == "cuda"
-        and group_size in (2, 4)
+        and 1 < group_size <= 32
         and max_rows >= 1
         and dtype == torch.bfloat16
         and weight_dtype == torch.float8_e4m3fn
         and input_size >= group_size * 128
         and input_size % (group_size * 128) == 0
-        and output_size >= group_size * 128
-        and output_size % (group_size * 128) == 0
+        and output_size >= 128
+        and output_size % 128 == 0
         and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
     )
 

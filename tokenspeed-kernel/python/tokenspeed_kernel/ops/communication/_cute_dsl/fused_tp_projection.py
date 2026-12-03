@@ -49,15 +49,16 @@ from tokenspeed_kernel.ops.communication._cute_dsl.tp_projection_communication i
 
 
 class FusedTPProjectionState:
-    """Collectively prepare a TP2/4/8 projection before graph capture.
+    """Collectively prepare a block-FP8 TP projection before graph capture.
 
     Args:
-        group: NVLink-connected SM100/SM103 ranks in weight-shard order:
-            TP2/4 for rows, TP2/4/8 for columns.
+        group: NVLink-connected SM100/SM103 ranks in weight-shard order,
+            fitting one readiness warp and its int32 peer mask.
         device: This rank's CUDA device, whose SM count bounds the resident grid.
         max_rows: Maximum physical rows on any owner.
         input_size: Full input channel count, divisible by 128.
-        output_size: Padded output width, divisible by group size times 128.
+        output_size: Padded output width, 128-aligned for rows; each column
+            weight shard is 128-aligned.
         row_parallel: Shard GEMM input channels and reduce output partials.
 
     Prepared row buckets share storage and epochs and compile before use.
@@ -78,22 +79,21 @@ class FusedTPProjectionState:
         row_parallel: bool,
     ) -> None:
         device_arch = torch.cuda.get_device_capability(device)
+        output_alignment = 128 if row_parallel else group.size() * 128
         if (
-            group.size() not in (2, 4, 8)
+            not 1 < group.size() <= 32
             or max_rows < 1
             or input_size < 128
             or input_size % 128
-            or output_size < group.size() * 128
-            or output_size % (group.size() * 128)
+            or output_size < output_alignment
+            or output_size % output_alignment
             or device_arch not in ((10, 0), (10, 3))
         ):
             raise ValueError(
-                "Fused TP projection requires aligned widths and TP2/4/8 SM100/SM103 GPUs"
+                "Fused TP projection requires aligned widths and SM100/SM103 peers fitting one readiness warp"
             )
-        if row_parallel and (
-            group.size() not in (2, 4) or input_size % (128 * group.size())
-        ):
-            raise ValueError("Row projection requires TP2/4 and aligned input shards")
+        if row_parallel and input_size % (128 * group.size()):
+            raise ValueError("Row projection requires 128-aligned input shards")
         self.row_parallel = row_parallel
         self.gemm_input_size = (
             input_size // group.size() if row_parallel else input_size
@@ -113,6 +113,13 @@ class FusedTPProjectionState:
         self.active_ctas = torch.cuda.get_device_properties(
             device
         ).multi_processor_count
+        if not row_parallel:
+            # The receive copy assigns the same number of CTAs to every peer.
+            self.active_ctas = self.active_ctas // self.world_size * self.world_size
+            if self.active_ctas == 0:
+                raise ValueError(
+                    "Column projection needs at least one resident CTA per peer"
+                )
         # Reserve a control cache line before CTA flags and align the peer epoch banks.
         flag_words = 16 + self.active_ctas
         epoch_offset = (flag_words + 15) // 16 * 16

@@ -20,7 +20,7 @@
 
 """BF16 TP projection checks and a bounded native block-FP8 regression smoke.
 
-To exercise BF16 over a multi-node NVLink fabric, run the BF16 cases with
+To exercise a multi-node NVLink fabric, run the projection cases with
 torchrun and select pytest node IDs matching the torchrun world size.
 """
 
@@ -371,14 +371,21 @@ def _worker(
         dist.destroy_process_group()
 
 
-def _launch_bf16_projection(
-    tmp_path, kind, world_size, input_size, output_size, capacity, supported_arches
+def _launch_native_projection(
+    tmp_path,
+    kind,
+    world_size,
+    quantized,
+    input_size,
+    output_size,
+    capacity,
+    supported_arches,
 ):
-    args = (kind, False, input_size, output_size, capacity)
+    args = (kind, quantized, input_size, output_size, capacity)
     if "TORCHELASTIC_RUN_ID" in os.environ:
         assert (
             int(os.environ["WORLD_SIZE"]) == world_size
-        ), "select BF16 cases matching the torchrun world size"
+        ), "select projection cases matching the torchrun world size"
         _worker(int(os.environ["RANK"]), world_size, "env://", *args)
         return
     if (
@@ -399,24 +406,27 @@ def _launch_bf16_projection(
     (("column", 2), ("column", 4), ("column", 8), ("row", 2), ("row", 4), ("row", 8)),
 )
 def test_native_bf16_tp_projection(tmp_path, kind, world_size):
-    _launch_bf16_projection(
-        tmp_path, kind, world_size, 1024, 1024, 128, ((10, 0), (10, 3))
+    _launch_native_projection(
+        tmp_path, kind, world_size, False, 1024, 1024, 128, ((10, 0), (10, 3))
     )
 
 
 @pytest.mark.parametrize("kind", ("column", "row"))
-def test_native_fp8_tp_projection_smoke(tmp_path, kind):
-    if torch.cuda.device_count() < 2 or torch.cuda.get_device_capability() != (10, 3):
-        pytest.skip("requires 2 node-local GB300 GPUs")
-    mp.spawn(
-        _worker,
-        args=(2, f"file://{tmp_path / 'rendezvous'}", kind, True, 1024, 1024, 64),
-        nprocs=2,
-        join=True,
+@pytest.mark.parametrize("world_size", (2, 4, 8))
+def test_native_fp8_tp_projection_smoke(tmp_path, kind, world_size):
+    _launch_native_projection(
+        tmp_path,
+        kind,
+        world_size,
+        True,
+        1024,
+        384 if kind == "row" else 1024,
+        64,
+        ((10, 0), (10, 3)),
     )
 
 
 def test_native_bf16_dsa_column_projection(tmp_path):
-    _launch_bf16_projection(
-        tmp_path, "column", 4, 7168, 14592, 2048, ((10, 0), (10, 3))
+    _launch_native_projection(
+        tmp_path, "column", 4, False, 7168, 14592, 2048, ((10, 0), (10, 3))
     )

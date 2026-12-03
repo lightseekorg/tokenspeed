@@ -34,7 +34,7 @@ Derived from NVIDIA CUTLASS blockwise_gemm.py at revision
 The block-FP8 specialization quantizes owned BF16 rows with FP32 1x128 scales, pushes FP8 rows
 and scales to peers, computes the column-sharded GEMM, and stores each
 output tile into its row owner's symmetric receive buffer. A final local
-copy preserves ordinary caller-owned output tensors. Row-parallel TP2/4
+copy preserves ordinary caller-owned output tensors. Row-parallel
 projections send input-channel shards and reduce the received BF16 partials
 in FP32 into caller-owned outputs. Input publication and
 output consumption use 64-bit device epochs; no flag reset occurs on replay.
