@@ -135,7 +135,7 @@ class BaseTransformerModel(nn.Module):
             first_layer = self.layers[0]
             fuse_embed_reduce = (
                 self.embed_tokens.tp_size > 1
-                and first_layer.comm_manager.should_fuse(input_ids.shape[0])
+                and first_layer.comm_manager.should_fuse_input(input_ids.shape[0])
             )
             hidden_states = self.embed_tokens(
                 input_ids, reduce_results=not fuse_embed_reduce
