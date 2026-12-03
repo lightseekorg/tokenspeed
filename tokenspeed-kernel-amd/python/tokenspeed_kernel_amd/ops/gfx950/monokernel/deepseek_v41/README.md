@@ -38,9 +38,12 @@ launch contract and the rules for writing a stage.
 
 `python/tokenspeed/runtime/models/deepseek_v41_monokernel.py` is the runtime
 seam. With `--decode-monokernel`, every decoder layer of a decode step of
-`k * tokens_per_request <= 48` rows runs its attention sublayer with the
+`k * tokens_per_request <= 12` rows runs its attention sublayer with the
 regular code (its output left unreduced) and its FFN half as the launch.
-Other forwards run the regular layers. Startup packs every layer and fails
+Other forwards run the regular layers: past 12 rows (2 requests' DSpark
+verify blocks) the regular path's sorted MoE streams each expert once, and
+the launch's routed experts, which stream a weight copy for each row's pick,
+fall behind. Startup packs every layer and fails
 naming each layer it cannot pack.
 
 ## Stages

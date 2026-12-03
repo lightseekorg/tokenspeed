@@ -138,6 +138,7 @@ def _bind_engram_tables(model, weights, tmp_path):
 
 def _config():
     return SimpleNamespace(
+        decode_monokernel=False,
         vocab_size=128,
         max_position_embeddings=131072,
         hidden_size=128,

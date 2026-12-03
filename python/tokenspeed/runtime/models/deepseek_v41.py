@@ -4385,14 +4385,17 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         # state loader post-processes modules before copying the saved state
         # in, so scales prepared during post-processing are stale there.
         self.post_load_weights()
-        if self.model.config.decode_monokernel:
-            # Pack every layer's FFN launch from the final weights.
-            if self.model.monokernel is None:
-                draft_tokens = global_server_args_dict["speculative_num_draft_tokens"]
-                self.model.monokernel = DeepseekV41Monokernel(
-                    self.model, self.mapping, draft_tokens or 1
-                )
-            self.model.monokernel.pack()
+        for module in self.modules():
+            if isinstance(module, DeepseekV41Model) and module.config.decode_monokernel:
+                # Pack every layer's FFN launch from the final weights.
+                if module.monokernel is None:
+                    draft_tokens = global_server_args_dict[
+                        "speculative_num_draft_tokens"
+                    ]
+                    module.monokernel = DeepseekV41Monokernel(
+                        module, self.mapping, draft_tokens or 1
+                    )
+                module.monokernel.pack()
         warmed = set()
         for module in self.modules():
             if (
