@@ -28,6 +28,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,8 +64,9 @@ def _check_status(operation: str, status: int) -> None:
 def detect_npu_cpu_affinity(device_ids: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
     """Query affinity by Torch-visible ordinal after ACL initialization.
 
-    ACL resolves visibility/container remapping; DCMI resolves physical chip IDs
-    to card/chip pairs. Neither CPU architecture nor card numbering is assumed.
+    ACL translates each visible ordinal to a physical chip ID. DCMI maps that
+    ID to a card/chip pair, then returns its host-local logical CPU IDs. The
+    planner intersects locality with the launcher's allowed whole-core groups.
     Only an explicitly unsupported affinity query permits host-NUMA placement.
     Other failures identify the missing driver/runtime information and abort.
     """
@@ -390,10 +392,10 @@ def affinity_for_spawn(cpus: tuple[int, ...]):
             raise RuntimeError("Failed to restore launcher CPU affinity")
 
 
-def worker_cpu_affinity_contexts(
+def prepare_worker_cpu_affinity(
     device_ids: tuple[int, ...], reserve_percent: int
-) -> tuple[AbstractContextManager[None], ...]:
-    """Plan masks for this launch and return one spawn context per device ID.
+) -> Callable[[int], AbstractContextManager[None]]:
+    """Plan all local workers together and return a spawn binder keyed by device ID.
 
     Device IDs use the child's Torch-visible numbering. The caller must give
     independently launched engines disjoint CPU sets (for example P/D roles).
@@ -458,4 +460,9 @@ def worker_cpu_affinity_contexts(
             f"{len(cpus)} logical CPUs {cpus}; {len(plan.reserved_cores)} physical "
             "cores remain outside this launch's worker masks"
         )
-    return tuple(affinity_for_spawn(cpus) for cpus in plan.worker_cpus)
+    cpus_by_device = dict(zip(device_ids, plan.worker_cpus, strict=True))
+
+    def bind_cpu(device_id: int) -> AbstractContextManager[None]:
+        return affinity_for_spawn(cpus_by_device[device_id])
+
+    return bind_cpu

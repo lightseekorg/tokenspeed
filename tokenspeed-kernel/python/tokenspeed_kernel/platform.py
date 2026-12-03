@@ -27,7 +27,7 @@ import math
 import os
 import site
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cache, lru_cache, wraps
 from inspect import signature
@@ -911,14 +911,16 @@ def _hip_host_get_device_pointer(host_ptr: int) -> int:
     return device_ptr.value
 
 
-def npu_worker_cpu_affinity_contexts(
+def prepare_npu_worker_cpu_affinity(
     device_ids: tuple[int, ...], reserve_percent: int
-) -> tuple[contextlib.AbstractContextManager[None], ...]:
-    """Return spawn contexts for Torch-visible NPU IDs with a CPU reserve percentage.
+) -> Callable[[int], contextlib.AbstractContextManager[None]]:
+    """Plan CPU masks for the given visible NPU IDs and reserve percentage.
+
+    The returned callable takes a device ID and binds CPUs for one spawn.
 
     Import the NPU backend only for the NPU launcher; CUDA/ROCm keep their
     existing worker affinity policy and require no Ascend package or driver.
     """
-    from tokenspeed_kernel_npu.cpu_affinity import worker_cpu_affinity_contexts
+    from tokenspeed_kernel_npu.cpu_affinity import prepare_worker_cpu_affinity
 
-    return worker_cpu_affinity_contexts(device_ids, reserve_percent)
+    return prepare_worker_cpu_affinity(device_ids, reserve_percent)

@@ -250,6 +250,39 @@ def _sysfs(tmp_path):
     return tmp_path
 
 
+def test_spawn_mask_is_selected_by_visible_device_id(tmp_path, monkeypatch):
+    root = _sysfs(tmp_path)
+    allowed = {16, 17, 602, 603}
+    current = allowed.copy()
+
+    def set_affinity(pid, cpus):
+        current.clear()
+        current.update(cpus)
+
+    def probe(args, **kwargs):
+        # Model the device-local CPU lists in the requested order (4, 2).
+        Path(args[-1]).write_text(json.dumps([[602, 603], [16, 17]]))
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.delenv("CPU_AFFINITY_CONF", raising=False)
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: current.copy(), raising=False
+    )
+    monkeypatch.setattr(os, "sched_setaffinity", set_affinity, raising=False)
+    monkeypatch.setattr(
+        _npu_affinity,
+        "read_cpu_topology",
+        lambda cpus, sysfs_root: read_cpu_topology(cpus, root),
+    )
+    monkeypatch.setattr(subprocess, "run", probe)
+
+    bind = _npu_affinity.prepare_worker_cpu_affinity((4, 2), reserve_percent=0)
+    for device_id, expected in [(2, {16, 17}), (4, {602, 603}), (2, {16, 17})]:
+        with bind(device_id):
+            assert current == expected
+        assert current == allowed
+
+
 def test_noncontiguous_allowed_ids_override_virtualized_online_count(tmp_path):
     root = _sysfs(tmp_path)
     assert read_cpu_topology((16, 17, 602, 603), root) == (

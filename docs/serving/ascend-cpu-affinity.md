@@ -37,6 +37,12 @@ Torch-visible NPU IDs -> ACL physical IDs -> DCMI card/chip CPU locality
         worker and subsequently created threads inherit mask
 ```
 
+NVIDIA and Ascend both select worker CPUs by visible device ID. NVIDIA binds inside the
+worker during distributed initialization using the device-local CPUs reported
+by NVML. Ascend plans all local workers together. The launcher looks up each
+rank's device ID and applies its mask inside the existing process-start context
+so the native host and its threads inherit the assignment.
+
 ACL discovery runs in a short-lived child, preserving visible-device mapping
 without creating an NPU context in the launcher. Missing libraries, invalid
 device mappings and incomplete topology fail startup with the missing detail.

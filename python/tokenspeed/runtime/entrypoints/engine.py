@@ -63,9 +63,9 @@ from tokenspeed.runtime.utils import (
 )
 from tokenspeed.runtime.utils.launcher import (
     interface_for_host,
+    prepare_worker_start_context,
     set_pinned_allocator_default,
     set_rocm_tool_registration_default,
-    worker_cpu_affinity_contexts,
 )
 from tokenspeed.runtime.utils.network import split_host_port
 from tokenspeed.runtime.utils.process import (
@@ -229,26 +229,28 @@ def _start_ranks(
         enable=server_args.enable_memory_saver, device=server_args.device
     )
     ranks = _scheduler_ranks(server_args)
-    affinities = worker_cpu_affinity_contexts(
-        server_args.device, server_args.mapping, len(ranks)
+    start_context = prepare_worker_start_context(
+        server_args.device,
+        server_args.mapping,
+        len(ranks),
+        memory_saver_adapter.configure_subprocess,
     )
     procs, readers = [], []
     try:
-        for rank, affinity in zip(ranks, affinities, strict=True):
+        for rank in ranks:
             rank_server_args = copy.copy(server_args)
             rank_server_args.mapping = copy.deepcopy(server_args.mapping)
             rank_server_args.mapping.rank = rank
-            with affinity:
-                proc, reader = start_rust_host(
-                    binary,
-                    rank_server_args,
-                    port_args,
-                    memory_saver_adapter.configure_subprocess(),
-                    metrics_relay.endpoint if metrics_relay is not None else None,
-                    parent_death_signal,
-                )
-                procs.append(proc)
-                readers.append(reader)
+            proc, reader = start_rust_host(
+                binary,
+                rank_server_args,
+                port_args,
+                start_context(rank_server_args.mapping.gpu_id),
+                metrics_relay.endpoint if metrics_relay is not None else None,
+                parent_death_signal,
+            )
+            procs.append(proc)
+            readers.append(reader)
     except BaseException:
         _cleanup_partial_start(procs, readers)
         raise
@@ -268,26 +270,25 @@ def _start_encode_ranks(
     encode requests. ``parent_death_signal`` as for ``_start_ranks``."""
     binary = host_binary()
     ranks = _scheduler_ranks(server_args)
-    affinities = worker_cpu_affinity_contexts(
-        server_args.device, server_args.mapping, len(ranks)
+    start_context = prepare_worker_start_context(
+        server_args.device, server_args.mapping, len(ranks), contextlib.nullcontext
     )
     procs, readers = [], []
     try:
-        for rank, affinity in zip(ranks, affinities, strict=True):
+        for rank in ranks:
             rank_server_args = copy.copy(server_args)
             rank_server_args.mapping = copy.deepcopy(server_args.mapping)
             rank_server_args.mapping.rank = rank
-            with affinity:
-                proc, reader = start_rust_host(
-                    binary,
-                    rank_server_args,
-                    port_args,
-                    contextlib.nullcontext(),
-                    metrics_relay.endpoint if metrics_relay is not None else None,
-                    parent_death_signal,
-                )
-                procs.append(proc)
-                readers.append(reader)
+            proc, reader = start_rust_host(
+                binary,
+                rank_server_args,
+                port_args,
+                start_context(rank_server_args.mapping.gpu_id),
+                metrics_relay.endpoint if metrics_relay is not None else None,
+                parent_death_signal,
+            )
+            procs.append(proc)
+            readers.append(reader)
     except BaseException:
         _cleanup_partial_start(procs, readers)
         raise

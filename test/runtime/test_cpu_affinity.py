@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from contextlib import nullcontext
+from contextlib import contextmanager
 from dataclasses import replace
 from test.ci_system.ci_register import register_cuda_ci
 
@@ -28,7 +28,7 @@ from tokenspeed_kernel.platform import ArchVersion, PlatformInfo
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.utils import common
-from tokenspeed.runtime.utils.launcher import worker_cpu_affinity_contexts
+from tokenspeed.runtime.utils.launcher import prepare_worker_start_context
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -135,8 +135,8 @@ def test_nvidia_permission_errors_still_propagate(monkeypatch, worker):
 @pytest.mark.parametrize(
     "device,npu_flag,gpu_flag,expected",
     [
-        ("npu", None, "false", [2, 4]),
-        ("npu", "true", "false", [2, 4]),
+        ("npu", None, "false", [4, 2]),
+        ("npu", "true", "false", [4, 2]),
         ("npu", "false", "true", [None, None]),
         ("cuda", "true", "true", [None, None]),
     ],
@@ -150,14 +150,38 @@ def test_npu_spawn_policy_is_independent(
     else:
         monkeypatch.setenv(switch, npu_flag)
     monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", gpu_flag)
-    monkeypatch.setattr(
-        kernel_platform,
-        "npu_worker_cpu_affinity_contexts",
-        lambda device_ids, reserve: tuple(nullcontext(i) for i in device_ids),
-    )
+    bound = []
+    configured = []
+
+    @contextmanager
+    def bind(device_id):
+        bound.append(device_id)
+        try:
+            yield
+        finally:
+            bound.pop()
+
+    def prepare(device_ids, reserve):
+        assert device_ids == (2, 4)
+        return bind
+
+    @contextmanager
+    def configure():
+        configured.append(True)
+        try:
+            yield
+        finally:
+            configured.pop()
+
+    monkeypatch.setattr(kernel_platform, "prepare_npu_worker_cpu_affinity", prepare)
     mapping = Mapping(world_size=2, base_gpu_id=2, gpu_id_step=2)
+    start_context = prepare_worker_start_context(device, mapping, 2, configure)
     observed = []
-    for context in worker_cpu_affinity_contexts(device, mapping, 2):
-        with context as device_id:
-            observed.append(device_id)
+    for device_id in (4, 2):
+        with pytest.raises(FileNotFoundError):
+            with start_context(device_id):
+                assert configured
+                observed.append(bound[-1] if bound else None)
+                raise FileNotFoundError("missing worker executable")
+        assert not configured and not bound
     assert observed == expected
