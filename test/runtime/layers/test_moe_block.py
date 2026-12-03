@@ -136,6 +136,11 @@ def _sigmoid_routed_block(fusions) -> MoEBlock:
 @torch.no_grad()
 def test_fused_router_topk_selects_like_router_and_topk() -> None:
     block = _sigmoid_routed_block((MoEBlockFusion.ROUTER_TOPK,))
+    if block.experts.support_routing:
+        # These experts route the logits themselves (BF16 experts on NVIDIA),
+        # so the block keeps the router and leaves top-k to them.
+        assert not block.router_topk_fused
+        pytest.skip("this GPU's experts route tokens themselves")
     assert block.router_topk_fused
     x = _input(4)
     fused = block.fused_router_topk_output(x, None)
