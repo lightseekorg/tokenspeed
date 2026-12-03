@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 
+import dataclasses
 import math
 import os
 import socket
@@ -31,7 +32,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_amd,
@@ -138,6 +139,37 @@ def test_plain_two_stage_is_independent_of_producer_thresholds(monkeypatch):
     monkeypatch.setattr(iris_ops, "_PRODUCER_TWO_SHOT_MIN_BYTES", {})
     assert iris_ops._use_two_stage_plain(8, 8 * 7168, torch.bfloat16)
     assert not iris_ops._use_two_stage_producer_direct(8, 8 * 7168, torch.bfloat16)
+
+
+@pytest.mark.parametrize("world_size", (2, 4, 8))
+def test_generic_lamport_capacity_is_cdna5_whole_tiles(monkeypatch, world_size):
+    """Only CDNA5 BF16 groups of 2, 4 or 8 reserve a generic Lamport mailbox."""
+    from tokenspeed_kernel.ops.communication._iris import all_reduce as ar
+
+    # The host is one of the two; the other differs only in its architecture.
+    cdna4 = dataclasses.replace(current_platform(), arch_version=ArchVersion(9, 5))
+    cdna5 = dataclasses.replace(current_platform(), arch_version=ArchVersion(12, 5))
+    lamport = ar.ProducerLamport
+    args = (16 * 7168, 4 * 10752 + 100, world_size, torch.bfloat16)
+    monkeypatch.setattr(ar, "current_platform", lambda: cdna4)
+    assert lamport.all_reduce_numel(*args) == 0
+
+    monkeypatch.setattr(ar, "current_platform", lambda: cdna5)
+    # The larger capacity, in whole tiles.
+    assert lamport.all_reduce_numel(*args) == 16 * 7168
+    assert lamport.all_reduce_numel(0, 4 * 10752 + 100, *args[2:]) == 4 * 10752
+    assert lamport.all_reduce_numel(0, 511, *args[2:]) == 0
+    assert (
+        lamport.all_reduce_numel(1 << 30, 0, *args[2:]) == lamport.ALL_REDUCE_MAX_NUMEL
+    )
+    assert lamport.all_reduce_numel(*args[:2], 3, torch.bfloat16) == 0
+    assert lamport.all_reduce_numel(*args[:2], world_size, torch.float32) == 0
+    # The group's heap reservation grows by exactly that mailbox.
+    with_mailbox = ar.all_reduce_heap_bytes(*args)
+    monkeypatch.setattr(lamport, "ALL_REDUCE_WORLD_SIZES", ())
+    assert with_mailbox - ar.all_reduce_heap_bytes(*args) == lamport.heap_bytes(
+        16 * 7168, world_size
+    )
 
 
 def test_context_maps_hosts_with_vmem_chunked(monkeypatch):
@@ -296,6 +328,9 @@ def _ar_worker_main(
     try:
         # Importing inside the worker avoids pulling iris into the parent
         # process (which has no distributed context).
+        from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+            ProducerLamport,
+        )
         from tokenspeed_kernel.ops.communication.iris import (
             configure_iris,
             create_iris_state,
@@ -329,6 +364,11 @@ def _ar_worker_main(
                 state.tuned_staged.ready_flags.data_ptr()
                 != state.staged.ready_flags.data_ptr()
             )
+        if (
+            current_platform().is_cdna5
+            and world_size in ProducerLamport.ALL_REDUCE_WORLD_SIZES
+        ):
+            _check_lamport_dispatch(state, rank, world_size, device)
         k3 = None
         if attnres_max_numel:
             from tokenspeed_kernel.ops.communication._iris.kimi_k3 import (
@@ -494,6 +534,55 @@ def _ar_worker_main(
         dist.destroy_process_group()
 
 
+def _check_lamport_dispatch(state, rank: int, world_size: int, device) -> None:
+    """CDNA5 reduces staged and producer payloads of whole tiles with Lamport.
+
+    Payload sizes follow the batch, so after one warm-up every size reuses the
+    same Lamport binary.
+    """
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        iris_lamport_allreduce,
+    )
+    from tokenspeed_kernel.ops.communication.iris import (
+        iris_acquire_outputs,
+        iris_all_reduce,
+        iris_all_reduce_symmetric,
+    )
+    from utils import assert_no_triton_compile
+
+    lamport = state.lamport
+    assert lamport is not None
+    expected = world_size * (world_size + 1) // 2
+
+    def reduce_and_check_epochs(reduce, numel):
+        before = lamport.epochs.clone()
+        results = reduce()
+        tiles = numel // lamport.BLOCK_ELEMENTS
+        advanced = before.clone()
+        advanced[:tiles] = (advanced[:tiles] + 1) % lamport.NUM_STAGES
+        torch.testing.assert_close(lamport.epochs, advanced, atol=0, rtol=0)
+        for result in results:
+            torch.testing.assert_close(
+                result, torch.full_like(result, expected), atol=0, rtol=0
+            )
+
+    local = torch.full((16, 7168), rank + 1, dtype=torch.bfloat16, device=device)
+    reduce_and_check_epochs(
+        lambda: (iris_all_reduce(state, local, safe=False),), local.numel()
+    )
+    with assert_no_triton_compile(iris_lamport_allreduce):
+        local = torch.full((3, 7168), rank + 1, dtype=torch.bfloat16, device=device)
+        reduce_and_check_epochs(
+            lambda: (iris_all_reduce(state, local, safe=False),), local.numel()
+        )
+        outputs = iris_acquire_outputs(state, ((4, 7168), (4, 3584)))
+        for output in outputs:
+            output.fill_(rank + 1)
+        reduce_and_check_epochs(
+            lambda: iris_all_reduce_symmetric(state, outputs), 4 * (7168 + 3584)
+        )
+
+
 def _check_all_reduce(state, rank: int, world_size: int, shape, device) -> None:
     from tokenspeed_kernel.ops.communication.iris import iris_all_reduce
 
@@ -625,7 +714,7 @@ def _check_all_reduce_symmetric_outputs(
     shapes,
     device,
 ) -> None:
-    if not current_platform().is_cdna4:
+    if not (current_platform().is_cdna4 or current_platform().is_cdna5):
         return
 
     from tokenspeed_kernel.ops.communication.iris import (
@@ -1135,6 +1224,9 @@ def _ar_epoch_worker_main(rank, world_size, port, path, rows):
             heap_size=None,
             device=device,
         )
+        # CDNA5 reduces whole-tile BF16 payloads with Lamport; sizes and
+        # dtypes it cannot take still use the staged paths tested here.
+        state.lamport = None
         producer_direct = path == "producer_direct"
         if producer_direct:
             local = iris_acquire_outputs(state, ((rows, 7168),))[0]
