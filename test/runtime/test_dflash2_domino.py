@@ -1,0 +1,610 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+from __future__ import annotations
+
+import os
+import sys
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=30, suite="runtime-1gpu")
+
+from tokenspeed.runtime.configs.model_config import _is_dflash2_mla
+from tokenspeed.runtime.execution.drafter import dflash2_domino as domino_drafter
+from tokenspeed.runtime.execution.drafter import get_drafter_impl
+from tokenspeed.runtime.execution.drafter.dflash import DFlash
+from tokenspeed.runtime.execution.drafter.dflash2_domino import DFlash2Domino
+from tokenspeed.runtime.models.dflash2 import DFlash2DraftModel
+from tokenspeed.runtime.models.dflash2_domino import (
+    DFlash2DominoDraftModel,
+    DominoCorrector,
+    domino_propose,
+)
+
+_CUDA_ONLY = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA is required"
+)
+
+_HIDDEN = 24
+_WIDTH = 16
+_EMB = 12
+_VOCAB = 40
+_EPS = 1e-5
+_CORRECTOR = {
+    "context_attention": True,
+    "context_window": 5,
+    "d_model": _WIDTH,
+    "heads": 2,
+    "layers": 2,
+}
+
+
+def test_a_corrector_draft_dispatches_to_its_runtime() -> None:
+    model = DFlash2DominoDraftModel.__new__(DFlash2DominoDraftModel)
+    assert get_drafter_impl("DFLASH", model) is DFlash2Domino
+    config = SimpleNamespace(
+        architectures=["DFlash2DominoDraftModel"],
+        dflash_config={"attention_mode": "mla"},
+    )
+    assert _is_dflash2_mla(config, config)
+
+
+def _v2_config(**overrides) -> SimpleNamespace:
+    dflash_config = {
+        "projector_type": "domino",
+        "conditional_head": "transformer",
+        "corrector": dict(_CORRECTOR),
+        "emb_dim": _EMB,
+        "pure_draft_prefix_len": 0,
+        "shift_label": False,
+    }
+    dflash_config.update(overrides)
+    return SimpleNamespace(
+        hidden_size=_HIDDEN,
+        vocab_size=_VOCAB,
+        rms_norm_eps=_EPS,
+        dflash_config=dflash_config,
+    )
+
+
+def _build_draft(config) -> DFlash2DominoDraftModel:
+    """The v2 draft's own modules on a stand-in backbone."""
+
+    def backbone_init(self, **kwargs) -> None:
+        torch.nn.Module.__init__(self)
+        self.config = kwargs["config"]
+        self.fc = torch.nn.Linear(1, 1, bias=False)
+
+    with mock.patch.object(DFlash2DraftModel, "__init__", backbone_init):
+        return DFlash2DominoDraftModel(config, mapping=None)
+
+
+def test_the_draft_names_its_corrector_weights_as_the_checkpoint_does() -> None:
+    draft = _build_draft(_v2_config())
+    expected = {
+        "corrector.input_hidden.weight": (_WIDTH, _HIDDEN),
+        "corrector.input_token.weight": (_WIDTH, _HIDDEN),
+        "corrector.output_norm.weight": (_WIDTH,),
+        "embed_proj.0.weight": (_EMB, _HIDDEN + _WIDTH),
+        "embed_proj.2.weight": (_VOCAB, _EMB),
+    }
+    for layer in range(2):
+        block = f"corrector.blocks.{layer}."
+        expected.update(
+            {
+                block + "cross_kv.weight": (2 * _WIDTH, _HIDDEN),
+                block + "cross_norm.weight": (_WIDTH,),
+                block + "cross_out.weight": (_WIDTH, _WIDTH),
+                block + "cross_q.weight": (_WIDTH, _WIDTH),
+                block + "mlp_down.weight": (_WIDTH, 4 * _WIDTH),
+                block + "mlp_gate_up.weight": (8 * _WIDTH, _WIDTH),
+                block + "mlp_norm.weight": (_WIDTH,),
+                block + "self_norm.weight": (_WIDTH,),
+                block + "self_out.weight": (_WIDTH, _WIDTH),
+                block + "self_qkv.weight": (3 * _WIDTH, _WIDTH),
+            }
+        )
+    actual = {
+        name: tuple(param.shape)
+        for name, param in draft.named_parameters()
+        if name.startswith(("corrector.", "embed_proj."))
+    }
+    assert actual == expected
+    assert draft._build_candidate_selector(torch.bfloat16, "") is None
+
+
+@pytest.mark.parametrize(
+    "override",
+    (
+        {"projector_type": "gru"},
+        {"conditional_head": "linear"},
+        {"pure_draft_prefix_len": 1},
+        {"shift_label": True},
+    ),
+)
+def test_the_draft_refuses_corrector_layouts_it_does_not_serve(override) -> None:
+    with pytest.raises(ValueError):
+        _build_draft(_v2_config(**override))
+
+
+def _random_corrector(seed: int) -> tuple[DominoCorrector, torch.nn.Sequential]:
+    torch.manual_seed(seed)
+    corrector = DominoCorrector(_HIDDEN, _CORRECTOR, _EPS)
+    for name, param in corrector.named_parameters():
+        if name.endswith("norm.weight"):
+            torch.nn.init.normal_(param, 1.0, 0.2)
+    embed_proj = torch.nn.Sequential(
+        torch.nn.Linear(_HIDDEN + _WIDTH, _EMB, bias=False),
+        torch.nn.SiLU(),
+        torch.nn.Linear(_EMB, _VOCAB, bias=False),
+    )
+    return corrector, embed_proj
+
+
+def _rms(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return weight * x / torch.sqrt(x.square().mean() + _EPS)
+
+
+def _rope(x: torch.Tensor, position: int) -> torch.Tensor:
+    """Rotate each pair (d, d + D/2) of ``x [..., D]`` by ``position`` angles."""
+    half = x.shape[-1] // 2
+    exponents = torch.arange(half, dtype=torch.float64) * 2 / x.shape[-1]
+    angle = position * 10000.0**-exponents
+    first, second = x[..., :half], x[..., half:]
+    return torch.cat(
+        (
+            first * angle.cos() - second * angle.sin(),
+            second * angle.cos() + first * angle.sin(),
+        ),
+        dim=-1,
+    )
+
+
+def _attend(query: torch.Tensor, keys: list, values: list) -> torch.Tensor:
+    if not keys:
+        return torch.zeros(query.numel(), dtype=query.dtype)
+    probs = torch.einsum("hd,nhd->hn", query, torch.stack(keys)).softmax(-1)
+    return torch.einsum("hn,nhd->hd", probs, torch.stack(values)).flatten()
+
+
+def _reference_scores(
+    corrector: DominoCorrector,
+    embed_proj: torch.nn.Sequential,
+    *,
+    hidden: torch.Tensor,
+    anchors: torch.Tensor,
+    embeddings: torch.Tensor,
+    context: torch.Tensor,
+    context_valid: torch.Tensor,
+    base_scores: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    picks: torch.Tensor,
+) -> torch.Tensor:
+    """FP64 ``[bs, slots, pool]`` corrected scores, one request, slot and
+    stream at a time, each slot following ``picks``."""
+    p = {name: t.detach().double() for name, t in corrector.state_dict().items()}
+    head_in = embed_proj[0].weight.detach().double()
+    head_out = embed_proj[2].weight.detach().double()
+    width, heads = corrector.width, corrector.heads
+    dim = width // heads
+    window = context.shape[1]
+    bs, num_slots = picks.shape
+    scores = torch.empty(base_scores.shape, dtype=torch.float64)
+    for b in range(bs):
+        history = [([], []) for _ in corrector.blocks]
+        previous = int(anchors[b])
+        for i in range(num_slots):
+            position = i + 1
+            token = p["input_token.weight"] @ embeddings[previous].double()
+            draft = hidden[b, i].double()
+            streams = [token, token + p["input_hidden.weight"] @ draft]
+            for j in range(corrector.num_layers):
+                weight = {
+                    name.removeprefix(f"blocks.{j}.").removesuffix(".weight"): t
+                    for name, t in p.items()
+                    if name.startswith(f"blocks.{j}.")
+                }
+                qkv = [
+                    weight["self_qkv"] @ _rms(s, weight["self_norm"]) for s in streams
+                ]
+                keys, values = history[j]
+                keys.append(_rope(qkv[0][width : 2 * width].view(heads, dim), position))
+                values.append(qkv[0][2 * width :].view(heads, dim))
+                for s in range(2):
+                    query = _rope(qkv[s][:width].view(heads, dim), position) / dim**0.5
+                    attended = _attend(query, keys, values)
+                    streams[s] = streams[s] + weight["self_out"] @ attended
+                rows = [r for r in range(window) if context_valid[b, r]]
+                row_kv = [context[b, r, j].double() for r in rows]
+                context_keys = [
+                    _rope(kv[:width].view(heads, dim), r - window)
+                    for r, kv in zip(rows, row_kv)
+                ]
+                context_values = [kv[width:].view(heads, dim) for kv in row_kv]
+                for s in range(2):
+                    query = weight["cross_q"] @ _rms(streams[s], weight["cross_norm"])
+                    query = _rope(query.view(heads, dim), position) / dim**0.5
+                    attended = _attend(query, context_keys, context_values)
+                    streams[s] = streams[s] + weight["cross_out"] @ attended
+                for s in range(2):
+                    gate, up = (
+                        weight["mlp_gate_up"] @ _rms(streams[s], weight["mlp_norm"])
+                    ).chunk(2)
+                    streams[s] = streams[s] + weight["mlp_down"] @ (F.silu(gate) * up)
+            state = _rms(streams[1], p["output_norm.weight"])
+            correction = F.silu(head_in @ torch.cat((draft, state)))
+            scores[b, i] = (
+                base_scores[b, i].double() + head_out[candidate_ids[b]] @ correction
+            )
+            previous = int(picks[b, i])
+    return scores
+
+
+def test_the_rollout_takes_the_best_corrected_candidate_of_every_slot() -> None:
+    corrector, embed_proj = _random_corrector(0)
+    bs, num_slots, pool, window = 3, 4, 7, _CORRECTOR["context_window"]
+    torch.manual_seed(1)
+    embeddings = torch.randn(_VOCAB, _HIDDEN)
+    hidden = torch.randn(bs, num_slots, _HIDDEN)
+    anchors = torch.randint(_VOCAB, (bs,))
+    with torch.no_grad():
+        context = corrector.project_context(torch.randn(bs * window, _HIDDEN))
+    context = context.view(bs, window, corrector.num_layers, 2 * _WIDTH)
+    # Request 1 holds the last two rows of its window, request 2 none.
+    context_valid = torch.ones(bs, window, dtype=torch.bool)
+    context_valid[1, :3] = False
+    context_valid[2] = False
+    candidate_ids = torch.stack([torch.randperm(_VOCAB)[:pool] for _ in range(bs)])
+    base_scores = 0.1 * torch.randn(bs, num_slots, pool)
+    with torch.no_grad():
+        token_table = F.linear(embeddings, corrector.input_token.weight)
+        hidden_query = F.linear(hidden, corrector.input_hidden.weight)
+    inputs = dict(
+        hidden=hidden,
+        hidden_query=hidden_query,
+        anchors=anchors,
+        token_table=token_table,
+        context_valid=context_valid,
+        base_scores=base_scores,
+        candidate_ids=candidate_ids,
+    )
+    plan = corrector.plan(num_slots, embed_proj)
+    picks = domino_propose(plan, context=context, **inputs)
+
+    is_candidate = candidate_ids[:, None, :] == picks[..., None]
+    assert is_candidate.any(-1).all()
+    reference = _reference_scores(
+        corrector,
+        embed_proj,
+        embeddings=embeddings,
+        context=context,
+        picks=picks,
+        **{k: v for k, v in inputs.items() if k not in ("hidden_query", "token_table")},
+    )
+    chosen = reference.gather(2, is_candidate.int().argmax(-1, keepdim=True))[..., 0]
+    torch.testing.assert_close(chosen, reference.amax(-1), atol=1e-4, rtol=0)
+    # The corrector moves some pick off the head's own best candidate.
+    assert (picks != candidate_ids.gather(1, base_scores.argmax(-1))).any()
+    # Rows outside a request's window do not count.
+    scrambled = context.clone()
+    scrambled[1, :3] = 1e4 * torch.randn_like(scrambled[1, :3])
+    scrambled[2] = 1e4 * torch.randn_like(scrambled[2])
+    assert torch.equal(domino_propose(plan, context=scrambled, **inputs), picks)
+
+
+def _ring_drafter(window: int, verify: int, num_slots: int) -> DFlash2Domino:
+    """A drafter with only its context window; each projected row is its
+    one-value target row."""
+    drafter = DFlash2Domino.__new__(DFlash2Domino)
+    drafter.device = torch.device("cpu")
+    drafter.spec_num_tokens = verify
+    drafter.context_rows = window + verify
+    drafter.context_ring = torch.zeros(1 + num_slots * drafter.context_rows, 1, 1)
+    drafter.context_floor = torch.zeros(num_slots, dtype=torch.int32)
+    drafter._context_admissions = [None] * num_slots
+    drafter.context_offsets = torch.arange(-window, 0)
+    drafter._window_locs = None
+    drafter._fused_kv_enabled = False
+    drafter.corrector = SimpleNamespace(project_context=lambda rows: rows[:, None])
+    drafter.draft_model_runner = SimpleNamespace(
+        model=SimpleNamespace(write_context_kv=lambda *args, **kwargs: None)
+    )
+    drafter.token_to_kv_pool = drafter.attn_backend = None
+    drafter.runtime_states = SimpleNamespace(
+        valid_cache_lengths=torch.zeros(num_slots, dtype=torch.int32)
+    )
+    return drafter
+
+
+def _write_round(drafter: DFlash2Domino, requests: list, num_extends: int) -> None:
+    """One round's context write: ``requests`` holds each request's slot,
+    first position and row values, extends first."""
+    positions = torch.cat(
+        [start + torch.arange(len(values)) for _, start, values in requests]
+    )
+    values = torch.tensor([v for _, _, row in requests for v in row], dtype=torch.float)
+    drafter.input_buffers = SimpleNamespace(
+        positions_buf=positions,
+        state_write_req_pool_indices_buf=torch.tensor(
+            [slot for slot, _, _ in requests]
+        ),
+        input_lengths_buf=torch.tensor(
+            [len(row) for _, _, row in requests], dtype=torch.int32
+        ),
+    )
+    ctx = SimpleNamespace(
+        input_num_tokens=positions.numel(), bs=len(requests), num_extends=num_extends
+    )
+    drafter._prepare_proposal_features(ctx, None, None)
+    drafter._write_context(values[:, None], positions, None, num_extends == 0)
+
+
+def _window(drafter: DFlash2Domino, slot: int, anchor: int) -> list:
+    """The window before a block at ``anchor``: its rows, None where invalid."""
+    drafter.input_buffers.req_pool_indices_buf = torch.tensor([slot])
+    drafter.block_positions_buf = torch.tensor([[anchor]])
+    rows, valid = drafter._context_window(1)
+    return [float(row) if ok else None for row, ok in zip(rows.flatten(), valid[0])]
+
+
+def _truth(base: int, first: int, anchor: int, window: int) -> list:
+    return [
+        float(base + p) if p >= first else None for p in range(anchor - window, anchor)
+    ]
+
+
+def test_the_window_holds_exactly_the_committed_rows_before_each_block() -> None:
+    window, verify = 6, 4
+    drafter = _ring_drafter(window, verify, num_slots=3)
+    # A fresh 14-token prompt in slot 0; a prompt in slot 1 whose first 5
+    # tokens came from the prefix cache.
+    drafter.runtime_states.valid_cache_lengths[:2] = torch.tensor([0, 5])
+    drafter.prepare_request_state([7, 8], [0, 1], num_extends=2)
+    _write_round(
+        drafter,
+        [
+            (0, 0, [1000 + p for p in range(14)]),
+            (1, 5, [2000 + p for p in range(5, 9)]),
+        ],
+        num_extends=2,
+    )
+    anchors = {0: 14, 1: 9}
+    firsts = {0: 0, 1: 5}
+    bases = {0: 1000, 1: 2000}
+    for slot in (0, 1):
+        assert _window(drafter, slot, anchors[slot]) == _truth(
+            bases[slot], firsts[slot], anchors[slot], window
+        )
+
+    # Verify rounds write the whole block; rejected rows carry another token's
+    # row (-1) until a later block commits their positions.
+    for accepted in ((0, 2), (3, 0), (1, 3), (3, 3), (2, 1)):
+        requests = []
+        for slot, count in zip((0, 1), accepted):
+            start = anchors[slot]
+            row = [bases[slot] + start + t if t <= count else -1 for t in range(verify)]
+            requests.append((slot, start, row))
+            anchors[slot] = start + count + 1
+        drafter.prepare_request_state([7, 8], [0, 1], num_extends=0)
+        _write_round(drafter, requests, num_extends=0)
+        for slot in (0, 1):
+            assert _window(drafter, slot, anchors[slot]) == _truth(
+                bases[slot], firsts[slot], anchors[slot], window
+            )
+
+    # Retraction images slot 1's window; the slot's next owner overwrites it.
+    image = torch.empty(drafter.slot_state_bytes(), dtype=torch.uint8)
+    drafter.export_slot_state(1, image, None, admission_id=8)
+    saved = _window(drafter, 1, anchors[1])
+    drafter.runtime_states.valid_cache_lengths[1] = 0
+    drafter.prepare_request_state([9], [1], num_extends=1)
+    _write_round(drafter, [(1, 0, [3000 + p for p in range(30)])], num_extends=1)
+    assert _window(drafter, 1, 30) == _truth(3000, 0, 30, window)
+    drafter.import_slot_state(1, image, None, admission_id=8)
+    drafter.prepare_request_state([8], [1], num_extends=0)
+    assert _window(drafter, 1, anchors[1]) == saved
+
+    # In one round: a new request in slot 0 starts from a 20-token
+    # prefix-cache hit and sees none of the previous owner's rows, and the
+    # resumed request verifies its next block.
+    drafter.runtime_states.valid_cache_lengths[0] = 20
+    drafter.prepare_request_state([10, 8], [0, 1], num_extends=1)
+    start = anchors[1]
+    verified = [2000 + start + t if t <= 2 else -1 for t in range(verify)]
+    _write_round(drafter, [(0, 20, [4020, 4021]), (1, start, verified)], num_extends=1)
+    anchors[1] = start + 3
+    assert _window(drafter, 0, 22) == _truth(4000, 20, 22, window)
+    assert _window(drafter, 1, anchors[1]) == _truth(2000, 5, anchors[1], window)
+
+
+def _pool_drafter(
+    logits: torch.Tensor, pool: int, num_slots: int, tp_size: int, rank: int | None
+) -> DFlash2Domino:
+    """A drafter over ``logits [rows, vocab]``: the whole head, or shard
+    ``rank`` of ``tp_size`` with a padding column after its own."""
+    drafter = DFlash2Domino.__new__(DFlash2Domino)
+    drafter.pool_size = pool
+    vocab = logits.shape[-1]
+    if rank is None:
+        drafter._head_columns, drafter._head_start = vocab, 0
+        drafter._pool_buffers = None
+        drafter._head_logits = lambda rows: logits
+        return drafter
+    columns = vocab // tp_size
+    shard = logits[:, rank * columns : (rank + 1) * columns]
+    padded = torch.cat((shard, torch.full_like(shard[:, :1], 1e4)), dim=1)
+    bs = logits.shape[0] // num_slots
+    width = (num_slots + 1) * pool
+    drafter._head_columns, drafter._head_start = columns, rank * columns
+    drafter._pool_buffers = (torch.empty(bs, width), torch.empty(tp_size * bs, width))
+    drafter._head_logits = lambda rows: padded
+    drafter.logits_processor = SimpleNamespace(
+        tp_size=tp_size, tp_group=tuple(range(tp_size))
+    )
+    return drafter
+
+
+def _by_token(ids: torch.Tensor, scores: torch.Tensor):
+    order = ids.argsort(dim=-1)
+    return ids.gather(1, order), scores.gather(2, order[:, None, :].expand_as(scores))
+
+
+def test_sharded_heads_exchange_the_whole_vocabularys_pool() -> None:
+    bs, num_slots, pool, vocab, tp_size = 3, 4, 6, 32, 4
+    torch.manual_seed(2)
+    logits = torch.randn(bs * num_slots, vocab).to(torch.bfloat16)
+    hidden = torch.empty(bs, num_slots, 1)
+    whole = _by_token(
+        *_pool_drafter(logits, pool, num_slots, 1, None)._candidate_pool(hidden)
+    )
+    assert whole[1].dtype == torch.float32
+    drafters = [
+        _pool_drafter(logits, pool, num_slots, tp_size, rank) for rank in range(tp_size)
+    ]
+    staged = {}
+
+    def record(rank):
+        def gather(rows, landing, tp, group):
+            staged[rank] = rows.clone()
+            return torch.zeros(tp, *rows.shape)
+
+        return gather
+
+    for rank, drafter in enumerate(drafters):
+        with mock.patch.object(domino_drafter, "gather_topk_pairs", record(rank)):
+            drafter._candidate_pool(hidden)
+
+    def exchange(rows, landing, tp, group):
+        return torch.stack([staged[rank] for rank in range(tp)])
+
+    with mock.patch.object(domino_drafter, "gather_topk_pairs", exchange):
+        for drafter in drafters:
+            ids, scores = _by_token(*drafter._candidate_pool(hidden))
+            assert torch.equal(ids, whole[0])
+            assert torch.equal(scores, whole[1])
+
+
+def test_the_token_table_projects_every_embedding_row(monkeypatch) -> None:
+    monkeypatch.setattr(domino_drafter, "_TOKEN_TABLE_CHUNK", 3)
+    corrector, _ = _random_corrector(3)
+    drafter = DFlash2Domino.__new__(DFlash2Domino)
+    drafter.corrector = corrector
+    drafter.draft_vocab_size = 10
+    drafter.device = torch.device("cpu")
+    embeddings = torch.randn(10, _HIDDEN)
+    reduced = []
+
+    def embed(ids, reduce_results):
+        reduced.append(reduce_results)
+        return embeddings[ids]
+
+    drafter.embed_tokens = embed
+    with torch.no_grad():
+        expected = F.linear(embeddings, corrector.input_token.weight)
+    torch.testing.assert_close(drafter._build_token_table(), expected)
+    assert reduced == [True] * 4
+
+
+def test_the_drafter_lays_out_a_window_ring_per_slot() -> None:
+    corrector, embed_proj = _random_corrector(4)
+    model = mock.Mock()
+    model.corrector, model.embed_proj = corrector, embed_proj
+    model.config = SimpleNamespace(vocab_size=_VOCAB)
+    model.mapping = SimpleNamespace(attn=SimpleNamespace(dp_size=1))
+
+    def base_init(self, *args, **kwargs) -> None:
+        self.model = model
+        self.spec_num_tokens = self.verify_width = self.draft_query_width = 8
+        self.device = torch.device("cpu")
+        self.input_buffers = SimpleNamespace(max_bs=2)
+        self.runtime_states = SimpleNamespace(
+            valid_cache_lengths=torch.zeros(4, dtype=torch.int32)
+        )
+
+    with mock.patch.object(DFlash, "__init__", base_init):
+        drafter = DFlash2Domino()
+    model.set_block_size.assert_called_once_with(8)
+    assert (drafter.num_slots, drafter.pool_size) == (7, _VOCAB)
+    rows = _CORRECTOR["context_window"] + 8
+    assert drafter.context_rows == rows
+    assert drafter.context_ring.shape == (1 + 4 * rows, 2, 2 * _WIDTH)
+    assert drafter.rollout_plan.blocks[0].qkv.shape == (7, _WIDTH, 3 * _WIDTH)
+
+
+@_CUDA_ONLY
+def test_the_block_proposal_replays_in_a_cuda_graph() -> None:
+    device = torch.device("cuda")
+    corrector, embed_proj = _random_corrector(5)
+    corrector, embed_proj = corrector.to(device), embed_proj.to(device)
+    bs, num_slots, request_slots = 2, 4, 3
+    window = _CORRECTOR["context_window"]
+    drafter = DFlash2Domino.__new__(DFlash2Domino)
+    drafter.corrector = corrector
+    drafter.rollout_plan = corrector.plan(num_slots, embed_proj)
+    drafter.draft_vocab_size = _VOCAB
+    drafter.pool_size = 8
+    drafter._head_columns, drafter._head_start = _VOCAB, 0
+    drafter._pool_buffers = None
+    head = torch.randn(_VOCAB, _HIDDEN, device=device)
+    drafter._head_logits = lambda rows: rows @ head.T
+    drafter.token_table = torch.randn(_VOCAB, _WIDTH, device=device)
+    drafter.context_rows = window + num_slots + 1
+    drafter.context_ring = torch.randn(
+        1 + request_slots * drafter.context_rows,
+        corrector.num_layers,
+        2 * _WIDTH,
+        device=device,
+    )
+    drafter.context_floor = torch.tensor([0, 3, 0], dtype=torch.int32, device=device)
+    drafter.context_offsets = torch.arange(-window, 0, device=device)
+    drafter.input_buffers = SimpleNamespace(
+        req_pool_indices_buf=torch.tensor([2, 1], device=device)
+    )
+    drafter.block_positions_buf = torch.tensor([[9], [6]], device=device)
+    draft_hidden = torch.randn(bs, num_slots + 1, _HIDDEN, device=device)
+    block_ids = torch.randint(_VOCAB, (bs, num_slots + 1), device=device)
+    out = torch.zeros(bs, num_slots + 1, dtype=torch.int32, device=device)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        drafter._sample_block(draft_hidden, block_ids, out)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        drafter._sample_block(draft_hidden, block_ids, out)
+
+    draft_hidden.copy_(torch.randn_like(draft_hidden))
+    block_ids.copy_(torch.randint_like(block_ids, _VOCAB))
+    drafter.block_positions_buf.copy_(torch.tensor([[12], [4]], device=device))
+    drafter.context_ring.copy_(torch.randn_like(drafter.context_ring))
+    graph.replay()
+    expected = drafter._sample_block(
+        draft_hidden.clone(), block_ids.clone(), torch.zeros_like(out)
+    )
+    assert torch.equal(out, expected)

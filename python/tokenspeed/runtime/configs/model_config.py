@@ -588,7 +588,7 @@ def _is_dflash2_mla(
         hf_config, "dflash_config", None
     )
     return (
-        "DFlash2DraftModel" in architectures
+        bool({"DFlash2DraftModel", "DFlash2DominoDraftModel"} & set(architectures))
         and isinstance(dflash_config, dict)
         and dflash_config.get("attention_mode") == "mla"
     )
