@@ -20,8 +20,11 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
+from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.numerics.torch.sampling import (
     torch_dspark_block_greedy,
     torch_top_k_top_p_support,
@@ -42,6 +45,8 @@ from tokenspeed_kernel.ops.sampling.triton import (
     gumbel_sample_top_p_parallel_from_pools,
     gumbel_scratch_shape,
 )
+from tokenspeed_kernel.ops.sampling.triton.common import _rejection_uniform
+from utils import assert_no_triton_compile
 
 # Sentinel matching tokenspeed.runtime.sampling.sampling_params._TOP_K_DISABLED.
 _TOP_K_DISABLED = 1 << 30
@@ -628,6 +633,239 @@ def test_gumbel_top_k_top_p_qrita_verify_idx_mapping_matches_expanded_rows(
     ).clone()
 
     torch.testing.assert_close(mapped, expanded)
+
+
+@pytest.mark.parametrize("route", ["parallel", "repair", "generic"])
+@pytest.mark.parametrize("uniform", [True, False])
+def test_top_p_rejection_adjacent_distribution(
+    device: str, route: str, uniform: bool
+) -> None:
+    # A marginal histogram misses retry noise reused by the next position.
+    # Independent fixed distributions also have a known adjacent-pair law.
+    requests, positions, vocab = 2048, 16, 20
+    rows = requests * positions
+    weights = torch.ones(vocab, device=device)
+    if not uniform:
+        weights = torch.arange(vocab, 0, -1, dtype=torch.float32, device=device)
+    logits = weights.log().expand(rows, -1).contiguous()
+    slots = torch.arange(1, rows + 1, dtype=torch.int32, device=device)
+    temperature = torch.ones(rows + 1, device=device)
+    top_p = torch.full((rows + 1,), 0.95, device=device)
+    seeds = torch.zeros(rows + 1, dtype=torch.int64, device=device)
+    seeds[1:] = torch.arange(
+        321001, 321001 + requests, device=device
+    ).repeat_interleave(positions)
+    offsets = torch.zeros_like(seeds)
+    offsets[1:] = torch.arange(10000, 10000 + positions, device=device).repeat(requests)
+    if route == "generic":
+        top_k = torch.full(
+            (rows + 1,), _TOP_K_DISABLED, dtype=torch.int32, device=device
+        )
+        out = torch.empty(rows, dtype=torch.int32, device=device)
+        samples = gumbel_sample_from_pools_generic(
+            logits, slots, temperature, top_k, top_p, seeds, offsets, out
+        )
+    else:
+        # One parallel attempt makes every rejection exercise repair.
+        attempts = 1 if route == "repair" else 3
+        scratch = _top_p_parallel_scratch(rows, vocab, 128, attempts, device)
+        samples = gumbel_sample_top_p_parallel_from_pools(
+            logits,
+            slots,
+            temperature,
+            top_p,
+            seeds,
+            offsets,
+            *scratch,
+            block_size=128,
+            num_attempts=attempts,
+        )
+
+    probabilities = logits[0].double().softmax(-1).cpu()
+    order = probabilities.argsort(descending=True, stable=True)
+    sorted_probs = probabilities[order]
+    keep = sorted_probs.cumsum(0) - sorted_probs < 0.95
+    support = torch.zeros(vocab, dtype=torch.bool)
+    support[order[keep]] = True
+    probabilities[~support] = 0
+    probabilities /= probabilities.sum()
+    sampled = samples.cpu().reshape(requests, positions)
+    counts = sampled.flatten().bincount(minlength=vocab)
+    assert counts[~support].sum() == 0
+    frequency = counts.double() / rows
+    margin = 6 * (probabilities * (1 - probabilities) / rows).sqrt() + 1 / rows
+    assert torch.all((frequency - probabilities).abs() <= margin)
+
+    expected = float(probabilities.square().sum())
+    pairs = requests * (positions - 1)
+    repeat_rate = float((sampled[:, 1:] == sampled[:, :-1]).sum()) / pairs
+    # Neighboring equality indicators overlap in one draw; account for their
+    # covariance in the nonuniform case. Six sigma is fixed before sampling.
+    covariance = float(probabilities.pow(3).sum()) - expected**2
+    variance = pairs * expected * (1 - expected)
+    variance += 2 * requests * (positions - 2) * covariance
+    tolerance = 6 * math.sqrt(variance) / pairs
+    print(f"{route=} {uniform=} {repeat_rate=} {expected=} {tolerance=}")
+    assert abs(repeat_rate - expected) < tolerance
+
+
+def _philox_first_word(seed: int, counter: tuple[int, int, int, int]) -> int:
+    """Integer Philox4x32-10 reference, independent of the Triton helper."""
+    mask = (1 << 32) - 1
+    k0, k1 = seed & mask, (seed >> 32) & mask
+    c0, c1, c2, c3 = counter
+    for _ in range(10):
+        p0, p2 = 0xD2511F53 * c0, 0xCD9E8D57 * c2
+        c0, c1, c2, c3 = (
+            (p2 >> 32) ^ c1 ^ k0,
+            p2 & mask,
+            (p0 >> 32) ^ c3 ^ k1,
+            p0 & mask,
+        )
+        k0, k1 = (k0 + 0x9E3779B9) & mask, (k1 + 0xBB67AE85) & mask
+    return c0
+
+
+@triton.jit
+def _rejection_uniform_test_kernel(seeds, positions, attempts, out, COLS: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, COLS)
+    uniform = _rejection_uniform(
+        tl.load(seeds + row), tl.load(positions + row), tl.load(attempts + row), cols
+    )
+    tl.store(out + row * COLS + cols, uniform)
+
+
+def test_rejection_uniform_counter_and_first_draw_compatibility(device: str) -> None:
+    assert _philox_first_word(0, (0, 0, 0, 0)) == 0x6627E8D5
+    cases = [
+        (seed, position, attempt)
+        for seed in (7, -7, (1 << 48) + 7)
+        for position in (23, 24, (1 << 32) - 1, (1 << 32) + 23)
+        for attempt in (0, 1, 2, 7)
+    ]
+    seeds, positions, attempts = (
+        torch.tensor(values, dtype=torch.int64, device=device) for values in zip(*cases)
+    )
+    cols = 64
+    out = torch.empty((len(cases), cols), dtype=torch.float32, device=device)
+
+    def expected(position_delta):
+        rows = []
+        mask = (1 << 32) - 1
+        for seed, position, attempt in cases:
+            position += position_delta
+            low, high = position & mask, position >> 32
+            words = []
+            for token in range(cols):
+                if attempt == 0:
+                    first_seed = _philox_first_word(seed, (low, high, 0, 0))
+                    word = _philox_first_word(first_seed, (token, 0, 0, 0))
+                else:
+                    word = _philox_first_word(seed, (low, high, token, attempt))
+                words.append(word if word < (1 << 31) else mask - word)
+            rows.append(words)
+        return (torch.tensor(rows, dtype=torch.float32) * 4.6566127342e-10).clamp_min(
+            1e-7
+        )
+
+    _rejection_uniform_test_kernel[(len(cases),)](seeds, positions, attempts, out, cols)
+    torch.testing.assert_close(out.cpu(), expected(0), rtol=0, atol=0)
+    positions.add_(1 << 32)
+    with assert_no_triton_compile(_rejection_uniform_test_kernel):
+        _rejection_uniform_test_kernel[(len(cases),)](
+            seeds, positions, attempts, out, cols
+        )
+    torch.testing.assert_close(out.cpu(), expected(1 << 32), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("top_p_value", [0.5, 1.0])
+def test_rejection_sampling_width_routes_and_graph(
+    device: str, top_p_value: float
+) -> None:
+    batch, width, vocab = 16, 8, 2053
+    rows, pool_rows = batch * width, batch * 2 + 1
+    generator = torch.Generator(device=device).manual_seed(714)
+    logits = (
+        torch.randn((rows, vocab), generator=generator, device=device)
+        .bfloat16()
+        .float()
+    )
+    slots = torch.arange(1, pool_rows, 2, device=device, dtype=torch.int32)
+    temperature = torch.linspace(0.7, 1.3, pool_rows, device=device)
+    top_p = torch.full((pool_rows,), top_p_value, device=device)
+    seeds = torch.arange(pool_rows, device=device, dtype=torch.int64) + (1 << 40)
+    offsets = torch.full_like(seeds, (1 << 32) - 4)
+    scratch = _top_p_parallel_scratch(rows, vocab, 1024, 4, device)
+
+    def verify():
+        return gumbel_sample_top_p_parallel_from_pools(
+            logits,
+            slots,
+            temperature,
+            top_p,
+            seeds,
+            offsets,
+            *scratch,
+            block_size=1024,
+            num_attempts=4,
+            num_tokens_per_req=width,
+        )
+
+    def check(got):
+        expanded_slots = torch.arange(rows, device=device, dtype=torch.int32)
+        expanded_temp = temperature[slots].repeat_interleave(width)
+        expanded_p = top_p[slots].repeat_interleave(width)
+        expanded_seed = seeds[slots].repeat_interleave(width)
+        expanded_offset = offsets[slots].repeat_interleave(width)
+        expanded_offset += torch.arange(width, device=device).repeat(batch)
+        for attempts in (1, 3):
+            single = gumbel_sample_top_p_parallel_from_pools(
+                logits,
+                expanded_slots,
+                expanded_temp,
+                expanded_p,
+                expanded_seed,
+                expanded_offset,
+                *_top_p_parallel_scratch(rows, vocab, 1024, attempts, device),
+                block_size=1024,
+                num_attempts=attempts,
+            )
+            assert torch.equal(got, single)
+        top_k = torch.full((rows,), _TOP_K_DISABLED, device=device, dtype=torch.int32)
+        generic = gumbel_sample_from_pools_generic(
+            logits,
+            expanded_slots,
+            expanded_temp,
+            top_k,
+            expanded_p,
+            expanded_seed,
+            expanded_offset,
+            torch.empty(rows, device=device, dtype=torch.int32),
+        )
+        assert torch.equal(got, generic)
+        if top_p_value == 1.0:
+            # Unchanged no-filter implementation supplies the legacy stream.
+            unfiltered = gumbel_sample_from_pools(
+                logits,
+                expanded_slots,
+                expanded_temp,
+                expanded_seed,
+                expanded_offset,
+                *_gumbel_scratch(rows, vocab, device),
+            )
+            assert torch.equal(got, unfiltered)
+
+    check(verify().clone())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = verify()
+    # Change both physical request ordering and logical positions after capture.
+    logits.copy_(logits.view(batch, width, vocab).flip(0).reshape(rows, vocab))
+    slots.copy_(slots.flip(0))
+    offsets.add_(41)
+    graph.replay()
+    check(captured.clone())
 
 
 def test_gumbel_top_p_parallel_samples_allowed_set(device: str) -> None:

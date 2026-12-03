@@ -175,6 +175,14 @@ numerics.mode                       --numerics {auto, rl-bitwise}
                                     below); rl-bitwise folds every switch
 ```
 
+Triton top-p rejection retries key Philox by the request seed, full absolute
+position, vocabulary ID and attempt separately. They must not reuse a later
+position's first draw. Attempt zero retains its existing stream; fixed-seed
+trajectories that reach a retry can change across this correction, while
+batch/position invariance within the corrected version is preserved. The
+[sampling kernel contract](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/sampling/README.md#triton-top-p-rejection-streams)
+defines the counter layout and the unchanged finite-attempt fallback.
+
 Precedence: the envelope only ever tightens. It sets every switch it governs
 to its tight value, and it refuses an explicit choice it cannot tighten — a
 named MoE backend other than the batch-invariant one, a sampling backend

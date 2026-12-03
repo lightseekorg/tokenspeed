@@ -1,5 +1,28 @@
 # Sampling kernels
 
+## Triton top-p rejection streams
+
+The parallel top-p sampler (including repair) and the generic sampler's
+disabled-top-k rejection path share `_rejection_uniform`. Attempt zero keeps
+the existing two-stage Gumbel stream, `rand(randint(seed, position), vocab_id)`.
+Retries use the original 64-bit request seed as the Philox key and the four
+32-bit counter words `(position_low, position_high, vocab_id, attempt)`.
+Nonzero fourth counter words are reserved for these target rejection retries;
+the ordinary, draft and verify `rand`/`randint` calls leave that word zero.
+No batch row, request slot, verify width or scheduling count enters this key.
+
+Position and retry must remain separate: `position + attempt` makes a rejected
+position reuse the next position's first candidate, biasing their joint law
+even when each token's marginal frequency looks correct. Retrying at one
+position must not consume or select another position's random vector. The
+integer position's high bits and the request seed's full bit pattern are kept.
+
+First-attempt draws are unchanged; fixed-seed outputs that reach a retry can
+change across this fix. Within the corrected version the same logical draws
+are used for W1, W8, parallel/repair and generic execution, including graph
+replay. The finite attempt budget and argmax on exhaustion remain unchanged;
+this fix does not remove that separate finite-rejection distribution bias.
+
 ## CUDA fused Top-K / Top-P
 
 The multi-block Top-K radix pass publishes each CTA's histogram updates before
