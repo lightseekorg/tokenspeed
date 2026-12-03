@@ -195,6 +195,7 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
     resolve_engram_host_alloc,
 )
 from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE
+from tokenspeed.runtime.models.deepseek_v41_monokernel import DeepseekV41Monokernel
 from tokenspeed.runtime.models.deepseek_v41_vision import DeepseekV41Vision
 from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
 from tokenspeed.runtime.multimodal.embedder import (
@@ -2524,6 +2525,9 @@ class DeepseekV41DecoderLayer(nn.Module):
                 )
                 param.weight_loader = default_weight_loader
                 self.register_parameter(f"hc_{name}_{suffix}", param)
+        # The model's decode monokernel seam when it launches this layer's FFN
+        # half (deepseek_v41_monokernel.py; set after loading).
+        self.monokernel: DeepseekV41Monokernel | None = None
 
     def forward(
         self,
@@ -2584,6 +2588,21 @@ class DeepseekV41DecoderLayer(nn.Module):
                     defer_reduce=False,
                 )
             return residual[:0], pre_mix[:0], None, captured
+        if (
+            self.monokernel is not None
+            and rows.keep_rows is None
+            and decoder_view is None
+            and self.monokernel.serves(ctx, hidden_states.shape[0], image_mask)
+        ):
+            return self._forward_monokernel(
+                hidden_states,
+                pre_mix,
+                positions,
+                ctx,
+                rows,
+                pending_post=pending_post,
+                capture_input=capture_input,
+            )
         decode_hc = ctx.forward_mode.is_decode()
         can_overlap = (
             hidden_states.is_cuda
@@ -2681,6 +2700,37 @@ class DeepseekV41DecoderLayer(nn.Module):
             ),
             captured,
         )
+
+    def _forward_monokernel(
+        self,
+        hidden_states,
+        pre_mix,
+        positions,
+        ctx,
+        rows: V41RowPlan,
+        *,
+        pending_post: V41HCPost | None,
+        capture_input: bool,
+    ):
+        """A decode step whose FFN half runs as one monokernel launch: the
+        attention sublayer's regular code hands the launch its TP partial."""
+        residual, partial, (attn_pre, post, comb), _, captured = (
+            self._attention_sublayer(
+                hidden_states,
+                pre_mix,
+                positions,
+                ctx,
+                rows,
+                pending_post=pending_post,
+                capture_input=capture_input,
+                decoder_view=None,
+                partial_output=True,
+            )
+        )
+        residual, ffn_pre, ffn_post, ffn_comb, out = self.monokernel.run(
+            self.layer_id, residual, partial, post, comb, attn_pre
+        )
+        return residual, ffn_pre, V41HCPost(out, ffn_post, ffn_comb, None), captured
 
     def _attention_sublayer(
         self,
@@ -3117,6 +3167,8 @@ class DeepseekV41Model(nn.Module):
         self.decoder_uses_engram = any(
             layer_id > self.ced_decoder_start for layer_id in config.engram_layer_ids
         )
+        # The decode monokernel seam (--decode-monokernel), built after loading.
+        self.monokernel: DeepseekV41Monokernel | None = None
 
     def initialize_engram(self, tokenizer) -> None:
         """Initialize the hash constants and publish shared tables after weight loading."""
@@ -3186,6 +3238,8 @@ class DeepseekV41Model(nn.Module):
                 None,
             )
         backend = ctx.attn_backend
+        if self.monokernel is not None:
+            self.monokernel.start_step()
         backend.begin_indexer_forward()
         # Decode builds the index sources' geometry on the auxiliary stream,
         # off the index layers' chains, and joins the builds at the end.
@@ -3220,6 +3274,8 @@ class DeepseekV41Model(nn.Module):
                 )
             )
         hidden, captured = self.decoder_forward(state, ctx)
+        if self.monokernel is not None:
+            self.monokernel.finish_step()
         output = self.finish_forward(hidden, captured, ctx)
         if geometry_builds is not None:
             for done in geometry_builds:
@@ -4315,11 +4371,28 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                 module.prepare_output_projections()
                 module.prepare_fused_decode()
 
+    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+        """Allocate the decode monokernel's mailbox on the Iris heap and
+        compile its launches (eager, before cache planning and capture)."""
+        monokernel = self.model.monokernel
+        if monokernel is not None and monokernel.state is None:
+            monokernel.reserve()
+            monokernel.prepare(torch.device("cuda", torch.cuda.current_device()))
+        return monokernel is not None
+
     def post_quant_warmup(self) -> None:
         # Every loader calls this once the loaded state is final. The sharded
         # state loader post-processes modules before copying the saved state
         # in, so scales prepared during post-processing are stale there.
         self.post_load_weights()
+        if self.model.config.decode_monokernel:
+            # Pack every layer's FFN launch from the final weights.
+            if self.model.monokernel is None:
+                draft_tokens = global_server_args_dict["speculative_num_draft_tokens"]
+                self.model.monokernel = DeepseekV41Monokernel(
+                    self.model, self.mapping, draft_tokens or 1
+                )
+            self.model.monokernel.pack()
         warmed = set()
         for module in self.modules():
             if (

@@ -54,6 +54,12 @@ input, which mixes the attention output). A part's boundary is the
 residual state and the part's output, as between two layers, so no
 pending state crosses a part. The model's kernel README names the parts.
 
+A model may launch one part of every layer, when the other part's regular
+code computes the launched part's input and the launch returns the regular
+layer's boundary: DeepSeek V4.1 launches each layer's FFN half from its
+attention sublayer's unreduced output, and its attention sublayer keeps the
+regular code. Every layer launches its part or none does, as above.
+
 A model whose regular layers already hand over a complete boundary that is
 not a hidden state, such as a residual state of pending terms, may launch a
 fixed subset of its layers in a forward: each launch takes exactly that
