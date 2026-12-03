@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -47,6 +47,7 @@ from tokenspeed.runtime.layers.attention.backends.paged.base import (
     PagedAttentionBackend,
 )
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.configs.msa import (
     MSAConfig,
 )
@@ -428,10 +429,22 @@ class MSAHybridAttnBackend(AttentionBackend):
         )
 
         super().__init__(config, spec)
-        self.full_router = create_paged_router(
-            config,
-            AttentionArch.MHA,
+        # Dense leaves consume MHA options, while the model and its shared
+        # cache retain the MSA component. An unset dense choice resolves as MHA.
+        dense_spec = MHAConfig(
             backend_name=spec.full_attn_backend_name,
+            num_attention_heads=spec.num_attention_heads,
+            num_kv_heads=spec.num_kv_heads,
+            head_dim=spec.head_dim,
+            attn_tp_size=spec.attn_tp_size,
+            cache_layer_types=spec.cache_layer_types,
+            sliding_window_tokens=spec.sliding_window_tokens,
+            skip_softmax_threshold=spec.skip_softmax_threshold,
+        )
+        dense_config = replace(config, components=(dense_spec,))
+        self.full_router = create_paged_router(
+            dense_config,
+            AttentionArch.MHA,
         )
         self.sparse_router = create_paged_router(
             config,
