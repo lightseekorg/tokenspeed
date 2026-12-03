@@ -45,7 +45,7 @@ from tokenspeed_kernel.ops.communication.multimem import (
     multimem_prealloc,
     multimem_view,
 )
-from tokenspeed_kernel.ops.gemm import mm
+from tokenspeed_kernel.ops.gemm import _try_gluon_largem_gfx1250, mm
 from tokenspeed_kernel.ops.moe._cute_dsl.latent_tail import (
     K3_SHARED_RS_MAX_TOKENS,
     KimiK3LatentTailOp,
@@ -54,6 +54,7 @@ from tokenspeed_kernel.ops.moe._cute_dsl.latent_tail import (
     multicast_backend_available,
 )
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import resolve_kernel_override
 from tokenspeed_kernel.thirdparty.cuda.attn_res import (
     AttnResJunction,
     AttnResRowJunction,
@@ -157,11 +158,19 @@ def project_attention_partial(
     """``o_proj`` into storage from ``K3AttnComm.acquire_projection_output``.
 
     At prefill widths an Iris state publishes the finished row tiles for
-    ``K3AttnComm.take_published``; either GEMM gives ``mm``'s bits.
+    ``K3AttnComm.take_published``; either GEMM gives ``mm``'s bits. Otherwise,
+    unless a ``gemm.mm`` override is set, CDNA5 rows past the dense GEMM take
+    the large-M kernel that the ``o_proj`` layer itself runs, which ``mm``
+    leaves to hipBLASLt.
     """
     for state in K3AttnComm.iris_states.values():
         if state.project_attention(activation, weight, out):
             return out
+    if (
+        resolve_kernel_override("gemm", "mm", None) is None
+        and _try_gluon_largem_gfx1250(activation, weight, out=out) is not None
+    ):
+        return out
     return mm(activation, weight, bias=None, out=out)
 
 

@@ -547,7 +547,8 @@ def mla_project_value(
             return kernel(attention=attention, weight=weight, gate=gate, out=out)
 
     output_view = out.view(batch, heads, value_dim)
-    if current_platform().is_nvidia:
+    platform = current_platform()
+    if platform.is_nvidia or platform.is_cdna5:
         torch.bmm(
             attention.transpose(0, 1),
             weight,
