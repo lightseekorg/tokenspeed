@@ -196,9 +196,6 @@ class MoELayer(torch.nn.Module):
             ep_rank, ep_size = 0, 1
         self.ep_rank, self.ep_size = ep_rank, ep_size
 
-        if tp_size > 1 and ep_size > 1:
-            raise ValueError("Mixed TP and EP is not supported yet.")
-
         if num_experts % self.ep_size:
             raise ValueError(
                 f"num_experts ({num_experts}) must be divisible by ep_size "
@@ -609,6 +606,17 @@ class MoELayer(torch.nn.Module):
             self.plan["supports_deferred_finalize"] = False
             self.plan["precision_policy"] = precision_policy
             self.plan["output_scale"] = output_scale
+        if (
+            self.tp_size > 1
+            and self.ep_size > 1
+            and not self.plan["supports_mixed_tp_ep"]
+        ):
+            raise ValueError(
+                f"MoE kernel {self.plan['apply_kernel_name']!r} does not declare "
+                f"supports_mixed_tp_ep, so it cannot run MoE TP {self.tp_size} with "
+                f"EP {self.ep_size}; choose a --moe-backend whose kernel declares it, "
+                "or set --moe-tp-size 1 or --ep-size 1"
+            )
 
         self._storage_spec = self._spec
         if peer_weights is not None:
@@ -908,9 +916,8 @@ class MoELayer(torch.nn.Module):
                 activation format (for NVFP4: packed E2M1 rows and linear E4M3
                 block scales); the kernel then skips its own quantize.
                 Only kernels advertising the format accept it.
-            routing_prepared: Routing metadata already populated from the
-                precomputed top-k, so the kernel skips its routing launch.
-                Only kernels advertising prepared routing accept it.
+            routing_prepared: Routing metadata for the selected apply kernel,
+                such as MegaMoE's EPLB tables and live-row mask.
             deferred_out: Optional caller-owned route destination for
                 ``do_finalize=False``; requires ``supports_deferred_out``.
             valid_token_mask: Optional live-row mask for a kernel that declares

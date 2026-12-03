@@ -517,19 +517,6 @@ class MambaAttnBackend(AttentionBackend):
         """Whether target decode publishes state after acceptance."""
         return not self.is_draft and self.spec_num_tokens > 1
 
-    def _prepare_verify_records(
-        self,
-        bs: int,
-        seq_lens: torch.Tensor,
-        draft_token_num: int,
-        req_pool_indices: torch.Tensor,
-    ) -> None:
-        """Refresh family-specific recovery records before eager or graph verify.
-
-        State-page ownership remains with the scheduler; families may use the
-        committed positions only to identify their current-round records.
-        """
-
     def _verify_state_blocks(
         self,
         bs: int,
@@ -1538,9 +1525,6 @@ class MambaAttnBackend(AttentionBackend):
                     verify_tables,
                     draft_token_num,
                     state_in_blocks_by_group,
-                )
-                self._prepare_verify_records(
-                    real_bs, seq_lens, draft_token_num, req_pool_indices
                 )
             else:
                 self._verify_commit_ctx = None

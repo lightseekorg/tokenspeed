@@ -34,7 +34,6 @@ from tokenspeed_kernel.ops.metadata.k_row_lengths import (
 from tokenspeed_kernel.ops.metadata.prep_tape import PrepTape, Reg
 from tokenspeed_kernel.ops.metadata.stop_conditions import (
     REQUEST_ENDED,
-    REQUEST_ENDED_INCOMPLETE,
     apply_stop_conditions,
 )
 
@@ -42,7 +41,6 @@ __all__ = [
     "BLOCK_TABLE_ROW_FIELDS",
     "PrepTape",
     "REQUEST_ENDED",
-    "REQUEST_ENDED_INCOMPLETE",
     "Reg",
     "advance_accepted_frontier",
     "apply_stop_conditions",
