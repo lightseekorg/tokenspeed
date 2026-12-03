@@ -2634,8 +2634,17 @@ def test_fp4_gqa_prologue_matches_composite(
         )
         return out.q, out.k, out.v, *written
 
-    for fused, reference in zip(run("triton"), run("composite"), strict=True):
-        assert bytes_equal(fused, reference)
+    fields = ("Q", "K", "V", "K payload", "V payload")
+    if not inline_scales:
+        fields += ("K scales", "V scales")
+    mismatches = [
+        field
+        for field, fused, reference in zip(
+            fields, run("triton"), run("composite"), strict=True
+        )
+        if not bytes_equal(fused, reference)
+    ]
+    assert not mismatches, f"Triton and composite differ in: {', '.join(mismatches)}"
 
 
 @pytest.mark.parametrize("tokens", [2, 257], ids=["small", "prefill"])

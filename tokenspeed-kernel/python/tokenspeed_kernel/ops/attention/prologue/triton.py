@@ -45,6 +45,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     _fp4_value_scale_offset,
     _quantize_fp4_kv_rows,
 )
+from tokenspeed_kernel.ops.layernorm import qk_rmsnorm
 from tokenspeed_kernel.platform import (
     CapabilityRequirement,
     current_platform,
@@ -958,6 +959,17 @@ def triton_gqa_prologue(
     cache_format = cache.format
     fp4 = cache_format is KVCacheFormat.FP4
     platform = current_platform()
+    if fp4 and platform.is_amd and q.dtype == torch.float16 and norm is not None:
+        # Match the composite RMSNorm reduction before RoPE and FP4 packing.
+        q, k = qk_rmsnorm(
+            q.flatten(1),
+            k,
+            norm.q_weight,
+            norm.k_weight,
+            norm.eps,
+            weight_offset=norm.weight_offset,
+        )
+        norm = None
     # A query to convert takes the copying path even when prepared.
     prepared = (
         platform.is_cdna4
