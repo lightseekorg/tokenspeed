@@ -553,16 +553,22 @@ class CapacityPrefillBackend(MambaAttnBackend):
         """Whether this backend's configuration can run capacity prefills."""
 
     def admits_prefill_graph(
-        self, token_capacity: int, bs: int, forward_mode: ForwardMode
+        self, token_capacity: int, bs: int | None, forward_mode: ForwardMode
     ) -> bool:
         return (
-            self._admits_capacity_prefill()
+            bs is not None
+            and self._admits_capacity_prefill()
             and self.step_counter is None
             and forward_mode.is_extend()
         )
 
     def prepare_prefill_metadata(
-        self, token_capacity: int, bs: int, forward_mode: ForwardMode, *, capture: bool
+        self,
+        token_capacity: int,
+        bs: int | None,
+        forward_mode: ForwardMode,
+        *,
+        capture: bool,
     ) -> bool:
         if not self.admits_prefill_graph(token_capacity, bs, forward_mode):
             return False

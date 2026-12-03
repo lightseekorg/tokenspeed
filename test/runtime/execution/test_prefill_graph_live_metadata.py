@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Live metadata prepared by the ordinary prefill graph's backend prologue."""
+"""Prepare ordinary graph metadata with live request counts through the owner."""
 
 import gc
 import os
@@ -37,13 +37,13 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
-    BreakableCapture,
     active_forward,
     current_forward_ctx,
     current_valid_rows,
     run_eager,
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.memory_delta import NULL_MEMORY_DELTA_OBSERVER
 from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
 from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
@@ -57,7 +57,7 @@ class _Batch:
     rows: int
     prefix: int
     pages: torch.Tensor
-    forward_mode: ForwardMode = ForwardMode.EXTEND
+    forward_mode: ForwardMode
 
 
 class _MetadataBackend(AttentionBackend):
@@ -65,12 +65,19 @@ class _MetadataBackend(AttentionBackend):
         self.device = device
         self._init_pool_binding()
         self.multiplier = multiplier
-        self.pages = torch.empty(bucket, device=device)
-        self.bias = torch.empty((), device=device)
-        self.live = torch.empty((), dtype=torch.int32, device=device)
+        self.pages = torch.zeros(bucket, device=device)
+        self.bias = torch.zeros((), device=device)
+        self.live = torch.zeros((), dtype=torch.int32, device=device)
 
-    def prefill_graph_prologue(self, token_capacity, bs, forward_mode):
-        run_eager(self.refresh)
+    def admits_prefill_graph(self, token_capacity, bs, forward_mode):
+        return bs is None and forward_mode.is_extend()
+
+    def prepare_prefill_metadata(self, token_capacity, bs, forward_mode, *, capture):
+        if not self.admits_prefill_graph(token_capacity, bs, forward_mode):
+            return False
+        if capture:
+            run_eager(self.refresh)
+        return True
 
     def refresh(self):
         ctx = current_forward_ctx()
@@ -90,11 +97,7 @@ class _Model(torch.nn.Module):
         self.backend = backend
 
     def forward(self, ids, positions, ctx, *, input_embeds):
-        return (
-            input_embeds
-            + self.backend.full_attn_backend.values()
-            + self.backend.linear_attn_backend.values()
-        )
+        return input_embeds + self.backend.linear_attn_backend.values(), None
 
 
 class _Graph(PrefillGraph):
@@ -105,6 +108,12 @@ class _Graph(PrefillGraph):
         self.inner_model = _Model(backend)
         self.dp_size = dp_size
         self._ctx = None
+        self._pool = None
+        self._handoff_storage = {}
+        self._outputs = None
+        self._narrowing = None
+        self.capture_buckets = [bucket]
+        self.num_warmup = 1
         self.ids = torch.zeros(bucket, dtype=torch.int32, device=device)
         self.positions = torch.arange(bucket, device=device)
         self.embeds = torch.arange(bucket, dtype=torch.float32, device=device)
@@ -123,44 +132,53 @@ def _graph(device, dp_size):
 def _expected(batch):
     rows = torch.arange(8)
     metadata = torch.where(
-        rows < batch.rows, 2 * batch.pages + 4 * (batch.prefix + batch.bs), 0
+        rows < batch.rows, batch.pages + 3 * (batch.prefix + batch.bs), 0
     )
     return rows + metadata
 
 
-@pytest.mark.parametrize("dp_size", [1, 4])
-def test_warmup_observes_prologue_metadata(dp_size):
-    graph = _graph("cpu", dp_size)
-    batch = _Batch(2, 5, 7, torch.arange(8).float())
-    graph._ctx = batch
-    with active_forward(batch):
-        output = graph._run_inner(8)
-    torch.testing.assert_close(output, _expected(batch))
+@pytest.mark.parametrize("capture_bs", [None, 1])
+def test_admitted_capture_that_refuses_preparation_is_an_error(capture_bs):
+    class RefusingBackend(_MetadataBackend):
+        def admits_prefill_graph(self, token_capacity, bs, forward_mode):
+            return forward_mode.is_extend()
+
+        def prepare_prefill_metadata(
+            self, token_capacity, bs, forward_mode, *, capture
+        ):
+            return False
+
+    graph = _graph("cpu", 4)
+    graph.attn_backend = RefusingBackend("cpu", 8, 1)
+    graph._ctx = _Batch(1, 8, 0, torch.arange(8).float(), ForwardMode.EXTEND)
+    with pytest.raises(RuntimeError, match="refused to prepare"):
+        graph._prepare_prefill_capture(8, capture_bs)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("dp_size", [1, 4])
 def test_replay_refreshes_live_metadata_and_drops_request_tensors(dp_size):
     graph = _graph("cuda", dp_size)
-    dummy = _Batch(1, 8, 0, torch.arange(8).float())
+    dummy = _Batch(1, 8, 0, torch.arange(8).float(), ForwardMode.EXTEND)
     graph._ctx = dummy
     with active_forward(dummy):
-        graph._run_inner(8)
-        capture = BreakableCapture()
-        with capture:
-            output = graph._run_inner(8)
+        capture, output = graph._capture_bucket(
+            8, None, NULL_MEMORY_DELTA_OBSERVER.measure("prefill"), capture_bs=None
+        )
     graph._ctx = None
     for bs, rows, prefix, pages in (
         (3, 7, 64, [9, 8, 7, 6, 5, 4, 3, 2]),
         (1, 2, 1024, [3, 1, 8, 9, 4, 2, 7, 6]),
         (2, 8, 0, [4, 3, 2, 1, 8, 7, 6, 5]),
     ):
-        batch = _Batch(bs, rows, prefix, torch.tensor(pages).float())
+        batch = _Batch(
+            bs, rows, prefix, torch.tensor(pages).float(), ForwardMode.EXTEND
+        )
         expected = _expected(batch)
         request_tensor = weakref.ref(batch.pages)
         with active_forward(batch):
             capture.replay(valid_rows=rows)
-        torch.testing.assert_close(output.cpu(), expected)
+        torch.testing.assert_close(output.hidden_states.cpu(), expected)
         del batch
         gc.collect()
         assert request_tensor() is None

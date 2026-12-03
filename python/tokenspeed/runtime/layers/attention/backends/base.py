@@ -187,23 +187,6 @@ class SparseTopKShare:
 class CachePoolBinding:
     """A node's bound cache pool."""
 
-    def prefill_graph_prologue(
-        self, token_capacity: int, bs: int, forward_mode: ForwardMode
-    ) -> None:
-        """Prepare model-owned work before a breakable prefill capture.
-
-        The owner calls this before the inner model on every warmup and
-        capture, including ordinary attention-DP buckets. It does not admit
-        fixed-request-count inline variants or change DP graph admission.
-        A backend may record ``run_eager`` here to refresh live metadata
-        before the first captured segment on every replay. Such callbacks
-        must read the live forward context, not retain the capture batch's
-        lengths, page tables or temporary tensors. Composites fan out to
-        their children; leaves do nothing unless they override this seam.
-        """
-        for backend in self.child_backends():
-            backend.prefill_graph_prologue(token_capacity, bs, forward_mode)
-
     def preallocate_prefill_workspace(self, pool_options: object | None = None) -> int:
         """Allocate recipe-budgeted Prefill storage; options belong to its owner."""
         return sum(
@@ -683,18 +666,26 @@ class AttentionBackend(CachePoolBinding, ABC):
         return False
 
     def admits_prefill_graph(
-        self, token_capacity: int, bs: int, forward_mode: ForwardMode
+        self, token_capacity: int, bs: int | None, forward_mode: ForwardMode
     ) -> bool:
         """Whether a captured prefill graph can include attention for this shape.
 
         The question ``prepare_prefill_metadata`` answers on its way to doing
         the work, asked on its own so a caller can decide before anything is
         written. Must read no forward context and change nothing.
+        ``bs=None`` asks about an ordinary graph with live request counts;
+        an integer asks about a fixed request capacity. Backends must admit
+        each independently.
         """
         return False
 
     def prepare_prefill_metadata(
-        self, token_capacity: int, bs: int, forward_mode: ForwardMode, *, capture: bool
+        self,
+        token_capacity: int,
+        bs: int | None,
+        forward_mode: ForwardMode,
+        *,
+        capture: bool,
     ) -> bool:
         """Prepare execution metadata before eager forward or graph replay.
 
@@ -708,6 +699,16 @@ class AttentionBackend(CachePoolBinding, ABC):
         their existing metadata and attention breaks. Call on the consumer
         stream, after the scheduler-derived metadata is built and before any
         layer consumes it.
+
+        ``bs=None`` prepares an ordinary, non-narrowing graph with live
+        request counts, including attention DP. The owner calls it inside
+        the breakable capture, before the model, only when the backend
+        admits that shape. The backend may record ``run_eager`` callbacks
+        that refresh metadata from the live context before each replay's
+        captured consumers. Fixed-capacity support does not imply support
+        for ``None``. Allocate persistent buffers in the memory saver's
+        named regions at initialization; preparation only retains their
+        views and records refreshes, never the dummy batch's metadata.
         """
         return self.admits_prefill_graph(token_capacity, bs, forward_mode)
 

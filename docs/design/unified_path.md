@@ -2382,16 +2382,22 @@ ordinary route: host cache-step callbacks must remain live, and DP admission
 must stay rank-uniform. Retained metadata rejects a replacement cache pool; graph
 release and recapture remain the orchestrator's responsibility.
 
-Before the inner model in every ordinary warmup and capture, including DP,
-`PrefillGraph` calls `prefill_graph_prologue` on the backend tree. Composites
-forward it to their children. A backend may retain graph-stable model-owned
-storage and record a `run_eager` refresh before the first model segment. At
-replay that callback reads the live forward context and refreshes real request
-lengths, prefixes and cache tables; it must release temporary request tensors
-after their last consumer. This seam neither selects fixed-request-count
-inline metadata nor changes the ordinary capture plan, all-extend DP
-admission, or host cache-step callbacks. The model must not independently call
-`prepare_prefill_metadata(capture=True)` to override the owner's plan.
+The same admission and preparation methods also accept `bs=None`, matching
+an ordinary `(tokens, None)` capture-plan entry: request counts stay live.
+An integer continues to select a fixed request capacity. Backends admit
+these shapes independently; the fixed-capacity state backend rejects `None`
+and keeps its attention breaks on the ordinary route.
+For an admitted ordinary shape, including DP, the owner calls
+`prepare_prefill_metadata(..., bs=None, capture=True)` inside the breakable
+capture before the model. Preparation may record `run_eager` callbacks that
+refresh lengths, prefixes and cache tables from the live forward before their
+captured consumers. Temporary request tensors must be released after use.
+Persistent storage is allocated in `init_prefill_graph_state` under the
+memory saver's `attention_state` region, or with the model's weights;
+preparation retains views and records refreshes without allocating persistent
+ordinary-pool storage. This does not add DP request-count variants or change
+all-extend admission and host cache-step callbacks. The model does not call
+capture preparation independently of the owner.
 
 Replay uses a captured request capacity and refreshes live counts, row
 identities and lengths. Capture requests have positive lengths and fit the

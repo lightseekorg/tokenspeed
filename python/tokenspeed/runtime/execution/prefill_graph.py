@@ -762,20 +762,20 @@ class PrefillGraph:
                         )
                     else:
                         self._captures[bucket, None] = self._capture_bucket(
-                            bucket, decode_wrapper, observer.measure("prefill")
+                            bucket,
+                            decode_wrapper,
+                            observer.measure("prefill"),
+                            capture_bs=None,
                         )
                 for bs in inline_counts.get(bucket, ()):
                     self._ctx = self.make_dummy_batch(bucket, bs)
                     with active_forward(self._ctx):
-                        if not self.attn_backend.prepare_prefill_metadata(
-                            bucket, bs, self._ctx.forward_mode, capture=True
-                        ):
-                            raise RuntimeError(
-                                f"{type(self.attn_backend).__name__} admitted "
-                                f"({bucket}, {bs}) and then refused to prepare it"
-                            )
+                        self._prepare_prefill_capture(bucket, bs)
                         self._captures[bucket, bs] = self._capture_bucket(
-                            bucket, decode_wrapper, observer.measure("prefill")
+                            bucket,
+                            decode_wrapper,
+                            observer.measure("prefill"),
+                            capture_bs=bs,
                         )
             finally:
                 self._ctx = None
@@ -989,11 +989,22 @@ class PrefillGraph:
         self._encoder_handoff_storage = {}
         self._outputs = None
 
+    def _prepare_prefill_capture(self, bucket: int, bs: int | None) -> None:
+        if not self.attn_backend.prepare_prefill_metadata(
+            bucket, bs, self._ctx.forward_mode, capture=True
+        ):
+            raise RuntimeError(
+                f"{type(self.attn_backend).__name__} admitted "
+                f"({bucket}, {bs}) and then refused to prepare it"
+            )
+
     def _capture_bucket(
         self,
         bucket: int,
         decode_wrapper: ForwardStepRunner | None,
         observer: AbstractContextManager[None],
+        *,
+        capture_bs: int | None,
     ) -> tuple[BreakableCapture, CapturedForward]:
         """Warm up and capture the breakable graph for ``bucket`` from the buffers.
 
@@ -1012,6 +1023,10 @@ class PrefillGraph:
             self._reserve_outputs(spec)
         torch.cuda.synchronize()
         with observer, cap:
+            if capture_bs is None and self.attn_backend.admits_prefill_graph(
+                bucket, None, self._ctx.forward_mode
+            ):
+                self._prepare_prefill_capture(bucket, None)
             output = self._land_output(CapturedForward(*self._run_inner(bucket)))
         if self._pool is None:
             self._pool = cap.pool  # share the pool across all subsequent buckets
@@ -1176,9 +1191,6 @@ class PrefillGraph:
         graph: the inner model starts from the static input-embeds buffer, so a
         replay can take precomputed (e.g. merged multimodal) embeddings.
         """
-        self.attn_backend.prefill_graph_prologue(
-            num_tokens, self._ctx.bs, self._ctx.forward_mode
-        )
         input_ids, positions, model_kwargs = self._inner_inputs(num_tokens)
         return self.inner_model(
             input_ids,

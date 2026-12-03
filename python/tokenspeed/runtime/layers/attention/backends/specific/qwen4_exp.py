@@ -248,14 +248,19 @@ class Qwen4ExpBackend(AttentionBackend):
         return self.attention_backend.prefill_graph_allows_empty_slots
 
     def admits_prefill_graph(
-        self, token_capacity: int, bs: int, forward_mode: ForwardMode
+        self, token_capacity: int, bs: int | None, forward_mode: ForwardMode
     ) -> bool:
         return self.attention_backend.admits_prefill_graph(
             token_capacity, bs, forward_mode
         )
 
     def prepare_prefill_metadata(
-        self, token_capacity: int, bs: int, forward_mode: ForwardMode, *, capture: bool
+        self,
+        token_capacity: int,
+        bs: int | None,
+        forward_mode: ForwardMode,
+        *,
+        capture: bool,
     ) -> bool:
         return self.attention_backend.prepare_prefill_metadata(
             token_capacity, bs, forward_mode, capture=capture

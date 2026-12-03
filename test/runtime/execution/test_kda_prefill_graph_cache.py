@@ -1247,7 +1247,7 @@ def test_outer_capture_records_one_variant_per_configured_request_count():
         forward_mode=ForwardMode.EXTEND,
     )
 
-    def capture(bucket, wrapper, observer):
+    def capture(bucket, wrapper, observer, *, capture_bs):
         label = (owner._ctx.bs, active_count)
         return label, CapturedForward(torch.ones(bucket, 1), None)
 

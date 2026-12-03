@@ -104,7 +104,10 @@ def _graph(buckets, *, sizes, query, command, dp_size=1, narrowing=False):
     )
     graph._captures = {}
     graph._encoders = {}
-    graph._capture_bucket = lambda bucket, _wrapper, _observer: ("graph", bucket)
+    graph._capture_bucket = lambda bucket, _wrapper, _observer, *, capture_bs: (
+        "graph",
+        bucket,
+    )
     graph._capture_encoder = lambda bucket, _wrapper, _observer: ("encoder", bucket)
     return graph
 
@@ -238,6 +241,7 @@ def test_kda_admits_only_the_enabled_capacity_extend_path(backend_name) -> None:
     backend.kda_backend = backend_name
     backend.step_counter = None
     assert backend.admits_prefill_graph(8, 1, extend) is True
+    assert backend.admits_prefill_graph(8, None, extend) is False
     assert backend.admits_prefill_graph(8, 1, ForwardMode.DECODE) is False
 
     refusals = [("step_counter", object()), ("_prefill_graph_enabled", False)]

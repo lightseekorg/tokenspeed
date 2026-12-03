@@ -250,7 +250,10 @@ class TestPrefillCaptureStreamTest:
             with subtests.test(explicit_stream=wrapper is not None):
                 owner = StreamProbe()
                 capture, output = owner._capture_bucket(
-                    8, wrapper, NULL_MEMORY_DELTA_OBSERVER.measure("prefill")
+                    8,
+                    wrapper,
+                    NULL_MEMORY_DELTA_OBSERVER.measure("prefill"),
+                    capture_bs=1,
                 )
                 assert (owner.warmed_streams) == ({int(capture.stream.cuda_stream)})
                 torch.testing.assert_close(output.hidden_states, owner.values * 2)
@@ -2012,7 +2015,9 @@ def test_all_capture_stages_warm_the_execution_stream():
 
             if stage == "bucket":
                 owner._run_inner = lambda bucket: (forward(), None)
-                cap, result = owner._capture_bucket(17, wrapper, observer())
+                cap, result = owner._capture_bucket(
+                    17, wrapper, observer(), capture_bs=1
+                )
                 output = result.hidden_states
             elif stage == "encoder":
                 owner._run_encoder = lambda bucket: forward()

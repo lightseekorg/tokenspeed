@@ -313,7 +313,7 @@ class HybridLinearAttnBackend(AttentionBackend):
         return self.linear_attn_backend.prefill_graph_allows_empty_slots
 
     def admits_prefill_graph(
-        self, token_capacity: int, bs: int, forward_mode: ForwardMode
+        self, token_capacity: int, bs: int | None, forward_mode: ForwardMode
     ) -> bool:
         return (
             self.step_counter is None
@@ -323,7 +323,12 @@ class HybridLinearAttnBackend(AttentionBackend):
         )
 
     def prepare_prefill_metadata(
-        self, token_capacity: int, bs: int, forward_mode: ForwardMode, *, capture: bool
+        self,
+        token_capacity: int,
+        bs: int | None,
+        forward_mode: ForwardMode,
+        *,
+        capture: bool,
     ) -> bool:
         if not self.admits_prefill_graph(token_capacity, bs, forward_mode):
             return False
