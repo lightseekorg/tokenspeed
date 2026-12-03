@@ -3637,6 +3637,7 @@ import tokenspeed_kernel.ops.moe.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.marlin  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.native  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.ppu  # noqa: E402,F401
+import tokenspeed_kernel.ops.moe.ppu_deep_ep  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.ppu_mega_moe  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.triton  # noqa: E402,F401
 

@@ -25,6 +25,7 @@ real Qwen block, router projections, shared MLP and CommManager exercise
 scattered layouts, uneven token shards and empty collective owners.
 """
 
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -73,6 +74,37 @@ def _cpu_topk(logits, k, *, renormalize, **kwargs):
 
 def _cpu_shared_add(x, gate, shared, output):
     output.add_(torch.sigmoid(x @ gate)[:, None] * shared)
+
+
+@pytest.mark.parametrize(
+    "vendor,backend,local_width",
+    [
+        ("thead", MoeBackend.AUTO, 64),
+        ("thead", MoeBackend.DEEP_GEMM, 64),
+        ("nvidia", MoeBackend.AUTO, 32),
+        ("nvidia", MoeBackend.DEEP_GEMM, 64),
+        ("nvidia", MoeBackend.FLASHINFER_CUTEDSL, 64),
+        ("amd", MoeBackend.AUTO, 32),
+    ],
+)
+def test_deepep_shared_expert_layout(monkeypatch, vendor, backend, local_width):
+    platform = replace(qwen3_5_moe.current_platform(), vendor=vendor)
+    monkeypatch.setattr(qwen3_5_moe, "current_platform", lambda: platform)
+    monkeypatch.setattr(moe_utils, "MOE_BACKEND", backend)
+    monkeypatch.setattr(moe_utils, "ALL2ALL_BACKEND", All2AllBackend.DEEPEP)
+    monkeypatch.setattr(qwen3_5_moe, "MoELayer", CPUExperts)
+    config = Qwen3_5BaseTextConfig(
+        hidden_size=32,
+        num_experts=8,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=64,
+    )
+    mapping = Mapping(
+        rank=0, world_size=2, attn_tp_size=1, moe_tp_size=1, moe_ep_size=2
+    )
+    block = Qwen3_5MoeSparseMoeBlock(config, mapping)
+    assert block.shared_expert.gate_up_proj.weight.shape == (2 * local_width, 32)
+    assert block.shared_expert.down_proj.weight.shape == (32, local_width)
 
 
 @pytest.mark.parametrize("attn_tp", [1, 2, 4])
