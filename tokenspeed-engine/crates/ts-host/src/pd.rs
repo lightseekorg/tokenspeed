@@ -21,12 +21,10 @@
 //! The PD transfer peer of a disaggregated rank (`ts_pd`), started from the
 //! settings the data plane's peer object carries (`pd/host_peer.py`).
 //!
-//! The forward thread stages each plan's remote stream before it hands the
-//! plan to the data plane ([`Streams`]); the data plane hands the stream
-//! over through [`Outbox`] once its device prerequisites are met (the
-//! drafter's pending round on a Prefill rank, the page zeroing on a Decode
-//! rank), and the peer plans and sends it. Nothing in the peer calls into
-//! Python.
+//! Completed prefill sources publish on the control thread; their result
+//! fence covers the target and drafter KV writes. A Decode rank stages its
+//! receive on the forward thread and hands it over through [`Outbox`] once
+//! destination preparation is complete. Nothing in the peer calls into Python.
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
@@ -88,9 +86,20 @@ fn rows(view: TransferBatchView) -> BatchRows {
 }
 
 impl Streams {
-    /// Before the data plane runs `plan`: stage its remote stream and, on a
-    /// layerwise Prefill rank whose round launches a forward, arm the
-    /// forward's chunks.
+    /// Publish completed prefill sources before the plan waits on the
+    /// forward FIFO. Their committed results cover all KV producers.
+    pub fn before_dispatch(&self, plan: &ExecutionPlan) -> Result<(), String> {
+        if let Streams::Prefill(outbox) = self {
+            if let Some(remote_decode) = plan.remote_decode_transfer() {
+                outbox.stage_remote_decode(rows(remote_decode))?;
+                outbox.hand_over_remote_decode()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Before the data plane runs `plan`: stage a Decode receive or arm a
+    /// layerwise Prefill forward's chunks.
     pub fn before_execute(
         &self,
         plan: &ExecutionPlan,
@@ -106,9 +115,6 @@ impl Streams {
                 if launches_forward && outbox.defers_allocation() {
                     outbox.mark_pages_held(&plan.completed_prompts());
                 }
-                if let Some(remote_decode) = plan.remote_decode_transfer() {
-                    outbox.stage_remote_decode(rows(remote_decode))?;
-                }
             }
             Streams::Decode(outbox) => {
                 if let Some(remote_prefill) = plan.remote_prefill_transfer() {
@@ -119,10 +125,10 @@ impl Streams {
         Ok(())
     }
 
-    /// After the data plane ran the plan: it handed the remote stream over.
+    /// A Decode receive must have left the data plane after preparation.
     pub fn after_execute(&self) -> Result<(), String> {
         let pending = match self {
-            Streams::Prefill(outbox) => outbox.remote_decode_pending(),
+            Streams::Prefill(_) => false,
             Streams::Decode(outbox) => outbox.remote_prefill_pending(),
         };
         if pending {

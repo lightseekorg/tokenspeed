@@ -319,6 +319,7 @@ pub struct PythonDataPlane {
     ops: Option<mpsc::Sender<Op>>,
     shared: Arc<Shared>,
     next_forward: ForwardId,
+    streams: Option<Streams>,
     cache_events: Option<CacheEvents>,
     replay_retirement: bool,
     thread: Option<thread::JoinHandle<()>>,
@@ -327,8 +328,8 @@ pub struct PythonDataPlane {
 impl PythonDataPlane {
     /// Start the forward thread over a Python `HostDataPlane`, and enter the
     /// dispatch guard on the calling thread, the control thread, which must
-    /// also drop the data plane. With PD, the forward thread stages each
-    /// plan's remote stream with the transfer peer (`streams`).
+    /// also drop the data plane. PD prefill publication runs on this thread;
+    /// receives wait for destination preparation on the forward thread.
     /// `shared_l2_handle` is the rank's, whether or not it joined a pool.
     pub(crate) fn start(
         plane: Py<PyAny>,
@@ -352,6 +353,7 @@ impl PythonDataPlane {
             ops: Some(ops),
             shared: shared.clone(),
             next_forward: 0,
+            streams: streams.clone(),
             cache_events,
             replay_retirement,
             thread: None,
@@ -475,6 +477,11 @@ impl DataPlane for PythonDataPlane {
         dispatch: &Dispatch<'_>,
     ) -> Result<Option<ForwardId>, DataPlaneError> {
         let _span = profile::span("DataPlane::execute");
+        if let Some(streams) = &self.streams {
+            streams
+                .before_dispatch(&plan)
+                .map_err(|failure| self.fail(failure))?;
+        }
         // The forward thread launches a forward exactly when the plan has a
         // batch and the rank does not idle, by the same rule the loop chose
         // `forward` with.

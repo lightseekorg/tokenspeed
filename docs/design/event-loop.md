@@ -867,6 +867,11 @@ flight, and satisfying it meant draining the whole queue — under PP,
 emptying the chunk pipeline every time a prompt finished prefill. The
 dependency was real. The right fix was upstream, not a drain.
 
+A Prefill result's completion fence covers target and drafter KV writes.
+Once that result commits, the native host publishes its remote decode on
+the control thread, ahead of the forward FIFO. Decode receives still wait
+for destination preparation on the forward thread.
+
 Depth ≥ 1 also means the loop plans a round *before* the previous round's
 commit, so a batch can contain a request that commit is about to finish.
 Anything the data plane frees when a request ends — its grammar matcher, its

@@ -699,7 +699,6 @@ class DeviceHandle:
         }
         fence = execution_plan.state_commit_fence
         peer = self._kv_transfer
-        remote_decode = execution_plan.remote_decode
         remote_prefill = execution_plan.remote_prefill
         peer_fetches = self._peer_outbox is not None and execution_plan.has_peer_fetches
         if (
@@ -710,7 +709,6 @@ class DeviceHandle:
             or fence is not None
             or peer_fetches
             or retirement_slots
-            or remote_decode is not None
             or remote_prefill is not None
             or (planned is not None and self._role is DeviceRole.PD_PREFILL)
         ):
@@ -800,17 +798,7 @@ class DeviceHandle:
                 fence.record(stream)
                 landing_fences.append(fence)
 
-        # The transfer peer's streams: prefills or decodes the peer NODE runs,
-        # handed over asynchronously exactly like the model's ForwardBatch,
-        # completion via the transfer events. They are the plan's own work,
-        # so they go out even on a DP-idle round that runs no batch.
-        if remote_decode is not None:
-            # P role: the prompt's decode happens on the peer, so its KV goes
-            # out, behind the drafter's pending round (settled above), whose
-            # KV goes too. The scheduler emits this only after the final
-            # chunk's result landed, so the forwards that wrote the KV were
-            # launched before it.
-            peer.execute(remote_decode)
+        # A peer prefill needs destination slots even on a DP-idle round.
         if remote_prefill is not None:
             # D role: the prompt prefills on the peer; pull its KV into the
             # pages this plan admitted (and may be zeroing). The slots are

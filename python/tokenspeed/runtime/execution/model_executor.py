@@ -3340,6 +3340,10 @@ class ModelExecutor:
             # Enqueued behind the output copies; the next forward or task completes the rest.
             if self.drafter is not None and total_tokens > 0:
                 self.drafter.finish_round(ctx, self.forward_step.last_graph_bs)
+                if capture_next_input_ids:
+                    # Prefill bootstrap completion covers the drafter's KV too.
+                    self.drafter.complete_round()
+                    copy_event.record()
             if self.forward_step.draft_overlap is not None:
                 copy_event = self.forward_step.draft_overlap.fence_outputs(copy_event)
 
