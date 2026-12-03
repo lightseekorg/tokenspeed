@@ -64,7 +64,7 @@ import bisect
 import os
 import zlib
 from collections.abc import Callable, Collection
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
 
@@ -1482,7 +1482,7 @@ class PrefillGraph:
 
     @contextmanager
     def _stage_rows(self, live_rows: int, bucket: int):
-        """Reuse MegaMoE's count filter only during this stage's graph replay."""
+        """Limit expert dispatch and load recording to this stage's live rows."""
         counts = self._dp_stage_live_counts
         if not 0 <= live_rows <= bucket or bucket <= 0:
             raise ValueError("Stage live rows exceed its graph bucket")
@@ -1490,10 +1490,15 @@ class PrefillGraph:
         if counts is None or live_rows == bucket:
             yield
             return
-        counts[0].fill_(live_rows)
-        counts[1].fill_(bucket)
         try:
-            yield
+            counts[0].fill_(live_rows)
+            counts[1].fill_(bucket)
+            with (
+                self._expert_load_rows.local_replay(bucket, live_rows)
+                if self._expert_load_rows is not None
+                else nullcontext()
+            ):
+                yield
         finally:
             # Eager narrowing and subsequent forwards must route all their rows.
             counts.fill_(1)
@@ -1671,10 +1676,6 @@ class PrefillGraph:
         decoder graph replays with the narrowed row count as its valid rows,
         so its breaks scrub the static state's padded tail; a row count above
         the largest decoder bucket runs the decoder stage eager.
-
-        The expert load counters are not told about this path's filler rows:
-        the encoder bucket and the narrowed decoder bucket pad differently,
-        and no model that opts into expert placement narrows.
         """
         model = self._narrowing
         encoder = self._encoders[bucket] if bucket is not None else None
