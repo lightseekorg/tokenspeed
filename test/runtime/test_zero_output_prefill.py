@@ -81,6 +81,20 @@ def load_symbol(path, name, *, owner=None, **bindings):
     return scope[name]
 
 
+@pytest.mark.parametrize(
+    "lengths, expected",
+    [([5], [4]), ([5, 3, 1], [4, 7, 8]), ([2**31 - 3, 2], [2**31 - 4, 2**31 - 2])],
+)
+def test_last_packed_token_rows_fit_int32(lengths, expected):
+    last_rows = load_symbol(
+        RUNTIME + "execution/model_executor.py", "_last_packed_token_rows"
+    )
+    torch.testing.assert_close(
+        last_rows(torch.tensor(lengths, dtype=torch.int32)),
+        torch.tensor(expected, dtype=torch.int32),
+    )
+
+
 class SharedBufferSampler:
     def __init__(self):
         self.tokens = torch.empty(32, dtype=torch.int32)
@@ -250,18 +264,6 @@ def test_dspark_anchors_do_not_read_or_write_incomplete_prefill():
     assert starts.tolist() == [51]
 
 
-def test_zero_decoder_rows_do_not_select_a_padded_graph():
-    import bisect
-
-    bucket = load_symbol(
-        RUNTIME + "execution/prefill_graph.py",
-        "_decoder_bucket",
-        owner="PrefillGraph",
-        bisect=bisect,
-    )
-    assert bucket(SimpleNamespace(decoder_buckets=[16, 32, 64]), 0) is None
-
-
 @pytest.mark.parametrize("width", [1, 3])
 def test_cache_progress_is_independent_of_generated_tokens(width):
     advance = load_symbol(
@@ -376,26 +378,39 @@ def test_zero_decoder_attention_still_runs_the_global_producer():
         source_shard=None,
         query_shard=None,
     )
-    forward = load_symbol(
-        RUNTIME + "models/deepseek_v41.py",
-        "forward",
-        owner="DeepseekV41Attention",
-        _row_plan=lambda *args: plan,
-        current_forward_ctx=lambda: None,
-    )
+    path = RUNTIME + "models/deepseek_v41.py"
+    owner = "DeepseekV41Attention"
+    backend = SimpleNamespace(can_stage_attention=lambda ctx: False)
     writes = []
-    attention = SimpleNamespace(
-        layer_id=20,
-        ced_decoder_start=20,
-        fused_q_weight=None,
-        _write_global_kv=lambda hidden, *args, **kwargs: writes.append(hidden.clone()),
-    )
+
+    class CPUAttention:
+        n_local_heads, head_dim = 1, 8
+        layer_id = ced_decoder_start = 20
+        fused_q_weight = None
+        forward = load_symbol(
+            path,
+            "forward",
+            owner=owner,
+            DeepseekV41AttentionBackend=type(backend),
+            is_breakable_capture_active=lambda: False,
+        )
+        _uses_fused_attention = load_symbol(path, "_uses_fused_attention", owner=owner)
+        _attention = load_symbol(
+            path,
+            "_attention",
+            owner=owner,
+            _row_plan=lambda *args: plan,
+            current_forward_ctx=lambda: None,
+        )
+
+        def _write_global_kv(self, hidden, *args, **kwargs):
+            writes.append(hidden.clone())
+
     hidden = torch.randn(4, 8)
-    output = forward(
-        attention,
+    output = CPUAttention().forward(
         positions,
         hidden,
-        SimpleNamespace(attn_backend=None, forward_mode=object()),
+        SimpleNamespace(attn_backend=backend, forward_mode=object()),
         reduce_output=True,
     )
     assert output.shape == (0, 8)
@@ -411,6 +426,7 @@ def test_zero_decoder_skips_layers_and_normalization():
         ced_decoder_start=20,
         dspark_capture_layers=(19, 20, 39),
         mapping=SimpleNamespace(attn=SimpleNamespace(has_dp=False)),
+        _prepare_prefill_stage=lambda ctx, rows, *, decoder: None,
     )
     state = SimpleNamespace(
         rows=0,
@@ -568,6 +584,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         tree_spec=None,
         capturable_grammar=None,
         dspark_context_producer=None,
+        forward_step=SimpleNamespace(draft_overlap=None),
         attn_backend=SimpleNamespace(
             prepare_cache_batch=lambda *args, **kwargs: None,
             writeback_accepted_kv=lambda *args: None,

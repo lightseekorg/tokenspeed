@@ -70,7 +70,6 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackendConfig,
     SpeculativeSamplingPools,
 )
-from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.sampling.sampling_params import _SAMPLING_EPS, _TOP_K_DISABLED
 from tokenspeed.runtime.sampling.tree_verify import accepted_path_rows
@@ -732,6 +731,11 @@ class TritonSamplingBackend(SamplingBackend):
             return _TOP_K_TOP_P_SMALL_PAD
         return _TOP_K_TOP_P_PAD
 
+    def reads_sparse_draft_q(self) -> bool:
+        # Block verification reads the dense q the chain drafters record; every
+        # other triton verify (the tree and DFlash2 chain) reads the sparse one.
+        return not self._block_verify
+
     def speculative_sampling_pools(self) -> SpeculativeSamplingPools:
         return SpeculativeSamplingPools(
             temperature=self._temperature_pool,
@@ -1252,6 +1256,9 @@ class TritonSamplingBackend(SamplingBackend):
         block_verify_coins_from_pools(
             req_pool_indices, self._seed_pool, offsets_pool, coins, final_coins
         )
+        if self.config.enable_output_logprobs:
+            # The verifier writes the prefix and bonus; seed the unscored tail.
+            predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
         block_speculative_sampling(
             predicts=predict,
             accept_index=accept_index,
@@ -1394,6 +1401,8 @@ class TritonSamplingBackend(SamplingBackend):
                 candidates,
                 sampling_info.draft_q,
             )
+            if self.config.enable_output_logprobs:
+                predict.copy_(row_token)
             verify_chain_row_decisions(
                 predicts=predict,
                 accept_index=accept_index,
@@ -1428,7 +1437,7 @@ class TritonSamplingBackend(SamplingBackend):
                 accept_token_num=accept_length,
                 candidates=candidates,
                 target_sampled=target_sampled,
-                write_rejected_targets=False,
+                write_rejected_targets=self.config.enable_output_logprobs,
             )
             accept_length += 1
 
@@ -1449,6 +1458,3 @@ class TritonSamplingBackend(SamplingBackend):
                 self._write_logprob_outputs(logits_output, logits, predict)
 
         return predict, accept_length
-
-
-register_backend("triton", TritonSamplingBackend)

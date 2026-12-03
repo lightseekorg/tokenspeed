@@ -58,6 +58,7 @@ class DFlash2(DFlash):
     candidate_topk: VocabParallelTopK | None = None
     # The walk samples each step from the selector's q and records it.
     supports_speculative_sampling = True
+    records_sparse_draft_q = True
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -128,6 +129,10 @@ class DFlash2(DFlash):
             num_candidates=self.selector_top_k,
         )
         self._draft_q = self.runtime_states.future_draft_q
+
+    @override
+    def prepare_communication(self) -> None:
+        """The walk exchanges its own candidates; no distributed argmax runs."""
 
     def wire_target(self, target_model) -> None:
         super().wire_target(target_model)

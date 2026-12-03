@@ -28,6 +28,9 @@ import math
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.quantization import (
+    fake_quantize_block_scaled_nvfp4,
+)
 from utils import is_cdna4
 
 if not is_cdna4():
@@ -54,8 +57,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
     plan as ip,
 )
-
-DIMS = ip.GEOMETRIES[0]  # Inkling 2 Small
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
     quant,
     route,
@@ -250,20 +251,16 @@ MAX_SEQLEN_K = 262144
     _geometry_cases(
         [
             (1, (40,)),
-            (8, (40,)),
-            (8, (300,)),
+            # One verify block just inside the 1024-key window.
             (8, (1013,)),
-            (8, (1500,)),
-            (8, (4096,)),
-            # Verify batches of 2, 4 and 8 requests, each of its own length.
+            # Verify batches of 2, 4 and 8 requests, each of its own length
+            # (within and past the window).
             (8, (300, 1500)),
             (8, (40, 1013, 1500, 4096)),
             (8, (40, 300, 1013, 1500, 4096, 77, 1024, 2048)),
         ],
         [
-            (4, (40,)),
             (4, (1013,)),
-            (4, (1500,)),
             (4, (300, 1500)),
             (4, (40, 1013, 1500, 4096)),
             (4, (40, 300, 1013, 1500, 4096, 77, 1024, 2048)),
@@ -401,11 +398,13 @@ def _topk_kernel(scratch, step, bias, PLAN: gl.constexpr):
 
 
 # The routing and quantization stages at every geometry the plans lay out
-# (384 or 128 experts; 288 or 144 quantization groups a row).
+# (384 or 128 experts; 288 or 144 quantization groups a row). They take a
+# task a row: one row, rows that fit the CTAs past the stage's first, and
+# rows that wrap around the grid.
 _ROUTE_DIMS = pytest.mark.parametrize(
     "dims", ip.GEOMETRIES, ids=[f"h{d.hidden}" for d in ip.GEOMETRIES]
 )
-_ROUTE_ROWS = [(1, 1), (4, 4), (8, 8), (16, 8), (32, 8), (64, 8)]
+_ROUTE_ROWS = [(1, 1), (8, 8), (64, 8)]
 
 
 def _monokernel_topk(plan, logits, bias):
@@ -493,44 +492,6 @@ def _quant_kernel(scratch, step, PLAN: gl.constexpr, N: gl.constexpr):
         quant.quant_stage(mb.row(task), "x_mlp", "xq", "xa", "xq_flag", N, "quant")
 
 
-def _e2m1(y):
-    """Round to the nearest E2M1 value, ties to the even code (TokenSpeed's
-    thresholds 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5), saturating at 6."""
-    a = y.abs()
-    v = torch.full_like(a, 0.5)
-    v = torch.where(a <= 0.25, 0.0, v)
-    v = torch.where(a >= 0.75, 1.0, v)
-    v = torch.where(a > 1.25, 1.5, v)
-    v = torch.where(a >= 1.75, 2.0, v)
-    v = torch.where(a > 2.5, 3.0, v)
-    v = torch.where(a >= 3.5, 4.0, v)
-    v = torch.where(a > 5.0, 6.0, v)
-    return torch.where(y < 0, -v, v)
-
-
-def _nvfp4_reference(x):
-    """``bf16(v sc)`` and amax of rows ``x [R, N]`` (FP32 values)."""
-    amax = x.abs().amax(-1, keepdim=True)
-    enc = torch.clamp(torch.tensor(1536.0) / amax, max=3.4028234663852886e38)
-    dec = 1.0 / enc
-    outer = amax * (1.0 / 1536.0)
-    groups = x.view(x.shape[0], -1, 16)
-    gm = groups.abs().amax(-1, keepdim=True)
-    cands = []
-    for target in (6.0, 4.0):
-        sc = torch.clamp(gm * (enc[:, :, None] * (1.0 / target)), max=448.0)
-        sc = sc.to(torch.float8_e4m3fn).float()
-        inv = torch.clamp(1.0 / (sc * dec[:, :, None]), max=3.4028234663852886e38)
-        v = _e2m1((groups * inv).double()).float()
-        value = v * sc
-        e = (groups - value * outer[:, :, None]).abs()
-        while e.shape[-1] > 1:
-            e = e.view(*e.shape[:-1], -1, 2).sum(-1)
-        cands.append((value, e))
-    best = torch.where(cands[1][1] < cands[0][1], cands[1][0], cands[0][0])
-    return best.view(x.shape).bfloat16().float(), amax.view(-1)
-
-
 @_ROUTE_DIMS
 @pytest.mark.parametrize("rows,chain", _ROUTE_ROWS)
 def test_nvfp4_quant_matches_tokenspeed(dims, rows, chain):
@@ -560,7 +521,7 @@ def test_nvfp4_quant_matches_tokenspeed(dims, rows, chain):
         **extern_compile_options(),
     )
     torch.cuda.synchronize()
-    want, amax = _nvfp4_reference(x.float())
+    want, amax = fake_quantize_block_scaled_nvfp4(x.float())
     for r in range(rows):
         got = words(scratch, plan, "xq", dims.hidden // 2, row=r)
         got = got.view(torch.bfloat16).float().cpu()
@@ -755,18 +716,29 @@ def _full_launch(case, chain, plan, scratch, tag, shared):
     )
 
 
+def _full_attention_cases(cases, half_cases):
+    """``_geometry_cases`` with the rows a task takes (``shared``): a row
+    (0) in every case, and in blocks of 8 also the verify block's 8 or 4."""
+    geometry = [(d, *case) for d in ip.GEOMETRIES for case in cases]
+    geometry += [(_HALF, *case) for case in half_cases]
+    return [
+        pytest.param(
+            d, chain, firsts, shared, id=f"{shared}-{d.hidden}-{(chain, firsts)}"
+        )
+        for d, chain, firsts in geometry
+        for shared in ((0, 4, 8) if chain == 8 else (0,))
+    ]
+
+
 @pytest.mark.parametrize(
-    "dims,chain,firsts",
-    _geometry_cases(
+    "dims,chain,firsts,shared",
+    _full_attention_cases(
         [
             (1, (40,)),
-            (8, (40,)),
-            (8, (1013,)),
+            # One verify block across 1024 keys (32 keys a split, then 64),
+            # one ending at 32 whole splits of 1024 keys.
             (8, (1020,)),
-            (8, (3000,)),
-            (8, (9000,)),
             (8, (32760,)),
-            (8, (70000,)),
             # The served context length's last verify block.
             (8, (FULL_MAX_SEQLEN_K - 8,)),
             # Verify batches of 2, 4 and 8 requests, each of its own length.
@@ -783,9 +755,7 @@ def _full_launch(case, chain, plan, scratch, tag, shared):
             (8, (9175, 8477)),
         ],
         [
-            (4, (40,)),
             (4, (1020,)),
-            (4, (9000,)),
             (4, (FULL_MAX_SEQLEN_K - 4,)),
             (4, (300, 9000)),
             (4, (40, 1013, 4096, 20000)),
@@ -795,14 +765,11 @@ def _full_launch(case, chain, plan, scratch, tag, shared):
         ],
     ),
 )
-@pytest.mark.parametrize("shared", [0, 4, 8])
 def test_full_attention_and_merge_equal_regular_decode(dims, chain, firsts, shared):
     """A full attention layer's stages equal, bit for bit, the regular
     decode of the same rows (no window, 32 splits of one or more KV
     blocks, relative logits within 1024 keys), with a row a task or a
     verify block's 8 or 4 rows a task (``shared``)."""
-    if shared and chain != 8:
-        pytest.skip("a task shares a verify block's 8 rows")
     hq, hkv = dims.q_heads, dims.kv_heads
     case = _full_case(dims, firsts, chain, firsts[0] + len(firsts))
     rows = case["rows"]

@@ -145,6 +145,8 @@ class Kimi3MoEExecutionPlan:
     # FlashInfer's CuTe DSL NVFP4 SiTU experts on precomputed top-k.
     use_cutedsl: bool
     use_marlin: bool = False
+    # FlashInfer's Cake MXFP4 SiTU experts (W4A8) on precomputed top-k.
+    use_cake: bool = False
 
     @classmethod
     def build(
@@ -186,6 +188,12 @@ class Kimi3MoEExecutionPlan:
             and not use_marlin
             and moe_backend.is_flashinfer_cutedsl()
         )
+        use_cake = (
+            not owns_ep_communication
+            and not use_native
+            and not use_marlin
+            and moe_backend.is_flashinfer_cake()
+        )
         return cls(
             use_native=use_native,
             use_trtllm=use_trtllm,
@@ -193,6 +201,7 @@ class Kimi3MoEExecutionPlan:
             owns_ep_communication=owns_ep_communication,
             use_marlin=use_marlin,
             use_cutedsl=use_cutedsl,
+            use_cake=use_cake,
             overlap_shared_experts=(
                 use_native and alt_stream is not None and mapping.moe.tp_ep_size == 1
             ),
@@ -777,19 +786,13 @@ class LatentMoELayer(nn.Module):
             if routed_input.ndim != 2 or routed_input.shape[0] != num_tokens:
                 raise ValueError("routed_down_proj must return [T, L]")
             latent_shape = tuple(routed_input.shape)
-            previous_output = getattr(self.experts, "_situ_output_buffer", None)
-            if routed_target is not None:
-                self.experts._situ_output_buffer = routed_target
-            try:
-                routed_latent = self.experts(
-                    hidden_states=routed_input,
-                    topk_output=topk_output,
-                    num_global_tokens=num_global_tokens,
-                    max_num_tokens_per_gpu=max_num_tokens_per_gpu,
-                )
-            finally:
-                if routed_target is not None:
-                    self.experts._situ_output_buffer = previous_output
+            routed_latent = self.experts(
+                hidden_states=routed_input,
+                topk_output=topk_output,
+                num_global_tokens=num_global_tokens,
+                max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+                out=routed_target if self.experts.supports_out else None,
+            )
             _check_shape(routed_latent, latent_shape, "routed experts")
 
         # Spin-wait collectives cannot safely overlap an all-device GEMM.

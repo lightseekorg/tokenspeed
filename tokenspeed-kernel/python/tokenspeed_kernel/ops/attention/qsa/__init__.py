@@ -26,6 +26,7 @@ from collections.abc import Iterable
 import torch
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
 from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import resolve_kernel_override, select_kernel
 from tokenspeed_kernel.signature import (
@@ -311,6 +312,30 @@ def qsa_sparse_attention(
 # ===-----------------------------------------------------------------------===#
 # QSA BF16 KV Scratch
 # ===-----------------------------------------------------------------------===#
+
+
+def qsa_prefill_reads_fp8_cache(q_heads: int, kv_heads: int) -> bool:
+    """Whether large QSA prefill calls attend an FP8 E4M3 cache directly.
+
+    On SM107 the direct-slot CuTe kernel's FP8 prefill tactic, which serves
+    twelve query heads per KV head over two KV heads, beats copying the call's
+    pages into the BF16 scratch. Other GPUs and head geometries keep the
+    scratch.
+
+    Args:
+        q_heads: Query heads per rank.
+        kv_heads: KV heads per rank.
+
+    Returns:
+        True when prefill calls should read the FP8 cache directly.
+    """
+    platform = current_platform()
+    return (
+        platform.is_nvidia
+        and platform.arch_version == ArchVersion(10, 7)
+        and kv_heads == 2
+        and q_heads == 12 * kv_heads
+    )
 
 
 def qsa_bf16_scratch_pages(seq_lens: Iterable[int], page_size: int) -> int:
@@ -737,6 +762,21 @@ def qwen4_exp_qsa_block_topk(
     if path == "auto":
         # Keep shape routing independent of live device frontiers.
         min_stream_rows = 512 if num_blocks >= 16384 else 8192
+        # Odd request widths cannot share K in the power-of-two logits tile:
+        # gcd(width, tile width) is one. Streaming shares K across queries.
+        # Smaller grids retain logits; widths above three need more rows to
+        # offset the partially filled streaming query tiles on SM107.
+        if (
+            queries_per_request is not None
+            and queries_per_request > 1
+            and queries_per_request % 2
+            and num_blocks >= 8192
+        ):
+            min_stream_rows = 192 if queries_per_request == 3 else 384
+        # Four-query requests keep logits for shorter contexts and small
+        # grids; past these bounds, avoiding the logits pass is faster.
+        elif queries_per_request == 4 and num_blocks >= 32768:
+            min_stream_rows = 384
         prefer_stream = supported_layout and rows >= min_stream_rows
         fits_logits = rows * num_blocks * 4 <= max_logits_bytes
         path = "stream" if prefer_stream or not fits_logits else "logits"
@@ -823,6 +863,7 @@ __all__ = [
     "qsa_block_scores",
     "qsa_block_topk_select",
     "qsa_block_topk_stream",
+    "qsa_prefill_reads_fp8_cache",
     "qsa_sparse_attention",
     "QSASparseMetadata",
     "QSAWorkspace",

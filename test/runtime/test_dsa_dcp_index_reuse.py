@@ -78,6 +78,7 @@ def recorded(monkeypatch):
             causal.contiguous(),
             None,
             placement,
+            logits_dtype=torch.float32,
         )
         builds.append(metadata)
         return metadata
@@ -101,6 +102,7 @@ def recorded(monkeypatch):
 
 def _layer():
     layer = object.__new__(glm5.GlmDsaSparseAttentionMixin)
+    layer.indexer_logits_dtype = torch.float32
     layer.attn_mqa = SimpleNamespace(layer_id=3)
     layer.indexer = SimpleNamespace(weights_softmax_scale=0.25)
     layer._decode_topk_indices_buffer = None
@@ -180,6 +182,7 @@ def test_consecutive_indexer_layers_build_once(recorded):
     # Verify row j of a request sees its history up to its own position.
     requests = torch.arange(3 * q_len, dtype=torch.int32) // q_len
     causal = seq_lens[requests.long()] - (q_len - 1) + torch.arange(3 * q_len) % q_len
+    causal = causal.to(torch.int32)
     torch.testing.assert_close(builds[0].query_requests, requests)
     torch.testing.assert_close(builds[0].causal_lens, causal)
     assert builds[0].page_table is page_table
@@ -371,6 +374,7 @@ def _first_prefill_layer(ctx, page_table, rows):
         num_prefill_tokens=rows,
         topk=_TOPK,
         dcp_index=None,
+        row_requests=None,
     )
     ctx.attn_backend.sparse_topk.prefill = record
     return layer, output, record
@@ -568,6 +572,11 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages():
             SimpleNamespace(query=slice(5, 10)),
         ),
         slots=torch.tensor([*range(11), *range(5)]),
+        page_table=torch.tensor(
+            [[0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 0], [0, 1, 2, 3, 4, 0]],
+            dtype=torch.int32,
+        ),
+        page_size=1,
     )
     planes = []
 
@@ -601,6 +610,7 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages():
     layer._select_prefill_topk_rows = select_rows
     row_starts = torch.tensor([0, 0, 0, 0, 6] + [11] * 5, dtype=torch.int32)
     row_ends = torch.tensor([3, 4, 5, 6, 11, 12, 13, 14, 15, 16], dtype=torch.int32)
+    row_requests = torch.tensor([0, 0, 0, 0, 1] + [2] * 5, dtype=torch.int32)
     output = glm5.GlmDsaIndexerOutput(
         query=torch.zeros(10, 1, 8, dtype=torch.bfloat16),
         key=torch.zeros(10, 8, dtype=torch.bfloat16),
@@ -620,6 +630,7 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages():
         num_prefill_tokens=10,
         topk=_TOPK,
         dcp_index=None,
+        row_requests=row_requests,
     )
 
     assert planes == [(3, plan.groups[0]), (3, plan.groups[1])]
@@ -635,3 +646,6 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages():
     # The groups' selections in row order, over the plan's slot map.
     assert record.workspace_indices[:, 0].tolist() == row_starts.tolist()
     assert record.kv_workspace_slots is plan.slots and record.dcp_index is None
+    # The slot conversion reads the gathered pages' table, not the chunk's.
+    assert record.slot_page_table is plan.page_table and record.slot_page_size == 1
+    assert record.row_requests is row_requests

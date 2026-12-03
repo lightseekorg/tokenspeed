@@ -56,6 +56,12 @@ from tokenspeed.runtime.engine.io_struct import (
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromMooncakeReqInput,
 )
+from tokenspeed.runtime.engine.request_timing import (
+    RequestClock,
+    RequestTimestamp,
+    RequestTiming,
+    RequestTimingEvents,
+)
 from tokenspeed.runtime.epd.encode_worker import EncodeRequest
 from tokenspeed.runtime.multimodal.inputs import (
     Modality,
@@ -108,7 +114,12 @@ def _generate_minimal() -> list[bytes]:
     # Unnormalized defaults: the decoder must not invent normalized values.
     return _add(
         TokenizedGenerateReqInput(
-            rid="r-min", input_ids=[1, 2, 3], sampling_params=SamplingParams()
+            cache_group_id=None,
+            shared_prefix_tokens=[],
+            return_full_vocab_topk=False,
+            rid="r-min",
+            input_ids=[1, 2, 3],
+            sampling_params=SamplingParams(),
         )
     )
 
@@ -149,6 +160,7 @@ def _generate_text() -> list[bytes]:
     sampling_params.normalize(tokenizer=None)
     return _add(
         TokenizedGenerateReqInput(
+            return_full_vocab_topk=False,
             rid="r-text",
             http_worker_ipc="ipc:///tmp/worker",
             input_text="héllo wörld",
@@ -230,6 +242,9 @@ def _generate_multimodal() -> list[bytes]:
     sampling_params.normalize(tokenizer=None)
     return _add(
         TokenizedGenerateReqInput(
+            cache_group_id=None,
+            shared_prefix_tokens=[],
+            return_full_vocab_topk=False,
             rid="r-mm",
             input_ids=list(range(60)),
             sampling_params=sampling_params,
@@ -386,6 +401,7 @@ def _control_output_internal_state() -> list[bytes]:
 
 def _output_slim() -> list[bytes]:
     batch = BatchTokenIDOutSlim(
+        output_full_vocab_topk=[],
         rids=["a", "b", "c"],
         output_ids=[[1, 2], [], [300000]],
         finished_reasons=["", "stop", "abort"],
@@ -410,6 +426,7 @@ def _output_slim_tail() -> list[bytes]:
     # The columns a frontend renders beyond the tokens: finish details,
     # speculation, prompt logprobs and top-k alternatives.
     batch = BatchTokenIDOutSlim(
+        output_full_vocab_topk=[],
         rids=["a", "b"],
         output_ids=[[7], [8]],
         finished_reasons=["stop", "abort"],
@@ -438,6 +455,38 @@ def _output_slim_tail() -> list[bytes]:
         output_token_cumulative_probs_val=[[0.75], []],
         reasoning_tokens=[1, 0],
     )
+    return [bytes(f) for f in _ENCODER.encode(batch)]
+
+
+def _output_slim_timing() -> list[bytes]:
+    batch = msgspec.msgpack.decode(_output_slim_tail()[0], type=BatchTokenIDOutSlim)
+    batch.request_timing = [
+        RequestTiming(
+            role="decode",
+            dp_rank=2,
+            tp_rank=3,
+            clock=RequestClock(
+                host_id="worker-a",
+                process_instance_id="process-a",
+                clock_sync="unknown",
+                clock_uncertainty_ns="17",
+            ),
+            events=RequestTimingEvents(
+                accepted=RequestTimestamp(
+                    ts_unix_ns="1700000000000000001", ts_mono_ns="9007199254740993"
+                ),
+                kv_ready=RequestTimestamp(
+                    ts_unix_ns="1700000000200000002", ts_mono_ns="9007199454740994"
+                ),
+                finished=RequestTimestamp(
+                    ts_unix_ns="1700000000500000003", ts_mono_ns="9007199754740995"
+                ),
+            ),
+            kv_output_tokens=1,
+            e2e_latency_s=0.75,
+        ),
+        None,
+    ]
     return [bytes(f) for f in _ENCODER.encode(batch)]
 
 
@@ -526,6 +575,7 @@ def _handshake_ready_response() -> list[bytes]:
                 spatial_merge_size=2,
                 image_token_id=248056,
                 video_token_id=248057,
+                output_vocab_size=248000,
             )
         )
     ]
@@ -548,6 +598,7 @@ FIXTURES = {
     "control_output_internal_state": _control_output_internal_state,
     "output_slim": _output_slim,
     "output_slim_tail": _output_slim_tail,
+    "output_slim_timing": _output_slim_timing,
     "output_slim_prefix9": _output_slim_prefix9,
     "handshake_hello": _handshake_hello,
     "handshake_init": _handshake_init,

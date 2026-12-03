@@ -32,6 +32,10 @@ import types
 import pytest
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_mxfp4,
+    fake_quantize_fp8_groups,
+)
 from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_support import (
     BATCHES,
     EXPERTS,
@@ -48,8 +52,6 @@ TIE_MARGIN = 1e-5
 pytestmark = pytest.mark.skipif(
     int(os.environ.get("WORLD_SIZE", "1")) != TP, reason="requires TP8"
 )
-
-FP4 = (0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6)
 
 
 def _setup():
@@ -75,23 +77,11 @@ def _require_multicast():
         pytest.skip("platform has no rank-agreed multicast support")
 
 
-def _dequant_fp4(packed, scales):
-    """[rows, k/2] E2M1 pairs and [rows, k/32] E8M0 scales to FP32 [rows, k]."""
-    table = torch.tensor(FP4, device=packed.device)
-    values = torch.stack((table[(packed & 15).long()], table[(packed >> 4).long()]), -1)
-    values = values.flatten(-2)
-    return values * torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
-
-
-def _mxfp8(x, *, floor):
-    """Per-32 MXFP8 E4M3 round trip; ``floor`` picks the floor(log2 amax) - 8 scale."""
+def _mxfp8_floor(x):
+    """Per-32 MXFP8 E4M3 round trip with the floor(log2 amax) - 8 scale."""
     blocks = x.float().unflatten(-1, (-1, 32))
     amax = blocks.abs().amax(-1, keepdim=True).clamp(min=2.0**-126)
-    if floor:
-        exponent = torch.floor(torch.log2(amax)) - 8
-    else:
-        exponent = torch.ceil(torch.log2(amax / 448))
-    scale = torch.exp2(exponent)
+    scale = torch.exp2(torch.floor(torch.log2(amax)) - 8)
     quantized = (blocks / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float()
     return (quantized * scale).flatten(-2)
 
@@ -175,15 +165,20 @@ def _reference(weights, x):
     routed = scores.gather(1, ids)
     routed = routed / (routed.sum(-1, keepdim=True) + 1e-20) * SCALE
 
-    latent = _mxfp8((x32 @ weights.down.float().T).bfloat16(), floor=False)
+    latent = fake_quantize_fp8_groups(
+        (x32 @ weights.down.float().T).bfloat16(),
+        32,
+        power_of_two_scale=True,
+        min_scale=2.0**-126 / 448,
+    )
     combined = torch.zeros(x.shape[0], LATENT, device=x.device)
     for t in range(x.shape[0]):
         chosen = ids[t]
         for r in range(TP):
-            w13 = _dequant_fp4(weights.w13[r][chosen], weights.w13_scale[r][chosen])
-            w2 = _dequant_fp4(weights.w2[r][chosen], weights.w2_scale[r][chosen])
+            w13 = dequantize_mxfp4(weights.w13[r][chosen], weights.w13_scale[r][chosen])
+            w2 = dequantize_mxfp4(weights.w2[r][chosen], weights.w2_scale[r][chosen])
             gate_up = w13 @ latent[t]
-            h = _mxfp8(_situ(gate_up[:, :I_RANK], gate_up[:, I_RANK:]), floor=True)
+            h = _mxfp8_floor(_situ(gate_up[:, :I_RANK], gate_up[:, I_RANK:]))
             out = (w2 @ h.unsqueeze(-1)).squeeze(-1)
             combined[t] += (routed[t].unsqueeze(-1) * out).sum(0)
     rms = torch.rsqrt(combined.pow(2).mean(-1, keepdim=True) + EPS)
@@ -274,8 +269,8 @@ def chain(request, moe_weights, decoders):
 def _revert(policy, patch):
     """Set one scheduling policy that only moves work back to its old tables.
 
-    late-release: the B5-8 routing kernel releases the experts at exit, and the
-    shared expert joins the main stream before the tail.
+    late-release: the routing kernel releases the experts at exit above two rows,
+    and the B5-8 shared expert joins the main stream before the tail.
     no-prefetch: no L2 prefetch, neither on the side stream nor in the experts.
     """
     from tokenspeed_kernel.ops.moe._cute_dsl import k3_decode_prefetch
@@ -283,6 +278,7 @@ def _revert(policy, patch):
 
     if policy == "late-release":
         patch.setitem(front.EARLY_ROUTE, TP, "")
+        patch.setitem(front.EARLY_RELEASE, TP, "")
     else:
         patch.setattr(k3_decode_prefetch, "OPROJ_DOWN", "")
         patch.setattr(k3_decode_prefetch, "NEXT_ATTENTION", "")
@@ -313,8 +309,14 @@ def _assert_arms_differ(reverted, chain, reverted_chain):
     """The default chain takes the policy where the reverted one does not."""
     (_, layers, _, owner), (_, other, _, other_owner) = chain, reverted_chain
     if reverted == "late-release":
-        gated = [b for b in BATCHES if layers[0].chain.front.gated(b)]
-        assert gated and not any(other[0].chain.front.gated(b) for b in BATCHES)
+        front, other_front = layers[0].chain.front, other[0].chain.front
+        gated = [b for b in BATCHES if front.gated(b)]
+        assert gated and not any(other_front.gated(b) for b in BATCHES)
+        # compile_route is cached: the batches that release early launch another kernel.
+        routes = {
+            b for b in BATCHES if front.plans[b][2] is not other_front.plans[b][2]
+        }
+        assert routes == front.released and routes - set(gated)
     else:
         assert owner.prefetch.launches and owner.prefetch.tables
         assert not other_owner.prefetch.launches and not other_owner.prefetch.tables

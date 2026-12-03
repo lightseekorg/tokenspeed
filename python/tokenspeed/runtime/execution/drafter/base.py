@@ -123,6 +123,10 @@ class BaseDrafter:
     supports_speculative_sampling = False
     supports_dp_local_graph: bool = False
 
+    # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``
+    # instead of the dense ``RuntimeStates.draft_probs`` rows.
+    records_sparse_draft_q = False
+
     # Whether every sampled proposal comes from ``sample_draft_step`` over the
     # draft model's own head, which can then hand it this rank's vocabulary
     # shard (``keep_draft_logits_vocab_sharded``).
@@ -170,6 +174,11 @@ class BaseDrafter:
         whose extend runs draft kernels runs them here, on every rank alike,
         inside ``kernel_warmup``. The default has none.
         """
+
+    def prepare_communication(self) -> None:
+        """Resolve communication state on every sampling rank, after the heads
+        and sampling configuration are wired and before any forward. The
+        default has none."""
 
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
         """Take the verifier's per-request sampling pools for sampled drafting.
@@ -236,11 +245,15 @@ class BaseDrafter:
             ``sample_draft_step`` over a head spanning the target vocabulary,
             whose shard the processor can hand over.
         """
+        # First, before the draft model is read at all: a block drafter has no
+        # per-step shard to keep, and a DFLASH draft has no ``lm_head`` of its
+        # own to inspect (it projects through the target's).
+        if not self.drafts_from_vocab_shard:
+            return False
         model = self.draft_model_runner.model
         lm_head = model.lm_head
         if (
-            not self.drafts_from_vocab_shard
-            or self.draft_vocab_map() is not None
+            self.draft_vocab_map() is not None
             or not isinstance(lm_head, VocabParallelEmbedding)
             or int(lm_head.shard_indices.org_vocab_start_index) != vocab_start
         ):
@@ -358,6 +371,10 @@ class BaseDrafter:
 
     def set_decode_graph_query_extent(self, num_tokens: int | None) -> None:
         """Select physical target extent for capture; None restores eager policy."""
+
+    def mark_packed_verify_rows(self, mask: torch.Tensor, *, bs: int) -> None:
+        """Mark live target rows for ``bs`` requests in the packed graph."""
+        raise ValueError(f"{type(self).__name__} does not support packed verification")
 
     def target_forward_context(self, ctx: ForwardContext) -> AbstractContextManager:
         """Lend temporary input storage; restore it before sampling and commit.

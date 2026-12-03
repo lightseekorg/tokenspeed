@@ -291,6 +291,8 @@ def _backend(
 def test_mamba2_seams_match_the_sequential_recurrence():
     heads, head_dim, groups, d_state = 8, 64, 2, 128
     backend = _backend(heads, head_dim, groups, d_state)
+    # The SSD scan has no q/k L2 norm for the convolution to take over.
+    assert not backend._prefill_scan_normalizes_qk()
     g = torch.Generator(device="cuda").manual_seed(0)
     lengths = [130, 7]
     total = sum(lengths)
@@ -317,7 +319,9 @@ def test_mamba2_seams_match_the_sequential_recurrence():
         b=None,
         seq_len=total,
         num_real_tokens=total,
+        qk_l2norm=True,
         cu_seqlens_cpu=bounds,
+        layer_id=0,
         **_UNUSED,
     )
     A = -torch.exp(A_log)
@@ -391,7 +395,9 @@ def test_seams_refuse_inputs_of_the_other_recurrence():
         a=torch.zeros(1, 1),
         seq_len=1,
         num_real_tokens=1,
+        qk_l2norm=True,
         cu_seqlens_cpu=torch.tensor([0, 1]),
+        layer_id=0,
         **_UNUSED,
     )
     with pytest.raises(ValueError, match="must pass their D"):
@@ -484,6 +490,7 @@ def _super_cache_recipe(
             speculative_eagle_topk=topk,
             speculative_draft_tree=with_draft and topk > 1,
             enable_replay_ssm=with_draft,
+            enable_deferred_gdn_state=False,
             kv_offload_config=None,
             mamba_ssm_dtype="float32",
         ),
@@ -1028,6 +1035,7 @@ def test_mamba2_verify_scan_continues_each_request_from_its_committed_state(repl
         None if replay else scratch,
         pages,
         grid,
+        layer_id=0,
         A_log=A_log,
         dt_bias=dt_bias,
         D=D,
@@ -1037,6 +1045,7 @@ def test_mamba2_verify_scan_continues_each_request_from_its_committed_state(repl
         draft_token_num=steps,
         seq_len=rows,
         replay_payload=None,
+        output_norm=None,
         **_UNUSED,
     )
     assert out.shape == (1, rows, heads, head_dim)

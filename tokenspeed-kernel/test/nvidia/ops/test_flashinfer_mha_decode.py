@@ -27,6 +27,7 @@ import math
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.attention.mha import torch_paged_attention
 from tokenspeed_kernel.platform import current_platform
 
 platform = current_platform()
@@ -66,26 +67,6 @@ def _inputs(seq_lens: list[int], q_len: int, seed: int) -> dict:
     )
 
 
-def _reference(inputs: dict) -> torch.Tensor:
-    """FP32 causal attention per request: query row i sees keys up to
-    seq_len - q_len + i."""
-    q_len = inputs["max_seqlen_q"]
-    outs = []
-    for row, seq_len in enumerate(inputs["cache_seqlens"].tolist()):
-        q = inputs["q"][row * q_len : (row + 1) * q_len].float()
-        pages = inputs["page_table"][row].long()
-        k = inputs["k_cache"][pages].flatten(0, 1)[:seq_len].float()
-        v = inputs["v_cache"][pages].flatten(0, 1)[:seq_len].float()
-        k = k.repeat_interleave(HEADS_Q // HEADS_KV, dim=1)
-        v = v.repeat_interleave(HEADS_Q // HEADS_KV, dim=1)
-        logits = torch.einsum("qhd,khd->hqk", q, k) / math.sqrt(HEAD_DIM)
-        keys = torch.arange(seq_len, device="cuda")
-        last = seq_len - q_len + torch.arange(q_len, device="cuda")
-        logits = logits.masked_fill(keys[None, :] > last[:, None], float("-inf"))
-        outs.append(torch.einsum("hqk,khd->qhd", logits.softmax(-1), v))
-    return torch.cat(outs)
-
-
 @pytest.mark.parametrize(
     "seq_lens, q_len",
     [
@@ -104,11 +85,22 @@ def test_repeated_and_replayed_decodes_agree(seq_lens: list[int], q_len: int):
 
     def decode() -> torch.Tensor:
         return mha_decode_with_kvcache(
-            solution="flashinfer", **inputs, block_draft=False
+            solution="flashinfer", **inputs, block_draft=False, batch_invariant=False
         )
 
     first = decode()
-    torch.testing.assert_close(first.float(), _reference(inputs), atol=2e-2, rtol=2e-2)
+    expected, _ = torch_paged_attention(
+        inputs["q"],
+        inputs["k_cache"],
+        inputs["v_cache"],
+        inputs["page_table"],
+        seq_lens,
+        [q_len] * len(seq_lens),
+        scale=1 / math.sqrt(HEAD_DIM),
+        window_left=None,
+        sinks=None,
+    )
+    torch.testing.assert_close(first.float(), expected, atol=2e-2, rtol=2e-2)
     for _ in range(2):
         assert torch.equal(decode(), first)
 

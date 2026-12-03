@@ -53,6 +53,7 @@ from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.models.dspark import VanillaMarkov
 from tokenspeed.runtime.utils import get_colorful_logger
+from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 logger = get_colorful_logger(__name__)
@@ -80,10 +81,6 @@ class DSpark(DFlash):
         self._markov_argmax_workspace: MarkovArgmaxWorkspace | None = None
         # Set by keep_draft_logits_vocab_sharded: sampled steps stay on this rank's shard.
         self._samples_vocab_shard = False
-
-    def require_full_draft_logits(self) -> None:
-        """DSpark samples the target's shared head, not a draft-owned processor."""
-        self.logits_processor.require_full_vocab_logits()
 
     @override
     def keep_draft_logits_vocab_sharded(
@@ -216,14 +213,14 @@ class DSpark(DFlash):
         """
         if self._markov_argmax_resolved:
             return self._markov_argmax_workspace
-        if torch.cuda.is_current_stream_capturing():
+        if is_current_stream_capturing(block_logits.device):
             return None  # allocation and compilation belong to warmup
         head = self.lm_head
         if not hasattr(head, "shard_indices"):
             # A replicated head has no distributed argmax to fuse into.
             self._markov_argmax_resolved = True
             return None
-        state = self._ensure_dist_argmax_state(head.weight.dtype, head.weight.device)
+        state = self._dist_argmax_state
         embedding = self.markov_head.markov_w1.weight
         projection = self.markov_head.markov_w2.weight
         vocab_per_rank = int(block_logits.shape[-1])
@@ -298,18 +295,10 @@ class DSpark(DFlash):
         markov = self.markov_head
         if not block_logits.is_cuda or not isinstance(markov, VanillaMarkov):
             return False
-        # A replicated head (attention DP without LM-head TP) has no vocab
-        # shard to walk. Its layout is the same on every rank, so this test
-        # may precede the collective probe.
+        # A replicated head (attention DP without LM-head TP) has no shard to walk.
         if not hasattr(self.lm_head, "shard_indices"):
             return False
-        # The probe is collective, so no rank-local test may come before it.
-        if (
-            self._ensure_dist_argmax_state(
-                self.lm_head.weight.dtype, block_logits.device
-            )
-            is not None
-        ):
+        if self._dist_argmax_state is not None:
             return False
         head = self.lm_head
         org = int(head.org_vocab_size)

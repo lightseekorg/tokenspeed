@@ -29,6 +29,9 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     check_mla_latent_geometry,
     mla_latent_norm_rope_scatter,
 )
+from tokenspeed_kernel.ops.sampling.cute_dsl import (
+    DistArgmaxState,
+)
 from tokenspeed_kernel.ops.sampling.cute_dsl import distributed_argmax as _dist_argmax
 from tokenspeed_kernel.ops.sampling.cute_dsl import (
     supports_dist_argmax_shape as _supports_dist_argmax_shape,
@@ -74,6 +77,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.common import maybe_inference_mode
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
+from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 from tokenspeed.runtime.utils.spec_block_geometry import (
     read_checkpoint_block_size,
@@ -81,6 +85,9 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 )
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.execution.drafter.speculative_sampling import (
+        DraftProposalSampler,
+    )
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.memory_delta import MemoryDeltaObserver
     from tokenspeed.runtime.execution.model_runner import ModelRunner
@@ -145,8 +152,6 @@ def _resolve_draft_query_width(verify_width: int, sample_from_anchor: bool) -> i
     return verify_width - 1 if sample_from_anchor else verify_width
 
 
-_UNSET = object()
-
 # A short context projection that warmup_extend also compiles: the column
 # all-gather picks its subgroup layout by the rank-local payload size, so a
 # short chunk (here one 8-row draft block's verify rows) takes another
@@ -169,6 +174,7 @@ class DFlash(BaseDrafter):
     uses_shared_context_projection = True
     sample_from_anchor = False
     spec_algorithm = "DFLASH"
+    supports_speculative_sampling = True
 
     def __init__(
         self,
@@ -233,6 +239,7 @@ class DFlash(BaseDrafter):
         self._init_native_buffers()
         self._validate_draft_attention_window()
         self._validate_draft_window_sink()
+        self._validate_draft_forward_batch_invariance()
         self._greedy_gathered_max: torch.Tensor | None = None
         # Set by wire_target, which binds the embedding.
         self._first_layer_input = "full"
@@ -248,32 +255,53 @@ class DFlash(BaseDrafter):
 
     @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
-        """Refuse --enable-speculative-sampling for greedy DFLASH, else bind.
+        """Arm sampled block drafting under --enable-speculative-sampling.
 
-        Base DFLASH proposes the argmax of every block row and records no
-        draft distribution, so the base ``draft_probs`` gate never fires for
-        it; the verifier's config says whether the flag is on. DFlash2 samples
-        its walk (sparse q, see its override) and DSpark its Markov steps
-        (dense q through the base sampler).
+        Base DFLASH then samples each block row from ``softmax(logits / T)``
+        and records the dense q, as the step drafters do; DFlash2 samples its
+        walk (sparse q, see its override) and DSpark its Markov steps.
 
         Args:
             sampling_backend: The executor's verifier.
 
         Raises:
-            ValueError: The flag is on and this drafter proposes greedily.
+            ValueError: The flag is on and this drafter proposes greedily, or
+                a DFLASH drafter's verifier does not read the q it records.
         """
-        if (
-            sampling_backend.config.enable_speculative_sampling
-            and not self.supports_speculative_sampling
-        ):
-            raise ValueError(
-                "--enable-speculative-sampling with DFLASH needs a DFlash2 draft "
-                "(candidate selector weights) whose walk samples each step from "
-                f"its own distribution; {type(self).__name__} proposes a whole "
-                "block greedily"
-            )
-        # A no-op unless the executor allocated draft_probs (DSpark).
+        if sampling_backend.config.enable_speculative_sampling:
+            if not self.supports_speculative_sampling:
+                raise ValueError(
+                    "--enable-speculative-sampling is not supported by "
+                    f"{type(self).__name__}: it proposes a whole block greedily"
+                )
+            # ServerArgs admits both DFLASH pairings: it validates flags, and
+            # which draft this is follows from the loaded checkpoint. The
+            # pairing is therefore checked here, against the drafter built for
+            # it, rather than guessed from the draft's config.
+            if (
+                self.spec_algorithm == "DFLASH"
+                and sampling_backend.reads_sparse_draft_q()
+                != self.records_sparse_draft_q
+            ):
+                kind = "sparse" if self.records_sparse_draft_q else "dense"
+                raise ValueError(
+                    f"{type(self).__name__} records a {kind} draft q that "
+                    f"{type(sampling_backend).__name__} does not read: use "
+                    "--sampling-backend triton for DFlash2, and flashinfer, "
+                    "flashinfer_full or sonic for a base DFLASH draft"
+                )
+        # A no-op unless the executor allocated draft_probs (base DFLASH, DSpark).
         super().bind_sampling_backend(sampling_backend)
+
+    @override
+    def require_full_draft_logits(self) -> None:
+        """DFLASH samples the target's shared head, not a draft-owned processor.
+
+        The base method reads ``draft_model_runner.model.logits_processor``,
+        which a DFLASH draft model does not have: ``wire_target`` binds the
+        target's head and processor here instead.
+        """
+        self.logits_processor.require_full_vocab_logits()
 
     @override
     def idle_forward_global_num_tokens(
@@ -355,6 +383,36 @@ class DFlash(BaseDrafter):
             "sliding_window_sink."
         )
 
+    def _validate_draft_forward_batch_invariance(self) -> None:
+        """Reject a drafter backend that never reads the batch-invariance flag.
+
+        ``--enable-draft-forward-batch-invariant`` is read by the MHA leaf, which
+        then selects the batch-invariant decode kernel. A backend that does not
+        read it (for example ``trtllm``) launches without error and keeps a
+        batch-dependent decode, while the K|V GEMM plan and the per-layer write
+        already follow the flag, so the launch would look right.
+
+        Raises:
+            ValueError: The flag is on and the backend cannot honour it.
+        """
+        if not global_server_args_dict["enable_draft_forward_batch_invariant"]:
+            return
+        if self.attn_backend.supports_draft_forward_batch_invariance:
+            return
+        backend_name = (
+            self.draft_model_runner.server_args.drafter_attention_backend
+            or type(self.attn_backend).__name__
+        )
+        raise ValueError(
+            "--enable-draft-forward-batch-invariant needs a drafter attention "
+            f"backend that decodes batch-invariantly, but the {backend_name!r} "
+            "backend cannot: it either does not read the flag or is pinned to a "
+            "kernel solution with no batch-invariant decode leaf (only Triton "
+            "has one). Launch with --drafter-attention-backend mha or triton; "
+            "the target's --attention-backend sets the drafter's only when the "
+            "drafter's is unset."
+        )
+
     def _init_native_buffers(self) -> None:
         if self.input_buffers is None:
             raise ValueError("Native DFLASH requires input buffers.")
@@ -369,8 +427,8 @@ class DFlash(BaseDrafter):
         self.draft_block_end_lens_buf = torch.zeros(
             (max_bs,), dtype=torch.int32, device=self.device
         )
-        # None means probed-and-unavailable; unset means not probed yet.
-        self._dist_argmax_state: object = _UNSET
+        # Set by prepare_communication; None gathers the shard maxima.
+        self._dist_argmax_state: DistArgmaxState | None = None
         self.draft_input_lengths_buf = torch.full(
             (max_bs,),
             self.draft_query_width,
@@ -415,7 +473,7 @@ class DFlash(BaseDrafter):
         )
         # Context writes' verify-row slots.
         self.context_locs_buf = torch.zeros(
-            (max_bs * self.spec_num_tokens,), dtype=torch.int32, device=self.device
+            (max_bs * self.spec_num_tokens,), dtype=torch.int64, device=self.device
         )
 
     def wire_target(self, target_model) -> None:
@@ -591,9 +649,18 @@ class DFlash(BaseDrafter):
             "whose collectives a single drafting rank cannot complete"
         )
 
-    def _probe_dist_argmax_state(self, dtype: torch.dtype, device: torch.device):
+    @override
+    def prepare_communication(self) -> None:
+        """Prepare the greedy head's distributed argmax; sampling never runs it."""
+        if self.draft_sampler is None:
+            self._dist_argmax_state = self._probe_dist_argmax_state()
+
+    def _probe_dist_argmax_state(self) -> DistArgmaxState | None:
         """Ask for a drafting state, once the head's shard is a fit for one."""
         head = self.lm_head
+        if not isinstance(head, VocabParallelEmbedding):
+            return None  # no vocab shard to reduce over
+        dtype = head.weight.dtype
         shard = int(head.shard_indices.num_org_elements)
         tp_size = int(self.logits_processor.tp_size)
         if (
@@ -612,14 +679,6 @@ class DFlash(BaseDrafter):
             skip_ping_pong=False,
             dtype=dtype,
         )
-
-    def _ensure_dist_argmax_state(self, dtype: torch.dtype, device: torch.device):
-        """Probe once, before capture, and reuse the verdict for the process."""
-        if self._dist_argmax_state is _UNSET:
-            if is_current_stream_capturing(device):
-                return None  # rendezvous is collective; leave it to warmup
-            self._dist_argmax_state = self._probe_dist_argmax_state(dtype, device)
-        return self._dist_argmax_state
 
     def _greedy_gather_capacity(self) -> int:
         """Max element count for the greedy head's tensor-parallel all-gather
@@ -723,9 +782,7 @@ class DFlash(BaseDrafter):
         added_vocab_start = int(shard.added_vocab_start_index)
 
         chunk_len = int(hidden_states.shape[0])
-        # The collective probe must sit outside every rank-local branch: a rank
-        # with an empty org shard skipping it would strand the rest.
-        dist_state = self._ensure_dist_argmax_state(weight.dtype, weight.device)
+        dist_state = self._dist_argmax_state
         if num_org > 0:
             if base_logits is None:
                 base_logits = torch.matmul(hidden_states, weight[:num_org].T)
@@ -872,7 +929,7 @@ class DFlash(BaseDrafter):
             ctx: The target forward's context.
 
         Returns:
-            ``[ctx.input_num_tokens]`` int32 cache slots.
+            ``[ctx.input_num_tokens]`` int64 cache slots.
         """
         backend = self.attn_backend
         if ctx.num_extends == ctx.bs:
@@ -998,7 +1055,7 @@ class DFlash(BaseDrafter):
             device=self.device,
         )
         positions = torch.zeros(num_tokens, dtype=torch.int64, device=self.device)
-        slots = torch.zeros(num_tokens, dtype=torch.int32, device=self.device)
+        slots = torch.zeros(num_tokens, dtype=torch.int64, device=self.device)
         self._write_native_cache(taps, positions, slots)
         if num_tokens > _SHORT_CONTEXT_PROJECTION_ROWS:
             rows = _SHORT_CONTEXT_PROJECTION_ROWS
@@ -1043,6 +1100,19 @@ class DFlash(BaseDrafter):
         self._fused_kv_k_buffers = []
         self._fused_kv_v_buffers = []
         if not self.uses_shared_context_projection:
+            return
+        if global_server_args_dict["enable_draft_forward_batch_invariant"]:
+            # A round takes the stacked write only when no prefill shares it
+            # (decode_only), and that write rounds K once where the per-layer write
+            # rounds it after the norm and again after the rotation. Left on, a
+            # request's cache rows would follow whether another request prefills in
+            # its round. Every round takes the per-layer write instead, whose K|V
+            # projection DFlashAttention planned at construction.
+            logger.info(
+                "DFLASH fused KV materialization disabled: "
+                "--enable-draft-forward-batch-invariant writes every round's context "
+                "through the per-layer path."
+            )
             return
         if self._draft_cache_page_sharded():
             # The fused scatter takes physical slots and has no ownership
@@ -1596,12 +1666,54 @@ class DFlash(BaseDrafter):
     ) -> torch.Tensor:
         """Sample the block draft tokens from the draft hidden states."""
         next_tokens[:, 0] = block_ids[:, 0]
-        self._greedy_sample_from_vocab_parallel_head(
-            draft_hidden[:, 1:, :].reshape(-1, self.hidden_size),
-            out=next_tokens[:, 1:],
-        )
+        if self.draft_sampler is None:
+            self._greedy_sample_from_vocab_parallel_head(
+                draft_hidden[:, 1:, :].reshape(-1, self.hidden_size),
+                out=next_tokens[:, 1:],
+            )
+        else:
+            self._sample_block_from_q(draft_hidden, self.draft_sampler, next_tokens)
         next_tokens.clamp_(min=0)
         return next_tokens
+
+    def _sample_block_from_q(
+        self,
+        draft_hidden: torch.Tensor,
+        sampler: DraftProposalSampler,
+        next_tokens: torch.Tensor,
+    ) -> None:
+        """Sample each block row from ``softmax(logits / T)`` and record its q.
+
+        Rows do not depend on each other's tokens, so one GEMM projects them
+        all. Row ``k`` is verify column ``k``, which ``propose`` calls step
+        ``k - 1`` (each step draws its own noise).
+
+        The rows go through the processor rather than a bare matmul, unlike the
+        greedy block: these logits ARE the target head's (``wire_target`` binds
+        the target's head and processor; a DFLASH draft has neither of its
+        own), so the scale and the softcap that standardize them are the
+        target's. The greedy block can skip both because a positive scale and
+        the monotone softcap leave the argmax where it is, but they move a
+        softmax, and a Muse Spark target's scale is 0.18. (DFlash2 instead
+        takes the scale and softcap of its candidate selector's own
+        projection, which the head monokernel bakes in.)
+        """
+        bs = draft_hidden.shape[0]
+        num_steps = self.spec_num_tokens - 1
+        # Step-major, so each step's logits are one contiguous [bs, V] block.
+        rows = draft_hidden[:, 1:, :].transpose(0, 1).reshape(-1, self.hidden_size)
+        metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
+        logits = self.logits_processor._get_logits(
+            rows,
+            self.lm_head,
+            metadata,
+            embedding_bias=None,
+            plan=None,
+            require_full_vocab=True,
+        )
+        logits = logits.view(num_steps, bs, logits.shape[-1])
+        for step in range(num_steps):
+            next_tokens[:, step + 1].copy_(sampler.propose(logits[step], step=step))
 
     # ------------------------------------------------------------------
     # Prefill-round block graphs

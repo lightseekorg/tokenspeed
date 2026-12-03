@@ -1,0 +1,699 @@
+// Copyright (c) 2026 LightSeek Foundation
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+//! CPU `EventLoop` regression tests for peer prefix sharing scheduler-lock and
+//! hard-pin invariants.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    ffi::CString,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex as StdMutex, Once,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use parking_lot::Mutex;
+use pyo3::{prelude::*, types::PyDict};
+use ts_collective::{Group, Listener, Mesh};
+use ts_control::{
+    batch_log::BatchLogConfig,
+    control::ControlConfig,
+    eplb::SlotMoves,
+    event_loop::{
+        DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig, Ranks,
+        Subsystems,
+    },
+    ingress::{Admission, IngressLimits, LogprobServability},
+    output::{FinishLog, ForwardResult, OutputProcessor, Role, StreamedOutput},
+    peer::{
+        geometry::{DeviceField, RankGeometry},
+        landing::Timeouts,
+        push::{PagePusher, PushItem},
+        read::Arena,
+        registered::{Member, Replica},
+        Peer, PeerListener, PeerSettings, PeerTransfers,
+    },
+};
+use ts_pd::{BootstrapInfo, LandedItems, PdError, PdEvent, TransferPeer};
+use ts_scheduler::{CacheEvent, ExecutionPlan, Scheduler};
+use ts_wire::{
+    control::{FlushCacheReqInput, ProfileReq},
+    ControlOutput, ControlRequest, EngineRequest, SamplingParams, TokenizedGenerateReqInput,
+};
+
+const PAGE: i32 = 16;
+const PAGE_BYTES: u64 = 64;
+const PAGES: usize = 65;
+
+fn interpreter() {
+    static START: Once = Once::new();
+    START.call_once(|| {
+        std::env::set_var("PYTHONHOME", env!("TS_CONTROL_TEST_PYTHONHOME"));
+        Python::initialize();
+        Python::attach(|py| {
+            let m = ts_scheduler::python_module(py).unwrap();
+            let sys = py.import("sys").unwrap();
+            sys.getattr("modules")
+                .unwrap()
+                .set_item("tokenspeed_scheduler.tokenspeed_scheduler_ext", m)
+                .unwrap();
+            let pkg = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../tokenspeed-scheduler/python"
+            );
+            sys.getattr("path")
+                .unwrap()
+                .call_method1("insert", (0, pkg))
+                .unwrap();
+        });
+    });
+}
+
+fn configured_peer_scheduler(
+    name: &str,
+    soft_pin_us: i64,
+    incarnation: u64,
+    role: &str,
+) -> Scheduler {
+    interpreter();
+    Python::attach(|py| {
+        let code = format!(
+            "import tokenspeed_scheduler as ts\n\
+             cfg = ts.SchedulerConfig()\n\
+             cfg.role = ts.SchedulerConfig.Role.{role}\n\
+             cfg.prefix_granularity = {PAGE}; cfg.max_scheduled_tokens = 256\n\
+             cfg.max_batch_size = 8; cfg.max_resident_requests = 8\n\
+             cfg.num_device_pages = {PAGES}; cfg.num_snapshot_pages = 1; cfg.disable_l2_cache = True\n\
+             cfg.cache_groups = [ts.CacheGroupConfig(group_id='full_attention', block_granularity={PAGE}, \
+               total_pages={PAGES}, attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix)]\n\
+             cfg.peer_config = ts.PeerConfig(name='{name}', incarnation={incarnation}, max_leases=16, \
+               soft_pin_us={soft_pin_us}, hard_pin_us=5_000_000, lookup_timeout_us=2_000_000, \
+               min_fetch_tokens={PAGE}, landing_tier=ts.PeerLandingTier.Device, \
+               max_host_landing_blocks=0, host_ready_timeout_us=0, versioned_shards=True)\n\
+             result = ts.Scheduler(cfg)\n"
+        );
+        let g = PyDict::new(py);
+        py.run(&CString::new(code).unwrap(), Some(&g), None)
+            .unwrap();
+        Scheduler::from_python(&g.get_item("result").unwrap().unwrap()).unwrap()
+    })
+}
+
+struct NoPushes;
+impl PagePusher for NoPushes {
+    fn push(
+        &self,
+        _: (u64, u64),
+        _: &str,
+        _: &str,
+        _: Duration,
+        _: Vec<PushItem>,
+    ) -> Result<(), String> {
+        Err("no pushes".into())
+    }
+}
+
+fn rank_geometry(base: u64) -> RankGeometry {
+    RankGeometry {
+        session: "local".into(),
+        device: vec![DeviceField {
+            group_id: 0,
+            field_id: "layer.0.kv".into(),
+            address: base,
+            page_stride: PAGE_BYTES,
+            bytes: PAGE_BYTES,
+        }],
+        host: None,
+        push: None,
+    }
+}
+
+fn peer_settings(name: &str) -> PeerSettings {
+    PeerSettings {
+        name: name.to_owned(),
+        incarnation: 1,
+        deployment_id: "deployment".into(),
+        weight_version: "v1".into(),
+        timeouts: Timeouts {
+            answer_us: 1_000_000,
+            quarantine_us: 5_000_000,
+            push_us: 10_000_000,
+        },
+        record_lifetime: Duration::from_secs(10),
+    }
+}
+
+fn loop_config(in_flight_depth: usize) -> LoopConfig {
+    let kv = (PAGES - 1) as i64;
+    LoopConfig {
+        in_flight_depth,
+        limits: IngressLimits {
+            vocab_size: 100_000,
+            eos_token_ids: Vec::new(),
+            top_k_exclusive_max: Some(ts_control::sampling::TOP_K_FUSED_MAX),
+            max_model_len: 4096,
+            max_req_input_len: 4000,
+            enable_output_logprobs: false,
+            requires_bootstrap: false,
+            multimodal: false,
+            grammar: false,
+            reasoning: None,
+            reasoning_usage: None,
+            logprobs: LogprobServability {
+                supports_prompt_logprobs: true,
+                logprob_order: "torch".into(),
+                blockwise_logprob_order: false,
+                full_vocab_top_k: 0,
+                pipeline_parallel: false,
+                disaggregated: false,
+                lm_head_tp_under_dp: false,
+                computes_prompt_logprobs: true,
+            },
+        },
+        kv_total_pages: kv,
+        kv_token_capacity: kv * i64::from(PAGE),
+        ngram_context_len: 0,
+        request_token_history: false,
+        request_token_history_lookback: None,
+        controls: ControlConfig {
+            backup_device_kv: false,
+            memory_saver: true,
+            replica_memory_transitions: false,
+            memory_regions: vec!["kv_cache".into(), "weights".into()],
+            shared_weight_version: None,
+            allow_reload_forward: true,
+        },
+        batch_log: BatchLogConfig {
+            enabled: false,
+            decode_log_interval: 40,
+            num_total_pages: kv,
+            spec_num_steps: 0,
+            dp_rank: 0,
+            disaggregated: false,
+            cache_state_group_ids: Vec::new(),
+            log_spec_accept_lengths: false,
+        },
+        kv_events: false,
+        epd_admission: None,
+        epd_receive_enabled: false,
+        eager_grammar: false,
+        prefill_delay: None,
+    }
+}
+
+#[derive(Default)]
+struct FrontendState {
+    inbox: StdMutex<VecDeque<EngineRequest>>,
+    finished: StdMutex<HashMap<String, &'static str>>,
+    replies: StdMutex<Vec<ControlOutput>>,
+}
+impl FrontendState {
+    fn push(&self, req: EngineRequest) {
+        self.inbox.lock().unwrap().push_back(req);
+    }
+    fn wait_finished(&self, rid: &str) -> &'static str {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(5) {
+            if let Some(&reason) = self.finished.lock().unwrap().get(rid) {
+                return reason;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!("timed out waiting for {rid}");
+    }
+    fn wait_replies(&self, count: usize) -> Vec<ControlOutput> {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(5) {
+            let r = self.replies.lock().unwrap();
+            if r.len() >= count {
+                return r.clone();
+            }
+            drop(r);
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!("timed out waiting for {count} replies");
+    }
+}
+
+struct ChannelFrontend {
+    state: Arc<FrontendState>,
+}
+impl Frontend for ChannelFrontend {
+    fn receive(&mut self, wait: Option<Duration>) -> Vec<EngineRequest> {
+        let mut items: Vec<_> = self.state.inbox.lock().unwrap().drain(..).collect();
+        if items.is_empty() {
+            if let Some(w) = wait {
+                thread::sleep(w.min(Duration::from_millis(2)));
+                items.extend(self.state.inbox.lock().unwrap().drain(..));
+            }
+        }
+        items
+    }
+    fn closed(&self) -> bool {
+        false
+    }
+    fn send(&mut self, outputs: Vec<StreamedOutput>, _: Load) {
+        let mut fin = self.state.finished.lock().unwrap();
+        for o in outputs {
+            if let Some(reason) = o.finish_reason {
+                fin.insert(o.rid, reason);
+            }
+        }
+    }
+    fn reply(&mut self, output: ControlOutput) {
+        self.state.replies.lock().unwrap().push(output);
+    }
+}
+
+#[derive(Default)]
+struct DeviceHooks {
+    peer_fence: Option<ts_control::peer::PeerFence>,
+}
+struct HookedDevice {
+    gen: HashMap<String, i32>,
+    hooks: Arc<DeviceHooks>,
+}
+impl DataPlane for HookedDevice {
+    type Pending = ForwardResult;
+    fn admit(&mut self, reqs: &[Admission]) -> Result<(), DataPlaneError> {
+        for r in reqs {
+            self.gen.insert(r.rid.clone(), 0);
+        }
+        Ok(())
+    }
+    fn execute(
+        &mut self,
+        plan: ExecutionPlan,
+        d: &Dispatch<'_>,
+    ) -> Result<Option<ForwardResult>, DataPlaneError> {
+        if let Some(fence) = &self.hooks.peer_fence {
+            if !plan.peer_fetches().is_empty() {
+                fence.ready();
+            }
+        }
+        let Some(b) = d.forward else {
+            return Ok(None);
+        };
+        let mut res = ForwardResult::default();
+        for rid in &b.request_ids {
+            let g = self.gen.entry(rid.clone()).or_default();
+            *g += 1;
+            res.output_tokens.push(1000 + *g - 1);
+            res.output_lengths.push(1);
+        }
+        res.output_logprobs = Some(vec![-1.0; res.output_tokens.len()]);
+        Ok(Some(res))
+    }
+    fn complete(&mut self, p: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
+        Ok(p)
+    }
+    fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
+        Ok(Vec::new())
+    }
+    fn replay_retirement_enabled(&self) -> bool {
+        false
+    }
+    fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError> {
+        Ok(0)
+    }
+    fn release(&mut self, rids: &[String], _: Option<u64>) -> Result<(), DataPlaneError> {
+        for r in rids {
+            self.gen.remove(r);
+        }
+        Ok(())
+    }
+    fn land(&mut self, _: Option<(i32, Vec<i32>)>, _: Option<i32>) -> Result<(), DataPlaneError> {
+        Ok(())
+    }
+    fn idle_forward(&mut self, _: &DpRound) -> Result<(), DataPlaneError> {
+        Ok(())
+    }
+    fn check_weight_update(
+        &mut self,
+        _: &ControlRequest,
+    ) -> Result<(bool, String), DataPlaneError> {
+        Ok((true, "ok".into()))
+    }
+    fn update_weights(&mut self, _: &ControlRequest) -> Result<(bool, String), DataPlaneError> {
+        Ok((true, "ok".into()))
+    }
+    fn commit_weight_update(&mut self, _: bool) -> Result<(), DataPlaneError> {
+        Ok(())
+    }
+    fn profile(&mut self, _: &ProfileReq) -> Result<(bool, String), DataPlaneError> {
+        Ok((true, "ok".into()))
+    }
+    fn check_memory_transition(
+        &mut self,
+        _tags: &[String],
+        _release: bool,
+    ) -> Result<(bool, String), DataPlaneError> {
+        unreachable!("peer-only tests use protocol 2")
+    }
+    fn release_memory(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
+        Ok(())
+    }
+    fn reload_forward(&mut self, _: &ControlRequest) -> Result<(bool, String), DataPlaneError> {
+        Ok((true, "ok".into()))
+    }
+    fn resume_memory(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
+        Ok(())
+    }
+    fn finish_memory_resume(&mut self) -> Result<(), DataPlaneError> {
+        Ok(())
+    }
+    fn attach_grammars(&mut self, _: &[(String, u64, Vec<i32>)]) -> Result<(), DataPlaneError> {
+        Ok(())
+    }
+    fn epd_publish(&mut self, _: &[LandedItems]) -> Result<(), DataPlaneError> {
+        Ok(())
+    }
+    fn epd_rebuild(&mut self, _: &[(String, Vec<usize>)]) -> Result<(), DataPlaneError> {
+        Ok(())
+    }
+    fn epd_released(&mut self) -> Result<Vec<usize>, DataPlaneError> {
+        Ok(Vec::new())
+    }
+    fn snapshot_expert_load(&mut self) -> Result<ts_control::eplb::ExpertLoad, DataPlaneError> {
+        Ok((Vec::new(), Vec::new(), Vec::new()))
+    }
+    fn set_expert_recording(&mut self, _: bool) -> Result<(), DataPlaneError> {
+        Ok(())
+    }
+    fn apply_expert_placement(
+        &mut self,
+        _: &[usize],
+        _: &[Vec<i32>],
+        _: &[SlotMoves],
+    ) -> Result<(), DataPlaneError> {
+        Ok(())
+    }
+}
+
+fn add_req(rid: &str, tokens: Vec<i32>, max_new: i64) -> EngineRequest {
+    EngineRequest::Add(Box::new(TokenizedGenerateReqInput {
+        input_ids: Some(tokens),
+        stream: true,
+        ..TokenizedGenerateReqInput::new(
+            rid,
+            SamplingParams {
+                max_new_tokens: Some(max_new),
+                ..Default::default()
+            },
+        )
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_rank(
+    rank: usize,
+    listener: Listener,
+    addrs: Vec<String>,
+    rep_ranks: Vec<usize>,
+    dp_ranks: Option<Vec<usize>>,
+    sched: Arc<Mutex<Scheduler>>,
+    fe: Option<Arc<FrontendState>>,
+    hooks: Arc<DeviceHooks>,
+    peer: Option<Peer>,
+    transfer: Option<Box<dyn TransferPeer + Send>>,
+    depth: usize,
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mesh = Mesh::connect(rank, listener, &addrs, Duration::from_secs(10)).unwrap();
+        let outputs = OutputProcessor::new(
+            None,
+            1,
+            None,
+            if transfer.is_some() {
+                Role::Prefill
+            } else {
+                Role::Plain
+            },
+            false,
+            FinishLog {
+                enabled: false,
+                request_stats: false,
+                ttft_percentage: 0,
+            },
+            false,
+            None,
+        );
+        let mut config = loop_config(depth);
+        config.limits.requires_bootstrap = transfer.is_some();
+        let mut ev = EventLoop::new(
+            sched,
+            HookedDevice {
+                gen: HashMap::new(),
+                hooks,
+            },
+            fe.map(|state| ChannelFrontend { state }),
+            outputs,
+            config,
+            Ranks {
+                mesh,
+                replica: Group::new(1, rep_ranks, rank).unwrap(),
+                pp: None,
+                dp: dp_ranks.map(|r| Group::new(0, r, rank).unwrap()),
+                ep: None,
+            },
+            Subsystems {
+                transfer,
+                embeddings: None,
+                metrics: None,
+                kv_events: None,
+                eplb: None,
+                grammars: None,
+                l3_metrics: None,
+                l3: None,
+                disk: None,
+                disk_metrics: None,
+                shared_l2: None,
+                peer,
+            },
+        );
+        ev.run(&stop).unwrap();
+    })
+}
+
+#[test]
+fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving() {
+    use ts_control::peer::{geometry::Spans, read::PageReader};
+
+    struct BlockedRead {
+        arena: Arena,
+        entered: mpsc::Sender<()>,
+        resume: StdMutex<mpsc::Receiver<()>>,
+    }
+    impl PageReader for BlockedRead {
+        fn read(&self, session: &str, spans: &Spans) -> Result<(), String> {
+            self.entered.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("peer read was not released");
+            self.arena.read(session, spans)
+        }
+    }
+
+    // The Decode side supplies only PD control events; the holder and reader
+    // run real event loops, including the peer worker and its release protocol.
+    struct DecodeRoom {
+        incoming: mpsc::Receiver<Vec<PdEvent>>,
+        pending: Vec<PdEvent>,
+    }
+    impl TransferPeer for DecodeRoom {
+        fn register(&mut self, rid: &str, _: &BootstrapInfo) -> Result<(), PdError> {
+            self.pending.push(PdEvent::Bootstrapped(rid.to_owned()));
+            Ok(())
+        }
+        fn poll(&mut self, _: &mut Mesh, _: &Group) -> Result<Vec<PdEvent>, PdError> {
+            self.pending.extend(self.incoming.try_iter().flatten());
+            Ok(std::mem::take(&mut self.pending))
+        }
+        fn record_usage(&mut self, rid: &str, _: i64, _: Option<f64>, _: Option<&[u8]>) {
+            self.pending.push(PdEvent::Succeeded(rid.to_owned()));
+        }
+        fn cancel(&mut self, _: &str) {}
+        fn abort_room(&mut self, _: &str, _: u64) {}
+        fn has_in_flight(&self) -> bool {
+            !self.pending.is_empty()
+        }
+        fn has_room(&self, _: u64) -> bool {
+            false
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = |incarnation, base, transport: Arc<dyn PageReader>, pd: Option<DecodeRoom>| {
+        let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
+        let name = format!("127.0.0.1:{}", pl.port());
+        let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+            &name,
+            5_000_000,
+            incarnation,
+            if pd.is_some() { "P" } else { "Fused" },
+        )));
+        let contract = serde_json::json!({
+            "plan": {"prefix_granularity": PAGE, "lcm_block_bytes": PAGE_BYTES, "num_lcm_blocks": PAGES-1,
+                "groups": [{"group_id":"full_attention","cache_blocks_per_lcm_block":1,"page_count":PAGES}],
+                "planes": [{"plane_id":"kv","bytes_per_lcm_block":PAGE_BYTES,"arena_offset_bytes":0}],
+                "fields": [{"group_id":"full_attention","field_id":"layer.0.kv","plane_id":"kv",
+                    "shape":[PAGE,4],"dtype":"uint8","field_offset_bytes":0,"page_stride_bytes":PAGE_BYTES}],
+                "resident_block_bytes":null},
+            "group_specs":[{"group_id":"full_attention","attn_kind":"full_history","rows_per_page":PAGE,
+                "entry_stride_tokens":1,"sliding_window_tokens":null,"replayable":false,
+                "transfer_policy":"full_suffix","shard_count":1}],
+            "transfer_schema":{"fields":[]},"field_addresses":null
+        });
+        let member = Member {
+            geometry: rank_geometry(base),
+            bounds: vec![1],
+            disk_bounds: vec![],
+            regions: vec![(base, PAGES as u64 * PAGE_BYTES)],
+        };
+        let layout = Replica::register(
+            [9; 32],
+            contract.to_string().as_bytes(),
+            &[member.encode(0)],
+            true,
+        )
+        .unwrap();
+        let mut peer = Peer::start(
+            PeerSettings {
+                incarnation,
+                ..peer_settings(&name)
+            },
+            0,
+            Arc::new(layout),
+            Some(pl),
+            scheduler.clone(),
+            PeerTransfers {
+                reader: transport,
+                pusher: Arc::new(NoPushes),
+            },
+            300_000,
+        )
+        .unwrap();
+        peer.start_versioned_progress(None).unwrap();
+        let fe = Arc::new(FrontendState::default());
+        let mesh = Listener::bind("127.0.0.1").unwrap();
+        let addr = format!("127.0.0.1:{}", mesh.port().unwrap());
+        let thread = spawn_rank(
+            0,
+            mesh,
+            vec![addr],
+            vec![0],
+            None,
+            scheduler.clone(),
+            Some(fe.clone()),
+            Arc::new(DeviceHooks {
+                peer_fence: Some(peer.fence()),
+            }),
+            Some(peer),
+            pd.map(|pd| Box::new(pd) as Box<dyn TransferPeer + Send>),
+            1,
+            stop.clone(),
+        );
+        (name, scheduler, fe, thread)
+    };
+    let arena = Arena::new(200_000);
+    let (holder_name, holder, holder_fe, holder_thread) =
+        start(1, 4096, Arc::new(arena.clone()), None);
+    let (entered, entered_rx) = mpsc::channel();
+    let (resume, resume_rx) = mpsc::channel();
+    let (remote, incoming) = mpsc::channel();
+    let (_, reader, reader_fe, reader_thread) = start(
+        2,
+        50_000,
+        Arc::new(BlockedRead {
+            arena,
+            entered,
+            resume: StdMutex::new(resume_rx),
+        }),
+        Some(DecodeRoom {
+            incoming,
+            pending: Vec::new(),
+        }),
+    );
+    let mut tokens: Vec<i32> = (1..=4 * PAGE).collect();
+    holder_fe.push(add_req("seed", tokens.clone(), 1));
+    holder_fe.wait_finished("seed");
+    tokens.push(91);
+    let EngineRequest::Add(mut read) = add_req("read", tokens, 1) else {
+        unreachable!()
+    };
+    read.bootstrap_host = Some("127.0.0.1".into());
+    read.bootstrap_port = Some(8998);
+    read.bootstrap_room = Some(1);
+    read.peer_holder = Some(holder_name);
+    read.peer_expected_tokens = Some(4 * PAGE as u64);
+    reader_fe.push(EngineRequest::Add(read));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("peer read never started");
+
+    remote
+        .send(vec![
+            PdEvent::Failed("read".into()),
+            PdEvent::Stopped("read".into()),
+        ])
+        .unwrap();
+    assert_eq!(reader_fe.wait_finished("read"), "abort");
+    let flush = || {
+        EngineRequest::Control(Box::new(ControlRequest::FlushCache(FlushCacheReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        })))
+    };
+    reader_fe.push(flush());
+    assert!(
+        matches!(&reader_fe.wait_replies(1)[0], ControlOutput::FlushCache(reply) if !reply.success)
+    );
+    assert!(reader.lock().active_lcm_blocks() > 0);
+    resume.send(()).unwrap();
+
+    let until = Instant::now() + Duration::from_secs(5);
+    while reader.lock().active_lcm_blocks() != 0 || holder.lock().peer_stats().pinned_blocks != 0 {
+        assert!(
+            Instant::now() < until,
+            "reader or holder did not retire the read"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    reader_fe.push(flush());
+    assert!(
+        matches!(&reader_fe.wait_replies(2)[1], ControlOutput::FlushCache(reply) if reply.success)
+    );
+    let EngineRequest::Add(mut next) = add_req("after-cancel", vec![8, 9], 1) else {
+        unreachable!()
+    };
+    next.bootstrap_host = Some("127.0.0.1".into());
+    next.bootstrap_port = Some(8998);
+    next.bootstrap_room = Some(2);
+    reader_fe.push(EngineRequest::Add(next));
+    assert_eq!(reader_fe.wait_finished("after-cancel"), "length");
+    stop.store(true, Ordering::Relaxed);
+    reader_thread.join().unwrap();
+    holder_thread.join().unwrap();
+}

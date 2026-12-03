@@ -256,6 +256,7 @@ pub(crate) fn pair_on_port_with_metrics(
         decode_allocation_policy,
         metrics,
         Duration::from_secs(60),
+        false,
     )
 }
 
@@ -278,11 +279,12 @@ pub(crate) fn pair_with_waiting_timeout(
         "early",
         None,
         waiting_timeout,
+        false,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pair_configured(
+pub(crate) fn pair_configured(
     library: PathBuf,
     source: &[u8],
     destination: &[u8],
@@ -292,6 +294,7 @@ fn pair_configured(
     decode_allocation_policy: &str,
     metrics: Option<std::sync::Arc<ts_metrics::KvTransferMetrics>>,
     waiting_timeout: Duration,
+    epd_admission: bool,
 ) -> Pair {
     let server = BootstrapServer::start(port, Registry::CacheLayouts).unwrap();
     let port = server.port();
@@ -299,7 +302,7 @@ fn pair_configured(
     let parse = |wire: String| Contract::from_wire(wire.as_bytes()).unwrap();
     let (prefill, prefill_outbox) = PrefillPeer::start(PrefillConfig {
         peer: PeerConfig {
-            metrics,
+            metrics: metrics.clone(),
             ..peer_config(library.clone(), source)
         },
         layout: PrefillLayout {
@@ -323,6 +326,7 @@ fn pair_configured(
             "cache_layout": layout(None),
             "cache_fields_by_stage": [FIELDS],
             "decode_allocation_policy": decode_allocation_policy,
+            "epd_admission": epd_admission,
         }),
         bootstrap_timeout,
         failed_session_ttl: Duration::from_secs(30),
@@ -336,12 +340,16 @@ fn pair_configured(
     .unwrap();
     let destination_base = destination.as_ptr() as u64;
     let (decode, decode_outbox) = DecodePeer::start(DecodeConfig {
-        peer: peer_config(library, destination),
+        peer: PeerConfig {
+            metrics,
+            ..peer_config(library, destination)
+        },
         arena_base: destination_base,
         layout: layout(Some(destination_base)).into_bytes(),
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout,
+        retirement_timeout: None,
         heartbeat_interval: Duration::from_secs(2),
         heartbeat_max_failures: 2,
     })

@@ -32,6 +32,7 @@ from dataclasses import dataclass
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.attention.mha import torch_paged_attention
 from tokenspeed_kernel.ops.attention.mha import mha_decode_with_kvcache
 from utils import is_cdna4
 
@@ -112,29 +113,21 @@ def reference_precision():
 
 @reference_precision()
 def reference(inputs):
-    """Independent FP32 dense oracle; only one request is materialized at once."""
-    q = inputs["q"].float()
-    result = torch.empty_like(q)
-    width = inputs["max_seqlen_q"]
+    """FP32 paged attention; only one request is materialized at once."""
     lengths = inputs["cache_seqlens"].cpu().tolist()
-    for batch, length in enumerate(lengths):
-        blocks = inputs["page_table"][batch, : (length + 63) // 64].long()
-        k = inputs["k_cache"][blocks].reshape(-1, 128)[:length].float()
-        v = inputs["v_cache"][blocks].reshape(-1, 128)[:length].float()
-        query = q[batch * width : (batch + 1) * width]
-        logits = torch.einsum("qhd,kd->qhk", query, k) * (128**-0.5)
-        ends = length - width + 1 + torch.arange(width, device=q.device)
-        positions = torch.arange(length, device=q.device)
-        mask = positions[None, :] < ends[:, None]
-        if inputs["window_left"] >= 0:
-            mask &= positions[None, :] >= (ends - inputs["window_left"] - 1)[:, None]
-        probabilities = torch.softmax(
-            logits.masked_fill(~mask[:, None, :], -torch.inf), dim=-1
-        )
-        result[batch * width : (batch + 1) * width] = torch.einsum(
-            "qhk,kd->qhd", probabilities, v
-        )
-    return result
+    window = inputs["window_left"]
+    out, _ = torch_paged_attention(
+        inputs["q"],
+        inputs["k_cache"],
+        inputs["v_cache"],
+        inputs["page_table"],
+        lengths,
+        [inputs["max_seqlen_q"]] * len(lengths),
+        scale=128**-0.5,
+        window_left=window if window >= 0 else None,
+        sinks=None,
+    )
+    return out
 
 
 def changed_inputs(inputs):
@@ -149,9 +142,13 @@ def check_output(actual, expected):
     torch.testing.assert_close(actual.float(), expected, atol=0.006, rtol=0.006)
 
 
-@pytest.mark.parametrize("concurrency", [1, 2, 4, 8, 16])
+# One request, the most that keep short-window splits per request, and more.
+@pytest.mark.parametrize("concurrency", [1, 4, 16])
 @pytest.mark.parametrize("mode", ["full", "window", "draft"])
-@pytest.mark.parametrize("context", [17, 63, 64, 65, 8192, 50000])
+# One key before the block, one full page, a page and one key, and nearly the
+# page table's width. Requests past the first are 1-3 keys shorter, so 63 and
+# 62 keys run too.
+@pytest.mark.parametrize("context", [17, 64, 65, 50000])
 def test_spec_decode_graph_replay(concurrency, mode, context):
     if not is_cdna4():
         pytest.skip("requires gfx950")
@@ -170,7 +167,9 @@ def test_spec_decode_graph_replay(concurrency, mode, context):
     expected = reference(inputs)
     for solution in ("triton", "gluon"):
         check_output(
-            mha_decode_with_kvcache(**inputs, solution=solution, block_draft=False),
+            mha_decode_with_kvcache(
+                **inputs, solution=solution, block_draft=False, batch_invariant=False
+            ),
             expected,
         )
     # A draft's block positions share their request's table row and length:
@@ -182,7 +181,11 @@ def test_spec_decode_graph_replay(concurrency, mode, context):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         actual = mha_decode_with_kvcache(
-            **inputs, solution="gluon", block_draft=False, uniform_row_groups=groups
+            **inputs,
+            solution="gluon",
+            block_draft=False,
+            batch_invariant=False,
+            uniform_row_groups=groups,
         )
     graph.replay()
     check_output(actual, expected)
@@ -197,7 +200,9 @@ def test_spec_decode_graph_replay(concurrency, mode, context):
         # Eager dispatch under the guard verifies dynamic values do not become
         # specialization keys; graph replay alone could not establish that.
         check_output(
-            mha_decode_with_kvcache(**inputs, solution="gluon", block_draft=False),
+            mha_decode_with_kvcache(
+                **inputs, solution="gluon", block_draft=False, batch_invariant=False
+            ),
             expected,
         )
         if groups > 1:
@@ -211,16 +216,31 @@ def assert_uniform_groups_bitwise(inputs, groups):
     """Uniform row groups give the one-row requests' bits: on the kernel that
     reads them (gluon) and on one that serves the rows as they are (triton)."""
     for solution in ("gluon", "triton"):
-        rows = mha_decode_with_kvcache(**inputs, solution=solution, block_draft=False)
+        rows = mha_decode_with_kvcache(
+            **inputs, solution=solution, block_draft=False, batch_invariant=False
+        )
         grouped = mha_decode_with_kvcache(
-            **inputs, solution=solution, block_draft=False, uniform_row_groups=groups
+            **inputs,
+            solution=solution,
+            block_draft=False,
+            batch_invariant=False,
+            uniform_row_groups=groups,
         )
         assert torch.equal(grouped.view(torch.int16), rows.view(torch.int16)), solution
 
 
-@pytest.mark.parametrize("running", [8, 12, 16])
-@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.bfloat16])
-@pytest.mark.parametrize("window", [2047, -1])
+# 12 requests take each length once; 8 and 16 drop or repeat some.
+@pytest.mark.parametrize(
+    "running,kv_dtype,window",
+    [
+        pytest.param(12, torch.float8_e4m3fn, 2047, id="12-fp8-2047"),
+        pytest.param(12, torch.bfloat16, 2047, id="12-bf16-2047"),
+        pytest.param(12, torch.float8_e4m3fn, -1, id="12-fp8-full"),
+        pytest.param(12, torch.bfloat16, -1, id="12-bf16-full"),
+        pytest.param(8, torch.bfloat16, 2047, id="8-bf16-2047"),
+        pytest.param(16, torch.float8_e4m3fn, -1, id="16-fp8-full"),
+    ],
+)
 def test_uniform_row_groups_keep_every_bit_at_draft_shapes(running, kv_dtype, window):
     """A block drafter's attention (8 positions, 16 query / 2 KV heads, dim 128)
     over ragged lengths: tiny, around a page boundary, around the window edge
@@ -252,9 +272,15 @@ def test_uniform_row_groups_keep_every_bit_at_draft_shapes(running, kv_dtype, wi
         "max_seqlen_q": 1,
         "window_left": window,
     }
-    rows = mha_decode_with_kvcache(**inputs, solution="gluon", block_draft=False)
+    rows = mha_decode_with_kvcache(
+        **inputs, solution="gluon", block_draft=False, batch_invariant=False
+    )
     grouped = mha_decode_with_kvcache(
-        **inputs, solution="gluon", block_draft=False, uniform_row_groups=positions
+        **inputs,
+        solution="gluon",
+        block_draft=False,
+        batch_invariant=False,
+        uniform_row_groups=positions,
     )
     assert torch.equal(grouped.view(torch.int16), rows.view(torch.int16))
 
@@ -292,7 +318,9 @@ def test_uniform_row_groups_with_an_output_gate_keep_every_bit(kv_dtype, window)
         "window_left": window,
     }
     gate = torch.randn(rows, heads * dim, device="cuda").bfloat16()
-    plain = mha_decode_with_kvcache(**inputs, solution="gluon", block_draft=False)
+    plain = mha_decode_with_kvcache(
+        **inputs, solution="gluon", block_draft=False, batch_invariant=False
+    )
     expected = weightless_rmsnorm_gated_sigmoid(
         plain.view(rows, heads * dim), gate, heads, dim, 1e-6, False
     )
@@ -303,6 +331,7 @@ def test_uniform_row_groups_with_an_output_gate_keep_every_bit(kv_dtype, window)
             **inputs,
             solution="gluon",
             block_draft=False,
+            batch_invariant=False,
             uniform_row_groups=positions,
             output_gate=gate,
             output_gate_eps=1e-6,

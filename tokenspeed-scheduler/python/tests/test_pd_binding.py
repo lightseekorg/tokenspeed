@@ -208,10 +208,6 @@ def test_prefill_under_deferred_allocation_counts_prompts_waiting_for_their_dest
     scheduler.submit_requests(
         [make_spec(rid, [10 * i + 1, 10 * i + 2]) for i, rid in enumerate(rids)]
     )
-    admitted = ExecutionEvent()
-    for rid in rids:
-        admitted.add_event(PD.BootstrappedEvent(rid))
-    scheduler.advance(admitted)
     assert scheduler.next_execution_plan().forward[0].request_ids == rids
     for rid in rids:
         result = ForwardEvent.ExtendResult()
@@ -364,9 +360,8 @@ def test_prefill_role_hands_off_without_the_draft_window():
 
 
 def test_prefill_under_deferred_allocation_holds_its_kv_until_the_destination_is_ready():
-    """Under deferred decode allocation ``PD.BootstrappedEvent`` only admits
-    a prompt; its KV is handed off once ``PD.DestinationReadyEvent`` reports
-    that the Decode destination is allocated."""
+    """Prefill computes without bootstrap and hands off KV only once the
+    decode destination is allocated."""
     cfg = SchedulerConfig()
     cfg.role = SchedulerConfig.Role.P
     cfg.decode_allocation_policy = SchedulerConfig.DecodeAllocationPolicy.Deferred
@@ -392,10 +387,7 @@ def test_prefill_under_deferred_allocation_holds_its_kv_until_the_destination_is
     spec = make_spec("p", [1, 2])
     spec.max_new_tokens = 8
     scheduler.submit_requests([spec])
-    assert not scheduler.next_execution_plan().forward[0].request_ids
-    assert scheduler.bootstrapping_size() == 1
-
-    scheduler.advance(ExecutionEvent().add_event(PD.BootstrappedEvent("p")))
+    assert scheduler.bootstrapping_size() == 0
     assert scheduler.next_execution_plan().forward[0].request_ids == ["p"]
     result = ForwardEvent.ExtendResult()
     result.request_id = "p"
@@ -586,6 +578,38 @@ def test_a_page_aligned_short_prompt_end_keeps_its_state():
     scheduler = Scheduler(make_prefill_state_config(True))
     prefill_and_hand_off(scheduler, "aligned", [1, 2, 3, 4])
     assert prefill_and_hand_off(scheduler, "longer", [1, 2, 3, 4, 5, 6]) == 4
+
+
+def test_max_remote_admissions_per_round_validation():
+    cfg = make_prefill_state_config(False)
+    assert cfg.max_remote_admissions_per_round == 1
+    cfg.max_remote_admissions_per_round = 4
+    with pytest.raises(ValueError, match="D role only"):
+        Scheduler(cfg)
+    cfg.max_remote_admissions_per_round = 0
+    with pytest.raises(ValueError, match="max_remote_admissions_per_round"):
+        Scheduler(cfg)
+
+    decode_cfg = SchedulerConfig()
+    decode_cfg.role = SchedulerConfig.Role.D
+    decode_cfg.prefix_granularity = 4
+    decode_cfg.num_device_pages = 32
+    decode_cfg.num_snapshot_pages = 1
+    decode_cfg.max_retracted_requests = 0
+    decode_cfg.max_scheduled_tokens = 32
+    decode_cfg.max_batch_size = 4
+    decode_cfg.max_resident_requests = 4
+    decode_cfg.disable_l2_cache = True
+    decode_cfg.disable_prefix_cache = True
+    decode_cfg.max_remote_admissions_per_round = 4
+    group = CacheGroupConfig(
+        "tail", 2, 32, AttnKind.SlidingWindow, sliding_window_tokens=2, replayable=True
+    )
+    group.transfer_policy = CacheTransferPolicy.FullSuffix
+    decode_cfg.cache_groups = [group]
+    scheduler = Scheduler(decode_cfg)
+    assert scheduler is not None
+    assert decode_cfg.max_remote_admissions_per_round == 4
 
 
 def test_dropping_short_prompt_ends_takes_the_prefill_role_and_the_in_forward_checkpoint():

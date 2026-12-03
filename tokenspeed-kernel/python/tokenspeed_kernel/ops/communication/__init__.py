@@ -127,6 +127,108 @@ def allreduce_lane_latent_norm(
     )
 
 
+def _iris_ar_rmsnorm_state(
+    group: dist.ProcessGroup, rank: int, max_token_num: int, hidden_dim: int
+):
+    """The group's BF16 Iris all-reduce + RMSNorm state, created on first use.
+
+    Collective on creation: every rank of the group first reaches it in the
+    same call, before graph capture.
+    """
+    from tokenspeed_kernel.ops.communication import iris as iris_ops
+
+    key = (id(group), max_token_num, hidden_dim, torch.bfloat16)
+    state = iris_ops.IRIS_AR_RMSNORM_STATES.get(key)
+    if state is None:
+        state = iris_ops.create_iris_ar_rmsnorm_state(
+            group=group,
+            rank_in_group=rank,
+            max_token_num=max_token_num,
+            hidden_dim=hidden_dim,
+            dtype=torch.bfloat16,
+        )
+        iris_ops.IRIS_AR_RMSNORM_STATES[key] = state
+    return state
+
+
+def moe_combine_allreduce_residual_rmsnorm(
+    route_outputs: torch.Tensor,
+    route_weights: torch.Tensor,
+    shared_outputs: torch.Tensor | None,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    rank: int,
+    group: dist.ProcessGroup,
+    eps: float,
+    max_token_num: int,
+    *,
+    fp8_out: torch.Tensor | None = None,
+    fp8_scales_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """All-reduce a MoE layer's finalized routes, add the residual, RMSNorm.
+
+    ``allreduce_residual_rmsnorm`` on the finalize of this rank's deferred MoE
+    routes, folded into the all-reduce kernel's read of the partial: the
+    routes of a ``moe.apply`` kernel declaring ``deferred_finalize_is_slot_sum``
+    (FP32 top-k slot-order sum, one FMA per route, rounded to BF16), plus the
+    shared expert's rows of the routed launch added and rounded again. Bitwise
+    ``activation.triton.moe_finalize_add_shared`` followed by
+    ``allreduce_residual_rmsnorm``, one launch less.
+
+    Args:
+        route_outputs: BF16 ``[tokens * top_k, hidden]`` route rows in token
+            order (row ``token * top_k + slot``), every row defined (dropped
+            routes hold zeros), contiguous.
+        route_weights: FP32 ``[tokens, top_k]`` route weights, contiguous.
+        shared_outputs: BF16 ``[tokens, hidden]`` shared-expert rows,
+            contiguous, or None.
+        residual: BF16 ``[tokens, hidden]`` residual, contiguous.
+        weight: ``[hidden]`` RMSNorm weight.
+        rank: This rank's index in ``group``.
+        group: The tensor-parallel group the partials are summed over.
+        eps: RMSNorm epsilon.
+        max_token_num: The group's fused all-reduce capacity, as passed to
+            ``allreduce_residual_rmsnorm`` (it keys the shared state).
+        fp8_out: Optional FP8 output of the norm, as for
+            ``allreduce_residual_rmsnorm``; when served, the kernel's
+            epilogue fills it in the same launch.
+        fp8_scales_out: Its scales, as for ``allreduce_residual_rmsnorm``.
+
+    Returns:
+        ``(norm_out, residual_out)``, or None when no fused kernel serves
+        the group and width (only the row-owned Iris kernel on gfx950,
+        TP4/TP8, does): the FP8 outputs are then untouched, and the caller
+        combines and takes ``allreduce_residual_rmsnorm``.
+    """
+    if not current_platform().is_amd:
+        return None
+    from tokenspeed_kernel.ops.communication import iris as iris_ops
+
+    tokens, hidden_dim = residual.shape
+    iris_ops.check_fp8_group_outputs(tokens, hidden_dim, fp8_out, fp8_scales_out)
+    if (
+        group.size() <= 1
+        or tokens > max_token_num
+        or residual.dtype != torch.bfloat16
+        or not residual.is_contiguous()
+    ):
+        return None
+    state = _iris_ar_rmsnorm_state(group, rank, max_token_num, hidden_dim)
+    if not state.supports_moe_combine:
+        return None
+    return iris_ops.iris_moe_combine_allreduce_residual_rmsnorm(
+        state,
+        route_outputs,
+        route_weights,
+        shared_outputs,
+        residual,
+        weight,
+        eps,
+        fp8_out=fp8_out,
+        fp8_scales_out=fp8_scales_out,
+    )
+
+
 def allreduce_residual_rmsnorm(
     input_tensor: torch.Tensor,
     residual: torch.Tensor,
@@ -142,9 +244,31 @@ def allreduce_residual_rmsnorm(
     residual_reduce_scattered: bool = False,
     has_partial_norm_out: bool = False,
     max_sm_to_use: int | None = None,
+    *,
+    fp8_out: torch.Tensor | None = None,
+    fp8_scales_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run fused all-reduce, residual addition, and RMS normalization."""
+    """Run fused all-reduce, residual addition, and RMS normalization.
 
+    Returns ``(norm_out, residual_out, ...)``, or Nones when no fused kernel
+    serves the call (the caller then runs the unfused path).
+
+    ``fp8_out`` (contiguous ``torch.float8_e4m3fn [tokens, hidden]``) and
+    ``fp8_scales_out`` (contiguous FP32 ``[tokens, hidden // 128]``), given
+    together and supported on AMD only, also receive the BF16 ``norm_out``
+    quantized per 128-column group, bitwise as the standalone token-group
+    quantizer's reciprocal form writes it (``iris.fp8_group_quantize_into``):
+    the activation of a following FP8 block-scale GEMM. The row-owned Iris
+    kernel (gfx950, TP4/TP8) writes them in its own launch; the other Iris
+    routes and the symmetric-memory Triton fallback run that quantizer on
+    their norm output. When the call is not served they are untouched.
+    Unlike ``block_quant_fp8``, which replaces the BF16 output, they come in
+    addition to it; the two are exclusive. None means no FP8 output.
+    """
+
+    fp8_requested = fp8_out is not None or fp8_scales_out is not None
+    if fp8_requested and block_quant_fp8:
+        raise ValueError("fp8_out and block_quant_fp8 are exclusive")
     if current_platform().is_amd:
         if (
             block_quant_fp8
@@ -157,6 +281,9 @@ def allreduce_residual_rmsnorm(
         from tokenspeed_kernel.ops.communication import iris as iris_ops
 
         token_num, hidden_dim = input_tensor.shape
+        fp8 = iris_ops.check_fp8_group_outputs(
+            token_num, hidden_dim, fp8_out, fp8_scales_out
+        )
         if (
             input_tensor.is_cuda
             and residual.is_cuda
@@ -171,30 +298,22 @@ def allreduce_residual_rmsnorm(
             and group.size() > 1
             and token_num <= max_token_num
         ):
-            key = (id(group), max_token_num, hidden_dim, input_tensor.dtype)
-            state = iris_ops.IRIS_AR_RMSNORM_STATES.get(key)
-            if state is None:
-                state = iris_ops.create_iris_ar_rmsnorm_state(
-                    group=group,
-                    rank_in_group=rank,
-                    max_token_num=max_token_num,
-                    hidden_dim=hidden_dim,
-                    dtype=input_tensor.dtype,
-                )
-                iris_ops.IRIS_AR_RMSNORM_STATES[key] = state
+            state = _iris_ar_rmsnorm_state(group, rank, max_token_num, hidden_dim)
             norm_out, residual_out = iris_ops.iris_allreduce_residual_rmsnorm(
                 state,
                 input_tensor=input_tensor,
                 residual=residual,
                 weight=weight,
                 eps=eps,
+                fp8_out=fp8_out,
+                fp8_scales_out=fp8_scales_out,
             )
             return norm_out, residual_out, None, None
         from tokenspeed_kernel.ops.communication.triton import (
             symm_allreduce_residual_rmsnorm,
         )
 
-        return symm_allreduce_residual_rmsnorm(
+        result = symm_allreduce_residual_rmsnorm(
             input_tensor=input_tensor,
             residual=residual,
             weight=weight,
@@ -211,6 +330,14 @@ def allreduce_residual_rmsnorm(
             max_sm_to_use=max_sm_to_use,
             launch_with_pdl=False,
         )
+        if fp8 and result[0] is not None:
+            # The symmetric-memory kernel has no FP8 epilogue.
+            iris_ops.fp8_group_quantize_into(
+                result[0].contiguous(), fp8_out, fp8_scales_out
+            )
+        return result
+    if fp8_requested:
+        raise NotImplementedError("FP8 group outputs are served on AMD only")
     return _allreduce_residual_rmsnorm(
         input_tensor=input_tensor,
         residual=residual,
@@ -360,6 +487,7 @@ __all__ = [
     "allreduce_lane_latent_norm",
     "allreduce_lane_latent_norm_supported",
     "allreduce_residual_rmsnorm",
+    "moe_combine_allreduce_residual_rmsnorm",
     "allreduce_sandwich_rmsnorm",
     "prepare_allreduce_fusion",
     "reducescatter_residual_rmsnorm",

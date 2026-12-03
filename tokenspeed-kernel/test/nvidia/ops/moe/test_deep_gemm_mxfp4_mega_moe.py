@@ -33,6 +33,11 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_fp8_groups,
+    dequantize_mxfp4,
+    fake_quantize_fp8_groups,
+)
 from tokenspeed_kernel.ops.moe import (
     deep_gemm,
     moe_apply,
@@ -65,32 +70,11 @@ def group(tmp_path_factory):
     dist.destroy_process_group()
 
 
-def _dequant(packed, scales):
-    levels = torch.tensor(
-        [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6],
-        device=packed.device,
-    )
-    codes = torch.stack((packed & 15, packed >> 4), -1).flatten(-2).long()
-    sf = torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
-    return levels[codes] * sf
-
-
 def _fp8(x):
-    if not x.numel():
-        return x
-    groups = x.reshape(x.shape[0], -1, 32)
-    scale = torch.exp2(
-        torch.ceil(torch.log2(groups.abs().amax(-1).clamp_min(1e-4) / 448))
+    """MXFP8 round trip of the staged activations (amax floor 1e-4)."""
+    return fake_quantize_fp8_groups(
+        x, 32, power_of_two_scale=True, min_scale=1e-4 / 448
     )
-    return (
-        (groups / scale.unsqueeze(-1)).to(torch.float8_e4m3fn).float()
-        * scale.unsqueeze(-1)
-    ).reshape_as(x)
-
-
-def _dequant_fp8(weights, scales):
-    scale = torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
-    return weights.float() * scale
 
 
 class Experts(nn.Module):
@@ -132,7 +116,7 @@ class Experts(nn.Module):
             if not rows.numel():
                 continue
             gate, up = (
-                (xq[rows] @ _dequant(w13[expert], sf13[expert]).T)
+                (xq[rows] @ dequantize_mxfp4(w13[expert], sf13[expert]).T)
                 .to(torch.bfloat16)
                 .float()
                 .chunk(2, -1)
@@ -140,7 +124,7 @@ class Experts(nn.Module):
             # DeepGEMM rounds FC1 to BF16 and applies routing weights before
             # quantizing the intermediate activation for FC2.
             inter = _fp8(F.silu(gate) * up * scores[rows, slots, None])
-            value = inter @ _dequant(w2[expert], sf2[expert]).T
+            value = inter @ dequantize_mxfp4(w2[expert], sf2[expert]).T
             result.index_add_(0, rows, value)
         return result
 
@@ -345,7 +329,7 @@ def test_heterogeneous_dp_graph_replay_with_shared_expert(group, monkeypatch):
         routed = experts.reference(x, ids, scores)
         xq = _fp8(x.float())
         gate, up = (
-            (xq @ _dequant_fp8(ref_gate_up, ref_gate_up_scale).T)
+            (xq @ dequantize_fp8_groups(ref_gate_up, ref_gate_up_scale, 32).T)
             .to(torch.bfloat16)
             .float()
             .chunk(2, -1)
@@ -353,7 +337,7 @@ def test_heterogeneous_dp_graph_replay_with_shared_expert(group, monkeypatch):
         # DeepGEMM rounds the linear accumulators to BF16, then keeps the
         # SwiGLU result in FP32 until its per-row FP8 scale and cast.
         shared_inter = _fp8(F.silu(gate) * up)
-        shared = shared_inter @ _dequant_fp8(ref_down, ref_down_scale).T
+        shared = shared_inter @ dequantize_fp8_groups(ref_down, ref_down_scale, 32).T
         expected = routed + shared
 
         run = partial(

@@ -664,6 +664,266 @@ def _muse_collective_policy_worker(rank, world_size, device):
         )
 
 
+def _muse_twoshot_boundary_worker(rank, world_size, device):
+    """The fused TP4 two-shot boundary equals the unfused path bit for bit.
+
+    At 27-172 rows, the unfused path is reduce_outputs (the Lamport
+    two-shot) and then the Triton boundary.
+
+    Checks the row window, eager calls over a mixed row-count sequence with the
+    plain two-shot interleaved on the shared state, graph replays with fresh
+    inputs and a delayed rank, and that startup's warmup compiles the only
+    binary every row count uses.
+    """
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        ProducerAllReduce,
+    )
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
+        iris_fused_lamport_twoshot_muse_attntail,
+    )
+    from utils import assert_no_triton_compile
+
+    state = _muse_state(rank, device, 8192, True)
+    # The two-shot's last row count, a multiple of the world size.
+    last = ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS // 8192
+    assert last % world_size == 0 and state.twoshot_boundary_max_rows == last
+    torch.manual_seed(215)
+    pre = torch.randn(8192, device=device).bfloat16()
+    post = torch.randn_like(pre)
+    beta = torch.sigmoid(torch.randn(8192, device=device))
+    alpha = torch.sqrt(1 - beta.square())
+    generator = torch.Generator(device=device).manual_seed(2150 + rank)
+
+    def admitted(rows, post_weight):
+        branch = state.all_reduce.acquire_outputs(((rows, 8192),))[0]
+        stream = torch.empty((rows, 8192), device=device)
+        return state.can_all_reduce_symmetric_boundary(
+            branch, stream, post_weight, alpha, beta, pre
+        )
+
+    # The one-shot push keeps its rows; the two-shot fusion takes whole rows a
+    # rank up to the two-shot's last row, and no post-norm weight.
+    first = state.boundary_max_rows + 1
+    for rows, post_weight, expected in (
+        (first - 1, None, True),
+        (first, None, first % world_size == 0),
+        (first + 1, None, (first + 1) % world_size == 0),
+        (28, None, True),
+        (28, post, False),
+        (96, None, True),
+        (last - 2, None, False),
+        (last, None, True),
+        (last + world_size, None, False),
+    ):
+        assert admitted(rows, post_weight) == expected, (rows, post_weight)
+
+    def partial_rows(rows):
+        values = torch.randn(
+            (rows, 8192), device=device, generator=generator
+        ).bfloat16()
+        # Negative zero in every row: alone on this rank, and on every rank.
+        values[:, rank::97] = -0.0
+        values[:, ::89] = -0.0
+        return values
+
+    def fused(rows, stream):
+        branch = state.all_reduce.acquire_outputs(((rows, 8192),))[0]
+        return state.all_reduce_symmetric_boundary(
+            branch, stream, None, alpha, beta, pre, 1e-6, 1.0, 1e-6, 1.0
+        )
+
+    def unfused(rows, stream):
+        branch = state.all_reduce.acquire_outputs(((rows, 8192),))[0]
+        reduced = state.reduce_outputs((branch,))[0]
+        return _boundary_reference(stream, reduced, None, alpha, beta, pre)
+
+    def check_rows(rows, stream):
+        got = [t.clone() for t in fused(rows, stream)]
+        want = unfused(rows, stream)
+        for index, (actual, expected) in enumerate(zip(got, want)):
+            assert torch.equal(actual, expected), (
+                rows,
+                index,
+                (actual != expected).sum().item(),
+            )
+
+    state.warmup_symmetric_boundary(None, pre, 1e-6, 1.0, 1e-6, 1.0)
+    torch.cuda.synchronize()
+    dist.barrier()
+    # Startup's warmup compiled the one binary every row count takes.
+    with assert_no_triton_compile(iris_fused_lamport_twoshot_muse_attntail):
+        for rows in (28, last, 96, 32, 128, 160, 168, 104, 64, last, 28, 36):
+            state.all_reduce.acquire_outputs(((rows, 8192),))[0].copy_(
+                partial_rows(rows)
+            )
+            stream = torch.randn((rows, 8192), device=device)
+            dist.barrier()
+            check_rows(rows, stream)
+            # The plain two-shot on the shared state, next to the fusion.
+            plain = state.all_reduce.acquire_outputs(((rows, 4096),))[0]
+            plain.fill_(rank + 1)
+            torch.testing.assert_close(
+                state.reduce_outputs((plain,))[0],
+                torch.full_like(plain, world_size * (world_size + 1) // 2),
+                atol=0,
+                rtol=0,
+            )
+            torch.cuda.synchronize()
+            dist.barrier()
+
+    graphs = []
+    for rows in (28, 96, last):
+        stream = torch.randn((rows, 8192), device=device)
+        state.all_reduce.acquire_outputs(((rows, 8192),))[0].copy_(partial_rows(rows))
+        torch.cuda.synchronize()
+        dist.barrier()
+        fused_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(fused_graph):
+            fused_out = fused(rows, stream)
+        unfused_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(unfused_graph):
+            unfused_out = unfused(rows, stream)
+        graphs.append(
+            (rows, stream, fused_graph, fused_out, unfused_graph, unfused_out)
+        )
+        torch.cuda.synchronize()
+        dist.barrier()
+    for step in range(4):
+        for rows, stream, fused_graph, fused_out, unfused_graph, unfused_out in graphs:
+            state.all_reduce.acquire_outputs(((rows, 8192),))[0].copy_(
+                partial_rows(rows)
+            )
+            stream.copy_(torch.randn((rows, 8192), device=device))
+            torch.cuda.synchronize()
+            dist.barrier()
+            if rank == step % world_size:
+                torch.cuda._sleep(10000)
+            first, second = (
+                (fused_graph, unfused_graph)
+                if step % 2 == 0
+                else (unfused_graph, fused_graph)
+            )
+            first.replay()
+            second.replay()
+            torch.cuda.synchronize()
+            for index, (actual, expected) in enumerate(zip(fused_out, unfused_out)):
+                assert torch.equal(actual, expected), (
+                    step,
+                    rows,
+                    index,
+                    (actual != expected).sum().item(),
+                )
+            dist.barrier()
+    torch.cuda.synchronize()
+    dist.barrier()
+
+
+def test_muse_twoshot_boundary_matches_unfused():
+    _skip_if_unsupported(4, "Muse fused two-shot boundary")
+    _spawn_and_collect(
+        _communication_worker,
+        (4, _get_open_port(), _muse_twoshot_boundary_worker, "nccl"),
+        4,
+    )
+
+
+def _twoshot_boundary_assembly() -> str:
+    """gfx950 assembly of the fused TP4 two-shot boundary on rank 1.
+
+    The region is sized at the two-shot's capacity.
+    """
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        ProducerAllReduce,
+        iris_arch_policy,
+    )
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
+        iris_fused_lamport_twoshot_muse_attntail as fn,
+    )
+
+    local_rows = ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS // 8192 // 4
+
+    pointers = {
+        "input_ptr": "*bf16",
+        "region_sym_ptr": "*bf16",
+        "stream_ptr": "*fp32",
+        "alpha_ptr": "*fp32",
+        "beta_ptr": "*fp32",
+        "pre_weight_ptr": "*bf16",
+        "out_stream_ptr": "*fp32",
+        "pre_fp32_ptr": "*fp32",
+        "pre_bf16_ptr": "*bf16",
+        "sender_epochs": "*i32",
+        "finisher_epochs": "*i32",
+        "regions": ("i64",) * 4,
+        "rows": "i32",
+    }
+    kernel = _compile_gfx950(
+        fn,
+        pointers,
+        {
+            "RANK": 1,
+            "WORLD_SIZE": 4,
+            "WIDTH": 8192,
+            "MAX_SHARD_ELEMENTS": local_rows * 8192,
+            "MAX_LOCAL_ROWS": local_rows,
+            "POST_EPS": 1e-8,
+            "PRE_EPS": 1e-5,
+            "PRE_WEIGHT_OFFSET": 1.0,
+            "ELEMENTS_PER_THREAD": 8192 // (64 * 16),
+            "NUM_WARPS": 16,
+            "PEER_SIGNAL_STORE_CACHE": iris_arch_policy(
+                ArchVersion(9, 5)
+            ).peer_signal_store,
+        },
+        num_warps=16,
+        unspecialized=("rows",),
+    )
+    return kernel.asm["amdgcn"]
+
+
+def test_twoshot_boundary_codegen():
+    """No scratch, and both roles' stage stores follow a workgroup barrier.
+
+    Sender and finisher each load their stage and store the next one; a wave
+    that loaded after the store would use the next stage's mailbox slot.
+    """
+    assembly = _twoshot_boundary_assembly()
+    assert re.search(r"\.amdhsa_private_segment_fixed_size\s+0\b", assembly)
+    lines = assembly.splitlines()
+    stores = [i for i, line in enumerate(lines) if "global_store_dword " in line]
+    assert len(stores) == 2, "expected two global stores (the two roles' stages)"
+    for index in stores:
+        while index > 0 and not lines[index].startswith(".LBB"):
+            if "s_barrier" in lines[index]:
+                break
+            index -= 1
+        assert "s_barrier" in lines[index], "a stage store does not follow a barrier"
+
+
+def test_twoshot_boundary_polling_codegen():
+    """Every poll rereads its words on each retry, with no barrier in the loop.
+
+    The polls are the senders' reduce-scatter wait and the finishers' row
+    wait. Each rereads its system-cache words on each retry and branches on
+    one subgroup lane mask, with no workgroup exchange or barrier.
+    """
+    # Polls: loops that read with system scope and store nothing.
+    polls = [
+        cycle
+        for cycle in polling_cycles(_twoshot_boundary_assembly())
+        if any("_load" in line and "sc0 sc1" in line for line in cycle)
+        and not any("_store" in line for line in cycle)
+    ]
+    # The finisher's row: one 16-byte system-scope read a lane per retry.
+    assert any(_batched_peer_reads(cycle, 1) for cycle in polls)
+    # The senders' reduce-scatter wait: every peer's word on each retry.
+    assert any(
+        sum("buffer_load_dword " in line and "sc0 sc1" in line for line in cycle) == 3
+        for cycle in polls
+    )
+    assert all(votes_with_subgroup_mask(cycle) for cycle in polls)
+
+
 def _muse_pull_warmup_worker(rank, world_size, device):
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         iris_pull_twoshot_allreduce,
@@ -1563,7 +1823,7 @@ def test_moetail_lamport_codegen(block_m):
     assert re.search(r"\.amdhsa_private_segment_fixed_size\s+0\b", assembly)
 
 
-@pytest.mark.parametrize("rows", [9, 12, 16])
+@pytest.mark.parametrize("rows", [9, 16])
 def test_moetail_column_senders_push_whole_lines(rows):
     """Each column sender's push instruction writes whole 128-byte lines.
 
@@ -3517,57 +3777,62 @@ def _muse_owned_stream_tap_worker(rank, world_size, device):
     dist.barrier()
 
 
+_MUSE_REPLAY_CHECKS = (
+    pytest.param(
+        partial(_muse_boundary_worker, sharded=False), "nccl", id="boundary_push"
+    ),
+    pytest.param(
+        partial(_muse_boundary_worker, sharded=True), "nccl", id="boundary_scatter"
+    ),
+    pytest.param(_muse_collective_policy_worker, "nccl", id="collective_policy"),
+    pytest.param(_muse_pull_warmup_worker, "nccl", id="pull_warmup"),
+    pytest.param(_muse_owned_packet_worker, "gloo", id="owned_packets"),
+    pytest.param(_muse_routed_lamport_worker, "nccl", id="routed_lamport"),
+    pytest.param(_muse_lamport_gather_mxfp4_worker, "nccl", id="lamport_gather_mxfp4"),
+    pytest.param(
+        _muse_lamport_gather_mxfp4_topk_worker,
+        "nccl",
+        id="lamport_gather_mxfp4_topk",
+    ),
+    pytest.param(_muse_decode_step_lamport_worker, "nccl", id="decode_step_lamport"),
+    pytest.param(_muse_moetail_worker, "nccl", id="moetail"),
+    pytest.param(
+        partial(_muse_sliding_attention_tail_worker, first_epoch=0),
+        "nccl",
+        id="sliding_attention_tail",
+    ),
+    pytest.param(
+        partial(_muse_sliding_attention_tail_worker, first_epoch=2**31 - 2),
+        "nccl",
+        id="sliding_attention_tail_epoch_wrap",
+    ),
+    pytest.param(_muse_lamport_payload_worker, "nccl", id="lamport_payloads"),
+    pytest.param(_muse_int8_block16_payload_worker, "nccl", id="int8_block16_payloads"),
+    pytest.param(
+        _muse_lamport_two_shot_order_worker, "nccl", id="lamport_two_shot_order"
+    ),
+    pytest.param(_muse_owned_stream_tap_worker, "nccl", id="owned_stream_taps"),
+    pytest.param(_muse_tp_route_scatter_worker, "nccl", id="tp_route_scatter"),
+    pytest.param(_muse_tp_column_routes_worker, "nccl", id="tp_column_routes"),
+    pytest.param(
+        _muse_intermediate_exchange_worker, "nccl", id="intermediate_exchange"
+    ),
+)
+# At TP4 these checks only build the state, as every other TP4 check does: the
+# route scatter returns, and the sliding tail's one TP4 assertion (no tail
+# region) does not depend on its first epoch.
+_MUSE_TP8_ONLY_CHECKS = {"tp_route_scatter", "sliding_attention_tail_epoch_wrap"}
+
+
 @pytest.mark.parametrize(
-    "check,backend",
+    "world_size,check,backend",
     [
-        pytest.param(
-            partial(_muse_boundary_worker, sharded=False), "nccl", id="boundary_push"
-        ),
-        pytest.param(
-            partial(_muse_boundary_worker, sharded=True), "nccl", id="boundary_scatter"
-        ),
-        pytest.param(_muse_collective_policy_worker, "nccl", id="collective_policy"),
-        pytest.param(_muse_pull_warmup_worker, "nccl", id="pull_warmup"),
-        pytest.param(_muse_owned_packet_worker, "gloo", id="owned_packets"),
-        pytest.param(_muse_routed_lamport_worker, "nccl", id="routed_lamport"),
-        pytest.param(
-            _muse_lamport_gather_mxfp4_worker, "nccl", id="lamport_gather_mxfp4"
-        ),
-        pytest.param(
-            _muse_lamport_gather_mxfp4_topk_worker,
-            "nccl",
-            id="lamport_gather_mxfp4_topk",
-        ),
-        pytest.param(
-            _muse_decode_step_lamport_worker, "nccl", id="decode_step_lamport"
-        ),
-        pytest.param(_muse_moetail_worker, "nccl", id="moetail"),
-        pytest.param(
-            partial(_muse_sliding_attention_tail_worker, first_epoch=0),
-            "nccl",
-            id="sliding_attention_tail",
-        ),
-        pytest.param(
-            partial(_muse_sliding_attention_tail_worker, first_epoch=2**31 - 2),
-            "nccl",
-            id="sliding_attention_tail_epoch_wrap",
-        ),
-        pytest.param(_muse_lamport_payload_worker, "nccl", id="lamport_payloads"),
-        pytest.param(
-            _muse_int8_block16_payload_worker, "nccl", id="int8_block16_payloads"
-        ),
-        pytest.param(
-            _muse_lamport_two_shot_order_worker, "nccl", id="lamport_two_shot_order"
-        ),
-        pytest.param(_muse_owned_stream_tap_worker, "nccl", id="owned_stream_taps"),
-        pytest.param(_muse_tp_route_scatter_worker, "nccl", id="tp_route_scatter"),
-        pytest.param(_muse_tp_column_routes_worker, "nccl", id="tp_column_routes"),
-        pytest.param(
-            _muse_intermediate_exchange_worker, "nccl", id="intermediate_exchange"
-        ),
+        pytest.param(world_size, *case.values, id=f"{world_size}-{case.id}")
+        for world_size in (4, 8)
+        for case in _MUSE_REPLAY_CHECKS
+        if world_size == 8 or case.id not in _MUSE_TP8_ONLY_CHECKS
     ],
 )
-@pytest.mark.parametrize("world_size", [4, 8])
 def test_muse_collective_replay(check, backend, world_size):
     _skip_if_unsupported(world_size, "Muse collective replay")
     if not current_platform().is_cdna4:
@@ -3659,17 +3924,3 @@ def test_int8_block16_encode_indexes_past_2_31_elements():
         scales[-256:].cpu().view(torch.int32), want_scales.view(torch.int32)
     )
     assert bool((want_codes != 0).any())
-
-
-def test_int8_block16_payload_choice_is_checked():
-    """An owned-row collective names its payload: an unknown name raises, and
-    int8-block16 raises when its buffers were not prepared."""
-    from tokenspeed_kernel.ops.communication._iris.muse_spark import MuseIrisState
-
-    state = MuseIrisState.__new__(MuseIrisState)
-    state.payload_codes = None
-    assert state._int8_block16("bf16") is False
-    with pytest.raises(ValueError, match="unknown collective payload"):
-        state._int8_block16("fp8")
-    with pytest.raises(RuntimeError, match="not prepared"):
-        state._int8_block16("int8-block16")

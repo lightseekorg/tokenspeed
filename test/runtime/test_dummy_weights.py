@@ -174,3 +174,75 @@ def test_the_dummy_loader_derives_the_kimi_k25_text_model(monkeypatch):
         device_config=SimpleNamespace(device="cpu"),
     )
     assert derived == [True]
+
+
+class _PairedWeights(nn.Module):
+    """Quantized owners whose scales must survive the final generic fill."""
+
+    def __init__(self):
+        super().__init__()
+        # Register scales first to exercise initialization independent of order.
+        self.scale = nn.Parameter(torch.full((4, 1), float("nan")), requires_grad=False)
+        self.weight = nn.Parameter(
+            torch.empty((4, 4), dtype=torch.float8_e4m3fn), requires_grad=False
+        )
+        self.weight.dummy_initializer = self._initialize_pair
+        self.scale.dummy_initializer = lambda param, generator: None
+        self.initializations = 0
+        self.prepared = None
+
+    def _initialize_pair(self, param, generator):
+        self.initializations += 1
+        param.data.copy_(torch.arange(16).reshape(4, 4).to(param.dtype))
+        self.scale.data.fill_(0.25)
+
+    def process_weights_after_loading(self, module):
+        self.prepared = self.weight.float() * self.scale
+
+
+def test_custom_dummy_operands_are_initialized_once_and_preserved(monkeypatch):
+    from tokenspeed.runtime.model_loader.weight_utils import initialize_dummy_weights
+
+    model = _PairedWeights()
+    pointers = [p.data_ptr() for p in model.parameters()]
+    # Constructors can seed ordinary weights before handing off to the loader.
+    initialize_dummy_weights(model)
+    assert model.initializations == 0
+    monkeypatch.setattr(loader, "_initialize_model", lambda *args: model)
+    loader.DummyModelLoader(LoadConfig()).load_model(
+        model_config=SimpleNamespace(dtype=torch.float32),
+        device_config=SimpleNamespace(device="cpu"),
+    )
+    assert model.initializations == 1
+    assert torch.equal(model.prepared, torch.arange(16).reshape(4, 4) * 0.25)
+    assert torch.equal(model.prepared, model.weight.float() * model.scale)
+    assert [p.data_ptr() for p in model.parameters()] == pointers
+    # A later generic fill must neither replay the custom initializer nor
+    # replace values subsequently installed by a checkpoint update.
+    model.weight.data.fill_(2)
+    model.scale.data.fill_(0.5)
+    initialize_dummy_weights(model)
+    assert model.initializations == 1
+    assert torch.all(model.weight.float() == 2)
+    assert torch.all(model.scale == 0.5)
+
+
+def test_tagged_buffers_keep_the_generic_dummy_fill():
+    from tokenspeed.runtime.model_loader.weight_utils import initialize_dummy_weights
+
+    class _TaggedBuffer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.empty(4, 4))
+            # A buffer is not visited by initialize_dummy_integer_weights, so it
+            # must not be skipped by the generic fill just because it carries
+            # the attribute.
+            self.register_buffer("scale", torch.full((4,), float("nan")))
+            self.scale.dummy_initializer = lambda param, generator: None
+
+    model = _TaggedBuffer()
+    initialize_dummy_integer_weights(model)
+    assert torch.isnan(model.scale).all()
+    initialize_dummy_weights(model)
+    assert torch.isfinite(model.scale).all()
+    assert torch.all(model.scale.abs() <= 1e-3)

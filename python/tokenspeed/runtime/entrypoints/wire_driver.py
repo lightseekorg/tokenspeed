@@ -40,6 +40,7 @@ import threading
 import time
 import uuid
 
+import msgspec
 from tokenspeed_engine import FrontendListener
 
 from tokenspeed.runtime.engine import zmq_wire
@@ -47,6 +48,7 @@ from tokenspeed.runtime.engine.io_struct import (
     MsgpackEncoder,
     TokenizedGenerateReqInput,
 )
+from tokenspeed.runtime.engine.request_timing import RequestTiming
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
 # How long one message may wait for an engine's socket.
@@ -91,6 +93,10 @@ class Completion:
     # Prompt tokens served from the prefix cache.
     cached_tokens: int = 0
     output_token_logprobs: list[float] = dataclasses.field(default_factory=list)
+    output_full_vocab_topk: bytes = b""
+    _full_vocab_chunks: list[bytes] = dataclasses.field(
+        default_factory=list, init=False, repr=False
+    )
     # Selected-token cumulative probability diagnostics, parallel to logprobs.
     output_token_cumulative_probs: list[float] = dataclasses.field(default_factory=list)
     # The prompt logprobs (None for the first position) and their tokens.
@@ -98,6 +104,8 @@ class Completion:
     # With speculative decoding: verify rounds, and accepted tokens per round.
     spec_verify_ct: int | None = None
     accept_draft_tokens: float | None = None
+    # Backend timing supplied by the terminal chunk, when supported.
+    request_timing: RequestTiming | None = None
 
     def add(self, chunk: dict) -> None:
         cumulative_probs = chunk["output_token_cumulative_probs"]
@@ -110,6 +118,11 @@ class Completion:
             )
         self.output_ids.extend(chunk["output_ids"])
         self.output_token_logprobs.extend(chunk["output_token_logprobs"])
+        if chunk["output_full_vocab_topk"]:
+            self._full_vocab_chunks.append(chunk["output_full_vocab_topk"])
+        if chunk["finish_reason"] is not None:
+            self.output_full_vocab_topk = b"".join(self._full_vocab_chunks)
+            self._full_vocab_chunks.clear()
         self.output_token_cumulative_probs.extend(cumulative_probs)
         self.finish_reason = chunk["finish_reason"]
         self.finish_details = chunk["finish_details"]
@@ -121,6 +134,9 @@ class Completion:
             self.input_token_logprobs = chunk["input_token_logprobs"]
         self.spec_verify_ct = chunk["spec_verify_ct"]
         self.accept_draft_tokens = chunk["accept_draft_tokens"]
+        timing = chunk.get("request_timing")
+        if timing is not None:
+            self.request_timing = msgspec.convert(timing, type=RequestTiming)
 
 
 class WireDriver:
@@ -246,6 +262,20 @@ class WireDriver:
                 completions[rid].add(chunk)
                 if chunk["finish_reason"] is not None:
                     unfinished.discard(rid)
+        for request in requests:
+            if request.return_full_vocab_topk:
+                completion = completions[request.rid]
+                expected_bytes = (
+                    len(completion.output_ids) * 4 * (2 + 2 * request.top_logprobs_num)
+                )
+                received_bytes = len(completion.output_full_vocab_topk)
+                if received_bytes != expected_bytes:
+                    raise ValueError(
+                        f"Request {request.rid}: full-vocabulary output has "
+                        f"{received_bytes} bytes, expected {expected_bytes} for "
+                        f"{len(completion.output_ids)} delivered tokens "
+                        f"with K={request.top_logprobs_num}"
+                    )
         return [completions[request.rid] for request in requests]
 
     def control(self, operation) -> list:

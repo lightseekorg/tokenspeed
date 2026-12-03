@@ -35,6 +35,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import torch.distributed as dist
+from tokenspeed_kernel.platform import current_platform
 
 try:
     import flashinfer.autotuner as _autotuner
@@ -44,6 +45,7 @@ except ImportError:
 __all__ = [
     "autotune",
     "autotune_cache_path",
+    "extra_warmup_forward_rows",
     "get_autotune_max_num_tokens",
     "is_autotuning",
     "is_warming_up",
@@ -63,6 +65,10 @@ _AUTOTUNE_CACHE_DIR_ENV = "TOKENSPEED_FLASHINFER_AUTOTUNE_CACHE_DIR"
 _autotune_max_num_tokens = _DEFAULT_AUTOTUNE_MAX_NUM_TOKENS
 _autotune_process_group: dist.ProcessGroup | None = None
 _warmup_enabled: ContextVar[bool] = ContextVar("kernel_warmup_enabled", default=False)
+
+# A max-budget forward does not reach gfx950's small-row GEMV and gather
+# families: one, two and four rows, one 16-row tile, and several tiles.
+_CDNA4_EXTRA_WARMUP_FORWARD_ROWS = (1, 2, 4, 16, 128)
 
 # These token-row GEMMs use native input-derived buckets. Small-M BF16 has
 # its own bounded discovery, while MoE already receives the token ceiling.
@@ -101,6 +107,18 @@ def kernel_warmup(*, enabled: bool) -> Generator[None]:
 def is_warming_up() -> bool:
     """Return whether kernel warmup is enabled in the current context."""
     return _warmup_enabled.get()
+
+
+def extra_warmup_forward_rows(max_rows: int) -> tuple[int, ...]:
+    """Return extra platform row counts below an already-warmed full-budget size.
+
+    ``max_rows`` is an exclusive bound: the caller separately runs a
+    full-budget forward at that row count. The result contains only smaller
+    row classes that need eager warmup, and is empty off CDNA4.
+    """
+    if not current_platform().is_cdna4:
+        return ()
+    return tuple(rows for rows in _CDNA4_EXTRA_WARMUP_FORWARD_ROWS if rows < max_rows)
 
 
 @functools.cache
@@ -163,6 +181,7 @@ def _reuse_autotune_cache():
         inputs=None,
         *,
         require_profiling_policy: bool = False,
+        profiling_candidates=None,
         validation_profile=None,
     ):
         with tuner._lock:
@@ -181,6 +200,7 @@ def _reuse_autotune_cache():
                     tuning_config,
                     inputs=inputs,
                     require_profiling_policy=require_profiling_policy,
+                    profiling_candidates=profiling_candidates,
                     validation_profile=validation_profile,
                 )
             finally:
@@ -298,19 +318,17 @@ def set_autotune_max_num_tokens(num_tokens: int) -> None:
     resolve to the wrong bucket.
 
     Args:
-        num_tokens: Largest token count a single forward can carry (the
-            runtime's ``chunked_prefill_size``). Raised to flashinfer's own
-            default floor when smaller.
+        num_tokens: Token ceiling supplied by the runtime at startup.
     """
     global _autotune_max_num_tokens
-    _autotune_max_num_tokens = max(int(num_tokens), _DEFAULT_AUTOTUNE_MAX_NUM_TOKENS)
+    _autotune_max_num_tokens = int(num_tokens)
 
 
 def get_autotune_max_num_tokens() -> int:
     """Token ceiling for MoE and token-row GEMM tuning buckets.
 
     Returns:
-        The value set by :func:`set_autotune_max_num_tokens`, or the default floor.
+        The configured token ceiling, or the default before startup configuration.
     """
     return _autotune_max_num_tokens
 

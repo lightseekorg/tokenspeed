@@ -111,6 +111,7 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
 
     comm = SimpleNamespace(
         defer_finalize=False,
+        acquire_shared_output=lambda num_tokens: None,
         shared_rs=shared_rs,
         inject_residual=inject_residual,
         routed_ar_fusion=routed_ar_fusion,
@@ -145,7 +146,7 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         packed_input_projection_weight=None,
         shared_experts=lambda hs, down_out=None: hs,
         routed_expert_down_proj=lambda hs: (hs, None),
-        experts=SimpleNamespace(_situ_output_buffer=None),
+        experts=SimpleNamespace(supports_out=True, supports_defer_topk_reduce=True),
         _routed_experts=lambda *a, **k: hidden,
     )
 
@@ -413,7 +414,8 @@ def test_row_sharded_moe_tail_selection_and_fallback(
             "overlap": capture_mode,
         }
     ]
-    assert moe.experts._situ_output_buffer is (routed if producer_direct else None)
+    out = moe._routed_experts.call_args.kwargs["out"]
+    assert out is (routed if producer_direct else None)
     moe.shared_experts.assert_called_once_with(
         prefix, down_out=shared if producer_direct else None
     )
@@ -884,7 +886,7 @@ def test_decode_top_k_slot_rows_reduce_in_the_moe_all_reduce(
         moe, prefix, prefix, rows, rows, prefix_is_sharded=False
     )
 
-    assert moe.experts._situ_defer_topk_reduce is True
+    assert moe._routed_experts.call_args.kwargs["defer_topk_reduce"] is True
     assert all(call.args[0] is routed for call in can_gather.call_args_list)
     moe.iris_state.reduce_moe.assert_called_once_with(
         (routed, shared), routed_partials=slots, shared_owned_columns=gathered
@@ -993,6 +995,8 @@ def test_fused_routing_hands_its_sort_to_the_experts(rows):
             mod.TopKOutputFormat.STANDARD,
             rows,
             rows,
+            None,
+            False,
         )
     ((topk_output, sorted_routes),) = handed
     if rows < 8:
@@ -1073,9 +1077,12 @@ def test_fused_routing_carries_the_shared_down_projection(monkeypatch, rows):
             mod.TopKOutputFormat.STANDARD,
             rows,
             rows,
+            None,
+            False,
         )
-    # 8 through 128 rows ride the routing launch; the rest project first.
-    carried = 8 <= rows <= 128
+    # Every row count the launch routes carries the projection; the rest
+    # project first.
+    carried = rows in _SORTED_ROUTE_ROWS
     assert order == (["experts"] if carried else ["shared_down", "experts"])
     assert shared_partial is shared_out
     torch.testing.assert_close(
