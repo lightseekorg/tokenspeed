@@ -92,20 +92,6 @@ class FullSamplingBackendBase(PooledSamplingBackend):
             (pool_rows,), dtype=torch.bfloat16, device=config.device
         )
 
-    def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
-        return [
-            self._temperature_pool[slot],
-            self._top_k_pool[slot],
-            self._top_p_pool[slot],
-            self._seed_pool[slot],
-            self._counts[slot],
-            self._logit_bias[slot],
-            self._min_p_pool[slot],
-            self._freq_pen_pool[slot],
-            self._pres_pen_pool[slot],
-            self._rep_pen_pool[slot],
-        ]
-
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         super()._reset_slot(pool_idx, sp)
         self._min_p_pool[pool_idx].fill_(float(sp.min_p))

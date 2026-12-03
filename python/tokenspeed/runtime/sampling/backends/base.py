@@ -197,7 +197,6 @@ class SamplingBackend(ABC):
 
     # Admission checks this exclusive bound. None means the backend handles
     # every positive finite top_k itself, before writing device scalars.
-    requires_greedy_sampling: bool = False
     top_k_exclusive_max: int | None = 128
     # Backends whose verify() takes draft trees (tree=TreeVerifyBatch).
     supports_tree_verify: bool = False

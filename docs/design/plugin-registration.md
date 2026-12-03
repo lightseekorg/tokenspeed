@@ -49,14 +49,6 @@ registrations follow the same declaration/implementation boundary. Their native
 names remain known before optional implementations are imported, so duplicate
 names and permitted overrides do not depend on import order.
 
-Ascend sampling backends may inherit `AscendFullSamplingBackend`. Override
-`_local_probs` to transform local logits while retaining the existing sampler,
-or `_sample_local` and `_verify_local` to select tokens directly. The verify
-method writes the number of accepted drafts; the host adds the bonus token
-once, then gathers or broadcasts outputs and updates per-request counts.
-A backend that always takes argmax declares `requires_greedy_sampling = True`
-so ingress rejects stochastic requests before they enter a shared graph.
-
 Tests that inspect backend capabilities resolve the declaration through the same
 registry lookup as runtime consumers. Tests simulating another platform declare
 each backend choice they exercise, including backends expected to reject the

@@ -170,37 +170,59 @@ def test_sampling_with_nan_detection_is_graph_safe(verify, implicit_cap, top_k):
     assert torch.isfinite(output.next_token_logprobs.cpu()).all()
 
 
-def test_ascend_slot_image_carries_counts_and_sampling_parameters():
-    from tokenspeed.runtime.sampling.backends.ascend_full import (
-        AscendFullSamplingBackend,
-    )
+@pytest.mark.parametrize("verify", [False, True], ids=["sample", "verify"])
+@pytest.mark.parametrize("logprobs", [False, True], ids=["no_logprobs", "logprobs"])
+def test_ascend_full_dispatches_prepare_sampling_scores_dtype(
+    monkeypatch, verify, logprobs
+):
+    import tokenspeed.runtime.sampling.backends.ascend_full as ascend_full
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
-    config = SamplingBackendConfig(
-        synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
-        sampling_stream="batch",
-        logprob_order="torch",
-        npu_sampling_top_p_top_k_cap=False,
-        device="npu",
-        vocab_size=128,
-        max_req_pool_size=3,
-        max_bs=3,
-        enable_tp_sync=False,
+    seen = []
+    real_prepare = ascend_full.prepare_sampling_scores
+
+    def spy_prepare(*args, **kwargs):
+        seen.append(args[0].dtype)
+        return real_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(ascend_full, "prepare_sampling_scores", spy_prepare)
+
+    vocab = 128
+    width = 4 if verify else 1
+    backend = ascend_full.AscendFullSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            enable_speculative_sampling=False,
+            sampling_stream="batch",
+            logprob_order="torch",
+            npu_sampling_top_p_top_k_cap=False,
+            max_bs=1,
+            max_draft_tokens_per_req=width,
+            max_req_pool_size=1,
+            vocab_size=vocab,
+            device="npu",
+            enable_output_logprobs=logprobs,
+            enable_tp_sync=False,
+        )
     )
-    backend = AscendFullSamplingBackend(config)
-    params = SamplingParams(
-        top_k=3, temperature=0.75, frequency_penalty=0.5, logit_bias={2: 1.0}, seed=31
+    backend.prepare_step(
+        [7],
+        [1],
+        [SamplingParams(temperature=0.8, top_k=8, top_p=0.95, seed=11)],
+        num_tokens_per_req=width,
     )
-    backend.prepare_step([7], [1], [params])
-    backend._counts[1, 5] = 3
-    for src, dst in zip(
-        backend.slot_state_rows(1), backend.slot_state_rows(2), strict=True
-    ):
-        dst.copy_(src)
-    assert backend._counts[2, 5].item() == 3
-    assert backend._logit_bias[2, 2].item() == 1
-    assert backend._freq_pen_pool[2].item() == 0.5
-    assert backend._seed_pool[2].item() == 31
-    assert backend._temperature_pool[2].item() == 0.75
+    info = SamplingBatchInfo(req_pool_indices=torch.tensor([1], device="npu"))
+    output = LogitsProcessorOutput(
+        next_token_logits=torch.linspace(
+            -1.0, 1.0, width * vocab, device="npu", dtype=torch.bfloat16
+        ).view(width, vocab)
+    )
+    if verify:
+        candidates = torch.zeros((1, width), dtype=torch.int32, device="npu")
+        backend.verify(output, info, candidates, tree=None)
+    else:
+        backend.sample(output, info)
+    assert seen == [torch.float32 if logprobs else torch.bfloat16]

@@ -125,7 +125,6 @@ class CpuConfig:
     vocab_size: int = 128
     eos_token_ids: tuple = ()
     top_k_exclusive_max: int = 128
-    requires_greedy_sampling: bool = False
     max_model_len: int = 256
     max_req_input_len: int = 128
     multimodal: bool = False

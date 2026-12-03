@@ -50,7 +50,6 @@ pub struct IngressLimits {
     /// The selected sampler's exclusive finite top-k bound; `None` when
     /// that backend normalizes all positive finite values on admission.
     pub top_k_exclusive_max: Option<i64>,
-    pub requires_greedy_sampling: bool,
     /// The longest request the engine admits, prompt and output.
     pub max_model_len: i64,
     /// The longest prompt.
@@ -795,9 +794,6 @@ fn refusal(
                 .to_owned(),
         );
     }
-    if limits.requires_greedy_sampling && params.top_k != 1 {
-        return Some("The selected sampling backend requires top_k=1 or temperature=0.".to_owned());
-    }
     sampling::verify_with_top_k_limit(params, limits.vocab_size, limits.top_k_exclusive_max).err()
 }
 
@@ -833,7 +829,6 @@ mod tests {
             vocab_size: 1000,
             eos_token_ids: vec![2],
             top_k_exclusive_max: Some(sampling::TOP_K_FUSED_MAX),
-            requires_greedy_sampling: false,
             max_model_len: 100,
             max_req_input_len: 90,
             enable_output_logprobs: false,
@@ -889,7 +884,6 @@ mod tests {
     fn finite_top_k_admission_uses_the_selected_sampler_bound() {
         let backend_normalizes = IngressLimits {
             top_k_exclusive_max: None,
-            requires_greedy_sampling: false,
             ..limits()
         };
         for top_k in [1, 127, 128, 4095, 4096, 4097, 163840, 1_i64 << 40, -1] {
@@ -1085,34 +1079,6 @@ mod tests {
             panic!("expected admission");
         };
         assert!(admission.state.stop_token_ids.is_empty());
-    }
-
-    #[test]
-    fn greedy_only_backend_checks_normalized_requests_before_scheduling() {
-        let limits = IngressLimits {
-            requires_greedy_sampling: true,
-            ..limits()
-        };
-        let stochastic = SamplingParams {
-            temperature: 1.0,
-            top_k: -1,
-            ..Default::default()
-        };
-        let rejected = admit(request("random", vec![1], stochastic.clone()), &limits).unwrap();
-        assert!(refused_message(rejected).contains("top_k=1"));
-        for greedy in [
-            SamplingParams {
-                temperature: 0.0,
-                ..stochastic.clone()
-            },
-            SamplingParams {
-                top_k: 1,
-                ..stochastic
-            },
-        ] {
-            let accepted = admit(request("greedy", vec![1], greedy), &limits).unwrap();
-            assert!(!matches!(accepted, Admitted::Refused { .. }));
-        }
     }
 
     #[test]
