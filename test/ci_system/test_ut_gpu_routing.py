@@ -51,6 +51,21 @@ def test_only_spare_dispatcher_candidates_visit_gb300():
     assert not any(p["try_gb300"] for p in route_pack_dispatchers(packs, 18, 0))
 
 
+def test_b200_candidates_share_four_global_pack_slots():
+    packs = [{"name": f"pack-{i}"} for i in range(10)]
+    routed = route_pack_dispatchers(packs, 0, 9, 8)
+    assert [p["name"] for p in routed if p["try_gb300"]] == ["pack-0", "pack-1"]
+    assert [p["name"] for p in routed if p["try_b200"]] == [
+        f"pack-{i}" for i in range(2, 6)
+    ]
+    assert not any(p["try_b200"] for p in route_pack_dispatchers(packs, 0, 9))
+    small = route_pack_dispatchers(packs[:3], 18, 9, 4)
+    assert all(p["try_gb200"] and p["try_b200"] for p in small)
+    assert sum(p["try_gb300"] for p in small) == 2
+    rotated = route_pack_dispatchers(packs, 0, 0, 4, run_id=13)
+    assert [p["b200_slot"] for p in rotated if p["try_b200"]] == [1, 2, 3, 0]
+
+
 def test_switch_preserves_selection_and_packs_four_with_remainder():
     entries = [
         dict(
@@ -80,6 +95,12 @@ def test_switch_preserves_selection_and_packs_four_with_remainder():
     assert [task for group in packs["include"] for task in group["tasks"]] == [
         {**entry, "runner": "b200-1gpu"} for entry in entries
     ]
+    assert [t for p in packs["include"] for t in p["b200_matrix"]["include"]] == entries
+    assert all(
+        sum(int(t["runner"].split("-")[-1][0]) for t in p["b200_matrix"]["include"])
+        <= 4
+        for p in packs["include"]
+    )
     assert original["include"] == entries + other
     with pytest.raises(ValueError, match="backend"):
         route_unit_tests(original, "gb200-typo", "b200", "b200v2")
@@ -111,11 +132,18 @@ def test_two_gpu_switch_is_independent_and_packs_pairs_with_remainder():
     assert [task for group in packs["include"] for task in group["tasks"]] == [
         {**entry, "runner": "b200-2gpu"} for entry in entries
     ]
+    assert [t for p in packs["include"] for t in p["b200_matrix"]["include"]] == entries
+    assert all(
+        sum(int(t["runner"].split("-")[-1][0]) for t in p["b200_matrix"]["include"])
+        <= 4
+        for p in packs["include"]
+    )
     local, both = route_unit_tests(original, "gb200", "gb200", "b200v2")
     assert local["include"] == other
     assert both["include"][0] == {
         "name": "ut-1gpu-pack-1",
         "tasks": [{**single, "runner": "b200-1gpu"}],
+        "b200_matrix": {"include": [single]},
     }
     assert both["include"][1:] == packs["include"]
     with pytest.raises(ValueError, match="2-GPU UT backend"):
