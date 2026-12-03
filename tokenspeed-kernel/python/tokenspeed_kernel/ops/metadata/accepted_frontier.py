@@ -77,8 +77,8 @@ def _advance_accepted_frontier_ascend_kernel(
 ):
     for row in range(tl.program_id(0), batch_size, tl.num_programs(0)):
         slot = tl.load(req_pool_indices_ptr + row)
-        # Do not form a cache address for padding, including an out-of-pool
-        # sentinel. Redirecting a masked store to a live slot could alias it.
+        # A padding row, including an out-of-pool sentinel, has no cache
+        # length to advance. Form the update address only for live rows.
         if slot != padding_index:
             if row < num_extends:
                 delta = tl.load(input_lengths_ptr + row).to(tl.int32)

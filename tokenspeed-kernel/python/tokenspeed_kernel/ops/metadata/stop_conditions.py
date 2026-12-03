@@ -143,7 +143,9 @@ def _apply_stop_conditions_kernel(
     decode = live & ~is_extend
     tl.store(accept_lengths_ptr + rows, kept, mask=decode)
     stops = tl.where(is_extend, extend_stops, decode_stops)
-    tl.store(stopped_ptr + safe_slots, stops.to(tl.int1), mask=live)
+    # Use the original slots for the predicated write. The gather-only
+    # substitute at slot zero may belong to a live request.
+    tl.store(stopped_ptr + slots, stops.to(tl.int1), mask=live)
     tl.store(request_ends_ptr + rows, tl.where(live & stops, ENDED, 0), mask=row_mask)
 
 

@@ -15,7 +15,9 @@ that defers decode state raises a row whose state it could not complete to
 `REQUEST_ENDED` and stops on the incomplete report.
 
 Masked gathers use an in-range input address for inactive lanes, including
-the short prompt-length slice and the packed output tokens.
+the short prompt-length slice and the packed output tokens. Predicated
+slot writes retain the original indices so gather substitutes never
+alias a live request's stopped state.
 
 # Accepted frontier
 
