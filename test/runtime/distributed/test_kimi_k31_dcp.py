@@ -124,7 +124,8 @@ def _dense_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
 def _prepare_value_tail():
     """Prepare the KVP group's decode exchange with the fused value tail.
 
-    As the device setup does; returns a patch that counts the tail's calls.
+    As the device setup does; returns the tail and patches that count its
+    projecting calls and its merges.
     """
     from unittest import mock
 
@@ -145,8 +146,14 @@ def _prepare_value_tail():
     comm.prepare_decode_exchange(
         group, 120, value_heads=_HEADS, decode_rows=64, float_words=True
     )
-    return mock.patch.object(
-        DcpValueTail, "__call__", autospec=True, side_effect=DcpValueTail.__call__
+    return (
+        comm._VALUE_TAILS[group],
+        mock.patch.object(
+            DcpValueTail, "__call__", autospec=True, side_effect=DcpValueTail.__call__
+        ),
+        mock.patch.object(
+            DcpValueTail, "merge", autospec=True, side_effect=DcpValueTail.merge
+        ),
     )
 
 
@@ -205,11 +212,16 @@ def _selection_case(
     run = dict(prompt=prompt, spec_width=spec_width, blocks=blocks)
     if value_tail:
         assert sharded[0].owned_decode_value_weight() is not None
-        with _prepare_value_tail() as tail_calls:
+        tail, projecting, merging = _prepare_value_tail()
+        with projecting as tail_calls, merging as merge_calls:
             *outputs, (slots, counts) = _prefill_then_decode_twice(
                 *sharded, hidden, **run
             )
-        assert tail_calls.call_count
+        # A projecting tail fuses an owned top-k; else it merges, then projection runs.
+        if tail.project and sharded[2].takes_owned_decode_topk(sharded[0].attn_mqa):
+            assert tail_calls.call_count
+        else:
+            assert merge_calls.call_count
     else:
         *outputs, (slots, counts) = _prefill_then_decode_twice(*sharded, hidden, **run)
     *expected, (expected_slots, expected_counts) = _prefill_then_decode_twice(
@@ -430,8 +442,9 @@ def test_kvp2_value_tail_merges_and_projects_like_one_rank(
     if torch.cuda.is_available() and torch.cuda.get_device_capability() not in (
         (10, 0),
         (10, 3),
+        (10, 7),
     ):
-        pytest.skip("the fused decode value tail runs on SM100 and SM103")
+        pytest.skip("the fused decode value tail runs on SM100, SM103 and SM107")
     _spawn(tmp_path, _selection_case, kv_cache_dtype, spec_width, fraction, False, True)
 
 
