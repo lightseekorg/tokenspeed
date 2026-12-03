@@ -1167,6 +1167,7 @@ setup(
             "csrc/fused_mqa_topk/*",
             # Vendored Lamport protocol and FFI headers for the optional JIT extension.
             "csrc/tvm_ffi_utils.h",
+            "csrc/pdl.cuh",
             "csrc/include/**/*.h",
             "csrc/include/**/*.cuh",
         ],

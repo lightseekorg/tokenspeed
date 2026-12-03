@@ -81,6 +81,7 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
     _store_if,
     _unpack_bf16x4,
 )
+from tokenspeed_kernel.platform import pdl_enabled
 
 __all__ = ["fused_verify_step", "fused_verify_step_supported"]
 
@@ -198,8 +199,10 @@ class FusedVerifyStep:
         gated_norm: bool,
         fp32_checkpoint: bool,
         packed_history: bool,
+        enable_pdl: bool,
     ) -> None:
         self.key_dim = self.value_dim = self.gate_rank = THREADS
+        self.enable_pdl = enable_pdl
         self.heads = heads
         self.capacity = capacity
         self.bounded_gate = bounded_gate
@@ -303,7 +306,7 @@ class FusedVerifyStep:
             block=[2 * THREADS, 1, 1],
             smem=self.smem_bytes,
             stream=stream,
-            use_pdl=True,
+            use_pdl=self.enable_pdl,
             # Two CTAs per SM, which caps a thread at 128 registers.
             min_blocks_per_mp=2,
         )
@@ -1040,6 +1043,7 @@ def _compile(
     bias_dtype: torch.dtype,
     start_dtype: torch.dtype,
     index_dtype: torch.dtype,
+    enable_pdl: bool,
 ):
     key_dim = value_dim = gate_rank = THREADS
     tokens = cute.sym_int()
@@ -1093,6 +1097,7 @@ def _compile(
         norm_dtype is not None,
         state_dtype == torch.float32,
         packed_history,
+        enable_pdl,
     )
     return cute.compile(
         kernel,
@@ -1390,6 +1395,7 @@ def fused_verify_step(
         dt_bias.dtype,
         query_start_loc.dtype,
         state_indices.dtype,
+        pdl_enabled(),
     )
     kernel(
         mixed_qkv,

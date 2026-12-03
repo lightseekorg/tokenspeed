@@ -26,6 +26,9 @@
 
 #include "cuda/csrc/include/flashinfer/comm/trtllm_reducescatter_fusion.cuh"
 #include "tvm_ffi_utils.h"
+#include "pdl.cuh"
+
+using tokenspeed::cuda::launch_with_pdl;
 
 namespace rs = flashinfer::trtllm_reducescatter_fusion;
 using flashinfer::vec_t;
@@ -33,14 +36,19 @@ using flashinfer::vec_t;
 template <int NRanks>
 __global__ void allgather_fp8_quantize_lamport_kernel(
     const __nv_bfloat16* input, __nv_fp8_e4m3* output, float* scales,
-    void** workspace, int rank, int rows, int hidden, int padded_rows) {
+    void** workspace, int rank, int rows, int hidden, int padded_rows, bool enable_pdl) {
   constexpr int kVec = 8;
   constexpr int kThreads = 256;
-  rs::RLamportComm<NRanks> comm(workspace, rank);
   const int tid = blockIdx.x * kThreads + threadIdx.x;
   const int stride = gridDim.x * kThreads;
   const int total_vecs = NRanks * rows * hidden / kVec;
   const int local_vecs = rows * hidden / kVec;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if (enable_pdl) {
+    cudaGridDependencySynchronize();
+  }
+#endif
+  rs::RLamportComm<NRanks> comm(workspace, rank);
 
   // Publish the entire local slice before waiting on peers. A bounded grid
   // avoids consumer CTAs occupying the GPU while unscheduled producers wait.
@@ -104,6 +112,11 @@ __global__ void allgather_fp8_quantize_lamport_kernel(
     int padding = padded_rows - NRanks * rows;
     scales[(i / padding) * padded_rows + NRanks * rows + i % padding] = 1.f;
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if (enable_pdl) {
+    cudaTriggerProgrammaticLaunchCompletion();
+  }
+#endif
   // Retain the existing three-buffer rotation and clear-size tracking. Calls
   // sharing this state must be serialized; the output buffers are borrowed.
   comm.update(NRanks * rows * hidden);
@@ -111,7 +124,7 @@ __global__ void allgather_fp8_quantize_lamport_kernel(
 
 void allgather_fp8_quantize(TensorView input, TensorView output, TensorView scales,
                           TensorView workspace, int64_t rank, int64_t size,
-                          int64_t max_blocks) {
+                          int64_t max_blocks, bool enable_pdl) {
   CHECK_INPUT(input);
   CHECK_INPUT(output);
   CHECK_INPUT(scales);
@@ -138,10 +151,14 @@ void allgather_fp8_quantize(TensorView input, TensorView output, TensorView scal
   ffi::CUDADeviceGuard guard(input.device().device_id);
   auto stream = get_stream(input.device());
   const int blocks = std::min<int64_t>(max_blocks, (size * rows * hidden + 2047) / 2048);
-#define LAUNCH(P) allgather_fp8_quantize_lamport_kernel<P><<<blocks, 256, 0, stream>>>( \
-    static_cast<const __nv_bfloat16*>(input.data_ptr()), \
-    static_cast<__nv_fp8_e4m3*>(output.data_ptr()), static_cast<float*>(scales.data_ptr()), \
-    reinterpret_cast<void**>(workspace.data_ptr()), rank, rows, hidden, padded_rows)
+#define LAUNCH(P) \
+  do { \
+    auto kernel = allgather_fp8_quantize_lamport_kernel<P>; \
+    TVM_FFI_ICHECK_EQ(launch_with_pdl(kernel, blocks, 256, stream, enable_pdl, \
+        static_cast<const __nv_bfloat16*>(input.data_ptr()), \
+        static_cast<__nv_fp8_e4m3*>(output.data_ptr()), static_cast<float*>(scales.data_ptr()), \
+        reinterpret_cast<void**>(workspace.data_ptr()), int(rank), rows, hidden, padded_rows, enable_pdl), cudaSuccess); \
+  } while (false)
   switch (size) {
     case 2: LAUNCH(2); break;
     case 4: LAUNCH(4); break;
