@@ -455,8 +455,8 @@ def prepare_worker_start_context(
     mapping: Mapping,
     worker_count: int,
     configure_subprocess: Callable[[], contextlib.AbstractContextManager],
-) -> Callable[[int], contextlib.AbstractContextManager]:
-    """Return the spawn context for a visible device ID in this launch."""
+) -> Callable[[Mapping], contextlib.AbstractContextManager]:
+    """Return the subprocess context for a worker's rank mapping."""
     from tokenspeed.runtime.utils.env import envs
 
     if device != "npu" or not envs.TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY.get():
@@ -473,9 +473,9 @@ def prepare_worker_start_context(
     )
 
     @contextlib.contextmanager
-    def start_context(device_id: int):
+    def start_context(rank_mapping: Mapping):
         # The native host and its new threads inherit the spawning thread's mask.
-        with bind_cpu(device_id), configure_subprocess():
+        with bind_cpu(rank_mapping.gpu_id), configure_subprocess():
             yield
 
     return start_context

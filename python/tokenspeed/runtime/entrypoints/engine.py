@@ -245,7 +245,7 @@ def _start_ranks(
                 binary,
                 rank_server_args,
                 port_args,
-                start_context(rank_server_args.mapping.gpu_id),
+                start_context(rank_server_args.mapping),
                 metrics_relay.endpoint if metrics_relay is not None else None,
                 parent_death_signal,
             )
@@ -283,7 +283,7 @@ def _start_encode_ranks(
                 binary,
                 rank_server_args,
                 port_args,
-                start_context(rank_server_args.mapping.gpu_id),
+                start_context(rank_server_args.mapping),
                 metrics_relay.endpoint if metrics_relay is not None else None,
                 parent_death_signal,
             )

@@ -177,9 +177,16 @@ def test_npu_spawn_policy_is_independent(
     mapping = Mapping(world_size=2, base_gpu_id=2, gpu_id_step=2)
     start_context = prepare_worker_start_context(device, mapping, 2, configure)
     observed = []
-    for device_id in (4, 2):
+    for rank, expected_id in zip((1, 0), expected):
+        # Only an enabled NPU policy needs a resolved rank to look up its device.
+        rank_mapping = Mapping(
+            rank=rank if expected_id is not None else None,
+            world_size=2,
+            base_gpu_id=2,
+            gpu_id_step=2,
+        )
         with pytest.raises(FileNotFoundError):
-            with start_context(device_id):
+            with start_context(rank_mapping):
                 assert configured
                 observed.append(bound[-1] if bound else None)
                 raise FileNotFoundError("missing worker executable")

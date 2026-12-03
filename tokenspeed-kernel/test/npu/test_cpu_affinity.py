@@ -29,6 +29,9 @@ import time
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("tokenspeed_kernel_npu")
+
 from tokenspeed_kernel_npu import cpu_affinity as _npu_affinity
 from tokenspeed_kernel_npu.cpu_affinity import (
     CpuCore,
