@@ -34,8 +34,9 @@ _HEADS = 32
 _ROW_BYTES = _HEAD_DIM + 4
 _BLOCK_N = 128
 _MAX_GROUP = 8
-# Programs per compute unit the requests' key spans are split over.
-_PROGRAMS_PER_CU = 4
+# Programs per compute unit the requests' key spans are split over: two, each
+# walking more tiles, beat one, four and eight on MI455X from 1 to 32 requests.
+_PROGRAMS_PER_CU = 2
 
 
 @gluon.constexpr_function
@@ -61,6 +62,36 @@ def _query_heads(m, NUM_WARPS: gl.constexpr):
     tile = m // 16
     repeat = tile // NUM_WARPS
     return tile % NUM_WARPS + NUM_WARPS * (repeat // 2), 16 * (repeat % 2) + m % 16
+
+
+@gluon.jit
+def _key_page_offsets(
+    pages,
+    positions,
+    valid,
+    table_row,
+    pages_stride,
+    PAGE_SIZE: gl.constexpr,
+    PAGE_STRIDE_BYTES: gl.constexpr,
+    ROW_UNITS: gl.constexpr,
+    WORKSPACE: gl.constexpr,
+):
+    """Return each key position's page offset and row, in PAGE_STRIDE_BYTES
+    and ROW_UNITS units, from its cache slot (WORKSPACE) or block-table page."""
+    if WORKSPACE:
+        slots = gl.amd.cdna5.buffer_load(pages, positions, mask=valid, other=0).to(
+            gl.int32
+        )
+        return (slots // PAGE_SIZE) * PAGE_STRIDE_BYTES + (
+            slots % PAGE_SIZE
+        ) * ROW_UNITS
+    page = gl.amd.cdna5.buffer_load(
+        pages,
+        table_row * pages_stride + positions // PAGE_SIZE,
+        mask=valid,
+        other=0,
+    )
+    return page * PAGE_STRIDE_BYTES + (positions % PAGE_SIZE) * ROW_UNITS
 
 
 @gluon.jit(do_not_specialize=("num_rows", "width", "group_size"))
@@ -142,6 +173,37 @@ def _owned_rows_logits_kernel(
     if candidate_start == candidate_end:
         return
 
+    key_dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(1, dot_b_layout))[:, None]
+    key_columns = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, dot_b_layout))
+    columns = gl.arange(0, BLOCK_N, layout=col_layout)
+    # Every tile's key and scale offsets come from page lookups. Each tile's
+    # lookups are issued a tile ahead, the first before the query, so a tile
+    # waits on one round of loads (keys and scales together) rather than on
+    # the lookups before them.
+    scale_base: gl.constexpr = (PAGE_SIZE * HEAD_DIM) // 4
+    key_offsets = _key_page_offsets(
+        pages,
+        candidate_start + key_columns,
+        candidate_start + key_columns < candidate_end,
+        table_row,
+        pages_stride,
+        PAGE_SIZE,
+        PAGE_STRIDE_BYTES,
+        HEAD_DIM,
+        WORKSPACE,
+    )
+    scale_offsets = _key_page_offsets(
+        pages,
+        candidate_start + columns,
+        candidate_start + columns < candidate_end,
+        table_row,
+        pages_stride,
+        PAGE_SIZE,
+        PAGE_STRIDE_BYTES // 4,
+        1,
+        WORKSPACE,
+    )
+
     # Positive FP8 query scales fold into the head weights; padding rows
     # weigh nothing.
     q_load_layout: gl.constexpr = gl.BlockedLayout(
@@ -179,35 +241,42 @@ def _owned_rows_logits_kernel(
         other=0.0,
     )
 
-    key_dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(1, dot_b_layout))[:, None]
-    key_columns = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, dot_b_layout))
-    columns = gl.arange(0, BLOCK_N, layout=col_layout)
     row_offsets = rows * logits_stride
     for tile_start in range(candidate_start, candidate_end, BLOCK_N):
-        key_positions = tile_start + key_columns
-        key_valid = key_positions < candidate_end
-        if WORKSPACE:
-            key_slots = gl.amd.cdna5.buffer_load(
-                pages, key_positions, mask=key_valid, other=0
-            ).to(gl.int32)
-            key_offsets = (key_slots // PAGE_SIZE) * PAGE_STRIDE_BYTES + (
-                key_slots % PAGE_SIZE
-            ) * HEAD_DIM
-        else:
-            key_pages = gl.amd.cdna5.buffer_load(
-                pages,
-                table_row * pages_stride + key_positions // PAGE_SIZE,
-                mask=key_valid,
-                other=0,
-            )
-            key_offsets = (
-                key_pages * PAGE_STRIDE_BYTES + (key_positions % PAGE_SIZE) * HEAD_DIM
-            )
+        key_valid = tile_start + key_columns < candidate_end
+        positions = tile_start + columns
+        valid = positions < candidate_end
         key = gl.amd.cdna5.buffer_load(
             index_k_fp8,
             key_offsets[None, :] + key_dims,
             mask=key_valid[None, :],
             other=0.0,
+        )
+        key_scales = gl.amd.cdna5.buffer_load(
+            index_k_scale, scale_base + scale_offsets, mask=valid, other=0.0
+        )
+        next_start = tile_start + BLOCK_N
+        key_offsets = _key_page_offsets(
+            pages,
+            next_start + key_columns,
+            next_start + key_columns < candidate_end,
+            table_row,
+            pages_stride,
+            PAGE_SIZE,
+            PAGE_STRIDE_BYTES,
+            HEAD_DIM,
+            WORKSPACE,
+        )
+        scale_offsets = _key_page_offsets(
+            pages,
+            next_start + columns,
+            next_start + columns < candidate_end,
+            table_row,
+            pages_stride,
+            PAGE_SIZE,
+            PAGE_STRIDE_BYTES // 4,
+            1,
+            WORKSPACE,
         )
         head_scores = gl.amd.cdna5.wmma(
             query,
@@ -221,31 +290,6 @@ def _owned_rows_logits_kernel(
         )
         scores = gl.sum(gl.sum(contributions, axis=3), axis=1)
         scores = gl.convert_layout(gl.reshape(scores, [ROWS, BLOCK_N]), out_layout)
-
-        positions = tile_start + columns
-        valid = positions < candidate_end
-        if WORKSPACE:
-            scale_slots = gl.amd.cdna5.buffer_load(
-                pages, positions, mask=valid, other=0
-            ).to(gl.int32)
-            scale_pages = scale_slots // PAGE_SIZE
-            scale_rows = scale_slots % PAGE_SIZE
-        else:
-            scale_pages = gl.amd.cdna5.buffer_load(
-                pages,
-                table_row * pages_stride + positions // PAGE_SIZE,
-                mask=valid,
-                other=0,
-            )
-            scale_rows = positions % PAGE_SIZE
-        key_scales = gl.amd.cdna5.buffer_load(
-            index_k_scale,
-            scale_pages * (PAGE_STRIDE_BYTES // 4)
-            + (PAGE_SIZE * HEAD_DIM) // 4
-            + scale_rows,
-            mask=valid,
-            other=0.0,
-        )
         scores = scores * (key_scales * model_scale)[None, :]
         finite = (scores == scores) & (gl.abs(scores) != float("inf"))
         scores = gl.where(finite, scores, -float("inf"))
