@@ -619,7 +619,6 @@ class AutoBackend(CommBackend):
         if (
             self._force_deterministic_rsag()
             or self._batch_invariant_collectives()
-            or self._group_spans_nodes(group)
             or not self._iris_reaches(group)
             or self._trtllm_ar.has_trtllm_ar(group)
         ):
@@ -641,7 +640,6 @@ class AutoBackend(CommBackend):
         if (
             self._force_deterministic_rsag()
             or self._batch_invariant_collectives()
-            or self._group_spans_nodes(group)
             or not self._iris_reaches(group)
             or self._trtllm_ar.has_trtllm_ar(group)
         ):
