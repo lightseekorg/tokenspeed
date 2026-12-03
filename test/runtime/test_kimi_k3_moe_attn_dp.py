@@ -52,7 +52,7 @@ def test_attn_dp_rejects_partial_world_layout_before_backend_setup(
 ) -> None:
     backend = mock.Mock(side_effect=AssertionError("backend setup reached"))
     monkeypatch.setattr(kimi_k3, "get_moe_backend", backend)
-    with pytest.raises(ValueError, match="attention TP x DP == MoE EP == world size"):
+    with pytest.raises(ValueError, match="MoE TP 1 and MoE EP == world size"):
         KimiLinearMoE(
             config=SimpleNamespace(),
             mapping=Mapping(
@@ -192,9 +192,7 @@ def test_attn_dp_replicates_dense_weights_and_selects_transport(
     assert layer.shared_experts.gate_up_proj.weight.shape == (64 // attn_tp, 64)
     assert layer.shared_experts.down_proj.weight.shape == (64, 32 // attn_tp)
     assert layer.shared_experts.down_proj.tp_size == attn_tp
-    assert layer.shared_experts.down_proj.tp_group == (
-        mapping.attn.tp_group if attn_tp > 1 else None
-    )
+    assert layer.shared_experts.down_proj.tp_group == mapping.attn.tp_group
     assert layer.experts.kwargs["routing_mode"] == "precomputed_topk"
     assert layer.topk.topk_config.topk_weights_dtype == weights_dtype
     assert layer.comm is None

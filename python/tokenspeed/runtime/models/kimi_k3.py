@@ -300,7 +300,7 @@ class KimiLinearMLP(nn.Module):
     place because Kimi-K3 runs the AttnRes residual path outside
     ``CommManager`` (see decision D4). EP Kimi can defer the shared-expert
     reduction so one Iris launch reduces it together with the routed latent.
-    Unsharded callers use tp_size=1 and tp_group=None.
+    Unsharded callers use tp_size=1.
     """
 
     def __init__(
@@ -2592,15 +2592,6 @@ def _check_k3_expert_placement(
         )
 
 
-def routes_whole_replica(mapping: Mapping) -> bool:
-    """Whether a rank routes every row its shared experts read.
-
-    False only for attention TP > 1 under attention DP, where each
-    attention-TP rank routes a slice of its replica's rows.
-    """
-    return mapping.attn.dp_size == 1 or mapping.attn.tp_size == 1
-
-
 def attn_tp_route_slices(
     counts: Sequence[int], attn_tp_size: int, attn_dp_size: int
 ) -> list[int]:
@@ -2657,14 +2648,15 @@ class KimiLinearMoE(nn.Module):
             # Each attention-TP rank dispatches a disjoint slice of its replica's
             # rows, so the expert group spans every attention rank exactly once.
             if not (
-                mapping.moe.tp_size == 1
-                and mapping.attn.tp_size * mapping.attn.dp_size
-                == mapping.moe.ep_size
-                == mapping.world_size
+                mapping.moe.tp_size == 1 and mapping.moe.ep_size == mapping.world_size
             ):
                 raise ValueError(
                     "Kimi-K3 attention DP requires MoE TP 1 and "
-                    "attention TP x DP == MoE EP == world size."
+                    "MoE EP == world size."
+                )
+            if mapping.attn.tp_size * mapping.attn.dp_size != mapping.world_size:
+                raise ValueError(
+                    "Kimi-K3 attention DP requires attention TP x DP == world size."
                 )
         elif mapping.attn.tp_size != mapping.moe.tp_ep_size:
             raise ValueError("Kimi-K3 attention TP must match the MoE TP x EP group.")
@@ -2936,11 +2928,10 @@ class KimiLinearMoE(nn.Module):
         elif mapping.attn.dp_size > 1:
             # Under attention DP the shared experts shard over their replica's
             # attention-TP group (TP1 keeps them whole).
-            attn = mapping.attn
             shared_tp_rank, shared_tp_size, shared_tp_group = (
-                attn.tp_rank,
-                attn.tp_size,
-                attn.tp_group if attn.tp_size > 1 else None,
+                mapping.attn.tp_rank,
+                mapping.attn.tp_size,
+                mapping.attn.tp_group,
             )
         else:
             shared_tp_rank, shared_tp_size, shared_tp_group = (
@@ -3066,7 +3057,7 @@ class KimiLinearMoE(nn.Module):
         view of that tensor, so the rebinding adds no steady-state memory and
         leaves the separate composition working unchanged.
         """
-        if not routes_whole_replica(self.mapping):
+        if self.mapping.attn.dp_size > 1 and self.mapping.attn.tp_size > 1:
             return
         modules = (
             self.gate,
@@ -3781,31 +3772,33 @@ class KimiLinearMoE(nn.Module):
         attention-TP group and read all of the replica's rows; their partial
         sums reduce-scatter onto the slices, and the outputs gather back.
         """
-        attn = self.mapping.attn
         counts = (
             ctx.collective_global_num_tokens
             if ctx.collective_global_num_tokens is not None
             else ctx.global_num_tokens
         )
         replica_tokens = hidden_states.shape[0]
+        replica_rank_start = self.mapping.attn.dp_rank * self.mapping.attn.tp_size
         if (
             counts is None
             or len(counts) != self.mapping.world_size
-            or replica_tokens != counts[attn.dp_rank * attn.tp_size]
+            or replica_tokens != counts[replica_rank_start]
             or prefix_sum.shape != hidden_states.shape
         ):
             raise ValueError(
                 "Kimi-K3 attention DP requires matching collective token counts."
             )
-        slice_counts = attn_tp_route_slices(counts, attn.tp_size, attn.dp_size)
+        slice_counts = attn_tp_route_slices(
+            counts, self.mapping.attn.tp_size, self.mapping.attn.dp_size
+        )
         max_tokens = max(slice_counts)
         if max_tokens == 0:
             return prefix_sum
         replica_slices = slice_counts[
-            attn.dp_rank * attn.tp_size : (attn.dp_rank + 1) * attn.tp_size
+            replica_rank_start : replica_rank_start + self.mapping.attn.tp_size
         ]
-        num_tokens = replica_slices[attn.tp_rank]
-        start = sum(replica_slices[: attn.tp_rank])
+        num_tokens = replica_slices[self.mapping.attn.tp_rank]
+        start = sum(replica_slices[: self.mapping.attn.tp_rank])
         local_hidden = hidden_states.narrow(0, start, num_tokens)
         local_prefix = prefix_sum.narrow(0, start, num_tokens)
 
@@ -3834,7 +3827,7 @@ class KimiLinearMoE(nn.Module):
         fused_inputs = None
         if (
             num_tokens > 0
-            and routes_whole_replica(self.mapping)
+            and self.mapping.attn.tp_size == 1
             and shared_communication is None
             and hidden_states.is_cuda
             and self.shared_experts.gate_up_proj.weight.dtype == hidden_states.dtype
@@ -4029,9 +4022,9 @@ class KimiLinearMoE(nn.Module):
         # of its attention-TP ranks skip the replica-local collectives together.
         if replica_tokens == 0:
             return prefix_sum
-        if attn.tp_size > 1:
+        if self.mapping.attn.tp_size > 1:
             shared_output = token_reduce_scatter(
-                shared_output, attn.tp_group, replica_slices
+                shared_output, self.mapping.attn.tp_group, replica_slices
             )
         if num_tokens == 0:
             output = local_prefix
@@ -4045,8 +4038,10 @@ class KimiLinearMoE(nn.Module):
                 norm_weight=None,
                 eps=None,
             )
-        if attn.tp_size > 1:
-            output = token_all_gather(output, attn.tp_group, replica_slices)
+        if self.mapping.attn.tp_size > 1:
+            output = token_all_gather(
+                output, self.mapping.attn.tp_group, replica_slices
+            )
         return output
 
     def forward(
