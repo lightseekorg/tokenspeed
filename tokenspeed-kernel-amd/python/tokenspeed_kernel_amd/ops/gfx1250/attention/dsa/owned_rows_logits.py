@@ -78,20 +78,25 @@ def _key_page_offsets(
 ):
     """Return each key position's page offset and row, in PAGE_STRIDE_BYTES
     and ROW_UNITS units, from its cache slot (WORKSPACE) or block-table page."""
+    # One return after both branches: the code generator also visits code
+    # after a constexpr branch that returns, and int64 workspace slots would
+    # make that path's return type disagree.
     if WORKSPACE:
         slots = gl.amd.cdna5.buffer_load(pages, positions, mask=valid, other=0).to(
             gl.int32
         )
-        return (slots // PAGE_SIZE) * PAGE_STRIDE_BYTES + (
+        offsets = (slots // PAGE_SIZE) * PAGE_STRIDE_BYTES + (
             slots % PAGE_SIZE
         ) * ROW_UNITS
-    page = gl.amd.cdna5.buffer_load(
-        pages,
-        table_row * pages_stride + positions // PAGE_SIZE,
-        mask=valid,
-        other=0,
-    )
-    return page * PAGE_STRIDE_BYTES + (positions % PAGE_SIZE) * ROW_UNITS
+    else:
+        page = gl.amd.cdna5.buffer_load(
+            pages,
+            table_row * pages_stride + positions // PAGE_SIZE,
+            mask=valid,
+            other=0,
+        )
+        offsets = page * PAGE_STRIDE_BYTES + (positions % PAGE_SIZE) * ROW_UNITS
+    return offsets
 
 
 @gluon.jit(do_not_specialize=("num_rows", "width", "group_size"))
