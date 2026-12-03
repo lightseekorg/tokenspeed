@@ -335,9 +335,3 @@ class KimiMLAColumnProj(DPColumnParallelLinear):
         if block_scale is not None or output_dtype not in (None, x.dtype):
             raise ValueError("DP MLA projection requires unquantized local activations")
         return super().forward(x, ctx=ctx)
-
-    def forward_intermediate(
-        self, x: torch.Tensor, *, ctx: "ForwardContext"
-    ) -> torch.Tensor:
-        """Project local rows for consumption before the next same-stream call."""
-        return self._forward_projection(x, ctx=ctx, borrow_output=True)

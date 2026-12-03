@@ -189,8 +189,11 @@ a few BF16 rows against a cold `[N, K]` weight whose read dominates.
 - It runs only the `(N, K)` shapes and row counts in `_SKINNY_CONFIGS`, each
   measured faster than the other `gemm.mm` solutions with cold weights;
   `supports_gluon_mm_a16w16_skinny_gfx950` answers for a problem.
-- M is a runtime argument. A launch runs the smaller of two row tiles, 64 or
-  128 rows, that covers M. The binaries (one per row tile, and the reduce)
+- M is a runtime argument, up to `SKINNY_MAX_M` (256). A launch runs the
+  smaller of two row tiles, 64 or 128 rows, that covers M; past 128 rows it
+  runs ceil(M / 128) tiles of 128 rows, each reading the weight again (the
+  128-row binary has the row-tile arithmetic, `ROW_TILED`; the 64-row one
+  does not). The binaries (one per row tile, and the reduce)
   depend only on the weight's shape: the kernels specialize no pointer, so
   neither a tensor's alignment class nor whether its storage fits in 2 GB
   keys a binary, and they state the 16-byte alignment instead.
@@ -203,16 +206,18 @@ a few BF16 rows against a cold `[N, K]` weight whose read dominates.
 - A row's bits depend only on that row and the weight: not on M, on the row
   tile, or on the other rows of the launch.
 - The first launch writes FP32 partials to scratch laid out
-  `[SPLIT_K, 128, N]` row-major: split `s`, row `m`, column `n` is element
-  `(s * 128 + m) * N + n`. Split `s` covers
+  `[SPLIT_K, 256, N]` row-major (256 = `SKINNY_MAX_M`): split `s`, row `m`,
+  column `n` is element `(s * 256 + m) * N + n`. Split `s` covers
   `K[s * K / SPLIT_K : (s + 1) * K / SPLIT_K]`; rows at and past M are not
   written. `_SKINNY_CONFIGS[(N, K)]` gives `SPLIT_K`.
 
 #### Algorithm
 
-- Each program owns one 64-column weight slab of one K slice
-  (`N / 64 * SPLIT_K` programs) and reads it from HBM once. All M rows form one
-  row tile, so the weight traffic does not grow with M.
+- Each program owns one 64-column weight slab of one K slice for one row tile
+  and reads it from HBM once. Up to 128 rows, all M rows form one row tile
+  (`N / 64 * SPLIT_K` programs), so the weight traffic does not grow with M.
+  Past 128 rows each 128-row tile has its own `N / 64 * SPLIT_K` programs,
+  which read the weight again: ceil(M / 128) weight passes in all.
 - A and B tiles go straight to LDS two K tiles ahead of the MFMA
   (`32x32x16`) that reads them, through a ring of three LDS buffers. The K
   loop is a real loop: unrolling it keeps every tile's offsets live, and the
