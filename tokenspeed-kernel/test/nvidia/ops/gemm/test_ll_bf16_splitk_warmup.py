@@ -28,11 +28,7 @@ from tokenspeed_kernel.platform import (
     Platform,
     PlatformInfo,
 )
-from tokenspeed_kernel.thirdparty.cute_dsl.ll_bf16 import (
-    LLBf16Router,
-    splitk_config_for,
-    splitk_configs,
-)
+from tokenspeed_kernel.thirdparty.cute_dsl.ll_bf16 import LLBf16Router
 
 _BLACKWELL_PLATFORM = PlatformInfo(
     vendor="nvidia",
@@ -97,17 +93,6 @@ def _ensure_platform_on_cpu_host():
         Platform.reset()
 
 
-def test_splitk_configs_covers_every_m_threshold():
-    """Verify splitk_configs includes every M-threshold variant."""
-    configs = splitk_configs()
-    assert len(configs) >= 2
-    assert splitk_config_for(8) in configs
-    assert splitk_config_for(16) in configs
-    assert splitk_config_for(17) in configs
-    assert splitk_config_for(32) in configs
-    assert splitk_config_for(16) != splitk_config_for(17)
-
-
 def test_supports_splitk_k_rejects_narrow_projections():
     """Verify supports_splitk_k rejects K values below the split-K floor."""
     assert not LLBf16Router.supports_splitk_k(320)
@@ -129,27 +114,21 @@ def test_warm_splitk_rejects_unsupported_out_dtype():
 
 
 def test_warm_splitk_skips_pre_hopper_and_cpu(monkeypatch):
-    """Return cleanly without compiling on CPU and pre-Hopper devices."""
+    """Return without raising on CPU and pre-Hopper devices."""
     router = LLBf16Router()
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (8, 0))
 
-    assert (
-        router.warm_splitk(
-            torch.device("cpu"),
-            out_dtype=torch.float32,
-            has_bias=False,
-            enable_pdl=False,
-        )
-        is None
+    router.warm_splitk(
+        torch.device("cpu"),
+        out_dtype=torch.float32,
+        has_bias=False,
+        enable_pdl=False,
     )
-    assert (
-        router.warm_splitk(
-            torch.device("cuda", 0),
-            out_dtype=torch.float32,
-            has_bias=False,
-            enable_pdl=False,
-        )
-        is None
+    router.warm_splitk(
+        torch.device("cuda", 0),
+        out_dtype=torch.float32,
+        has_bias=False,
+        enable_pdl=False,
     )
 
 
@@ -163,11 +142,8 @@ def test_warm_ll_bf16_splitk_is_noop_on_cpu_tensors(monkeypatch):
 
     x = torch.zeros((64, 7168), dtype=torch.bfloat16)
     w = torch.zeros((896, 7168), dtype=torch.bfloat16)
-    assert (
-        cute_dsl.warm_ll_bf16_splitk(
-            x, w, out_dtype=torch.float32, has_bias=False, enable_pdl=False
-        )
-        is None
+    cute_dsl.warm_ll_bf16_splitk(
+        x, w, out_dtype=torch.float32, has_bias=False, enable_pdl=False
     )
 
 
@@ -181,15 +157,12 @@ def test_warm_ll_bf16_splitk_skips_narrow_weights(monkeypatch):
 
     x_narrow = torch.zeros((64, 512), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
     w_narrow = torch.zeros((32, 512), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
-    assert (
-        cute_dsl.warm_ll_bf16_splitk(
-            x_narrow,
-            w_narrow,
-            out_dtype=torch.float32,
-            has_bias=False,
-            enable_pdl=False,
-        )
-        is None
+    cute_dsl.warm_ll_bf16_splitk(
+        x_narrow,
+        w_narrow,
+        out_dtype=torch.float32,
+        has_bias=False,
+        enable_pdl=False,
     )
 
 

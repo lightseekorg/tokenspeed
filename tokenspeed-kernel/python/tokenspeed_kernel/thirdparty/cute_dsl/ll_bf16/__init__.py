@@ -208,6 +208,11 @@ class LLBf16Router:
                 if key not in self._splitk:
                     self._compile_splitk(cfg, device, out_dtype, has_bias, enable_pdl)
 
+    def clear_splitk_cache(self) -> None:
+        """Drop every compiled split-K kernel, e.g. to test a cold start."""
+        with self._compile_lock:
+            self._splitk.clear()
+
     def _compile_dotprod(
         self,
         m: int,
