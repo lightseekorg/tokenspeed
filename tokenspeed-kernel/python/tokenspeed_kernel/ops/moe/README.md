@@ -168,6 +168,20 @@ through SM107: on SM107 FlashInfer builds `fused_moe_trtllm_sm107`, whose
 MXFP8 x MXFP4 SiTU cubins cover the same tile configurations as SM100's. The
 SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply`) stay on SM100 and SM103.
 
+With precomputed routes, the SiTU kernel plans the routes in the launch that
+quantizes its input to MXFP8 (`triton_mxfp8_quantize_routing`), and FlashInfer
+runs only the expert GEMMs from that routing slot
+(`trtllm_fp4_block_scale_routed_moe(routing_metadata=...)`). The slot holds
+what FlashInfer's routing kernel would write, with each expert's routes in
+token order; the expert outputs and their combination do not depend on that
+order. Up to 8,192 routes (512 rows at top-16) are planned this way, while
+autotuning, larger batches and calls FlashInfer serves with no routing tile
+keep FlashInfer's routing. FlashInfer's own slot allocator stops at top-8 and
+512 experts, so the adapter sizes the slot itself. On SM107, a Kimi K3 TP8
+expert call (896 experts, top-16, 3,584-wide latent) takes 4.2 us less at
+128 rows and 5.3 us less at 512 rows under graph replay: one 3.0 or 4.9 us
+launch replaces 8.0 or 9.6 us of quantize and routing kernels.
+
 ### Opt-in SM90 block-FP8 grouped MoE
 
 `prepare_sm90_fp8_moe(mode=...)` prepares a callable before warmup and graph

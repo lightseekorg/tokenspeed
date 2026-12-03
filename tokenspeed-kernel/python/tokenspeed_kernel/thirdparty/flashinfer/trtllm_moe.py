@@ -298,7 +298,11 @@ def _entrypoints():
     namespace["get_trtllm_moe_sm100_module"] = _clone(
         core.get_trtllm_moe_sm100_module, namespace
     )
-    for name in ("trtllm_fp4_block_scale_moe", "trtllm_fp4_block_scale_routed_moe"):
+    for name in (
+        "trtllm_fp4_block_scale_moe",
+        "trtllm_fp4_block_scale_routed_moe",
+        "trtllm_fp4_block_scale_moe_routing_tile_n",
+    ):
         namespace[name] = _clone(getattr(core, name), namespace)
     _require_runner_rebinding(namespace)
     return namespace
@@ -318,3 +322,12 @@ def trtllm_fp4_block_scale_routed_moe(*args, **kwargs):
     Arguments and returned tensors follow FlashInfer's same-named API.
     """
     return _entrypoints()["trtllm_fp4_block_scale_routed_moe"](*args, **kwargs)
+
+
+def trtllm_fp4_block_scale_moe_routing_tile_n(*args, **kwargs):
+    """The routing tile ``trtllm_fp4_block_scale_routed_moe`` runs with these arguments.
+
+    Arguments and the result follow FlashInfer's same-named API, looked up in
+    this module's tactic cache.
+    """
+    return _entrypoints()["trtllm_fp4_block_scale_moe_routing_tile_n"](*args, **kwargs)
