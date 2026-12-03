@@ -32,6 +32,7 @@ from types import SimpleNamespace
 
 import msgspec
 import pytest
+from transformers import PretrainedConfig
 
 from tokenspeed.runtime.engine import zmq_wire
 from tokenspeed.runtime.engine.io_struct import (
@@ -39,7 +40,9 @@ from tokenspeed.runtime.engine.io_struct import (
     MsgpackEncoder,
     TokenizedGenerateReqInput,
 )
+from tokenspeed.runtime.engine.scheduler_utils import SchedulerCacheGeometry
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+from tokenspeed.runtime.utils.server_args import ServerArgs
 
 _ENCODER = MsgpackEncoder()
 
@@ -239,14 +242,12 @@ def test_ready_response_is_map_encoded():
 def test_a_decode_engines_window_counts_its_extra_slots(
     mode, dp_size, extra_slots, window
 ):
-    """A frontend keeps at most max_num_seqs requests on an engine. A decode
+    """A decode engine's window counts its extra slots.
+
+    A frontend keeps at most max_num_seqs requests on an engine; a decode
     engine's extra slots per attention-DP rank (one rank-local batch by
-    default) also take requests whose KV is still landing."""
-    from transformers import PretrainedConfig
-
-    from tokenspeed.runtime.engine.scheduler_utils import SchedulerCacheGeometry
-    from tokenspeed.runtime.utils.server_args import ServerArgs
-
+    default) also take requests whose KV is still landing.
+    """
     server_args = ServerArgs(
         model="m",
         disaggregation_mode=mode,
@@ -282,10 +283,6 @@ def test_a_decode_engines_window_counts_its_extra_slots(
 
 
 def test_an_encode_server_registers_its_role_bootstrap_and_model_facts():
-    from transformers import PretrainedConfig
-
-    from tokenspeed.runtime.utils.server_args import ServerArgs
-
     server_args = ServerArgs(model="m", disaggregation_mode="encode")
     hf_config = PretrainedConfig(
         architectures=["Qwen3_5ForConditionalGeneration"],
