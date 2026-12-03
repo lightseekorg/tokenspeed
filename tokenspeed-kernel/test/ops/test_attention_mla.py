@@ -1294,24 +1294,90 @@ def test_mla_project_value_amd_projects_token_major_rows_in_place(
 
 @pytest.mark.parametrize("batch", [129, 2048])
 def test_mla_project_value_cdna5_prefill_fallback_keeps_contiguous_bits(
+    monkeypatch: pytest.MonkeyPatch,
     device: str,
     batch: int,
 ) -> None:
     if not platform.is_cdna5:
         pytest.skip("the strided prefill fallback is CDNA5's")
+    import tokenspeed_kernel.ops.attention.mla as attention_ops
     from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
+    from tokenspeed_kernel.selection import NoKernelFoundError
 
+    def no_kernel(*args, **kwargs):
+        raise NoKernelFoundError
+
+    monkeypatch.setattr(attention_ops, "select_kernel", no_kernel)
     torch.manual_seed(97 + batch)
     attention = torch.randn(batch, 12, 512, device=device, dtype=torch.bfloat16)
     weight = torch.randn(12, 128, 512, device=device, dtype=torch.bfloat16)
     weight = weight.transpose(1, 2)
     gate = torch.randn(batch, 3648, device=device, dtype=torch.bfloat16)[:, -1536:]
 
-    out = mla_project_value(attention, weight, gate=gate)
+    out = attention_ops.mla_project_value(attention, weight, gate=gate)
 
     expected = torch.bmm(attention.transpose(0, 1).contiguous(), weight)
     expected = expected.transpose(0, 1).reshape(batch, 1536).contiguous()
     sigmoid_mul(expected, gate)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("gated", [False, True], ids=["no-gate", "strided-gate"])
+@pytest.mark.parametrize("batch", [1, 8, 48, 129, 288, 2048])
+def test_mla_project_value_cdna5_grouped_k_major(
+    device: str,
+    batch: int,
+    gated: bool,
+) -> None:
+    if not platform.is_cdna5:
+        pytest.skip("the grouped WMMA value projection is CDNA5's")
+
+    torch.manual_seed(131 + batch)
+    attention = torch.randn(batch, 12, 512, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(12, 128, 512, device=device, dtype=torch.bfloat16)
+    weight = weight.transpose(1, 2)
+    gate = None
+    if gated:
+        gate = torch.randn(batch, 3648, device=device, dtype=torch.bfloat16)
+        gate = gate[:, -1536:]
+    out = torch.empty(batch, 1536, device=device, dtype=torch.bfloat16)
+    kernel = "gluon_grouped_mla_project_value_gfx1250"
+
+    returned = mla_project_value(attention, weight, gate=gate, out=out, override=kernel)
+    first_row = mla_project_value(
+        attention[:1],
+        weight,
+        gate=None if gate is None else gate[:1],
+        override=kernel,
+    )
+
+    assert returned.data_ptr() == out.data_ptr()
+    expected = torch.einsum("bhl,hlv->bhv", attention.float(), weight.float())
+    expected = expected.reshape(batch, 1536).to(torch.bfloat16)
+    if gate is not None:
+        expected = expected.float() * torch.sigmoid(gate.float())
+    torch.testing.assert_close(out.float(), expected.float(), atol=0.125, rtol=0.016)
+    # Each row tile accumulates K in the same order, whatever the batch.
+    assert torch.equal(out[:1], first_row)
+
+
+@pytest.mark.parametrize("batch", [2049, 8192])
+def test_mla_project_value_cdna5_large_ungated_keeps_contiguous_bits(
+    device: str,
+    batch: int,
+) -> None:
+    if not platform.is_cdna5:
+        pytest.skip("the grouped WMMA value projection is CDNA5's")
+
+    torch.manual_seed(151 + batch)
+    attention = torch.randn(batch, 12, 512, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(12, 128, 512, device=device, dtype=torch.bfloat16)
+    weight = weight.transpose(1, 2)
+
+    out = mla_project_value(attention, weight)
+
+    expected = torch.bmm(attention.transpose(0, 1).contiguous(), weight)
+    expected = expected.transpose(0, 1).reshape(batch, 1536)
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 

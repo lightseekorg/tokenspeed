@@ -131,6 +131,9 @@ if current_platform().is_amd:
         launch_gluon_mla_prefill_gfx1250 as _mla_prefill_gfx1250_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.project_value import (
+        launch_gluon_grouped_mla_project_value_gfx1250 as _grouped_mla_project_value_gfx1250_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.project_value import (
         launch_gluon_mla_project_value_gfx1250 as _mla_project_value_gfx1250_impl,
     )
 
@@ -996,6 +999,65 @@ if current_platform().is_amd:
             gate = gate.contiguous()
         return _mla_project_value_gfx1250_impl(
             attention.contiguous(), weight, gate=gate, out=out
+        )
+
+    # Past this many rows an ungated projection runs faster as torch.bmm.
+    _GROUPED_PROJECT_VALUE_GFX1250_MAX_UNGATED_ROWS = 2048
+
+    @register_kernel(
+        "attention",
+        "mla_project_value",
+        name="gluon_grouped_mla_project_value_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    attention=dense_tensor_format(torch.bfloat16),
+                    weight=dense_tensor_format(torch.bfloat16),
+                    out=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED + 1,
+        traits={
+            "num_q_heads": frozenset({12, 16}),
+            "value_head_dim": frozenset({128}),
+            "kv_lora_rank": frozenset({512}),
+            "gate_kind": frozenset({"none", "sigmoid"}),
+            "weight_k_major": frozenset({True}),
+        },
+    )
+    def gluon_grouped_mla_project_value_gfx1250(
+        *,
+        attention: torch.Tensor,
+        weight: torch.Tensor,
+        gate: torch.Tensor | None,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        """One grouped WMMA launch over the heads, the gate in its epilogue.
+
+        Reads K-major ``w_vc`` and a strided gate row in place; a gate without
+        a unit inner stride is made contiguous first. Ungated batches past
+        ``_GROUPED_PROJECT_VALUE_GFX1250_MAX_UNGATED_ROWS`` rows run torch.bmm
+        into the output instead.
+        """
+        batch, heads, _ = attention.shape
+        if gate is None and batch > _GROUPED_PROJECT_VALUE_GFX1250_MAX_UNGATED_ROWS:
+            torch.bmm(
+                attention.transpose(0, 1),
+                weight,
+                out=out.view(batch, heads, -1).transpose(0, 1),
+            )
+            return out
+        if gate is not None and gate.stride(-1) != 1:
+            gate = gate.contiguous()
+        return _grouped_mla_project_value_gfx1250_impl(
+            attention, weight, gate=gate, out=out
         )
 
     @register_kernel(
