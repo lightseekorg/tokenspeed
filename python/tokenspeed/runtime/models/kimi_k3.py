@@ -67,6 +67,7 @@ import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation.triton import (
     add3,
     attnres_combine,
+    attnres_combine_partial_dual,
     attnres_partial,
     attnres_partial_dual,
     sigmoid_mul,
@@ -4575,12 +4576,15 @@ class KimiLinearDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         block_residual: torch.Tensor,
         premixed: torch.Tensor | None = None,
+        partial_args: tuple | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """AttnRes entry: mix the residual candidates into the attention input.
 
         Returns ``(h, prefix_sum)`` -- with ``prefix_sum`` None at block-write
         layers (the snapshot consumed it). ``premixed`` is the fast-path mix
-        the previous layer's MoE tail already applied.
+        the previous layer's MoE tail already applied. ``partial_args`` (from
+        :meth:`_mix_partial_args`) are ``attnres_partial_dual`` arguments the
+        fast-path combine launches with.
         """
         prefix_sum = hidden_states
         n_tok = prefix_sum.shape[0]
@@ -4590,7 +4594,7 @@ class KimiLinearDecoderLayer(nn.Module):
         elif fast_mix:
             # The block partial was precomputed on the previous layer's aux
             # stream; only the prefix candidate is folded here.
-            h = attnres_combine(
+            combine_args = (
                 prefix_sum,
                 self._attn_wp,
                 self.input_layernorm.weight,
@@ -4598,6 +4602,10 @@ class KimiLinearDecoderLayer(nn.Module):
                 _sliced_scratch(prefix_sum, 1, n_tok),
                 torch.empty_like(prefix_sum),
             )
+            if partial_args is None:
+                h = attnres_combine(*combine_args)
+            else:
+                h = attnres_combine_partial_dual(*combine_args, *partial_args)
         else:
             h = _apply_attn_res(
                 prefix_sum,
@@ -4950,6 +4958,35 @@ class KimiLinearDecoderLayer(nn.Module):
         else:
             attnres_partial(*args)
 
+    def _mix_partial_args(
+        self,
+        hidden_states: torch.Tensor,
+        block_residual: torch.Tensor,
+        premixed: torch.Tensor | None,
+    ) -> tuple | None:
+        """The hoisted ``attnres_partial_dual`` arguments ``forward`` would
+        launch on the main stream right after the fast-path attention combine,
+        for that combine to launch with, or None. Nothing between the two
+        touches their operands: no snapshot is stored, no fork moves the
+        partials to the aux stream and no projection produces them."""
+        if (
+            premixed is not None
+            or self.is_block_write_layer
+            or not self._hoist_next_mlp
+            or not self._fast_attention_mix(hidden_states)
+            or (
+                get_is_capture_mode()
+                and hidden_states.shape[0] > ATTNRES_STREAM_FORK_THRESHOLD
+            )
+        ):
+            return None
+        args = self._next_fallback_attnres_partial_args(hidden_states, block_residual)
+        if args is None or self.self_attn.can_fuse_attnres_partials(
+            hidden_states, args
+        ):
+            return None
+        return args
+
     def _forward_moe_tail(
         self,
         positions: torch.Tensor,
@@ -5101,8 +5138,9 @@ class KimiLinearDecoderLayer(nn.Module):
             # This path mixes and returns every row.
             hidden_states = stream.unshard(hidden_states, block_residual)
 
+        mix_partials = self._mix_partial_args(hidden_states, block_residual, premixed)
         h, prefix_sum = self._mix_into_attention(
-            hidden_states, block_residual, premixed
+            hidden_states, block_residual, premixed, mix_partials
         )
         # The mlp-side mixing's block partial hides under attention on the aux
         # stream (blocks are final for this layer once the snapshot above ran);
@@ -5141,7 +5179,7 @@ class KimiLinearDecoderLayer(nn.Module):
             else None
         )
         attnres_partial_args = None
-        if next_mix is not None and self._hoist_next_mlp:
+        if next_mix is not None and self._hoist_next_mlp and mix_partials is None:
             next_layer, _ = next_mix
             # This layer's attention projection writes both block partials
             # hoisted for the next layer, which consumes their scratch slots.
@@ -5200,7 +5238,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 if next_mix is not None:
                     next_layer, _ = next_mix
                     if self._hoist_next_mlp:
-                        if attnres_partial_args is None:
+                        if attnres_partial_args is None and mix_partials is None:
                             attnres_partial_dual(
                                 block_residual[:mlp_valid_blocks],
                                 next_layer._mlp_wp,
