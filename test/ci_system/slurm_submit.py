@@ -1308,7 +1308,9 @@ def commit_worktree(repo: Path, commit: str):
             git(repo, "worktree", "remove", "--force", str(checkout))
 
 
-def capacity_available(tasks: list[Task], args: argparse.Namespace) -> bool:
+def capacity_available(
+    tasks: list[Task], args: argparse.Namespace, *, estimate_start: bool = True
+) -> bool:
     # Deduplicate nodes repeated across partitions. A scheduler probe also checks
     # account/QOS/reservations without allocating or submitting a real job.
     rows = subprocess.run(
@@ -1331,6 +1333,10 @@ def capacity_available(tasks: list[Task], args: argparse.Namespace) -> bool:
         suitable = [n for n, gpus in idle.items() if gpus >= task.gpus]
         if len(suitable) < task.nodes:
             return False
+        for node in suitable[: task.nodes]:
+            del idle[node]
+        if not estimate_start:
+            continue
         probe = subprocess.run(
             [
                 "sbatch",
@@ -1354,8 +1360,6 @@ def capacity_available(tasks: list[Task], args: argparse.Namespace) -> bool:
             > time.time() + 60
         ):
             return False
-        for node in suitable[: task.nodes]:
-            del idle[node]
     return True
 
 
@@ -1462,7 +1466,13 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
         with (
             gb300_pack_slot(artifact_root) if borrow else contextlib.nullcontext(True)
         ) as slot:
-            if not slot or (borrow and not capacity_available([allocation], args)):
+            # Slurm's test-only estimate can be hours late even when a real
+            # submission starts in the next backfill cycle. Use idle nodes and
+            # a bounded real admission window for borrowed packs instead.
+            if not slot or (
+                borrow
+                and not capacity_available([allocation], args, estimate_start=False)
+            ):
                 return unavailable()
             allocation_job = submit(
                 allocation,
@@ -1475,7 +1485,7 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
                 comment=BORROW_COMMENT if borrow else None,
             )
         if borrow and not pack_started(
-            allocation_job.job_id, artifact_root / "runs", timeout=30
+            allocation_job.job_id, artifact_root / "runs", timeout=60
         ):
             return unavailable()
         submitted = [

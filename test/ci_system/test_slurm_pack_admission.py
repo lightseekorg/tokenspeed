@@ -25,12 +25,42 @@ from pathlib import Path
 
 import pytest
 from slurm_pack_admission import pack_started
+from slurm_submit import Task, capacity_available, parse_args
 
 
 def command(path, name, body):
     target = path / name
     target.write_text(f"#!{sys.executable}\n{body}")
     target.chmod(0o755)
+
+
+def test_borrow_uses_idle_nodes_despite_pessimistic_start_estimate(
+    tmp_path, monkeypatch
+):
+    command(tmp_path, "sinfo", "print('node-a|idle|gpu:4')\n")
+    command(
+        tmp_path,
+        "sbatch",
+        "import sys\nprint('Job 123 to start at 2999-01-01T00:00:00', file=sys.stderr)\n",
+    )
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    args = parse_args(
+        [
+            "--config",
+            "unused.yaml",
+            "--artifact-root",
+            str(tmp_path),
+            "--cache-dir",
+            str(tmp_path),
+            "--container-image",
+            "image",
+        ]
+    )
+    tasks = [Task("task-pack", "pack", "ut", "gb300-4gpu", 4)]
+    assert not capacity_available(tasks, args)
+    assert capacity_available(tasks, args, estimate_start=False)
+    command(tmp_path, "sinfo", "print('node-a|alloc|gpu:4')\n")
+    assert not capacity_available(tasks, args, estimate_start=False)
 
 
 def test_concurrent_packs_share_two_node_budget(tmp_path, monkeypatch):

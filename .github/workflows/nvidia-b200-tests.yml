@@ -161,11 +161,11 @@ jobs:
           (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         continue-on-error: true
         env:
-          GH_TOKEN: ${{ secrets.LIGHTSEEK_BOT_TOKEN }}
+          GH_TOKEN: ${{ secrets.TOKENSPEED_CI_RUNNER_READ_TOKEN }}
         run: |
           set -euo pipefail
           # Read runner availability before jobs enter either dispatcher queue.
-          # Keep the administrative token out of checked-out Python code.
+          # Keep the runner-read token out of checked-out Python code.
           timeout 30 gh api "orgs/$GITHUB_REPOSITORY_OWNER/actions/runners?per_page=100" \
             --paginate --jq '.runners[] | select(.status == "online" and .busy == false) | .labels[].name' \
             > "$RUNNER_TEMP/idle-dispatcher-labels"

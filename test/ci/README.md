@@ -727,7 +727,8 @@ Inferact--Kimi-K3-DSpark/cf6b8244620e7ea4b0651d214f28e89eac75bed6
 
 The NVIDIA B200 workflow prefers GB200 for its configured 1-GPU and 2-GPU
 packs. Before dispatch, it checks idle dispatcher counts using the repository's
-`LIGHTSEEK_BOT_TOKEN` (runner-list read access). At most two candidate packs per
+`TOKENSPEED_CI_RUNNER_READ_TOKEN` secret (organization **Self-hosted runners:
+read** permission). At most two candidate packs per
 workflow try the spare route; all others keep the normal GB200 queue.
 Candidates with a free GB200 dispatcher first check Slurm idle capacity there
 before submitting. If either layer is full, the pack may borrow an idle GB300
@@ -745,8 +746,10 @@ workloads keep their existing scheduling. Each pack still uses one exclusive
 four-GPU node, with four 1-GPU slots or two 2-GPU slots.
 
 Capacity snapshots cannot reserve a GitHub runner or a Slurm node. Admission
-checks Slurm again on the selected dispatcher. If a borrowed job still cannot
-start after 30 seconds, it is withdrawn only while pending and only a confirmed
+checks Slurm again on the selected dispatcher. GB300 admission uses idle nodes
+and actual scheduling: Slurm's test-only start estimate can miss backfill
+opportunities. If a borrowed job still cannot start after 60 seconds, it is
+withdrawn only while pending and only a confirmed
 never-started job returns to GB200. A started or failed test is never rerun on
 another cluster. Reports retain the exact source SHA and effective GPU runner.
 
