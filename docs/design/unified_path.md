@@ -467,95 +467,6 @@ from one first bound to that pool:
   its cache is sized, is left out of the profile instead, by each rank before
   the cross-rank minimum.
 
-### DP projection communication
-
-`DPColumnParallelLinear` and `DPRowParallelLinear` accept full input channels
-for each rank's own tokens and return complete outputs in the same local token
-order. Their parallel mapping describes projection weight sharding, independently
-of attention's token ownership. For example, attention DP4 can use one TP4
-projection group with projection `dp_size=1`; this does not mean the attention
-inputs are replicated.
-
-Both eager and CUDA-graph execution require explicit physical row counts indexed
-by global rank in `ForwardContext`: `collective_global_num_tokens` from
-`report_collective_sizing` takes precedence over `global_num_tokens`. The counts
-include any graph padding and match the input rows on each owner. Empty owners
-participate when another rank in their subgroup has work. Missing counts are an
-error, not an instruction to assume equal counts across ranks. Ordinary TP with
-replicated token rows uses the existing `ColumnParallelLinear` and
-`RowParallelLinear` contracts instead.
-
-The model runner calls `prepare_dp_linear_communication` to prepare fixed-capacity
-communication workspaces before cache-memory profiling and graph capture.
-Distributed initialization also reserves the shared all-reduce workspace for
-the complete enabled fusion token window. A prefill-only process may never
-warm a decode graph; its first fused reduction must not resize or rendezvous
-for that workspace on the serving thread. Disabled fusion retains the
-ordinary one-shot reduction capacity.
-Preparation binds each Linear and its workspace to the selected communication
-backend; forward operations dispatch through that same backend.
-Generic projection operations use the backend's ordinary collectives.
-`AutoBackend` composes the optimized projection dispatcher and reuses those
-generic operations for fallback.
-Sequential layers on one stream share model-private scratch sized for the
-largest projection. They share native resources only when the projection
-configuration and weight dtype match. Concurrent streams or models use separate
-workspaces. Same-stream consumers must finish using borrowed intermediates,
-including eligible Kimi MLA QKV-A outputs, before the next projection reuses
-the workspace. Caller-owned outputs remain valid across later forwards.
-Destroy graphs that reference a workspace before releasing it.
-
-Fused projection combines communication and GEMM in one kernel.
-Column projection combines all-gather, GEMM, and all-to-all.
-Row projection combines all-to-all, GEMM, and reduce-scatter.
-
-`AutoBackend` uses the subgroup's largest physical row count so every rank
-selects the same path. Smaller batches, batch-invariant collectives, and
-unsupported configurations use ordinary projection operations. See
-[projection TP support](../serving/parallelism.md#tensor-parallel-subgroups-within-dp)
-for supported devices, shapes, and row-count thresholds.
-
-Kimi-K3.1 sparse MLA uses the same projection layers. Empty token owners run
-the parent MLA projection collectives and skip local DSA work.
-
-Fused projections return BF16. The BF16-weight path takes BF16 inputs without
-scales. The block-FP8 path quantizes BF16 activations in the kernel when needed.
-With FP8 weights, row projection also accepts E4M3 inputs and FP32 scales per 128
-channels through the `scale` argument to `DPRowParallelLinear.forward`. All ranks
-use the same input format. Empty ranks on the E4M3 path supply empty inputs and
-scales.
-
-Fused projections require contiguous tensors with 16-byte aligned data
-pointers. An invalid layout raises before the local kernel launch. Callers
-must treat this as failure of the TP group.
-
-Prepared FP8 row buckets can transpose activation scales inside 128-row blocks
-so each K group's scales occupy consecutive shared-memory banks. The exchange
-and GEMM use the same layout. This is limited to aligned owner boundaries,
-preserving each owner's byte range when FP8 and BF16 calls share the workspace.
-Scale values, FP32 accumulation order, and output rounding stay unchanged.
-
-The backend prepares kernels before CUDA graph capture.
-Prepared row buckets can use different resident CTA counts. CTA zero advances
-inactive CTA epochs with the active grid so later bucket changes preserve the
-workspace's collective completion protocol.
-Each GEMM tile acquires input readiness from every owner it intersects, including
-tiles that cross an owner boundary. Output stores also wait for those owners to
-finish consuming the preceding call. A grid that keeps each CTA on one M tile
-must still wait for both owners when that tile crosses a boundary.
-TP4 row buckets that clear receive storage during input staging preserve one
-common clean prefix after reduction. It covers every smaller bucket that skips
-this staging clear. Larger buckets clear the remainder before publishing their
-input epoch; all producers and reducers acquire that epoch before using it.
-This contract applies across bucket and input-format changes.
-Supply runtime row counts within the prepared workspace capacity.
-Use each workspace on one stream.
-Do not run other distributed kernels at the same time.
-
-Row projection rounds GEMM partials to BF16, sums them in FP32 in fixed rank
-order, then rounds the result to BF16. This result can differ from an ordinary
-BF16 collective reduction.
-
 ### Padding contract
 
 `bs` is the request count being prepared (the padded graph batch under
@@ -594,8 +505,9 @@ MegaMoE skips in dispatch and combine; a filler row's MoE output is then
 zero, or the fused shared expert's alone. Eager forwards and ordinary prefill
 buckets see (1, 1) and route every row. DP CED stage replays reuse this pair
 with (live rows, stage bucket): each physical row is one counted token.
-Only padded stages update the pair and restore (1, 1) in a `finally`
-before eager narrowing or the next forward. Exact fits use (1, 1) directly.
+Each padded stage also marks the same live prefix in the expert load recording
+mask when recording is configured. Both filters are restored before eager
+narrowing or the next forward. Exact fits use (1, 1) directly.
 
 For full decode the pair counts requests, so one pair serves the replay's forwards
 of different rows per request, such as the DeepSeek V4.1 target's rows and
@@ -1065,6 +977,9 @@ same uniform padded decode counts as their target batches.
 
 V4.1 completes deferred HC posts and reductions before stage handoffs or
 Engram updates. The fixed graph input state contains only completed residuals.
+On SM100/SM103, target and DSpark decode use packed CuTe mHC for up to 16
+local attention rows or 336 local FFN rows after padding and row selection.
+Its reduction order can change greedy tokens, so bitwise numerics use the canonical path.
 Eligible shifted MegaMHC joins run inside the prefill graph segments. Warmup
 on the capture stream initializes its split barriers, and DeepGEMM advances
 their epoch on every replay. Allocation observers wrap capture alone, leaving eager

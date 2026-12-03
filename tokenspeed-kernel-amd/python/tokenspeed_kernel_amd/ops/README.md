@@ -189,8 +189,11 @@ a few BF16 rows against a cold `[N, K]` weight whose read dominates.
 - It runs only the `(N, K)` shapes and row counts in `_SKINNY_CONFIGS`, each
   measured faster than the other `gemm.mm` solutions with cold weights;
   `supports_gluon_mm_a16w16_skinny_gfx950` answers for a problem.
-- M is a runtime argument. A launch runs the smaller of two row tiles, 64 or
-  128 rows, that covers M. The binaries (one per row tile, and the reduce)
+- M is a runtime argument, up to `SKINNY_MAX_M` (256). A launch runs the
+  smaller of two row tiles, 64 or 128 rows, that covers M; past 128 rows it
+  runs ceil(M / 128) tiles of 128 rows, each reading the weight again (the
+  128-row binary has the row-tile arithmetic, `ROW_TILED`; the 64-row one
+  does not). The binaries (one per row tile, and the reduce)
   depend only on the weight's shape: the kernels specialize no pointer, so
   neither a tensor's alignment class nor whether its storage fits in 2 GB
   keys a binary, and they state the 16-byte alignment instead.
@@ -203,16 +206,18 @@ a few BF16 rows against a cold `[N, K]` weight whose read dominates.
 - A row's bits depend only on that row and the weight: not on M, on the row
   tile, or on the other rows of the launch.
 - The first launch writes FP32 partials to scratch laid out
-  `[SPLIT_K, 128, N]` row-major: split `s`, row `m`, column `n` is element
-  `(s * 128 + m) * N + n`. Split `s` covers
+  `[SPLIT_K, 256, N]` row-major (256 = `SKINNY_MAX_M`): split `s`, row `m`,
+  column `n` is element `(s * 256 + m) * N + n`. Split `s` covers
   `K[s * K / SPLIT_K : (s + 1) * K / SPLIT_K]`; rows at and past M are not
   written. `_SKINNY_CONFIGS[(N, K)]` gives `SPLIT_K`.
 
 #### Algorithm
 
-- Each program owns one 64-column weight slab of one K slice
-  (`N / 64 * SPLIT_K` programs) and reads it from HBM once. All M rows form one
-  row tile, so the weight traffic does not grow with M.
+- Each program owns one 64-column weight slab of one K slice for one row tile
+  and reads it from HBM once. Up to 128 rows, all M rows form one row tile
+  (`N / 64 * SPLIT_K` programs), so the weight traffic does not grow with M.
+  Past 128 rows each 128-row tile has its own `N / 64 * SPLIT_K` programs,
+  which read the weight again: ceil(M / 128) weight passes in all.
 - A and B tiles go straight to LDS two K tiles ahead of the MFMA
   (`32x32x16`) that reads them, through a ring of three LDS buffers. The K
   loop is a real loop: unrolling it keeps every tile's offsets live, and the
@@ -2967,6 +2972,67 @@ logits reach memory without a round trip through BF16.
 
 All kernels mask partial row tiles, so they accept any token count.
 
+### gfx950 fused router and sigmoid-bias top-k
+
+`gluon_router_sigmoid_bias_topk_gfx950` (`moe/router_sigmoid_topk.py`) serves
+`moe_topk(None, score_function="sigmoid", hidden_states=, gate_weight=)`:
+DeepSeek-V3 `noaux_tc` routing with one expert group over a plain BF16
+router, in one launch instead of the router GEMM (two hipBLASLt kernels at
+decode sizes) and the top-k kernel. `MoEBlockFusion.ROUTER_TOPK` uses it.
+
+#### Contract
+
+- BF16 tokens `[M, H]` (unit inner stride), contiguous BF16 weight `[E, H]`,
+  `[E]` correction bias; `1 <= M <= 32`, `H % 512 == 0`, `E` in
+  {128, 256, 512}. Returns FP32 weights and INT32 ids `[M, top_k]` ordered by
+  descending choice.
+- Logits are FP32 sums rounded to BF16, as the separate GEMM returns them;
+  only the FP32 summation order differs from hipBLASLt's. Scores are
+  `sigmoid` rounded to BF16, selection is by `score + bias` in FP32 with ties
+  to the lower expert id, and the selected BF16 scores are summed, divided
+  and scaled in BF16 (the torch reference on BF16 logits and the decode
+  route kernel). The prefill route kernel this replaces for 17-32 tokens kept
+  the scaled weights in FP32.
+- Zeroed int32 arrival counters (one per token tile, plus one counting
+  routed tiles) come from `zeroed_state`; the launch leaves them zeroed.
+- The token count is a runtime argument; one binary serves 1-16 tokens and
+  one 17-32.
+- Given the A4W4 experts' prepared routing
+  (`prepare_gluon_mxfp4_a4w4_moe_routing_gfx950`, the plan's
+  `prepare_routing`), the launch also does their prep launch's work, so the
+  experts skip it: trailing programs quantize the tokens to MXFP4, and the
+  last token tile to be routed groups every route by expert with the prep's
+  grouping program. The buffers hold what the prep launch writes, so the
+  experts' output is bitwise unchanged.
+
+#### Algorithm
+
+Programs enumerate `(token tile, K split, expert tile)`: a token tile holds
+one token per wave (the first rows of a 16-row MFMA tile), a program covers
+16 experts per wave, and its BF16 weight slice is loaded once into registers
+and multiplied with `V_MFMA_F32_16X16X32_BF16`. Each program writes its FP32
+partial through to memory and bumps the token tile's arrival counter; the
+last one sums the partials in split order and routes the tile, one token per
+wave, as a tournament: a lane owns `E / 64` experts as sorted heads, so each
+of the `top_k` rounds is one cross-lane max of one 64-bit key per lane (two
+32-bit maxima). A key holds the order-preserving choice bits over the
+inverted expert id and the BF16 score, so the winner carries its weight.
+Small batches take 512-wide K splits on 4-wave programs, 17-32 tokens 256-wide
+splits on 8-wave programs. Past 32 tokens the token tiles re-read the weight
+too often to beat the separate GEMM and top-k kernels.
+hipBLASLt's decode router GEMM (`MT16x16x1024`, workgroup `16_4_4`: local
+split-U 4, used from 20 to at least 256 tokens) accumulates each wave's
+256-wide K chunk of every 1024 in order and sums the four waves in order,
+so a launch with 16-token tiles over those four K partitions, and the
+per-row top-k kernel's weight arithmetic, reproduces the separate path's
+logits, ids and weights bit for bit (GLM-5.3 routers, 33-128 tokens). It
+was still slower at 64 tokens than the GEMM, top-k and prep launches: each
+partition sums six chunks in order, so each program streams six chunks of
+weight and tokens, and the 16-row top-k adds its own latency on top.
+Taking over the A4W4 prep saves its launch but puts the sort after the
+routing, on the router's critical path, which gives back part of the saved
+launch.
+
 ### gfx950 softmax top-k routing
 
 `gluon_softmax_topk_gfx950` serves `moe_topk(score_function="softmax")`
@@ -3223,6 +3289,11 @@ clamped). It replaces the portable Triton path on gfx950.
   included, and matches the separate shared expert bit for bit up to FP32
   accumulation order. A deferred output holds its `[M, H]` rows after the
   routed ones.
+- The quantized tokens and the route grouping can come from an earlier
+  launch: `prepare_gluon_mxfp4_a4w4_moe_routing_gfx950` (the plan's
+  `prepare_routing`) makes the buffers, the fused gfx950 router fills them,
+  and the apply takes them as `routing_prepared`, skipping its prep launch.
+  The router's ids are always in `[0, E)`, so no route row needs zeroing.
 
 #### Algorithm
 

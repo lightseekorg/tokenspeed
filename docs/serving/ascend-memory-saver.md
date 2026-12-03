@@ -74,10 +74,13 @@ export TORCH_HCCL_ZERO_COPY=0
 export TASK_QUEUE_ENABLE=1 ASCEND_LAUNCH_BLOCKING=0
 ```
 
-This revision requires `torch-npu-memory-saver==0.1.6` (allocator ABI 5).
+This revision requires `torch-npu-memory-saver==0.1.7` (allocator ABI 5).
 The NPU installation builds the PyPI source package against the active CANN
 toolkit. CPython 3.12 / Linux AArch64 workers on the tested A2 CANN 9.0.0
-stack can also install the [prebuilt wheel](https://github.com/yanlonghu/torch_npu_memory_saver/releases/tag/v0.1.6) first.
+stack can also install the [prebuilt wheel](https://github.com/yanlonghu/torch_npu_memory_saver/releases/tag/v0.1.7) first.
+For expandable segments during ordinary prefill, set
+`PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` before startup. Saver-managed
+allocations and graph capture temporarily disable expansion.
 
 Ascend requires protocol 3 and matching host/runtime modules;
 an older host is rejected before model initialization. NPU exit protection is

@@ -1496,6 +1496,12 @@ class DPColumnParallelLinear(ColumnParallelLinear):
         output = self._forward_projection(inputs, ctx=ctx, borrow_output=False)
         return output, None
 
+    def forward_intermediate(
+        self, inputs: torch.Tensor, *, ctx: "ForwardContext"
+    ) -> torch.Tensor:
+        """Project local rows for consumption before the next same-stream call."""
+        return self._forward_projection(inputs, ctx=ctx, borrow_output=True)
+
     def _forward_projection(
         self,
         inputs: torch.Tensor,

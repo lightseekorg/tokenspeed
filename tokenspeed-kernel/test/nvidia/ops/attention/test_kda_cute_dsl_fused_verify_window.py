@@ -434,7 +434,7 @@ def test_serving_batches_reuse_one_compiled_kernel(packed, monkeypatch):
     monkeypatch.setattr(
         window_kernel,
         "_compile",
-        lambda *args: copy_records.append(args[-1]) or compile_kernel(*args),
+        lambda *args: copy_records.append(args[-2]) or compile_kernel(*args),
     )
     buckets = _compile_buckets(8, packed=packed)
     assert any(copies for *_, copies in buckets) == packed

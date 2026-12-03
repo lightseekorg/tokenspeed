@@ -11,6 +11,7 @@ from cutlass import Float32, Float64, Int32, Int64, Uint8, Uint16, Uint32, Uint6
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.experimental import primitives as nvvm
+from tokenspeed_kernel.platform import pdl_enabled
 
 
 def ptx(assembly, constraints, operands=(), result=None, *, effects, loc=None, ip=None):
@@ -897,13 +898,17 @@ def chunk_mma(*args):
     return code, constraints, tuple(t(v) for t, v in zip(types, args))
 
 
-def launch(kernel, args, grid, block, cluster=None, pdl=True, **options):
+def launch(kernel, args, grid, block, cluster=None, pdl=None, **options):
     """Launch kernel(args[:-1]) on stream args[-1]; an int dimension means (n, 1, 1)."""
     dim = lambda d: d if isinstance(d, tuple) else (d, 1, 1)
     if cluster is not None:
         options["cluster"] = dim(cluster)
     kernel(args[:-1]).launch(
-        grid=dim(grid), block=dim(block), stream=args[-1], use_pdl=pdl, **options
+        grid=dim(grid),
+        block=dim(block),
+        stream=args[-1],
+        use_pdl=pdl_enabled() if pdl is None else pdl,
+        **options,
     )
 
 
