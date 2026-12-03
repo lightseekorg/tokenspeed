@@ -38,9 +38,11 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import (
+    SelectionPolicy,
     _global_overrides,
     _logged_overrides,
     _oracles,
+    set_selection_policy,
 )
 from utils import make_sample_specs
 
@@ -317,10 +319,12 @@ def fresh_registry(monkeypatch: pytest.MonkeyPatch):
     # Isolate tests with an empty singleton while preserving the built-in
     # registry for later integration tests in the same pytest process.
     monkeypatch.setattr(KernelRegistry, "_instance", None)
+    set_selection_policy(SelectionPolicy())
     _oracles.clear()
     _global_overrides.clear()
     _logged_overrides.clear()
     yield
+    set_selection_policy(SelectionPolicy())
     KernelRegistry.reset()
     _oracles.clear()
     _global_overrides.clear()
