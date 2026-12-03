@@ -82,7 +82,7 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
     _unpack_bf16x4,
     _value_tile_rows,
 )
-from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 
 __all__ = ["fused_verify_window", "fused_verify_window_supported"]
 
@@ -1200,6 +1200,26 @@ def _smem_floor(ctas: int, device: torch.device) -> int:
     return floor if sms < ctas <= 2 * sms else 0
 
 
+def _window_value_tile_rows(
+    batch: int, heads: int, window: int, device: torch.device
+) -> int:
+    """Value tile rows of a launch: ``_value_tile_rows``, retuned for SM107.
+
+    On SM107 (Kimi-K3 TP8 rank, W = 8, graph replay), 32-row tiles stay the
+    fastest while the grid holds at most two CTAs per SM, which
+    ``_smem_floor`` spreads over all SMs (4 requests: 7.9 us, 8.5 us on 64-row
+    tiles; 8 requests: 8.7 us, 9.5 us).
+    """
+    sms, _ = _two_per_sm(device.index)
+    if (
+        window <= 8
+        and current_platform().arch_version == ArchVersion(10, 7)
+        and batch * heads * (DIM // 32) <= 2 * sms
+    ):
+        return 32
+    return _value_tile_rows(batch, heads, window, DIM)
+
+
 def fused_verify_window_supported(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
@@ -1350,8 +1370,8 @@ def fused_verify_window(
         raise ValueError("CuTe DSL fused KDA verify window cannot address these inputs")
     _check_output_norm(output_norm, out, head_dim)
     bounded = lower_bound is not None
-    value_tile_rows = _value_tile_rows(
-        state_indices.shape[0], num_heads, window, head_dim
+    value_tile_rows = _window_value_tile_rows(
+        state_indices.shape[0], num_heads, window, mixed_qkv.device
     )
     ctas = state_indices.shape[0] * num_heads * (head_dim // value_tile_rows)
     factored = bounded and window * abs(lower_bound) <= FACTORED_DECAY
