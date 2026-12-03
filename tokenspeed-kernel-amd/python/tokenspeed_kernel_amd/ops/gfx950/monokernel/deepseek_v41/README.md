@@ -57,7 +57,7 @@ One launch has 256 CTAs of 8 warps. The stages, in plan order:
 | `nrm` | `moe_input.py` | 1 a row | The FFN norm's scale. |
 | `xq` | `moe_input.py` | 40 | The MoE input `bf16(y rs w)` as BF16, MXFP4 and group-32 E4M3, as words under a flag a task. |
 | `router` | `router.py` | 240 | 16 experts over a 512-wide K slice: one BF16 MFMA chain from zero (the regular split-K router's partial). |
-| `shu` | `shared.py` | 180 | 32 of the shared expert's gate / up columns over one of the regular MXFP8 GEMM's 5 K splits. |
+| `shu` | `shared.py` | 180 at TP4, 360 at TP2 (two rounds) | 32 of the shared expert's gate / up columns over one of the regular MXFP8 GEMM's 5 K splits. |
 | `topk` | `router.py` | 1 a row | The slices summed in order, sqrt-softplus scores, top 6 with the bias, renormalized x 1.5. |
 | `sha` | `shared.py` | 18 | The splits summed in order, SwiGLU (limit 10), group-32 E4M3. |
 | `up` | `experts.py` | rows x 6 x 18 (x 9 past one row) | A route's 64 (128) interleaved gate / up columns: the regular stage 1's MXFP4 chain over K, SwiGLU and MXFP4 quantization. |

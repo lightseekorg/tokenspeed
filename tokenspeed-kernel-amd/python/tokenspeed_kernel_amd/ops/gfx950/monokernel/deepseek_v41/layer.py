@@ -208,9 +208,15 @@ def gluon_deepseek_v41_ffn_gfx950(
             router.router_stage(mb, task, rops, H, "router")
     gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "shu"):
-        task, active = schedule.stage_task(PLAN, "shu")
-        if active:
-            shared.shu_stage(mb, task, sops, H, INTER, "shu")
+        # 5 x (2 inter / 32) tasks: one round at TP4, two at TP2.
+        if schedule.stage_tasks(PLAN, "shu") <= G:
+            task, active = schedule.stage_task(PLAN, "shu")
+            if active:
+                shared.shu_stage(mb, task, sops, H, INTER, "shu")
+        else:
+            task, rounds = schedule.stage_rounds(PLAN, "shu")
+            for i in range(rounds):
+                shared.shu_stage(mb, task + i * G, sops, H, INTER, "shu")
     gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "topk"):
         task, active = schedule.stage_task(PLAN, "topk")
