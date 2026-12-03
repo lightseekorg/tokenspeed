@@ -322,6 +322,27 @@ def _launch_mxfp8_row_gather(
     *,
     canonical: bool,
 ) -> None:
+    """Gather packed MXFP8 table rows into ``codes`` and ``scales`` in place.
+
+    Lookups under ``_SORT_MIN_ROWS`` entries read one row per entry; larger
+    ones sort the ids on the device, read each distinct row once and copy it
+    to the entries that repeat it. Ids outside ``[0, rows)`` yield zero codes
+    with ``_FLOOR_EXPONENT`` scales. During warmup the path not taken is
+    precompiled too.
+
+    Args:
+        table: GPU-visible uint8 ``[rows, D + D / 32]`` table; each row holds
+            ``D`` E4M3 codes then ``D / 32`` UE8M0 exponents, and the row
+            stride may exceed the packed width.
+        indices: CUDA int32/int64 ``[tokens, columns]`` row ids, any strides.
+        codes: Contiguous E4M3 ``[tokens, columns * D]`` output.
+        scales: Contiguous uint8 ``[tokens, columns * D / 32]`` output.
+        canonical: True requires rows already canonicalized in place by
+            ``triton_host_canonicalize_mxfp8_table`` and copies them byte for
+            byte. False accepts any packed rows and requantizes each one with
+            the group-32 UE8M0 rule (1e-4 amax floor), matching quantization
+            of the dequantized BF16 row.
+    """
     dim = table.shape[1] // 33 * 32
     block_dim = _next_power_of_2(dim)
     entries = indices.shape[0] * indices.shape[1]
@@ -469,6 +490,17 @@ def triton_host_mxfp8_row_gather(
     codes: torch.Tensor,
     scales: torch.Tensor,
 ) -> None:
+    """Gather packed MXFP8 rows via Triton UVA reads, requantizing each row.
+
+    Args:
+        table: GPU-visible uint8 ``[rows, D + D / 32]`` packed table.
+        indices: CUDA int32/int64 ``[tokens, columns]`` row IDs.
+        codes: Contiguous E4M3 ``[tokens, columns * D]`` output tensor.
+        scales: Contiguous uint8 ``[tokens, columns * D / 32]`` output tensor.
+
+    Returns:
+        None. Writes gathered codes and scales into ``codes`` and ``scales``.
+    """
     _launch_mxfp8_row_gather(table, indices, codes, scales, canonical=False)
 
 

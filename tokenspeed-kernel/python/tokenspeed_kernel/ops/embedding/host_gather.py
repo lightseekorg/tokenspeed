@@ -95,6 +95,7 @@ def uint8_row_gather(
 
 
 def _validate_mxfp8_table(table: torch.Tensor) -> int:
+    """Check the packed ``[rows, D + D / 32]`` uint8 layout and return D."""
     if table.dtype != torch.uint8 or table.ndim != 2 or table.stride(1) != 1:
         raise TypeError("MXFP8 row gather requires a 2D uint8 table with unit stride")
     if table.shape[1] == 0 or table.shape[1] % 33:

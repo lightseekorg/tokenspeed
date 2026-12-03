@@ -811,6 +811,8 @@ def test_host_table_prepare_mxfp8_rows_canonicalizes_in_place(monkeypatch):
     assert model.embed._mxfp8_canonical
 
     class _DummySlice:
+        """Slice placeholder; a follower's load_sharded never reads it."""
+
         def get_shape(self):
             return (72, 32)
 
@@ -839,6 +841,8 @@ def test_post_load_weights_barriers_once_across_engram_layers(monkeypatch):
     called_sync = []
 
     class _StubModel(torch.nn.Module):
+        """Model shell with the fields post_load_weights reads."""
+
         def __init__(self, layers):
             super().__init__()
             self.config = _config()
