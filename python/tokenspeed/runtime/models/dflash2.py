@@ -400,7 +400,8 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             reduce_attn_results=False,
         )
         # The draft's window is its compute visibility; storage is the
-        # cache plan's (bound at startup, the target's full-history group).
+        # cache plan's (bound at startup: the target's full-history group, or
+        # a window group of the draft's own when every layer slides).
         sliding_window = _get_dflash_layer_sliding_window(config, self.layer_id)
         for paged in (attention.attn_mqa, attention.attn_mha):
             paged.sliding_window_size = sliding_window
