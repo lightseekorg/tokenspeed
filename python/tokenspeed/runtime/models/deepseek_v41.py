@@ -2590,84 +2590,20 @@ class DeepseekV41DecoderLayer(nn.Module):
             and self.hc_stream_fork.aux_stream is not None
             and self.hc_stream_fork.aux_stream.device == hidden_states.device
         )
-        # Restrict attention HC overlap to decode so prefill and mixed batches
-        # never fork across an attention graph break, including during warmup.
-        # The FFN fork stays within its segment and is available in every phase.
-        attn_overlap = decode_hc and can_overlap
-        attn_method = self.attn.wq_a_wkv.quant_method
-        residual, x, attn_mixes, attn_quantized = _v41_hc_post_pre(
-            hidden_states,
-            pre_mix,
-            pending_post,
-            hc_weights=(self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base),
-            norm=self.attn_norm,
-            hc_norm_eps=self.norm_eps,
-            hc_eps=self.hc_eps,
-            sinkhorn_iters=self.hc_sinkhorn_iters,
-            prefer_overlap=attn_overlap,
-            # wq_a_wkv's DeepGEMM projection reads the packed scales as given.
-            quantize_fp8=isinstance(attn_method, _ReferenceFp8LinearMethod)
-            and attn_method.projection_weight_scales is not None,
-        )
-        # The model applies Engram before entry. Taps read the completed stream
-        # even when MegaMHC also prepared this attention's input and coefficients.
-        captured = residual.mean(dim=1) if capture_input else None
-        overlap = attn_overlap and attn_mixes is None
         consumer = torch.cuda.current_stream() if can_overlap else None
-        if overlap:
-            residual.record_stream(self.hc_stream_fork.aux_stream)
-        with self.hc_stream_fork.scope(enable=overlap, overlap=True) as fork:
-            # Submit independent coefficients before the sublayer, also in eager.
-            with fork.branch():
-                if attn_mixes is None:
-                    attn_mixes = v41_hc_mixes(
-                        residual,
-                        self.hc_attn_fn,
-                        self.hc_attn_scale,
-                        self.hc_attn_base,
-                        self.norm_eps,
-                        self.hc_eps,
-                        self.hc_sinkhorn_iters,
-                    )
-            codes, scales = attn_quantized or (None, None)
-            if x is None:
-                if isinstance(
-                    self.attn.wq_a_wkv.quant_method, _ReferenceFp8LinearMethod
-                ):
-                    x, codes, scales = _v41_hc_input_fp8(
-                        residual, pre_mix, self.attn_norm
-                    )
-                else:
-                    x = _v41_hc_input(residual, pre_mix, self.attn_norm)
-            # wo_b returns contiguous BF16 with these rows and hidden width;
-            # CED narrows, while graph handoffs keep padding. HC mixes have
-            # fixed contiguous FP32 layouts, sliced with residual below.
-            # Unsupported fusion must not move all-reduce past the HC join.
-            attn_rows = (
-                rows.keep_rows.numel() if rows.keep_rows is not None else x.shape[0]
-            )
-            defer_attn = (
-                decode_hc
-                and self.attn.mapping.attn.head_tp_size > 1
-                and supports_all_reduce_mhc_norm(
-                    x if x.shape[0] == attn_rows else x[:attn_rows],
-                    self.ffn_norm.weight,
-                    self.attn.mapping.attn.head_tp_group,
-                )
-            )
-            x = self.attn(
+        residual, x, (attn_pre, post, comb), defer_attn, captured = (
+            self._attention_sublayer(
+                hidden_states,
+                pre_mix,
                 positions,
-                x,
                 ctx,
-                reduce_output=not defer_attn,
-                hidden_codes=codes,
-                hidden_scales=scales,
+                rows,
+                pending_post=pending_post,
+                capture_input=capture_input,
                 decoder_view=decoder_view,
+                partial_output=False,
             )
-            attn_pre, post, comb = attn_mixes
-            if overlap:
-                for tensor in (attn_pre, post, comb):
-                    tensor.record_stream(consumer)
+        )
         if rows.keep_rows is not None:
             # Keep mHC's original split-K shape before selecting the tail.
             residual, post, comb, attn_pre = (
@@ -2745,6 +2681,112 @@ class DeepseekV41DecoderLayer(nn.Module):
             ),
             captured,
         )
+
+    def _attention_sublayer(
+        self,
+        hidden_states,
+        pre_mix,
+        positions,
+        ctx,
+        rows: V41RowPlan,
+        *,
+        pending_post: V41HCPost | None,
+        capture_input: bool,
+        decoder_view: V41DecoderView | None,
+        partial_output: bool,
+    ):
+        """Complete the pending post, then run the attention sublayer.
+
+        Returns the completed residual, the attention output, its sublayer's
+        (pre, post, comb) mixes, whether the output is still a TP partial, and
+        the input tap. With ``partial_output`` the output always stays the
+        rank's partial: the caller reduces it (a decode monokernel launch).
+        """
+        decode_hc = ctx.forward_mode.is_decode()
+        can_overlap = (
+            hidden_states.is_cuda
+            and self.hc_stream_fork.aux_stream is not None
+            and self.hc_stream_fork.aux_stream.device == hidden_states.device
+        )
+        # Restrict attention HC overlap to decode so prefill and mixed batches
+        # never fork across an attention graph break, including during warmup.
+        # The FFN fork stays within its segment and is available in every phase.
+        attn_overlap = decode_hc and can_overlap
+        attn_method = self.attn.wq_a_wkv.quant_method
+        residual, x, attn_mixes, attn_quantized = _v41_hc_post_pre(
+            hidden_states,
+            pre_mix,
+            pending_post,
+            hc_weights=(self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base),
+            norm=self.attn_norm,
+            hc_norm_eps=self.norm_eps,
+            hc_eps=self.hc_eps,
+            sinkhorn_iters=self.hc_sinkhorn_iters,
+            prefer_overlap=attn_overlap,
+            # wq_a_wkv's DeepGEMM projection reads the packed scales as given.
+            quantize_fp8=isinstance(attn_method, _ReferenceFp8LinearMethod)
+            and attn_method.projection_weight_scales is not None,
+        )
+        # The model applies Engram before entry. Taps read the completed stream
+        # even when MegaMHC also prepared this attention's input and coefficients.
+        captured = residual.mean(dim=1) if capture_input else None
+        overlap = attn_overlap and attn_mixes is None
+        consumer = torch.cuda.current_stream() if can_overlap else None
+        if overlap:
+            residual.record_stream(self.hc_stream_fork.aux_stream)
+        with self.hc_stream_fork.scope(enable=overlap, overlap=True) as fork:
+            # Submit independent coefficients before the sublayer, also in eager.
+            with fork.branch():
+                if attn_mixes is None:
+                    attn_mixes = v41_hc_mixes(
+                        residual,
+                        self.hc_attn_fn,
+                        self.hc_attn_scale,
+                        self.hc_attn_base,
+                        self.norm_eps,
+                        self.hc_eps,
+                        self.hc_sinkhorn_iters,
+                    )
+            codes, scales = attn_quantized or (None, None)
+            if x is None:
+                if isinstance(
+                    self.attn.wq_a_wkv.quant_method, _ReferenceFp8LinearMethod
+                ):
+                    x, codes, scales = _v41_hc_input_fp8(
+                        residual, pre_mix, self.attn_norm
+                    )
+                else:
+                    x = _v41_hc_input(residual, pre_mix, self.attn_norm)
+            # wo_b returns contiguous BF16 with these rows and hidden width;
+            # CED narrows, while graph handoffs keep padding. HC mixes have
+            # fixed contiguous FP32 layouts, sliced with residual below.
+            # Unsupported fusion must not move all-reduce past the HC join.
+            attn_rows = (
+                rows.keep_rows.numel() if rows.keep_rows is not None else x.shape[0]
+            )
+            defer_attn = partial_output or (
+                decode_hc
+                and self.attn.mapping.attn.head_tp_size > 1
+                and supports_all_reduce_mhc_norm(
+                    x if x.shape[0] == attn_rows else x[:attn_rows],
+                    self.ffn_norm.weight,
+                    self.attn.mapping.attn.head_tp_group,
+                )
+            )
+            x = self.attn(
+                positions,
+                x,
+                ctx,
+                reduce_output=not defer_attn,
+                hidden_codes=codes,
+                hidden_scales=scales,
+                decoder_view=decoder_view,
+            )
+            attn_pre, post, comb = attn_mixes
+            if overlap:
+                for tensor in (attn_pre, post, comb):
+                    tensor.record_stream(consumer)
+        return residual, x, (attn_pre, post, comb), defer_attn, captured
 
     def _ffn_context(self, ctx: ForwardContext) -> ForwardContext:
         if ctx.query_shard is None:
