@@ -33,6 +33,8 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("gfx950 is required", allow_module_level=True)
 
+pytest.importorskip("aiter", reason="AITER is an optional expert provider")
+
 
 @dataclass(frozen=True)
 class SwiGLU:
