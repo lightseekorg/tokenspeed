@@ -22,12 +22,17 @@
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.activation.triton import (
+    attnres_combine,
+    attnres_combine_partial_dual,
+)
 from tokenspeed_kernel.ops.residual.torch import torch_attn_res_fwd
 from utils import assert_no_triton_compile, is_cdna5
 
 if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
 
+from tokenspeed_kernel_amd.ops.gfx1250.attention.kda import attn_res
 from tokenspeed_kernel_amd.ops.gfx1250.attention.kda.attn_res import (
     attn_res_partial_dual_gfx1250,
     attn_res_rmsnorm_gfx1250,
@@ -197,6 +202,85 @@ def test_attn_res_partial_dual_sides_are_interchangeable():
     attn_res_partial_dual_gfx1250(blocks, weight_a, weight_b, 1e-6, *ab)
     attn_res_partial_dual_gfx1250(blocks, weight_b, weight_a, 1e-6, *ba)
     for got, want in zip(ab[0] + ab[1], ba[1] + ba[0], strict=True):
+        assert torch.equal(got, want)
+
+
+def _combine_inputs(tokens, seed):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+
+    def randn(*shape, scale=1.0):
+        return (torch.randn(*shape, device="cuda", generator=generator) * scale).to(
+            torch.bfloat16
+        )
+
+    # The previous layer's partial over its own snapshots is the combine's input.
+    previous, _ = _partial_inputs(tokens, 4, seed=seed + 100)
+    partial = _partial_scratch(tokens)[0]
+    weight = randn(HIDDEN, scale=0.05)
+    attn_res_partial_dual_gfx1250(previous, weight, weight, 1e-6, partial, partial)
+    return {
+        "prefix": randn(tokens, HIDDEN),
+        "weight": randn(HIDDEN, scale=0.05),
+        "out_weight": 1 + randn(HIDDEN, scale=0.1),
+        "partial": partial,
+    }
+
+
+# The model's combine reads the slot the next layer's side-B partial writes.
+@pytest.mark.parametrize("combine_slot", ["own", "side_b"])
+@pytest.mark.parametrize("valid_blocks", [1, 3, 4, 7, 8, 11])
+@pytest.mark.parametrize("tokens", [1, 8, 32])
+def test_attn_res_combine_partial_dual_matches_split_launches(
+    combine_slot, valid_blocks, tokens, monkeypatch
+):
+    blocks, weights = _partial_inputs(tokens, valid_blocks, seed=valid_blocks)
+    combine = _combine_inputs(tokens, seed=tokens)
+
+    expected_scratch = _partial_scratch(tokens)
+    expected = attnres_combine(
+        combine["prefix"],
+        combine["weight"],
+        combine["out_weight"],
+        1e-5,
+        tuple(t.clone() for t in combine["partial"]),
+        torch.empty_like(combine["prefix"]),
+    )
+    # The partials match bit for bit only at the same warp count, which sets
+    # the reduction order.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            attn_res,
+            "_partial_num_warps",
+            lambda _tokens, num_blocks: attn_res._combine_partial_num_warps(num_blocks),
+        )
+        attn_res_partial_dual_gfx1250(blocks, *weights, 1e-6, *expected_scratch)
+
+    scratch_a, scratch_b = _partial_scratch(tokens)
+    if combine_slot == "side_b":
+        for got, want in zip(scratch_b, combine["partial"], strict=True):
+            got.copy_(want)
+        combine_scratch = scratch_b
+    else:
+        combine_scratch = combine["partial"]
+    output = torch.full_like(combine["prefix"], float("nan"))
+    returned = attnres_combine_partial_dual(
+        combine["prefix"],
+        combine["weight"],
+        combine["out_weight"],
+        1e-5,
+        combine_scratch,
+        output,
+        blocks,
+        *weights,
+        1e-6,
+        scratch_a,
+        scratch_b,
+    )
+    assert returned is output
+    torch.testing.assert_close(output, expected, rtol=1.6e-2, atol=1.6e-2)
+    for got, want in zip(
+        scratch_a + scratch_b, expected_scratch[0] + expected_scratch[1], strict=True
+    ):
         assert torch.equal(got, want)
 
 
