@@ -89,6 +89,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.twoshot import TwoShot
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.decode import (
     DecodeProjection,
+    split_tactic,
 )
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.experts import PREFETCH_ROWS
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.experts_runtime import (
@@ -524,14 +525,24 @@ class KimiK3DecodeMoELayer:
         self.chain.run(x, self.owner.tail_box.out.buffer, consume=lambda row: row)
 
 
-def _projection_tactics(rows: int, batches) -> dict[int, tuple[int, int, int, int]]:
+def _projection_tactics(
+    weight: torch.Tensor, batches: tuple[int, ...]
+) -> dict[int, tuple[int, int, int, int]]:
     """Cluster split-K tactics (M tile, N tile, split, stages) per batch.
 
     Each batch takes its next tested bin's, from GB300 TP8 sweeps of the vendored
     kernels (KDA 6288 rows, MLA 3648). The Kimi-K3.1 DSA projection
     (``DSA_ROWS``, 3808) and any other width take MLA's. Every batch gets one: the
     projection falls back to it for operands the warp split-K cannot take.
+
+    On SM107 each batch instead takes ``split_tactic`` of the weight's shape and
+    the SM count, which measured 11-13% faster than these bins at KDA's 32 and 64
+    rows there.
     """
+    rows, k = weight.shape
+    if torch.cuda.get_device_capability(weight.device) == (10, 7):
+        sms = torch.cuda.get_device_properties(weight.device).multi_processor_count
+        return {batch: split_tactic(batch, rows, k, sms) for batch in batches}
     tactics = {}
     for batch in batches:
         n = next(b for b in (8, 16, 32, 64) if batch <= b)
@@ -631,7 +642,7 @@ class KimiK3DecodeAttentionLayer:
         rows = weight.shape[0]
         # Compiles every row count's engine now, before any graph capture.
         self.projection = DecodeProjection(
-            weight, owner.batches, _projection_tactics(rows, owner.batches)
+            weight, owner.batches, _projection_tactics(weight, owner.batches)
         )
         # The owner's mailbox and two-shot buffers back this layer's exit.
         self.owner, self.rows = owner, rows
