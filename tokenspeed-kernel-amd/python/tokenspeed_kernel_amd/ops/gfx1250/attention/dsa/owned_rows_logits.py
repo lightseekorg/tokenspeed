@@ -34,8 +34,8 @@ _HEADS = 32
 _ROW_BYTES = _HEAD_DIM + 4
 _BLOCK_N = 128
 _MAX_GROUP = 8
-# Programs per compute unit the requests' key spans are split over: two, each
-# walking more tiles, beat one, four and eight on MI455X from 1 to 32 requests.
+# Programs per compute unit sharing a decode call's key tiles: two beat one
+# and four on MI455X from 4 to 48 requests.
 _PROGRAMS_PER_CU = 2
 
 
@@ -99,19 +99,56 @@ def _key_page_offsets(
     return offsets
 
 
-@gluon.jit(do_not_specialize=("num_rows", "width", "group_size"))
-def _owned_rows_logits_kernel(
+@gluon.jit
+def _group_rows(
+    request,
+    lengths,
+    num_rows,
+    width,
+    group_size,
+    ROWS: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    SEQ_LENS: gl.constexpr,
+):
+    """Request ``request``'s group rows, which of them exist, the keys each
+    sees (within ``width``) and the ``pages`` row the group reads."""
+    out_layout: gl.constexpr = gl.BlockedLayout(
+        [1, BLOCK_N // 32], [1, 32], [NUM_WARPS, 1], [1, 0]
+    )
+    local_rows = gl.arange(0, ROWS, layout=gl.SliceLayout(1, out_layout))
+    rows = request * group_size + local_rows
+    row_valid = (local_rows < group_size) & (rows < num_rows)
+    if SEQ_LENS:
+        ends = gl.load(lengths + request) - (group_size - 1) + local_rows
+        # The group's rows read their request's block-table row.
+        table_row = request
+    else:
+        ends = gl.load(lengths + rows, mask=row_valid, other=0)
+        # The group's last row holds the union of its rows' pages.
+        table_row = request * group_size + group_size - 1
+    ends = gl.where(row_valid, gl.minimum(gl.maximum(ends, 0), width), 0)
+    return rows, row_valid, ends, table_row
+
+
+@gluon.jit
+def _score_run(
+    request,
+    candidate_start,
+    candidate_end,
+    rows,
+    row_valid,
+    begins,
+    ends,
+    table_row,
     q,
     q_scales,
     index_k_fp8,
     index_k_scale,
     weights,
-    starts,
-    lengths,
     pages,
     logits,
     num_rows,
-    width,
     group_size,
     stride_q_row,
     stride_q_head,
@@ -128,55 +165,18 @@ def _owned_rows_logits_kernel(
     ROWS: gl.constexpr,
     BLOCK_N: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    SEQ_LENS: gl.constexpr,
     WORKSPACE: gl.constexpr,
 ):
-    # Program (i, j): request i's rows over the j-th run of its key span.
-    # SEQ_LENS: ``lengths`` holds each request's sequence length, of which
-    # verify row j of q_len sees seq_len - (q_len - 1) + j keys, and
-    # ``pages`` one block-table row per request. WORKSPACE: rows see the
-    # workspace rows [starts, lengths), ``pages`` holds each workspace row's
-    # cache slot, and the group spans the union of its rows' ranges.
-    # Otherwise ``lengths`` holds every row's length and ``pages`` every
-    # row's pages.
-    request = gl.program_id(0)
-    split = gl.program_id(1)
+    """Score request ``request``'s group rows over keys ``[candidate_start,
+    candidate_end)``, each row storing the keys in its ``[begins, ends)``."""
     wmma_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS)
     dot_a_layout: gl.constexpr = gl.DotOperandLayout(0, wmma_layout, k_width=16)
     dot_b_layout: gl.constexpr = gl.DotOperandLayout(1, wmma_layout, k_width=16)
     out_layout: gl.constexpr = gl.BlockedLayout(
         [1, BLOCK_N // 32], [1, 32], [NUM_WARPS, 1], [1, 0]
     )
-    row_layout: gl.constexpr = gl.SliceLayout(1, out_layout)
     col_layout: gl.constexpr = gl.SliceLayout(0, out_layout)
     m_layout: gl.constexpr = gl.SliceLayout(1, wmma_layout)
-
-    local_rows = gl.arange(0, ROWS, layout=row_layout)
-    rows = request * group_size + local_rows
-    row_valid = (local_rows < group_size) & (rows < num_rows)
-    if SEQ_LENS:
-        ends = gl.load(lengths + request) - (group_size - 1) + local_rows
-        # The group's rows read their request's block-table row.
-        table_row = request
-    else:
-        ends = gl.load(lengths + rows, mask=row_valid, other=0)
-        # The group's last row holds the union of its rows' pages.
-        table_row = request * group_size + group_size - 1
-    ends = gl.where(row_valid, gl.minimum(gl.maximum(ends, 0), width), 0)
-    span_end = gl.max(ends, axis=0)
-    if WORKSPACE:
-        begins = gl.load(starts + rows, mask=row_valid, other=0)
-        begins = gl.where(row_valid, gl.minimum(gl.maximum(begins, 0), ends), width)
-        span_start = gl.min(begins, axis=0)
-        span_start = gl.minimum(span_start, span_end)
-    else:
-        begins = gl.zeros_like(ends)
-        span_start = 0
-    run = tl.cdiv(tl.cdiv(span_end - span_start, BLOCK_N), gl.num_programs(1)) * BLOCK_N
-    candidate_start = gl.minimum(span_start + split * run, span_end)
-    candidate_end = gl.minimum(candidate_start + run, span_end)
-    if candidate_start == candidate_end:
-        return
 
     key_dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(1, dot_b_layout))[:, None]
     key_columns = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, dot_b_layout))
@@ -308,6 +308,260 @@ def _owned_rows_logits_kernel(
         )
 
 
+@gluon.jit(do_not_specialize=("num_rows", "width", "group_size"))
+def _owned_rows_logits_kernel(
+    q,
+    q_scales,
+    index_k_fp8,
+    index_k_scale,
+    weights,
+    starts,
+    lengths,
+    pages,
+    logits,
+    num_rows,
+    width,
+    group_size,
+    stride_q_row,
+    stride_q_head,
+    stride_w_row,
+    stride_w_head,
+    stride_qs_row,
+    stride_qs_head,
+    pages_stride,
+    logits_stride,
+    model_scale,
+    PAGE_SIZE: gl.constexpr,
+    PAGE_STRIDE_BYTES: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    ROWS: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    SEQ_LENS: gl.constexpr,
+    WORKSPACE: gl.constexpr,
+):
+    # Program (i, j): request i's rows over the j-th run of its key span.
+    # SEQ_LENS: ``lengths`` holds each request's sequence length, of which
+    # verify row j of q_len sees seq_len - (q_len - 1) + j keys, and
+    # ``pages`` one block-table row per request. WORKSPACE: rows see the
+    # workspace rows [starts, lengths), ``pages`` holds each workspace row's
+    # cache slot, and the group spans the union of its rows' ranges.
+    # Otherwise ``lengths`` holds every row's length and ``pages`` every
+    # row's pages.
+    request = gl.program_id(0)
+    split = gl.program_id(1)
+    rows, row_valid, ends, table_row = _group_rows(
+        request,
+        lengths,
+        num_rows,
+        width,
+        group_size,
+        ROWS,
+        BLOCK_N,
+        NUM_WARPS,
+        SEQ_LENS,
+    )
+    span_end = gl.max(ends, axis=0)
+    if WORKSPACE:
+        begins = gl.load(starts + rows, mask=row_valid, other=0)
+        begins = gl.where(row_valid, gl.minimum(gl.maximum(begins, 0), ends), width)
+        span_start = gl.min(begins, axis=0)
+        span_start = gl.minimum(span_start, span_end)
+    else:
+        begins = gl.zeros_like(ends)
+        span_start = 0
+    run = tl.cdiv(tl.cdiv(span_end - span_start, BLOCK_N), gl.num_programs(1)) * BLOCK_N
+    candidate_start = gl.minimum(span_start + split * run, span_end)
+    candidate_end = gl.minimum(candidate_start + run, span_end)
+    if candidate_start == candidate_end:
+        return
+    _score_run(
+        request,
+        candidate_start,
+        candidate_end,
+        rows,
+        row_valid,
+        begins,
+        ends,
+        table_row,
+        q,
+        q_scales,
+        index_k_fp8,
+        index_k_scale,
+        weights,
+        pages,
+        logits,
+        num_rows,
+        group_size,
+        stride_q_row,
+        stride_q_head,
+        stride_w_row,
+        stride_w_head,
+        stride_qs_row,
+        stride_qs_head,
+        pages_stride,
+        logits_stride,
+        model_scale,
+        PAGE_SIZE,
+        PAGE_STRIDE_BYTES,
+        HEAD_DIM,
+        ROWS,
+        BLOCK_N,
+        NUM_WARPS,
+        WORKSPACE,
+    )
+
+
+@gluon.jit(do_not_specialize=("num_rows", "num_requests", "width", "group_size"))
+def _balanced_rows_logits_kernel(
+    q,
+    q_scales,
+    index_k_fp8,
+    index_k_scale,
+    weights,
+    lengths,
+    pages,
+    logits,
+    num_rows,
+    num_requests,
+    width,
+    group_size,
+    stride_q_row,
+    stride_q_head,
+    stride_w_row,
+    stride_w_head,
+    stride_qs_row,
+    stride_qs_head,
+    pages_stride,
+    logits_stride,
+    model_scale,
+    PAGE_SIZE: gl.constexpr,
+    PAGE_STRIDE_BYTES: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    ROWS: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    SEQ_LENS: gl.constexpr,
+    REQUESTS: gl.constexpr,
+):
+    # Every program scores an equal share of all requests' key tiles, taken
+    # in request order, so a share may finish one request's span and start
+    # the next: a long request no longer holds the launch on its own
+    # programs. Rows and pages as in _owned_rows_logits_kernel without
+    # WORKSPACE. Each warp holds the whole per-request vector, so its scan
+    # and sums stay within the warp.
+    program = gl.program_id(0)
+    vector_layout: gl.constexpr = gl.BlockedLayout(
+        [REQUESTS // 32], [32], [NUM_WARPS], [0]
+    )
+    out_layout: gl.constexpr = gl.BlockedLayout(
+        [1, BLOCK_N // 32], [1, 32], [NUM_WARPS, 1], [1, 0]
+    )
+    row_layout: gl.constexpr = gl.SliceLayout(1, out_layout)
+    local_rows = gl.arange(0, ROWS, layout=row_layout)
+    request_ids = gl.arange(0, REQUESTS, layout=vector_layout)
+    if SEQ_LENS:
+        # A request's last verify row sees all of its keys.
+        seq_lens = gl.load(
+            lengths + request_ids, mask=request_ids < num_requests, other=0
+        )
+        span_ends = seq_lens
+    else:
+        span_layout: gl.constexpr = gl.BlockedLayout(
+            [REQUESTS // 32, ROWS], [32, 1], [NUM_WARPS, 1], [1, 0]
+        )
+        span_requests = gl.arange(0, REQUESTS, layout=gl.SliceLayout(1, span_layout))
+        span_rows = gl.arange(0, ROWS, layout=gl.SliceLayout(0, span_layout))
+        row_ids = span_requests[:, None] * group_size + span_rows[None, :]
+        row_ends = gl.load(
+            lengths + row_ids,
+            mask=(span_requests[:, None] < num_requests)
+            & (span_rows[None, :] < group_size)
+            & (row_ids < num_rows),
+            other=0,
+        )
+        span_ends = gl.convert_layout(gl.max(row_ends, axis=1), vector_layout)
+    tiles = (gl.minimum(gl.maximum(span_ends, 0), width) + BLOCK_N - 1) // BLOCK_N
+    inclusive = gl.cumsum(tiles, 0)
+    exclusive = inclusive - tiles
+    total = gl.sum(tiles, axis=0)
+    share = tl.cdiv(total, gl.num_programs(0))
+    first = program * share
+    last = gl.minimum(first + share, total)
+    begin_request = gl.sum((inclusive <= first).to(gl.int32), axis=0)
+    end_request = gl.sum((exclusive < last).to(gl.int32), axis=0)
+    # Per-request vectors and row lengths kept live across the tile loop cost
+    # occupancy, so only a share's first request reads them from registers:
+    # later ones reload their lengths and step past the previous span.
+    before = gl.sum(gl.where(request_ids == begin_request, exclusive, 0), axis=0)
+    if SEQ_LENS:
+        first_len = gl.sum(gl.where(request_ids == begin_request, seq_lens, 0), axis=0)
+    else:
+        first_ends = gl.convert_layout(
+            gl.sum(
+                gl.where(span_requests[:, None] == begin_request, row_ends, 0), axis=0
+            ),
+            row_layout,
+        )
+    for request in range(begin_request, end_request):
+        rows = request * group_size + local_rows
+        row_valid = (local_rows < group_size) & (rows < num_rows)
+        if SEQ_LENS:
+            if request == begin_request:
+                seq_len = first_len
+            else:
+                seq_len = gl.load(lengths + request)
+            ends = seq_len - (group_size - 1) + local_rows
+            table_row = request
+        else:
+            if request == begin_request:
+                ends = first_ends
+            else:
+                ends = gl.load(lengths + rows, mask=row_valid, other=0)
+            table_row = request * group_size + group_size - 1
+        ends = gl.where(row_valid, gl.minimum(gl.maximum(ends, 0), width), 0)
+        span_end = gl.max(ends, axis=0)
+        candidate_start = (gl.maximum(first, before) - before) * BLOCK_N
+        candidate_end = gl.minimum((last - before) * BLOCK_N, span_end)
+        if candidate_start < candidate_end:
+            _score_run(
+                request,
+                candidate_start,
+                candidate_end,
+                rows,
+                row_valid,
+                gl.zeros_like(ends),
+                ends,
+                table_row,
+                q,
+                q_scales,
+                index_k_fp8,
+                index_k_scale,
+                weights,
+                pages,
+                logits,
+                num_rows,
+                group_size,
+                stride_q_row,
+                stride_q_head,
+                stride_w_row,
+                stride_w_head,
+                stride_qs_row,
+                stride_qs_head,
+                pages_stride,
+                logits_stride,
+                model_scale,
+                PAGE_SIZE,
+                PAGE_STRIDE_BYTES,
+                HEAD_DIM,
+                ROWS,
+                BLOCK_N,
+                NUM_WARPS,
+                False,
+            )
+        before += (span_end + BLOCK_N - 1) // BLOCK_N
+
+
 def owned_rows_logits_supported(
     q: torch.Tensor,
     q_scales: torch.Tensor | None,
@@ -370,20 +624,14 @@ def _launch_rows_logits(
     if device_index is None:
         device_index = torch.cuda.current_device()
     programs = _PROGRAMS_PER_CU * _device_compute_units(device_index)
-    splits = max(1, min(triton.cdiv(programs, requests), triton.cdiv(width, _BLOCK_N)))
-    _owned_rows_logits_kernel[(requests, splits)](
+    inputs = (
         q,
         q_scales,
         index_k_cache.view(torch.float8_e4m3fn),
         index_k_cache.view(torch.float32),
         weights,
-        lengths,
-        lengths,
-        pages,
-        logits,
-        rows,
-        width,
-        group_size,
+    )
+    scalars = (
         q.stride(0),
         q.stride(1),
         weights.stride(0),
@@ -393,6 +641,8 @@ def _launch_rows_logits(
         pages.stride(0),
         logits.stride(0),
         float(softmax_scale),
+    )
+    meta = dict(
         PAGE_SIZE=page_size,
         PAGE_STRIDE_BYTES=page_size * _ROW_BYTES,
         HEAD_DIM=_HEAD_DIM,
@@ -400,9 +650,39 @@ def _launch_rows_logits(
         BLOCK_N=_BLOCK_N,
         NUM_WARPS=num_warps,
         SEQ_LENS=seq_lens,
-        WORKSPACE=False,
         num_warps=num_warps,
     )
+    if requests == 1:
+        # One request leaves nothing to balance, and programs that know their
+        # request load its queries without waiting on the lengths first.
+        splits = max(1, min(programs, triton.cdiv(width, _BLOCK_N)))
+        _owned_rows_logits_kernel[(1, splits)](
+            *inputs,
+            lengths,
+            lengths,
+            pages,
+            logits,
+            rows,
+            width,
+            group_size,
+            *scalars,
+            WORKSPACE=False,
+            **meta,
+        )
+    else:
+        _balanced_rows_logits_kernel[(programs,)](
+            *inputs,
+            lengths,
+            pages,
+            logits,
+            rows,
+            requests,
+            width,
+            group_size,
+            *scalars,
+            REQUESTS=max(32, triton.next_power_of_2(requests)),
+            **meta,
+        )
     return logits
 
 
