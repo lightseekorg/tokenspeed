@@ -46,13 +46,22 @@ def _require_iris():
 
 
 @pytest.mark.parametrize(
-    ("block_m", "mix"),
-    ((1, False), (2, False), (4, False), (None, False), (None, True)),
+    ("block_m", "mix", "run"),
+    (
+        (1, False, 1),
+        (2, False, 1),
+        (4, False, 1),
+        (None, False, 1),
+        (None, True, 1),
+        (None, "bank", 1),
+        (None, False, 3),
+    ),
 )
-def test_moe_gather_tail_codegen(block_m, mix, tmp_path):
+def test_moe_gather_tail_codegen(block_m, mix, run, tmp_path):
     """Senders keep 16-byte vectors in registers; the reducer's retry rereads its
     words and votes with one lane mask. ``None`` is the MFMA sender, ``mix``
-    its row finishers."""
+    its row finishers (``"bank"`` the block-history ones) and ``run`` its row
+    tiles."""
     from tokenspeed_kernel._triton import gluon, triton
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         iris_arch_policy,
@@ -77,7 +86,18 @@ def test_moe_gather_tail_codegen(block_m, mix, tmp_path):
     }
     if block_m is None:
         fn = iris_k3moe_mfma_lamport_gather
-        constants.update({"CHUNK": 64, "HAS_MIX": mix})
+        bank = mix == "bank"
+        constants.update(
+            {
+                "CHUNK": 64,
+                "HAS_MIX": mix is True,
+                "RUN": run,
+                "HAS_BANK": bank,
+                "BANK_BLOCKS": 9 if bank else 0,
+                "BANK_CHUNK": 4,
+                "BANK_SNAPSHOT": bank,
+            }
+        )
     else:
         fn = iris_k3moe_gemv_lamport_gather
         constants.update(
@@ -102,11 +122,18 @@ def test_moe_gather_tail_codegen(block_m, mix, tmp_path):
             continue
         if name == "epochs":
             signature[name] = "*i32"
-        elif name in ("M", "latent_stride", "prefix_stride", "shared_stride"):
+        elif name in (
+            "M",
+            "latent_stride",
+            "prefix_stride",
+            "shared_stride",
+            "bank_stride_n",
+            "bank_stride_t",
+        ):
             # Runtime scalars without divisibility annotations.
             signature[name] = "i32"
             continue
-        elif name in ("eps", "mix_eps"):
+        elif name in ("eps", "mix_eps", "bank_score_eps", "bank_out_eps"):
             signature[name] = "fp32"
             continue
         elif name in ("mix_m_ptr", "mix_s_ptr", "mix_acc_ptr"):
@@ -123,12 +150,14 @@ def test_moe_gather_tail_codegen(block_m, mix, tmp_path):
         options={"num_warps": 8},
     )
     assembly = kernel.asm["amdgcn"]
-    (tmp_path / f"moe-gather-tail-m{block_m}-mix{int(mix)}.amdgcn").write_text(assembly)
+    (tmp_path / f"moe-gather-tail-m{block_m}-mix{mix}-run{run}.amdgcn").write_text(
+        assembly
+    )
     assert not re.search(r"\bbuffer_(?:load_ushort|store_short)\b", assembly)
     assert re.search(r"\.vgpr_spill_count:\s+0\b", assembly)
     if block_m is None:
-        # Seven K steps of two 16x16x32 MFMAs per subgroup.
-        assert len(re.findall(r"\bv_mfma_f32_16x16x32_bf16\b", assembly)) == 14
+        # Seven K steps of two 16x16x32 MFMAs per subgroup and row tile.
+        assert len(re.findall(r"\bv_mfma_f32_16x16x32_bf16\b", assembly)) == 14 * run
     polls = [
         cycle
         for cycle in polling_cycles(assembly)
@@ -172,6 +201,7 @@ def _check_gather_tail(
 ) -> None:
     from tokenspeed_kernel.ops.activation.triton import attnres_combine, attnres_partial
     from tokenspeed_kernel.ops.communication._iris.kimi_k3 import (
+        K3AttentionBank,
         K3AttentionMix,
         prepare_k3_communication,
     )
@@ -181,6 +211,7 @@ def _check_gather_tail(
     )
     from tokenspeed_kernel.ops.gemm import kimi3_latent_projection_add3
     from tokenspeed_kernel.ops.layernorm.triton import rmsnorm
+    from tokenspeed_kernel.ops.residual import attn_res_fwd
 
     state = prepare_k3_communication(
         group=group,
@@ -228,8 +259,9 @@ def _check_gather_tail(
         return kimi3_latent_projection_add3(normed, weight, prefix, shared)
 
     def gathered(routed, shared, prefix, mix=None):
+        kind = "attention_bank" if isinstance(mix, K3AttentionBank) else "attention_mix"
         assert state.can_moe_gather_tail(
-            routed, shared, prefix, weight, norm_weight, mix
+            routed, shared, prefix, weight, norm_weight, **{kind: mix}
         )
         return state.moe_gather_tail(
             routed,
@@ -238,7 +270,7 @@ def _check_gather_tail(
             weight,
             norm_weight=norm_weight,
             eps=_EPS,
-            attention_mix=mix,
+            **{kind: mix},
         )
 
     # The next layer's AttnRes attention mix: its weights and block partial.
@@ -274,7 +306,7 @@ def _check_gather_tail(
         )
 
     # Reductions and gathers share mailbox tile epochs: interleave them at varied rows.
-    row_counts = (4, 1, 3, 2, 8, 5, 16, 17, 4, 32, 64, 3, 47, 192, 128, 136)
+    row_counts = (4, 1, 3, 2, 8, 5, 16, 17, 4, 32, 64, 3, 47, 192, 128, 136, 80, 97)
     for seed, rows in enumerate(row_counts):
         routed, shared = (t.clone() for t in reduce(rows, seed))
         prefix = torch.randn((rows, _HIDDEN), generator=generator, device=device).to(
@@ -321,6 +353,70 @@ def _check_gather_tail(
             assert torch.equal(out, result)
             assert torch.equal(mixed, combined(rows, out))
 
+    # Block-history finishers mix the gathered rows as attn_res_fwd does; the
+    # score and output norms keep distinct epsilons.
+    bank_weights = (
+        (torch.randn((_HIDDEN,), generator=generator, device=device) * 0.05).to(
+            torch.bfloat16
+        ),
+        (1 + 0.1 * torch.randn((_HIDDEN,), generator=generator, device=device)).to(
+            torch.bfloat16
+        ),
+        torch.randn((_HIDDEN,), generator=generator, device=device).to(torch.bfloat16),
+    )
+    store = torch.randn((12, 192, _HIDDEN), generator=generator, device=device).to(
+        torch.bfloat16
+    )
+
+    def attention_bank(rows, num_blocks, snapshot):
+        # Rows of a wider snapshot store, as the model slices its decode rows.
+        return K3AttentionBank(
+            store[:, :rows], *bank_weights, 1e-6, 1e-5, num_blocks, snapshot
+        )
+
+    def banked(out, num_blocks):
+        if num_blocks == 0:
+            x = out.float()
+            norm = torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5)
+            return (x * norm * bank_weights[2].float()).to(torch.bfloat16)
+        return attn_res_fwd(
+            out.clone(),
+            store[:num_blocks, : out.shape[0]],
+            bank_weights[0],
+            bank_weights[1],
+            1e-6,
+            out_norm_weight=bank_weights[2],
+            out_norm_eps=1e-5,
+            num_valid_blocks=num_blocks,
+        )
+
+    assert not state.can_moe_gather_tail(
+        *(t[:4] for t in reduce(4, 0)),
+        torch.zeros((4, _HIDDEN), dtype=torch.bfloat16, device=device),
+        weight,
+        norm_weight,
+        attention_bank=attention_bank(4, 1, -1),
+    )
+    for seed, (rows, num_blocks, snapshot) in enumerate(
+        ((5, 0, -1), (24, 1, 1), (48, 5, -1), (96, 11, 11), (144, 9, 10), (192, 4, -1))
+    ):
+        routed, shared = (t.clone() for t in reduce(rows, 500 + seed))
+        prefix = torch.randn((rows, _HIDDEN), generator=generator, device=device).to(
+            torch.bfloat16
+        )
+        result = gathered(routed, shared, prefix)
+        store[11, :rows].zero_()
+        out, mixed = gathered(
+            routed, shared, prefix, attention_bank(rows, num_blocks, snapshot)
+        )
+        assert torch.equal(out, result)
+        if snapshot >= 0:
+            assert torch.equal(store[snapshot, :rows], out)
+        # Snapshots score in another order; the mix rounds to BF16 before the norm.
+        torch.testing.assert_close(
+            mixed.float(), banked(out, num_blocks).float(), atol=1e-3, rtol=2**-6
+        )
+
     # Wider batches and misaligned rows take the ordinary tail.
     routed = torch.zeros((193, _LATENT), dtype=torch.bfloat16, device=device)
     shared = torch.zeros((193, _HIDDEN), dtype=torch.bfloat16, device=device)
@@ -336,11 +432,17 @@ def _check_gather_tail(
     dist.barrier(group=group, device_ids=[rank])
 
     # Captured layers alternate reduce and gather, one rank late, without recompiling.
-    layer_rows = (4, 3, 8, 16, 32, 64, 192, 13, 128, 2, 8, 24)
-    # Layers that also mix the next attention input.
-    mixing = (False,) * 10 + (True, True)
+    layer_rows = (4, 3, 8, 16, 32, 64, 192, 13, 128, 80, 2, 8, 24, 144, 144, 48)
+    # Layers that also mix the next attention input, from the block partial
+    # or the whole history.
+    mixing = (False,) * 11 + (True, True, "bank", False, "bank")
     layer_mixes = [
-        attention_mix(rows) if mix else None for rows, mix in zip(layer_rows, mixing)
+        (
+            attention_bank(rows, 7, -1)
+            if mix == "bank"
+            else attention_mix(rows) if mix else None
+        )
+        for rows, mix in zip(layer_rows, mixing)
     ]
     for rows, mix in zip(layer_rows, layer_mixes):
         routed, shared = reduce(rows, 200 + rows)

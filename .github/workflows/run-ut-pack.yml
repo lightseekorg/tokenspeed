@@ -1,0 +1,94 @@
+name: Route packed unit tests
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        type: string
+        required: true
+      tasks:
+        type: string
+        required: true
+      try_gb200:
+        type: boolean
+        required: true
+      try_gb300:
+        type: boolean
+        required: true
+      try_b200:
+        type: boolean
+        required: true
+      b200_matrix:
+        type: string
+        required: true
+      b200_runner_label:
+        type: string
+        required: true
+      install_tokenspeed_mla_from_source:
+        type: string
+        required: true
+
+    secrets:
+      HF_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  primary:
+    if: inputs.try_gb200 || (!inputs.try_gb300 && !inputs.try_b200)
+    uses: ./.github/workflows/run-slurm-ut-pack.yml
+    with:
+      name: ${{ inputs.name }}
+      tasks: ${{ inputs.tasks }}
+      mode: ${{ (inputs.try_gb300 || inputs.try_b200) && 'gb200-idle' || 'gb200-queue' }}
+      install_tokenspeed_mla_from_source: ${{ inputs.install_tokenspeed_mla_from_source }}
+
+  borrow:
+    needs: primary
+    if: >-
+      !cancelled() && inputs.try_gb300 &&
+      (needs.primary.result == 'skipped' ||
+       (needs.primary.result == 'success' && needs.primary.outputs.availability == 'unavailable'))
+    uses: ./.github/workflows/run-slurm-ut-pack.yml
+    with:
+      name: ${{ inputs.name }}
+      tasks: ${{ inputs.tasks }}
+      mode: gb300-spare
+      install_tokenspeed_mla_from_source: ${{ inputs.install_tokenspeed_mla_from_source }}
+
+  b200:
+    needs: [primary, borrow]
+    if: >-
+      !cancelled() && inputs.try_b200 &&
+      (needs.primary.result == 'skipped' ||
+       (needs.primary.result == 'success' && needs.primary.outputs.availability == 'unavailable')) &&
+      (needs.borrow.result == 'skipped' ||
+       (needs.borrow.result == 'success' && needs.borrow.outputs.availability == 'unavailable'))
+    # ARC schedules each task's GPU request; Slurm pack boundaries must not
+    # hold otherwise available B200 runners behind another pack.
+    uses: ./.github/workflows/run-ci-task-matrix.yml
+    with:
+      matrix: ${{ inputs.b200_matrix }}
+      b200_runner_label: ${{ inputs.b200_runner_label }}
+      install_tokenspeed_mla_from_source: ${{ inputs.install_tokenspeed_mla_from_source }}
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
+  queued:
+    needs: [primary, borrow, b200]
+    # Only explicit admission misses may fall back. Execution failures remain final.
+    if: >-
+      !cancelled() && (inputs.try_gb300 || inputs.try_b200) &&
+      (needs.primary.result == 'skipped' ||
+       (needs.primary.result == 'success' && needs.primary.outputs.availability == 'unavailable')) &&
+      (needs.borrow.result == 'skipped' ||
+       (needs.borrow.result == 'success' && needs.borrow.outputs.availability == 'unavailable')) &&
+      needs.b200.result == 'skipped'
+    uses: ./.github/workflows/run-slurm-ut-pack.yml
+    with:
+      name: ${{ inputs.name }}
+      tasks: ${{ inputs.tasks }}
+      mode: gb200-queue
+      install_tokenspeed_mla_from_source: ${{ inputs.install_tokenspeed_mla_from_source }}

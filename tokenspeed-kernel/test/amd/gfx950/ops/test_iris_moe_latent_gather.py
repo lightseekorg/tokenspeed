@@ -65,6 +65,9 @@ def test_latent_input_gather_codegen(rank, quantize, routed, tmp_path):
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         iris_arch_policy,
     )
+    from tokenspeed_kernel.ops.communication._iris.kimi_k3 import (
+        _K3_LATENT_SYNC_ROWS,
+    )
     from tokenspeed_kernel.ops.communication._iris.kimi_k3.latent_gather import (
         iris_k3moe_latent_input_gather,
         iris_k3moe_latent_input_gather_routed,
@@ -92,7 +95,7 @@ def test_latent_input_gather_codegen(rank, quantize, routed, tmp_path):
         "QUANTIZE": quantize,
         "MIN_AMAX": 1.0e-12,
         "FP8_MAX": 448.0,
-        "MAX_ROWS": 256,
+        "MAX_ROWS": _K3_LATENT_SYNC_ROWS,
     }
     if routed:
         constants.update(
@@ -271,7 +274,7 @@ def _check_latent_gather(
     # Interleave with the MoE all-reduce, which shares the mailbox tiles.
     producer = state.all_reduce
     for seed, rows in enumerate(
-        (4, 2, 64, 6, 16, 17, 3, 8, 192, 32, 5, 128, 4, 64, 32)
+        (4, 2, 64, 6, 16, 17, 3, 8, 192, 32, 288, 5, 128, 96, 4, 64, 240, 32, 65, 144)
     ):
         hidden = hidden_for(rows, seed)
         quantize = seed % 3 != 1
@@ -287,7 +290,7 @@ def _check_latent_gather(
 
     single = hidden_for(1, 100)
     assert not state.can_latent_input_gather(single, weight)
-    assert not state.can_latent_input_gather(hidden_for(193, 101), weight)
+    assert not state.can_latent_input_gather(hidden_for(289, 101), weight)
     assert not state.can_latent_input_gather(hidden_for(4, 4).float(), weight)
     torch.cuda.synchronize()
     dist.barrier(group=group, device_ids=[rank])

@@ -291,6 +291,7 @@ def test_the_facade_pin_runs_the_fused_leaf(q_len) -> None:
         lens_out=lens,
         slot_order="sorted",
         solution="cute_dsl",
+        logits_dtype=torch.float32,
     )
     _, _, logits, _, _ = _fused(case)
     _check_selection(case, out, lens, _kernel_logits(case, logits))
@@ -319,6 +320,7 @@ def _facade(case, q, weights, softmax_scale, **kwargs):
         slot_order="sorted",
         solution="cute_dsl",
         **kwargs,
+        logits_dtype=torch.float32,
     )
     return out, lens
 
@@ -506,6 +508,7 @@ def test_graph_replay_follows_new_lengths_and_queries(q_len) -> None:
             lens_out=lens,
             slot_order="selection",
             solution="cute_dsl",
+            logits_dtype=torch.float32,
         )
 
     run()

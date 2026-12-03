@@ -126,6 +126,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 1,
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "q_len": frozenset(range(1, 9)),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
@@ -135,7 +136,9 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed", "page_planar"}),
         },
     )
-    def gluon_dsa_decode_topk_standard_gfx950(*args, **kwargs):
+    def gluon_dsa_decode_topk_standard_gfx950(
+        *args, logits_dtype: torch.dtype, **kwargs
+    ):
         return _dsa_decode_topk_standard_impl(*args, **kwargs)
 
     @register_kernel(
@@ -160,6 +163,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 1,
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -168,7 +172,9 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed", "page_planar"}),
         },
     )
-    def gluon_dsa_prefill_topk_standard_gfx950(*args, **kwargs):
+    def gluon_dsa_prefill_topk_standard_gfx950(
+        *args, logits_dtype: torch.dtype, **kwargs
+    ):
         return _dsa_prefill_topk_standard_impl(*args, **kwargs)
 
     # E4M3 queries share each gathered key tile across rows; BF16 stays standard.
@@ -193,6 +199,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 2,
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "q_len": frozenset(range(1, 9)),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
@@ -202,7 +209,9 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed", "page_planar"}),
         },
     )
-    def gluon_dsa_decode_topk_fp8_rows_gfx950(*args, **kwargs):
+    def gluon_dsa_decode_topk_fp8_rows_gfx950(
+        *args, logits_dtype: torch.dtype, **kwargs
+    ):
         return _dsa_decode_topk_fp8_rows_impl(*args, **kwargs)
 
     from tokenspeed_kernel.ops.attention.dsa import MXFP4_INDEX_QUERY_FORMAT
@@ -229,6 +238,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 2,
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "q_len": frozenset(range(1, 9)),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
@@ -238,7 +248,9 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed", "page_planar"}),
         },
     )
-    def gluon_dsa_decode_topk_mxfp4_rows_gfx950(*args, **kwargs):
+    def gluon_dsa_decode_topk_mxfp4_rows_gfx950(
+        *args, logits_dtype: torch.dtype, **kwargs
+    ):
         return _dsa_decode_topk_fp8_rows_impl(*args, **kwargs)
 
     @register_kernel(
@@ -262,6 +274,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 2,
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -270,8 +283,12 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed", "page_planar"}),
         },
     )
-    def gluon_dsa_prefill_topk_fp8_rows_gfx950(*args, **kwargs):
-        return _dsa_prefill_topk_fp8_rows_impl(*args, **kwargs)
+    def gluon_dsa_prefill_topk_fp8_rows_gfx950(
+        *args, logits_dtype: torch.dtype, **kwargs
+    ):
+        return _dsa_prefill_topk_fp8_rows_impl(
+            *args, warm_variants=is_warming_up(), **kwargs
+        )
 
     @register_kernel(
         "attention",
@@ -294,6 +311,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 2,
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -302,8 +320,12 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed", "page_planar"}),
         },
     )
-    def gluon_dsa_prefill_topk_mxfp4_rows_gfx950(*args, **kwargs):
-        return _dsa_prefill_topk_fp8_rows_impl(*args, **kwargs)
+    def gluon_dsa_prefill_topk_mxfp4_rows_gfx950(
+        *args, logits_dtype: torch.dtype, **kwargs
+    ):
+        return _dsa_prefill_topk_fp8_rows_impl(
+            *args, warm_variants=is_warming_up(), **kwargs
+        )
 
     # BF16 plane scorers; radix ties are not lowest-index, so not batch_invariant.
     @register_kernel(
@@ -327,6 +349,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 1,
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "q_len": frozenset(range(1, 9)),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
@@ -336,7 +359,7 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed"}),
         },
     )
-    def gluon_dsa_decode_topk_bf16_gfx950(*args, **kwargs):
+    def gluon_dsa_decode_topk_bf16_gfx950(*args, logits_dtype: torch.dtype, **kwargs):
         return _dsa_decode_topk_bf16_impl(*args, **kwargs)
 
     @register_kernel(
@@ -360,6 +383,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 1,
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -368,7 +392,7 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed"}),
         },
     )
-    def gluon_dsa_prefill_topk_bf16_gfx950(*args, **kwargs):
+    def gluon_dsa_prefill_topk_bf16_gfx950(*args, logits_dtype: torch.dtype, **kwargs):
         return _dsa_prefill_topk_bf16_impl(*args, **kwargs)
 
     @register_kernel(
@@ -395,6 +419,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "q_len": frozenset(range(1, 9)),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -403,7 +428,7 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed", "page_planar"}),
         },
     )
-    def gluon_dsa_decode_topk_fp8_gfx950(*args, **kwargs):
+    def gluon_dsa_decode_topk_fp8_gfx950(*args, logits_dtype: torch.dtype, **kwargs):
         return _dsa_decode_topk_impl(*args, **kwargs)
 
     @register_kernel(
@@ -430,6 +455,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
             "topk": frozenset({512, 1024, 2048}),
@@ -437,7 +463,7 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed", "page_planar"}),
         },
     )
-    def gluon_dsa_prefill_topk_fp8_gfx950(*args, **kwargs):
+    def gluon_dsa_prefill_topk_fp8_gfx950(*args, logits_dtype: torch.dtype, **kwargs):
         return _dsa_prefill_topk_impl(*args, **kwargs)
 
     @register_kernel(
@@ -666,6 +692,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 1,
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "q_len": frozenset({1, 2, 3, 4, 5, 6}),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
@@ -675,7 +702,9 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed", "page_planar"}),
         },
     )
-    def gluon_dsa_decode_topk_standard_gfx1250(*args, **kwargs):
+    def gluon_dsa_decode_topk_standard_gfx1250(
+        *args, logits_dtype: torch.dtype, **kwargs
+    ):
         return _dsa_decode_topk_standard_gfx1250_impl(*args, **kwargs)
 
     @register_kernel(
@@ -700,6 +729,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED + 1,
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -708,7 +738,9 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed", "page_planar"}),
         },
     )
-    def gluon_dsa_prefill_topk_standard_gfx1250(*args, **kwargs):
+    def gluon_dsa_prefill_topk_standard_gfx1250(
+        *args, logits_dtype: torch.dtype, **kwargs
+    ):
         return _dsa_prefill_topk_standard_gfx1250_impl(*args, **kwargs)
 
     @register_kernel(
@@ -735,6 +767,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "q_len": frozenset({1, 2, 3, 4, 5, 6}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -743,7 +776,7 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed", "page_planar"}),
         },
     )
-    def gluon_dsa_decode_topk_fp8_gfx1250(*args, **kwargs):
+    def gluon_dsa_decode_topk_fp8_gfx1250(*args, logits_dtype: torch.dtype, **kwargs):
         return _dsa_decode_topk_gfx1250_impl(*args, **kwargs)
 
     @register_kernel(
@@ -770,6 +803,7 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
             "topk": _DSA_PREFILL_TOPK_WIDTHS,
@@ -777,7 +811,7 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed", "page_planar"}),
         },
     )
-    def gluon_dsa_prefill_topk_fp8_gfx1250(*args, **kwargs):
+    def gluon_dsa_prefill_topk_fp8_gfx1250(*args, logits_dtype: torch.dtype, **kwargs):
         return _dsa_prefill_topk_gfx1250_impl(*args, **kwargs)
 
     @register_kernel(
@@ -910,6 +944,7 @@ if current_platform().is_amd:
             for dtype in (torch.bfloat16, torch.float32)
         ),
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),
@@ -926,6 +961,7 @@ if current_platform().is_amd:
         query_requests,
         causal_lens,
         *,
+        logits_dtype: torch.dtype,
         page_size,
         topk,
         softmax_scale,
@@ -1031,6 +1067,7 @@ if current_platform().is_amd:
             for dtype in (torch.bfloat16, torch.float32)
         ),
         traits={
+            "logits_dtype": frozenset({torch.float32}),
             "index_heads": frozenset({32, 64}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({64}),

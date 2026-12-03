@@ -874,6 +874,7 @@ def test_dsa_persistent_decode_preserves_global_pdl(
             initial_tokens=0,
             local_tokens=0,
             batch_invariant=False,
+            logits_dtype=torch.float32,
         )
 
     pdl_enabled(enabled)

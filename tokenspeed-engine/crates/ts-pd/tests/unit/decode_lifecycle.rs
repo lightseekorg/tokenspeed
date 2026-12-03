@@ -29,11 +29,21 @@ fn setup(
     heartbeat_interval: Duration,
     waiting_timeout: Duration,
 ) -> (DecodePeer, DecodeOutbox, Mesh, Group) {
+    setup_with_retirement_timeout(native, heartbeat_interval, waiting_timeout, None, "rdma")
+}
+
+fn setup_with_retirement_timeout(
+    native: &NativeLibrary,
+    heartbeat_interval: Duration,
+    waiting_timeout: Duration,
+    retirement_timeout: Option<Duration>,
+    protocol: &str,
+) -> (DecodePeer, DecodeOutbox, Mesh, Group) {
     let (peer, outbox) = DecodePeer::start(DecodeConfig {
         peer: PeerConfig {
             library: native.path().to_path_buf(),
             local_ip: "127.0.0.1".to_owned(),
-            protocol: "rdma".to_owned(),
+            protocol: protocol.to_owned(),
             ib_device: String::new(),
             regions: Vec::new(),
             engine_rank: 0,
@@ -44,6 +54,7 @@ fn setup(
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout,
+        retirement_timeout,
         heartbeat_interval,
         heartbeat_max_failures: 2,
     })
@@ -618,6 +629,7 @@ fn revocation_outcomes_are_logged_as_events() {
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout: Duration::from_secs(60),
+        retirement_timeout: None,
         heartbeat_interval: Duration::from_secs(60),
         heartbeat_max_failures: 2,
     })
@@ -732,4 +744,238 @@ fn a_registration_interrupted_by_a_revocation_connects_under_the_fresh_cache() {
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(events, [PdEvent::Bootstrapped("r".to_owned())]);
+}
+
+/// A real control peer that registers a room and receives its manifest but
+/// deliberately withholds cancellation acknowledgements (a lost writer).
+fn admit_for_retirement(
+    peer: &mut DecodePeer,
+    outbox: &DecodeOutbox,
+    mesh: &mut Mesh,
+    group: &Group,
+    server: &BootstrapServer,
+) {
+    peer.register("retiring", &bootstrap(server.port(), 42))
+        .unwrap();
+    event(peer, mesh, group, PdEvent::Bootstrapped("retiring".into()));
+    outbox.receive(
+        "retiring",
+        42,
+        0,
+        br#"{"groups":[],"prefix_len":0,"prompt_len":16,"state_prefix_cached":false}"#,
+    );
+}
+
+#[test]
+fn retirement_timeout_fails_without_releasing_unfenced_pages() {
+    let native = NativeLibrary::new();
+    let (mut peer, outbox, mut mesh, group) = setup_with_retirement_timeout(
+        &native,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Some(Duration::from_millis(100)),
+        "tcp",
+    );
+    let (_writer, _received, server) = prefill_node(None);
+    admit_for_retirement(&mut peer, &outbox, &mut mesh, &group, &server);
+    // A slow, still-live receive is not a reason to restart the engine.
+    thread::sleep(Duration::from_millis(150));
+    assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
+    peer.cancel("retiring");
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Failed("retiring".into()),
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match peer.poll(&mut mesh, &group) {
+            Err(error) => {
+                assert!(
+                    error.to_string().contains("retirement timed out"),
+                    "{error}"
+                );
+                break;
+            }
+            Ok(events) => assert!(
+                events.is_empty(),
+                "pages retired without a fence: {events:?}"
+            ),
+        }
+        assert!(Instant::now() < deadline, "missing retirement timeout");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(peer.has_in_flight());
+    assert!(outbox.release_registration().is_err());
+}
+
+#[test]
+fn omitted_retirement_timeout_keeps_pages_pinned_until_a_late_ack() {
+    let native = NativeLibrary::new();
+    let (mut peer, outbox, mut mesh, group) = setup_with_retirement_timeout(
+        &native,
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        None,
+        "tcp",
+    );
+    let (writer, _received, server) = prefill_node(None);
+    admit_for_retirement(&mut peer, &outbox, &mut mesh, &group, &server);
+    peer.cancel("retiring");
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Failed("retiring".into()),
+    );
+    let deadline = Instant::now() + Duration::from_millis(1250);
+    while Instant::now() < deadline {
+        assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(outbox.release_registration().is_err());
+    writer
+        .send(
+            "127.0.0.1",
+            peer.port(),
+            wire::cancellation_ack_frames(42, &peer.cache_id(), 0),
+        )
+        .unwrap();
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Stopped("retiring".into()),
+    );
+    assert!(!peer.has_in_flight());
+    outbox.release_registration().unwrap();
+}
+
+#[test]
+fn cancellation_ack_prevents_retirement_timeout_and_next_request_can_start() {
+    let native = NativeLibrary::new();
+    let (mut peer, outbox, mut mesh, group) = setup_with_retirement_timeout(
+        &native,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Some(Duration::from_secs(1)),
+        "tcp",
+    );
+    let (writer, _received, server) = prefill_node(None);
+    admit_for_retirement(&mut peer, &outbox, &mut mesh, &group, &server);
+    peer.cancel("retiring");
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Failed("retiring".into()),
+    );
+    writer
+        .send(
+            "127.0.0.1",
+            peer.port(),
+            wire::cancellation_ack_frames(42, &peer.cache_id(), 0),
+        )
+        .unwrap();
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Stopped("retiring".into()),
+    );
+    thread::sleep(Duration::from_millis(1100));
+    assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
+    peer.register("next", &bootstrap(server.port(), 43))
+        .unwrap();
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Bootstrapped("next".into()),
+    );
+    // Cancellation before a manifest never needs a writer acknowledgement.
+    peer.cancel("next");
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Stopped("next".into()),
+    );
+}
+
+#[test]
+fn one_rank_retirement_timeout_stops_the_whole_replica_without_a_false_stopped_event() {
+    let listeners: Vec<_> = (0..2)
+        .map(|_| Listener::bind("127.0.0.1").unwrap())
+        .collect();
+    let addresses: Vec<_> = listeners
+        .iter()
+        .map(|l| format!("127.0.0.1:{}", l.port().unwrap()))
+        .collect();
+    thread::scope(|scope| {
+        let workers: Vec<_> = listeners
+            .into_iter()
+            .enumerate()
+            .map(|(rank, listener)| {
+                let addresses = &addresses;
+                scope.spawn(move || {
+                    let native = NativeLibrary::new();
+                    let (mut peer, outbox, mut setup_mesh, setup_group) =
+                        setup_with_retirement_timeout(
+                            &native,
+                            Duration::from_secs(60),
+                            Duration::from_secs(60),
+                            Some(Duration::from_millis(100)),
+                            "tcp",
+                        );
+                    let (writer, _received, server) = prefill_node(None);
+                    admit_for_retirement(
+                        &mut peer,
+                        &outbox,
+                        &mut setup_mesh,
+                        &setup_group,
+                        &server,
+                    );
+                    let mut mesh =
+                        Mesh::connect(rank, listener, addresses, Duration::from_secs(3)).unwrap();
+                    let group = Group::new(0, vec![0, 1], rank).unwrap();
+                    peer.cancel("retiring");
+                    event(
+                        &mut peer,
+                        &mut mesh,
+                        &group,
+                        PdEvent::Failed("retiring".into()),
+                    );
+                    // Rank 0 has a fence, rank 1 does not. All ranks must fail.
+                    if rank == 0 {
+                        writer
+                            .send(
+                                "127.0.0.1",
+                                peer.port(),
+                                wire::cancellation_ack_frames(42, &peer.cache_id(), 0),
+                            )
+                            .unwrap();
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    loop {
+                        match peer.poll(&mut mesh, &group) {
+                            Err(error) => {
+                                assert!(error.to_string().contains("retirement timed out"));
+                                break;
+                            }
+                            Ok(events) => assert!(events.is_empty(), "{events:?}"),
+                        }
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    assert!(peer.has_in_flight());
+                    assert!(outbox.release_registration().is_err());
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    });
 }
