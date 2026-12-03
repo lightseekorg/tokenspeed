@@ -408,6 +408,27 @@ impl Executor {
         Ok(executor)
     }
 
+    #[cfg(test)]
+    pub(super) fn new(
+        shared: Arc<Shared>,
+        pieces: Pieces,
+        file_size: u64,
+        max_io_bytes: usize,
+    ) -> Self {
+        let (_, exited) = mpsc::channel();
+        Self {
+            shared,
+            pieces,
+            file_size,
+            max_io_bytes,
+            lifecycle: Mutex::new(Lifecycle {
+                threads: Vec::new(),
+                exited,
+                closed: false,
+            }),
+        }
+    }
+
     /// Queue `job`; `done` runs once with its report, after every request
     /// it issued retired, on an executor thread, so it must be quick.
     pub fn submit(
@@ -588,24 +609,18 @@ mod tests {
     // Drive the real queues explicitly so wake counts and cancellation do not
     // depend on a backend thread winning a race with the test.
     fn idle_executor(memory: &Memory) -> Executor {
-        let (_, exited) = mpsc::channel();
-        Executor {
-            shared: Arc::new(Shared::new(
+        Executor::new(
+            Arc::new(Shared::new(
                 Limits {
                     depth: 8,
                     write_depth: 4,
                 },
                 Some(new_eventfd().unwrap()),
             )),
-            pieces: Pieces::new(&[(memory.address(), memory.size())]).unwrap(),
-            file_size: memory.size() as u64,
-            max_io_bytes: ALIGNMENT,
-            lifecycle: Mutex::new(Lifecycle {
-                threads: Vec::new(),
-                exited,
-                closed: false,
-            }),
-        }
+            Pieces::new(&[(memory.address(), memory.size())]).unwrap(),
+            memory.size() as u64,
+            ALIGNMENT,
+        )
     }
 
     fn wake_count(executor: &Executor) -> u64 {
@@ -971,66 +986,41 @@ mod tests {
         const TIMEOUT: Duration = Duration::from_secs(10);
         let temp = batch_file("wake-psync");
         let memory = Memory::map(2 * ALIGNMENT).unwrap();
-        let file = Arc::new(DiskFile::create(&temp.0, memory.size() as u64).unwrap());
-        let (exit_tx, exited) = mpsc::channel();
-        let executor = Executor {
-            shared: Arc::new(Shared::new(
-                Limits {
-                    depth: 2,
-                    write_depth: 1,
-                },
-                None,
-            )),
-            pieces: Pieces::new(&[(memory.address(), memory.size())]).unwrap(),
-            file_size: file.size(),
-            max_io_bytes: ALIGNMENT,
-            lifecycle: Mutex::new(Lifecycle {
-                threads: Vec::new(),
-                exited,
-                closed: false,
-            }),
-        };
+        let file = DiskFile::create(&temp.0, memory.size() as u64).unwrap();
+        let executor = Executor::start(
+            file,
+            &[(memory.address(), memory.size())],
+            ExecutorConfig {
+                backend: Backend::Psync,
+                queue_depth: 2,
+                write_queue_depth: 1,
+                max_io_bytes: ALIGNMENT,
+                write_bytes_per_second: 1 << 30,
+            },
+        )
+        .unwrap();
 
-        let (parked_tx, parked) = mpsc::channel();
-        let woken = Arc::new(TwoWorkerRendezvous::default());
+        // Warm up both workers so both threads have started and parked on the
+        // work condvar before submitting the batch under test.
+        let (warmup_tx, warmup_rx) = mpsc::channel();
+        let warmup = Arc::new(TwoWorkerRendezvous::default());
+        executor
+            .submit_batch((0..2).map(|page| {
+                let (warmup_tx, warmup) = (warmup_tx.clone(), warmup.clone());
+                (
+                    page_job(&memory, page, Direction::Read),
+                    move |report: JobReport| {
+                        assert_eq!(report.outcome, Ok(()));
+                        assert!(warmup.meet(TIMEOUT));
+                        let _ = warmup_tx.send(());
+                    },
+                )
+            }))
+            .unwrap();
         for _ in 0..2 {
-            let (shared, file) = (executor.shared.clone(), file.clone());
-            let (parked_tx, woken) = (parked_tx.clone(), woken.clone());
-            let exit = ExitNotice(exit_tx.clone());
-            executor
-                .lifecycle
-                .lock()
-                .threads
-                .push(thread::spawn(move || {
-                    let _exit = exit;
-                    {
-                        let mut queues = shared.queues.lock();
-                        // Submit needs this lock, so both workers are in the
-                        // condvar wait by the time it can admit the batch.
-                        let _ = parked_tx.send(());
-                        let timed_out = shared
-                            .work
-                            .wait_while_for(
-                                &mut queues,
-                                |queues| queues.drained() && !queues.closing(),
-                                TIMEOUT,
-                            )
-                            .timed_out();
-                        if timed_out || queues.closing() {
-                            return;
-                        }
-                    }
-                    // A retiring I/O also wakes waiters. Hold both workers here
-                    // until the batch submission itself has woken both of them.
-                    if woken.meet(TIMEOUT) {
-                        psync::run(&shared, &file, ALIGNMENT);
-                    }
-                }));
+            warmup_rx.recv_timeout(TIMEOUT).expect("warmup read done");
         }
-        drop(parked_tx);
-        for _ in 0..2 {
-            parked.recv_timeout(TIMEOUT).expect("read worker parked");
-        }
+        thread::sleep(Duration::from_millis(20));
 
         let (done, reports) = mpsc::channel();
         let completed = Arc::new(TwoWorkerRendezvous::default());

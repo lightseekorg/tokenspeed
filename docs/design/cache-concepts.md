@@ -104,13 +104,13 @@ to emit uncoalesced spans. Coalescing is enabled by default, and changes take
 effect on process restart.
 
 The holder submits block reads through `ts-disk::Executor::submit_batch`.
-It fills the available per-push window when no reads are outstanding. While
-reads are in flight, it refills when the available capacity reaches
-`refill_min = max(1, max_per_job / 2)` or can fit all remaining blocks.
-Each submission is bounded by the available staging slots. The holder
-processes the first completion and drains other ready completions before
-checking the refill threshold again. Each completed block uses the same
-RDMA WRITE coalescing within its destination registration.
+It refills the per-push window whenever slots are available so disk queue depth
+stays full. On each poll turn, it processes the first completion and drains
+other ready completions up to `drain_cap = max(1, max_per_job / 2)` while more
+blocks remain, ensuring synchronous RDMA WRITEs do not drain the read pipeline
+to zero and sustaining batched wakeups when completions arrive together. Each
+submission is bounded by the available staging slots. Each completed block uses
+the same RDMA WRITE coalescing within its destination registration.
 
 The holder checks cancellation and the job deadline before arming the
 acquired slots' reuse cutoffs and submitting the batch. The executor
