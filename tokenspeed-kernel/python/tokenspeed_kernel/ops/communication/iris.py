@@ -298,7 +298,7 @@ class IrisAllReduce:
             ProducerLamport(peers, max_numel=lamport_numel) if lamport_numel else None
         )
         two_shot_numel = ProducerLamportTwoShot.all_reduce_numel(
-            lamport_numel, peers.world_size, dtype
+            staged_max_numel, producer_direct_max_numel, peers.world_size, dtype
         )
         self.lamport_two_shot = (
             ProducerLamportTwoShot(
@@ -310,13 +310,17 @@ class IrisAllReduce:
             else None
         )
 
+    def lamport_serves(self, numel: int) -> bool:
+        """Whether a Lamport mailbox, not a pull, reduces ``numel`` elements."""
+        return self._lamport_run(numel) is not None
+
     def _lamport_run(self, numel: int) -> Callable | None:
         """Return the Lamport protocol's run for ``numel`` elements, or None."""
-        if self.lamport is None or not self.lamport.can_run(numel):
-            return None
         if self.lamport_two_shot is not None and self.lamport_two_shot.can_run(numel):
             return self.lamport_two_shot.run
-        return self.lamport.run
+        if self.lamport is not None and self.lamport.can_run(numel):
+            return self.lamport.run
+        return None
 
     def all_reduce(
         self, tensor: torch.Tensor, op=None, safe: bool = True, async_op: bool = False

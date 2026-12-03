@@ -565,6 +565,10 @@ class ProducerLamportTwoShot:
     # iris_lamport_twoshot_bf16_allreduce reduces one 128-element tile of
     # every shard per program.
     ALIGN = WORLD_SIZE * 128
+    # Kimi K3.1's MoE payload (7168 + 3584 BF16 per row) at AgentX c48's
+    # 288-row decode batches, past the one-shot's window. The mailboxes hold
+    # NUM_STAGES * 2 copies of the largest payload: 36 MiB per rank.
+    ALL_REDUCE_MAX_NUMEL = 288 * 10752
     NUM_STAGES = 3
     TRANSACTION_BYTES = 16
     # Payloads of at least this many bytes take the two-shot; unset or 0
@@ -585,16 +589,24 @@ class ProducerLamportTwoShot:
 
     @staticmethod
     def all_reduce_numel(
-        lamport_numel: int, world_size: int, dtype: torch.dtype
+        staged_max_numel: int,
+        producer_max_numel: int,
+        world_size: int,
+        dtype: torch.dtype,
     ) -> int:
-        """Return the capacity beside a ``lamport_numel`` one-shot, or 0.
+        """Return the mailbox capacity, or 0 for none.
 
-        The two-shot serves only payloads the one-shot mailbox also serves, so
-        which outputs a producer writes directly does not change.
+        The larger requested capacity, clamped to ``ALL_REDUCE_MAX_NUMEL`` and
+        rounded down to whole two-shot tiles. Payloads past the one-shot's
+        window that fit it are served here rather than by the pull.
         """
         min_numel = ProducerLamportTwoShot.min_numel(world_size, dtype)
         align = ProducerLamportTwoShot.ALIGN
-        numel = lamport_numel // align * align
+        numel = min(
+            max(staged_max_numel, producer_max_numel),
+            ProducerLamportTwoShot.ALL_REDUCE_MAX_NUMEL,
+        )
+        numel = numel // align * align
         return numel if min_numel and numel >= min_numel else 0
 
     @staticmethod
@@ -704,7 +716,7 @@ def all_reduce_heap_bytes(
     if lamport_numel:
         size += ProducerLamport.heap_bytes(lamport_numel, world_size)
     two_shot_numel = ProducerLamportTwoShot.all_reduce_numel(
-        lamport_numel, world_size, dtype
+        staged_max_numel, producer_max_numel, world_size, dtype
     )
     if two_shot_numel:
         size += ProducerLamportTwoShot.heap_bytes(two_shot_numel, world_size)

@@ -342,13 +342,9 @@ class IrisBackend(CommBackend):
 
     def lamport_serves(self, numel: int, group: Group, dtype: torch.dtype) -> bool:
         """Whether the group's prepared state reduces ``numel`` elements through
-        its Lamport mailbox rather than a pull."""
+        a Lamport mailbox rather than a pull."""
         state = self.state(group, dtype)
-        return (
-            state is not None
-            and state.lamport is not None
-            and state.lamport.can_run(numel)
-        )
+        return state is not None and state.lamport_serves(numel)
 
     def can_acquire_outputs(
         self,
