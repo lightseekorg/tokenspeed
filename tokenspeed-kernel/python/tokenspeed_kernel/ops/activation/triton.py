@@ -2132,6 +2132,54 @@ def attnres_combine(prefix, wp, out_norm_w, eps, scratch, out):
     return out
 
 
+def attnres_combine_partial_dual(
+    prefix,
+    wp,
+    out_norm_w,
+    eps,
+    scratch,
+    out,
+    blocks,
+    wp_a,
+    wp_b,
+    eps_partial,
+    scratch_a,
+    scratch_b,
+):
+    """:func:`attnres_combine` and then :func:`attnres_partial_dual`.
+
+    The combine reads ``scratch`` before the partials overwrite theirs, so
+    ``scratch`` may be ``scratch_a`` or ``scratch_b``. CDNA5 runs both in one
+    launch when there is an out-norm and at least one block.
+
+    Returns:
+        ``out``.
+    """
+    if current_platform().is_cdna5 and out_norm_w is not None and blocks.shape[0]:
+        from tokenspeed_kernel_amd.ops.gfx1250.attention.kda.attn_res import (
+            attn_res_combine_partial_dual_gfx1250,
+        )
+
+        return attn_res_combine_partial_dual_gfx1250(
+            prefix,
+            wp,
+            out_norm_w,
+            eps,
+            eps,
+            scratch,
+            out,
+            blocks,
+            wp_a,
+            wp_b,
+            eps_partial,
+            scratch_a,
+            scratch_b,
+        )
+    attnres_combine(prefix, wp, out_norm_w, eps, scratch, out)
+    attnres_partial_dual(blocks, wp_a, wp_b, eps_partial, scratch_a, scratch_b)
+    return out
+
+
 @triton.jit
 def _relu2_kernel(
     x_ptr,

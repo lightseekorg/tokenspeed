@@ -4382,6 +4382,28 @@ snapshots (three past 256 tokens). At 8 tokens a call takes 2.0 to 4.7 µs
 across 1 to 11 snapshots, against 2.7 to 10.9 µs for the generic Triton
 pair-tile kernel.
 
+#### Combine with the next partials
+
+Outside block-write layers, K3 decode runs a layer's attention-input combine
+and then the partials of the next layer, which read only the snapshots, the
+two score weights and their scratch. `attn_res_combine_partial_dual_gfx1250`
+runs both in one launch. Each token's workgroup folds the current residual
+into the combine scratch's partial, as `attnres_combine` does with its
+out-norm, and stores the BF16 output before the partials overwrite their
+scratch. The combine scratch may therefore be either partial's (K3 reuses the
+attention-side slot). It needs at least one snapshot, a BF16 current residual
+with 4-byte aligned rows, and a contiguous output.
+
+The combine's loads issue first, then the snapshot tile loads, so the
+snapshot reads are in flight while the combine computes; a barrier separates
+the combine's scratch reads from the partials' stores.
+
+The combine's registers make the 4-warp tile spill from five snapshots on, so
+the launch takes 8 warps for three or more snapshots, 16 for one and 4 for
+two. At 1 to 32 tokens it takes 3.2 to 6.1 µs over 1 to 11 snapshots on
+MI455X, against 4.0 to 7.2 µs for the Triton combine followed by the dual
+partial.
+
 ### gfx950 mHC pre-mapping
 
 The operation accepts BF16 residual streams shaped `[..., 4, hidden_size]`,
