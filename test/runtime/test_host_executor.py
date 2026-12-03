@@ -448,6 +448,7 @@ class TestGroupAwareWireTest:
         executor._ack_lock = threading.Lock()
         executor._load_trackers = [(tracker, 1)]
         executor._load_poisoned = False
+        executor.layout = SimpleNamespace(groups=(SimpleNamespace(group_id=0),))
         executor.block_owners = _identity_owners()
 
         executor.submit_load_backs([], prerequisite_stream=object())
@@ -539,7 +540,11 @@ class TestGroupAwareWireTest:
         executor._ready_load_acks = []
         executor.attn_tp_rank = 0
         device = SimpleNamespace(type="cuda")
-        executor.layout = SimpleNamespace(buffers=(SimpleNamespace(device=device),))
+        # One cache group, matching _identity_owners().
+        executor.layout = SimpleNamespace(
+            buffers=(SimpleNamespace(device=device),),
+            groups=(SimpleNamespace(group_id=0),),
+        )
         executor.host_storage = SimpleNamespace(host_buffer="host")
         executor.transfer_backend = "auto"
         executor._completions = lanes_module.CompletionQueue()

@@ -940,7 +940,7 @@ class HostCacheExecutor:
                 -- the one the plan's Device-to-Device copies and page zeroing
                 run on next.
         """
-        num_groups = self._num_cache_groups()
+        num_groups = len(self.layout.groups)
         ordered_op_ids: list[int] = []
         ordered_transfers = _BlockTransferAccumulator(num_groups)
         pinned_op_ids: list[int] = []
@@ -1024,7 +1024,7 @@ class HostCacheExecutor:
                 the store fence and the forwards in flight, so no earlier
                 write to a destination lands after its copy.
         """
-        num_groups = self._num_cache_groups()
+        num_groups = len(self.layout.groups)
         op_ids: list[int] = []
         transfers = _BlockTransferAccumulator(num_groups)
         restore_ops: list[RestoreOp] = []
@@ -1119,13 +1119,6 @@ class HostCacheExecutor:
                     sum(batch.dropped for batch in restore_observations),
                 ),
             )
-
-    def _num_cache_groups(self) -> int:
-        if self.block_owners is not None:
-            return self.block_owners.num_groups
-        if self.snapshot_block_owners is not None:
-            return self.snapshot_block_owners.num_groups
-        return len(self.layout.groups)
 
     def _translate_columnar_op(
         self,
@@ -1536,9 +1529,11 @@ class HostCacheExecutor:
         lane: HostTransferLane,
         prerequisite_stream,
     ):
-        """Launch one D2H batch on the write stream; return its completion event.
+        """Launch one D2H batch on the write stream.
 
-        Returns None when the lane has no ops this round.
+        Returns:
+            The batch's completion event, or None when the lane has no ops
+            this round.
         """
         if not op_ids:
             return None
