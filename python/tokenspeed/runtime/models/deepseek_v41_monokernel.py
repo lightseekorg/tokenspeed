@@ -75,8 +75,12 @@ if not current_platform().is_npu:
         reserve_iris_heap,
     )
 
-# Token rows of a launch at most: 8 requests' DSpark verify blocks of 6.
-MAX_ROWS = 48
+# Token rows of a launch at most. The kernel takes up to 48, but past 2
+# requests' DSpark verify blocks of 6 its routed experts (one weight stream
+# a row's pick) fall behind the regular path's sorted MoE (8k / 1k decode,
+# synthetic acceptance, MI350X TP4: 12.6% and 9.1% lower TPOT at 6 and 12
+# rows, 11.7% higher at 24).
+MAX_ROWS = 12
 
 
 def served_rows(tokens_per_request: int) -> tuple[int, ...]:
