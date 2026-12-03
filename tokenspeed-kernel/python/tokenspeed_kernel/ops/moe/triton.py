@@ -682,6 +682,7 @@ def triton_bf16_precomputed_moe_apply(
         "supports_deferred_out": frozenset({True}),
         "supports_ep": frozenset({False, True}),
         "supports_all_to_all_ep": frozenset({False}),
+        "supports_mixed_tp_ep": frozenset({True}),
         "internal_activation_dtype": frozenset({"input"}),
         "supports_bias": frozenset({False}),
     },

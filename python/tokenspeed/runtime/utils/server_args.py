@@ -1876,8 +1876,16 @@ class ServerArgs:
             moe_tp_ep_size=self.mapping.moe.tp_ep_size,
             enable_mixed_batch=self.enable_mixed_batch,
         )
-        if self.mapping.moe.has_tp and self.mapping.moe.has_ep:
-            raise ValueError("MoE TP and EP cannot be both > 1")
+        # Mixed MoE TP x EP masks experts, so every rank must hold every token.
+        if (
+            self.mapping.moe.has_tp
+            and self.mapping.moe.has_ep
+            and (self.all2all_backend != "none" or self.mapping.attn.has_dp)
+        ):
+            raise ValueError(
+                "MoE TP and EP can both be > 1 only with --all2all-backend none "
+                "and without attention DP"
+            )
         self._validate_decode_tp_layouts()
 
         if self.mm_encoder_tp_mode == "data":

@@ -266,13 +266,29 @@ the hidden size to be multiples of 128. Other widths, SiTU experts and DeepEP
 all-to-all layouts keep `marlin`. `--moe-mxfp4-fp8-activation` selects its
 W4A8 variant.
 
+### Mixed MoE TP and EP
+
+With `--all2all-backend none` and no attention DP, `--ep-size` and
+`--moe-tp-size` can both exceed one, for example `--ep-size 2 --moe-tp-size 4`
+with `--tensor-parallel-size 8`. Each EP rank then holds its share of the
+routed experts, split over its MoE TP ranks along their intermediate size, and
+the MoE's all-reduce sums the partial results across the TP x EP group. Each
+GPU stores the same expert bytes as under MoE TP8. Startup fails when the
+selected routed-expert kernel cannot run the split, for example with MegaMoE.
+
 ### Kimi-K3 attention DP with MoE EP
 
 With `none`, `agrs`, or `flashinfer` transport and attention DP greater than one,
-Kimi-K3 requires
-`attention DP == MoE EP == world size`. By default, shared experts and attention
-projections are replicated. Only the routed experts require dispatch/combine
-communication.
+Kimi-K3 requires MoE TP 1 and
+`attention TP x attention DP == MoE EP == world size`. Only the routed experts
+require dispatch/combine communication. With attention TP 1 (DEP), shared
+experts and attention projections are replicated. With attention TP greater
+than one, each attention-TP rank routes a slice of its replica's rows and the
+shared experts shard over the replica's attention-TP group. For example, two
+attention replicas of TP8 with KV parallelism 8 and routed EP16 across both:
+`--attn-tp-size 8 --data-parallel-size 2 --kv-parallel-size 8
+--decode-context-parallel-size 8 --moe-tp-size 1 --expert-parallel-size 16`.
+Static expert placement requires attention TP 1.
 On this path (any transport but `deepep`, or MegaMoE), an EP size that does
 not divide the 896 routed experts takes redundant slots
 ([static expert placement](#static-expert-placement-with-redundant-experts)),
