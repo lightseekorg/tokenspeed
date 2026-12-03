@@ -514,7 +514,8 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
     ):
         for rows in (2051, 8190):
             item = make_inputs(rows)
-            output, _, _, fused, reference, owned_heads = run(item)
+            output, _, _, fused, reference, owned_heads, local_gate = run(item)
+            check_local_gate(output, fused, local_gate)
             for actual, expected in zip(fused, reference):
                 torch.testing.assert_close(
                     actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
