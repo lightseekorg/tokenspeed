@@ -2576,7 +2576,7 @@ def test_prologue_kernels_constrain_only_traits_the_entries_state(monkeypatch):
     ids=["interleaved-mrope", "non-power-of-two-mrope", "gptj-fp8-query", "no-rope"],
 )
 def test_fp4_gqa_prologue_matches_composite(
-    inline_scales, tokens, dim, rope_dim, style, mrope, dtype, query_dtype, monkeypatch
+    inline_scales, tokens, dim, rope_dim, style, mrope, dtype, query_dtype
 ):
     hq, hkv = 4, 2
     q_with_gate = qkv(tokens, hq * 2, hkv, dim, seed=41, dtype=dtype)
@@ -2601,7 +2601,7 @@ def test_fp4_gqa_prologue_matches_composite(
     # Separate V scales interleave groups of four slots.
     cache_rows = max(16, ((tokens + 3) // 4) * 4)
 
-    def run(solution, q_input=q, k_input=k, norm_input=norm, rotary_input=rotary):
+    def run(solution):
         # The allocator can leave padding between token rows, including for
         # FlatKV heads whose packed byte width is not a multiple of 16.
         width = dim // 2 + (dim // 16 if inline_scales else 0)
@@ -2618,11 +2618,11 @@ def test_fp4_gqa_prologue_matches_composite(
             )
             scales = FP4BlockScales(k=scale_pages[0], v=scale_pages[1])
         out = gqa_prologue(
-            q_input,
-            k_input,
+            q,
+            k,
             v,
-            norm=norm_input,
-            rotary=rotary_input,
+            norm=norm,
+            rotary=rotary,
             cache=HeadKVCache(keys, values, scales, loc),
             query_dtype=query_dtype,
             return_kv=True,
@@ -2637,107 +2637,14 @@ def test_fp4_gqa_prologue_matches_composite(
     fields = ("Q", "K", "V", "K payload", "V payload")
     if not inline_scales:
         fields += ("K scales", "V scales")
-    fused, reference = run("triton"), run("composite")
     mismatches = [
         field
-        for field, actual, expected in zip(fields, fused, reference, strict=True)
-        if not bytes_equal(actual, expected)
+        for field, fused, reference in zip(
+            fields, run("triton"), run("composite"), strict=True
+        )
+        if not bytes_equal(fused, reference)
     ]
-    details = ""
-    if "K" in mismatches and current_platform().is_cdna4 and dtype == torch.float16:
-        from tokenspeed_kernel.ops.attention.prologue import triton as gqa_triton
-        from tokenspeed_kernel.ops.layernorm.triton import _fused_qk_rmsnorm_kernel
-
-        def k_diff(actual, expected):
-            actual_bits = actual.contiguous().view(torch.int16)
-            expected_bits = expected.contiguous().view(torch.int16)
-            bad = (actual_bits != expected_bits).nonzero()
-            first = bad[:8]
-            indices = tuple(first.T)
-            return (
-                len(bad),
-                first.tolist(),
-                actual_bits[indices].tolist(),
-                expected_bits[indices].tolist(),
-            )
-
-        fused_norm = run("triton", rotary_input=None)[1]
-        standalone_norm = run("composite", rotary_input=None)[1]
-        q_norm, k_norm = qk_rmsnorm(
-            q.flatten(1),
-            k,
-            norm.q_weight,
-            norm.k_weight,
-            norm.eps,
-            weight_offset=norm.weight_offset,
-        )
-        rope_only = run("triton", q_norm, k_norm, norm_input=None)[1]
-        with monkeypatch.context() as patch:
-            patch.setattr(gqa_triton, "_block_tokens", lambda *_: 4)
-            rows_four = run("triton")[1]
-
-        original_launcher = gqa_triton.kernel_launcher
-        compiled_prologues = []
-
-        def run_with_options(options):
-            def launcher(kernel, grid):
-                launch = original_launcher(kernel, grid)
-
-                def invoke(*args, **kwargs):
-                    compiled = launch(*args, **kwargs | options)
-                    compiled_prologues.append(compiled.src)
-                    return compiled
-
-                return invoke
-
-            with monkeypatch.context() as patch:
-                patch.setattr(gqa_triton, "kernel_launcher", launcher)
-                return run("triton")
-
-        option_diffs = {}
-        for option, launch_options in (
-            ("default", {}),
-            ("scalar LLVM", {"llvm_cl_opts": "vectorize-slp=false"}),
-            ("no contraction", {"enable_fp_fusion": False}),
-            ("eight warps", {"num_warps": 8}),
-            (
-                "scalar eight warps",
-                {"llvm_cl_opts": "vectorize-slp=false", "num_warps": 8},
-            ),
-        ):
-            result = run_with_options(launch_options)
-            option_diffs[option] = {
-                field: k_diff(actual, expected) if field == "K" else "different"
-                for field, actual, expected in zip(
-                    fields, result, reference, strict=True
-                )
-                if not bytes_equal(actual, expected)
-            }
-        gqa_src = compiled_prologues[0]
-        norm_cache = _fused_qk_rmsnorm_kernel.device_caches[
-            torch.cuda.current_device()
-        ][0]
-        norm_src = list(norm_cache.values())[-1].src
-        norm_bad = (
-            fused_norm.view(torch.int16) != standalone_norm.view(torch.int16)
-        ).nonzero()
-        sample_row, sample_col = norm_bad[0].tolist()
-        start = sample_col // dim * dim
-        details = (
-            f"\nK differences (count, coordinates, actual bits, expected bits): "
-            f"full={k_diff(fused[1], reference[1])}; "
-            f"norm only={k_diff(fused_norm, standalone_norm)}; "
-            f"RoPE only on reference norm={k_diff(rope_only, reference[1])}; "
-            f"four-row fused tile={k_diff(rows_four, reference[1])}\n"
-            f"FP4 GQA compiler inputs: {gqa_src.signature}, {gqa_src.attrs}, {gqa_src.constants}\n"
-            f"QK RMSNorm compiler inputs: {norm_src.signature}, {norm_src.attrs}, {norm_src.constants}\n"
-            f"First norm input: {k[sample_row, start:start + dim].view(torch.int16).tolist()}\n"
-            f"First norm weight bits: {int(norm.k_weight[sample_col % dim].view(torch.int16))}\n"
-            f"Compiler options A/B: {option_diffs}"
-        )
-    assert (
-        not mismatches
-    ), f"Triton and composite differ in: {', '.join(mismatches)}{details}"
+    assert not mismatches, f"Triton and composite differ in: {', '.join(mismatches)}"
 
 
 @pytest.mark.parametrize("tokens", [2, 257], ids=["small", "prefill"])
