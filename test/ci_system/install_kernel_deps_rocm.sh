@@ -91,6 +91,9 @@ pip3 install --force-reinstall --no-deps \
 
 cd "${WORKSPACE}"
 
+# PyPI's memory-saver wheels target CUDA; build its HIP implementation here.
+TMS_PLATFORM=hip \
+PIP_NO_BINARY="${PIP_NO_BINARY:+${PIP_NO_BINARY},}torch_memory_saver" \
 TOKENSPEED_KERNEL_BACKEND=rocm \
 pip_install_with_retry pip3 install tokenspeed-kernel/python/ \
     --no-build-isolation -v
