@@ -2609,7 +2609,8 @@ prepare kernel with `max-ilp`.
 
 ### KDA retained history (gfx950 / gfx1250)
 
-Each physical page holds only a V-major FP32 or BF16 dense base. Each resident
+Each physical checkpoint holds a convolution window and a V-major FP32 or BF16
+recurrent base; retained records are stored in the request slot. Each resident
 request slot holds every layer's FP32 correction U, normalized K and
 multiplicative decay, plus one INT32 accepted count H that all its layers
 share: the records accepted since the dense base of the request's pages.
@@ -2642,18 +2643,16 @@ panels for a whole head. Its split programs prefetch the gate inputs for
 dense windows and reload them if the packed token boundaries differ. Both
 architectures use supplied raw gate inputs directly.
 
-Before the verify forward, the caller runs the batched retained prepare that
-`tokenspeed-kernel` shares across vendors (`kda_retained_prepare`), once for
-every layer, in one launch that reads H and never writes it. With T the
-verify window and C the history capacity, H overflows when it lies outside
-[0, C - T]: every layer then consolidates the accepted endpoint into its live
-dense base, in place where the pages did not move. A request that fits but
-moves to a new live page in a State group gets the source's dense base copied
-there in that group's layers, with no record applied. Empty requests and
-padding pages leave page storage unchanged.
+Before verify forward, the caller runs the shared `kda_retained_prepare` launch
+once across all layers (reading H only). For window T and capacity C: fitting
+`0 <= H <= C - T` copies the source dense base when `live != source`;
+overflowing `C - T < H <= C` folds `[0, H)` into `live`; invalid H writes the
+source base with no records applied. Empty requests and padding pages stay
+unchanged.
 
-Verify reads `eff` records: H, or 0 for an overflowing H, whose records the
-prepare folded. Each architecture's kernel derives it with one scalar select
+Verify reads `eff` records: H when H is fitting, or 0 when it is overflowing
+(the prepare folded its records) or invalid. Each architecture's kernel
+derives it with one scalar select
 on its compile-time `CAPACITY` and `TOKENS_PER_SEQUENCE`. It reconstructs the
 accepted endpoint from the live base and those records, then writes candidate
 U, K and decay at `eff` + token offset. It preserves H and the dense base.
@@ -2663,47 +2662,28 @@ activation-dtype rounding, gate projection and state-panel scheduling are
 shared by one-token and speculative windows. The registered activation dtype
 is BF16.
 
-Retained commit clamps the accepted count to the actual window and configured
-bound and updates convolution from the caller's original QKV. It does not
-replay dense state or copy retained records, except to fold a request that
-ended. Zero acceptance still copies source convolution history to a distinct
-live page. Invalid accepted stamps prevent that layer's convolution writes;
-if the row's request ended in this forward, that layer raises its
-`request_ends` entry from `REQUEST_ENDED` to `REQUEST_ENDED_INCOMPLETE` with a
-compare-and-swap. It does so after the convolution window loads and reads no
-stop flag on that path, so the uniform descriptor fields stay scalar loads.
-Stamps validate the current candidate window; accepted history is
-independent of stamp-ring reuse.
+Retained commit clamps the accepted count to `[1, min(interval, draft_token_num)]`
+and updates convolution from the caller's original QKV. It does not replay
+dense state or copy retained records, except to fold a request that ended.
+Convolution writes run after the window loads so uniform
+descriptor fields stay scalar loads.
 
-The public adapter accepts `KdaRetainedRecords`, including its
-`KdaRetainedHistory`; the AMD package receives the tensors explicitly and has
-no dependency on `tokenspeed-kernel`. Batched commit uses a 12-column
-descriptor: QKV and convolution pointers, the page count, per-layer element
-strides, then the v-major recurrent-state pointer and its strides; the count
-every layer shares is an INT32 `[slots, 1]` tensor of its own, and record
-slots select each request's. One launch updates all layers' convolution and
-reads the counts; a second, one-dimensional launch then writes each carried
-request's count once, to `eff` plus its acceptance, with no scratch and no
-cross-program reduction. Stop flags are per request row while records and
-counts are per record slot: `request_slots` (INT32 or INT64 `[requests]`, any
-stride) gives each row's request slot in `request_stopped`, and a request slot
-outside `[0, request_stopped.numel())` reads as not ended. A request whose
-request slot is set in `request_stopped` ended in this forward: the
-convolution launch also folds its records into its live page, each program
-taking some heads, and the count launch clears its record slot's count. The
-convolution launch loads the request slot right after the commit checks,
-ahead of the descriptor fields and with no store before it. Rows no layer
-carries (graph padding, a masked overlap row, a row paged
-only in groups no launched layer lists) keep their counts.
-Public verify requires retained records; unsupported configurations fail
-instead of selecting another checkpoint format.
+The AMD package receives tensors explicitly without depending on
+`tokenspeed-kernel`. Batched commit uses a 12-column descriptor (QKV/conv
+pointers, page count, strides, v-major recurrent pointer/strides), per-layer
+group indices into the `[groups, requests]` page bank, `record_slots` for
+records and the shared INT32 `[slots, 1]` count, and `request_slots` for
+`request_stopped` (out-of-range reads as not ended). Launch 1 updates conv for
+carried rows (and folds ended rows into their live pages); launch 2 writes each
+carried record slot's count once (`eff + acceptance`, or `0` if stopped).
+Uncarried rows (padding, masked overlap, invalid pages) keep their counts.
 
-Prefill materializes source history into its existing gathered dense input;
-every layer reads the same counts, which clear once, after the last KDA
-layer's gather. These utilities use wave64 on gfx950 and wave32 on gfx1250.
-Before a retraction stores its image, the victim's accepted records are
-materialized directly into its physical page, layer by layer, before its
-slot's count is reset once.
+Prefill materializes gathered dense inputs via `retained_materialize_kernel`
+and clears counts once after the last layer via `retained_reset_length_kernel`.
+Retraction folds all layers' victims asynchronously in one
+`retained_batched_materialize_kernel` launch over CSR group slices, followed by
+one reset. Both kernels use wave64 on gfx950 and wave32 on gfx1250 and skip
+out-of-range counts without modifying state. Counts carry no generation stamp.
 
 
 ## Transform
