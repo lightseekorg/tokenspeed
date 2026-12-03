@@ -20,6 +20,7 @@
 
 """Map runtime allocation owners to shared pools and memory-saver lifecycle tags."""
 
+import logging
 import os
 import re
 from abc import ABC
@@ -31,18 +32,40 @@ from typing import ClassVar
 
 import torch
 
+logger = logging.getLogger(__name__)
+
 _allocator_lock = RLock()
 _allocator_env = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
 
 
+def _warn_if_expandable_kv_requested():
+    if any(
+        re.search(
+            r"(?:^|,)\s*expandable_segments\s*:\s*true\s*(?:,|$)",
+            os.environ.get(name, ""),
+            re.IGNORECASE,
+        )
+        for name in _allocator_env
+    ):
+        logger.warning(
+            "The CUDA KV cache arena cannot temporarily disable expandable_segments "
+            "on this PyTorch build. RDMA registration (e.g. Mooncake) may fail."
+        )
+
+
 @contextmanager
 def _non_expandable_allocation(*, empty_cache: bool = False):
-    if (
-        torch.version.cuda is None
-        or not hasattr(torch.cuda.memory, "_set_allocator_settings")
-        or not hasattr(torch.cuda.memory, "get_allocator_backend")
-        or torch.cuda.memory.get_allocator_backend() != "native"
+    if torch.version.cuda is None:
+        yield
+        return
+    if not hasattr(torch.cuda.memory, "_set_allocator_settings") or not hasattr(
+        torch.cuda.memory, "get_allocator_backend"
     ):
+        if empty_cache:
+            _warn_if_expandable_kv_requested()
+        yield
+        return
+    if torch.cuda.memory.get_allocator_backend() != "native":
         yield
         return
     # PyTorch's setting is process-wide. Serialize saver scopes at startup and
@@ -56,7 +79,12 @@ def _non_expandable_allocation(*, empty_cache: bool = False):
             settings = {}
         config = settings.get("PYTORCH_CUDA_ALLOC_CONF")
         expandable = settings.get("expandable_segments")
-        if config is None or expandable is None or (empty_cache and not expandable):
+        if config is None or expandable is None:
+            if empty_cache:
+                _warn_if_expandable_kv_requested()
+            yield
+            return
+        if empty_cache and not expandable:
             yield
             return
         previous = {name: os.environ.get(name) for name in _allocator_env}
