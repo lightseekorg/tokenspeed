@@ -62,8 +62,11 @@ class DiskTierTuning:
         host_blocks_fraction: The share of Host L2 blocks Disk operations
             may hold at once, counted in the densest group's blocks.
         write_host_blocks_fraction: Of those, the share cleaning writes may
-            hold.
-        max_queued_cleanings: Host entries waiting to be cleaned.
+            hold; also sets the Host clean-reserve watermark (in whole Host
+            LCM parents) below which background cleaning runs.
+        max_queued_cleanings: Retained for configuration compatibility;
+            cleaning discovers dirty Host entries directly from residency
+            under both GDS and LRU.
         min_prefetch_tokens: The fewest tokens past the local hit worth a
             prefetch.
         wait_timeout_ms: How long a request waits for its prefetch.

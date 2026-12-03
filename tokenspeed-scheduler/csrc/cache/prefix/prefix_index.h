@@ -418,6 +418,7 @@ public:
         }
 
         ++cache_index.membership;
+        ++cache_index.mutation_version;
         CacheEntry& entry = *entry_it;
         entry.block_ref = block_ref;
         entry.last_access_epoch = session && session->demoted ? 0 : access_epoch;
@@ -722,6 +723,10 @@ public:
         const CacheEntries* cache_index = findCacheEntries(pool);
         return cache_index == nullptr ? 0 : static_cast<std::int32_t>(cache_index->entries.size());
     }
+    std::uint64_t MutationVersion(const BlockPool& pool) const noexcept {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        return cache_index == nullptr ? 0 : cache_index->mutation_version;
+    }
     std::int32_t NumPinnedEntries(const BlockPool& pool) const {
         const CacheEntries* cache_index = findCacheEntries(pool);
         if (cache_index == nullptr) {
@@ -953,6 +958,7 @@ public:
         // Counted before the move, so that a throw below cannot leave an
         // eviction handle vouching for a moved entry.
         ++cache_index->membership;
+        ++cache_index->mutation_version;
         // The pin watch, if any, follows the block (restored below).
         cache_index->by_location.Set(to->Location(), entry_it);
         entry_it->unique_observer.Reset();
@@ -1017,7 +1023,10 @@ public:
             // The returned RAII owner pins the block. As for Find(), traversal
             // suspends its order node only if it actually reaches this entry.
             match.blocks[i] = entry_it->block_ref;
-            entry_it->was_acquired = true;
+            if (!entry_it->was_acquired) {
+                entry_it->was_acquired = true;
+                ++cache_index->mutation_version;
+            }
             recordCheckpointUse(*entry_it, CheckpointUseEvent::Cause::kAcquire);
             mergeSession(*entry_it, session);
             touchEntry(*cache_index, entry_it, access_epoch);
@@ -1151,6 +1160,8 @@ private:
         // Counts the entries that joined, left or moved, so an EvictableEntry
         // can tell that the entry it borrows may be gone or elsewhere.
         std::uint64_t membership{0};
+        // Counts all membership, recency, reuse, and demotion changes on this tier.
+        std::uint64_t mutation_version{0};
         // TrackParentEntries: by LCM block id; empty when not tracked.
         std::vector<ParentEntries> parent_entries;
     };
@@ -1221,9 +1232,13 @@ private:
     void touchEntry(CacheEntries& cache_index, CacheEntryIterator entry_it, std::uint64_t access_epoch) {
         entry_it->max_access_epoch = std::max(entry_it->max_access_epoch, access_epoch);
         // A touch ends a demotion; markDemoted marks the entry after its own.
+        const bool was_demoted = entry_it->demoted;
         entry_it->demoted = false;
         if (entry_it->session && entry_it->session->demoted) access_epoch = 0;
         const std::uint64_t previous_epoch = entry_it->last_access_epoch;
+        if (was_demoted || previous_epoch != access_epoch) {
+            ++cache_index.mutation_version;
+        }
         if (previous_epoch == access_epoch) {
             return;
         }
@@ -1247,6 +1262,7 @@ private:
         entry_it->was_acquired = false;
         touchEntry(cache_index, entry_it, epoch);
         entry_it->demoted = true;
+        ++cache_index.mutation_version;
     }
 
     // An entry joined `location`'s parent at `epoch` (ParentEntries).
@@ -1357,6 +1373,7 @@ private:
         uncountInParent(cache_index, location, entry_it->last_access_epoch);
         cache_index.entries.erase(entry_it);
         ++cache_index.membership;
+        ++cache_index.mutation_version;
     }
 
     std::uint32_t group_id_;

@@ -223,8 +223,8 @@ fn make_scheduler(
                                              min_clean_tokens=0, require_reuse_for_cleaning=False)",
             host_pages = HOST_LCM_BLOCKS + 1,
             disk_pages = DISK_LCM_BLOCKS + 1,
-            max_host_blocks = 4 * width,
-            max_write_blocks = 2 * width,
+            max_host_blocks = 6 * width,
+            max_write_blocks = 6 * width,
         )
     } else {
         format!(
@@ -947,12 +947,10 @@ impl MultiRankReplica {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             self.round();
-            let stats = self.ranks[0].scheduler.lock().disk_stats();
             let busy = self
                 .ranks
                 .iter()
-                .any(|r| !r.in_flight.is_empty() || !r.acks.is_empty())
-                || stats.queued_cleanings > 0;
+                .any(|r| !r.in_flight.is_empty() || !r.acks.is_empty());
             if !busy {
                 return;
             }

@@ -1578,9 +1578,52 @@ void SeedAndCleanToDisk(Scheduler& reader,
         for (const auto wb : CacheOpIds<WriteBackBatch>(p2)) Send(reader, cache::WriteBackDone{.op_id = wb});
         for (const auto& w : ExtractDiskOps(p2)) Send(reader, cache::DiskDone{.op_id = w.op_id, .success = true});
     }
-    while (reader.GetDiskStats().queued_cleanings > 0) {
-        for (const auto& w : ExtractDiskOps(Plan(reader)))
-            Send(reader, cache::DiskDone{.op_id = w.op_id, .success = true});
+    // Temporarily hold free Host blocks and already-clean Host entries so
+    // Host safe capacity stays below the clean-reserve watermark until the real
+    // cleaning path has flushed every seeded page to Disk.
+    CacheCoordinator& coord = SchedulerTestAccess::Coordinator(reader);
+    BlockPool* host_pool = coord.Store().HostPool();
+    ASSERT_NE(host_pool, nullptr);
+    std::vector<CacheBlockRef> held_free;
+    const std::array<std::int32_t, 1> bucket{0};
+    while (true) {
+        auto blocks = host_pool->AcquireBlocksInBuckets(0, bucket);
+        if (blocks.empty()) break;
+        held_free.push_back(std::move(blocks.front()));
+    }
+    std::vector<CacheBlockRef> pinned_clean;
+    const auto pin_clean_host_entries = [&]() {
+        // Collect keys first so `ForEachEntry` never mutates block ownership
+        // during traversal.
+        std::vector<CacheKey> to_pin;
+        for (const auto& group : coord.Store().Groups()) {
+            group.Index().ForEachEntry(*host_pool, [&](const CacheKey& key, const auto& entry) {
+                if (!entry.pinned && coord.Disk().ContainsDiskCachedBlock(key)) {
+                    to_pin.push_back(key);
+                }
+            });
+        }
+        for (const CacheKey& key : to_pin) {
+            if (auto pin = coord.Store().Groups()[key.group_id].Index().Find(*host_pool, key)) {
+                pinned_clean.push_back(std::move(pin));
+            }
+        }
+    };
+    pin_clean_host_entries();
+    for (int step = 0; step < 32; ++step) {
+        const auto ops = ExtractDiskOps(Plan(reader));
+        if (ops.empty()) break;
+        for (const auto& w : ops) Send(reader, cache::DiskDone{.op_id = w.op_id, .success = true});
+        pin_clean_host_entries();
+    }
+    pinned_clean.clear();
+    held_free.clear();
+    for (const auto& [id, toks] : seeds) {
+        std::vector<std::span<const std::int32_t>> pages;
+        for (std::size_t off = 0; off + kP <= toks.size(); off += kP) pages.emplace_back(toks.data() + off, kP);
+        for (const CacheKey& key : coord.Store().KeysForGroup(ComputePrefixHashes(pages, ""), 0)) {
+            ASSERT_TRUE(coord.Disk().ContainsDiskCachedBlock(key)) << "seed " << id << " did not reach Disk";
+        }
     }
 }
 

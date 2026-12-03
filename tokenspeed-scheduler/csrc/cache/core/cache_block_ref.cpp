@@ -40,6 +40,9 @@ void CacheBlockControl::retain() noexcept {
     // synchronize separately, so incrementing requires only atomicity.
     const auto count = strong_count_.fetch_add(1, std::memory_order_relaxed) & ~kPending;
     FatalCheck(count != 0 && count < kPending - 1, "cannot retain a destroyed or saturated CacheBlockControl");
+    if (count == 1) {
+        object_.OwnerPool().notePinChange();
+    }
 }
 
 void CacheBlockControl::release() noexcept {
@@ -55,6 +58,9 @@ void CacheBlockControl::finishRelease(std::uint32_t state) noexcept {
         }
         object_.OwnerPool().destroyBlockControl(this);
         return;
+    }
+    if (state == 1) {
+        object_.OwnerPool().notePinChange();
     }
     if (state == 1 && unique_observers_ != nullptr) {
         // Detach before callbacks: a callback can cancel another observer or
@@ -121,6 +127,7 @@ void CacheBlockRef::reset() noexcept {
 // sets kPending retains the control address for the cache owner's callback.
 void CacheBlockRef::releaseFromPeer() noexcept {
     if (!control_) return;
+    const BlockPool& owner_pool = control_->object().OwnerPool();
     auto& count = control_->strong_count_;
     const auto pending = control_->kPending;
     auto prior = count.load(std::memory_order_relaxed);
@@ -128,6 +135,9 @@ void CacheBlockRef::releaseFromPeer() noexcept {
         FatalCheck((prior & ~pending) != 0, "cannot unpin a released block");
     } while (!count.compare_exchange_weak(prior, (prior - 1) | pending, std::memory_order_acq_rel,
                                           std::memory_order_relaxed));
+    if ((prior & ~pending) == 2) {
+        owner_pool.notePinChange();
+    }
     if (prior & pending) control_ = nullptr;
 }
 

@@ -107,7 +107,7 @@ fn scheduler(name: &str, incarnation: u64, holder: bool) -> Scheduler {
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
              cfg.num_disk_pages = {disk_pages}\n\
              cfg.disk_config = ts.DiskConfig(max_operations=4, max_blocks_per_operation=64,\n\
-                                             max_host_blocks=4, max_write_host_blocks=2,\n\
+                                             max_host_blocks=6, max_write_host_blocks=6,\n\
                                              max_queued_cleanings=64, min_prefetch_tokens=1,\n\
                                              wait_timeout_us=10_000_000, ready_timeout_us=10_000_000,\n\
                                              min_clean_tokens=0, require_reuse_for_cleaning=False)\n\
@@ -487,18 +487,18 @@ impl Replica {
         self.finish(request);
     }
 
-    /// Runs rounds until every queued cleaning is written.
+    /// Runs rounds until every residency cleaning write has settled.
     fn settle(&mut self) {
         let start = Instant::now();
-        while !self.in_flight.is_empty()
-            || !self.acks.is_empty()
-            || self.scheduler.lock().disk_stats().queued_cleanings > 0
-        {
+        loop {
+            self.round();
+            if self.in_flight.is_empty() && self.acks.is_empty() {
+                return;
+            }
             assert!(
                 start.elapsed() < Duration::from_secs(10),
                 "cleaning stalled"
             );
-            self.round();
             std::thread::sleep(Duration::from_millis(1));
         }
     }

@@ -375,6 +375,7 @@ public:
     StorageQueries& Storage() { return storage_; }
     const StorageQueries& Storage() const { return storage_; }
     const AdmissionHistory& History() const { return history_; }
+    const SessionRegistry& Sessions() const { return sessions_; }
     HostCache& Host() { return host_; }
     const HostCache& Host() const { return host_; }
     DiskCache& Disk() { return disk_; }
