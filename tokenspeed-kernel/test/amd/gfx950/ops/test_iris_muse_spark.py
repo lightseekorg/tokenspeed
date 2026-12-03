@@ -740,8 +740,12 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
     def check_rows(rows, stream):
         got = [t.clone() for t in fused(rows, stream)]
         want = unfused(rows, stream)
-        for index, (a, b) in enumerate(zip(got, want)):
-            assert torch.equal(a, b), (rows, index, (a != b).sum().item())
+        for index, (actual, expected) in enumerate(zip(got, want)):
+            assert torch.equal(actual, expected), (
+                rows,
+                index,
+                (actual != expected).sum().item(),
+            )
 
     state.warmup_symmetric_boundary(None, pre, 1e-6, 1.0, 1e-6, 1.0)
     torch.cuda.synchronize()
@@ -802,8 +806,13 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
             first.replay()
             second.replay()
             torch.cuda.synchronize()
-            for index, (a, b) in enumerate(zip(fused_out, unfused_out)):
-                assert torch.equal(a, b), (step, rows, index, (a != b).sum().item())
+            for index, (actual, expected) in enumerate(zip(fused_out, unfused_out)):
+                assert torch.equal(actual, expected), (
+                    step,
+                    rows,
+                    index,
+                    (actual != expected).sum().item(),
+                )
             dist.barrier()
     torch.cuda.synchronize()
     dist.barrier()
