@@ -124,6 +124,42 @@ def test_largem_warp_pipeline_cluster(m, n, cluster):
     assert mm_mod._largem_warp_pipeline_cluster(m, n) == cluster
 
 
+# 8192 rows run 2 x 2 clusters in whole waves 2048 columns at a time; at most
+# 256 columns past them go to dense tiles. Wider remainders, exact widths and
+# rows whose dense tiles would overflow one wave keep every column.
+@pytest.mark.parametrize(
+    "m,n,k,bulk_n",
+    [
+        (8192, 6288, 7168, 6144),
+        (7937, 6288, 7168, 6144),
+        (8192, 2112, 7168, 2048),
+        (8192, 2304, 1536, 2048),
+        (8192, 7168, 1536, 7168),
+        (8192, 6144, 7168, 6144),
+        (4096, 6288, 7168, 6288),
+        (16384, 6288, 7168, 6288),
+    ],
+)
+def test_largem_warp_pipeline_bulk_n(m, n, k, bulk_n):
+    assert mm_mod._largem_warp_pipeline_bulk_n(m, n, k, (2, 2)) == bulk_n
+
+
+@pytest.mark.parametrize("m,n,k", [(8192, 6288, 7168), (7937, 2304, 1536)])
+def test_largem_warp_pipeline_wave_tail_matches_torch(monkeypatch, m, n, k):
+    torch.manual_seed(m + n + k)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    bulk_n = mm_mod._largem_warp_pipeline_bulk_n(m, n, k, (2, 2))
+    assert bulk_n < n
+    actual = _project(a, b)
+    expected = (a.float() @ b.float().T).to(torch.bfloat16)
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+    # The leading columns keep the bits of the warp pipeline run over all.
+    monkeypatch.setattr(mm_mod, "_largem_warp_pipeline_bulk_n", lambda m, n, k, c: n)
+    whole = _project(a, b)
+    torch.testing.assert_close(actual[:, :bulk_n], whole[:, :bulk_n], atol=0, rtol=0)
+
+
 @pytest.mark.parametrize(
     "m,n,k", [(1537, 7168, 768), (2304, 6288, 1024), (2800, 5888, 1024)]
 )

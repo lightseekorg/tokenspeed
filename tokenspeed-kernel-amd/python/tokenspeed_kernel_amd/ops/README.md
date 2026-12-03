@@ -1196,8 +1196,15 @@ row-strided output also takes the older kernel, whose masked stores accept
 it.
 
 When the tile count is not a multiple of the CU count, the last partial wave
-of tiles leaves CUs idle; this tail is the main remaining gap to the WMMA
-peak.
+of tiles leaves CUs idle. Where all but at most 256 trailing columns fill
+whole waves of clusters, the warp pipeline kernel runs only those leading
+columns and the remaining strip runs as one wave of `_mm_a16w16_tiles` dense
+tiles. The strip re-reads all of A, so wider remainders keep the partial
+wave. At 8192 rows this takes the KDA projection (K 7168, N 6288) from
+302.7 to 266.8 us and K3's MLA `q_b` (K 1536, N 2304) from 33.5 to 27.5 us;
+the leading columns keep their bits. Partial waves whose remainder is wider,
+or whose row count needs more clusters per wave column, remain the main gap
+to the WMMA peak.
 
 ### gfx1250 MXFP8 large-M projection
 
