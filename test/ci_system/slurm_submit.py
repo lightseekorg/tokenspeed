@@ -1499,7 +1499,8 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
 
     def unavailable() -> int:
         print(
-            "No opportunistic capacity; keep this pack on the GB200 route.", flush=True
+            "No opportunistic capacity; continue through the fallback routes.",
+            flush=True,
         )
         if report_dir:
             report_dir.joinpath("availability.json").write_text(
@@ -1510,7 +1511,9 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
     if (
         args.require_idle
         and not borrow
-        and not capacity_available([allocation] if packed else tasks, args)
+        and not capacity_available(
+            [allocation] if packed else tasks, args, estimate_start=not packed
+        )
     ):
         return unavailable()
     print_target(repo, source_pr, commit)
@@ -1546,8 +1549,12 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
                 commit,
                 comment=BORROW_COMMENT if borrow else None,
             )
-        if borrow and not pack_started(
-            allocation_job.job_id, artifact_root / "runs", timeout=60
+        if (
+            (borrow or args.require_idle)
+            and not args.render
+            and not pack_started(
+                allocation_job.job_id, artifact_root / "runs", timeout=60
+            )
         ):
             return unavailable()
         submitted = [

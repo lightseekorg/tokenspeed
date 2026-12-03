@@ -750,12 +750,13 @@ workloads keep their existing scheduling. Each pack still uses one exclusive
 four-GPU node, with four 1-GPU slots or two 2-GPU slots.
 
 Capacity snapshots cannot reserve a GitHub runner or a Slurm node. Admission
-checks Slurm again on the selected dispatcher. GB300 admission uses idle nodes
-and actual scheduling: Slurm's test-only start estimate can miss backfill
-opportunities. If a borrowed job still cannot start after 60 seconds, it is
-withdrawn only while pending and only a confirmed
-never-started job continues through the fallback routes. A started or failed test is never rerun on
-another cluster. Reports retain the exact source SHA and effective GPU runner.
+checks Slurm again on the selected dispatcher. GB200 idle packs and GB300
+borrowing use idle nodes and actual scheduling: Slurm's test-only start
+estimate can miss backfill opportunities. If a job still cannot start after
+60 seconds, it is withdrawn only while pending, and only a confirmed
+never-started job continues through the fallback routes. A started or failed
+test is never rerun on another cluster. Reports retain the exact source SHA
+and effective GPU runner.
 
 B200 overflow reuses `run-ci-task-matrix.yml` and the ordinary B200 1-GPU and
 2-GPU runner labels. Tasks keep their original selection, device count, source
@@ -766,7 +767,8 @@ concurrency groups are not scoped to a PR or workflow run.
 
 ARC and Kubernetes allocate available B200 GPUs through the existing runner
 pools. If capacity fills before a fallback starts, it waits in the normal B200
-queue. A selected B200 pack is not retried on GB200 after a failure. Enabling
+queue; pending B200 packs do not migrate back to GB200 when nodes become idle.
+A selected B200 pack is not retried on GB200 after a failure. Enabling
 this option requires the ordinary 1-GPU and 2-GPU runner labels to be provisioned
 on the B200 hosts intended for borrowing; no additional dispatcher is needed.
 
