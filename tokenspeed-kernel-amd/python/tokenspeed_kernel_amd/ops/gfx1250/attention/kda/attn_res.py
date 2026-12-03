@@ -936,12 +936,14 @@ def _num_warps(tokens: int, num_valid_blocks: int) -> int:
 
     Long prefills are bandwidth-bound: four warps (one per SIMD) give each
     lane a wide register tile, so loads stay in flight without cross-warp
-    reductions. Decode grids leave most WGPs idle and each workgroup is
-    VALU-bound: eight warps suit small batches and small tiles, while wider
-    tiles at larger batches spread over sixteen warps.
+    reductions. Past nine snapshots four warps' registers no longer hold
+    every row's loads in flight, and eight warps share the tile. Decode
+    grids leave most WGPs idle and each workgroup is VALU-bound: eight warps
+    suit small batches and small tiles, while wider tiles at larger batches
+    spread over sixteen warps.
     """
     if tokens >= 256:
-        return 4
+        return 8 if num_valid_blocks >= 10 else 4
     if tokens <= 16 or num_valid_blocks <= 4:
         return 8
     return 16
