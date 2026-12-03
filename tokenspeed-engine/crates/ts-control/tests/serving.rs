@@ -410,6 +410,8 @@ struct FakeDevice {
     applied: Applied,
     /// EPD: requests admitted once their embeddings were received, in order.
     epd_admitted: Arc<Mutex<Vec<String>>>,
+    /// Available device capacity for an embedding reservation, in rows.
+    epd_available_rows: Option<i64>,
     /// EPD: the data-plane calls in the order they ran.
     epd_log: Arc<Mutex<Vec<EpdCall>>>,
     /// EPD: receive slots published and not yet reported copied out.
@@ -529,6 +531,8 @@ type Landing = (Option<(i32, Vec<i32>)>, Option<i32>);
 /// What two PD engines' stand-in transfer peers share, by room.
 #[derive(Default)]
 struct Wire {
+    /// Decode registrations that carried an embedding readiness proof, by rank.
+    ready_routes: Vec<(usize, u64, String)>,
     rooms: HashMap<u64, WireRoom>,
     /// How many attention-TP ranks the prefill engine has; each sends its
     /// part of a request's KV.
@@ -574,6 +578,22 @@ struct FakePeer {
 }
 
 impl TransferPeer for FakePeer {
+    fn register_at_route(
+        &mut self,
+        rid: &str,
+        bootstrap: &BootstrapInfo,
+        version: Option<String>,
+    ) -> Result<(), PdError> {
+        if let Some(version) = version {
+            self.wire
+                .lock()
+                .unwrap()
+                .ready_routes
+                .push((self.rank, bootstrap.room, version));
+        }
+        self.register(rid, bootstrap)
+    }
+
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError> {
         if self.tracked.iter().any(|(id, ..)| id == rid) {
             return Err(PdError::Peer(format!(
@@ -1278,6 +1298,12 @@ impl DataPlane for FakeDevice {
         Ok(())
     }
 
+    fn epd_reserve(&mut self, _admission: u64, rows: &[i64]) -> Result<bool, DataPlaneError> {
+        Ok(self
+            .epd_available_rows
+            .is_none_or(|available| rows.iter().sum::<i64>() <= available))
+    }
+
     fn epd_publish(&mut self, landed: &[LandedItems]) -> Result<(), DataPlaneError> {
         if landed.is_empty() {
             self.epd_log.lock().unwrap().push(EpdCall::PublishNothing);
@@ -1316,11 +1342,10 @@ impl DataPlane for FakeDevice {
         Ok(slots)
     }
 
-    #[allow(clippy::type_complexity)]
-    fn snapshot_expert_load(&mut self) -> Result<(Vec<Vec<i64>>, Vec<Vec<i32>>), DataPlaneError> {
+    fn snapshot_expert_load(&mut self) -> Result<ts_control::eplb::ExpertLoad, DataPlaneError> {
         let placement = self.placement.lock().unwrap().clone();
         // Expert 0 is hot, more so on rank 0's tokens.
-        let counts = placement
+        let counts: Vec<Vec<i64>> = placement
             .iter()
             .map(|row| {
                 row.iter()
@@ -1334,7 +1359,26 @@ impl DataPlane for FakeDevice {
                     .collect()
             })
             .collect();
-        Ok((counts, placement))
+        let logical = counts
+            .iter()
+            .zip(&placement)
+            .map(|(counts, map)| {
+                let mut row = vec![0; 4];
+                for (&n, &e) in counts.iter().zip(map) {
+                    row[e as usize] += n;
+                }
+                row
+            })
+            .collect();
+        Ok((counts, placement, logical))
+    }
+
+    fn set_expert_recording(&mut self, enabled: bool) -> Result<(), DataPlaneError> {
+        self.device_ops
+            .lock()
+            .unwrap()
+            .push(format!("record {enabled}"));
+        Ok(())
     }
 
     fn apply_expert_placement(
@@ -1343,6 +1387,10 @@ impl DataPlane for FakeDevice {
         rows: &[Vec<i32>],
         _: &[SlotMoves],
     ) -> Result<(), DataPlaneError> {
+        self.device_ops
+            .lock()
+            .unwrap()
+            .push("apply expert chunk".into());
         let mut placement = self.placement.lock().unwrap();
         for (&layer, row) in layer_ids.iter().zip(rows) {
             placement[layer] = row.clone();
@@ -1896,7 +1944,9 @@ fn eplb_config(ep_size: usize, ep_rank: usize) -> EplbConfig {
             num_groups: None,
             num_nodes: 1,
         },
+        draft_specs: None,
         rebalance_num_iterations: 4,
+        window_size: 4,
         layers_per_chunk: 1,
         algorithm: Algorithm::Deepseek,
         commit_delay_forwards: 3,
@@ -1937,6 +1987,8 @@ struct Setup {
     eplb: Option<fn(usize, usize) -> EplbConfig>,
     /// An EPD prefill node.
     epd_receive_enabled: bool,
+    epd_admission: Option<(usize, Duration)>,
+    epd_available_rows: Option<i64>,
     /// Real embedding receivers for native transfer lifecycle tests.
     epd_receivers: Option<Arc<Mutex<Vec<Option<ts_pd::epd::receiver::Receiver>>>>>,
     /// EPD (`epd_receive_enabled`): the fake receive pool's slots; eight
@@ -2055,7 +2107,7 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
             max_req_input_len: 4000,
             enable_output_logprobs: setup.logprobs,
             requires_bootstrap: pd.is_some(),
-            multimodal: setup.epd_receive_enabled,
+            multimodal: setup.epd_receive_enabled || setup.epd_admission.is_some(),
             grammar: setup.grammar,
             reasoning: None,
             reasoning_usage: setup.thinking_budget.then(thinking_markers),
@@ -2096,6 +2148,7 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
         },
         kv_events: false,
         epd_receive_enabled: setup.epd_receive_enabled,
+        epd_admission: setup.epd_admission,
         // The fake device fills bitmasks from the committed matcher state,
         // as the eager path does.
         eager_grammar: setup.grammar,
@@ -2315,6 +2368,7 @@ fn run_rank<F: Frontend>(
 fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
     let (world, _, _) = layout.sizes();
     FakeDevice {
+        epd_available_rows: setup.epd_available_rows,
         metrics_dir: setup
             .metrics_dir
             .as_ref()
@@ -4158,6 +4212,14 @@ fn epd_request(rid: &str) -> TokenizedGenerateReqInput {
 /// An EPD request with `items` images, each with its own encode room and two
 /// tokens of the prompt.
 fn epd_request_with_items(rid: &str, items: usize) -> TokenizedGenerateReqInput {
+    epd_request_with_rows(rid, items, 2)
+}
+
+fn epd_request_with_rows(
+    rid: &str,
+    items: usize,
+    rows_per_item: usize,
+) -> TokenizedGenerateReqInput {
     TokenizedGenerateReqInput {
         multimodal_inputs: Some(MultimodalInputs {
             mm_items: (0..items)
@@ -4165,7 +4227,10 @@ fn epd_request_with_items(rid: &str, items: usize) -> TokenizedGenerateReqInput 
                     modality: Modality::Image,
                     hash: None,
                     pad_value: None,
-                    offsets: Some(vec![((2 * index) as i64, (2 * index + 1) as i64)]),
+                    offsets: Some(vec![(
+                        (rows_per_item * index) as i64,
+                        (rows_per_item * (index + 1) - 1) as i64,
+                    )]),
                     feature: None,
                     feature_shm: None,
                     model_specific_data: Dict::default(),
@@ -4185,7 +4250,7 @@ fn epd_request_with_items(rid: &str, items: usize) -> TokenizedGenerateReqInput 
             mrope_position_delta_scalar: None,
             mrope_position_delta_repeated_cache: None,
         }),
-        ..request(rid, 8, budget(3))
+        ..request(rid, (items * rows_per_item).max(8), budget(3))
     }
 }
 
@@ -4445,6 +4510,75 @@ async fn epd_requests_wait_for_their_embeddings_on_every_rank() {
             .collect();
         // The failed one too: the data plane forgets every admitted request.
         assert_eq!(released, ["img-0", "lost-0", "text-0"]);
+    }
+}
+
+#[test]
+fn epd_prefill_distinguishes_invalid_item_counts_from_capacity_pressure() {
+    let wire = Wire {
+        prefill_ranks: 2,
+        rooms: HashMap::from([(
+            3,
+            WireRoom {
+                preallocated: Some(0),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    let image = |rid: &str, room, items, rows_per_item| {
+        let mut req = epd_request_with_rows(rid, items, rows_per_item);
+        req.bootstrap_host = Some("127.0.0.1".into());
+        req.bootstrap_port = Some(8998);
+        req.bootstrap_room = Some(room);
+        EngineRequest::Add(Box::new(req))
+    };
+    let mut script: Script = vec![Vec::new(); 80];
+    script[0] = vec![
+        image("too-many", 1, 257, 1),
+        image("byte-budget", 2, 1, 257),
+        image("at-limit", 3, 256, 1),
+        image("too-many-while-full", 4, 257, 1),
+        image("staging-full", 5, 1, 1),
+    ];
+    let ranks = run_scripted(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Prefill,
+                wire: Arc::new(Mutex::new(wire)),
+            }),
+            epd_receive_enabled: true,
+            epd_admission: Some((1, Duration::from_secs(3))),
+            epd_available_rows: Some(256),
+            ..Default::default()
+        },
+        vec![script],
+        no_reaction,
+    );
+    for rank in &ranks {
+        assert_eq!(rank.outcome, Ok(()));
+    }
+    assert_scripted_tokens(&ranks[0], "at-limit", 1);
+    let invalid = "EPD prefill request has 257 external items, maximum is 256";
+    let full = "EPD prefill embedding or staging capacity exhausted";
+    for (rid, status, message) in [
+        ("too-many", 400i64, invalid),
+        ("byte-budget", 429, full),
+        ("too-many-while-full", 400, invalid),
+        ("staging-full", 429, full),
+    ] {
+        let output = ranks[0].outputs.iter().find(|out| out.rid == rid).unwrap();
+        assert_eq!(output.finish_reason, Some("abort"), "{rid}");
+        let details = output.finish_details.as_ref().unwrap();
+        assert_eq!(
+            details.get("status_code"),
+            Some(&Value::from(status)),
+            "{rid}"
+        );
+        assert_eq!(details.get("message"), Some(&Value::from(message)), "{rid}");
     }
 }
 
@@ -4781,6 +4915,74 @@ async fn expert_parallel_ranks_rebalance_to_the_same_placement() {
     assert!(rows_hold_expert_zero_thrice(rank0));
 }
 
+#[test]
+fn manual_rebalance_refuses_unmapped_weights_and_can_retry() {
+    fn short(size: usize, rank: usize) -> EplbConfig {
+        EplbConfig {
+            window_size: 2,
+            rebalance_num_iterations: 100,
+            ..eplb_config(size, rank)
+        }
+    }
+    for (config, windowed) in [
+        (eplb_config as fn(usize, usize) -> EplbConfig, false),
+        (short, true),
+    ] {
+        let mut scripts = vec![vec![vec![]; 48]; 2];
+        // Both ranks sleep, but only the first rank unmaps the route counters.
+        for (script, tag) in scripts.iter_mut().zip(["weights", "kv_cache"]) {
+            script[0].push(memory_transition(true, Some(&[tag])));
+            script[12].push(memory_transition(false, Some(&[tag])));
+            for round in [6, 18] {
+                script[round].push(EngineRequest::Control(Box::new(
+                    ControlRequest::RebalanceExperts(ts_wire::control::RebalanceExpertsReqInput {
+                        rid: None,
+                        http_worker_ipc: None,
+                    }),
+                )));
+            }
+        }
+        scripts[0][20].push(EngineRequest::Add(Box::new(request("m", 20, budget(10)))));
+        let ranks = run_scripted(
+            Layout::Dp(2),
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                eplb: Some(config),
+                ..Setup::default()
+            },
+            scripts,
+            no_reaction,
+        );
+        for (rank, tag) in ranks.into_iter().zip(["weights", "kv_cache"]) {
+            assert_eq!(rank.outcome, Ok(()));
+            assert_eq!(
+                outcome(rank.replies),
+                [
+                    ("ReleaseMemoryOccupationReqOutput", true),
+                    ("RebalanceExpertsReqOutput", false),
+                    ("ResumeMemoryOccupationReqOutput", true),
+                    ("RebalanceExpertsReqOutput", true),
+                ]
+            );
+            if windowed {
+                let edges: Vec<_> = rank
+                    .device_ops
+                    .iter()
+                    .filter(|op| op.starts_with("record "))
+                    .collect();
+                // The retry uses the first window, already open at startup.
+                assert_eq!(edges, ["record false"]);
+            }
+            assert!(rank.device_ops.iter().any(|op| op == "apply expert chunk"));
+            assert_eq!(
+                rank.device_ops[..2],
+                [format!("release {tag}"), format!("resume {tag}")]
+            );
+        }
+    }
+}
+
 fn rows_hold_expert_zero_thrice(applied: &[(Vec<usize>, Vec<Vec<i32>>)]) -> bool {
     applied
         .iter()
@@ -4941,6 +5143,139 @@ fn disaggregated(
         bootstrap_room: Some(room),
         ..request(rid, prompt_len, budget(max_new_tokens))
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_decode_embeddings_leave_text_capacity_and_do_not_register_a_receiver() {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Default::default()
+    }));
+    let pd = |role| {
+        Some(Pd {
+            role,
+            wire: wire.clone(),
+        })
+    };
+    let prefill = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: pd(Role::Prefill),
+            ..Default::default()
+        },
+    )
+    .await;
+    let decode = start_ranks_with(
+        Layout::Tp(8),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: pd(Role::Decode),
+            epd_admission: Some((1, Duration::from_secs(3))),
+            ..Default::default()
+        },
+    )
+    .await;
+    let missing = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let image = |rid: &str, room| {
+        let mut input = disaggregated(rid, room, 8, 3);
+        input.bootstrap_port = Some(missing.local_addr().unwrap().port().into());
+        let mut mm = epd_request(rid).multimodal_inputs.unwrap();
+        for item in &mut mm.mm_items {
+            item.encode_handshake = None;
+        }
+        input.multimodal_inputs = Some(mm);
+        input
+    };
+    // A one-rank P has a ready room. The D owner discovers it over HTTP
+    // and all eight real D loops must proceed through ordinary KV admission.
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap();
+    let status = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let body = if request.starts_with("GET /epd-route ") {
+                serde_json::json!(["current-P", [[[address.to_string(), "rank-0"]]]])
+            } else {
+                assert!(request.starts_with("GET /ready?instance=rank-0&rooms=86 "));
+                serde_json::json!([1])
+            }
+            .to_string();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let mut ready = image("ready", 86);
+    ready.bootstrap_port = Some(address.port().into());
+    let p = prefill
+        .client
+        .generate(disaggregated("ready", 86, 8, 3))
+        .await
+        .unwrap();
+    let d = tokio::time::timeout(Duration::from_secs(8), run(&decode.client, ready))
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out with ready registrations {:?}",
+                wire.lock().unwrap().ready_routes
+            )
+        });
+    status.abort();
+    assert_eq!(tokens(&d), [1000, 1001, 1002], "{d:?}");
+    assert_eq!(tokens(&collect(p).await), [1000]);
+    let mut routes = wire.lock().unwrap().ready_routes.clone();
+    routes.sort();
+    assert_eq!(
+        routes,
+        (0..8)
+            .map(|rank| (rank, 86, "current-P".to_owned()))
+            .collect::<Vec<_>>()
+    );
+
+    let first = decode.client.generate(image("waiting", 82)).await.unwrap();
+    let snapshot = admission_on_every_rank(&decode).await;
+    assert_eq!(snapshot.len(), 8);
+    assert!(snapshot.iter().all(|r| r.free_slots == r.total_slots));
+    let full = run(&decode.client, image("over-limit", 83)).await;
+    assert_eq!(full.last().unwrap().finish_reason.as_deref(), Some("abort"));
+    let text = disaggregated("text", 84, 16, 3);
+    let (_p, d) = tokio::join!(
+        run(&prefill.client, text.clone()),
+        run(&decode.client, text)
+    );
+    assert_eq!(tokens(&d), [1000, 1001, 1002]);
+    assert!(!wire.lock().unwrap().rooms.contains_key(&82));
+    let expired = tokio::time::timeout(Duration::from_secs(6), collect(first))
+        .await
+        .unwrap();
+    assert_eq!(
+        expired.last().unwrap().finish_reason.as_deref(),
+        Some("abort")
+    );
+    assert!(!wire.lock().unwrap().rooms.contains_key(&82));
+    let cancelled = decode.client.generate(image("cancel", 85)).await.unwrap();
+    let _ = admission_on_every_rank(&decode).await;
+    drop(cancelled);
+    let _ = admission_on_every_rank(&decode).await;
+    assert!(!wire.lock().unwrap().rooms.contains_key(&85));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6178,6 +6513,7 @@ fn outcome(replies: Vec<ControlOutput>) -> Vec<(&'static str, bool)> {
                 ControlOutput::UpdateWeightsFromDistributed(r) => r.success,
                 ControlOutput::ReleaseMemoryOccupation(r) => r.success,
                 ControlOutput::ResumeMemoryOccupation(r) => r.success,
+                ControlOutput::RebalanceExperts(r) => r.success,
                 ControlOutput::IsSleeping(r) => r.is_sleeping,
                 ControlOutput::Profile(r) => r.success,
                 ControlOutput::ReloadForward(r) => r.success,
@@ -9903,6 +10239,7 @@ fn scheduler_metrics_follow_dispatched_forwards_and_return_to_zero() {
             ));
             let wire = Arc::new(Mutex::new(Wire {
                 prefill_ranks: 1,
+                ready_routes: Vec::new(),
                 rooms: (0..12)
                     .map(|room| {
                         (
@@ -9971,6 +10308,7 @@ fn scheduler_metrics_count_ready_decode_requests_waiting_for_a_permit() {
     let directory = std::env::temp_dir().join(format!("ts-metrics-ready-{}", std::process::id()));
     let wire = Arc::new(Mutex::new(Wire {
         prefill_ranks: 1,
+        ready_routes: Vec::new(),
         rooms: (0..12)
             .map(|room| {
                 (

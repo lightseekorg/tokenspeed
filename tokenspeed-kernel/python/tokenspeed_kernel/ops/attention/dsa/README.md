@@ -50,6 +50,10 @@ row count on the capture stream before capture, inside the normal runtime
 warmup. Use `tokenspeed_kernel.workspace.capture_session(graph)` when capturing
 standalone calls. Captured plans live with their graph owner. Graphs sharing
 a plan must replay in order; concurrent streams need their own warmed plans.
+The runtime registers its CPU-backed workspace allocation region for retained
+plans and their lazily created row metadata. Weight release/resume preserves
+these buffers' addresses and contents; standalone kernel calls use the ordinary
+Torch allocator unless they register a region.
 
 The adapter tests check both solutions against an FP32 reference. From the
 repo root:

@@ -67,6 +67,9 @@ if TYPE_CHECKING:
         TreeDraftInputs,
         TreeVerifyInputs,
     )
+    from tokenspeed.runtime.layers.attention.backends.remote_cache import (
+        RemoteCacheAdmission,
+    )
     from tokenspeed.runtime.layers.attention.configs.base import (
         AttnConfig,
         SoftmaxAttnConfig,
@@ -552,6 +555,11 @@ class AttentionBackend(CachePoolBinding, ABC):
     # degrades to plain sliding-window attention: no error, only a quality
     # loss, so a drafter refuses the pairing up front.
     supports_layer_window_sink: bool = False
+    # This leaf reads --enable-draft-forward-batch-invariant and then decodes
+    # a draft's rows independently of the batch. Left False, the flag is
+    # never read: the launch would look right while the draft's decode
+    # attention stays batch-dependent, so a drafter refuses the pairing.
+    supports_draft_forward_batch_invariance: bool = False
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig) -> None:
         self.device = config.device
@@ -650,6 +658,11 @@ class AttentionBackend(CachePoolBinding, ABC):
     @property
     def prefill_metadata_is_capture_ready(self) -> bool:
         """Whether the current execution metadata supports a captured forward."""
+        return False
+
+    @property
+    def prefill_graph_allows_empty_slots(self) -> bool:
+        """Whether unused request slots can have zero scan tokens."""
         return False
 
     def admits_prefill_graph(
@@ -985,6 +998,17 @@ class AttentionBackend(CachePoolBinding, ABC):
     def prepare_remote_cache_slots(self, slot_indices: list[int]) -> None:
         """Clear model-specific restore state before remote cache admission."""
         del slot_indices
+
+    @property
+    def needs_remote_cache_admissions(self) -> bool:
+        """Whether remote landing needs request frontiers and destination page tables."""
+        return False
+
+    def prepare_remote_cache_admissions(
+        self, admissions: Mapping[int, RemoteCacheAdmission]
+    ) -> None:
+        """Prepare before transfer. Slot-only backends keep their existing hook."""
+        self.prepare_remote_cache_slots(list(admissions))
 
     def mark_remote_cache_ready(self, slot_index: int) -> None:
         """Arm model-specific hydration after a remote cache transfer succeeds."""

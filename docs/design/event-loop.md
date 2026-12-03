@@ -173,6 +173,10 @@ The check uses the scheduler's existing request lookup; it does not reclaim
 an id ahead of its in-flight work. Once both owners have released an id, this
 admission guard allows it again.
 
+With a zero generation budget, the engine still prefills the prompt and can
+score it, then returns an empty completion. KV readiness is recorded when
+prefill completes, with zero output tokens.
+
 The native frontend's `abort(rid)` and `cancel(rid)` send the ordinary wire
 abort. After a successful send, the frontend detaches the original local
 stream if it is still attached and releases its in-flight count. After any
@@ -433,14 +437,13 @@ Consequences:
   the request would block in the collective while its peer is still in the
   round's DP agreement. `--init-expert-location` sums the ranks' records
   where it consumes them.
-  Online expert rebalancing (`--enable-eplb`) adds two more named
-  operations on the same counters: `snapshot_expert_load` (read the window
-  to the host and zero it, one stream-ordered step) and
+  Online expert rebalancing (`--enable-eplb`) adds `set_expert_recording` to gate short
+  windows, `snapshot_expert_load` to read and reset physical and logical counts, and
   `apply_expert_placement` (one chunk of layers: P2P over the EP device
   group into a startup-reserved staging buffer, slot copies, then each
   layer's routing tables switched in place after its slots landed, and a
   final execution-stream synchronization so a P2P failure surfaces in the
-  op). Both are rank-local on the handle. The rebalance may reduce the
+  op). These operations are rank-local on the handle. The rebalance may reduce the
   snapshot over the EP group because its steps ride the same-round gate
   (below), unlike the profile's dump.
   Changing this surface requires updating this contract.
@@ -1218,7 +1221,10 @@ rank-identical — and decides when a rebalance's steps are due; the round
 queues them for the gate. EP rank 0 derives the placement on a solver thread
 of its own, off the round; the other ranks take the broadcast. Nothing in
 the round knows a rebalance exists beyond the one call that notes the
-round's forward.
+round's forward. With `--eplb-balance-draft`, an eligible draft contributes
+separate rows and receives its own apply chunks. Manual triggers require resident
+weights on all ranks, and a forward reload preserves each model's sample across
+warmup and rollback.
 
 **Cache-op acknowledgments** (`cache_ops`). The scheduler is mirrored on
 every rank of the replica, so an acknowledgment may only advance once every
@@ -1708,7 +1714,12 @@ request whose images an encode node embeds is staged at admission; each
 round the replica MIN-reduces which staged requests' embeddings landed on
 every rank, submits those, and fails those whose receive failed or timed out
 on any. The receives settle while paused too: one that lands then is
-withheld, like any admission.
+withheld, like any admission. With bounded early-PD admission enabled, P
+reserves the entire request's embedding bytes across the replica before
+advertising receive addresses. D keeps the matching request ahead of its
+scheduler and transfer peer until attention-TP rank zero relays the selected
+P group's readiness. The bounds, deadlines and promotion order are described
+in [Multimodal admission with EPD](epd_admission.md).
 
 **Grammars** (`grammar`, `--grammar-backend xgrammar`). A constrained
 request waits in the loop's grammar queue until its grammar compiled (off the
@@ -1845,6 +1856,13 @@ For orientation, one `EventLoop::round`:
    ended, send the round's outputs with the scheduler's load, resolve any
    pending pause or release drain, and send the control replies.
 
+On a D node, attention backends that validate landed cache pages can opt in to
+remote admission metadata. Before the pull, the executor copies each admitted
+slot's request ID, absolute prompt length and raw destination rows for every
+cache group. A hybrid backend forwards the same snapshot to its children;
+slot-only children still receive their slot indices. After the transfer succeeds,
+the backend receives that slot's readiness hook before its first decode.
+
 ## Startup process ownership
 
 The launcher starts every local rank before waiting for readiness, and
@@ -1863,6 +1881,11 @@ cannot interrupt it. Signal callbacks do not log or enumerate processes;
 cleanup runs outside the callback.
 In particular, a signal can interrupt a buffered stderr write. Logging again
 can raise before the callback records a failure or requests shutdown.
+
+The headless readiness wait also stops once the launcher records a shutdown
+request. The launcher then supervises ranks using the grace period measured
+from the first request, including ranks blocked in startup with their ready
+pipe open.
 
 While serving generation, a fatal control-loop or forward-thread error
 signals the owning launcher once from the thread that detects it. The
@@ -1957,6 +1980,31 @@ tokens. Before the first probe a waiting prompt counts in full; reporting
 does not trigger a probe, and admission always rechecks cache residency.
 Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.
+
+A client's connection ends for good on the first of three events: the Dead
+sentinel an engine sends as it shuts down, a failure of the client's own
+output socket, or the client being dropped. The reason is published to a
+supervisor that waits on it, so a worker is withdrawn when the group is gone
+rather than when a request next fails. The sentinel leaves when the rank
+drops its transport, before the cache release that can take seconds.
+
+An ordinary EOF on the PUSH/PULL output socket reports no peer loss, so a
+rank whose process disappears may leave no event. The Rust client therefore
+reads a report's age as a generate-serving engine's liveness
+(`EngineClient::stale_engines`); an engine that has not reported yet counts
+from the completed group handshake, so its first report is not required
+before the bound, and a rank that dies before reporting is still named once
+the bound has passed. The bound must exceed the report cadence above and any
+round delay a healthy rank can have: a round publishes its report at the
+end, so a blocked round pauses it for as long as the weight load, memory
+release or resume, forward reload, or single forward it runs. A heartbeat
+emitted off the round would tell a blocked rank from a dead one; until one
+exists, the caller's age bound only bounds how long that ambiguity is
+tolerated, and it cannot tell the two apart. A quiet subset while other
+engines keep reporting points at those engines; the whole group quiet points
+at a blocked group rather than at every rank dying at once. A caller that
+acts on the signal must also stop routing to the engine, which the client
+keeps selecting until then. An encode server publishes no load at all.
 
 ## Independent execution with shared weights
 
@@ -2107,6 +2155,37 @@ same prefix in the same generation. Only a newer offer with exactly the original
 boundary, prefix and page manifest can be pinned. All holder members revalidate
 their own pages while acquiring references. A partial PIN aborts the group and
 releases acquired references. A live offer takes the original direct PIN path.
+
+
+## Request metric classification
+
+Multimodal-enabled ingress snapshots the request media type before consuming the
+payload. Video takes precedence over other media in mixed requests. Request state
+retains this classification through remote
+encoding, cached execution and completion. The output processor emits additional
+classified TTFT, output-chunk TPOT and per-ended-request prompt length samples.
+They retain the original role boundaries; the unclassified series are unchanged.
+The metrics relay carries a bounded `request_type` of `text`, `multimodal` or `video`;
+reporter-specific names belong to the output plugin. Pre-extracted frames are video when the processor marks their item as video;
+ordinary image items stay multimodal, without guessing from timestamp text.
+Packers preserve video precedence with `metric_has_video`, a CPU int64 tensor
+of shape `[1]` and value 1 in item metadata. This statistics-only marker survives
+prepared metadata and cache transport without changing execution modality, pad
+IDs, draft input restoration or encoder batching.
+The marker is an external producer contract: packers must emit the exact tensor
+encoding above, and producer integration tests must cover metadata transport.
+Absent or malformed markers do not imply video; an explicit video item still
+classifies the request as video. Do not infer media types from timestamp text.
+
+`multimodal` means non-video media, including audio, not exclusively images.
+An image-specific reporter name is only appropriate for deployments whose
+supported non-video inputs are images. Audio-specific series are out of scope.
+Classification is enabled only for multimodal engines: text-only requests to
+such engines receive `text`, whereas `--language-model-only` deployments keep
+only the existing unclassified series. This intentionally avoids adding a
+second set of observations to text-only engines.
+Classified TTFT and TPOT histograms share the unclassified series' bucket bounds;
+relay events retain each original sample value.
 
 ## Process replacement boundary
 

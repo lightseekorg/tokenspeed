@@ -462,15 +462,19 @@ class EplbSettings:
         specs: The placement geometry the device side reports.
         algorithm: ``--eplb-algorithm``.
         rebalance_num_iterations: Forwards between snapshots.
+        window_size: Forwards sampled for a periodic snapshot.
         layers_per_chunk: Layers moved per round.
         ep_ranks: This rank's EP group, in EP-rank order.
+        draft_specs: The independently balanced draft in the same EP group, if present.
     """
 
     specs: ExpertRebalanceSpecs
     algorithm: str
     rebalance_num_iterations: int
+    window_size: int
     layers_per_chunk: int
     ep_ranks: tuple[int, ...]
+    draft_specs: ExpertRebalanceSpecs | None = None
 
 
 def dp_coordination_ranks(
@@ -669,6 +673,8 @@ class HostConfig:
     engine_role: str
     eplb: EplbSettings | None
     epd_receive_enabled: bool
+    epd_admission_max_waiting: int | None
+    epd_admission_timeout_s: float
     reasoning: ReasoningGrammar | None
     grammar: GrammarSettings | None
     eager_grammar: bool
@@ -741,6 +747,7 @@ class HostDataPlane:
         epd_publisher,
         starting: bool,
         record_cache_observations: bool = False,
+        draft_layer_offset: int | None = None,
         *,
         defer_recurrent_state: bool,
         replica_memory_transitions: bool,
@@ -748,6 +755,7 @@ class HostDataPlane:
         self._device = handle
         self._defer_recurrent_state = defer_recurrent_state
         self._record_cache_observations = record_cache_observations
+        self._draft_layer_offset = draft_layer_offset
         # The engine serves its own startup requests (``HostConfig``'s
         # ``startup_requests``) until ``finish_startup``.
         self._starting = starting
@@ -969,6 +977,10 @@ class HostDataPlane:
             )
             # Every handshaked image this forward scatters was received at
             # admission; one that was not is a bug, not a cue to encode.
+            if self._epd is not None and planned.multimodal_context is not None:
+                planned.multimodal_context.on_embedding_replaced = (
+                    self._epd.propagate_rebuild
+                )
             assert_embeddings_received(self._epd, planned.multimodal_context)
         # Each op once, validated before any owner runs one: the Host copies
         # go to the device; the host's L3 executor took the storage
@@ -1101,6 +1113,10 @@ class HostDataPlane:
         if retirement_id is not None:
             self._device.retire_replay(retirement_id, retirement_slots)
         for rid, request in requests:
+            if self._epd is not None and request.multimodal_inputs is not None:
+                self._epd.retire(
+                    request.admission_id, self._device.record_embedding_read_fence
+                )
             if request.grammar is not None:
                 request.grammar.release()
             features = request.multimodal_inputs
@@ -1226,6 +1242,13 @@ class HostDataPlane:
             )
         return request.multimodal_inputs.mm_items
 
+    def epd_reserve(self, admission: int, rows: list[int]) -> bool:
+        """Reserve the full reconstructed rows before any rank advertises an address."""
+        return self._epd.reserve(admission, rows)
+
+    def epd_rollback(self, admission: int) -> None:
+        self._epd.rollback(admission)
+
     def epd_publish(
         self,
         landed: list[tuple[str, list[tuple[int, int | None, int, int, int]]]],
@@ -1239,7 +1262,8 @@ class HostDataPlane:
         receiving rank of the attention-TP group."""
         self._device.settle()
         self._epd.publish(
-            [(self._epd_items(rid, "publish"), items) for rid, items in landed]
+            [(self._epd_items(rid, "publish"), items) for rid, items in landed],
+            admissions=[self._admission_id(rid) for rid, _ in landed],
         )
 
     def epd_rebuild(self, requests: list[tuple[str, list[int]]]) -> None:
@@ -1257,14 +1281,28 @@ class HostDataPlane:
         out; a completion query, on the control thread."""
         return self._epd.released()
 
-    def snapshot_expert_load(self) -> tuple[list[list[int]], list[list[int]]]:
-        """This rank's route counters since the previous snapshot and the
-        placement they were counted under, as ``[layers, physical]`` rows."""
-        snapshot = self._device.snapshot_expert_load()
-        return (
-            snapshot.physical_count.tolist(),
-            snapshot.physical_to_logical_map.tolist(),
-        )
+    def set_expert_recording(self, enabled: bool) -> None:
+        """Start a fresh expert-load window or stop counting for that window.
+
+        On the forward thread, this runs after the in-flight forward and
+        before the next one. Enabling clears the counters for each EPLB runner.
+        """
+        self._device.set_expert_recording(enabled)
+
+    def snapshot_expert_load(
+        self,
+    ) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
+        """Return each bank's slot counts, slot map and logical load."""
+        snapshot = self._device.snapshot_expert_load(draft=False)
+        counts = snapshot.physical_count.tolist()
+        placement = snapshot.physical_to_logical_map.tolist()
+        logical = snapshot.logical_count.tolist()
+        if self._draft_layer_offset is not None:
+            draft = self._device.snapshot_expert_load(draft=True)
+            counts.extend(draft.physical_count.tolist())
+            placement.extend(draft.physical_to_logical_map.tolist())
+            logical.extend(draft.logical_count.tolist())
+        return counts, placement, logical
 
     def apply_expert_placement(
         self,
@@ -1274,6 +1312,11 @@ class HostDataPlane:
     ) -> None:
         """Move one chunk of layers' experts: their new placement rows and
         this rank's ``(recv, send, local_copy, free_rider)`` per layer."""
+        # The controller schedules one model per chunk, target layers first.
+        offset = self._draft_layer_offset
+        draft = offset is not None and layer_ids[0] >= offset
+        if draft:
+            layer_ids = [layer - offset for layer in layer_ids]
         self._device.apply_expert_placement(
             layer_ids,
             torch.tensor(rows, dtype=torch.int32),
@@ -1288,6 +1331,7 @@ class HostDataPlane:
                     layer_ids, moves
                 )
             },
+            draft=draft,
         )
 
 
@@ -1864,6 +1908,10 @@ class HostBootstrap:
                     if server_args.trace_provider is not None
                     else None
                 ),
+                epd_admission_max_waiting=server_args.epd_admission_max_waiting,
+                epd_admission_timeout_s=float(
+                    envs.TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT.get()
+                ),
                 epd_receive_enabled=(
                     (
                         server_args.disaggregation_mode == "prefill"
@@ -1899,9 +1947,14 @@ class HostBootstrap:
                 eplb=(
                     EplbSettings(
                         specs=specs.expert_rebalance,
+                        draft_specs=specs.draft_expert_rebalance,
                         algorithm=server_args.eplb_algorithm,
                         rebalance_num_iterations=server_args.eplb_rebalance_num_iterations,
-                        layers_per_chunk=server_args.eplb_rebalance_layers_per_chunk,
+                        window_size=server_args.eplb_window_size
+                        or server_args.eplb_rebalance_num_iterations,
+                        layers_per_chunk=server_args.effective_eplb_layers_per_chunk(
+                            specs.expert_rebalance.num_layers
+                        ),
                         ep_ranks=tuple(mapping.moe.ep_group),
                     )
                     if server_args.enable_eplb
@@ -1961,6 +2014,11 @@ class HostBootstrap:
                 starting=server_args.enable_startup_requests,
                 record_cache_observations=device.specs.cache_observation_capacity > 0,
                 defer_recurrent_state=server_args.enable_deferred_gdn_state,
+                draft_layer_offset=(
+                    specs.expert_rebalance.num_layers
+                    if specs.draft_expert_rebalance is not None
+                    else None
+                ),
             )
             self._device = device.handle
             on_startup_failure.pop_all()

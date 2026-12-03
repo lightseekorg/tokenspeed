@@ -179,6 +179,7 @@ if platform.is_nvidia:
             "internal_activation_dtype": frozenset({"fp8"}),
             "supports_bias": frozenset({False}),
             "supports_peer_weights": frozenset({True}),
+            "supports_out": frozenset({True}),
         },
         priority=Priority.SPECIALIZED - 1,
     )
@@ -193,6 +194,7 @@ if platform.is_nvidia:
         max_num_tokens_per_gpu: int | None = None,
         do_finalize: bool = True,
         enable_pdl: bool = False,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Routed MXFP4 SiTU experts on precomputed top-k, finalized in the kernel.
 
@@ -208,6 +210,8 @@ if platform.is_nvidia:
             do_finalize: Must be True.
             enable_pdl: Whether the input quantization uses programmatic
                 dependent launch; the expert kernels are built without it.
+            out: Optional destination, written in place when it is a
+                contiguous ``[tokens, hidden]`` tensor.
 
         Returns:
             The BF16 ``[tokens, hidden]`` weighted sum over the experts.
@@ -242,7 +246,7 @@ if platform.is_nvidia:
                     None,
                     enable_pdl,
                 )
-        output = getattr(w, "_situ_output_buffer", None)
+        output = out
         if output is not None and (
             output.shape != (tokens, hidden) or not output.is_contiguous()
         ):
