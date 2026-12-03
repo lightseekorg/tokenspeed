@@ -207,8 +207,17 @@ def test_owned_page_candidates_match_reference(q_dtype, heads, degree, rank):
     _check_selection(offsets, scores, reference, 2048, 0, 0, causal)
 
 
-@pytest.mark.parametrize("q_len", [1, 2, 6, 8])
-def test_grouped_rows_scorer_matches_the_row_scorer(q_len):
+# Long requests around ones with no owned keys or one tile give programs
+# shares of the key tiles that finish one request and start the next.
+_LONG_RAGGED_LENS = [450_000, 70, 1_000, 400_000, 64 * 8 + 9, 70, 300_000, 5_000]
+
+
+@pytest.mark.parametrize(
+    "q_len,lens",
+    [(q_len, [40_000, 6_100, 3_001, 64 * 7 + 3, 70]) for q_len in (1, 2, 6, 8)]
+    + [(6, _LONG_RAGGED_LENS)],
+)
+def test_grouped_rows_scorer_matches_the_row_scorer(q_len, lens):
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_rows_logits import (
         launch_gluon_dsa_owned_rows_logits_gfx1250,
         owned_rows_logits_supported,
@@ -217,7 +226,6 @@ def test_grouped_rows_scorer_matches_the_row_scorer(q_len):
         launch_gluon_dsa_owned_page_logits_gfx1250,
     )
 
-    lens = [40_000, 6_100, 3_001, 64 * 7 + 3, 70]
     table, cache, _, requests, causal, q, q_scales, _, weights = _owned_case(
         lens,
         q_len=q_len,
@@ -280,6 +288,56 @@ def test_grouped_rows_scorer_matches_the_row_scorer(q_len):
             got[~nonfinite], want[~nonfinite], rtol=1e-4, atol=1e-4
         )
     assert saw_nan
+
+
+@pytest.mark.parametrize(
+    "lens", [[515], [9_000, 3, 900, 64 * 9 + 7], _LONG_RAGGED_LENS]
+)
+def test_grouped_decode_rows_match_the_row_scorer(lens):
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_rows_logits import (
+        launch_gluon_dsa_decode_rows_logits_gfx1250,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
+        launch_gluon_dsa_owned_page_logits_gfx1250,
+    )
+
+    q_len = 4
+    # One rank owning every page is a KVP1 block table.
+    table, cache, _, _, causal, q, q_scales, _, weights = _owned_case(
+        lens,
+        q_len=q_len,
+        heads=32,
+        degree=1,
+        rank=0,
+        q_dtype=torch.float8_e4m3fn,
+        seed=1204 + len(lens),
+    )
+    seq_lens = torch.tensor(lens, device="cuda", dtype=torch.int32)
+    grouped = launch_gluon_dsa_decode_rows_logits_gfx1250(
+        q,
+        q_scales,
+        weights,
+        cache,
+        table,
+        seq_lens,
+        page_size=_PAGE_SIZE,
+        softmax_scale=0.1,
+        q_len_per_req=q_len,
+    )
+    expected = launch_gluon_dsa_owned_page_logits_gfx1250(
+        q,
+        q_scales,
+        weights.contiguous(),
+        cache,
+        table.repeat_interleave(q_len, dim=0),
+        causal,
+        page_size=_PAGE_SIZE,
+        softmax_scale=0.1,
+    )
+    for row, length in enumerate(causal.clamp_min(0).tolist()):
+        torch.testing.assert_close(
+            grouped[row, :length], expected[row, :length], rtol=1e-4, atol=1e-4
+        )
 
 
 def test_owned_page_candidates_windows_scores_out_and_graph_replay():
