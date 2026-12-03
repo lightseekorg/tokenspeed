@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     iris_arch_policy,
 )
 from tokenspeed_kernel.ops.communication.iris import _PRODUCER_DIRECT_GL_DTYPES
+from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.warmup import (
     compile_registered_variants,
@@ -52,11 +53,6 @@ if current_platform().is_cdna4:
         _mxfp4_store_cdna4_scale,
         scaled_downcast_layout,
     )
-
-
-def _column_gather_platform() -> bool:
-    platform = current_platform()
-    return platform.is_cdna4 or platform.is_cdna5
 
 
 class IrisAllGather:
@@ -80,7 +76,7 @@ class IrisAllGather:
     def can_run(self, tensor: torch.Tensor) -> bool:
         """Check prepared TP4/TP8 storage for a possibly chunked hidden-shard gather."""
         return (
-            _column_gather_platform()
+            iris_kernels_supported(current_platform())
             and self.producer.peers.world_size in (4, 8)
             and tensor.ndim == 2
             and tensor.dtype == self.producer.data.dtype == torch.bfloat16
@@ -263,7 +259,7 @@ def all_gather_columns_can_run(
     element_bytes = dtype.itemsize
     elements_per_word = 8 // element_bytes
     return (
-        _column_gather_platform()
+        iris_kernels_supported(current_platform())
         and world_size in (4, 8)
         and num_tokens > 0
         and local_hidden_size > 0

@@ -40,6 +40,10 @@ from tokenspeed_kernel.ops.communication.iris import (
     _use_two_stage_producer_direct,
     producer_direct_all_reduce_can_run,
 )
+from tokenspeed_kernel.ops.communication.iris_support import (
+    IRIS_ARCHES,
+    iris_kernels_supported,
+)
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 hip_utils = triton.language.extra.hip.utils
@@ -97,6 +101,9 @@ _IRIS_ARCH_POLICIES = {
         wait_stores=wait_stores,
     ),
 }
+
+
+assert set(_IRIS_ARCH_POLICIES) == IRIS_ARCHES, "update iris_support.IRIS_ARCHES"
 
 
 def iris_arch_policy(arch: ArchVersion | None = None) -> IrisArchPolicy:
@@ -372,9 +379,8 @@ class ProducerPull:
 
     def can_run(self, shapes: tuple[tuple[int, ...], ...]) -> bool:
         data = self.producer.data
-        platform = current_platform()
-        return (
-            platform.is_cdna4 or platform.is_cdna5
+        return iris_kernels_supported(
+            current_platform()
         ) and producer_direct_all_reduce_can_run(
             self.producer.peers.world_size,
             sum(math.prod(shape) for shape in shapes),

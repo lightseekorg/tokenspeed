@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.comm_backend.base import CommBackend, Group
@@ -52,11 +53,6 @@ _DEFAULT_ALL_REDUCE_MAX_BYTES = 512 * 1024
 # Fewer decode rows keep the gathered owned top-k: the gather-merge's
 # whole-row round, which skewed rows take, costs more than it saves there.
 _TOPK_MERGE_MIN_ROWS = 48
-
-
-def _producer_direct_platform() -> bool:
-    platform = current_platform()
-    return platform.is_cdna4 or platform.is_cdna5
 
 
 class IrisBackend(CommBackend):
@@ -399,7 +395,7 @@ class IrisBackend(CommBackend):
         op=None,
     ) -> bool:
         """Check producer eligibility without initializing Iris or its heap."""
-        if not _producer_direct_platform() or not like.is_cuda:
+        if not iris_kernels_supported(current_platform()) or not like.is_cuda:
             return False
         numels = tuple(math.prod(shape) for shape in shapes)
         if (
@@ -454,7 +450,7 @@ class IrisBackend(CommBackend):
     ) -> bool:
         """Recognize producer views by ownership, without searching states."""
         if (
-            not _producer_direct_platform()
+            not iris_kernels_supported(current_platform())
             or op not in (None, torch.distributed.ReduceOp.SUM)
             or not tensors
         ):
@@ -466,7 +462,7 @@ class IrisBackend(CommBackend):
         self, tensor: torch.Tensor, group: Group, dim: int = 0
     ) -> torch.Tensor:
         if (
-            (current_platform().is_cdna4 or current_platform().is_cdna5)
+            iris_kernels_supported(current_platform())
             and len(group) in (4, 8)
             and tensor.ndim == 2
             and dim in (-1, tensor.ndim - 1)

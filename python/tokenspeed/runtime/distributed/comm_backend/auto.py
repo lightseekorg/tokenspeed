@@ -31,6 +31,7 @@ import enum
 import logging
 
 import torch
+from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.comm_backend.base import (
@@ -388,7 +389,7 @@ class AutoBackend(CommBackend):
         # where Iris maps other nodes: the column gather is unvalidated across
         # the gfx1250 fabric.
         if (
-            not (current_platform().is_cdna4 or current_platform().is_cdna5)
+            not iris_kernels_supported(current_platform())
             or len(group) not in (4, 8)
             or self._force_deterministic_rsag()
             or self._group_spans_nodes(group)
@@ -671,7 +672,7 @@ class AutoBackend(CommBackend):
         ):
             # Spanning groups stay off Iris here too; see get_prepared_all_gather.
             if (
-                (current_platform().is_cdna4 or current_platform().is_cdna5)
+                iris_kernels_supported(current_platform())
                 and not self._group_spans_nodes(group)
                 and self._iris_reaches(group)
                 and not self._trtllm_ar.has_trtllm_ar(group)
