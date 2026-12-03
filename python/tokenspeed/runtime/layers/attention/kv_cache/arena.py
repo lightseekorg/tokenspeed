@@ -194,7 +194,13 @@ class CacheArena:
         # Only device regions live in the memory saver's pool; pinned Host
         # regions (sparse offload history) are ordinary Host allocations and
         # stay mapped across sleep. Wake zeroes both (clear()).
-        with self.memory_saver_adapter.region(tag="kv_cache", enable_cpu_backup=False):
+        with self.memory_saver_adapter.kv_cache_region(
+            device=device,
+            has_device_regions=any(
+                r.placement == "device" for r in self.storage_plan.regions
+            ),
+            enable_cpu_backup=False,
+        ):
             for region in self.storage_plan.regions:
                 host = region.placement == "host"
                 self.regions[region.region_id] = torch.zeros(
