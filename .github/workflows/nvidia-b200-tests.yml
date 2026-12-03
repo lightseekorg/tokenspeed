@@ -157,7 +157,7 @@ jobs:
         id: dispatchers
         if: >-
           steps.changes.outputs.should_run == 'true' &&
-          vars.TOKENSPEED_CI_UT_PACK_GB300_FALLBACK != 'false' &&
+          (vars.TOKENSPEED_CI_UT_PACK_GB300_FALLBACK != 'false' || vars.TOKENSPEED_CI_UT_PACK_B200_FALLBACK == 'true') &&
           (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         continue-on-error: true
         env:
@@ -205,7 +205,8 @@ jobs:
                 --backend-2gpu "$UT_2GPU_BACKEND" \
                 --b200-runner-label "$TOKENSPEED_B200_RUNNER_LABEL" \
                 --gb200-dispatchers "${{ steps.dispatchers.outputs.gb200 || '0' }}" \
-                --gb300-dispatchers "${{ steps.dispatchers.outputs.gb300 || '0' }}" >> "$GITHUB_OUTPUT"
+                --gb300-dispatchers "${{ vars.TOKENSPEED_CI_UT_PACK_GB300_FALLBACK != 'false' && steps.dispatchers.outputs.gb300 || '0' }}" \
+                --b200-fallback "${{ vars.TOKENSPEED_CI_UT_PACK_B200_FALLBACK == 'true' }}" >> "$GITHUB_OUTPUT"
             else
               echo "${output}_matrix=${matrix}" >> "$GITHUB_OUTPUT"
               printf '%s' "$matrix" | python3 -c "import json, sys; print('${output}_has_tasks=' + ('true' if json.load(sys.stdin).get('include') else 'false'))" >> "$GITHUB_OUTPUT"
@@ -235,7 +236,7 @@ jobs:
     secrets: inherit
 
   unit-test-gb200:
-    name: ${{ matrix.name }} (Slurm)
+    name: ${{ matrix.name }} (packed UT)
     needs: scan
     if: |
       needs.scan.outputs.should_run == 'true' &&
@@ -251,7 +252,12 @@ jobs:
       tasks: ${{ toJSON(matrix.tasks) }}
       try_gb200: ${{ matrix.try_gb200 }}
       try_gb300: ${{ matrix.try_gb300 }}
+      try_b200: ${{ matrix.try_b200 }}
+      b200_matrix: ${{ toJSON(matrix.b200_matrix) }}
+      b200_runner_label: ${{ vars.TOKENSPEED_B200_RUNNER_LABEL || 'b200v2' }}
       install_tokenspeed_mla_from_source: ${{ needs.scan.outputs.install_tokenspeed_mla_from_source }}
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
   model-test:
     needs: [scan, unit-test, unit-test-gb200]

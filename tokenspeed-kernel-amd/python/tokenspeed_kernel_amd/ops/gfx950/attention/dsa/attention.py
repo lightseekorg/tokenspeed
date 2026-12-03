@@ -1135,6 +1135,7 @@ def _dsa_sparse_prefill_fp8_kernel(
     SPLIT_KV: gl.constexpr,
     STORE_LSE: gl.constexpr,
     KV_WIDE: gl.constexpr,
+    IS_PREFILL: gl.constexpr,
     NUM_XCDS: gl.constexpr,
 ):
     """Native-FP8 sparse MLA, one 64-key tile at a time: prefill rows, and
@@ -1224,23 +1225,23 @@ def _dsa_sparse_prefill_fp8_kernel(
     )
     smem_dtype: gl.constexpr = gl.float8e5 if NATIVE_E5M2 else gl.float8e4nv
 
-    # Consecutive rows (a request's verify rows) run on one XCD at about the
-    # same time, so the keys they share hit its L2, the more so with ascending
-    # selected slots; it costs nothing otherwise.
-    num_rows = gl.num_programs(axis=0)
-    num_groups = gl.num_programs(axis=1)
-    program = _remap_xcd(
-        gl.program_id(axis=0)
-        + num_rows * (gl.program_id(axis=1) + num_groups * gl.program_id(axis=2)),
-        num_rows * num_groups * gl.num_programs(axis=2),
-        NUM_XCDS,
-    )
-    token_idx = program % num_rows
-    hg_idx = program // num_rows % num_groups
-    if SPLIT_KV:
-        split_idx = program // (num_rows * num_groups)
+    if IS_PREFILL:
+        token_idx = gl.program_id(axis=0)
+        hg_idx = gl.program_id(axis=1)
+        split_idx = gl.program_id(axis=2) if SPLIT_KV else 0
     else:
-        split_idx: gl.constexpr = 0
+        # Keep adjacent verify rows on the same XCD to reuse their keys.
+        num_rows = gl.num_programs(axis=0)
+        num_groups = gl.num_programs(axis=1)
+        program = _remap_xcd(
+            gl.program_id(axis=0)
+            + num_rows * (gl.program_id(axis=1) + num_groups * gl.program_id(axis=2)),
+            num_rows * num_groups * gl.num_programs(axis=2),
+            NUM_XCDS,
+        )
+        token_idx = program % num_rows
+        hg_idx = program // num_rows % num_groups
+        split_idx = program // (num_rows * num_groups) if SPLIT_KV else 0
     hg_offset = hg_idx * BLOCK_H
     valid_len = gl.load(topk_lens + token_idx).to(tl.int32)
     q_base = token_idx.to(tl.int64) * stride_q_t
@@ -3225,6 +3226,7 @@ def _launch_dense_kv(
             SPLIT_KV=num_kv_splits > 1,
             STORE_LSE=store_lse,
             KV_WIDE=kv_wide,
+            IS_PREFILL=is_prefill,
             NUM_XCDS=_GFX950_XCDS,
             num_warps=4,
             # Four CTAs per CU: their LDS fits, and 128 VGPRs hold the loop.
