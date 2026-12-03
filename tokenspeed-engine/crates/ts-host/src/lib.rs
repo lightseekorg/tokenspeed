@@ -340,6 +340,7 @@ struct HostConfig {
     /// An EPD prefill node: it receives image embeddings from encode
     /// workers.
     epd_receive_enabled: bool,
+    epd_admission: Option<(usize, std::time::Duration)>,
     /// Grammar-constrained decoding's settings, if it is on.
     grammar: Option<GrammarConfig>,
     /// The data plane fills bitmasks from the matchers' committed state.
@@ -401,12 +402,23 @@ fn reasoning_grammar(reasoning: &Bound<'_, PyAny>) -> PyResult<Option<ReasoningG
         return Ok(None);
     }
     let boundary = reasoning.getattr("boundary")?;
+    let markers: Option<(i32, i32)> = reasoning.getattr("markers")?.extract()?;
+    let bounded: Option<String> = reasoning.getattr("bounded")?.extract()?;
+    if markers.is_some() != bounded.is_some() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "ReasoningGrammar needs a bounded tag exactly when it has block markers",
+        ));
+    }
     Ok(Some(ReasoningGrammar {
         continues: reasoning.getattr("continues")?.extract()?,
         may_open: reasoning.getattr("may_open")?.extract()?,
         schema_slot: reasoning.getattr("schema_slot")?.extract()?,
-        markers: reasoning.getattr("markers")?.extract()?,
-        implicit_closer: reasoning.getattr("implicit_closer")?.extract()?,
+        bounded,
+        budget_slot: reasoning.getattr("budget_slot")?.extract()?,
+        markers,
+        implicit_closer: reasoning
+            .getattr("implicit_closer")?
+            .extract::<Vec<i32>>()?,
         boundary: if boundary.is_none() {
             None
         } else {
@@ -627,6 +639,16 @@ impl HostConfig {
             l3,
             disk: disk_settings(&config.getattr("disk")?)?,
             eplb: Eplb::from_python(&config.getattr("eplb")?)?,
+            epd_admission: config
+                .getattr("epd_admission_max_waiting")?
+                .extract::<Option<usize>>()?
+                .map(|limit| -> PyResult<_> {
+                    let secs: f64 = config.getattr("epd_admission_timeout_s")?.extract()?;
+                    let timeout = std::time::Duration::try_from_secs_f64(secs)
+                        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+                    Ok((limit, timeout))
+                })
+                .transpose()?,
             epd_receive_enabled: config.getattr("epd_receive_enabled")?.extract()?,
             grammar: {
                 let grammar = config.getattr("grammar")?;
@@ -1020,6 +1042,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         batch_log: config.batch_log.clone(),
         kv_events: config.kv_events,
         epd_receive_enabled: config.epd_receive_enabled,
+        epd_admission: config.epd_admission,
         eager_grammar: config.eager_grammar,
         prefill_delay: config.prefill_delay,
     };

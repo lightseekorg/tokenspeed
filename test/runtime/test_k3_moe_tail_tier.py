@@ -155,8 +155,11 @@ def test_model_prepares_routed_workspace_at_serving_limit(monkeypatch):
         mapping=SimpleNamespace(
             attn=SimpleNamespace(tp_group=group),
             moe=SimpleNamespace(tp_ep_group=group),
+            lm_head=SimpleNamespace(tp_group=group),
         ),
         config=SimpleNamespace(hidden_size=7168, routed_expert_hidden_size=3584),
+        _kvp_decode_topk_merge=Mock(return_value=(0, 0)),
+        _kvp_decode_exchange_bytes=Mock(return_value=0),
         _prepare_decode_chain=Mock(return_value=False),
         _prepare_moe_tail=Mock(return_value=False),
     )
@@ -253,7 +256,6 @@ def test_up_proj_inject_ar_selects_collective(monkeypatch, m, use_multimem, inje
     residual = torch.full_like(shared, 3)
     result = torch.full_like(shared, 21)
     monkeypatch.setattr(mod.K3MoeTailComm, "_multimem_group_name", "moe_tp8")
-    stage = Mock(side_effect=lambda value, group, capacity: value.clone())
 
     def reduce(value, group):
         assert group == ("moe_tp8" if use_multimem else tuple(range(8)))
@@ -265,7 +267,6 @@ def test_up_proj_inject_ar_selects_collective(monkeypatch, m, use_multimem, inje
     ordinary = Mock(side_effect=reduce)
     multimem = Mock(side_effect=reduce)
     monkeypatch.setattr(mod, "all_reduce", ordinary)
-    monkeypatch.setattr(mod, "multimem_stage", stage)
     monkeypatch.setattr(mod, "multimem_all_reduce_staged", multimem)
     if injected:
         # The shared branch adds the residual; the tail must not add it again.
@@ -275,16 +276,39 @@ def test_up_proj_inject_ar_selects_collective(monkeypatch, m, use_multimem, inje
     output = comm.up_proj_inject_ar(latent, shared, None if injected else residual)
     if use_multimem:
         ordinary.assert_not_called()
-        stage.assert_called_once()
-        torch.testing.assert_close(stage.call_args.args[0], shared, rtol=0, atol=0)
-        assert stage.call_args.args[1:] == ("moe_tp8", 16384)
         multimem.assert_called_once()
         result.zero_()
     else:
         ordinary.assert_called_once()
         multimem.assert_not_called()
-        stage.assert_not_called()
     torch.testing.assert_close(output, torch.full_like(output, 21), rtol=0, atol=0)
+
+
+def _shared_output_comm():
+    comm = _comm(enabled=False, capacity=16384, deferred=False)
+    comm.hidden_size = 16
+    comm.mapping = Mapping(
+        rank=0, world_size=8, attn_tp_size=8, moe_tp_size=8, moe_ep_size=1
+    )
+    return comm
+
+
+def test_shared_output_is_the_staging_view_past_1024_rows(monkeypatch):
+    comm = _shared_output_comm()
+    buffer = torch.empty(16384, 16, dtype=torch.bfloat16)
+    monkeypatch.setattr(mod, "multimem_view", lambda rows, width, group: buffer[:rows])
+    assert comm.acquire_shared_output(1024) is None
+    view = comm.acquire_shared_output(1025)
+    assert view.shape == (1025, 16) and view.data_ptr() == buffer.data_ptr()
+    with pytest.raises(ValueError, match="exceeds the prepared MoE workspace"):
+        comm.acquire_shared_output(16385)
+
+
+def test_shared_output_requires_prepared_staging(monkeypatch):
+    comm = _shared_output_comm()
+    monkeypatch.setattr(mod, "multimem_view", lambda rows, width, group: None)
+    with pytest.raises(RuntimeError, match="not prepared"):
+        comm.acquire_shared_output(1025)
 
 
 def test_one_rank_tail_keeps_the_residual_in_add3():

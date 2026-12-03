@@ -97,6 +97,9 @@ pub struct DecodeConfig {
     /// retirement; a failed receive still unretired after another such wait
     /// revokes the transfer engine (`Shared::revoke`).
     pub waiting_timeout: Duration,
+    /// Optional deadline after a failed receive starts draining. Expiry
+    /// fails the engine; it never authorizes reuse of unfenced destination pages.
+    pub retirement_timeout: Option<Duration>,
     /// How often the Prefill nodes' health is checked.
     pub heartbeat_interval: Duration,
     /// Failed checks in a row after which a Prefill node counts as lost.
@@ -671,7 +674,7 @@ impl Shared {
     }
 
     /// Revalidate before attaching a new room: a healthy address may be a new P.
-    fn route(&self, addr: &str) -> Result<Arc<PrefillRoute>, String> {
+    fn route(&self, addr: &str, expected: Option<&str>) -> Result<Arc<PrefillRoute>, String> {
         let info = http::get_text(
             &format!("http://{addr}/route?engine_rank=-1&target_dp_group=-1"),
             LOOKUP_TIMEOUT,
@@ -683,6 +686,9 @@ impl Shared {
         let description: serde_json::Value = serde_json::from_str(&info)
             .map_err(|error| format!("invalid prefill route: {error}"))?;
         let version = description["route_version"].as_str().map(str::to_owned);
+        if expected.is_some() && expected != version.as_deref() {
+            return Err("P route changed after embedding admission".into());
+        }
         {
             let state = self.state();
             if let Some((known_version, route)) = state.routes.get(addr) {
@@ -710,7 +716,7 @@ impl Shared {
     /// look up the route, register with its ranks the first time the route
     /// is used (recording the route once every rank acknowledged), and mark
     /// the room bootstrapped.
-    fn connect(&self, room: u64, addr: &str) -> Result<(), String> {
+    fn connect(&self, room: u64, addr: &str, expected: Option<&str>) -> Result<(), String> {
         let started = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
         let cache_id = {
             let state = self
@@ -722,7 +728,7 @@ impl Shared {
             }
             state.cache_id.clone()
         };
-        let route = self.route(addr)?;
+        let route = self.route(addr, expected)?;
         if let Some(started) = started {
             tracing::debug!(
                 room,
@@ -738,6 +744,10 @@ impl Shared {
             Some(targets) => targets,
             None => {
                 let mut targets = Vec::with_capacity(route.target_tp_ranks.len());
+                // Bind each lookup to the same generation even if a P rank restarts
+                // between the parallel-info read and the final target lookup.
+                let version_query =
+                    expected.map_or(String::new(), |v| format!("&route_version={v}"));
                 for &rank in &route.target_tp_ranks {
                     // A retired worker only finishes the HTTP call already
                     // in progress; do not start another lookup for an ended room.
@@ -753,7 +763,7 @@ impl Shared {
                     };
                     let body = http::get_text(
                         &format!(
-                            "http://{addr}/route?engine_rank={rank}&target_dp_group={dp_group}"
+                            "http://{addr}/route?engine_rank={rank}&target_dp_group={dp_group}{version_query}"
                         ),
                         LOOKUP_TIMEOUT,
                     )
@@ -788,14 +798,16 @@ impl Shared {
             // The transfer engine is being or was replaced: connect again,
             // registering the new cache.
             drop(state);
-            return self.connect(room, addr);
+            return self.connect(room, addr, expected);
         }
         if !state.connections.contains_key(&key) {
             state = match self.register(state, room, &targets)? {
                 Some(state) => state,
                 // The transfer engine is being or was replaced: a room still
                 // waiting connects again, registering the new cache.
-                None if self.state().awaiting_connection(room) => return self.connect(room, addr),
+                None if self.state().awaiting_connection(room) => {
+                    return self.connect(room, addr, expected)
+                }
                 None => return Ok(()),
             };
             state.connections.insert(key, targets.clone());
@@ -1251,10 +1263,11 @@ struct Receiver {
 /// A Decode rank's PD transfer peer.
 pub struct DecodePeer {
     shared: Arc<Shared>,
-    connect: HashMap<String, mpsc::Sender<u64>>,
+    connect: HashMap<String, mpsc::Sender<(u64, Option<String>)>>,
     stop: Arc<AtomicBool>,
     _heartbeat_stop: mpsc::Sender<()>,
     waiting_timeout: Duration,
+    retirement_timeout: Option<Duration>,
     /// Tracked requests, in registration order (every replica member
     /// registers the same requests in the same order).
     order: Vec<String>,
@@ -1356,6 +1369,7 @@ impl DecodePeer {
                 stop,
                 _heartbeat_stop: heartbeat_stop,
                 waiting_timeout: config.waiting_timeout,
+                retirement_timeout: config.retirement_timeout,
                 order: Vec::new(),
                 receivers: HashMap::new(),
                 active_rooms: HashMap::new(),
@@ -1433,7 +1447,7 @@ impl Drop for DecodePeer {
 }
 
 /// `host:port`, with an IPv6 host in brackets (`join_host_port`).
-fn join_host_port(host: &str, port: u16) -> String {
+pub(crate) fn join_host_port(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
@@ -1443,6 +1457,15 @@ fn join_host_port(host: &str, port: u16) -> String {
 
 impl TransferPeer for DecodePeer {
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError> {
+        self.register_at_route(rid, bootstrap, None)
+    }
+
+    fn register_at_route(
+        &mut self,
+        rid: &str,
+        bootstrap: &BootstrapInfo,
+        version: Option<String>,
+    ) -> Result<(), PdError> {
         let room = bootstrap.room;
         if self.receivers.contains_key(rid) {
             return Err(PdError::Peer(format!(
@@ -1477,14 +1500,14 @@ impl TransferPeer for DecodePeer {
         self.order.push(rid.to_owned());
         self.active_rooms.insert(room, rid.to_owned());
         if !self.connect.contains_key(&addr) {
-            let (sender, rooms) = mpsc::channel();
+            let (sender, rooms) = mpsc::channel::<(u64, Option<String>)>();
             let shared = self.shared.clone();
             let endpoint = addr.clone();
             thread::Builder::new()
                 .name("ts-pd-connect".to_owned())
                 .spawn(move || {
-                    while let Ok(room) = rooms.recv() {
-                        if let Err(reason) = shared.connect(room, &endpoint) {
+                    while let Ok((room, version)) = rooms.recv() {
+                        if let Err(reason) = shared.connect(room, &endpoint, version.as_deref()) {
                             shared.state().fail(room, reason);
                         }
                     }
@@ -1493,7 +1516,7 @@ impl TransferPeer for DecodePeer {
             self.connect.insert(addr.clone(), sender);
         }
         self.connect[&addr]
-            .send(room)
+            .send((room, version))
             .map_err(|_| PdError::Peer("the PD connect thread stopped".to_owned()))
     }
 
@@ -1601,15 +1624,37 @@ impl TransferPeer for DecodePeer {
                 receiver.concluded = Some(TransferPoll::Failed);
                 self.shared.cancel(receiver.room);
             }
-            retired.push(i64::from(
-                !failed || self.shared.state().cancellation_retired(receiver.room),
-            ));
+            let safe = !failed || self.shared.state().cancellation_retired(receiver.room);
+            // Use the existing replica agreement: one rank timing out must
+            // stop every rank before any scheduler recycles these pages.
+            let expired = !safe
+                && self.retirement_timeout.is_some_and(|timeout| {
+                    receiver
+                        .draining
+                        .as_ref()
+                        .is_some_and(|drain| now - drain.since >= timeout)
+                });
+            retired.push(if expired { -1 } else { i64::from(safe) });
         }
         let retired = if replica.size() > 1 && has_failure {
             mesh.all_reduce(replica, &retired, Reduce::Min)?
         } else {
             retired
         };
+
+        if let Some(index) = retired.iter().position(|&status| status < 0) {
+            let rid = &self.order[index];
+            tracing::error!(
+                rid,
+                room = self.receivers[rid].room,
+                rank = self.shared.engine_rank,
+                "event=ts_decode_retirement_timeout destination pages remain pinned; stopping engine"
+            );
+            return Err(PdError::Peer(format!(
+                "Decode cancellation retirement timed out for request {rid}; \
+                 destination pages remain pinned; the engine must be restarted"
+            )));
+        }
 
         let mut events = Vec::new();
         let mut ended = Vec::new();

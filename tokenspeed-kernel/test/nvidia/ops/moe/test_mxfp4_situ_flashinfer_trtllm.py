@@ -582,7 +582,7 @@ def test_situ_dispatch_autotune_preserves_normal_output(
     w = _prepare_kernel_routing_weights(raw, bias)
     hidden_states, router_logits = hidden_states.cuda(), router_logits.cuda()
     topk_ids, topk_weights = topk_ids.cuda(), topk_weights.cuda()
-    w._situ_output_buffer = torch.empty_like(hidden_states)
+    out = torch.empty_like(hidden_states)
     plan = kernel_moe_plan(
         "mxfp4",
         input_dtype=torch.bfloat16,
@@ -626,6 +626,7 @@ def test_situ_dispatch_autotune_preserves_normal_output(
             shared_input=None,
             shared_weight=None,
             shared_out=None,
+            out=out,
         )
 
     with torch.no_grad():
@@ -633,7 +634,7 @@ def test_situ_dispatch_autotune_preserves_normal_output(
         with tuning.autotune(tune_mode=True, tuning_buckets=None, round_up=None):
             actual = apply()
         torch.cuda.synchronize()
-    assert actual.data_ptr() == w._situ_output_buffer.data_ptr()
+    assert actual.data_ptr() == out.data_ptr()
     reference = _situ_reference(raw, hidden_states, topk_ids, topk_weights)
     _assert_matches_reference(expected, reference)
     _assert_matches_reference(actual, reference)

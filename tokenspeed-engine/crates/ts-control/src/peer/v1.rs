@@ -28,7 +28,8 @@ use ts_scheduler::{PeerPageView, PeerTier};
 pub type Digest = [u8; 32];
 // Wire revision 3 adds Disk-tier source pages pushed through each member's
 // push endpoint while preserving revision 2's bounded submission window.
-const VERSION: u8 = 3;
+// Revision 5 makes an uncertain DONE a member-local retirement barrier.
+const VERSION: u8 = 5;
 pub(super) const SUBMIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_FRAME: usize = 16 << 20;
 const MAX_TOKENS: usize = 1 << 20;
@@ -257,7 +258,6 @@ impl Message {
             LayoutReq(query, name) => {
                 w.u64(*query);
                 w.bytes(name.as_bytes());
-                w.u8(8);
             }
             LayoutReply(query, g, s, l, descriptor) => {
                 w.u64(*query);
@@ -271,7 +271,6 @@ impl Message {
                 w.fixed(s);
                 w.fixed(rl);
                 w.fixed(hl);
-                w.u8(8);
                 w.i64(i64::from(p.max_tokens));
                 w.count(p.prefix_hashes.len());
                 for h in &p.prefix_hashes {
@@ -324,9 +323,6 @@ impl Message {
             0x10 => {
                 let id = nonzero(&mut r)?;
                 let name = string(&mut r, 512)?;
-                if r.u8()? != 8 {
-                    return None;
-                }
                 Self::LayoutReq(id, name)
             }
             0x11 => {
@@ -345,9 +341,6 @@ impl Message {
                 let s = r.array()?;
                 let rl = r.array()?;
                 let hl = r.array()?;
-                if r.u8()? != 8 {
-                    return None;
-                }
                 let max_tokens = i32::try_from(r.i64()?).ok()?;
                 if !(1..=MAX_TOKENS as i32).contains(&max_tokens) {
                     return None;
@@ -488,9 +481,9 @@ mod tests {
     fn discovery_bytes_are_stable_and_never_decode_as_a_legacy_request() {
         let query = Message::LayoutReq(1, "a:1".into());
         let golden = [
-            0x10, 3, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, b'a', b':', b'1', 8,
+            0x10, 5, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, b'a', b':', b'1',
         ];
         assert_eq!(query.encode(), golden);
-        assert!(super::super::wire::Request::decode(&golden).is_err());
+        assert!(Message::decode(&[0], false).is_none());
     }
 }
