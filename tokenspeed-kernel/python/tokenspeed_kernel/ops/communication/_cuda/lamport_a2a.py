@@ -124,7 +124,7 @@ class TokenSpeedA2ALamportState:
             max_rows * channels, dtype=torch.bfloat16, device=device
         )
         self.module = build_cuda_module(
-            "tokenspeed_lamport_a2a_v3",
+            "tokenspeed_lamport_a2a_v4",
             [Path(__file__).with_name("lamport_a2a.cu")],
         )
         torch.cuda.synchronize(device)
@@ -216,7 +216,7 @@ class TokenSpeedA2ALamportState:
         )
         self.chunk_control = torch.tensor([1, 0], dtype=torch.int64, device=device)
         self.chunk_module = build_cuda_module(
-            "tokenspeed_chunk_a2a_v3",
+            "tokenspeed_chunk_a2a_v4",
             [Path(__file__).with_name("chunk_a2a.cu")],
         )
         torch.cuda.synchronize(device)
