@@ -1942,3 +1942,29 @@ def test_muse_tp8_owned_a4w4_forward(down_columns):
         ),
         8,
     )
+
+
+@pytest.mark.parametrize(
+    "n,k", [(18432, 8192), (8192, 8192), (8192, 4096), (4096, 8192)]
+)
+def test_prefill_fp8_copy_warmup_covers_prefill_row_counts(n, k):
+    """--dense-fp8-prefill's startup warm-up compiles every FP8 GEMM binary
+    its prefill row counts reach, for each Muse projection shape: the Triton
+    row-wise GEMM below the Gluon table's row count and the Gluon per-channel
+    GEMM from it, so serving compiles nothing."""
+    from tokenspeed_kernel.ops.gemm._triton.fp8 import scaled_mm_kernel
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import gluon_mm_mxfp8_gfx950
+
+    from tokenspeed.runtime.models import muse_spark as module
+
+    torch.manual_seed(n + k)
+    weight = (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
+    copy = module._PrefillFp8Weight("probe", True)
+    copy.prepare(weight)
+    with assert_no_triton_compile(scaled_mm_kernel, gluon_mm_mxfp8_gfx950):
+        for rows in (2048, 2049, 4096, 6143, 8192):
+            x = torch.randn(rows, k, device="cuda").bfloat16()
+            reference = (x @ weight.t()).float()
+            error = (copy.project(x, None).float() - reference).norm()
+            # Per-row x per-channel E4M3 rounding: ~3.75e-2 of the product.
+            assert error <= 0.05 * reference.norm(), (rows, error)

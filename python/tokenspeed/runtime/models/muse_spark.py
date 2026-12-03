@@ -329,11 +329,15 @@ class _DenseFp8Weight:
 
 
 # --dense-fp8-prefill: owned-row counts per rank whose GEMM binaries the FP8
-# prefill copies compile at startup. The GEMM's tile follows the row count up
-# to 128 rows, then stays fixed; each binary also differs in whether the row
-# count is a multiple of 16. The copies take at least 2048 extend tokens over
-# at most 8 ranks, so more than 128 rows: one count of each alignment class.
-_PREFILL_FP8_WARM_ROWS = (256, 257)
+# prefill copies compile at startup. Two FP8 GEMMs serve them by row count.
+# The Triton row-wise GEMM's tile follows the row count up to 128 rows, then
+# stays fixed; each binary also differs in whether the row count is a
+# multiple of 16. The copies take at least 2048 extend tokens over at most 8
+# ranks, so more than 128 rows: one count of each alignment class. On gfx950
+# the Gluon per-channel GEMM takes over from a per-shape row count of at most
+# 4096 (its measured table); from 256 rows it compiles one binary per weight
+# shape, which 8192 rows reach for every projection.
+_PREFILL_FP8_WARM_ROWS = (256, 257, 8192)
 
 
 # --dense-fp8-prefill: a projection takes its FP8 copy only for GEMMs of at
