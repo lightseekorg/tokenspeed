@@ -2634,8 +2634,33 @@ def test_fp4_gqa_prologue_matches_composite(
         )
         return out.q, out.k, out.v, *written
 
-    for fused, reference in zip(run("triton"), run("composite"), strict=True):
-        assert bytes_equal(fused, reference)
+    fused, reference = run("triton"), run("composite")
+    names = ("Q", "K", "V", "K payload", "V payload")
+    if not inline_scales:
+        names += ("K scales", "V scales")
+    differing = [
+        name
+        for name, actual, expected in zip(names, fused, reference, strict=True)
+        if not bytes_equal(actual, expected)
+    ]
+
+    # Count numeric FP16 representable steps with both signed zeros at index 0.
+    def fp16_steps(tensor):
+        bits = tensor.contiguous().view(torch.int16).to(torch.int32)
+        return torch.where(bits < 0, -(bits & 0x7FFF), bits)
+
+    actual, expected = fused[1], reference[1]
+    changed = actual.contiguous().view(torch.int16) != expected.contiguous().view(
+        torch.int16
+    )
+    error = (actual.float() - expected.float()).abs()
+    ulps = (fp16_steps(actual) - fp16_steps(expected)).abs()
+    assert not differing, (
+        f"FP4 GQA difference: tokens={tokens}, inline={inline_scales}, "
+        f"fields={differing}, K={changed.sum().item()}/{actual.numel()}, "
+        f"max ULP={ulps.max().item()}, max absolute={error.max().item():.9g}, "
+        f"mean absolute={error.mean().item():.9g}"
+    )
 
 
 @pytest.mark.parametrize("tokens", [2, 257], ids=["small", "prefill"])

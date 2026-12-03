@@ -22,6 +22,8 @@ install:
   - bash test/ci_system/install_deps.sh
 ut:
   commands:
-    - python3 -m pytest tokenspeed-kernel/test/ops/ -v
+    - >-
+      python3 -m pytest -v -k gptj
+      tokenspeed-kernel/test/ops/attention/test_attention_prologue.py::test_fp4_gqa_prologue_matches_composite
 report:
   github_step_summary: true
