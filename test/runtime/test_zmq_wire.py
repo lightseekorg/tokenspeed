@@ -227,37 +227,53 @@ def test_ready_response_is_map_encoded():
 
 
 @pytest.mark.parametrize(
-    "mode, dp_size, window",
-    [("null", 1, 2), ("prefill", 1, 2), ("decode", 1, 8), ("decode", 2, 14)],
+    "mode, dp_size, extra_slots, window",
+    [
+        ("null", 1, None, 2),
+        ("prefill", 1, None, 2),
+        ("decode", 1, None, 4),
+        ("decode", 1, 6, 8),
+        ("decode", 2, 6, 14),
+    ],
 )
-def test_a_decode_engines_window_counts_its_extra_slots(mode, dp_size, window):
-    """A frontend keeps at most max_num_seqs requests on an engine, and a
-    decode engine's extra resident slots per attention-DP rank take requests
-    whose KV is still landing."""
+def test_a_decode_engines_window_counts_its_extra_slots(
+    mode, dp_size, extra_slots, window
+):
+    """A frontend keeps at most max_num_seqs requests on an engine. A decode
+    engine's extra slots per attention-DP rank (one rank-local batch by
+    default) also take requests whose KV is still landing."""
     from transformers import PretrainedConfig
 
-    server_args = SimpleNamespace(
+    from tokenspeed.runtime.engine.scheduler_utils import SchedulerCacheGeometry
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    server_args = ServerArgs(
         model="m",
-        served_model_name=None,
-        kv_parallel_size=1,
-        max_num_seqs=2,
-        chunked_prefill_size=8192,
         disaggregation_mode=mode,
-        disaggregation_decode_extra_slots=6,
+        max_num_seqs=2,
+        data_parallel_size=dp_size,
+        disaggregation_decode_extra_slots=extra_slots,
     )
+    mapping = server_args.mapping
     ready = zmq_wire.engine_ready_response(
         server_args=server_args,
+        # A real ModelConfig needs the model's files.
         model_config=SimpleNamespace(
             context_len=256,
             vocab_size=128,
             dtype="bfloat16",
             hf_config=PretrainedConfig(),
         ),
-        geometry=SimpleNamespace(num_device_pages=16, prefix_granularity=64),
+        geometry=SchedulerCacheGeometry(
+            prefix_granularity=64,
+            num_device_pages=16,
+            num_usable_pages=16,
+            token_capacity=1024,
+        ),
         multimodal_encoder_dtype=None,
-        world_size=dp_size,
-        dp_size=dp_size,
-        attn_tp_size=1,
+        world_size=mapping.world_size,
+        dp_size=mapping.attn.dp_size,
+        attn_tp_size=mapping.attn.tp_size,
         dp_rank=0,
         kv_cache_size_tokens=1024,
         bootstrap=None,
