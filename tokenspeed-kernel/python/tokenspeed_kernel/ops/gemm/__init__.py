@@ -96,6 +96,10 @@ __all__ = [
     "swizzle_blockscale_2d",
     # DeepSeek V4.1 projections
     "dsv4_linear_fp32",
+    # Low-latency BF16 router GEMM
+    "cute_dsl_ll_bf16_router",
+    "ll_bf16_router_supported",
+    "warm_ll_bf16_splitk",
     "grouped_bf16_projection",
     "grouped_bf16_projection_quantize_fp8",
     "fp8_projection",
@@ -2024,6 +2028,19 @@ def dsv4_linear_fp32(
 
     enable_pdl = pdl_enabled()
     k = int(weight.shape[1])
+    if (
+        is_warming_up()
+        and hidden_states.ndim == 2
+        and override is None
+        and solution in (None, "cute_dsl")
+    ):
+        warm_ll_bf16_splitk(
+            hidden_states,
+            weight,
+            out_dtype=torch.float32,
+            has_bias=False,
+            enable_pdl=enable_pdl,
+        )
     traits = {
         "n": int(weight.shape[0]),
         "k": k,
@@ -4576,6 +4593,14 @@ def kimi3_router_projection(
         ):
             solution = "gluon_decode"
         elif platform.is_hopper_plus and specialized:
+            if is_warming_up():
+                warm_ll_bf16_splitk(
+                    hidden_states,
+                    weight,
+                    out_dtype=torch.float32,
+                    has_bias=False,
+                    enable_pdl=pdl_enabled(),
+                )
             if _ll_bf16_usable(hidden_states, weight, m):
                 solution = "ll_bf16"
             elif m > _ROUTER_CUDA_MAX_TOKENS and _mm_out_dtype_supported():
@@ -4682,6 +4707,7 @@ from tokenspeed_kernel.ops.gemm.cute_dsl import (  # noqa: E402
     ll_bf16_router_supported,
     SPLITK_PROJECTION_CTAS,
     splitk_projection_tactic,
+    warm_ll_bf16_splitk,
 )
 from tokenspeed_kernel.ops.gemm.flashinfer import (  # noqa: E402
     BF16_GEMM_MAX_M,
