@@ -949,6 +949,14 @@ Markdown summary, per-job logs, and available `result.json` files under
 `PATH`. The command succeeds only when every job reaches `COMPLETED`. SIGINT or
 SIGTERM while waiting calls `scancel` for the jobs submitted by that command.
 
+Packed tasks show their own results rather than the allocation's combined exit
+status. A task is complete once both its result and exit code are recorded;
+later slots can remain running while an earlier slot finishes. Failed tasks
+include a bounded error excerpt in the summary and an Actions annotation
+(a warning for optional tasks). If an allocation ends before a task records its
+result, the report identifies the allocation state and missing result. The
+packed-job summary links to the full artifact and lists each task's log filename.
+
 The manual `Slurm Dispatch` GitHub workflow runs on the organization runner
 with the `slurm-dispatch` label. That runner belongs on the Slurm coordinator
 and only needs GitHub runner prerequisites, this repository, Python/PyYAML, and
