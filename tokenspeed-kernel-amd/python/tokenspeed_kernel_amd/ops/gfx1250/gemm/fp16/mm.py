@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 
@@ -45,6 +47,11 @@ _LARGEM_WARP_PIPELINE_CLUSTERS = ((2, 2), (2, 1), (1, 2), (1, 1))
 # MI450 has eight XCDs, each with its own L2; workgroups are dispatched
 # round-robin over them.
 _LARGEM_NUM_XCDS = 8
+# When all but at most this many trailing columns fill whole waves of warp
+# pipeline CTAs, those columns run on one wave of dense tiles instead of a last
+# wave that leaves most CUs idle. The dense tiles re-read all of A, so only a
+# narrow strip pays.
+_LARGEM_TAIL_MAX_N = 256
 _DENSE_M64_MIN_M = 17
 _DENSE_MAX_M = 64
 _DENSE_M64_MAX_N = 8192
@@ -1974,6 +1981,28 @@ def _largem_warp_pipeline_cluster(m: int, n: int) -> tuple[int, int] | None:
     return None
 
 
+def _largem_warp_pipeline_bulk_n(
+    m: int, n: int, k: int, cluster: tuple[int, int]
+) -> int:
+    """Return the leading columns of an ``[m, n]`` output that the warp
+    pipeline kernel runs in ``cluster``, or ``n`` for all of them.
+
+    Fewer columns are returned when they fill whole waves of CTAs and the
+    remaining ones, at most ``_LARGEM_TAIL_MAX_N``, fit one wave of dense tiles.
+    """
+    cta_m, cta_n = cluster
+    column_ctas = cta_m * cta_n * triton.cdiv(m, 256 * cta_m)
+    step = 256 * cta_n * (_NUM_CUS // math.gcd(_NUM_CUS, column_ctas))
+    bulk_n = n // step * step
+    if (
+        bulk_n == 0
+        or n - bulk_n > _LARGEM_TAIL_MAX_N
+        or _mm_a16w16_tiles(m, n - bulk_n, k) is None
+    ):
+        return n
+    return bulk_n
+
+
 def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
     """Store ``A @ B.T`` in ``out``'s dtype with the large-M kernels."""
     m, k = A.shape
@@ -1983,7 +2012,8 @@ def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
     cluster = _largem_warp_pipeline_cluster(m, n) if out.is_contiguous() else None
     if cluster is not None:
         cta_m, cta_n = cluster
-        grid = triton.cdiv(m, 256 * cta_m) * triton.cdiv(n, 256 * cta_n)
+        bulk_n = _largem_warp_pipeline_bulk_n(m, n, k, cluster)
+        grid = triton.cdiv(m, 256 * cta_m) * triton.cdiv(bulk_n, 256 * cta_n)
         _wmma_tdm_dense_largem_warp_pipeline_kernel[(grid,)](
             A,
             B,
@@ -1992,7 +2022,7 @@ def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
             B.stride(0),
             out.stride(0),
             m,
-            n,
+            bulk_n,
             k,
             CTA_M=cta_m,
             CTA_N=cta_n,
@@ -2003,6 +2033,21 @@ def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
             waves_per_eu=2,
             num_ctas=cta_m * cta_n,
         )
+        if bulk_n < n:
+            block_m, block_n, block_k, num_buffers, warp_bases, split_k = (
+                _mm_a16w16_tiles(m, n - bulk_n, k)
+            )
+            _launch_wmma_tdm_dense_tiles(
+                A,
+                B[bulk_n:],
+                out[:, bulk_n:],
+                block_m=block_m,
+                block_n=block_n,
+                block_k=block_k,
+                num_buffers=num_buffers,
+                warp_bases=warp_bases,
+                split_k=split_k,
+            )
         return
 
     if m >= _LARGEM_WIDE_M and n >= _LARGEM_WIDE_N:
