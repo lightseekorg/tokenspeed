@@ -621,16 +621,13 @@ while the request ignores EOS, a client abort -- leaves the records
 unfolded. With a group deferring its decode state
 (`Scheduler::DefersDecodeState`), the control plane publishes on the device's
 word alone: every forward reports per row whether the device ended the
-request (`request_ends`, written by the sampling epilogue's stop conditions
-and raised by the commit when a layer rejected the row's commit). A request
-the device did not end gets `forward::Abort` rather than `forward::Finish`, so
-it publishes nothing, as for a numerically corrupted forward, and the slot's
-next admission clears the count (`reset_request_workspace`). A request the
-device ended but could not complete -- records left outside the live block --
-is an engine error (`CommitError::IncompleteDecodeState`): the engine stops
-rather than publish an incomplete state. An ending request whose commit a
-KDA layer that carried it rejected reports `REQUEST_ENDED_INCOMPLETE`; a row
-no KDA layer carries (graph padding, a masked overlap row) reports nothing.
+request (`request_ends`, written by the sampling epilogue's stop conditions).
+A request the device did not end gets `forward::Abort` rather than
+`forward::Finish`, so it publishes nothing, as for a numerically corrupted
+forward, and the slot's next admission clears the count
+(`reset_request_workspace`). KDA's commit reads the stop flags, folds ending
+requests in the same launch, and ignores rows no KDA layer carries (graph
+padding or masked overlap rows).
 
 A retraction publishes and images the victim's computed frontier. The
 backend declares its State groups as deferring their decode state
@@ -638,11 +635,10 @@ backend declares its State groups as deferring their decode state
 and the scheduler lists a decoded victim's live block in each of them, the
 one its decode steps write in place, in the plan's `state_folds`, by execution
 slot. Before the plan's stores, copies, zeroing and forward, the data plane
-folds each listed slot's records into its block, layer by layer, then clears
-the slot's count once (`DeviceHandle.execute`, `fold_deferred_state`). The
-list does not depend on the image: a retraction whose image the split refuses
-after the publication aborts the victim, but its publication stands, and the
-fold completes it before any reader. A
+folds all listed slots across all layers in one asynchronous launch, then clears
+their counts once (`DeviceHandle.execute`, `fold_deferred_state`). The list does not depend on the image: a retraction
+whose image the split refuses after the publication aborts the victim, but its
+publication stands, and the fold completes it before any reader. A
 block the publication swapped for another request's equal entry is not
 listed; that entry already holds the complete state. The FP32 records stay in
 the GPU workspace. Restore copies the complete dense and convolution states
@@ -771,15 +767,17 @@ dense base. Batch reordering changes the mapping from batch rows to execution
 slots, while decode commit still reads `RuntimeStates.stopped` by request row.
 
 Verify replays the accepted updates in order to reconstruct the current
-state. It appends candidates after that accepted prefix. Commit updates the
-convolution windows, then sets the slot's count to the records the verify
-read plus the accepted count; it is the count's only writer in a decode round
-and writes it once, in a second launch after every layer has read it. For
+state. It appends candidates after that accepted prefix. Commit writes the
+accepted convolution windows into the live blocks, then sets the slot's count
+to the records the verify read plus the accepted count (or clears it for a
+request that ends in that forward, below); it is the count's only writer in a
+decode round and writes it once, in a second launch after every layer has
+read it. For
 example, after four candidates and two acceptances, the next verify starts
-writing at index two. Generation stamps identify candidates from the current
-round. Eager execution and CUDA graphs use the same page and execution-slot
-routing (`bind_execution_slots`): row 0 is the null slot and rows past the
-batch read the padding slot `max_bs + 1`, both with zero count.
+writing at index two. Eager execution and CUDA graphs reuse the refreshed page
+bank and execution-slot routing (`bind_execution_slots`): row 0 is the null
+slot and rows past the batch read the padding slot `max_bs + 1`, both with zero
+count.
 
 Each layer has room for `--kda-history-capacity` records per slot, 16 by
 default; it must be at least the effective verify width, so a window wider
@@ -794,23 +792,26 @@ shorter. A change of live page likewise starts from a copy of the dense base.
 Both run before the verify forward, in one launch for every layer, once the
 metadata refresh has resolved the round's pages
 (`KdaAttnBackend._prepare_retained_history`), and the launch only reads the
-count H. With a verify window T and the capacity C, H overflows when it lies
-outside `[0, C - T]`: every layer then folds the records into its live block
-(in place when its pages did not move), and verify and commit apply none of
-them (`eff = 0`, else `eff = H`). A request that fits but moves to a new live
-block in a State group gets the source's dense base copied there in that
-group's layers, with no record applied: the records still count from that
-base. Verify itself reads only live blocks and writes neither a block nor a
+count H. With verify window T and capacity C, every layer acts alike: when H
+fits (`0 <= H <= C - T`), `eff = H` and a distinct live block gets a copy of
+the source dense base; when H overflows (`C - T < H <= C`), every layer folds
+records `[0, H)` into its live block and uses `eff = 0`; an invalid H (`< 0` or
+`> C`) writes the source dense base with no record applied (`eff = 0`).
+
+Verify reads convolution history from the source block and recurrent state from
+the prepared live block, and writes neither a block nor a
 count, and the commit derives the new count from `eff`. The base uses
 `--mamba-ssm-dtype` (FP32 or BF16). Replay accumulates in FP32 and rounds
 when it writes the dense base.
 
-Prefill starts from the logical state of its input page, then writes dense
-live and interior checkpoints. Every layer's gather reads the rows' counts,
-which clear once, after the last KDA layer's gather, in a launch ordered
-behind it. A decode commit only advances the count, except in the forward
-that ends the request, which folds the records into the live block; a
-retraction folds them before its image is stored (above). A published or imaged block is therefore a
+Prefill gathers each layer's source state (unchecked, avoiding host sync) and
+clears the shared counts once after the last KDA layer's gather. A decode
+commit updates the live convolution window and advances the shared count to
+`eff + acceptance` (or folds the accepted records and clears the count when the
+request ends). Retraction folds all layers' victims in one checked cross-layer
+launch before storing its image: an out-of-range count leaves the block
+unchanged and raises `RuntimeError` on the host. A published or imaged block is
+therefore a
 self-contained dense checkpoint, and prefill to decode transfer carries it
 unchanged.
 
@@ -824,8 +825,8 @@ request-row rebinds, or restores.
 
 Cache recipes size record and count storage to `RequestSlotLayout(max_bs).capacity`
 rows (including null and padding), independent of `max_resident_requests`, so
-extra decode slots add no retained bytes. Original QKV, routing and generation
-stamps are budgeted separately by verify batch size; prefill-only engines
+extra decode slots add no retained bytes. Original QKV and execution-slot
+routing are budgeted separately by verify batch size; prefill-only engines
 allocate no decode records.
 
 ### Python runtime: maps logical to physical, perceives as little as possible

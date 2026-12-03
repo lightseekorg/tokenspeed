@@ -29,6 +29,8 @@ shards run on one GPU.
 
 from __future__ import annotations
 
+import gc
+
 import pytest
 import torch
 from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_support import (
@@ -259,6 +261,8 @@ def test_captured_chains_replay_eager_bit_for_bit(projection, producer):
     equal the eager chain on the same input.
     """
     n, graphs = projection.weight.shape[0], {}
+    # Serving collects first too; a dead CuTe executor's unload breaks capture.
+    gc.collect()
     for rows in (1, 5, 9, 16, 17, 32):
         x = _randn(rows, HIDDEN, std=1.0, seed=rows)
         mid, out = x.new_empty(rows, HIDDEN), x.new_empty(rows, n)
@@ -305,6 +309,8 @@ def test_binding_compiles_every_engine_before_the_forward(projection):
         for x in inputs.values():
             _run(bound, x)
         _run(bound, _strided(inputs[16], 64))
+        # Serving collects first too; a dead CuTe executor's unload breaks capture.
+        gc.collect()
         for rows in (1, 16, 32):
             x = inputs[rows]
             out = x.new_empty(rows, bound.weight.shape[0])
