@@ -1473,6 +1473,54 @@ def _check_score_input_contract(
         raise ValueError("index_k_cache must be contiguous")
 
 
+def _check_mxfp4_scorer_inputs(
+    q: torch.Tensor,
+    q_scales: torch.Tensor | None,
+    weights: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    page_size: int,
+) -> None:
+    """mxfp4 queries over an mxfp4 plane, as the grouped rows scorer reads
+    them: E2M1 codes ``[tokens, 32, 64]`` with int32 UE8M0 scale words
+    ``[tokens, 32]``, over a packed ``[slots, 68]`` plane of 64-row pages."""
+    if q.dtype != torch.uint8 or q.dim() != 3 or q.shape[1:] != (32, 64):
+        raise ValueError(
+            "gfx1250 mxfp4 DSA scoring takes uint8 q=[tokens, 32, 64], got "
+            f"{q.dtype} {tuple(q.shape)}"
+        )
+    if (
+        q_scales is None
+        or q_scales.dtype != torch.int32
+        or q_scales.shape != q.shape[:2]
+        or q_scales.device != q.device
+    ):
+        raise ValueError("mxfp4 q requires int32 UE8M0 scale words [tokens, heads]")
+    if weights.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"DSA weights must be BF16 or FP32, got {weights.dtype}")
+    if weights.shape != q.shape[:2]:
+        raise ValueError(
+            f"weights must have shape {tuple(q.shape[:2])}, got {tuple(weights.shape)}"
+        )
+    if q.stride(-1) != 1 or weights.stride(-1) != 1:
+        raise ValueError("q and weights must have contiguous innermost dimensions")
+    if page_size != 64:
+        raise ValueError(f"mxfp4 DSA scoring requires page_size=64, got {page_size}")
+    if (
+        index_k_cache.dtype != torch.uint8
+        or index_k_cache.dim() != 2
+        or index_k_cache.shape[1] != 68
+        or not index_k_cache.is_contiguous()
+        or index_k_cache.shape[0] % page_size
+    ):
+        raise ValueError(
+            "gfx1250 mxfp4 DSA scoring takes a contiguous packed uint8 "
+            f"[slots, 68] plane of whole pages, got {index_k_cache.dtype} "
+            f"{tuple(index_k_cache.shape)}"
+        )
+    if weights.device != q.device or index_k_cache.device != q.device:
+        raise ValueError("q, weights, and index_k_cache must be on the same device")
+
+
 def _check_standard_scorer_inputs(
     q: torch.Tensor,
     q_scales: torch.Tensor | None,
@@ -2515,8 +2563,11 @@ def launch_gluon_dsa_decode_topk_standard_gfx1250(
     plan: object | None = None,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
+    index_k_format: str = "fp8_scaled",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score standard FP8 index keys with Wave32 WMMA and return global slots."""
+    """Score standard FP8 index keys with Wave32 WMMA and return global slots.
+    ``index_k_format="mxfp4"``: mxfp4 queries over an mxfp4 plane, which only
+    the grouped rows scorer reads."""
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_rows_logits import (
         launch_gluon_dsa_decode_rows_logits_gfx1250,
         owned_rows_logits_supported,
@@ -2532,13 +2583,17 @@ def launch_gluon_dsa_decode_topk_standard_gfx1250(
         )
     if index_k_cache is None:
         raise RuntimeError("standard-cache DSA scorer requires index_k_cache")
-    _, page_stride_bytes, q_is_fp8 = _check_standard_scorer_inputs(
-        q,
-        q_scales,
-        weights,
-        index_k_cache,
-        int(page_size),
-    )
+    mxfp4 = index_k_format == "mxfp4"
+    if mxfp4:
+        _check_mxfp4_scorer_inputs(q, q_scales, weights, index_k_cache, int(page_size))
+    else:
+        _, page_stride_bytes, q_is_fp8 = _check_standard_scorer_inputs(
+            q,
+            q_scales,
+            weights,
+            index_k_cache,
+            int(page_size),
+        )
     if seq_lens.dim() != 1:
         raise ValueError(f"seq_lens must be 1-D, got {tuple(seq_lens.shape)}")
     expected_tokens = int(seq_lens.numel()) * q_len_per_req
@@ -2603,6 +2658,8 @@ def launch_gluon_dsa_decode_topk_standard_gfx1250(
             out=out,
             lens_out=lens_out,
         )
+    if mxfp4:
+        raise ValueError("gfx1250 mxfp4 decode scoring needs every offset within int32")
     logits = torch.empty(
         (q.shape[0], max_candidates),
         dtype=torch.float32,
@@ -2770,20 +2827,27 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
     max_logits_bytes: int | None = None,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
+    index_k_format: str = "fp8_scaled",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score standard FP8 workspace keys with Wave32 WMMA and return row ids."""
+    """Score standard FP8 workspace keys with Wave32 WMMA and return row ids.
+    ``index_k_format="mxfp4"``: mxfp4 queries over an mxfp4 plane, which only
+    the grouped rows scorer reads."""
     del index_k_fp8, index_k_scale
     topk = int(topk)
     _check_topk_contract(topk)
     if index_k_cache is None or page_size is None:
         raise RuntimeError("standard-cache DSA scorer requires cache and page_size")
-    _, page_stride_bytes, q_is_fp8 = _check_standard_scorer_inputs(
-        q,
-        q_scales,
-        weights,
-        index_k_cache,
-        int(page_size),
-    )
+    mxfp4 = index_k_format == "mxfp4"
+    if mxfp4:
+        _check_mxfp4_scorer_inputs(q, q_scales, weights, index_k_cache, int(page_size))
+    else:
+        _, page_stride_bytes, q_is_fp8 = _check_standard_scorer_inputs(
+            q,
+            q_scales,
+            weights,
+            index_k_cache,
+            int(page_size),
+        )
     if kv_workspace_slots.dim() != 1:
         raise ValueError(
             f"kv_workspace_slots must be 1-D, got {tuple(kv_workspace_slots.shape)}"
@@ -2841,7 +2905,7 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
         prefill_rows_logits_supported,
     )
 
-    grouped = _GROUPED_PREFILL_SCORER and prefill_rows_logits_supported(
+    grouped = (mxfp4 or _GROUPED_PREFILL_SCORER) and prefill_rows_logits_supported(
         q,
         q_scales,
         weights,
@@ -2850,6 +2914,10 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
         page_size=int(page_size),
         logits_rows=min(max_query_rows, q.shape[0]),
     )
+    if mxfp4 and not grouped:
+        raise ValueError(
+            "gfx1250 mxfp4 prefill scoring needs every offset within int32"
+        )
     dummy_table = row_starts
     for start in range(0, q.shape[0], max_query_rows):
         end = min(start + max_query_rows, q.shape[0])
