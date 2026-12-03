@@ -30,16 +30,23 @@ aliases a live request.
 
 Every function takes the stacked ``[G, max_bs, max_num_pages]`` table the
 router fills (``group_tables.GroupTableStacks``) so all groups' locations
-come from one launch. CUDA tensors run the triton kernels; CPU and NPU
-tensors take the Torch path. An optional immutable host page-size mirror
+come from one launch. CUDA and NPU tensors run the triton kernels; CPU tensors take the Torch
+path. An optional immutable host page-size mirror
 avoids reading these static constants back from the device.
 """
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 
 from tokenspeed.runtime.utils.triton import tl, triton
+
+
+@lru_cache(maxsize=16)
+def _npu_vector_core_count(device_index: int) -> int:
+    return int(torch.npu.get_device_properties(device_index).vector_core_num)
 
 
 @triton.jit(do_not_specialize=["num_tokens", "tokens_per_req", "seq_len_offset"])
@@ -112,6 +119,78 @@ def _extend_locs_kernel(
         loc = page * page_size + pos % page_size
         loc = tl.where(overflow | (page <= 0), 0, loc)
         tl.store(out_ptr + g * out_stride_g + out_base + offs, loc, mask=mask)
+
+
+@triton.jit(do_not_specialize=["stride_g", "stride_b", "max_num_pages", "out_stride_g"])
+def _extend_locs_npu_kernel(
+    tables_ptr,  # [G, max_bs, max_num_pages] int32
+    page_sizes_ptr,  # [G] int32
+    prefix_lens_ptr,  # [bs] int32
+    extend_lens_ptr,  # [bs] int32
+    cu_extend_lens_ptr,  # [bs + 1] int32
+    out_ptr,  # [G, total] int64
+    stride_g,
+    stride_b,
+    max_num_pages,
+    out_stride_g,
+    BLOCK: tl.constexpr,
+):
+    """NPU extend write locations: 3D page-level loop avoids indirect vector gathers."""
+    g = tl.program_id(0).to(tl.int64)
+    req = tl.program_id(1).to(tl.int64)
+    tile_pid = tl.program_id(2).to(tl.int64)
+    num_tile_progs = tl.num_programs(2).to(tl.int64)
+
+    prefix = tl.load(prefix_lens_ptr + req).to(tl.int64)
+    num_new = tl.load(extend_lens_ptr + req).to(tl.int64)
+    out_base = tl.load(cu_extend_lens_ptr + req).to(tl.int64)
+    page_size = tl.load(page_sizes_ptr + g).to(tl.int64)
+    table_row_ptr = tables_ptr + g * stride_g + req * stride_b
+    out_req_ptr = out_ptr + g * out_stride_g + out_base
+
+    if page_size == 1:
+        for block_start in range(tile_pid * BLOCK, num_new, num_tile_progs * BLOCK):
+            offs = block_start + tl.arange(0, BLOCK)
+            mask = offs < num_new
+            if prefix + block_start >= max_num_pages:
+                tl.store(
+                    out_req_ptr + offs,
+                    tl.zeros((BLOCK,), dtype=tl.int64),
+                    mask=mask,
+                )
+            else:
+                pos = prefix + offs
+                overflow = pos >= max_num_pages
+                page = tl.load(
+                    table_row_ptr + pos,
+                    mask=mask & (~overflow),
+                    other=0,
+                ).to(tl.int64)
+                loc = tl.where(overflow | (page <= 0), 0, page)
+                tl.store(out_req_ptr + offs, loc, mask=mask)
+    else:
+        # Page-level iteration replaces indirect vector gathers with one scalar
+        # page-table load per page and contiguous vector stores per segment.
+        first_page = prefix // page_size
+        last_page = tl.where(
+            num_new > 0, (prefix + num_new - 1) // page_size + 1, first_page
+        )
+        for p_idx in range(first_page + tile_pid, last_page, num_tile_progs):
+            overflow = p_idx >= max_num_pages
+            safe_p_idx = tl.minimum(p_idx, max_num_pages - 1)
+            page = tl.load(table_row_ptr + safe_p_idx).to(tl.int64)
+            page_valid = (~overflow) & (page > 0)
+            page_tok_start = p_idx * page_size
+            seg_start = tl.maximum(page_tok_start, prefix)
+            seg_end = tl.minimum(page_tok_start + page_size, prefix + num_new)
+            seg_len = seg_end - seg_start
+            base_slot = page * page_size + (seg_start - page_tok_start)
+            seg_out_offset = seg_start - prefix
+            for sub in range(0, seg_len, BLOCK):
+                offs = sub + tl.arange(0, BLOCK)
+                mask = offs < seg_len
+                loc = tl.where(page_valid, base_slot + offs, 0)
+                tl.store(out_req_ptr + seg_out_offset + offs, loc, mask=mask)
 
 
 def _decode_positions(seq_lens: torch.Tensor, tokens_per_req: int) -> torch.Tensor:
@@ -231,7 +310,7 @@ def _write_locations(
             f"decode write-location buffer holds {out.shape[1]} slots per group, "
             f"need {num_tokens} (bs={bs}, tokens_per_req={n})"
         )
-    if tables.is_cuda:
+    if tables.is_cuda or tables.device.type == "npu":
         block = 128
         grid = (tables.shape[0], triton.cdiv(num_tokens, block))
         _decode_locs_kernel[grid](
@@ -305,6 +384,30 @@ def extend_write_locations(
             tables.shape[2],
             out.stride(0),
             BLOCK=128,
+        )
+        return out
+    if tables.device.type == "npu":
+        num_groups = tables.shape[0]
+        npu_cores = _npu_vector_core_count(tables.device.index or 0)
+        tiles = max(
+            1,
+            min(
+                triton.cdiv(total_tokens, 128),
+                max(1, npu_cores // max(num_groups * bs, 1)),
+            ),
+        )
+        _extend_locs_npu_kernel[(num_groups, bs, tiles)](
+            tables,
+            page_sizes,
+            extend_prefix_lens,
+            extend_seq_lens,
+            cu_extend,
+            out,
+            tables.stride(0),
+            tables.stride(1),
+            tables.shape[2],
+            out.stride(0),
+            BLOCK=256,
         )
         return out
     _validate_cpu_page_sizes(page_sizes_cpu, tables.shape[0])
