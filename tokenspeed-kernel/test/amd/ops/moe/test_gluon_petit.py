@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.moe.gluon import (
     _build_workspace,
     _GluonPetitState,
     _import_petit_kernel,
+    _largest_max_tokens_per_rank,
     _megamoe_config,
     _Profile,
     _validate_layer,
@@ -331,6 +332,56 @@ def test_workspace_names_the_largest_capacity_that_fits() -> None:
         _build_workspace(torch.device("cuda", 0), _DSV41_FLASH_PROFILE, 8192)
 
 
+def test_capacity_search_propagates_errors_other_than_the_heap_size() -> None:
+    # Only a workspace past 32-bit offsets means "does not fit".
+    with (
+        mock.patch(
+            "tokenspeed_kernel.ops.moe.gluon._megamoe_config",
+            side_effect=ValueError("unsupported activation"),
+        ),
+        pytest.raises(ValueError, match="unsupported activation"),
+    ):
+        _largest_max_tokens_per_rank.__wrapped__(_DSV41_FLASH_PROFILE, 4)
+
+
+def test_apply_refuses_more_rows_than_the_workspace_holds() -> None:
+    profile = _DSV41_FLASH_PROFILE
+    config = mock.Mock(max_tokens_per_rank=4)
+    workspace = SimpleNamespace(config=config, heap=object(), inputs=None)
+    state = _GluonPetitState(
+        profile=profile,
+        w13_weight=torch.empty(0),
+        w2_weight=torch.empty(0),
+        w13_scale=torch.empty(0),
+        w2_scale=torch.empty(0),
+        w13_bias=None,
+        w2_bias=None,
+    )
+    with (
+        mock.patch(
+            "tokenspeed_kernel.ops.moe.gluon._get_workspace", return_value=workspace
+        ),
+        pytest.raises(
+            ValueError, match="received 5 tokens on one rank; its workspace holds 4"
+        ),
+    ):
+        gluon_petit_mxfp4_megamoe_apply(
+            plan={},
+            x=torch.empty((5, profile.model_dim), dtype=torch.bfloat16),
+            w=SimpleNamespace(_moe_backend_state=state),
+            router_logits=torch.empty((0, 0), dtype=torch.bfloat16),
+            topk_weights=torch.empty((5, profile.top_k), dtype=torch.float32),
+            topk_ids=torch.empty((5, profile.top_k), dtype=torch.int32),
+            num_tokens_global=5,
+            max_num_tokens_per_gpu=5,
+            do_finalize=True,
+            enable_pdl=False,
+            low_latency=None,
+            overlap_fn=None,
+        )
+    config.quantize.assert_not_called()
+
+
 def test_weight_preprocessor_requires_a_capacity() -> None:
     with pytest.raises(ValueError, match="persistent_max_num_tokens_per_gpu"):
         gluon_petit_mxfp4_megamoe_weights(plan={}, w=torch.nn.Module())
@@ -462,7 +513,7 @@ def test_apply_keeps_zero_token_rank_in_collective() -> None:
         expert_ids=torch.empty((4, 1), dtype=torch.int32),
         expert_weights=torch.empty((4, 1), dtype=torch.float32),
     )
-    config = mock.Mock()
+    config = mock.Mock(max_tokens_per_rank=4)
     config.run.side_effect = lambda *args, **kwargs: kwargs["out"]
     workspace = SimpleNamespace(config=config, heap=object(), inputs=inputs)
     layer = SimpleNamespace(

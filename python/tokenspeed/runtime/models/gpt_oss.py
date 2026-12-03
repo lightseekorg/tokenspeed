@@ -489,6 +489,7 @@ class GptOssForCausalLM(BaseCausalLM):
 
     @classmethod
     def get_routed_expert_shape(cls, config) -> RoutedExpertShape:
+        """GPT-OSS's routed-expert shape, read from ``config``."""
         return RoutedExpertShape(
             num_experts=config.num_local_experts,
             top_k=config.num_experts_per_tok,
