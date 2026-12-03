@@ -160,6 +160,7 @@ struct State {
     /// slot returns, so it never waits on a room the encode rank closed.
     handed_rooms: HashSet<u64>,
     last_warning: Option<Instant>,
+    unsafe_retirement_timeout: Option<Duration>,
     /// Bootstrap address -> its node's parallel sizes, with the time they
     /// were fetched; fetched again past RESOLUTION_TTL.
     parallel: HashMap<String, (Parallel, Instant)>,
@@ -396,6 +397,37 @@ impl Shared {
     fn retry_cancellations(&self) {
         let now = Instant::now();
         let mut state = self.state();
+        if let Some(timeout) = state.unsafe_retirement_timeout {
+            let expired: Vec<u64> = state
+                .retiring
+                .iter()
+                .filter(|(_, lease)| now.saturating_duration_since(lease.since) >= timeout)
+                .map(|(&generation, _)| generation)
+                .collect();
+            if !expired.is_empty() {
+                let mut rooms = Vec::with_capacity(expired.len().min(8));
+                let mut reclaimed_slots = 0usize;
+                for generation in expired {
+                    if let Some(lease) = state.retiring.remove(&generation) {
+                        if rooms.len() < 8 {
+                            rooms.push((lease.info.room, generation));
+                        }
+                        if let Some(slot) = lease.slot {
+                            state.retired.push(slot);
+                            reclaimed_slots += 1;
+                        }
+                    }
+                }
+                tracing::warn!(
+                    rank = self.transport.engine_rank,
+                    stage = "epd_receive",
+                    timeout_secs = timeout.as_secs_f64(),
+                    reclaimed_slots,
+                    ?rooms,
+                    "event=ts_transfer_retirement_forced force-reclaiming stalled EPD receive slot(s) after unsafe retirement timeout"
+                );
+            }
+        }
         for retiring in state.retiring.values_mut() {
             if retiring.last_sent.is_none_or(|at| now - at >= CANCEL_RETRY) {
                 let _ = self.sockets.send_coalesced(
@@ -503,7 +535,10 @@ impl Receiver {
             sockets,
             tp_size: config.tp_size,
             tp_rank: config.tp_rank,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                unsafe_retirement_timeout: crate::control::unsafe_retirement_timeout(),
+                ..State::default()
+            }),
         });
         let stop = Arc::new(AtomicBool::new(false));
         {
@@ -593,6 +628,11 @@ impl Receiver {
     /// The status socket's port.
     pub fn port(&self) -> u16 {
         self.shared.sockets.port()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_unsafe_retirement_timeout(&self, timeout: Option<Duration>) {
+        self.shared.state().unsafe_retirement_timeout = timeout;
     }
 
     /// Bytes of `rows` rows of the main and the deepstack pool.
