@@ -27,6 +27,41 @@ from tokenspeed.runtime.utils.env import (
 from tokenspeed.runtime.utils.server_args import ServerArgs, prepare_server_args
 
 
+@pytest.mark.parametrize(
+    "order",
+    ["blockwise", "blockwise-direct", "blockwise-16384", "blockwise-direct-16384"],
+)
+def test_full_vocab_output_does_not_require_a_separate_solution(order):
+    argv = [
+        "--model",
+        "x",
+        "--enable-output-logprobs",
+        "--logprob-order",
+        order,
+        "--full-vocab-top-k",
+        "128",
+    ]
+    args = prepare_server_args(argv)
+    assert args.full_vocab_top_k == 128
+    assert args.logprob_order == order
+
+
+@pytest.mark.parametrize(
+    "options,error",
+    [
+        (["--full-vocab-top-k", "129"], "between 1 and 128"),
+        (["--full-vocab-top-k", "128"], "output logprobs and blockwise"),
+        (
+            ["--full-vocab-top-k", "128", "--enable-output-logprobs"],
+            "output logprobs and blockwise",
+        ),
+    ],
+)
+def test_full_vocab_automatic_solution_preserves_validation(options, error):
+    with pytest.raises(ValueError, match=error):
+        prepare_server_args(["--model", "x", *options])
+
+
 def test_head_tp_exchange_max_rows_reaches_model_initialization():
     original = global_server_args_dict.copy()
     try:

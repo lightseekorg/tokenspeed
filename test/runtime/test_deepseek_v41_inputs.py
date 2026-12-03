@@ -850,7 +850,6 @@ def test_executor_input_capacity_covers_decode_capture(
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
         full_vocab_top_k=0,
-        full_vocab_top_k_solution=None,
         input_logprob_chunk_tokens=16,
         query_shard_size=1,
         query_shard_rank=0,

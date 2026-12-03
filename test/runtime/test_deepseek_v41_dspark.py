@@ -1866,8 +1866,6 @@ def test_full_vocab_output_rejects_only_adaptive_dspark(
     argv += [
         "--full-vocab-top-k",
         str(full_vocab_top_k),
-        "--full-vocab-top-k-solution",
-        "torch",
         "--logprob-order",
         "blockwise",
     ]
