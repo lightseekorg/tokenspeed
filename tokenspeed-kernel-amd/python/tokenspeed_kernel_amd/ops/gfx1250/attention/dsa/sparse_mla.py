@@ -1065,11 +1065,21 @@ def _count_split_candidates(keys, valid, prefix, shift, radix_bits, shared_histo
 
 @gluon.jit
 def _emit_split_candidates(
-    keys, slots, valid, prefix, count_greater, remaining, written, row_out, topk
+    keys,
+    slots,
+    valid,
+    prefix,
+    shift,
+    count_greater,
+    remaining,
+    written,
+    row_out,
+    topk,
 ):
-    """Write a chunk's selected keys; return the packed running counts."""
-    above = valid & (keys < prefix)
-    equal = valid & (keys == prefix)
+    """Write a chunk's selected keys, ranked on their digits above ``shift``;
+    return the packed running counts."""
+    above = valid & ((keys >> shift) < prefix)
+    equal = valid & ((keys >> shift) == prefix)
     flags = above.to(gl.int32) | (equal.to(gl.int32) << 16)
     ranks = written + gl.cumsum(flags, 0) - flags
     equal_rank = ranks >> 16
@@ -1098,7 +1108,9 @@ def _resolve_split_candidates(
 ):
     """Rank the threshold bucket's listed keys on their last two digits.
 
-    The first CHUNK keys stay in registers; any further ones reload per pass.
+    A digit pass runs only while the bucket holds more keys than remain to
+    be taken; otherwise the whole bucket is taken on the digits so far. The
+    first CHUNK keys stay in registers; any further ones reload per pass.
     """
     chunk_layout: gl.constexpr = _vector_layout(
         gl.num_warps(), CHUNK // (32 * gl.num_warps())
@@ -1111,45 +1123,50 @@ def _resolve_split_candidates(
     slots = _load_split_candidates(row_slots, positions, valid)
     bucket_offsets = gl.arange(0, _MAX_BUCKETS, layout=histogram_layout)
     remaining = topk - count_greater
+    bucket_count = candidate_count
+    prefix_shift = gl.full([], 32 - _RADIX0_BITS, gl.int32)
     for pass_index in gl.static_range(1, 3):
         radix_bits = _RADIX1_BITS
         shift = 32 - _RADIX0_BITS - _RADIX1_BITS
         if pass_index == 2:
             radix_bits = _RADIX2_BITS
             shift = 0
-        shared_histogram.store(
-            gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout)
-        )
-        _count_split_candidates(
-            keys, valid, prefix, shift, radix_bits, shared_histogram
-        )
-        for chunk_start in range(CHUNK, candidate_count, CHUNK):
-            more_positions = chunk_start + positions
-            more_valid = more_positions < candidate_count
-            _count_split_candidates(
-                _load_split_candidates(row_keys, more_positions, more_valid).to(
-                    gl.uint32, bitcast=True
-                ),
-                more_valid,
-                prefix,
-                shift,
-                radix_bits,
-                shared_histogram,
+        if bucket_count > remaining:
+            shared_histogram.store(
+                gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout)
             )
-        bucket, greater, bucket_count = _select_bucket(
-            shared_histogram.load(histogram_layout),
-            remaining,
-            bucket_offsets,
-            group_layout,
-        )
-        prefix = (prefix << radix_bits) | bucket
-        remaining -= greater
+            _count_split_candidates(
+                keys, valid, prefix, shift, radix_bits, shared_histogram
+            )
+            for chunk_start in range(CHUNK, candidate_count, CHUNK):
+                more_positions = chunk_start + positions
+                more_valid = more_positions < candidate_count
+                _count_split_candidates(
+                    _load_split_candidates(row_keys, more_positions, more_valid).to(
+                        gl.uint32, bitcast=True
+                    ),
+                    more_valid,
+                    prefix,
+                    shift,
+                    radix_bits,
+                    shared_histogram,
+                )
+            bucket, greater, bucket_count = _select_bucket(
+                shared_histogram.load(histogram_layout),
+                remaining,
+                bucket_offsets,
+                group_layout,
+            )
+            prefix = (prefix << radix_bits) | bucket
+            remaining -= greater
+            prefix_shift = gl.full([], shift, gl.int32)
 
     written = _emit_split_candidates(
         keys,
         slots,
         valid,
         prefix,
+        prefix_shift,
         count_greater,
         remaining,
         gl.full([], 0, gl.int32),
@@ -1166,6 +1183,7 @@ def _resolve_split_candidates(
             _load_split_candidates(row_slots, more_positions, more_valid),
             more_valid,
             prefix,
+            prefix_shift,
             count_greater,
             remaining,
             written,
