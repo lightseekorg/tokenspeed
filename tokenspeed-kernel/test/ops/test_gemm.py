@@ -31,7 +31,7 @@ from tokenspeed_kernel.ops.gemm import (
     linear_attnres_partials_available,
 )
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
-from tokenspeed_kernel.platform import Platform
+from tokenspeed_kernel.platform import Platform, current_platform
 from tokenspeed_kernel.registry import KernelRegistry
 from utils import kernel_supported, make_fp8_per_channel_gemm_operands
 
@@ -254,6 +254,12 @@ def test_bmm_writes_head_major_strided_output(device: str) -> None:
     torch.testing.assert_close(out, torch.bmm(a, weight), atol=0, rtol=0)
 
 
+def _gluon_bmm_override() -> str:
+    if current_platform().is_cdna5:
+        return "gluon_bmm_a16w16_k128_gfx1250"
+    return "gluon_bmm_a16w16_gfx950"
+
+
 def test_gluon_bmm_writes_head_major_strided_output(device: str, require) -> None:
     require("gemm", "bmm", "gluon", torch.bfloat16, "a")
     heads, tokens, k, n = 12, 1, 128, 512
@@ -267,7 +273,7 @@ def test_gluon_bmm_writes_head_major_strided_output(device: str, require) -> Non
         a,
         weight.transpose(1, 2),
         out=out,
-        override="gluon_bmm_a16w16_gfx950",
+        override=_gluon_bmm_override(),
     )
 
     assert returned.data_ptr() == out.data_ptr()
@@ -282,7 +288,7 @@ def test_gluon_bmm_allocates_output(device: str, require) -> None:
     output = kernel_bmm(
         a,
         weight.transpose(1, 2),
-        override="gluon_bmm_a16w16_gfx950",
+        override=_gluon_bmm_override(),
     )
 
     torch.testing.assert_close(output, torch.bmm(a, weight), atol=6e-2, rtol=1e-2)

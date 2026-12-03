@@ -1910,6 +1910,12 @@ else:
 
 
 if platform.is_cdna5:
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.bmm import (
+        gluon_bmm_a16w16_k128_gfx1250 as _bmm_a16w16_k128_gfx1250_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.bmm import (
+        supports_gluon_bmm_a16w16_k128_gfx1250 as _supports_bmm_a16w16_k128_gfx1250,
+    )
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         gluon_grouped_mm_a16w16_gfx1250 as _grouped_mm_a16w16_gfx1250_impl,
     )
@@ -2047,7 +2053,61 @@ if platform.is_cdna5:
             )
         return _grouped_mm_a16w16_gfx1250_impl(x, weight, out=None, quantize=True)
 
+    @register_kernel(
+        "gemm",
+        "bmm",
+        name="gluon_bmm_a16w16_k128_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    a=dense_tensor_format(torch.bfloat16),
+                    b=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            # Absorbed MLA query projection, q_nope times w_kc in either order.
+            "n": frozenset({512}),
+            "k": frozenset({128}),
+            "a_inner_stride_one": frozenset({True}),
+            "out_dtype": frozenset({torch.bfloat16}),
+            "out_inner_stride_one": frozenset({True}),
+        },
+    )
+    def gluon_bmm_a16w16_k128_gfx1250(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        A_scales: torch.Tensor | None,
+        B_scales: torch.Tensor | None,
+        out_dtype: torch.dtype,
+        *,
+        alpha: torch.Tensor | None = None,
+        block_size: list[int] | None = None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """``A @ B.T`` per batch entry with CDNA5 WMMA.
+
+        Fall back to torch.bmm for operands the TDM descriptors cannot take.
+        """
+        if A_scales is not None or B_scales is not None:
+            raise ValueError("dense16 Gluon BMM does not accept quantization scales")
+        if block_size is not None:
+            raise ValueError("dense16 Gluon BMM does not accept block_size")
+        if alpha is not None or not _supports_bmm_a16w16_k128_gfx1250(A, B, out):
+            return _torch_bmm_a16w16(A, B, out_dtype, alpha=alpha, out=out)
+        return _bmm_a16w16_k128_gfx1250_impl(A, B, out=out)
+
 else:
+
+    def gluon_bmm_a16w16_k128_gfx1250(*args, **kwargs):
+        raise RuntimeError("gluon_bmm_a16w16_k128_gfx1250 requires CDNA5")
 
     def gluon_dsv4_linear_fp32_gfx1250(*args, **kwargs):
         raise RuntimeError("gluon_dsv4_linear_fp32_gfx1250 requires CDNA5")
@@ -2552,6 +2612,7 @@ __all__ = [
     "gluon_mm_fp8_blockscale_largem_gfx1250",
     "gluon_mm_mxfp8_ue8m0_gfx1250",
     "gluon_mm_mxfp8_ue8m0_largem_gfx1250",
+    "gluon_bmm_a16w16_k128_gfx1250",
     "gluon_dsv4_linear_fp32_gfx1250",
     "gluon_grouped_bf16_projection_gfx1250",
     "gluon_grouped_bf16_projection_fp8_gfx1250",
