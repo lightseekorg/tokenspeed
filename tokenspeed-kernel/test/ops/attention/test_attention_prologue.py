@@ -50,9 +50,11 @@ from attention_prologue_helpers import (
     slots,
     split,
 )
+from tokenspeed_kernel.numerics.torch.kvcache import torch_quantize_fp4_kv
 from tokenspeed_kernel.ops.attention.prologue import (
     ConvBatch,
     ConvStream,
+    FP4BlockScales,
     FP8TensorScales,
     HeadKVCache,
     HeadNorm,
@@ -69,7 +71,10 @@ from tokenspeed_kernel.ops.attention.prologue import (
     mla_prologue,
     qk_norm_rope,
 )
-from tokenspeed_kernel.ops.attention.prologue.triton import _gqa_prologue_kernel
+from tokenspeed_kernel.ops.attention.prologue.triton import (
+    _gqa_prologue_fp4_parallel_kernel,
+    _gqa_prologue_kernel,
+)
 from tokenspeed_kernel.ops.embedding import apply_rope, apply_rope_mla
 from tokenspeed_kernel.ops.kvcache.triton import (
     fused_fp8_set_kv_buffer,
@@ -2558,16 +2563,132 @@ def test_prologue_kernels_constrain_only_traits_the_entries_state(monkeypatch):
             assert set(spec.traits) <= keys | bounds, spec.name
 
 
+@pytest.mark.parametrize("inline_scales", [False, True], ids=["separate", "inline"])
+@pytest.mark.parametrize("tokens", [7, 513], ids=["small", "prefill"])
+@pytest.mark.parametrize(
+    ("dim", "rope_dim", "style", "mrope", "dtype", "query_dtype"),
+    [
+        (256, 64, RopeStyle.NEOX, MRope((11, 11, 10), True), BF16, BF16),
+        (64, 40, RopeStyle.NEOX, MRope((8, 7, 5), False), BF16, BF16),
+        (128, 128, RopeStyle.GPTJ, None, torch.float16, FP8),
+        (64, 0, RopeStyle.NEOX, None, BF16, BF16),
+    ],
+    ids=["interleaved-mrope", "non-power-of-two-mrope", "gptj-fp8-query", "no-rope"],
+)
+def test_fp4_gqa_prologue_matches_composite(
+    inline_scales, tokens, dim, rope_dim, style, mrope, dtype, query_dtype
+):
+    hq, hkv = 4, 2
+    q_with_gate = qkv(tokens, hq * 2, hkv, dim, seed=41, dtype=dtype)
+    q, k, v = split(q_with_gate, hq * 2, hkv, dim)
+    q = q.view(tokens, hq, 2, dim)[:, :, 0]
+    positions = torch.arange(tokens, device="cuda") + 21
+    if mrope is not None:
+        positions = torch.stack((positions, positions + 5, positions + 7))
+    rotary = (
+        Rotary(cos_sin_cache(rope_dim), positions, style, mrope) if rope_dim else None
+    )
+    norm = head_norm(dim, 1.0, seed=42) if rope_dim else None
+    if tokens == 7:
+        loc = torch.tensor([5, 12, 1, 0, -1], dtype=torch.int32, device="cuda")
+    else:
+        loc = torch.arange(tokens - 2, -2, -1, dtype=torch.int32, device="cuda")
+        v[0, :6] = torch.tensor(
+            [-0.0, 0.25, -float("nan"), float("nan"), -float("inf"), float("inf")],
+            dtype=dtype,
+            device="cuda",
+        )
+    # Separate V scales interleave groups of four slots.
+    cache_rows = max(16, ((tokens + 3) // 4) * 4)
+
+    def run(solution):
+        # The allocator can leave padding between token rows, including for
+        # FlatKV heads whose packed byte width is not a multiple of 16.
+        width = dim // 2 + (dim // 16 if inline_scales else 0)
+        keys, values = (
+            torch.zeros(
+                (cache_rows, hkv * width + 3), dtype=torch.uint8, device="cuda"
+            )[:, : hkv * width].view(cache_rows, hkv, width)
+            for _ in range(2)
+        )
+        scales = None
+        if not inline_scales:
+            scale_pages = torch.zeros(
+                (2, cache_rows, hkv, dim // 16), dtype=torch.uint8, device="cuda"
+            )
+            scales = FP4BlockScales(k=scale_pages[0], v=scale_pages[1])
+        out = gqa_prologue(
+            q,
+            k,
+            v,
+            norm=norm,
+            rotary=rotary,
+            cache=HeadKVCache(keys, values, scales, loc),
+            query_dtype=query_dtype,
+            return_kv=True,
+            solution=solution,
+            override=None,
+        )
+        written = (
+            (keys, values) if scales is None else (keys, values, scales.k, scales.v)
+        )
+        return out.q, out.k, out.v, *written
+
+    for fused, reference in zip(run("triton"), run("composite"), strict=True):
+        assert bytes_equal(fused, reference)
+
+
+@pytest.mark.parametrize("tokens", [2, 257], ids=["small", "prefill"])
+def test_fp4_gqa_prologue_writes_past_int32_byte_offsets(tokens):
+    dim, hkv = 256, 2
+    width = dim // 2 + dim // 16
+    far_slot = (1 << 31) // (hkv * width) + 1
+    if torch.cuda.mem_get_info()[0] < 6 * 1024**3:
+        pytest.skip("FP4 far-end caches require at least 6 GiB of device memory")
+    k_cache, v_cache = (
+        torch.empty((far_slot + 1, hkv, width), dtype=torch.uint8, device="cuda")
+        for _ in range(2)
+    )
+    k_cache[0].zero_()
+    v_cache[0].zero_()
+    q, k, v = split(qkv(tokens, 4, hkv, dim, seed=61), 4, hkv, dim)
+    k[1].fill_(float("nan"))
+    v[1].fill_(float("nan"))
+    loc = torch.tensor([far_slot, 0], dtype=torch.int32, device="cuda")
+    out = gqa_prologue(
+        q,
+        k,
+        v,
+        norm=head_norm(dim, 1.0, seed=62) if tokens > 2 else None,
+        rotary=None,
+        cache=HeadKVCache(k_cache, v_cache, None, loc),
+        query_dtype=q.dtype,
+        return_kv=True,
+        solution="triton",
+        override=None,
+    )
+    for dest, rows in ((k_cache, out.k), (v_cache, out.v)):
+        payload, scales = torch_quantize_fp4_kv(rows[0].view(hkv, dim))
+        assert torch.equal(dest[far_slot], torch.cat((payload, scales), dim=-1))
+        assert not dest[0].any()
+
+
 @pytest.mark.parametrize("mrope", [None, MRope((16, 8, 8), False)])
-def test_gqa_token_count_reuses_compiled_tiles(mrope):
+@pytest.mark.parametrize(
+    ("fp4", "dim"),
+    [(False, 64), (True, 64), (True, 256)],
+    ids=["native", "fp4-inline", "fp4-d256"],
+)
+def test_gqa_token_count_reuses_compiled_tiles(mrope, fp4, dim):
     """Warm each tile size once; token counts and index offsets then reuse it."""
-    from tokenspeed_kernel.ops.attention.prologue.triton import _gqa_prologue_kernel
     from utils import assert_no_triton_compile
 
-    hq, hkv, dim = 4, 2, 64
-    table = cos_sin_cache(dim)
+    hq, hkv = 4, 2
+    table = cos_sin_cache(64)
     norm = head_norm(dim, 1.0, seed=201)
-    k_cache, v_cache = gqa_cache(2048, hkv, dim, BF16)
+    width = dim // 2 + dim // 16 if fp4 else dim
+    k_cache, v_cache = gqa_cache(2048, hkv, width, torch.uint8 if fp4 else BF16)
+    first_slot = int(fp4)
 
     def run(count, offset):
         q, k, v = split(qkv(count, hq, hkv, dim, seed=202), hq, hkv, dim)
@@ -2585,19 +2706,28 @@ def test_gqa_token_count_reuses_compiled_tiles(mrope):
                 k_cache,
                 v_cache,
                 None,
-                torch.arange(-offset, count, device="cuda")[offset:],
+                torch.arange(first_slot - offset, first_slot + count, device="cuda")[
+                    offset:
+                ],
             ),
             query_dtype=q.dtype,
             return_kv=True,
             solution="triton",
             override=None,
         )
-        assert bytes_equal(k_cache[:count].flatten(1), out.k)
-        assert bytes_equal(v_cache[:count].flatten(1), v)
+        for dest, rows in ((k_cache, out.k), (v_cache, v)):
+            actual = dest[first_slot : first_slot + count]
+            if fp4:
+                packed, scale = torch_quantize_fp4_kv(rows.view(count, hkv, dim))
+                assert torch.equal(actual, torch.cat((packed, scale), dim=-1))
+            else:
+                assert bytes_equal(actual.flatten(1), rows)
 
     for count in (32, 128, 512):
         run(count, 0)
-    with assert_no_triton_compile(_gqa_prologue_kernel):
+    with assert_no_triton_compile(
+        _gqa_prologue_kernel, _gqa_prologue_fp4_parallel_kernel
+    ):
         for count in (1, 7, 33, 48, 63, 97, 129, 192, 255, 320, 513, 777, 1024):
             for offset in (0, 1):
                 run(count, offset)

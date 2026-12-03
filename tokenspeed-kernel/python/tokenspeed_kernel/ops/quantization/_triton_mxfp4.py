@@ -20,7 +20,7 @@
 
 from __future__ import annotations
 
-"""Shared Triton MXFP4 index-row codec, independent of attention registration."""
+"""Shared Triton codecs for E2M1 values and MXFP4 index rows."""
 
 from tokenspeed_kernel._triton import tl, triton
 
