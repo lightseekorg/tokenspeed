@@ -1363,6 +1363,58 @@ def test_dsa_decode_topk_selects_largest_values_on_ragged_rows(
         check(length_sets[1])
 
 
+@pytest.mark.skipif(not is_cdna5(), reason="the split decode top-k is gfx1250's")
+@pytest.mark.parametrize("distribution", ("spread", "integers", "ulp_ties"))
+@pytest.mark.parametrize("compute_units", (1, 4, 9))
+def test_gfx1250_split_decode_topk_programs_take_tiles_in_turn(
+    monkeypatch: pytest.MonkeyPatch, compute_units: int, distribution: str
+) -> None:
+    # Six rows over 1, 4, or 9 compute units get 1, 2, or 3 programs each for up
+    # to 8 tiles, so programs stride over several tiles, unevenly, and short
+    # rows leave some programs without a tile.
+    monkeypatch.setattr(
+        dsa_topk_backend, "_device_compute_units", lambda _: compute_units
+    )
+    page_size = 64
+    topk = 2048
+    max_pages = 512
+    cols = max_pages * page_size
+    lengths = (32768, 24581, 16383, 8197, 4099, 2050)
+    rows = len(lengths)
+    gen = _generator("cuda", cols + compute_units + len(distribution))
+    logits = _multi_cta_topk_logits(distribution, rows, cols, gen)
+    for row, row_len in enumerate(lengths):
+        # Padding that a selection must never reach.
+        logits[row, row_len:] = float("inf")
+    block_table = torch.stack(
+        [torch.randperm(max_pages, device="cuda", generator=gen) for _ in lengths]
+    ).to(torch.int32)
+    seq_lens = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    out = torch.empty((rows, topk), device="cuda", dtype=torch.int32)
+    lens_out = torch.empty((rows,), device="cuda", dtype=torch.int32)
+    dsa_topk_backend._dsa_topk_indices(
+        logits,
+        seq_lens,
+        seq_lens,
+        block_table=block_table,
+        page_size=page_size,
+        topk=topk,
+        q_len_per_req=1,
+        out=out,
+        lens_out=lens_out,
+    )
+    _check_decode_topk_selection(
+        logits,
+        lengths,
+        out,
+        lens_out,
+        torch.argsort(block_table.long(), dim=1),
+        1,
+        page_size,
+        topk,
+    )
+
+
 def _multi_cta_topk_logits(
     distribution: str, rows: int, cols: int, gen: torch.Generator
 ) -> torch.Tensor:
