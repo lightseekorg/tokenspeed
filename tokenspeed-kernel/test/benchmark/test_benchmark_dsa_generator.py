@@ -66,7 +66,7 @@ def _request(
 
 def _config(**overrides: object) -> dsa_generator._DSAConfig:
     request = _request(parameters={**_GLM53_CONFIG, **overrides})
-    return dsa_generator._resolve_config(request)
+    return dsa_generator._resolve_config(request, dsa_generator._KPOOL_MODEL_PROFILES)
 
 
 def test_dsa_generator_resolves_explicit_config_and_derived_geometry() -> None:
@@ -128,7 +128,7 @@ def test_dsa_generator_rejects_inconsistent_derived_geometry(
 def test_dsa_generator_rejects_unsupported_validation() -> None:
     request = _request(parameters={"validation": {"runs": 1}})
     with pytest.raises(BenchmarkCaseError, match="not implemented"):
-        dsa_generator._resolve_config(request)
+        dsa_generator._resolve_config(request, dsa_generator._KPOOL_MODEL_PROFILES)
 
 
 @pytest.mark.parametrize(
@@ -315,6 +315,101 @@ def test_dsa_generator_state_reset_restores_mutated_buffers() -> None:
     assert index.tolist() == [[0, 1, 2, 3], [4, 5, 6, 7]]
 
 
+# Full GLM-5.3 at attention TP4: single-token selections (no KPool) and a
+# 64-dim RoPE tail on the 512-dim latent.
+_FULL_GLM53_CONFIG = {
+    **_GLM53_CONFIG,
+    "model_profile": "glm53_tp4",
+    "kv_cache_dtype": "float8_e4m3fn",
+    "qk_nope_head_dim": 192,
+    "qk_rope_head_dim": 64,
+    "pool_size": 1,
+    "index_page_stride_bytes": 8448,
+    "max_context": 1048576,
+}
+
+
+def test_full_glm53_profile_runs_sparse_attention_cores_only(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    def capture_selection(*_args, traits, **_kwargs):
+        captured.update(traits)
+        raise RuntimeError("selection captured")
+
+    monkeypatch.setattr(dsa_generator, "load_builtin_kernels", lambda: None)
+    monkeypatch.setattr(dsa_generator, "_select_registration", capture_selection)
+    decode = {"batch": 1, "q_len_per_req": 4, "sequence_length": 8192}
+    with pytest.raises(RuntimeError, match="selection captured"):
+        dsa_generator.prepare_dsa_decode(
+            _request("dsa_decode", {**_FULL_GLM53_CONFIG, **decode}), None
+        )
+
+    # The cores select over whole-token top-k slots with the RoPE tail.
+    assert captured["topk"] == 2048
+    assert captured["qk_rope_head_dim"] == 64
+    assert captured["q_len"] == 4
+    with pytest.raises(BenchmarkCaseError, match="Implemented DSA model_profile"):
+        dsa_generator.prepare_kpool_decode_topk(
+            _request("kpool_decode_topk", {**_FULL_GLM53_CONFIG, **decode}), None
+        )
+
+
+def test_full_glm53_selected_slots_are_single_tokens_of_each_history() -> None:
+    config = dsa_generator._resolve_config(
+        _request(parameters=_FULL_GLM53_CONFIG),
+        dsa_generator._SPARSE_ATTENTION_MODEL_PROFILES,
+    )
+    causal_lens = torch.tensor([100, 2048, 5000, 3000], dtype=torch.int32)
+    req_ids = torch.tensor([0, 0, 0, 1], dtype=torch.int32)
+
+    slots, valid_lens = dsa_generator._selected_slots(
+        causal_lens, req_ids, config=config, region_slots=8192, device="cpu"
+    )
+
+    assert config.selected_width == 2048
+    assert valid_lens.tolist() == [100, 2048, 2048, 2048]
+    assert slots.shape == (4, 2048)
+    assert torch.all(slots[0, 100:] == -1)
+    # Every valid slot is a token of its own request's causal history.
+    offsets = slots.to(torch.int64) - req_ids.to(torch.int64).unsqueeze(1) * 8192
+    valid = slots >= 0
+    assert torch.all(offsets[valid] >= 0)
+    assert torch.all((offsets < causal_lens.to(torch.int64).unsqueeze(1))[valid])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize(
+    ("mode", "prepare", "shape", "tokens"),
+    [
+        (
+            "dsa_decode",
+            dsa_generator.prepare_dsa_decode,
+            {"batch": 2, "q_len_per_req": 4, "sequence_length": 8192},
+            8,
+        ),
+        (
+            "dsa_prefill",
+            dsa_generator.prepare_dsa_prefill,
+            {"batch": 1, "prefix_tokens": 4096, "query_tokens_per_sequence": 256},
+            256,
+        ),
+    ],
+)
+def test_full_glm53_sparse_attention_runs_over_fp8_cache(
+    mode, prepare, shape, tokens
+) -> None:
+    from tokenspeed_kernel.platform import current_platform
+
+    prepared = prepare(
+        _request(mode, {**_FULL_GLM53_CONFIG, **shape}), current_platform()
+    )
+    out = prepared.invocation.invoke()
+    torch.cuda.synchronize()
+
+    assert out.shape == (tokens, 16, 512)
+    assert torch.isfinite(out.float()).all()
+
+
 _K31_CONFIG = {
     "model_profile": "kimi_k31_tp8",
     "dtype": "bfloat16",
@@ -353,7 +448,7 @@ def test_indexer_config_derives_kimi_k31_geometry() -> None:
     ("overrides", "message"),
     [
         ({"model_profile": "glm53_flash_tp4"}, "model_profile"),
-        ({"index_k_format": "fp8_scaled"}, "index_k_format"),
+        ({"index_k_format": "bf16"}, "index_k_format"),
         ({"kv_cache_dtype": "bfloat16"}, "kv_cache_dtype"),
         ({"validation": {"runs": 1}}, "not implemented"),
     ],
@@ -438,7 +533,7 @@ def test_indexer_spread_slots_stay_in_each_rows_history() -> None:
     assert len(set(slots[0].tolist())) > 2000
 
 
-def _capture_generator_selection(monkeypatch, mode, prepare, shape):
+def _capture_generator_selection(monkeypatch, mode, prepare, config, shape):
     captured = {}
 
     def capture(_request, _platform, selected_mode, signature, traits):
@@ -448,7 +543,7 @@ def _capture_generator_selection(monkeypatch, mode, prepare, shape):
     monkeypatch.setattr(dsa_generator, "load_builtin_kernels", lambda: None)
     monkeypatch.setattr(dsa_generator, "_select_indexer_registration", capture)
     with pytest.raises(RuntimeError, match="selection captured"):
-        prepare(_request(mode, {**_K31_CONFIG, **shape}), None)
+        prepare(_request(mode, {**config, **shape}), None)
     return captured
 
 
@@ -609,7 +704,88 @@ def _dcp_records_call(dsa_ops):
 def test_indexer_generator_selection_matches_operation_api(
     monkeypatch: pytest.MonkeyPatch, mode, prepare, shape, operation
 ) -> None:
-    generator = _capture_generator_selection(monkeypatch, mode, prepare, shape)
+    generator = _capture_generator_selection(
+        monkeypatch, mode, prepare, _K31_CONFIG, shape
+    )
     operation_selection = _capture_operation_selection(monkeypatch, operation)
 
     assert generator == operation_selection
+
+
+# GLM-5.3's indexer: FP8 keys with one FP32 scale a row, scored with BF16
+# queries.
+_GLM53_INDEXER_CONFIG = {
+    **_K31_CONFIG,
+    "model_profile": "glm53_tp4",
+    "index_k_format": "fp8_scaled",
+    "local_attention_heads": 16,
+    "qk_nope_head_dim": 192,
+    "v_head_dim": 256,
+    "max_context": 1048576,
+}
+
+
+def test_indexer_config_derives_glm53_fp8_scaled_geometry() -> None:
+    config = dsa_generator._resolve_indexer_config(
+        _request(parameters=_GLM53_INDEXER_CONFIG)
+    )
+
+    # 128 E4M3 key bytes and one FP32 scale per row.
+    assert config.index_row_bytes == 132
+    assert config.qk_head_dim == 576
+    assert config.attention_softmax_scale == pytest.approx(256**-0.5)
+
+
+def _fp8_scaled_decode_topk_call(dsa_ops):
+    rows = 8
+    return dsa_ops.dsa_decode_topk(
+        torch.zeros((rows, 32, 128), dtype=torch.bfloat16),
+        torch.zeros((rows, 160), dtype=torch.bfloat16)[:, 128:],
+        torch.full((2,), 4096, dtype=torch.int32),
+        torch.zeros((2, 16384), dtype=torch.int32),
+        page_size=64,
+        topk=2048,
+        softmax_scale=1.0,
+        batch_invariant=False,
+        q_len_per_req=4,
+        index_k_cache=torch.zeros((64 * 4, 132), dtype=torch.uint8),
+        q_scales=None,
+        slot_order="selection",
+        index_k_format="fp8_scaled",
+        logits_dtype=torch.float32,
+    )
+
+
+def test_indexer_fp8_scaled_decode_topk_selection_matches_operation_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    generator = _capture_generator_selection(
+        monkeypatch,
+        "dsa_decode_topk",
+        dsa_generator.prepare_dsa_decode_topk,
+        _GLM53_INDEXER_CONFIG,
+        {"batch": 2, "q_len_per_req": 4, "sequence_length": 4096},
+    )
+    operation_selection = _capture_operation_selection(
+        monkeypatch, _fp8_scaled_decode_topk_call
+    )
+
+    assert generator == operation_selection
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_indexer_fp8_scaled_decode_topk_selects_within_each_history() -> None:
+    from tokenspeed_kernel.platform import current_platform
+
+    shape = {"batch": 2, "q_len_per_req": 4, "sequence_length": 4096}
+    prepared = dsa_generator.prepare_dsa_decode_topk(
+        _request("dsa_decode_topk", {**_GLM53_INDEXER_CONFIG, **shape}),
+        current_platform(),
+    )
+    slots, lens = prepared.invocation.invoke()
+    torch.cuda.synchronize()
+
+    # Each of the 8 verify rows keeps a full top-k of distinct history slots.
+    assert slots.shape == (8, 2048)
+    assert lens.tolist() == [2048] * 8
+    assert all(len(set(row)) == 2048 for row in slots.tolist())

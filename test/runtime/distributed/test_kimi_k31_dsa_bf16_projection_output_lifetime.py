@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Exercise Kimi 3.1 DSA's actual QKV-A, latent KV, and gate split under CUDA Graph."""
+"""Exercise Kimi's DSA and KDA projection output lifetimes under CUDA Graph."""
 
 import gc
 from dataclasses import replace
@@ -30,7 +30,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 
-def _worker(rank, rendezvous):
+def _worker(rank, rendezvous, kind):
     from tokenspeed.runtime.configs.kimi_k3_config import KimiLinearConfig
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -44,6 +44,7 @@ def _worker(rank, rendezvous):
         prepare_dp_linear_communication,
         release_dp_linear_communication,
     )
+    from tokenspeed.runtime.models.kimi_k3 import KimiLinearKDA
     from tokenspeed.runtime.models.kimi_k3_projection import (
         validate_projection_settings,
     )
@@ -83,7 +84,8 @@ def _worker(rank, rendezvous):
         dense_gemm_backend="auto",
     )
     parallel, _ = validate_projection_settings(mapping, world, world)
-    m, k, n = 512, 7168, 14400
+    m, k = 512, 7168
+    n = 4 * 12288 + 128 + 96 if kind == "kda" else 14400
     config = KimiLinearConfig(
         hidden_size=k,
         num_hidden_layers=2,
@@ -118,29 +120,44 @@ def _worker(rank, rendezvous):
     with torch.device(device):
         attention = torch.nn.ModuleList(
             [
-                KimiK31SparseMLAAttention(
-                    config=config,
-                    mapping=mapping,
-                    hidden_size=k,
-                    num_heads=96,
-                    qk_nope_head_dim=128,
-                    qk_rope_head_dim=64,
-                    v_head_dim=128,
-                    q_lora_rank=1536,
-                    kv_lora_rank=512,
-                    max_position_embeddings=4096,
-                    quant_config=None,
-                    layer_id=1,
-                    prefix=f"attn{i}",
-                    reduce_attn_results=False,
-                    alt_stream=None,
-                    qkv_parallel=parallel,
-                    output_parallel=None,
+                (
+                    KimiLinearKDA(
+                        config=config,
+                        mapping=mapping,
+                        layer_id=1,
+                        quant_config=None,
+                        prefix=f"attn{i}",
+                        qkv_parallel=parallel,
+                        output_parallel=None,
+                    )
+                    if kind == "kda"
+                    else KimiK31SparseMLAAttention(
+                        config=config,
+                        mapping=mapping,
+                        hidden_size=k,
+                        num_heads=96,
+                        qk_nope_head_dim=128,
+                        qk_rope_head_dim=64,
+                        v_head_dim=128,
+                        q_lora_rank=1536,
+                        kv_lora_rank=512,
+                        max_position_embeddings=4096,
+                        quant_config=None,
+                        layer_id=1,
+                        prefix=f"attn{i}",
+                        reduce_attn_results=False,
+                        alt_stream=None,
+                        qkv_parallel=parallel,
+                        output_parallel=None,
+                    )
                 )
                 for i in range(2)
             ]
         )
-    modules = [layer.fused_qkv_a_proj_with_mqa for layer in attention]
+    modules = [
+        layer.qkvgb_proj if kind == "kda" else layer.fused_qkv_a_proj_with_mqa
+        for layer in attention
+    ]
     logical_indices = torch.arange(n, device=device)
     local_indices = torch.arange(modules[0].weight.shape[0], device=device)
     global_rows = rank * modules[0].weight.shape[0] + local_indices
@@ -155,7 +172,6 @@ def _worker(rank, rendezvous):
     prepare_dp_linear_communication(attention, m, torch.bfloat16, backend)
     native = modules[0].projection_workspace.fused_column
     assert native is modules[1].projection_workspace.fused_column
-    assert native.input_multicast_ptr != 0
     ctx = ForwardContext(
         attn_backend=None,
         token_to_kv_pool=None,
@@ -174,6 +190,8 @@ def _worker(rank, rendezvous):
     second_columns = (logical_indices * weights[1]) % k
 
     def project(layer, values, context):
+        if kind == "kda":
+            return layer._project_qkvfab(values, context)
         return layer._project_qkv_gate_a(
             values,
             context,
@@ -184,6 +202,7 @@ def _worker(rank, rendezvous):
 
     # A normal projection output remains valid after other invocations.
     retained, _ = modules[0](x, ctx=ctx)
+    assert retained.data_ptr() != native.receive.data_ptr()
     expected_retained = x[:, first_columns]
     borrowed = project(attention[0], x, ctx)
     torch.testing.assert_close(
@@ -202,7 +221,7 @@ def _worker(rank, rendezvous):
         collective_global_num_tokens=[short_rows] * world,
     )
     short_output = project(attention[0], x[:short_rows], short_ctx)
-    assert short_output[0].data_ptr() != native.receive.data_ptr()
+    assert short_output[0].data_ptr() == native.receive.data_ptr()
     torch.testing.assert_close(
         torch.cat(short_output, dim=1), expected_retained[:short_rows], rtol=0, atol=0
     )
@@ -242,7 +261,8 @@ def _worker(rank, rendezvous):
     dist.destroy_process_group()
 
 
-def test_native_k31_dsa_qkv_intermediate_output_lifetime(tmp_path):
+@pytest.mark.parametrize("kind", ("dsa", "kda"))
+def test_native_k31_qkv_intermediate_output_lifetime(tmp_path, kind):
     if torch.cuda.device_count() < 4 or torch.cuda.get_device_capability() not in (
         (10, 0),
         (10, 3),
@@ -250,7 +270,7 @@ def test_native_k31_dsa_qkv_intermediate_output_lifetime(tmp_path):
         pytest.skip("requires four SM100 or SM103 GPUs on one node")
     mp.spawn(
         _worker,
-        args=(f"file://{tmp_path / 'rendezvous'}",),
+        args=(f"file://{tmp_path / 'rendezvous'}", kind),
         nprocs=4,
         join=True,
     )

@@ -199,10 +199,10 @@ workflows map that to GitHub Actions `continue-on-error`.
 # whole task can fail without blocking the workflow
 optional: true
 
-# only the MI355 1-GPU entry is non-blocking; other entries of the same
+# only the MI35x 1-GPU entry is non-blocking; other entries of the same
 # task still block on failure
 optional:
-  amd-mi355-1gpu: true
+  amd-mi35x-1gpu-test: true
 ```
 
 `ignore_changes` lists directories whose changes cannot affect a task. On
@@ -526,7 +526,7 @@ smoke test. For a meaningful manual comparison, use `K8s Dispatch`: selecting a
 pull request uses its target and head revisions, while selecting a commit
 compares it with the latest `main`. Both revisions always execute serially in one task allocation.
 
-The task requests the ci-infra-managed `amd-mi355-1gpu` runner pool and
+The task requests the ci-infra-managed `amd-mi350-1gpu-bench` runner pool and
 exposes logical device 0. Each allocation must provide one `gfx950` GPU,
 working ROCm device permissions, Git, Bash, Python virtual-environment support,
 sufficient temporary storage, and access to the configured package indexes. The normal AMD
@@ -723,6 +723,53 @@ nvidia--Kimi-K3-NVFP4/f8c5234a0a880bcc6cbf779a315e7ee2f405b812
 Inferact--Kimi-K3-DSpark/cf6b8244620e7ea4b0651d214f28e89eac75bed6
 ```
 
+### Packed UT overflow
+
+The NVIDIA B200 workflow prefers GB200 for its configured 1-GPU and 2-GPU
+packs. Before dispatch, it checks idle dispatcher counts using the repository's
+`TOKENSPEED_CI_RUNNER_READ_TOKEN` secret (organization **Self-hosted runners:
+read** permission). At most two candidate packs per
+workflow try GB300; when B200 borrowing is enabled, up to four additional
+B200 packs can also take candidates. Others keep the normal GB200 queue.
+Candidates with a free GB200 dispatcher first check Slurm idle capacity there
+before submitting. If either layer is full, the pack may borrow an idle GB300
+node. After available GB300 slots are assigned or admission is refused, B200 candidates
+may use spare B200 capacity. Packs without a B200 route return to the normal
+GB200 queue when GB300 admission is refused. Set
+`TOKENSPEED_CI_UT_PACK_GB300_FALLBACK=false` to disable GB300 borrowing. B200
+borrowing is off until `TOKENSPEED_CI_UT_PACK_B200_FALLBACK=true`; set it to
+`false` to disable new B200 borrowing. Missing runner-list permission retains
+the normal GB200 route.
+
+Both pack sizes share a **two-node GB300 limit across workflow runs**. Every
+GB300 dispatcher must use the same `TS_CI_ARTIFACT_ROOT` on a filesystem that
+supports shared `flock` locks. Admission holds that lock while checking and
+submitting; all nonterminal jobs marked `tokenspeed-ut-pack-gb300` count,
+including pending/completing jobs and jobs whose dispatcher exited. Other GB300
+workloads keep their existing scheduling. Each pack still uses one exclusive
+four-GPU node, with four 1-GPU slots or two 2-GPU slots.
+
+Capacity snapshots cannot reserve a GitHub runner or a Slurm node. Admission
+checks Slurm again on the selected dispatcher. GB300 admission uses idle nodes
+and actual scheduling: Slurm's test-only start estimate can miss backfill
+opportunities. If a borrowed job still cannot start after 60 seconds, it is
+withdrawn only while pending and only a confirmed
+never-started job continues through the fallback routes. A started or failed test is never rerun on
+another cluster. Reports retain the exact source SHA and effective GPU runner.
+
+B200 overflow reuses `run-ci-task-matrix.yml` and the ordinary B200 1-GPU and
+2-GPU runner labels. Tasks keep their original selection, device count, source
+checkout and artifacts. Four repository-wide concurrency groups each hold an
+entire pack of at most four GPUs, so both task sizes share a **16-GPU concurrent
+borrow limit across workflow runs**. `queue: max` preserves pending packs;
+concurrency groups are not scoped to a PR or workflow run.
+
+ARC and Kubernetes allocate available B200 GPUs through the existing runner
+pools. If capacity fills before a fallback starts, it waits in the normal B200
+queue. A selected B200 pack is not retried on GB200 after a failure. Enabling
+this option requires the ordinary 1-GPU and 2-GPU runner labels to be provisioned
+on the B200 hosts intended for borrowing; no additional dispatcher is needed.
+
 ### B300 DeepSWE
 
 `B300 DeepSWE` is a manual, single-node 8-GPU workflow for Kimi K3. It starts
@@ -862,6 +909,9 @@ with `TS_CI_ARTIFACT_ROOT`, `TS_CI_CACHE_DIR`, or
 Slurm containers set `FLASHINFER_WORKSPACE_BASE` so FlashInfer's C++ and
 CuTe-DSL JIT artifacts use the shared cache. FlashInfer appends
 `.cache/flashinfer` to this base; `XDG_CACHE_HOME` alone does not redirect it.
+They also set `TRITON_CACHE_DIR` to `triton` in the shared cache, since Triton
+otherwise caches under the container's discarded home directory and every task
+would compile its kernels cold.
 
 The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.5 by image digest.
 CUDA job setup installs FlashInfer 0.7.6 and cuDNN Frontend 1.33.0 from
