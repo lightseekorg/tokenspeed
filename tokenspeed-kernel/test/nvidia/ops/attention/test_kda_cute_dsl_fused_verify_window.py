@@ -415,7 +415,9 @@ def test_serving_batches_reuse_one_compiled_kernel(packed, monkeypatch):
         lambda *args: copy_records.append(args[-2]) or compile_kernel(*args),
     )
     buckets = _compile_buckets(8, packed=packed)
-    assert packed or not any(copies for *_, copies in buckets)
+    # SM107 keeps 64-row tiles only past one CTA per SM, so no batch copies records there.
+    sm107 = torch.cuda.get_device_capability() == (10, 7)
+    assert any(copies for *_, copies in buckets) == (packed and not sm107)
 
     def fused(batch, seed, copies):
         x = _inputs(batch, 8, seed=seed)
