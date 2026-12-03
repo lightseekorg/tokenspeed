@@ -3675,20 +3675,23 @@ def _quantize_store_kv_fp4_kernel(
             payload_ptr = v_dst_ptr + slot * v_dst_row_stride + h * v_dst_head_stride
         else:
             payload_ptr = k_dst_ptr + slot * k_dst_row_stride + h * k_dst_head_stride
+        tl.store(payload_ptr + half, packed.reshape(HEAD_DIM // 2), mask=slot > 0)
+        scale_bytes = scale_byte.reshape(HEAD_DIM // 16)
+        # Store scales inside each branch so AMD can lower each pointer separately.
         if INLINE_SCALES:
-            scale_ptr = payload_ptr + HEAD_DIM // 2 + sf_off
+            tl.store(payload_ptr + HEAD_DIM // 2 + sf_off, scale_bytes, mask=slot > 0)
         elif is_v == 1:
             scale_ptr = (
                 v_sf_ptr
                 + h * v_sf_head_stride
                 + _fp4_value_scale_offset(slot, sf_off, v_sf_row_stride, HEAD_DIM // 16)
             )
+            tl.store(scale_ptr, scale_bytes, mask=slot > 0)
         else:
             scale_ptr = (
                 k_sf_ptr + slot * k_sf_row_stride + h * k_sf_head_stride + sf_off
             )
-        tl.store(payload_ptr + half, packed.reshape(HEAD_DIM // 2), mask=slot > 0)
-        tl.store(scale_ptr, scale_byte.reshape(HEAD_DIM // 16), mask=slot > 0)
+            tl.store(scale_ptr, scale_bytes, mask=slot > 0)
 
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
