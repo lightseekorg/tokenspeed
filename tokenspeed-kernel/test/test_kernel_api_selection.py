@@ -6506,7 +6506,7 @@ _CASES = [
         "cdna5",
         "attention",
         "mla_project_value",
-        "gluon_mla_project_value_k_major_gfx1250",
+        "gluon_grouped_mla_project_value_gfx1250",
         lambda: _attention_mla_project_value_amd(k_major=True),
         id_suffix="k-major",
     ),
@@ -6515,7 +6515,7 @@ _CASES = [
         "cdna5",
         "attention",
         "mla_project_value",
-        "gluon_mla_project_value_k_major_gfx1250",
+        "gluon_grouped_mla_project_value_gfx1250",
         lambda: _attention_mla_project_value_amd(batch=8, use_gate=True, k_major=True),
         id_suffix="k-major-batch8-strided-gate",
     ),
@@ -6524,11 +6524,22 @@ _CASES = [
         "cdna5",
         "attention",
         "mla_project_value",
-        "gluon_mla_project_value_k_major_gfx1250",
+        "gluon_grouped_mla_project_value_gfx1250",
         lambda: _attention_mla_project_value_amd(
             batch=128, heads=16, use_gate=True, k_major=True
         ),
         id_suffix="k-major-batch128",
+    ),
+    _case(
+        _is_cdna5,
+        "cdna5",
+        "attention",
+        "mla_project_value",
+        "gluon_grouped_mla_project_value_gfx1250",
+        lambda: _attention_mla_project_value_amd(
+            batch=2048, use_gate=True, k_major=True
+        ),
+        id_suffix="k-major-batch2048-strided-gate",
     ),
     _case(
         _is_cdna5,
