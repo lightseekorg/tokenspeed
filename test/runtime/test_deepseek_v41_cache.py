@@ -2080,6 +2080,58 @@ def _assert_global_page_contents(
     )
 
 
+def _assert_replay_wait_scope(
+    harness: _V41ReplayHarness,
+    replay_ids: torch.Tensor,
+    expected_result: torch.Tensor,
+    *,
+    bucket: int,
+    per_layer: bool,
+) -> None:
+    """Distinguish per-layer from whole-load replay waits via stream progress.
+
+    Releases every layer before the last immediately while holding back the
+    unrelated final layer on the load stream. A per-layer wait completes replay
+    before the final layer finishes; a whole-load wait stalls until it does.
+    """
+    from tokenspeed.runtime.utils.common import maybe_inference_mode
+
+    tracker = harness.pool.layerwise_load_tracker
+    load = tracker.begin_load()
+    events = tracker.event_sets[load]
+    events.layer_ready_flags = None
+    events.wait_layer_ready = None
+    events.layer_done_events = [
+        torch.cuda.Event() for _ in range(harness.pool.layer_num)
+    ]
+    load_stream = harness.executor.load_stream
+    replay_stream = torch.cuda.Stream()
+    load_stream.wait_stream(torch.cuda.current_stream())
+    replay_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(load_stream):
+        for layer in range(harness.pool.layer_num):
+            if layer == harness.pool.layer_num - 1:
+                torch.cuda._sleep(400_000_000)
+            events.layer_done_events[layer].record()
+    late_done = events.layer_done_events[-1]
+    tracker.set_consumers(load)
+    replay_done = torch.cuda.Event()
+    with torch.cuda.stream(replay_stream), maybe_inference_mode():
+        result = harness.owner.replay(
+            harness.ctx,
+            replay_ids,
+            buckets=(bucket, None),
+        )
+        replay_done.record(replay_stream)
+    replay_done.synchronize()
+    if per_layer:
+        assert not late_done.query()
+    else:
+        assert late_done.query()
+    torch.cuda.synchronize()
+    assert torch.equal(result, expected_result)
+
+
 @pytest.mark.parametrize(
     ("tracker_at_capture", "declared"), [(True, True), (False, True), (True, False)]
 )
@@ -2091,14 +2143,13 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
     A Host tail hit loads the global R1 block into page 2 while a captured
     prefill segment writes new rows into its upper half via ``write_global``.
     With the H2D held back on the load stream, the replay must wait before the
-    segment (using the noted layerwise wait when declared and captured with the
-    tracker, or the whole-load wait otherwise) so the late H2D never overwrites
+    segment (using a per-layer wait when declared and captured with the
+    tracker, or a whole-load wait otherwise) so the late H2D never overwrites
     the written rows.
     """
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     ts = pytest.importorskip("tokenspeed_engine.scheduler")
-    from contextlib import nullcontext
 
     from tokenspeed.runtime.execution.memory_delta import (
         NULL_MEMORY_DELTA_OBSERVER,
@@ -2161,13 +2212,6 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
             ):
                 owner.capture(None, entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
 
-            capture, _ = owner._captures[bucket, None]
-            if tracker_at_capture and declared:
-                assert len(capture.segment_waits) == 1
-                assert [layer for _, layer in capture.segment_waits[0]] == [owner_layer]
-            else:
-                assert [bool(waits) for waits in capture.segment_waits] == [False]
-
             pool.arena.zero_blocks({R1: np.asarray([page])})
             with torch.cuda.stream(harness.executor.load_stream):
                 torch.cuda._sleep(200_000_000)
@@ -2176,20 +2220,9 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
                 None,
                 cache_ops=[_ReplayLoadBackOp(3, [harness.r1_group], 1, page)],
             )
-            replay_guard = (
-                patch.object(
-                    pool.layerwise_load_tracker,
-                    "wait_for_all_layers",
-                    side_effect=AssertionError(
-                        "declared replay must use noted layer waits"
-                    ),
-                )
-                if tracker_at_capture and declared
-                else nullcontext()
-            )
             replay_ids = torch.ones(bucket, dtype=torch.int64, device="cuda")
             expected_result = harness.inner_model.embed_tokens(replay_ids) * 2
-            with replay_guard, maybe_inference_mode():
+            with maybe_inference_mode():
                 result = owner.replay(
                     harness.ctx,
                     replay_ids,
@@ -2202,6 +2235,13 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
             assert torch.equal(result, expected_result)
             _assert_global_page_contents(
                 backend, staged, page=page, hit=hit, tail_slots=tail_slots
+            )
+            _assert_replay_wait_scope(
+                harness,
+                replay_ids,
+                expected_result,
+                bucket=bucket,
+                per_layer=tracker_at_capture and declared,
             )
             assert pool.layerwise_load_tracker.consumer_indices
             handle.execute(ts.ExecutionPlan(), None, cache_ops=[])
