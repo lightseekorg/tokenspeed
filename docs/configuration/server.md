@@ -573,6 +573,13 @@ use one task in environments with tight thread or virtual-memory limits.
 These options affect all PyTorch pinned allocations, including the snapshot
 pool. They do not bind CPUs or memory to NUMA nodes.
 
+On NVIDIA, TokenSpeed binds the Host L2 and snapshot pools to the host NUMA
+node the GPU reports (`CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`; this needs libnuma).
+Binding reclaims that node's page cache, such as checkpoint files just read,
+instead of placing pages on another node, where the GPU's write-through stores
+run several times slower and stall its other kernels meanwhile. Pages that
+PyTorch's parallel registration threads touch keep those threads' policy.
+
 The L2 buffer uses a 4 KiB-aligned view when the Disk tier requires direct I/O
 alignment, or on NVIDIA with the native allocator and registration enabled.
 Its alignment padding is included in the Host memory budget. Both ratio and

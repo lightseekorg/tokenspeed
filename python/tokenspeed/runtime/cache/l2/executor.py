@@ -61,6 +61,7 @@ from typing import NamedTuple
 import numpy as np
 import torch
 from tokenspeed_engine.scheduler import Cache
+from tokenspeed_kernel import host_memory
 from tokenspeed_kernel.ops.kvcache.host_transfer import (
     BlockTransferBatch,
     HostTransferWorkspace,
@@ -581,6 +582,12 @@ class HostCacheExecutor:
             f"rank share={share_bytes / 1e9:.2f} GB"
         )
 
+        # A GPU's stores to the other node's pages are several times slower and stall its kernels.
+        host_node = (
+            host_memory.host_numa_node(torch.cuda.current_device())
+            if self.layout.buffers[0].device.type == "cuda"
+            else None
+        )
         self.host_storage: HostCacheStorage | None = None
         self.block_owners: BlockOwnerTranslation | None = None
         self._transfer_geometry = None
@@ -593,6 +600,7 @@ class HostCacheExecutor:
                 align_host_buffer=align_host_buffer,
                 register_chunk_bytes=host_register_chunk_bytes,
                 register_serialize=host_register_serialize,
+                numa_node=host_node,
             )
             # Scheduler block ids on both ends of every L2 copy to this rank's
             # local ids.
@@ -621,6 +629,7 @@ class HostCacheExecutor:
                 align_host_buffer=False,
                 register_chunk_bytes=0,
                 register_serialize=False,
+                numa_node=host_node,
             )
             self.snapshot_block_owners = BlockOwnerTranslation.for_host_pool(
                 self.layout,
@@ -637,7 +646,8 @@ class HostCacheExecutor:
         if l2_tier:
             logger.info(
                 f"Allocated {l2_bytes / 1000000000.0:.2f} GB compact Host L2 ("
-                f"{host_lcm_blocks!s} LCM blocks, {host_lcm_block_bytes!s} bytes/block)",
+                f"{host_lcm_blocks!s} LCM blocks, {host_lcm_block_bytes!s} bytes/block, "
+                f"NUMA node {host_node!s})",
             )
         if attn_tp_rank == 0:
             logger.info(

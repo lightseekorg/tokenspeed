@@ -250,6 +250,7 @@ class HostCacheStorage:
         align_host_buffer: bool,
         register_chunk_bytes: int,
         register_serialize: bool,
+        numa_node: int | None,
     ):
         """
         Args:
@@ -263,6 +264,8 @@ class HostCacheStorage:
                 block_alignment must divide that alignment.
             register_chunk_bytes: Maximum CUDA registration size; zero uses PyTorch.
             register_serialize: Whether to serialize registration across workers.
+            numa_node: Host NUMA node the buffer's pages are bound to, the one
+                of the GPU that copies it; None keeps the thread's policy.
         """
         if num_host_lcm_blocks <= 0:
             raise ValueError("num_host_lcm_blocks must be > 0")
@@ -308,6 +311,7 @@ class HostCacheStorage:
             align=align_host_buffer,
             register_chunk_bytes=self.register_chunk_bytes,
             serialize=register_serialize,
+            numa_node=numa_node,
         )
         if self.host_buffer.data_ptr() == 0 or not self.host_buffer.is_pinned():
             raise RuntimeError(
