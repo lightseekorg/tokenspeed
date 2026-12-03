@@ -251,7 +251,7 @@ class DcpValueTail:
         ``partials`` and their natural-log ``lse`` merge into a new contiguous
         ``[rows, heads, 512]`` BF16 latent: the bits of the records all-to-all
         and ``combine_dcp_attention_partials``. Calls share the mailbox with
-        :meth:`__call__`; every rank of the group makes the same calls, see
+        :meth:`__call__`; every rank of the group makes the same calls; see
         :meth:`serves_merge`.
 
         Raises:
