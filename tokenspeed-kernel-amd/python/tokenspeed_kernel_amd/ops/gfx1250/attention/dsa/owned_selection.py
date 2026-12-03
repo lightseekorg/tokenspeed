@@ -29,6 +29,8 @@ from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
 )
 
 _RADIX_SCHEDULE = (11, 11, 10)
+# The first pass buckets the exponent bits, where nearby scores collide.
+_FIRST_PASS_REPLICAS = 4
 _WARP_SIZE = 32
 _NUM_WARPS = 16
 # A row's candidates from every rank stay in registers: 32 per lane.
@@ -62,6 +64,7 @@ def _select_owned_from_gathered_kernel(
     RADIX1_BITS: gl.constexpr,
     RADIX2_BITS: gl.constexpr,
     MAX_BUCKETS: gl.constexpr,
+    REPLICAS: gl.constexpr,
 ):
     # One program per row holds every rank's WIDTH candidate scores of the
     # row (NaN as -inf). Three radix passes over their keys, which order
@@ -79,13 +82,18 @@ def _select_owned_from_gathered_kernel(
     histogram_layout: gl.constexpr = _vector_layout(
         NUM_WARPS, (MAX_BUCKETS + LANES - 1) // LANES
     )
+    SLOTS: gl.constexpr = MAX_BUCKETS * REPLICAS
+    slot_layout: gl.constexpr = _vector_layout(NUM_WARPS, (SLOTS + LANES - 1) // LANES)
     shared_histogram = gl.allocate_shared_memory(
         gl.int32,
-        [MAX_BUCKETS],
-        gl.PaddedSharedLayout.with_identity_for([[MAX_BUCKETS, 1]], [MAX_BUCKETS], [0]),
+        [SLOTS],
+        gl.PaddedSharedLayout.with_identity_for([[SLOTS, 1]], [SLOTS], [0]),
     )
     column = gl.arange(0, COLUMNS, layout=all_layout)
     source = column // WIDTH
+    # Lanes of one wave that share a first-pass bucket would serialize on one
+    # LDS word; adjacent replicas put them in different banks.
+    replica = (column // (COLUMNS // LANES)) & (REPLICAS - 1)
     values = gl.amd.cdna5.buffer_load(
         ptr=scores, offsets=source * rank_stride + row * WIDTH + column % WIDTH
     )
@@ -106,19 +114,27 @@ def _select_owned_from_gathered_kernel(
         elif pass_index == 2:
             radix_bits = RADIX2_BITS
             shift = 0
-        shared_histogram.store(
-            gl.zeros([MAX_BUCKETS], gl.int32, layout=histogram_layout)
-        )
-        match = live
-        if pass_index != 0:
-            match = match & ((keys >> (shift + radix_bits)) == prefix)
-        shared_histogram.atomic_scatter_add(
-            ones,
-            ((keys >> shift) & ((1 << radix_bits) - 1)).to(gl.int32),
-            axis=0,
-            mask=match,
-        )
-        counted = shared_histogram.load(histogram_layout)
+        bucket = ((keys >> shift) & ((1 << radix_bits) - 1)).to(gl.int32)
+        if pass_index == 0:
+            shared_histogram.store(gl.zeros([SLOTS], gl.int32, layout=slot_layout))
+            shared_histogram.atomic_scatter_add(
+                ones, bucket * REPLICAS + replica, axis=0, mask=live
+            )
+            counted = gl.sum(
+                shared_histogram.load(slot_layout).reshape([MAX_BUCKETS, REPLICAS]),
+                axis=1,
+            )
+            counted = gl.convert_layout(counted, histogram_layout)
+        else:
+            histogram = shared_histogram.slice(0, MAX_BUCKETS)
+            histogram.store(gl.zeros([MAX_BUCKETS], gl.int32, layout=histogram_layout))
+            histogram.atomic_scatter_add(
+                ones,
+                bucket,
+                axis=0,
+                mask=live & ((keys >> (shift + radix_bits)) == prefix),
+            )
+            counted = histogram.load(histogram_layout)
         if pass_index == 0:
             live_count = gl.sum(counted, axis=0)
             remaining = gl.minimum(live_count, WIDTH)
@@ -285,6 +301,7 @@ def gluon_dsa_select_owned_from_gathered_gfx1250(
             RADIX1_BITS=_RADIX_SCHEDULE[1],
             RADIX2_BITS=_RADIX_SCHEDULE[2],
             MAX_BUCKETS=1 << max(_RADIX_SCHEDULE),
+            REPLICAS=_FIRST_PASS_REPLICAS,
             num_warps=_NUM_WARPS,
         )
     return out, lens_out
