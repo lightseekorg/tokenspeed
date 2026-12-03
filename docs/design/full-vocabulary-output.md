@@ -2,8 +2,11 @@
 
 An opt-in request can retain head and tail scores from the target model's
 original full-vocabulary logits. The launch configuration fixes the head width
-with `--full-vocab-top-k K` and explicitly selects the block-sum-exp provider with
-`--full-vocab-top-k-solution SOLUTION`. Output logprobs and a blockwise logprob
+with `--full-vocab-top-k K`. The block-sum-exp provider follows the same kernel
+registry selection as ordinary blockwise logprobs, including registry overrides;
+there is no separate full-vocabulary provider option. Pin a shared provider through
+the registry when required by the deployment's numerical contract.
+Output logprobs and a blockwise logprob
 order are required. Pipeline parallelism, sharded sampling, synthetic acceptance
 and synthetic harness output tokens are rejected. Adaptive DSPARK is also rejected
 at startup: its packed target-query rows do not preserve the fixed-width mapping
