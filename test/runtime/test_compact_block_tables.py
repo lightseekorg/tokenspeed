@@ -415,25 +415,26 @@ def test_total_table_elements_must_fit_int32_before_allocation():
         )
 
 
-def test_ragged_windows_rebuild_absolute_padding():
+@pytest.mark.parametrize("rows", [1, 2])
+def test_ragged_windows_rebuild_absolute_padding(rows):
     from tokenspeed.runtime.engine.scheduler_utils import (
         packed_block_tables_from_forward_op,
     )
 
     op = _window_op(
-        np.array([[4, 5], [6, -1]], dtype=np.int32),
+        np.array([[4, 5], [6, -1]], dtype=np.int32)[:rows],
         3,
-        np.array([[1, 3], [0, 1]], dtype=np.int32),
+        np.array([[1, 3], [0, 1]], dtype=np.int32)[:rows],
     )
     result = packed_block_tables_from_forward_op(
         op,
         "cpu",
         host_tables=True,
-        num_reqs=2,
+        num_reqs=rows,
         expected_group_ids=("full",),
         max_page_id=8,
     )
-    expected = [[0, 4, 5], [6, -1, -1]]
+    expected = [[0, 4, 5], [6, -1, -1]][:rows]
     assert result.tables["full"].tolist() == expected
     assert result.tables_cpu["full"].tolist() == expected
 

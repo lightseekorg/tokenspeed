@@ -35,6 +35,11 @@ kernel, whose programs stride over a row's tiles; other devices (including
 Ascend) run the same fill in tensor ops. The reference is
 `torch_expand_block_table_rows` in `numerics/torch/metadata.py`.
 
+The scheduler bridge on Ascend writes holes, windows and padding directly
+into the shared pinned host buffer before one upload. Short batches and
+ragged windows use slices of the destination, avoiding a table-sized
+temporary even when a long sliding-window prefix is mostly holes.
+
 # Last accepted rows
 
 `gather_last_accepted_rows` copies each request's last accepted row out of a

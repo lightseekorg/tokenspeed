@@ -1103,12 +1103,19 @@ def _stage_packed_tables(packable, total: int, *, pin_memory: bool) -> torch.Ten
         host = staged_np[offset : offset + size].reshape(shape)
         if width == columns:
             np.copyto(host, arr)
+        elif rows == 1:
+            start = int(first[0])
+            host[:, :start] = 0
+            host[:, start : start + width] = arr
+            host[:, start + width :] = -1
         else:
-            for row, start_raw in enumerate(first):
+            # Write each slice once, including long null prefixes, without
+            # broadcasting a table-sized temporary on the decode thread.
+            for destination, source, start_raw in zip(host, arr, first, strict=True):
                 start = int(start_raw)
-                host[row, :start] = 0
-                host[row, start : start + width] = arr[row]
-                host[row, start + width :] = -1
+                destination[:start] = 0
+                destination[start : start + width] = source
+                destination[start + width :] = -1
     return staged
 
 
