@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable
 
@@ -28,6 +28,7 @@ from pipeline import (
     resolve_optional_for_label,
     validate_gb300_runner_alias,
 )
+from slurm_pack_admission import BORROW_COMMENT, gb300_pack_slot, pack_started
 
 GPU_RE = re.compile(r"(?:^|-)([1-9]\d*)gpu(?:-|$)")
 TASK_TYPES = {"ut", "eval", "perf"}
@@ -783,12 +784,21 @@ def render_pack_script(
 set -euo pipefail
 run={shlex.quote(str(run_root))}/"$SLURM_JOB_ID"
 mkdir -p "$run"
+touch "$run/started"
 export pack_cpus_per_task=$((SLURM_CPUS_ON_NODE / {slots_per_node}))
 node_memory=$(scontrol show node "$SLURMD_NODENAME" -o | awk '
   {{ for (i=1; i<=NF; i++) if ($i ~ /^RealMemory=/) {{ split($i, a, "="); print a[2] }} }}')
 export pack_mem_per_task=$((node_memory / {slots_per_node}))
 ((pack_cpus_per_task > 0 && pack_mem_per_task > 0))
 pids=()
+"""
+    if packed[0].task.runner.startswith("gb300-"):
+        # Concurrent cold imports race in the GB300 Enroot cache. Populate it
+        # once on this exclusive node before starting the independent steps.
+        script += f"""
+srun --nodes=1 --ntasks=1 --gres=none --kill-on-bad-exit=1 \\
+  --container-image={shlex.quote(image)} --no-container-entrypoint \\
+  --no-container-mount-home --container-remap-root true
 """
     for slot, item in enumerate(packed):
         child = render_script(
@@ -824,6 +834,8 @@ def submit(
     artifact_root: Path,
     args: argparse.Namespace,
     commit: str,
+    *,
+    comment: str | None = None,
 ) -> Submission:
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "-", task.name).strip("-")
     unique = f"{commit[:12]}-{time.time_ns()}"
@@ -853,6 +865,8 @@ def submit(
         command.append(f"--time={args.time}")
     if args.nodelist:
         command.append(f"--nodelist={args.nodelist}")
+    if comment is not None:
+        command.extend([f"--comment={comment}", "--no-requeue"])
     command.append(f"--wrap={shlex.join(['bash', str(script_path)])}")
 
     if args.render:
@@ -1229,6 +1243,12 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         type=Path,
         help="JSON list of up to four B200 1-GPU or two B200 2-GPU unit tests per GB200 node.",
     )
+    parser.add_argument(
+        "--pack-cluster",
+        choices=("gb200", "gb300"),
+        default="gb200",
+        help="GB300 packs borrow idle capacity with a shared two-node limit.",
+    )
     parser.add_argument("--runner", action="append")
     parser.add_argument(
         "--runner-alias",
@@ -1296,7 +1316,9 @@ def commit_worktree(repo: Path, commit: str):
             git(repo, "worktree", "remove", "--force", str(checkout))
 
 
-def capacity_available(tasks: list[Task], args: argparse.Namespace) -> bool:
+def capacity_available(
+    tasks: list[Task], args: argparse.Namespace, *, estimate_start: bool = True
+) -> bool:
     # Deduplicate nodes repeated across partitions. A scheduler probe also checks
     # account/QOS/reservations without allocating or submitting a real job.
     rows = subprocess.run(
@@ -1319,6 +1341,10 @@ def capacity_available(tasks: list[Task], args: argparse.Namespace) -> bool:
         suitable = [n for n, gpus in idle.items() if gpus >= task.gpus]
         if len(suitable) < task.nodes:
             return False
+        for node in suitable[: task.nodes]:
+            del idle[node]
+        if not estimate_start:
+            continue
         probe = subprocess.run(
             [
                 "sbatch",
@@ -1342,8 +1368,6 @@ def capacity_available(tasks: list[Task], args: argparse.Namespace) -> bool:
             > time.time() + 60
         ):
             return False
-        for node in suitable[: task.nodes]:
-            del idle[node]
     return True
 
 
@@ -1378,10 +1402,30 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
     ):
         raise ValueError("--task-pack cannot be combined with task selection filters")
     packed = load_task_pack(repo, args.task_pack) if args.task_pack else None
+    borrow = args.pack_cluster == "gb300"
+    if borrow:
+        if not packed or not args.wait or args.render:
+            raise ValueError("GB300 borrowing requires --task-pack and --wait")
+        packed = [
+            replace(
+                item,
+                task=load_task(
+                    repo,
+                    item.task.config,
+                    item.task.runner,
+                    f"gb300-{item.task.gpus}gpu",
+                ),
+            )
+            for item in packed
+        ]
     tasks = [item.task for item in packed] if packed else select_tasks(args, repo)
     if packed:
         allocation = Task(
-            "task-pack", f"ut-{packed[0].task.gpus}gpu-pack", "ut", "gb200-4gpu", 4
+            "task-pack",
+            f"ut-{packed[0].task.gpus}gpu-pack",
+            "ut",
+            f"{args.pack_cluster}-4gpu",
+            4,
         )
     if args.list:
         print_tasks(tasks)
@@ -1398,14 +1442,23 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
                 base=git(repo, "rev-parse", "HEAD^1"),
             )
         report_dir.joinpath("source.json").write_text(json.dumps(provenance))
-    if args.require_idle and not capacity_available(
-        [allocation] if packed else tasks, args
-    ):
+
+    def unavailable() -> int:
+        print(
+            "No opportunistic capacity; keep this pack on the GB200 route.", flush=True
+        )
         if report_dir:
             report_dir.joinpath("availability.json").write_text(
                 json.dumps({"source_sha": commit, "availability": "unavailable"})
             )
         return 0
+
+    if (
+        args.require_idle
+        and not borrow
+        and not capacity_available([allocation] if packed else tasks, args)
+    ):
+        return unavailable()
     print_target(repo, source_pr, commit)
     print(f"Selected tasks: {len(tasks)}", flush=True)
     for task in tasks:
@@ -1418,15 +1471,31 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
         source = snapshot(repo, artifact_root, commit)
         cache.mkdir(parents=True, exist_ok=True)
     if packed:
-        allocation_job = submit(
-            allocation,
-            render_pack_script(
-                packed, source, artifact_root / "runs", cache, args.container_image
-            ),
-            artifact_root,
-            args,
-            commit,
-        )
+        with (
+            gb300_pack_slot(artifact_root) if borrow else contextlib.nullcontext(True)
+        ) as slot:
+            # Slurm's test-only estimate can be hours late even when a real
+            # submission starts in the next backfill cycle. Use idle nodes and
+            # a bounded real admission window for borrowed packs instead.
+            if not slot or (
+                borrow
+                and not capacity_available([allocation], args, estimate_start=False)
+            ):
+                return unavailable()
+            allocation_job = submit(
+                allocation,
+                render_pack_script(
+                    packed, source, artifact_root / "runs", cache, args.container_image
+                ),
+                artifact_root,
+                args,
+                commit,
+                comment=BORROW_COMMENT if borrow else None,
+            )
+        if borrow and not pack_started(
+            allocation_job.job_id, artifact_root / "runs", timeout=60
+        ):
+            return unavailable()
         submitted = [
             Submission(
                 item.task,
