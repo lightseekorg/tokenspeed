@@ -448,15 +448,18 @@ def _partial_launch_metadata(grid, kernel, args):
     """Report the modeled HBM traffic of one dual-partial launch to Proton.
 
     Every token reads its snapshots and writes two FP32 accumulator rows; the
-    two score vectors are read once.
+    two score vectors are read once. A combine also reads each token's prefix
+    and FP32 partial and writes its mix, and reads two more vectors.
     """
     tokens = grid[0]
     hidden = args["H"]
     blocks = args["NUM_BLOCKS"]
+    combine = args["COMBINE"]
     return {
-        "name": f"{kernel.name}_n{blocks}",
-        "flops": tokens * hidden * 10 * blocks,
-        "bytes": tokens * hidden * (2 * blocks + 8) + 4 * hidden,
+        "name": f"{kernel.name}_n{blocks}" + ("_combine" if combine else ""),
+        "flops": tokens * hidden * (10 * blocks + (10 if combine else 0)),
+        "bytes": tokens * hidden * (2 * blocks + 8 + (8 if combine else 0))
+        + (8 if combine else 4) * hidden,
     }
 
 
@@ -481,6 +484,115 @@ def _store_partial(
     gl.store(sum_ptr + token, gl.sum(weights, axis=0))
 
 
+@gluon.jit
+def _load_combine_operands(
+    prefix,
+    combine_weight,
+    output_rms_weight,
+    combine_max,
+    combine_sum,
+    combine_accumulator,
+    token,
+    pairs,
+    pair_mask,
+    stride_prefix_t: gl.constexpr,
+    H: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """Issue the combine's loads: prefix words, block partial and weights."""
+    prefix_words = cdna5.buffer_load(
+        prefix.to(gl.pointer_type(gl.int32)),
+        (token * (stride_prefix_t // 2) + pairs).to(gl.int32),
+        mask=pair_mask,
+        other=0,
+    )
+    element_layout: gl.constexpr = gl.BlockedLayout(
+        [2 * _WORDS], [32], [NUM_WARPS], [0]
+    )
+    elements = gl.arange(0, 2 * _BLOCK_P, layout=element_layout)
+    accumulator = cdna5.buffer_load(
+        combine_accumulator, token * H + elements, mask=elements < H, other=0.0
+    )
+    block_max = gl.load(combine_max + token)
+    block_sum = gl.load(combine_sum + token)
+    weight_words = cdna5.buffer_load(
+        combine_weight.to(gl.pointer_type(gl.int32)),
+        pairs.to(gl.int32),
+        mask=pair_mask,
+        other=0,
+    )
+    out_words = cdna5.buffer_load(
+        output_rms_weight.to(gl.pointer_type(gl.int32)),
+        pairs.to(gl.int32),
+        mask=pair_mask,
+        other=0,
+    )
+    return prefix_words, accumulator, block_max, block_sum, weight_words, out_words
+
+
+@gluon.jit
+def _combine_prefix(
+    prefix_words,
+    accumulator,
+    block_max,
+    block_sum,
+    weight_words,
+    out_words,
+    output,
+    combine_eps,
+    output_eps,
+    token,
+    pairs,
+    pair_mask,
+    stride_output_t: gl.constexpr,
+    H: gl.constexpr,
+):
+    """Fold the prefix into a block partial and store the out-normed mix:
+    ``attnres_combine``'s math (one term, BF16-rounded mix, output RMSNorm)."""
+    weight_even, weight_odd = _unpack(weight_words)
+    out_even, out_odd = _unpack(out_words)
+    accumulator_even, accumulator_odd = gl.split(gl.reshape(accumulator, [_BLOCK_P, 2]))
+    accumulator_even = gl.convert_layout(accumulator_even, pairs.type.layout)
+    accumulator_odd = gl.convert_layout(accumulator_odd, pairs.type.layout)
+    prefix_even, prefix_odd = _unpack(prefix_words)
+    square_sum, dot = gl.reduce(
+        (
+            prefix_even * prefix_even + prefix_odd * prefix_odd,
+            prefix_even * weight_even + prefix_odd * weight_odd,
+        ),
+        0,
+        _add_pair,
+    )
+    score = dot * gl.rsqrt(square_sum / H + combine_eps)
+    mix_max = gl.maximum(block_max, score)
+    correction = gl.exp(block_max - mix_max)
+    prefix_weight = gl.exp(score - mix_max)
+    inverse_sum = 1.0 / (block_sum * correction + prefix_weight)
+    mixed_even = (accumulator_even * correction + prefix_weight * prefix_even) * (
+        inverse_sum
+    )
+    mixed_odd = (accumulator_odd * correction + prefix_weight * prefix_odd) * (
+        inverse_sum
+    )
+    # Preserve the AttnRes BF16 boundary before output RMSNorm.
+    mixed_even = mixed_even.to(gl.bfloat16).to(gl.float32)
+    mixed_odd = mixed_odd.to(gl.bfloat16).to(gl.float32)
+    inverse_rms = gl.rsqrt(
+        gl.div_rn(
+            gl.sum(mixed_even * mixed_even + mixed_odd * mixed_odd, axis=0),
+            gl.full([], H, gl.float32),
+        )
+        + output_eps
+    )
+    _store_pairs(
+        output,
+        token * (stride_output_t // 2) + pairs,
+        pair_mask,
+        mixed_even * inverse_rms * out_even,
+        mixed_odd * inverse_rms * out_odd,
+    )
+
+
 @gluon.jit(launch_metadata=_partial_launch_metadata)
 def gluon_attn_res_partial_dual_gfx1250(
     block_residual,
@@ -493,18 +605,35 @@ def gluon_attn_res_partial_dual_gfx1250(
     sum_b,
     accumulator_b,
     eps,
+    prefix,
+    combine_weight,
+    output_rms_weight,
+    combine_max,
+    combine_sum,
+    combine_accumulator,
+    output,
+    combine_eps,
+    output_eps,
     stride_block_t: gl.constexpr,
     stride_block_n: tl.int64,
+    stride_prefix_t: gl.constexpr,
+    stride_output_t: gl.constexpr,
     H: gl.constexpr,
     NUM_BLOCKS: gl.constexpr,
     BLOCK_ROWS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    COMBINE: gl.constexpr,
 ):
     # Both block-side softmax partials of one token in the forward kernel's
     # tile: every snapshot load issues up front, one reduction yields each
     # row's square sum and both score dots, and both weighted sums are
     # lane-local. Each side stores the unnormalized (max, sum, accumulator)
     # that the AttnRes combine folds with the prefix candidate.
+    #
+    # COMBINE also runs that combine for this token's own input, whose block
+    # partial may sit in side B's buffers: its loads issue ahead of the
+    # snapshots', so it finishes while they are in flight, and the barrier
+    # keeps the partial stores behind every wave's reads.
     token = gl.program_id(0)
     tile_layout: gl.constexpr = gl.BlockedLayout(
         [BLOCK_ROWS, _WORDS], [1, 32], [1, NUM_WARPS], [1, 0]
@@ -513,6 +642,28 @@ def gluon_attn_res_partial_dual_gfx1250(
     row_layout: gl.constexpr = gl.SliceLayout(1, tile_layout)
     pairs = gl.arange(0, _BLOCK_P, layout=pair_layout)
     pair_mask = pairs < H // 2
+    if COMBINE:
+        (
+            prefix_words,
+            combine_partial,
+            combine_partial_max,
+            combine_partial_sum,
+            combine_words,
+            out_words,
+        ) = _load_combine_operands(
+            prefix,
+            combine_weight,
+            output_rms_weight,
+            combine_max,
+            combine_sum,
+            combine_accumulator,
+            token,
+            pairs,
+            pair_mask,
+            stride_prefix_t,
+            H,
+            NUM_WARPS,
+        )
     words = _snapshot_tile(
         block_residual,
         token * (stride_block_t // 2) + pairs,
@@ -524,6 +675,24 @@ def gluon_attn_res_partial_dual_gfx1250(
     )
     a_even, a_odd = _load_pairs(score_weight_a, pairs, pair_mask)
     b_even, b_odd = _load_pairs(score_weight_b, pairs, pair_mask)
+    if COMBINE:
+        _combine_prefix(
+            prefix_words,
+            combine_partial,
+            combine_partial_max,
+            combine_partial_sum,
+            combine_words,
+            out_words,
+            output,
+            combine_eps,
+            output_eps,
+            token,
+            pairs,
+            pair_mask,
+            stride_output_t,
+            H,
+        )
+        gl.barrier()
 
     even, odd = _unpack(words)
     a_even = gl.expand_dims(a_even, 0)
@@ -574,6 +743,30 @@ def gluon_attn_res_partial_dual_gfx1250(
     )
 
 
+def _check_partial_inputs(
+    blocks: torch.Tensor, score_weight_a: torch.Tensor, score_weight_b: torch.Tensor
+) -> None:
+    hidden = blocks.shape[2]
+    if blocks.dtype != torch.bfloat16 or hidden not in {4096, 5120, 6144, 7168, 8192}:
+        raise ValueError(
+            "gfx1250 AttnRes partials require BF16 snapshots with "
+            "H in {4096, 5120, 6144, 7168, 8192}"
+        )
+    if blocks.shape[0] > 11:
+        raise ValueError("gfx1250 AttnRes supports at most 11 block snapshots")
+    if any(
+        w.dtype != torch.bfloat16 or w.shape != (hidden,) or w.stride(0) != 1
+        for w in (score_weight_a, score_weight_b)
+    ):
+        raise ValueError("gfx1250 AttnRes score weights must be contiguous BF16 [H]")
+    if (
+        blocks.stride(2) != 1
+        or any(t.data_ptr() % 4 for t in (blocks, score_weight_a, score_weight_b))
+        or any(stride % 2 for stride in blocks.stride()[:2])
+    ):
+        raise ValueError("gfx1250 AttnRes reads BF16 rows as 4-byte pairs")
+
+
 def attn_res_partial_dual_gfx1250(
     blocks: torch.Tensor,
     score_weight_a: torch.Tensor,
@@ -594,25 +787,8 @@ def attn_res_partial_dual_gfx1250(
             ``sum_k exp(s_k - max) v_k`` over the snapshot scores ``s_k``.
         scratch_b: Side B's outputs, likewise.
     """
+    _check_partial_inputs(blocks, score_weight_a, score_weight_b)
     num_blocks, tokens, hidden = blocks.shape
-    if blocks.dtype != torch.bfloat16 or hidden not in {4096, 5120, 6144, 7168, 8192}:
-        raise ValueError(
-            "gfx1250 AttnRes partials require BF16 snapshots with "
-            "H in {4096, 5120, 6144, 7168, 8192}"
-        )
-    if num_blocks > 11:
-        raise ValueError("gfx1250 AttnRes supports at most 11 block snapshots")
-    if any(
-        w.dtype != torch.bfloat16 or w.shape != (hidden,) or w.stride(0) != 1
-        for w in (score_weight_a, score_weight_b)
-    ):
-        raise ValueError("gfx1250 AttnRes score weights must be contiguous BF16 [H]")
-    if (
-        blocks.stride(2) != 1
-        or any(t.data_ptr() % 4 for t in (blocks, score_weight_a, score_weight_b))
-        or any(stride % 2 for stride in blocks.stride()[:2])
-    ):
-        raise ValueError("gfx1250 AttnRes reads BF16 rows as 4-byte pairs")
     if tokens == 0:
         return
     if num_blocks == 0:
@@ -622,6 +798,7 @@ def attn_res_partial_dual_gfx1250(
             accumulator.zero_()
         return
     num_warps = _partial_num_warps(tokens, num_blocks)
+    # Without COMBINE the combine operands are never read.
     gluon_attn_res_partial_dual_gfx1250[(tokens,)](
         blocks,
         score_weight_a,
@@ -629,14 +806,129 @@ def attn_res_partial_dual_gfx1250(
         *scratch_a,
         *scratch_b,
         float(eps),
+        blocks,
+        score_weight_a,
+        score_weight_a,
+        *scratch_a,
+        blocks,
+        1.0,
+        1.0,
         stride_block_t=blocks.stride(1),
         stride_block_n=blocks.stride(0),
+        stride_prefix_t=0,
+        stride_output_t=0,
         H=hidden,
         NUM_BLOCKS=num_blocks,
         BLOCK_ROWS=triton.next_power_of_2(num_blocks),
         NUM_WARPS=num_warps,
+        COMBINE=False,
         num_warps=num_warps,
     )
+
+
+def attn_res_combine_partial_dual_gfx1250(
+    prefix: torch.Tensor,
+    combine_weight: torch.Tensor,
+    output_rms_weight: torch.Tensor,
+    combine_eps: float,
+    output_eps: float,
+    combine_scratch: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    output: torch.Tensor,
+    blocks: torch.Tensor,
+    score_weight_a: torch.Tensor,
+    score_weight_b: torch.Tensor,
+    eps: float,
+    scratch_a: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    scratch_b: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+) -> torch.Tensor:
+    """``attnres_combine`` and then ``attn_res_partial_dual_gfx1250`` in one
+    launch, one workgroup per token.
+
+    Each token folds ``prefix`` into ``combine_scratch``'s block partial and
+    stores the out-normed mix in ``output`` before it overwrites
+    ``scratch_a``/``scratch_b``, so ``combine_scratch`` may be either of them.
+
+    Args:
+        prefix: BF16 residual rows ``[T, H]``.
+        combine_weight: The combine's ``rms_weight * res_weight``, BF16 ``[H]``.
+        output_rms_weight: Output RMSNorm weight, BF16 ``[H]``.
+        combine_eps: Prefix score RMS epsilon.
+        output_eps: Output RMSNorm epsilon.
+        combine_scratch: FP32 ``(max [T], sum [T], accumulator [T, H])``.
+        output: Contiguous BF16 ``[T, H]`` destination.
+        blocks, score_weight_a, score_weight_b, eps, scratch_a, scratch_b:
+            As for ``attn_res_partial_dual_gfx1250``; at least one snapshot.
+
+    Returns:
+        ``output``.
+    """
+    _check_partial_inputs(blocks, score_weight_a, score_weight_b)
+    num_blocks, tokens, hidden = blocks.shape
+    if num_blocks == 0:
+        raise ValueError("the fused AttnRes combine needs at least one snapshot")
+    if (
+        prefix.dtype != torch.bfloat16
+        or prefix.shape != (tokens, hidden)
+        or prefix.stride(1) != 1
+        or prefix.stride(0) % 2
+        or prefix.data_ptr() % 4
+    ):
+        raise ValueError("gfx1250 AttnRes prefix must be BF16 [T, H] rows of pairs")
+    if (
+        output.dtype != torch.bfloat16
+        or output.shape != (tokens, hidden)
+        or not output.is_contiguous()
+    ):
+        raise ValueError("gfx1250 AttnRes output must be contiguous BF16 [T, H]")
+    if any(
+        w.dtype != torch.bfloat16
+        or w.shape != (hidden,)
+        or w.stride(0) != 1
+        or w.data_ptr() % 4
+        for w in (combine_weight, output_rms_weight)
+    ):
+        raise ValueError("gfx1250 AttnRes combine weights must be contiguous BF16 [H]")
+    for scratch in (combine_scratch, scratch_a, scratch_b):
+        max_score, total, accumulator = scratch
+        if (
+            any(t.dtype != torch.float32 for t in scratch)
+            or max_score.shape != (tokens,)
+            or total.shape != (tokens,)
+            or accumulator.shape != (tokens, hidden)
+            or not all(t.is_contiguous() for t in scratch)
+        ):
+            raise ValueError(
+                "gfx1250 AttnRes scratch must be contiguous FP32 (T, T, [T, H])"
+            )
+    if tokens == 0:
+        return output
+    num_warps = _combine_partial_num_warps(num_blocks)
+    gluon_attn_res_partial_dual_gfx1250[(tokens,)](
+        blocks,
+        score_weight_a,
+        score_weight_b,
+        *scratch_a,
+        *scratch_b,
+        float(eps),
+        prefix,
+        combine_weight,
+        output_rms_weight,
+        *combine_scratch,
+        output,
+        float(combine_eps),
+        float(output_eps),
+        stride_block_t=blocks.stride(1),
+        stride_block_n=blocks.stride(0),
+        stride_prefix_t=prefix.stride(0),
+        stride_output_t=output.stride(0),
+        H=hidden,
+        NUM_BLOCKS=num_blocks,
+        BLOCK_ROWS=triton.next_power_of_2(num_blocks),
+        NUM_WARPS=num_warps,
+        COMBINE=True,
+        num_warps=num_warps,
+    )
+    return output
 
 
 def _num_warps(tokens: int, num_valid_blocks: int) -> int:
@@ -670,4 +962,20 @@ def _partial_num_warps(tokens: int, num_blocks: int) -> int:
     return 8 if num_blocks in (7, 9, 11) else 4
 
 
-__all__ = ["attn_res_partial_dual_gfx1250", "attn_res_rmsnorm_gfx1250"]
+def _combine_partial_num_warps(num_blocks: int) -> int:
+    """Pick the combined launch's workgroup size; it serves 1 to 32 tokens.
+
+    The combine's registers make four warps spill from five snapshots on, so
+    eight warps run three or more; one snapshot takes sixteen and two take
+    four, as measured on MI455X.
+    """
+    if num_blocks == 1:
+        return 16
+    return 4 if num_blocks == 2 else 8
+
+
+__all__ = [
+    "attn_res_combine_partial_dual_gfx1250",
+    "attn_res_partial_dual_gfx1250",
+    "attn_res_rmsnorm_gfx1250",
+]
