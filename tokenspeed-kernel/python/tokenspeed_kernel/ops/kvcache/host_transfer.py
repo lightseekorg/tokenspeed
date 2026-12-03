@@ -205,6 +205,7 @@ class BlockTransferBatch:
 
     @property
     def num_groups(self) -> int:
+        """The number of cache groups in the batch."""
         return len(self.device_groups)
 
     def __len__(self) -> int:
@@ -214,6 +215,7 @@ class BlockTransferBatch:
         return self.total_blocks > 0
 
     def __iter__(self):
+        """Yields ``(group, device_block, host_block)`` rows in group order."""
         for group_index, (device_ids, host_ids) in enumerate(
             zip(self.device_groups, self.host_groups)
         ):
@@ -223,6 +225,7 @@ class BlockTransferBatch:
                 yield (group_index, d_id, h_id)
 
     def __eq__(self, other: object) -> bool:
+        """Compares group IDs with a batch, or rows with a legacy row list."""
         if isinstance(other, BlockTransferBatch):
             return self.group_counts == other.group_counts and all(
                 np.array_equal(d_a, d_b) and np.array_equal(h_a, h_b)
@@ -862,6 +865,11 @@ class HostTransferWorkspace:
             )
 
     def _reset_loaded_blocks(self, num_groups: int) -> tuple[int, tuple[int, ...]]:
+        """Forget the loaded blocks and zero ``num_groups + 1`` offsets.
+
+        Returns:
+            The ``(0, offsets)`` result of a load that stages no blocks.
+        """
         group_offset_count = num_groups + 1
         offsets = tuple(0 for _ in range(group_offset_count))
         self._num_loaded_blocks = 0
@@ -876,6 +884,20 @@ class HostTransferWorkspace:
         *,
         geometry: HostTransferGeometry,
     ) -> tuple[int, tuple[int, ...]]:
+        """Stage a columnar batch's block pairs into the pinned host table.
+
+        Checks the batch against ``geometry`` (group count, 1-based IDs and
+        per-group bounds), then writes ``[device_id, host_id]`` rows grouped
+        by cache group.
+
+        Returns:
+            ``(num_blocks, group_offsets)``, where ``group_offsets`` holds the
+            ``num_groups + 1`` prefix offsets of each group's staged rows.
+
+        Raises:
+            ValueError: On a group-count mismatch or a non-positive block ID.
+            IndexError: If a block ID exceeds its group's bound.
+        """
         if transfers.num_groups != geometry.num_groups:
             raise ValueError(
                 f"transfer batch groups {transfers.num_groups} != "

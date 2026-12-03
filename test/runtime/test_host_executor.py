@@ -157,6 +157,8 @@ def _load_executor_module_without_triton(*, force_isolated=False):
             return import_module("tokenspeed.runtime.cache.l2.executor")
 
     class _StubBlockTransferBatch:
+        """BlockTransferBatch stand-in for the Triton-free executor load."""
+
         def __init__(self, *, device_groups, host_groups, group_counts, total_blocks):
             self.device_groups = device_groups
             self.host_groups = host_groups

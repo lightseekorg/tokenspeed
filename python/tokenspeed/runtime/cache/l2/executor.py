@@ -1130,6 +1130,14 @@ class HostCacheExecutor:
         source_is_device: bool,
         tier: HostTier,
     ) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...]]:
+        """Translate one op's transfer rows into this rank's per-group arrays.
+
+        Returns:
+            ``(device_groups, host_groups)`` of local block IDs per group.
+
+        Raises:
+            ValueError: If the op carries no rows or ragged row vectors.
+        """
         # An op with no rows at all is a malformed plan: the scheduler
         # would hold a ticket for a copy nobody performs.
         if len(groups) == 0:
@@ -1153,6 +1161,13 @@ class HostCacheExecutor:
         source_is_device: bool,
         tier: HostTier,
     ) -> None:
+        """Translate a batch of ops and append their rows to ``accumulator``.
+
+        Each op's ID is appended to ``collected_op_ids`` in op order.
+
+        Raises:
+            ValueError: If the batch's per-op vectors differ in length.
+        """
         if not (
             len(operation_ids) == len(group_ids) == len(src_blocks) == len(dst_blocks)
         ):
@@ -1180,6 +1195,15 @@ class HostCacheExecutor:
         pinned_op_ids: list[int],
         pinned_transfers: _BlockTransferAccumulator,
     ) -> None:
+        """Route each op of ``operation`` to the ordered or pinned write lane.
+
+        Translates every op's rows to this rank's local block IDs and appends
+        them, with the op ID, to the pinned lane's lists when its source is
+        pinned and to the ordered lane's lists otherwise.
+
+        Raises:
+            ValueError: If the op vectors of ``operation`` differ in length.
+        """
         # Read nanobind vector attributes once outside the loop so multi-op
         # batches never repeatedly marshal C++ std::vector fields to Python.
         source_pinned = operation.source_pinned

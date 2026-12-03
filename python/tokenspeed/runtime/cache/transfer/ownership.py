@@ -180,6 +180,16 @@ class BlockOwnerTranslation:
         device_ids: Sequence[int] | np.ndarray,
         host_ids: Sequence[int] | np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Map one group's scheduler block IDs to this rank's local IDs.
+
+        Returns:
+            ``(owned, device_local, host_local)``: the per-row ownership mask,
+            then the local Device and Host IDs of the owned rows.
+
+        Raises:
+            ValueError: If a row pairs Device and Host blocks of different
+                ranks.
+        """
         shard = self.shard_counts[group]
         device_owned, device_local = owned_local_pages(
             device_ids,
