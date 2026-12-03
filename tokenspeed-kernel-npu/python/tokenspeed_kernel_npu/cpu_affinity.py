@@ -60,7 +60,7 @@ def _check_status(operation: str, status: int) -> None:
         raise RuntimeError(f"{operation} returned {status}")
 
 
-def detect_npu_cpu_affinity(device_count: int) -> tuple[tuple[int, ...], ...]:
+def detect_npu_cpu_affinity(device_ids: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
     """Query affinity by Torch-visible ordinal after ACL initialization.
 
     ACL resolves visibility/container remapping; DCMI resolves physical chip IDs
@@ -101,7 +101,7 @@ def detect_npu_cpu_affinity(device_count: int) -> tuple[tuple[int, ...], ...]:
         raise RuntimeError(f"Cannot discover NPU CPU affinity: {exc}") from exc
 
     result: list[tuple[int, ...]] = []
-    for user_device_id in range(device_count):
+    for user_device_id in device_ids:
         try:
             physical_id = ctypes.c_int32(-1)
             _check_status(
@@ -141,7 +141,7 @@ def detect_npu_cpu_affinity(device_count: int) -> tuple[tuple[int, ...], ...]:
     return tuple(result)
 
 
-def _discover_npu_affinity(device_count: int) -> tuple[tuple[int, ...], ...]:
+def _discover_npu_affinity(device_ids: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
     """Own an ACL session in the disposable probe, without importing PTA."""
     acl = ctypes.CDLL("libascendcl.so")
     acl.aclInit.argtypes = [ctypes.c_char_p]
@@ -150,7 +150,7 @@ def _discover_npu_affinity(device_count: int) -> tuple[tuple[int, ...], ...]:
     acl.aclFinalize.restype = ctypes.c_int
     _check_status("aclInit", acl.aclInit(None))
     try:
-        return detect_npu_cpu_affinity(device_count)
+        return detect_npu_cpu_affinity(device_ids)
     finally:
         _check_status("aclFinalize", acl.aclFinalize())
 
@@ -258,23 +258,27 @@ def plan_cpu_affinity(
             }
         )
 
+    eligible = [
+        {node: tuple(i for i in choice if cores[i].node == node) for node in node_ids}
+        for choice in choices
+    ]
+    # Workers with the same eligible cores are interchangeable on a node.
+    classes = {}
+    locality = [classes.setdefault(tuple(choice), len(classes)) for choice in choices]
     for count in range(budget // worker_count, 0, -1):
-        eligible = [
-            {
-                node: tuple(i for i in choice if cores[i].node == node)
-                for node in node_ids
-            }
-            for choice in choices
-        ]
         candidates = [
             tuple(node for node in node_ids if len(e[node]) >= count) for e in eligible
         ]
         if any(not nodes for nodes in candidates):
             continue
-        if (
-            sum(sum(core.node == node for core in cores) // count for node in node_ids)
-            < worker_count
-        ):
+        # Only cores reachable by workers that can fit on this node count.
+        capacity = {
+            node: len(
+                {core for e in eligible if len(e[node]) >= count for core in e[node]}
+            )
+            for node in node_ids
+        }
+        if sum(size // count for size in capacity.values()) < worker_count:
             continue
         order = sorted(
             range(worker_count),
@@ -308,17 +312,21 @@ def plan_cpu_affinity(
                 for rank in ranks
             }
 
+        failed = set()
+
         def place(index):
             if index == len(order):
                 return True
+            state = tuple(
+                tuple(sorted(locality[r] for r in residents[n])) for n in node_ids
+            )
+            if state in failed:
+                return False
             rank = order[index]
             nodes = sorted(
                 candidates[rank],
                 key=lambda node: (
-                    -(
-                        sum(core.node == node for core in cores)
-                        - len(residents[node]) * count
-                    ),
+                    -(capacity[node] - len(residents[node]) * count),
                     node,
                 ),
             )
@@ -335,6 +343,7 @@ def plan_cpu_affinity(
                 residents[node].pop()
                 del assignments[rank]
                 assignments.update(previous)
+            failed.add(state)
             return False
 
         if place(0):
@@ -414,7 +423,7 @@ def worker_cpu_affinity_contexts(
                 "import json, sys; "
                 "from pathlib import Path; "
                 "from tokenspeed_kernel_npu.cpu_affinity import _discover_npu_affinity; "
-                f"Path(sys.argv[1]).write_text(json.dumps(_discover_npu_affinity({max(device_ids) + 1})))",
+                f"Path(sys.argv[1]).write_text(json.dumps(_discover_npu_affinity({device_ids!r})))",
                 str(result_path),
             ],
             capture_output=True,
@@ -429,7 +438,7 @@ def worker_cpu_affinity_contexts(
             raise RuntimeError(
                 f"NPU affinity discovery returned no valid result: {exc}"
             ) from exc
-    device_affinities = tuple(tuple(affinities[i]) for i in device_ids)
+    device_affinities = tuple(tuple(mask) for mask in affinities)
     unsupported = tuple(
         device
         for device, mask in zip(device_ids, device_affinities, strict=True)

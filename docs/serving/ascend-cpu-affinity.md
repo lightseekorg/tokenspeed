@@ -8,12 +8,14 @@ the allowed physical cores remain outside worker masks; rounding or NUMA localit
 may leave more unused. The reserve is global, not 20% on every NUMA node.
 
 ```bash
-export TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY=true
+export TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY=true
 export TOKENSPEED_NPU_CPU_RESERVE_PERCENT=20
 # Launch TokenSpeed with your usual model and parallelism arguments.
 ```
 
-Set the first switch to `false` to keep the inherited CPU mask. CUDA and ROCm
+NPU affinity is enabled by default. Set the NPU switch to `false` to keep the
+inherited CPU mask or use PTA's `CPU_AFFINITY_CONF`. The existing
+`TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY` switch controls NVIDIA binding. CUDA and ROCm
 retain their existing affinity behavior and do not load the NPU backend.
 Install the runtime, `tokenspeed-kernel` and `tokenspeed-kernel-npu` from the
 same revision; older NPU wheels do not contain this planner.

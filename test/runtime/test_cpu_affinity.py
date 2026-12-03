@@ -18,13 +18,17 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+from contextlib import nullcontext
 from dataclasses import replace
 from test.ci_system.ci_register import register_cuda_ci
 
 import pytest
+from tokenspeed_kernel import platform as kernel_platform
 from tokenspeed_kernel.platform import ArchVersion, PlatformInfo
 
+from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.utils import common
+from tokenspeed.runtime.utils.launcher import worker_cpu_affinity_contexts
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -46,6 +50,7 @@ class _Process:
 @pytest.fixture
 def worker(monkeypatch):
     monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "true")
+    monkeypatch.setenv("TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY", "false")
     monkeypatch.delenv("CPU_AFFINITY_CONF", raising=False)
     process = _Process(range(8))
     monkeypatch.setattr(common.psutil, "Process", lambda: process)
@@ -125,3 +130,34 @@ def test_nvidia_permission_errors_still_propagate(monkeypatch, worker):
     with pytest.raises(PermissionError):
         common.maybe_set_numa_aware_cpu_affinity(0)
     assert process.cpus == list(range(8))
+
+
+@pytest.mark.parametrize(
+    "device,npu_flag,gpu_flag,expected",
+    [
+        ("npu", None, "false", [2, 4]),
+        ("npu", "true", "false", [2, 4]),
+        ("npu", "false", "true", [None, None]),
+        ("cuda", "true", "true", [None, None]),
+    ],
+)
+def test_npu_spawn_policy_is_independent(
+    monkeypatch, device, npu_flag, gpu_flag, expected
+):
+    switch = "TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY"
+    if npu_flag is None:
+        monkeypatch.delenv(switch, raising=False)
+    else:
+        monkeypatch.setenv(switch, npu_flag)
+    monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", gpu_flag)
+    monkeypatch.setattr(
+        kernel_platform,
+        "npu_worker_cpu_affinity_contexts",
+        lambda device_ids, reserve: tuple(nullcontext(i) for i in device_ids),
+    )
+    mapping = Mapping(world_size=2, base_gpu_id=2, gpu_id_step=2)
+    observed = []
+    for context in worker_cpu_affinity_contexts(device, mapping, 2):
+        with context as device_id:
+            observed.append(device_id)
+    assert observed == expected

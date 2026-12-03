@@ -25,6 +25,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -98,7 +99,7 @@ def test_visible_device_order_and_cpu_topology(monkeypatch, legacy, cpu_list, ex
     monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
     # The runtime API, not an environment parser, owns visibility remapping.
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "1,0")
-    assert _npu_affinity.detect_npu_cpu_affinity(2) == (expected, (0, 1, 2, 3))
+    assert _npu_affinity.detect_npu_cpu_affinity((0, 1)) == (expected, (0, 1, 2, 3))
 
 
 @pytest.mark.parametrize("bad_list", [None, b"", b"NA", b"3-1", b"1,,2", b"-1"])
@@ -106,14 +107,14 @@ def test_unavailable_topology_preserves_other_device_ordinals(monkeypatch, bad_l
     driver = _Driver([7, 2], {(17, 1): bad_list, (12, 0): b"4-5"})
     monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
     with pytest.raises(RuntimeError):
-        _npu_affinity.detect_npu_cpu_affinity(2)
+        _npu_affinity.detect_npu_cpu_affinity((0, 1))
 
 
 def test_failed_mapping_is_not_treated_as_physical_device_zero(monkeypatch):
     driver = _Driver([7, 2], {(17, 1): b"0-3", (12, 0): b"4-5"}, failed_id=0)
     monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
     with pytest.raises(RuntimeError):
-        _npu_affinity.detect_npu_cpu_affinity(2)
+        _npu_affinity.detect_npu_cpu_affinity((0, 1))
 
 
 @pytest.mark.parametrize(
@@ -125,13 +126,19 @@ def test_optional_driver_unavailable(monkeypatch, failure):
 
     monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", unavailable)
     with pytest.raises(RuntimeError, match="Cannot discover"):
-        _npu_affinity.detect_npu_cpu_affinity(2)
+        _npu_affinity.detect_npu_cpu_affinity((0, 1))
 
 
 def test_only_explicitly_unsupported_dcmi_uses_host_numa(monkeypatch):
     driver = _Driver([0], {(10, 0): -8255})
     monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
-    assert _npu_affinity.detect_npu_cpu_affinity(1) == ((),)
+    assert _npu_affinity.detect_npu_cpu_affinity((0,)) == ((),)
+
+
+def test_probe_skips_unused_devices_and_preserves_worker_order(monkeypatch):
+    driver = _Driver([0, 1, 2, 3, 4], {(14, 0): b"8-9", (12, 0): b"2-3"}, failed_id=0)
+    monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
+    assert _npu_affinity._discover_npu_affinity((4, 2)) == ((8, 9), (2, 3))
 
 
 def _cores(node_sizes, smt=2):
@@ -182,6 +189,13 @@ def test_device_local_binding_is_not_based_on_host_architecture(smt):
         for node in [3, 3, 2, 2, 0, 0, 1, 1]
     ]
     _check_plan(cores, tuple(masks), 20, 19)
+
+
+def test_unreachable_node_does_not_inflate_placement_capacity():
+    start = time.process_time()
+    _check_plan(_cores([32] * 4, 1), (tuple(range(96)),) * 16, 20, 5)
+    # The impossible six-core placement must be pruned before backtracking.
+    assert time.process_time() - start < 5
 
 
 def test_shared_numa_does_not_share_cores_between_workers():
@@ -276,4 +290,4 @@ def test_spawn_and_new_threads_inherit_mask_and_parent_restores():
 def test_discovery_owns_an_acl_session_without_pta(monkeypatch):
     driver = _Driver([7], {(17, 1): b"4-5"})
     monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
-    assert _npu_affinity._discover_npu_affinity(1) == ((4, 5),)
+    assert _npu_affinity._discover_npu_affinity((0,)) == ((4, 5),)

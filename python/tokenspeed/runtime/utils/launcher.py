@@ -22,14 +22,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import re
 import socket
 import subprocess
 import sys
+from typing import TYPE_CHECKING
 
 import psutil
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.distributed.mapping import Mapping
 
 SLURM_STEP_NUM_NODES = "SLURM_STEP_NUM_NODES"
 SLURM_NODEID = "SLURM_NODEID"
@@ -441,4 +446,25 @@ def detect_topology(env: dict[str, str] | None = None) -> LauncherTopology | Non
         head_host=_resolve_head_ipv4(first_host(nodelist), node_rank, env),
         dist_init_port=DIST_INIT_DEFAULT_PORT,
         source="Slurm",
+    )
+
+
+def worker_cpu_affinity_contexts(
+    device: str,
+    mapping: Mapping,
+    worker_count: int,
+) -> tuple[contextlib.AbstractContextManager[None], ...]:
+    """Partition CPUs before native host/PTA threads start, including encode ranks."""
+    from tokenspeed.runtime.utils.env import envs
+
+    if device != "npu" or not envs.TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY.get():
+        return tuple(contextlib.nullcontext() for _ in range(worker_count))
+    # Affinity is a process-launch policy, not an operator dispatched by the registry.
+    from tokenspeed_kernel.platform import npu_worker_cpu_affinity_contexts
+
+    device_ids = tuple(
+        mapping.base_gpu_id + i * mapping.gpu_id_step for i in range(worker_count)
+    )
+    return npu_worker_cpu_affinity_contexts(
+        device_ids, envs.TOKENSPEED_NPU_CPU_RESERVE_PERCENT.get()
     )
