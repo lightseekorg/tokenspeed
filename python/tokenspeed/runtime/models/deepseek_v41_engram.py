@@ -1439,7 +1439,7 @@ class DeepseekV41Engram(nn.Module):
             and self.embed._host_gpu_registered
         ):
             return self.embed.prepare_mxfp8_rows(
-                device=torch.device("cuda", torch.cuda.current_device()),
+                device=self.wkv.weight.device,
                 sync=sync,
             )
         return False
