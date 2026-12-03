@@ -487,6 +487,10 @@ multimodal and compressed-KV configurations are outside this recipe's
 validation scope.
 
 
+The validation workflow's `paths` task also enables the upstream model-CI
+checks for forward-path host synchronization and JIT specialization after
+startup. These checks must pass before claiming upstream CI compatibility.
+
 #### Full GSM8K validation
 
 The MiniMax AMD validation workflow's `accuracy` task evaluates all 1,319

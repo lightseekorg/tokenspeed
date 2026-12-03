@@ -184,8 +184,26 @@ def run_smoke(
     base = "http://127.0.0.1:8080"
     with (output / "server.log").open("w") as log:
         environment = dict(os.environ)
+        if validation == "paths":
+            # Match the upstream model-CI checks: no forward-path host syncs
+            # or repeated JIT specialization after server startup.
+            environment["TOKENSPEED_JIT_COMPILE_CHECK"] = "error"
+            environment["TOKENSPEED_DATA_PLANE_SYNC_DEBUG"] = "error"
         if validation == "profile":
             environment["HSA_TOOLS_DISABLE_REGISTER"] = "0"
+        (output / "validation-environment.json").write_text(
+            json.dumps(
+                {
+                    name: environment.get(name)
+                    for name in (
+                        "TOKENSPEED_JIT_COMPILE_CHECK",
+                        "TOKENSPEED_DATA_PLANE_SYNC_DEBUG",
+                        "AITER_FLYDSL_FORCE_REDUCE",
+                    )
+                },
+                indent=2,
+            )
+        )
         server = subprocess.Popen(
             command,
             stdout=log,
