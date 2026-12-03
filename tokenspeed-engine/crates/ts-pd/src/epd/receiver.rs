@@ -398,33 +398,28 @@ impl Shared {
         let now = Instant::now();
         let mut state = self.state();
         if let Some(timeout) = state.unsafe_retirement_timeout {
-            let expired: Vec<u64> = state
-                .retiring
-                .iter()
-                .filter(|(_, lease)| now.saturating_duration_since(lease.since) >= timeout)
-                .map(|(&generation, _)| generation)
-                .collect();
-            if !expired.is_empty() {
-                let mut rooms = Vec::with_capacity(expired.len().min(8));
-                let mut reclaimed_slots = 0usize;
-                for generation in expired {
-                    if let Some(lease) = state.retiring.remove(&generation) {
+            let mut rooms = Vec::new();
+            let mut reclaimed = Vec::new();
+            for (&generation, lease) in &mut state.retiring {
+                if lease.slot.is_some() && now.saturating_duration_since(lease.since) >= timeout {
+                    if let Some(slot) = lease.slot.take() {
+                        reclaimed.push(slot);
                         if rooms.len() < 8 {
                             rooms.push((lease.info.room, generation));
                         }
-                        if let Some(slot) = lease.slot {
-                            state.retired.push(slot);
-                            reclaimed_slots += 1;
-                        }
                     }
                 }
+            }
+            if !reclaimed.is_empty() {
+                let reclaimed_slots = reclaimed.len();
+                state.retired.extend(reclaimed);
                 tracing::warn!(
                     rank = self.transport.engine_rank,
                     stage = "epd_receive",
                     timeout_secs = timeout.as_secs_f64(),
                     reclaimed_slots,
                     ?rooms,
-                    "event=ts_transfer_retirement_forced force-reclaiming stalled EPD receive slot(s) after unsafe retirement timeout"
+                    "event=ts_transfer_retirement_forced force-reclaiming stalled EPD receive slot(s) after unsafe retirement timeout; Cancel retries continue until acknowledged"
                 );
             }
         }
@@ -633,6 +628,15 @@ impl Receiver {
     #[cfg(test)]
     pub(super) fn set_unsafe_retirement_timeout(&self, timeout: Option<Duration>) {
         self.shared.state().unsafe_retirement_timeout = timeout;
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_slotless_retiring(&self, room: u64) -> bool {
+        self.shared
+            .state()
+            .retiring
+            .values()
+            .any(|lease| lease.info.room == room && lease.slot.is_none())
     }
 
     /// Bytes of `rows` rows of the main and the deepstack pool.

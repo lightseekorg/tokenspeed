@@ -366,8 +366,10 @@ fn receiver_unsafe_retirement_timeout_reclaims_stalled_slot_without_sender_ack()
         prefill.release(&[]);
         !prefill.awaiting_release()
     });
-    // Sender never opted in, so E still keeps room 112 unconcluded while P reclaimed its slot.
+    // Sender never opted in, so E still keeps room 112 unconcluded while P reclaimed its slot
+    // and keeps a slotless Retiring lease so Cancel retries continue until E acknowledges.
     assert!(sender.concluded().is_empty());
+    assert!(prefill.has_slotless_retiring(112));
     prefill.stage("fresh-after-receiver-timeout", &[item(&server, 113)]);
     assert!(sender.begin(113));
     publish(&mut prefill, &sender, 113);

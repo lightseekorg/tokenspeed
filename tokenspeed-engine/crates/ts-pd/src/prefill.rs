@@ -1239,10 +1239,7 @@ impl Shared {
             self.transport
                 .write_cache(&registration.session_id, &registration.cache_id, copies)
         {
-            self.state()
-                .uncertain
-                .entry(room)
-                .or_insert_with(Instant::now);
+            self.state().uncertain.insert(room, Instant::now());
             self.mark_session_failed(&registration.cache_id);
             return Err(format!(
                 "Mooncake transfer failed for {}:{}: {error}",

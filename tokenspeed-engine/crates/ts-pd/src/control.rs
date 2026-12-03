@@ -34,9 +34,11 @@ pub(crate) const DRAIN_STALL: Duration = Duration::from_secs(30);
 /// uncertain native writes after this many seconds. Unset or `0` disables it
 /// (preserving the default strict DMA-fence invariant).
 ///
-/// shortcut: time-based expiry cannot prove hardware DMA cancellation (a very
-/// late RDMA write could still overwrite a reused slot); remove once Mooncake
-/// confirms drained write retirement natively.
+/// Caveat: time-based expiry cannot prove hardware DMA cancellation (a very
+/// late RDMA write could still overwrite a reused slot), and on the EPD
+/// receiver side it expires relative to local failure while keeping slotless
+/// `Cancel` retries alive until the encode rank acknowledges. Remove once
+/// Mooncake confirms drained write retirement natively.
 pub(crate) const UNSAFE_RETIREMENT_TIMEOUT_ENV: &str = "TOKENSPEED_UNSAFE_RETIREMENT_TIMEOUT_SECS";
 
 pub(crate) fn unsafe_retirement_timeout() -> Option<Duration> {
