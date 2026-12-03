@@ -116,7 +116,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sweep_dir", type=Path)
     parser.add_argument("--expected-concurrencies", type=int, nargs="+", required=True)
-    parser.add_argument("--config", default=CONFIG, help="Benchmark config subdirectory name")
+    parser.add_argument(
+        "--config", default=CONFIG, help="Benchmark config subdirectory name"
+    )
     parser.add_argument("-o", "--output", type=Path, help="CSV path; omit for stdout")
     args = parser.parse_args()
     rows = collect(
