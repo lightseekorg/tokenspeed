@@ -52,6 +52,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from tokenspeed_kernel.numerics.torch.residual import torch_mhc_mixes
 from tokenspeed_kernel.ops.gemm import (
+    dsv4_linear_fp32,
     fp8_projection,
     grouped_fp8_projection,
     grouped_fp8_projection_quantize_fp8,
@@ -425,6 +426,7 @@ def test_lm_head_checkpoint_and_logits_follow_model_dtype(
     adapter.vision = None
     adapter.model = nn.Module()
     adapter.model.config = config
+    adapter.model.engram_host_layout = None
     with set_default_torch_dtype(dtype), torch.device(device):
         adapter.lm_head = adapter.resolve_lm_head(
             SimpleNamespace(text_config=config), _quant(), ""
@@ -2990,6 +2992,8 @@ class _TinyFp8WoAModel(BaseCausalLM):
             aux_stream=None,
         )
         self.model = nn.Module()
+        self.model.config = config
+        self.model.engram_host_layout = None
         self.model.layers = nn.ModuleList([layer])
 
     def post_load_weights(self):
@@ -5347,3 +5351,133 @@ def test_mega_moe_takes_the_shared_expert_once(monkeypatch, caplog, case):
         shared.down_proj.weight_scale_inv,
     )
     assert all(t.data_ptr() == p.data_ptr() for t, p in zip(tensors, params))
+
+
+class _TinyCompressorAndLayerWarmupModel(BaseCausalLM):
+    """Real compressor and decoder layer behind V4.1 post_quant_warmup."""
+
+    def __init__(self, config):
+        mapping = _mapping(0, 1, 1)
+        super().__init__(config=SimpleNamespace(), mapping=mapping, encoder_only=True)
+        self.compressor = v41.DeepseekV41Compressor(config, 2, "compressor")
+        self.layer = DeepseekV41DecoderLayer(
+            config,
+            mapping,
+            0,
+            0,
+            None,
+            "layers.0",
+            None,
+            None,
+            None,
+        )
+        _initialize(self)
+
+    def post_load_weights(self):
+        DeepseekV41ForCausalLM.post_load_weights(self)
+
+    def post_quant_warmup(self):
+        DeepseekV41ForCausalLM.post_quant_warmup(self)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_post_quant_warmup_warms_mhc_and_caches_compressor_kernels(monkeypatch):
+    """Warm compressor and MegaMHC layers, checking zero compressor CuTe JITs.
+
+    Runs ``post_quant_warmup`` across a real ratio-2 compressor and decoder
+    layer, then verifies that subsequent off-bucket ``dsv4_linear_fp32``
+    compressor calls trigger zero CuTe-DSL compilations and match FP32
+    reference outputs. DeepGEMM MegaMHC calls are exercised during warmup and
+    separate unit tests; they are not tracked by ``assert_no_cute_compile``.
+    """
+    import importlib.util
+    from contextlib import nullcontext
+
+    from tokenspeed_kernel.thirdparty.cute_dsl.ll_bf16 import ll_bf16_router
+
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    monkeypatch.setitem(global_server_args_dict, "dense_gemm_backend", "auto")
+    monkeypatch.setattr(v41, "_max_forward_tokens", lambda: 64)
+    config = _config()
+    config.hidden_size = 1024
+    config.num_attention_heads = config.o_groups = 4
+    config.q_lora_rank = config.o_lora_rank = 64
+    config.moe_intermediate_size = 256
+    config.engram_layer_ids = []
+
+    with torch.device("cuda"):
+        model = _TinyCompressorAndLayerWarmupModel(config)
+
+    compile_check = nullcontext()
+    if current_platform().is_nvidia and ll_bf16_router.is_available():
+        helper_path = (
+            Path(__file__).resolve().parents[2]
+            / "tokenspeed-kernel"
+            / "test"
+            / "utils.py"
+        )
+        helper_spec = importlib.util.spec_from_file_location(
+            "v41_model_kernel_test_utils", helper_path
+        )
+        helper = importlib.util.module_from_spec(helper_spec)
+        helper_spec.loader.exec_module(helper)
+        ll_bf16_router._dotprod.clear()
+        ll_bf16_router._splitk.clear()
+        compile_check = helper.assert_no_cute_compile()
+
+    model.post_quant_warmup()
+
+    weight = model.compressor.wkv_wgate.weight
+    with compile_check:
+        for tokens in (1, 5, 16, 17, 24, 32, 64):
+            x = torch.randn(
+                (tokens, config.hidden_size), dtype=torch.bfloat16, device="cuda"
+            )
+            out = dsv4_linear_fp32(x, weight, override=None, solution=None)
+            ref = F.linear(x.float(), weight.float())
+            torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+def test_mega_mhc_warmup_counts_cover_decode_and_dynamic_prefill_buckets():
+    """Verify MegaMHC warmup counts scale dynamically beyond 8192 tokens."""
+    assert v41._mega_mhc_warmup_counts(0) == []
+    assert v41._mega_mhc_warmup_counts(1) == [1]
+    assert v41._mega_mhc_warmup_counts(16) == list(range(1, 17))
+    assert v41._mega_mhc_warmup_counts(64) == [*range(1, 17), 24, 32, 48, 64]
+    counts_20k = v41._mega_mhc_warmup_counts(20000)
+    assert counts_20k == sorted(set(counts_20k))
+    assert counts_20k[0] == 1 and counts_20k[-1] == 20000
+    for expected in (
+        1,
+        16,
+        24,
+        32,
+        48,
+        64,
+        96,
+        128,
+        768,
+        4096,
+        6144,
+        8192,
+        12288,
+        16384,
+        20000,
+    ):
+        assert expected in counts_20k
+
+
+def test_warmup_mega_mhc_stops_after_ineligible_probe(monkeypatch):
+    """Stop MegaMHC warmup after m=1 when the kernel is ineligible."""
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    config = _config()
+    config.hidden_size = 1024
+    config.num_attention_heads = config.o_groups = 4
+    config.q_lora_rank = config.o_lora_rank = 64
+    config.moe_intermediate_size = 256
+    config.engram_layer_ids = []
+    model = _TinyCompressorAndLayerWarmupModel(config)
+    # CPU layers are ineligible for MegaMHC; a 10M-token limit would OOM if
+    # _warmup_mega_mhc allocated full buffers instead of probing m=1 first.
+    v41._warmup_mega_mhc([model.layer], max_tokens=10_000_000)

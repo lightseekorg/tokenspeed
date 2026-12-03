@@ -1,0 +1,62 @@
+name: Route packed unit tests
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        type: string
+        required: true
+      tasks:
+        type: string
+        required: true
+      try_gb200:
+        type: boolean
+        required: true
+      try_gb300:
+        type: boolean
+        required: true
+      install_tokenspeed_mla_from_source:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  primary:
+    if: inputs.try_gb200 || !inputs.try_gb300
+    uses: ./.github/workflows/run-slurm-ut-pack.yml
+    with:
+      name: ${{ inputs.name }}
+      tasks: ${{ inputs.tasks }}
+      mode: ${{ inputs.try_gb300 && 'gb200-idle' || 'gb200-queue' }}
+      install_tokenspeed_mla_from_source: ${{ inputs.install_tokenspeed_mla_from_source }}
+
+  borrow:
+    needs: primary
+    if: >-
+      !cancelled() && inputs.try_gb300 &&
+      (needs.primary.result == 'skipped' ||
+       (needs.primary.result == 'success' && needs.primary.outputs.availability == 'unavailable'))
+    uses: ./.github/workflows/run-slurm-ut-pack.yml
+    with:
+      name: ${{ inputs.name }}
+      tasks: ${{ inputs.tasks }}
+      mode: gb300-spare
+      install_tokenspeed_mla_from_source: ${{ inputs.install_tokenspeed_mla_from_source }}
+
+  queued:
+    needs: [primary, borrow]
+    # Only an explicit admission miss can fall back. A failed test, checkout,
+    # dispatcher or Slurm query must fail CI instead of rerunning the pack.
+    if: >-
+      !cancelled() && needs.borrow.result == 'success' &&
+      needs.borrow.outputs.availability == 'unavailable' &&
+      (needs.primary.result == 'skipped' ||
+       (needs.primary.result == 'success' && needs.primary.outputs.availability == 'unavailable'))
+    uses: ./.github/workflows/run-slurm-ut-pack.yml
+    with:
+      name: ${{ inputs.name }}
+      tasks: ${{ inputs.tasks }}
+      mode: gb200-queue
+      install_tokenspeed_mla_from_source: ${{ inputs.install_tokenspeed_mla_from_source }}
