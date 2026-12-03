@@ -579,12 +579,25 @@ def all_reduce_heap_bytes(
             size += StagedPullOneShot.heap_bytes(numel, world_size, dtype, block_size)
         if StagedPullTwoShot.supported(world_size, dtype):
             size += StagedPullTwoShot.heap_bytes(staged_max_numel, world_size, dtype)
+    return size
+
+
+def all_reduce_lamport_heap_bytes(
+    staged_max_numel: int,
+    producer_max_numel: int,
+    world_size: int,
+    dtype: torch.dtype,
+) -> int:
+    """Return the generic Lamport mailbox bytes, which heap sizing adds on top.
+
+    The mailbox reaches 63 MiB per rank at TP8. Counting it inside the
+    ``MIN_HEAP_BYTES`` floor would leave the heap's other users only the
+    headroom, so callers add it after the floor, as they do sharded storage.
+    """
     lamport_numel = ProducerLamport.all_reduce_numel(
         staged_max_numel, producer_max_numel, world_size, dtype
     )
-    if lamport_numel:
-        size += ProducerLamport.heap_bytes(lamport_numel, world_size)
-    return size
+    return ProducerLamport.heap_bytes(lamport_numel, world_size) if lamport_numel else 0
 
 
 @gluon.jit

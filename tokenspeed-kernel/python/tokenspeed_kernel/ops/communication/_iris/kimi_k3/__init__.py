@@ -1722,12 +1722,10 @@ def prepare_k3_communication(
         IrisAllReduceShardedState.validate_capacity(
             sharded_max_rows, world_size, dtype, producer_direct_max_numel
         )
-    total_bytes = (
-        IrisAllReduce.heap_bytes(
-            staged_max_numel, producer_direct_max_numel, world_size, dtype
-        )
-        if all_reduce is None
-        else 0
+    capacities = (staged_max_numel, producer_direct_max_numel, world_size, dtype)
+    total_bytes = IrisAllReduce.heap_bytes(*capacities) if all_reduce is None else 0
+    lamport_bytes = (
+        IrisAllReduce.lamport_heap_bytes(*capacities) if all_reduce is None else 0
     )
     attnres_lamport_rows = _k3_attnres_lamport_rows(world_size, enable_lamport)
     attnres_lamport_bytes = 0
@@ -1775,6 +1773,7 @@ def prepare_k3_communication(
     # Preserve the base heap's headroom for other collective operations.
     ctx = get_or_create_context(
         heap_size=max(MIN_HEAP_BYTES, total_bytes + HEAP_HEADROOM_BYTES)
+        + lamport_bytes
         + sharded_bytes
         + pull_exchange_bytes
         + attnres_lamport_bytes

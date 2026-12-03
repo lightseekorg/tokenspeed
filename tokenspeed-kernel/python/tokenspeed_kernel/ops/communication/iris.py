@@ -222,12 +222,31 @@ class IrisAllReduce:
         world_size: int,
         dtype: torch.dtype,
     ) -> int:
-        """Return symmetric storage bytes for the group's element capacities."""
+        """Return symmetric storage bytes for the group's element capacities.
+
+        Excludes the Lamport mailbox; see ``lamport_heap_bytes``.
+        """
         from tokenspeed_kernel.ops.communication._iris.all_reduce import (
             all_reduce_heap_bytes,
         )
 
         return all_reduce_heap_bytes(
+            staged_max_numel, producer_direct_max_numel, world_size, dtype
+        )
+
+    @staticmethod
+    def lamport_heap_bytes(
+        staged_max_numel: int,
+        producer_direct_max_numel: int,
+        world_size: int,
+        dtype: torch.dtype,
+    ) -> int:
+        """Return the Lamport mailbox bytes, added on top of the heap floor."""
+        from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+            all_reduce_lamport_heap_bytes,
+        )
+
+        return all_reduce_lamport_heap_bytes(
             staged_max_numel, producer_direct_max_numel, world_size, dtype
         )
 
@@ -445,13 +464,11 @@ def create_iris_state(
 
     device = device or torch.device(f"cuda:{torch.cuda.current_device()}")
     if heap_size is None:
+        capacities = (staged_max_numel, producer_direct_max_numel, group.size(), dtype)
         heap_size = max(
             MIN_HEAP_BYTES,
-            IrisAllReduce.heap_bytes(
-                staged_max_numel, producer_direct_max_numel, group.size(), dtype
-            )
-            + HEAP_HEADROOM_BYTES,
-        )
+            IrisAllReduce.heap_bytes(*capacities) + HEAP_HEADROOM_BYTES,
+        ) + IrisAllReduce.lamport_heap_bytes(*capacities)
     ctx = get_or_create_context(heap_size=heap_size)
     peers = IrisGroup(ctx, group, rank_in_group, device)
     state = IrisAllReduce(peers, staged_max_numel, producer_direct_max_numel, dtype)
