@@ -293,10 +293,8 @@ def main() -> None:
                 check=True,
                 timeout=(
                     6600
-                    if args.phase == "benchmark"
-                    else (
-                        3300 if args.phase in ("accuracy", "paths", "profile") else 1500
-                    )
+                    if args.phase in ("accuracy", "benchmark")
+                    else (3300 if args.phase in ("paths", "profile") else 1500)
                 ),
             )
 

@@ -486,6 +486,23 @@ validation workload, not a million-token context claim. AMD speculative,
 multimodal and compressed-KV configurations are outside this recipe's
 validation scope.
 
+
+#### Full GSM8K validation
+
+The MiniMax AMD validation workflow's `accuracy` task evaluates all 1,319
+GSM8K test questions with the pinned lm-evaluation-harness, five-shot prompts,
+greedy decoding, and a 16,384-token output limit. The task records the dataset
+revision, evaluator revision, server and client commands, all model answers,
+and both strict-match and flexible-extraction scores. Each metric must reach
+0.90; incomplete output or a subset cannot pass. This is a full accuracy run,
+not the earlier 32-question smoke check.
+
+The client has 64 requests in flight. Serving uses a 20,480-token context and
+a 655,360-token KV pool, with the selected TP4/TP8 and execution mode. A score
+is specific to those settings and the checkpoint recorded in the artifacts;
+matching another server's evaluation protocol does not make its weights,
+quantization, or inference configuration identical.
+
 ## Kimi K2.5 / K2.6
 
 Kimi-style MoE launches usually need remote code, long context, reasoning and

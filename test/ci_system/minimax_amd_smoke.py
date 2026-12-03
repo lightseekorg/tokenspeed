@@ -28,7 +28,6 @@ import json
 import os
 import signal
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
@@ -150,11 +149,15 @@ def run_smoke(
         "--moe-backend",
         "aiter_mxfp8",
         "--max-model-len",
-        "10240" if validation in ("benchmark", "paths", "profile") else "4096",
+        (
+            "20480"
+            if validation == "accuracy"
+            else "10240" if validation in ("benchmark", "paths", "profile") else "4096"
+        ),
         "--max-total-tokens",
-        "655360" if validation in ("benchmark", "paths", "profile") else "16384",
+        "655360" if validation != "smoke" else "16384",
         "--max-num-seqs",
-        "64" if validation in ("benchmark", "paths", "profile") else "8",
+        "64" if validation != "smoke" else "8",
         "--chunked-prefill-size",
         "512",
         *execution_args(execution_mode),
@@ -166,7 +169,7 @@ def run_smoke(
         "--port",
         "8080",
     ]
-    if validation in ("benchmark", "paths", "profile"):
+    if validation in ("accuracy", "benchmark", "paths", "profile"):
         command.extend(
             [
                 "--enable-prefix-caching",
@@ -311,48 +314,9 @@ def run_smoke(
                     tp=tp,
                 )
             if validation == "accuracy":
-                evaluation = [
-                    sys.executable,
-                    "test/single_request_benchmark/gsm8k_decode.py",
-                    "--base-url",
-                    base,
-                    "--model",
-                    "minimax-m3.1-flash",
-                    "--config",
-                    f"minimax-{os.environ['MINIMAX_HARDWARE'].lower()}-tp{tp}-target-bf16kv-{execution_mode}",
-                    "--num-prompts",
-                    "32",
-                    "--concurrency",
-                    "4",
-                    "--max-tokens",
-                    "3072",
-                    "--chat-template-kwargs",
-                    "{}",
-                    "--min-accuracy",
-                    "0.875",
-                    "--num-gpus",
-                    str(tp),
-                    "--timeout-s",
-                    "600",
-                    "--output",
-                    str(output / "gsm8k-results.jsonl"),
-                ]
-                (output / "accuracy-command.json").write_text(
-                    json.dumps(evaluation, indent=2)
-                )
-                # The checkpoint mount is read-only. Dataset downloads use the
-                # same writable evaluation cache populated during CPU setup.
-                environment = dict(os.environ)
-                environment["HF_HUB_CACHE"] = "/runner-env/eval-hub-cache"
-                with (output / "accuracy.log").open("w") as accuracy_log:
-                    subprocess.run(
-                        evaluation,
-                        env=environment,
-                        stdout=accuracy_log,
-                        stderr=subprocess.STDOUT,
-                        check=True,
-                        timeout=1800,
-                    )
+                from test.ci_system.minimax_amd_accuracy import evaluate
+
+                evaluate(base, output)
         finally:
             if server.poll() is None:
                 with contextlib.suppress(ProcessLookupError):

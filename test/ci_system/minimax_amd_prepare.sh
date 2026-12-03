@@ -201,9 +201,7 @@ docker run --rm "${common[@]}" "${groups[@]}" --name "$kernel_name" \
             /runner-env/evalscope/bin/evalscope perf --help > /results/client-help.txt
         fi
         if [[ "$BRINGUP_PHASE" == accuracy ]]; then
-            timeout 300 python -m pip install pyarrow
-            HF_HUB_CACHE=/runner-env/eval-hub-cache timeout 300 python -c "from test.single_request_benchmark.gsm8k_decode import load_gsm8k; print(len(load_gsm8k(32)))"
-            python -m pip freeze > /results/evaluation-packages.txt
+            timeout 1200 python -m test.ci_system.minimax_amd_accuracy --prepare --output /results
         fi
         exit 0
     fi
