@@ -272,7 +272,7 @@ def test_iris_output_acquisition_does_not_initialize_iris_off_cdna4(monkeypatch)
     monkeypatch.setattr(
         iris_module,
         "current_platform",
-        lambda: SimpleNamespace(is_cdna4=False),
+        lambda: SimpleNamespace(is_cdna4=False, is_cdna5=False),
     )
 
     outputs = backend.acquire_all_reduce_outputs(((2, 4),), torch.empty(2, 4), (0, 1))
