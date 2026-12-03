@@ -58,7 +58,11 @@ On gfx1250, generic BF16 all-reduces at TP2, TP4 and TP8 own such a mailbox,
 sized from the prepared capacities up to 128 x 10752 elements. Staged and
 producer-direct payloads of whole 512-element tiles within it reduce through
 Lamport, and larger producer-direct payloads keep the pull. The choice depends
-only on the payload size, so every rank picks the same protocol.
+only on the payload size, so every rank picks the same protocol. The pull
+reads peer memory, which is slow across trays, so for a group spanning trays
+`AutoBackend` hands out producer-direct outputs only while the mailbox serves
+the payload. Other payloads stay ordinary tensors and take the ordinary
+all-reduce route, which is RCCL past the staged limit.
 The TP8 two-shot's phases are device functions taking the stage, so a fused
 kernel that produces the partials itself reuses its mailbox layout and
 reduction. Muse's sliding attention tail does this: in one launch, attention

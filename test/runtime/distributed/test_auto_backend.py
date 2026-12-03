@@ -268,6 +268,21 @@ def test_prepared_group_uses_its_producer_capacity(monkeypatch, platform):
     )
 
 
+def test_lamport_serves_only_what_a_prepared_mailbox_holds():
+    backend = IrisBackend(Mock())
+    group = tuple(range(8))
+    # Stand-ins for prepared states: a real one needs GPUs and an Iris heap.
+    mailbox = SimpleNamespace(can_run=lambda numel: numel in (512, 1024))
+
+    assert not backend.lamport_serves(512, group, torch.bfloat16)
+    backend._instances[group, torch.bfloat16] = SimpleNamespace(lamport=None)
+    assert not backend.lamport_serves(512, group, torch.bfloat16)
+    backend._instances[group, torch.bfloat16] = SimpleNamespace(lamport=mailbox)
+    assert backend.lamport_serves(1024, group, torch.bfloat16)
+    assert not backend.lamport_serves(1536, group, torch.bfloat16)
+    assert not backend.lamport_serves(512, (0, 1, 2, 3), torch.bfloat16)
+
+
 def test_iris_output_acquisition_does_not_initialize_iris_off_cdna4(monkeypatch):
     fallback = Mock()
     backend = IrisBackend(fallback)
@@ -414,7 +429,7 @@ def test_amd_collection_past_iris_capacity_uses_grouped_rccl(
 def test_acquire_all_reduce_outputs_uses_iris(backend, monkeypatch):
     monkeypatch.setattr(
         "tokenspeed.runtime.distributed.comm_backend.auto.current_platform",
-        lambda: SimpleNamespace(is_amd=True),
+        lambda: SimpleNamespace(is_amd=True, is_cdna5=False),
     )
     monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
     monkeypatch.setitem(global_server_args_dict, "mapping", None)
@@ -442,7 +457,7 @@ def test_acquire_all_reduce_outputs_amd_uses_base_when_iris_is_ineligible(
 ):
     monkeypatch.setattr(
         "tokenspeed.runtime.distributed.comm_backend.auto.current_platform",
-        lambda: SimpleNamespace(is_amd=True),
+        lambda: SimpleNamespace(is_amd=True, is_cdna5=False),
     )
     monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
     monkeypatch.setitem(global_server_args_dict, "mapping", None)

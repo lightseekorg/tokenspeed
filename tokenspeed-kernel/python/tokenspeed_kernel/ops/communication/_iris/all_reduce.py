@@ -474,7 +474,8 @@ class ProducerLamport:
 
         The capacity is the larger requested capacity, clamped to
         ``ALL_REDUCE_MAX_NUMEL`` and rounded down to whole 512-element tiles.
-        Producer-direct payloads above it keep the pull protocol.
+        Producer-direct payloads above it keep the pull protocol within a
+        host; for a group spanning trays AutoBackend keeps them ordinary.
         """
         if not (
             current_platform().is_cdna5
