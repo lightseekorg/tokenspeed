@@ -253,14 +253,16 @@ fn make_scheduler(
              cfg.host_group_packing = [{draft_packing}, {width}, 1]\n\
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
              cfg.num_disk_pages = {disk_pages}\n\
-             cfg.disk_config = ts.DiskConfig(max_operations=4, max_blocks_per_operation=64,\n\
-                                             max_host_blocks={max_host_blocks}, max_write_host_blocks={max_write_host_blocks},\n\
+             cfg.disk_config = ts.DiskConfig(max_operations=4, max_blocks_per_operation={max_blocks_per_op},\n\
+                                             max_host_blocks={max_host_blocks}, max_write_host_blocks={write_host_blocks},\n\
                                              max_queued_cleanings=256, min_prefetch_tokens=1,\n\
                                              wait_timeout_us=10_000_000, ready_timeout_us=10_000_000,\n\
                                              min_clean_tokens={min_clean_tokens}, require_reuse_for_cleaning=False)",
             host_pages = HOST_LCM_BLOCKS + 1,
             disk_pages = DISK_LCM_BLOCKS + 1,
-            max_host_blocks = (8 * width).max(max_write_host_blocks),
+            max_blocks_per_op = max_write_host_blocks,
+            max_host_blocks = HOST_LCM_BLOCKS * width.max(draft_packing),
+            write_host_blocks = HOST_LCM_BLOCKS * width.max(draft_packing),
         )
     } else {
         format!(

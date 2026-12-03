@@ -22,7 +22,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <optional>
 #include <span>
@@ -75,14 +74,16 @@ public:
     // Whether the operation finished; an unknown operation counts as finished.
     bool Completed(std::uint64_t id) const;
 
-    // Queues Host entries for legacy cleaning, oldest first. GDS uses the
-    // resident dirty index instead and does not enqueue these notifications.
+    // Retained as a no-op: cleaning discovers dirty Host entries directly from
+    // residency (including Disk removals and later reuses) under both GDS and LRU.
     void QueueCleaning(std::span<const CacheKey> keys);
-    // Selects dirty Host entries in the current policy's order, with their
-    // dirty ancestors, and writes them within the credits. At most one write
-    // per plan; GDS derives candidates from residency, legacy from the queue.
+    // When Host free + Disk-clean reserve drops below the watermark derived from
+    // `max_write_host_blocks`, selects dirty Host entries in the active policy's
+    // eviction order (GDS score or LRU recency), with their dirty ancestors, and
+    // writes them within the operation and Host-block credits. At most one write
+    // per plan.
     void StartCleaning();
-    // Forgets the queued keys (a flush, a frozen round).
+    // Retained as a no-op: residency cleaning holds no pending notification queue.
     void DropCleaning();
 
     // Publishes what a finished operation moved: a read's Host entries, a
@@ -99,8 +100,7 @@ public:
     // read's unpublished targets. A cache clear drains them
     // (CacheCoordinator::CacheIsClearableAfterStorageDrain).
     std::vector<const CacheBlockRef*> HeldHostBlockRefs() const;
-    std::size_t NumQueuedCleanings() const { return cleaning_.size(); }
-    std::size_t NumAwaitingReuse() const { return awaiting_reuse_.size(); }
+    std::size_t NumQueuedCleanings() const { return 0; }
     std::uint64_t WrittenBlocks() const { return written_blocks_; }
     std::uint64_t ReadBlocks() const { return read_blocks_; }
     std::uint64_t FailedReads() const { return failed_reads_; }
@@ -131,19 +131,12 @@ private:
     std::size_t numOperations(DiskOpKind kind) const;
     std::size_t heldHostBlocks(DiskOpKind kind) const;
     DiskOperation command(std::uint64_t id, const Ticket& ticket) const;
-    // Moves the entries acquired since the reuse gate turned them away back
-    // into the cleaning queue, a bounded number per call.
-    void requeueReused();
     bool mayClean(const CacheKey& key) const;
     void filterCleaning(Ticket& ticket);
 
     CacheCoordinator& coordinator_;
     const DiskConfig config_;
     std::map<std::uint64_t, Ticket> operations_;
-    std::deque<CacheKey> cleaning_;
-    // Dirty Host entries the reuse gate turned away: cleaned once a later
-    // admission acquires them, forgotten when the Host drops them.
-    std::deque<CacheKey> awaiting_reuse_;
     std::vector<DiskOperation> commands_;
     std::uint64_t next_id_{1};
     std::uint64_t written_blocks_{0};

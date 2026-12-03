@@ -54,8 +54,8 @@ constexpr std::int32_t kGrain = 4;
 DiskConfig Limits() {
     return DiskConfig{.max_operations = 4,
                       .max_blocks_per_operation = 64,
-                      .max_host_blocks = 32,
-                      .max_write_host_blocks = 32,
+                      .max_host_blocks = 64,
+                      .max_write_host_blocks = 64,
                       .max_queued_cleanings = 64,
                       .min_prefetch_tokens = 1,
                       .wait_timeout_us = 1000,
@@ -196,6 +196,18 @@ public:
     CacheCoordinator coordinator;
     DiskTransferManager disks;
 };
+
+void CopyToDisk(DiskTierCache& cache, std::span<const CacheKey> keys) {
+    for (const auto& key : keys) {
+        const std::array group{key.group_id};
+        const std::array<std::int32_t, 1> bucket{0};
+        auto batch = cache.coordinator.Disk().AcquireDiskBlocks(group, bucket);
+        ASSERT_EQ(batch.allocated, 1u);
+        const auto source = cache.coordinator.Store().Groups()[key.group_id].Index().Inspect(cache.host, key);
+        ASSERT_TRUE(source);
+        cache.coordinator.Disk().CacheDiskBlock(batch.blocks[0], key, source->metadata);
+    }
+}
 
 TEST(DiskTierTest, CleaningWritesDirtyHostEntriesAndPublishesThemOnDisk) {
     DiskTierCache cache(FullOnly(), /*disk_parents=*/16);
@@ -398,8 +410,7 @@ TEST(DiskTierTest, APageOnTheDiskKeepsTheHostPagesUnderItResumable) {
     DiskTierCache cache(FullOnly(), /*disk_parents=*/16);
     const Prompt prompt(4, 1);
     const std::vector<CacheKey> keys = cache.OnHostOnly(prompt);
-    const DiskOperation write = cache.Clean(std::span{keys}.first(1));
-    cache.disks.Complete(cache::DiskDone{.op_id = write.op_id, .success = true});
+    CopyToDisk(cache, std::span{keys}.first(1));
     // The Host drops the clean root page: on the Disk alone, it is no gap.
     cache.EvictFromHost(std::span{keys}.first(1));
     cache.coordinator.CollectDeadEntries();
@@ -457,7 +468,7 @@ TEST(DiskTierTest, AWriteBackPlacementDropsANewerCleanPageBeforeAnOlderDirtyOne)
     DiskTierCache cache(FullOnly(), /*disk_parents=*/16, Limits(), /*host_parents=*/4);
     const std::vector<CacheKey> dirty = cache.OnHostOnly(Prompt(2, 1));
     const std::vector<CacheKey> clean = cache.OnHostOnly(Prompt(2, 2));
-    cache.CleanAll(clean);
+    CopyToDisk(cache, clean);
     ASSERT_EQ(cache.coordinator.Host().NumFreeLcmBlocks(), 0);
 
     const HostCache::HostAllocationBatch batch = cache.PlaceSegment(1);
@@ -477,7 +488,7 @@ TEST(DiskTierTest, AWriteBackPlacementDropsACleanCheckpointWithItsHistoryBeforeA
     const std::vector<CacheKey> dirty = cache.OnHostOnly(Prompt(3, 1));
     const std::vector<CacheKey> clean = cache.OnHostOnly(Prompt(3, 2));
     ASSERT_EQ(clean.size(), 4u) << "three pages and the checkpoint at the prompt end";
-    cache.CleanAll(clean);
+    CopyToDisk(cache, clean);
     ASSERT_EQ(cache.coordinator.Host().NumFreeLcmBlocks(), 0);
 
     EXPECT_EQ(cache.PlaceSegment(1).stats.allocated, 1u);
@@ -493,7 +504,7 @@ TEST(DiskTierTest, ACleanCheckpointAboveADirtyPageRanksAsDirty) {
     DiskTierCache cache(FullAndState(), /*disk_parents=*/16, Limits(), /*host_parents=*/8);
     const std::vector<CacheKey> older = cache.OnHostOnly(Prompt(3, 1));
     const std::vector<CacheKey> newer = cache.OnHostOnly(Prompt(3, 2));
-    cache.CleanAll(newer);
+    CopyToDisk(cache, newer);
     // The newer prompt's root page is dirty again; its checkpoint is not.
     ASSERT_TRUE(cache.coordinator.Disk().DropUnreadableEntry(newer[0]));
     ASSERT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(newer.back()));
@@ -609,8 +620,8 @@ protected:
         config.disk_allocator.total_pages = 33;
         config.disk_config = DiskConfig{.max_operations = 4,
                                         .max_blocks_per_operation = 64,
-                                        .max_host_blocks = 32,
-                                        .max_write_host_blocks = 16,
+                                        .max_host_blocks = 64,
+                                        .max_write_host_blocks = 64,
                                         .max_queued_cleanings = 64,
                                         .min_prefetch_tokens = 1,
                                         .wait_timeout_us = 1000,
@@ -687,7 +698,7 @@ protected:
 TEST_F(DiskTierSchedulerTest, AWriteBackIsCleanedToDiskInTheNextPlan) {
     Tick(1);
     SeedOnHost();
-    EXPECT_EQ(scheduler_->GetDiskStats().queued_cleanings, 1u);
+    EXPECT_EQ(scheduler_->GetDiskStats().queued_cleanings, 0u);
     const std::vector<DiskOperation> writes = DiskOps(PlanOnce());
     ASSERT_EQ(writes.size(), 1u);
     EXPECT_EQ(writes[0].kind, DiskOpKind::kWrite);
@@ -894,27 +905,31 @@ TEST(DiskTierTest, CleaningAdmissionAndReadSlotReservation) {
     EXPECT_TRUE(c1.disks.TakeCommands().empty());
     EXPECT_TRUE(c1.disks.HasReadCredits());
 
-    // 2. min_clean_tokens and require_reuse_for_cleaning drop unready branches.
+    // 2. min_clean_tokens and require_reuse_for_cleaning skip unready branches
+    // from residency until they become eligible.
     DiskConfig gated = Limits();
     gated.min_clean_tokens = 12;
     DiskTierCache c2(FullOnly(), 16, gated);
-    c2.disks.QueueCleaning(c2.OnHostOnly(Prompt(2, 1)));  // 8 < 12
+    const auto short_keys = c2.OnHostOnly(Prompt(2, 1));  // 8 < 12
     c2.disks.StartCleaning();
-    EXPECT_EQ(c2.disks.DroppedCleanings(), 2u);
+    EXPECT_TRUE(c2.disks.TakeCommands().empty());
+    EXPECT_EQ(c2.disks.DroppedCleanings(), 0u);
     const auto long_keys = c2.OnHostOnly(Prompt(4, 2));  // 16 >= 12
-    EXPECT_EQ(c2.Clean(std::span{long_keys}.last(1)).group_ids.size(), 4u);
+    const auto long_write = c2.Clean(std::span{long_keys}.last(1));
+    EXPECT_EQ(long_write.group_ids.size(), 4u);
+    c2.disks.Complete(cache::DiskDone{.op_id = long_write.op_id, .success = true});
+    for (const auto& key : long_keys) EXPECT_TRUE(c2.coordinator.Disk().ContainsDiskCachedBlock(key));
+    for (const auto& key : short_keys) EXPECT_FALSE(c2.coordinator.Disk().ContainsDiskCachedBlock(key));
 
     DiskConfig reuse = Limits();
     reuse.require_reuse_for_cleaning = true;
     DiskTierCache c3(FullOnly(), 16, reuse);
     const auto cold = c3.OnHostOnly(Prompt(2, 1));
-    c3.disks.QueueCleaning(cold);
     c3.disks.StartCleaning();
-    // Not reused yet: nothing is written, and nothing is given up either.
+    // Not reused yet: nothing is written, and nothing is lost either.
     EXPECT_TRUE(c3.disks.TakeCommands().empty());
     EXPECT_EQ(c3.disks.DroppedCleanings(), 0u);
-    EXPECT_EQ(c3.disks.NumAwaitingReuse(), 2u);
-    // A later admission acquires the Host entries: the next plan cleans them.
+    // A later admission acquires the Host entries: the next plan rediscovers and cleans them.
     {
         auto& index = c3.coordinator.Store().Groups()[0].Index();
         const auto probe = FullAttnMatcher{}.Probe(index, c3.host, cold, 0, 2, /*extra_hits=*/nullptr);
@@ -927,19 +942,18 @@ TEST(DiskTierTest, CleaningAdmissionAndReadSlotReservation) {
     const auto writes = c3.disks.TakeCommands();
     ASSERT_EQ(writes.size(), 1u);
     EXPECT_EQ(writes[0].group_ids.size(), 2u);
-    EXPECT_EQ(c3.disks.NumAwaitingReuse(), 0u);
     EXPECT_EQ(c3.disks.DroppedCleanings(), 0u);
 
-    // An entry the Host drops while it waits is forgotten.
+    // An entry the Host drops while unreused is never written.
     DiskTierCache c4(FullOnly(), 16, reuse);
     const auto gone = c4.OnHostOnly(Prompt(2, 3));
-    c4.disks.QueueCleaning(gone);
     c4.disks.StartCleaning();
+    EXPECT_TRUE(c4.disks.TakeCommands().empty());
     c4.EvictFromHost(std::span{gone}.last(1));
     c4.EvictFromHost(std::span{gone}.first(1));
     c4.disks.StartCleaning();
-    EXPECT_EQ(c4.disks.NumAwaitingReuse(), 0u);
-    EXPECT_EQ(c4.disks.DroppedCleanings(), 2u);
+    EXPECT_TRUE(c4.disks.TakeCommands().empty());
+    EXPECT_EQ(c4.coordinator.Disk().NumDiskCachedBlocks(), 0);
 }
 
 TEST(DiskTierTest, PartialHostCreditExhaustionRetryableAndInt32BlockBound) {
@@ -951,8 +965,8 @@ TEST(DiskTierTest, PartialHostCreditExhaustionRetryableAndInt32BlockBound) {
     DiskTierCache cache(FullAndState(), 16, limits);
     const Prompt p1(3, 1), p2(3, 2);
     const auto k1 = cache.OnHostOnly(p1), k2 = cache.OnHostOnly(p2);
-    cache.disks.Complete(cache::DiskDone{.op_id = cache.Clean(k1).op_id, .success = true});
-    cache.disks.Complete(cache::DiskDone{.op_id = cache.Clean(k2).op_id, .success = true});
+    CopyToDisk(cache, k1);
+    CopyToDisk(cache, k2);
     cache.EvictFromHost(k1);
     cache.EvictFromHost(k2);
     const auto r1 = cache.disks.TryStartRead(p1.Prefix(), /*local_tokens=*/0);
@@ -1206,7 +1220,10 @@ TEST(DiskTierTest, ShardedDiskPrefetchPreservesDiskBlockOwnerBucket) {
         {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 8, .block_granularity = kGrain, .shard_count = 8},
         {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0, .shard_count = 1},
     };
-    DiskTierCache cache(specs, /*disk_parents=*/16);
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 64 * 8;
+    limits.max_write_host_blocks = 64 * 8;
+    DiskTierCache cache(specs, /*disk_parents=*/16, limits);
     const Prompt prompt(/*pages=*/5, /*seed=*/91);
 
     // Publish on Device first to register boundary tree nodes, then place each
@@ -1263,7 +1280,10 @@ TEST(DiskTierTest, ShardedDiskPrefetchMixedTiersPreservesOwners) {
         {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 8, .block_granularity = kGrain, .shard_count = 8},
         {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0, .shard_count = 1},
     };
-    DiskTierCache cache(specs, /*disk_parents=*/16);
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 64 * 8;
+    limits.max_write_host_blocks = 64 * 8;
+    DiskTierCache cache(specs, /*disk_parents=*/16, limits);
     const Prompt prompt(/*pages=*/5, /*seed=*/97);
     std::vector<BlockTable> tables(2);
     ASSERT_TRUE(AdmitForTest(cache.coordinator, tables, static_cast<std::int32_t>(prompt.tokens.size())));
@@ -1379,7 +1399,10 @@ TEST(DiskTierTest, SwaPartialHostEvictionAtMultiBlockBoundaryReportsDiskPublisha
          .cache_blocks_per_lcm_block = 2,
          .block_granularity = 2},
     };
-    DiskTierCache cache(specs, 24);
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 64 * 2;
+    limits.max_write_host_blocks = 64 * 2;
+    DiskTierCache cache(specs, 24, limits);
     const Prompt prompt(3, 107);
     const std::vector<CacheKey> keys = cache.OnHostOnly(prompt);
     cache.disks.Complete(cache::DiskDone{.op_id = cache.Clean(keys).op_id, .success = true});
@@ -1470,18 +1493,6 @@ DiskConfig GdsDiskLimits() {
 void ConfigureDiskGds(DiskTierCache& cache) {
     cache.coordinator.ConfigureEviction(
         PrefixCacheEvictionConfig::Gds(PrefillCost{1, 0}, std::vector<double>(cache.coordinator.NumGroups(), 0.01)));
-}
-
-void CopyToDisk(DiskTierCache& cache, std::span<const CacheKey> keys) {
-    for (const auto& key : keys) {
-        const std::array group{key.group_id};
-        const std::array<std::int32_t, 1> bucket{0};
-        auto batch = cache.coordinator.Disk().AcquireDiskBlocks(group, bucket);
-        ASSERT_EQ(batch.allocated, 1u);
-        const auto source = cache.coordinator.Store().Groups()[key.group_id].Index().Inspect(cache.host, key);
-        ASSERT_TRUE(source);
-        cache.coordinator.Disk().CacheDiskBlock(batch.blocks[0], key, source->metadata);
-    }
 }
 
 std::vector<CacheBlockRef> HoldFreeHost(DiskTierCache& cache) {
@@ -2122,6 +2133,304 @@ TEST(DiskGdsTest, PartialOnDiskBoundaryCleansRemainingDirtySwaAndStateKeys) {
         EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key))
             << "GDS cleaning missed dirty group " << key.group_id;
     }
+}
+
+TEST(DiskTierTest, LruCleaningSkipsWritesAboveWatermarkAndCleansWhenBelow) {
+    // 16 Host parents, target clean reserve = 4 parents (25%).
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 8;
+    limits.max_write_host_blocks = 4;
+    limits.max_blocks_per_operation = 4;
+    DiskTierCache cache(FullOnly(), /*disk_parents=*/32, limits, /*host_parents=*/16);
+
+    // Fill 12 dirty Host blocks -> 4 free parents >= target 4 -> zero writes.
+    const auto p1 = cache.OnHostOnly(Prompt(4, 1));
+    const auto p2 = cache.OnHostOnly(Prompt(4, 2));
+    const auto p3 = cache.OnHostOnly(Prompt(4, 3));
+    cache.disks.StartCleaning();
+    EXPECT_TRUE(cache.disks.TakeCommands().empty()) << "free capacity meets clean reserve target";
+
+    // One more dirty block drops free capacity to 3 < 4 -> wakes cleaning for oldest prompt p1.
+    const auto p4 = cache.OnHostOnly(Prompt(1, 4));
+    cache.disks.StartCleaning();
+    const auto writes = cache.disks.TakeCommands();
+    ASSERT_EQ(writes.size(), 1u);
+    ASSERT_EQ(writes[0].group_ids.size(), 4u);
+    cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+    for (const auto& key : p1) EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+    for (const auto& key : p2) EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+    for (const auto& key : p3) EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+    for (const auto& key : p4) EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+
+    // Safe capacity is now 3 free + 4 clean = 7 >= 4 -> cleaning stays idle again.
+    cache.disks.StartCleaning();
+    EXPECT_TRUE(cache.disks.TakeCommands().empty());
+
+    // Consuming the 3 free blocks leaves 0 free + 4 clean = 4 >= 4 (still idle).
+    const auto p5 = cache.OnHostOnly(Prompt(3, 5));
+    ASSERT_EQ(cache.coordinator.Host().NumFreeLcmBlocks(), 0);
+    cache.disks.StartCleaning();
+    EXPECT_TRUE(cache.disks.TakeCommands().empty());
+
+    // A write-back placement of 1 more block drops 1 clean copy of p1, leaving
+    // 0 free + 3 clean = 3 < 4 -> cleaning wakes up for the next oldest prompt p2.
+    const auto placed = cache.PlaceSegment(1);
+    ASSERT_EQ(placed.stats.allocated, 1u);
+    cache.disks.StartCleaning();
+    const auto next_writes = cache.disks.TakeCommands();
+    ASSERT_EQ(next_writes.size(), 1u);
+    cache.disks.Complete(cache::DiskDone{.op_id = next_writes[0].op_id, .success = true});
+    for (const auto& key : p2) EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+    for (const auto& key : p5) EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+}
+
+TEST(DiskTierTest, LruCleaningSelectsLeastRecentlyUsedNotAckOrder) {
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 8;
+    limits.max_write_host_blocks = 4;
+    limits.max_blocks_per_operation = 4;
+    DiskTierCache cache(FullOnly(), /*disk_parents=*/32, limits, /*host_parents=*/16);
+
+    const auto hot = cache.OnHostOnly(Prompt(4, 1));   // oldest by arrival
+    const auto cold = cache.OnHostOnly(Prompt(4, 2));  // second by arrival
+    const auto mid = cache.OnHostOnly(Prompt(5, 3));   // pushes free to 3 < 4
+    // Refresh `hot` on Host so `cold` becomes the LRU-oldest dirty branch.
+    cache.coordinator.Host().TouchHostKeys(hot);
+    // Queueing `hot` before `cold` must not override LRU order or enqueue notifications.
+    cache.disks.QueueCleaning(hot);
+    cache.disks.QueueCleaning(cold);
+    EXPECT_EQ(cache.disks.NumQueuedCleanings(), 0u);
+
+    cache.disks.StartCleaning();
+    const auto writes = cache.disks.TakeCommands();
+    ASSERT_EQ(writes.size(), 1u);
+    ASSERT_EQ(writes[0].group_ids.size(), 4u);
+    cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+    for (const auto& key : cold) EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+    for (const auto& key : hot) EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+    for (const auto& key : mid) EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+}
+
+TEST(DiskTierTest, CleanReserveTargetDividesWriteCreditsByDensestHostPacking) {
+    // Hybrid packed layout (e.g., packing=8 Full + packing=1 State):
+    // 16 Host parents * packing 8 = 128 densest-group blocks.
+    // 12.5% write credit share = 16 blocks = 2.0 parent-equivalents.
+    // Without dividing by max_packing, min(16, 16) would collapse target to 100% of Host.
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 8, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0}};
+    for (bool gds : {false, true}) {
+        SCOPED_TRACE(gds);
+        DiskConfig limits = Limits();
+        limits.max_host_blocks = 32;
+        limits.max_write_host_blocks = 16;
+        limits.max_blocks_per_operation = 64;
+        DiskTierCache cache(specs, /*disk_parents=*/32, limits, /*host_parents=*/16);
+        if (gds) ConfigureDiskGds(cache);
+
+        // Occupy 10 parents (e.g., 10 distinct 1-page prompts -> 10 State parents + 2 Full parents = 12 parents;
+        // 4 free parents >= target 2.0): must NOT clean yet.
+        for (int s = 1; s <= 10; ++s) {
+            cache.OnHostOnly(Prompt(1, s));
+        }
+        ASSERT_GT(cache.host.NumEmptyLcmBlocks(), 2);
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty()) << "packed model must stay above 2.0-parent reserve";
+
+        // Add more prompts until free parents drop below 2.0 -> cleaning wakes up.
+        for (int s = 11; s <= 13; ++s) {
+            cache.OnHostOnly(Prompt(1, s));
+        }
+        ASSERT_LT(cache.host.NumEmptyLcmBlocks(), 2);
+        cache.disks.StartCleaning();
+        const auto writes = cache.disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u);
+        cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+        EXPECT_GT(cache.coordinator.Disk().NumDiskCachedBlocks(), 0);
+    }
+}
+
+TEST(DiskTierTest, LruCleaningRediscoversHostEntriesAfterDiskEvictionWithoutNewAck) {
+    DiskTierCache cache(FullAndState(), /*disk_parents=*/16);
+    const auto keys = cache.OnHostOnly(Prompt(2, 1));
+    CopyToDisk(cache, keys);
+    for (const auto& key : keys) ASSERT_TRUE(cache.coordinator.Disk().DropUnreadableEntry(key));
+    EXPECT_EQ(cache.disks.NumQueuedCleanings(), 0u);
+
+    cache.disks.StartCleaning();
+    const auto writes = cache.disks.TakeCommands();
+    ASSERT_EQ(writes.size(), 1u);
+    EXPECT_EQ(writes[0].group_ids.size(), keys.size());
+    cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+    for (const auto& key : keys) EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+}
+
+TEST(DiskTierTest, LruCleaningGatesTipAndPreservesColdAncestors) {
+    for (bool disk_tip : {false, true}) {
+        SCOPED_TRACE(disk_tip);
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 12;
+        limits.require_reuse_for_cleaning = true;
+        DiskTierCache cache(FullAndState(), /*disk_parents=*/32, limits);
+        const auto short_keys = cache.OnHostOnly(Prompt(2, 1));
+        const auto long_keys = cache.OnHostOnly(Prompt(4, 2));
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+
+        for (const auto& key : {short_keys[1], long_keys[3]}) {
+            const std::array tip{key};
+            auto& index = cache.coordinator.Store().Groups()[0].Index();
+            const auto probe = FullAttnMatcher{}.Probe(index, cache.host, tip, 0, 1, /*extra_hits=*/nullptr);
+            const auto reused = index.AcquireMatched(cache.host, tip, 0, probe,
+                                                     CacheCoordinatorTestAccess::NextAccessEpoch(cache.coordinator),
+                                                     /*session=*/nullptr);
+            ASSERT_EQ(reused.blocks.size(), 1u);
+        }
+        const std::array tip{long_keys[3]};
+        if (disk_tip) {
+            CopyToDisk(cache, tip);
+            cache.EvictFromHost(tip);
+        }
+        cache.disks.StartCleaning();
+        const auto writes = cache.disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u);
+        EXPECT_EQ(writes[0].group_ids.size(), long_keys.size() - (disk_tip ? 1u : 0u));
+        cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+        for (const auto& key : long_keys) EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+        for (const auto& key : short_keys) EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+    }
+}
+
+TEST(DiskTierTest, LruCleaningWaitsForInFlightAncestorsAndPinsDiskPrerequisites) {
+    DiskConfig limits = Limits();
+    limits.max_blocks_per_operation = 1;
+    limits.max_operations = 8;  // allows 2 concurrent write ops if not blocked by prerequisite
+    DiskTierCache cache(FullAndState(), /*disk_parents=*/1, limits);
+    const auto keys = cache.OnHostOnly(Prompt(1, 1));
+
+    // KV (group 0) must be written before State (group 1).
+    cache.disks.StartCleaning();
+    // While KV is in flight, a second StartCleaning must NOT issue State prematurely.
+    cache.disks.StartCleaning();
+    auto commands = cache.disks.TakeCommands();
+    ASSERT_EQ(commands.size(), 1u) << "an in-flight KV ancestor blocks its State checkpoint";
+    EXPECT_EQ(commands[0].group_ids, std::vector<std::uint32_t>{0});
+
+    // Failed write retries KV on next pass.
+    cache.disks.Complete(cache::DiskDone{.op_id = commands[0].op_id, .success = false});
+    cache.disks.StartCleaning();
+    commands = cache.disks.TakeCommands();
+    ASSERT_EQ(commands.size(), 1u);
+    EXPECT_EQ(commands[0].group_ids, std::vector<std::uint32_t>{0});
+    cache.disks.Complete(cache::DiskDone{.op_id = commands[0].op_id, .success = true});
+
+    // Now KV occupies the sole Disk parent; trying to write State must pin KV
+    // as a Disk dependency so Disk placement cannot evict KV to fit State.
+    cache.disks.StartCleaning();
+    EXPECT_TRUE(cache.disks.TakeCommands().empty()) << "one Disk parent cannot hold both KV and State";
+    EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(keys.front()));
+    EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(keys.back()));
+    EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
+}
+
+TEST(DiskTierTest, LruCleaningSkipsDemotedChainsAndSuppressesIssuedPublication) {
+    for (bool issued : {false, true}) {
+        SCOPED_TRACE(issued);
+        DiskTierCache cache(FullAndState(), /*disk_parents=*/32, Limits());
+        const auto keys = cache.OnHostOnly(Prompt(2, 1));
+        cache.disks.StartCleaning();
+        std::vector<DiskOperation> commands;
+        if (issued) commands = cache.disks.TakeCommands();
+        ASSERT_EQ(cache.disks.NumOperations(), 1u);
+        const auto epoch = CacheCoordinatorTestAccess::NextAccessEpoch(cache.coordinator);
+        EXPECT_GT(cache.coordinator.DemoteExportedChain(keys, epoch), 0);
+        if (issued) {
+            ASSERT_EQ(commands.size(), 1u);
+            cache.disks.Complete(cache::DiskDone{.op_id = commands[0].op_id, .success = true});
+        } else {
+            EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        }
+        for (const auto& key : keys) EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+        EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
+        EXPECT_EQ(cache.disks.NumOperations(), 0u);
+    }
+}
+
+TEST(DiskTierTest, LruPartialOnDiskBoundaryCleansRemainingDirtySwaAndStateKeys) {
+    std::vector<CacheGroupSpec> specs = FullAndState();
+    specs.push_back({.attn_kind = AttnKind::kSlidingWindow,
+                     .sliding_window = 8,
+                     .sink_tokens = 2,
+                     .cache_blocks_per_lcm_block = 1,
+                     .block_granularity = kGrain});
+    DiskTierCache cache(specs, /*disk_parents=*/32, Limits());
+    const Prompt prompt(3, 111);
+    const auto keys = cache.OnHostOnly(prompt);
+
+    std::vector<CacheKey> full_only;
+    std::vector<CacheKey> dirty_expected;
+    for (const auto& key : keys) {
+        if (key.group_id == 0) {
+            full_only.push_back(key);
+        } else {
+            dirty_expected.push_back(key);
+        }
+    }
+    ASSERT_FALSE(full_only.empty());
+    ASSERT_FALSE(dirty_expected.empty());
+    CopyToDisk(cache, full_only);
+
+    cache.disks.StartCleaning();
+    const auto commands = cache.disks.TakeCommands();
+    ASSERT_FALSE(commands.empty());
+    for (const auto& cmd : commands) {
+        cache.disks.Complete(cache::DiskDone{.op_id = cmd.op_id, .success = true});
+    }
+    for (const auto& key : dirty_expected) {
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key))
+            << "LRU cleaning missed dirty group " << key.group_id;
+    }
+}
+
+TEST_F(DiskTierSchedulerTest, LruWatermarkHoldsBackWritesUntilHostReachesReserveThreshold) {
+    // Reconfigure with 8 usable Host parents and clean reserve target = 2 parents.
+    SchedulerConfig config = MakeConfig();
+    config.host_allocator.total_pages = 9;
+    config.host_group_packing = {1};
+    config.disk_config->max_host_blocks = 4;
+    config.disk_config->max_write_host_blocks = 2;
+    scheduler_ = std::make_unique<Scheduler>(config);
+    Tick(1);
+
+    // First eviction puts 1 dirty page on Host (7 free >= 2): zero Disk writes.
+    SeedOnHost();
+    EXPECT_TRUE(DiskOps(PlanOnce()).empty());
+    EXPECT_EQ(scheduler_->GetDiskStats().disk_blocks, 0u);
+
+    // Push more distinct prompts until Host free drops below target 2.
+    bool saw_write = false;
+    for (int i = 0; i < 6 && !saw_write; ++i) {
+        const std::string rid = "fill-" + std::to_string(i);
+        Submit(RequestSpec{.request_id = rid, .tokens = MakeTokens(23, 500 + i * 100), .max_new_tokens = 1});
+        const ExecutionPlan plan = PlanOnce();
+        SendForwardDone(rid, {900});
+        SendFinish(rid);
+        AckWriteBacks(plan);
+        for (const auto& op : DiskOps(plan)) {
+            if (op.kind == DiskOpKind::kWrite) {
+                saw_write = true;
+                AckDisk(op, /*success=*/true);
+            }
+        }
+        for (const auto& op : DiskOps(PlanOnce())) {
+            if (op.kind == DiskOpKind::kWrite) {
+                saw_write = true;
+                AckDisk(op, /*success=*/true);
+            }
+        }
+    }
+    EXPECT_TRUE(saw_write) << "crossing the Host clean reserve threshold must trigger LRU Disk cleaning";
+    EXPECT_GT(scheduler_->GetDiskStats().disk_blocks, 0u);
 }
 
 }  // namespace

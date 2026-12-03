@@ -1578,10 +1578,36 @@ void SeedAndCleanToDisk(Scheduler& reader,
         for (const auto wb : CacheOpIds<WriteBackBatch>(p2)) Send(reader, cache::WriteBackDone{.op_id = wb});
         for (const auto& w : ExtractDiskOps(p2)) Send(reader, cache::DiskDone{.op_id = w.op_id, .success = true});
     }
-    while (reader.GetDiskStats().queued_cleanings > 0) {
-        for (const auto& w : ExtractDiskOps(Plan(reader)))
-            Send(reader, cache::DiskDone{.op_id = w.op_id, .success = true});
+    // Temporarily hold free Host blocks and already-clean Host entries so
+    // safe_capacity stays below the clean-reserve watermark until the real
+    // cleaning path has flushed every seeded page to Disk.
+    CacheCoordinator& coord = SchedulerTestAccess::Coordinator(reader);
+    BlockPool* host_pool = coord.Store().HostPool();
+    ASSERT_NE(host_pool, nullptr);
+    std::vector<CacheBlockRef> held_free;
+    const std::array<std::int32_t, 1> bucket{0};
+    while (true) {
+        auto blocks = host_pool->AcquireBlocksInBuckets(0, bucket);
+        if (blocks.empty()) break;
+        held_free.push_back(std::move(blocks.front()));
     }
+    std::vector<CacheBlockRef> pinned_clean;
+    for (int step = 0; step < 32; ++step) {
+        const auto ops = ExtractDiskOps(Plan(reader));
+        if (ops.empty()) break;
+        for (const auto& w : ops) Send(reader, cache::DiskDone{.op_id = w.op_id, .success = true});
+        // Pin newly cleaned Host copies so DiskCleanHostCopies excludes them
+        // and subsequent rounds continue flushing remaining dirty seeds.
+        coord.Store().Groups()[0].Index().ForEachEntry(*host_pool, [&](const CacheKey& key, const auto& entry) {
+            if (!entry.pinned && coord.Disk().ContainsDiskCachedBlock(key)) {
+                if (auto pin = coord.Store().Groups()[0].Index().Find(*host_pool, key)) {
+                    pinned_clean.push_back(std::move(pin));
+                }
+            }
+        });
+    }
+    pinned_clean.clear();
+    held_free.clear();
 }
 
 void EvictHostTokens(Scheduler& reader, const std::vector<std::int32_t>& toks) {

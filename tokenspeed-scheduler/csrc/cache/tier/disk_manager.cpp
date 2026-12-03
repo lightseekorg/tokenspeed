@@ -19,12 +19,15 @@
 // SOFTWARE.
 
 #include "cache/tier/disk_manager.h"
-#include "cache/coordinator/gds_tiered.h"
 #include "cache/coordinator/clean_host_copies.h"
+#include "cache/coordinator/eviction_candidates.h"
+#include "cache/coordinator/gds_tiered.h"
 
 #include <algorithm>
 #include <limits>
+#include <memory_resource>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 #include <spdlog/spdlog.h>
@@ -32,6 +35,38 @@
 #include "utils.h"
 
 namespace tokenspeed {
+namespace {
+
+// Maintain a Host clean reserve bounded by the configured write credits, in
+// LCM parent equivalents. `max_write_host_blocks` counts blocks in the densest
+// group (`SchedulerConfig::HostBlockCapacity`), so divide by the densest Host
+// packing to keep the watermark invariant across hybrid/packed layouts.
+double HostCleanReserveTarget(const CacheStore& store, const BlockPool& host_pool, const DiskConfig& config) {
+    std::int32_t max_packing = 1;
+    for (const auto& group : store.Groups()) {
+        max_packing = std::max(max_packing, host_pool.Packing(group.Id()));
+    }
+    const double by_credits = static_cast<double>(config.max_write_host_blocks) / static_cast<double>(max_packing);
+    return std::min(static_cast<double>(host_pool.NumLcmBlocks()), by_credits);
+}
+
+bool HostSafeCapacityMeetsTarget(const CacheStore& store, const BlockPool& host_pool, double target) {
+    constexpr double kReserveEps = 1e-9;
+    double safe_capacity = host_pool.NumEmptyLcmBlocks();
+    for (const auto& group : store.Groups()) {
+        safe_capacity += static_cast<double>(host_pool.NumFreeSlots(group.Id())) / host_pool.Packing(group.Id());
+    }
+    if (safe_capacity + kReserveEps >= target) return true;
+    for (const auto& copy : DiskCleanHostCopies(store)) {
+        for (const auto& [group, location] : copy.members) {
+            safe_capacity += 1.0 / host_pool.Packing(group);
+        }
+        if (safe_capacity + kReserveEps >= target) return true;
+    }
+    return false;
+}
+
+}  // namespace
 
 void DiskConfig::Validate() const {
     if (max_operations <= 0 || max_blocks_per_operation <= 0 || max_host_blocks <= 0 || max_write_host_blocks <= 0 ||
@@ -166,57 +201,20 @@ StorageLease DiskTransferManager::StartRead(const PromptPrefix& prompt) {
     return TryStartRead(prompt, local_tokens).lease;
 }
 
-void DiskTransferManager::QueueCleaning(std::span<const CacheKey> keys) {
-    // GDS discovers dirty entries from residency, including Disk removals;
-    // ACK notifications neither schedule its writes nor consume queue capacity.
-    if (coordinator_.Store().UsesGds()) return;
-    for (const CacheKey& key : keys) {
-        if (cleaning_.size() == static_cast<std::size_t>(config_.max_queued_cleanings)) {
-            cleaning_.pop_front();
-            ++dropped_cleanings_;
-        }
-        cleaning_.push_back(key);
-    }
+void DiskTransferManager::QueueCleaning(std::span<const CacheKey>) {
+    // Both GDS and LRU discover dirty Host entries from residency, including
+    // Disk removals and later reuses; ACK notifications neither schedule writes
+    // nor consume queue capacity.
 }
 
-void DiskTransferManager::DropCleaning() {
-    dropped_cleanings_ += cleaning_.size() + awaiting_reuse_.size();
-    cleaning_.clear();
-    awaiting_reuse_.clear();
-}
-
-void DiskTransferManager::requeueReused() {
-    // Each plan looks at a bounded slice, oldest first, and rotates what still waits.
-    constexpr std::size_t kMaxChecked = 64;
-    CacheStore& store = coordinator_.Store();
-    const BlockPool& host_pool = *store.HostPool();
-    for (std::size_t checked = std::min(awaiting_reuse_.size(), kMaxChecked); checked > 0; --checked) {
-        CacheKey key = std::move(awaiting_reuse_.front());
-        awaiting_reuse_.pop_front();
-        const auto loc = store.LocationOf(host_pool, key.group_id, key);
-        std::optional<PrefixCacheIndex::CachedBlockMetadata> meta;
-        if (loc) meta = store.Groups()[key.group_id].Index().MetadataFor(host_pool, *loc);
-        if (!meta) {
-            // The Host dropped it while it waited.
-            ++dropped_cleanings_;
-        } else if (coordinator_.Disk().ContainsDiskCachedBlock(key)) {
-            // A descendant's cleaning already wrote it to Disk.
-        } else if (meta->eviction.was_acquired) {
-            QueueCleaning(std::span{&key, 1});
-        } else {
-            awaiting_reuse_.push_back(std::move(key));
-        }
-    }
-}
+void DiskTransferManager::DropCleaning() {}
 
 void DiskTransferManager::StartCleaning() {
     CacheStore& store = coordinator_.Store();
     const auto max_ops = static_cast<std::size_t>(config_.max_operations);
     const std::size_t max_write_ops = std::max<std::size_t>(1, max_ops / 4);
     const std::size_t read_reserve = max_ops > 1 ? 1 : 0;
-    requeueReused();
-    if ((!store.UsesGds() && cleaning_.empty()) || operations_.size() + read_reserve >= max_ops ||
-        numOperations(DiskOpKind::kWrite) >= max_write_ops) {
+    if (operations_.size() + read_reserve >= max_ops || numOperations(DiskOpKind::kWrite) >= max_write_ops) {
         return;
     }
     const std::size_t held = NumHeldHostBlocks();
@@ -228,6 +226,9 @@ void DiskTransferManager::StartCleaning() {
         std::min({limit - held, write_limit - write_held, static_cast<std::size_t>(config_.max_blocks_per_operation)});
 
     const BlockPool& host_pool = *store.HostPool();
+    const double target = HostCleanReserveTarget(store, host_pool, config_);
+    if (HostSafeCapacityMeetsTarget(store, host_pool, target)) return;
+
     std::unordered_set<CacheKey, CacheKeyHash> writing;
     for (const auto& [id, ticket] : operations_) {
         if (ticket.kind == DiskOpKind::kWrite) writing.insert(ticket.keys.begin(), ticket.keys.end());
@@ -243,23 +244,11 @@ void DiskTransferManager::StartCleaning() {
         return !meta || coordinator_.Evictor().IsDemotedEntry(*meta) ||
                meta->eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch;
     };
-    // The dirty Host entries of a boundary node, every group's. Skip demoted or
-    // superseded State checkpoints, while keeping ancestor KV entries needed by
-    // non-demoted descendants so no prefix gap opens.
-    const auto dirty_keys_of = [&](const BoundaryTree::Node& node) {
-        std::vector<CacheKey> keys;
-        for (const CacheStore::NodeEntry& entry : store.NodeEntries(host_pool, node)) {
-            std::optional<CacheKey> key = store.Groups()[entry.group_id].Index().KeyOf(host_pool, entry.location);
-            if (!key || !dirty(*key)) continue;
-            if (store.GroupIsState(entry.group_id) && skip_cleaning(*key)) continue;
-            keys.push_back(std::move(*key));
-        }
-        return keys;
-    };
 
-    // Admission filter applied to the branch tip (`cleaning_.front()`): skips
-    // short branches and single-hit cold tails without breaking ancestor chains
-    // of qualifying long/reused branches.
+    // Admission filter applied to the branch tip: skips short branches and
+    // single-hit cold tails without breaking ancestor chains of qualifying
+    // long/reused branches. A skipped tip is rediscovered from residency once
+    // it becomes eligible.
     enum class Admission { kClean, kDrop, kAwaitReuse };
     const auto admission_of = [&](const CacheKey& key, const BoundaryTree::Node& node, const BlockPool& pool) {
         if (config_.min_clean_tokens == 0 && !config_.require_reuse_for_cleaning) return Admission::kClean;
@@ -276,24 +265,16 @@ void DiskTransferManager::StartCleaning() {
             }
             if (branch_tokens > 0 && branch_tokens < config_.min_clean_tokens) return Admission::kDrop;
         }
-        // A branch not reused yet may be reused later: it waits instead of being lost.
+        // A branch not reused yet may be reused later: it stays on Host and is
+        // rediscovered once acquired.
         if (config_.require_reuse_for_cleaning && !meta->eviction.was_acquired) return Admission::kAwaitReuse;
         return Admission::kClean;
     };
 
     Ticket ticket{.kind = DiskOpKind::kWrite};
     std::unordered_set<CacheKey, CacheKeyHash> chosen;
+    std::unordered_set<CacheKey, CacheKeyHash> dependencies;
     if (store.UsesGds()) {
-        // Maintain a clean reserve bounded by the configured write credits.
-        // Count parent-equivalent capacity, not raw bytes or Disk capacity.
-        double safe_capacity = host_pool.NumEmptyLcmBlocks();
-        for (const auto& group : store.Groups())
-            safe_capacity += static_cast<double>(host_pool.NumFreeSlots(group.Id())) / host_pool.Packing(group.Id());
-        for (const auto& copy : DiskCleanHostCopies(store))
-            for (const auto& [group, location] : copy.members) safe_capacity += 1.0 / host_pool.Packing(group);
-        const auto target = std::min(host_pool.NumLcmBlocks(), config_.max_write_host_blocks);
-        if (safe_capacity >= target) return;
-        std::unordered_set<CacheKey, CacheKeyHash> dependencies;
         VisitGdsHostCleaningCandidates(store, [&](HostCleaningCandidate candidate) {
             // Gate only the recovery point, not its cold ancestor dependencies.
             // A skipped GDS candidate is rediscovered on the next cleaning pass.
@@ -341,64 +322,112 @@ void DiskTransferManager::StartCleaning() {
             }
             return ticket.keys.size() < credits;
         });
-        for (const auto& key : dependencies)
-            ticket.disk_dependencies.push_back(coordinator_.Disk().AcquireDiskCachedBlock(key));
     } else {
-        while (!cleaning_.empty() && ticket.keys.size() < credits) {
-            const CacheKey front = cleaning_.front();
-            const BoundaryTree::Node* node = store.Boundaries().Find(front.content_hash);
-            if (node == nullptr || !dirty(front) || (store.GroupIsState(front.group_id) && skip_cleaning(front)) ||
-                chosen.contains(front)) {
-                cleaning_.pop_front();
+        // Walk unpinned Host entries in Host LRU eviction order (oldest access
+        // epoch and checkpoint-aging rank first, suffix-first within an epoch),
+        // cleaning the soonest-to-be-evicted dirty branches together with their
+        // dirty ancestors root-to-tip.
+        std::unordered_set<const BoundaryTree::Node*> visited_nodes;
+        std::pmr::monotonic_buffer_resource scratch;
+        const CacheEvictionCandidates::LocationSet empty_locations{&scratch};
+        CacheEvictionCandidates candidates{store.Groups(), host_pool,
+                                           coordinator_.History().CheckpointAgingFor(CacheTier::kHost)};
+        const BlockPool* disk_pool = store.DiskPool();
+        while (ticket.keys.size() < credits) {
+            const auto candidate =
+                candidates.Next({}, empty_locations, empty_locations, [](CacheBlockLocation) { return false; });
+            if (!candidate) break;
+            const auto key = store.Groups()[candidate->group_id].Index().KeyOf(host_pool, candidate->location);
+            if (!key || !dirty(*key) || (store.GroupIsState(key->group_id) && skip_cleaning(*key)) ||
+                chosen.contains(*key)) {
                 continue;
             }
-            if (const Admission admission = admission_of(front, *node, host_pool); admission != Admission::kClean) {
-                cleaning_.pop_front();
-                if (admission == Admission::kAwaitReuse) {
-                    if (awaiting_reuse_.size() == static_cast<std::size_t>(config_.max_queued_cleanings)) {
-                        awaiting_reuse_.pop_front();
-                        ++dropped_cleanings_;
+            const BoundaryTree::Node* node = store.Boundaries().Find(key->content_hash);
+            if (node == nullptr || !visited_nodes.insert(node).second) continue;
+
+            if (config_.min_clean_tokens > 0 || config_.require_reuse_for_cleaning) {
+                bool host_tip = false;
+                for (const CacheStore::NodeEntry& entry : store.NodeEntries(host_pool, *node)) {
+                    const auto entry_key = store.Groups()[entry.group_id].Index().KeyOf(host_pool, entry.location);
+                    if (!entry_key) continue;
+                    if (store.GroupIsState(entry.group_id) && skip_cleaning(*entry_key)) continue;
+                    if (admission_of(*entry_key, *node, host_pool) == Admission::kClean) {
+                        host_tip = true;
+                        break;
                     }
-                    awaiting_reuse_.push_back(front);
-                } else {
-                    ++dropped_cleanings_;
                 }
-                continue;
+                const bool disk_tip = node->OnDisk() && node->boundary_tokens >= config_.min_clean_tokens;
+                if (!host_tip && !disk_tip) continue;
             }
-            // The pages above it first, nearest the root first, so a cleaned page
-            // never waits on the Disk for a parent only the Host holds: a Host
-            // placement dropping that parent would leave it unresumable. The
-            // climb stops at a page on the Disk that has no remaining dirty Host
-            // keys (e.g., partial-OnDisk boundaries where History was cleaned
-            // earlier while SWA/State keys are still dirty on Host), or a page
-            // the Host does not hold.
+
+            // Climb ancestors while resident on Host or Disk so a cleaned page
+            // never waits on Disk for an ancestor only Host holds, lost Disk
+            // ancestors above a clean node are repaired, and Disk prerequisites
+            // stay pinned during Disk allocation.
             std::vector<const BoundaryTree::Node*> chain{node};
-            for (const BoundaryTree::Node* above = node->parent; above != nullptr && above->OnHost();
-                 above = above->parent) {
-                if (above->OnDisk() && dirty_keys_of(*above).empty()) {
-                    break;
-                }
+            for (const BoundaryTree::Node* above = node->parent;
+                 above != nullptr && (above->OnHost() || above->OnDisk()); above = above->parent) {
                 chain.push_back(above);
             }
             std::vector<CacheKey> batch;
-            for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-                for (CacheKey& key : dirty_keys_of(**it)) {
-                    if (!chosen.contains(key)) batch.push_back(std::move(key));
+            std::vector<CacheKey> candidate_disk_deps;
+            bool blocked = false;
+            for (auto it = chain.rbegin(); it != chain.rend() && !blocked; ++it) {
+                const BoundaryTree::Node& cur = **it;
+                if (disk_pool != nullptr && cur.OnDisk()) {
+                    for (const CacheStore::NodeEntry& entry : store.NodeEntries(*disk_pool, cur)) {
+                        if (auto dk = store.Groups()[entry.group_id].Index().KeyOf(*disk_pool, entry.location)) {
+                            candidate_disk_deps.push_back(std::move(*dk));
+                        }
+                    }
                 }
+                if (!cur.OnHost()) continue;
+                std::vector<CacheKey> node_dirty;
+                for (const CacheStore::NodeEntry& entry : store.NodeEntries(host_pool, cur)) {
+                    const auto entry_key = store.Groups()[entry.group_id].Index().KeyOf(host_pool, entry.location);
+                    if (!entry_key) continue;
+                    const bool is_state = store.GroupIsState(entry.group_id);
+                    if (is_state && skip_cleaning(*entry_key)) continue;
+                    // An in-flight ancestor write is not a published prerequisite;
+                    // retry this branch after the existing write retires.
+                    if (writing.contains(*entry_key)) {
+                        blocked = true;
+                        break;
+                    }
+                    if (coordinator_.Disk().ContainsDiskCachedBlock(*entry_key)) continue;
+                    if (!mayClean(*entry_key)) {
+                        blocked = true;
+                        break;
+                    }
+                    if (!chosen.contains(*entry_key)) node_dirty.push_back(*entry_key);
+                }
+                if (blocked) break;
+                // Write KV/SWA history before State checkpoints at each boundary.
+                std::ranges::sort(node_dirty, [&](const CacheKey& a, const CacheKey& b) {
+                    return std::tuple{store.GroupIsState(a.group_id), a.group_id, a.page_offset} <
+                           std::tuple{store.GroupIsState(b.group_id), b.group_id, b.page_offset};
+                });
+                for (CacheKey& dk : node_dirty) batch.push_back(std::move(dk));
             }
-            if (!ticket.keys.empty() && ticket.keys.size() + batch.size() > credits) break;
-            cleaning_.pop_front();
-            if (batch.size() > credits) {
-                // A chain longer than one operation: its root-most part now, the
-                // rest when the key comes up again.
-                batch.resize(credits);
-                cleaning_.push_front(front);
+            if (blocked || batch.empty()) continue;
+
+            const std::size_t remaining = credits - ticket.keys.size();
+            if (batch.size() > remaining) {
+                // Take the root-most dependency-ordered prefix now; the next
+                // cleaning pass will rediscover the remaining dirty suffix.
+                batch.resize(remaining);
             }
-            for (CacheKey& key : batch) {
-                chosen.insert(key);
-                ticket.keys.push_back(std::move(key));
+            for (CacheKey& dk : batch) {
+                chosen.insert(dk);
+                ticket.keys.push_back(std::move(dk));
+            }
+            for (CacheKey& dep : candidate_disk_deps) {
+                dependencies.insert(std::move(dep));
             }
         }
+    }
+    for (const auto& key : dependencies) {
+        ticket.disk_dependencies.push_back(coordinator_.Disk().AcquireDiskCachedBlock(key));
     }
     if (ticket.keys.empty()) return;
 
