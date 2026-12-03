@@ -233,6 +233,16 @@ class DcpValueTail:
 
         Only sizes, dtypes and the LSE's unit inner stride decide, which every
         rank of a call shares.
+
+        Args:
+            partials: BF16 ``[rows, group_size * heads, 512]`` attention
+                partials for every rank's heads, with 0 < ``rows`` <= the
+                mailbox capacity.
+            lse: FP32 ``[rows, group_size * heads]`` natural-log sums of the
+                partials, with unit inner stride.
+
+        Returns:
+            True when :meth:`merge` takes these inputs.
         """
         box = self.mailbox
         return (
@@ -253,6 +263,16 @@ class DcpValueTail:
         and ``combine_dcp_attention_partials``. Calls share the mailbox with
         :meth:`__call__`; every rank of the group makes the same calls; see
         :meth:`serves_merge`.
+
+        Args:
+            partials: BF16 ``[rows, group_size * heads, 512]`` partials that
+                :meth:`serves_merge` accepts.
+            lse: FP32 ``[rows, group_size * heads]`` natural-log sums of the
+                partials.
+
+        Returns:
+            A new contiguous BF16 ``[rows, heads, 512]`` merged latent for
+            this rank's heads.
 
         Raises:
             ValueError: If a stride, an alignment, or a row span past int32
