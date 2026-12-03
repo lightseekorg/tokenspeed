@@ -75,7 +75,15 @@ impl PdTimings {
 
     /// Stamp a boundary once and return only the phase it completes.
     pub(crate) fn mark(&mut self, milestone: PdMilestone, now: Instant) -> Option<(PdPhase, f64)> {
-        assert!(now >= self.registered, "PD milestone precedes registration");
+        self.mark_with(milestone, || now)
+    }
+
+    /// `mark`, reading the clock only when the boundary is not yet stamped.
+    pub(crate) fn mark_with(
+        &mut self,
+        milestone: PdMilestone,
+        now: impl FnOnce() -> Instant,
+    ) -> Option<(PdPhase, f64)> {
         let at = match milestone {
             PdMilestone::Submitted => &mut self.submitted,
             PdMilestone::Bootstrapped => &mut self.bootstrapped,
@@ -89,6 +97,8 @@ impl PdTimings {
         if at.is_some() {
             return None;
         }
+        let now = now();
+        assert!(now >= self.registered, "PD milestone precedes registration");
         *at = Some(now);
         use crate::output::Role;
         let (phase, begin) = match (self.role, milestone) {
@@ -388,6 +398,10 @@ mod tests {
                 }
                 assert_eq!(
                     timings.mark(milestone, now + Duration::from_millis(1)),
+                    None
+                );
+                assert_eq!(
+                    timings.mark_with(milestone, || panic!("clock read after the stamp")),
                     None
                 );
             }

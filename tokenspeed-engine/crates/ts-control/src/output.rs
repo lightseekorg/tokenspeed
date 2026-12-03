@@ -722,6 +722,8 @@ impl OutputProcessor {
             return;
         }
         let now = stats.then(wall_seconds);
+        // One clock read per batch, and none once every row is stamped.
+        let mut pd_now = None;
         for rid in rids {
             if let Some(state) = self.states.get_mut(rid) {
                 if let (Some(timings), Some(now)) = (state.timings.as_mut(), now) {
@@ -730,7 +732,9 @@ impl OutputProcessor {
                 if let Some(timings) = state.pd_timings.as_mut() {
                     self.pd_phase_seconds.extend(
                         timings
-                            .mark(PdMilestone::Scheduled, Instant::now())
+                            .mark_with(PdMilestone::Scheduled, || {
+                                *pd_now.get_or_insert_with(Instant::now)
+                            })
                             .filter(|_| self.metrics_enabled),
                     );
                 }
@@ -978,20 +982,22 @@ impl OutputProcessor {
     /// Stamp the first plan selecting a PD request, before DP agreement.
     /// Remote admission reserves the D landing pages; it is not a forward.
     pub fn mark_planned(&mut self, rids: &[String], remote_admission: bool) {
+        let milestone = if remote_admission {
+            PdMilestone::RemoteAdmitted
+        } else {
+            PdMilestone::Planned
+        };
+        // One clock read per batch, and none once every row is stamped.
+        let mut now = None;
         for rid in rids {
             if let Some(timings) = self
                 .states
                 .get_mut(rid)
                 .and_then(|state| state.pd_timings.as_mut())
             {
-                let milestone = if remote_admission {
-                    PdMilestone::RemoteAdmitted
-                } else {
-                    PdMilestone::Planned
-                };
                 self.pd_phase_seconds.extend(
                     timings
-                        .mark(milestone, Instant::now())
+                        .mark_with(milestone, || *now.get_or_insert_with(Instant::now))
                         .filter(|_| self.metrics_enabled),
                 );
             }

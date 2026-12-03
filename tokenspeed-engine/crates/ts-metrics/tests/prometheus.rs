@@ -235,28 +235,28 @@ fn pd_phases_export_individual_counts_seconds_and_zero_buckets() {
         ),
         (
             PdPhase::PrefillScheduleWait,
-            "tokenspeed:prefill_schedule_wait_seconds",
+            "tokenspeed:pd_prefill_schedule_wait_seconds",
             0.4,
         ),
         (
             PdPhase::PrefillDispatchWait,
-            "tokenspeed:prefill_dispatch_wait_seconds",
+            "tokenspeed:pd_prefill_dispatch_wait_seconds",
             0.6,
         ),
-        (PdPhase::Prefill, "tokenspeed:prefill_time_seconds", 0.8),
+        (PdPhase::Prefill, "tokenspeed:pd_prefill_time_seconds", 0.8),
         (
             PdPhase::PrefillKvTransferTail,
-            "tokenspeed:prefill_kv_transfer_tail_seconds",
+            "tokenspeed:pd_prefill_kv_transfer_tail_seconds",
             1.0,
         ),
         (
             PdPhase::DecodeKvReserveWait,
-            "tokenspeed:decode_kv_reserve_wait_seconds",
+            "tokenspeed:pd_decode_kv_reserve_wait_seconds",
             1.2,
         ),
         (
             PdPhase::DecodeKvArrivalWait,
-            "tokenspeed:decode_kv_arrival_wait_seconds",
+            "tokenspeed:pd_decode_kv_arrival_wait_seconds",
             1.4,
         ),
     ];

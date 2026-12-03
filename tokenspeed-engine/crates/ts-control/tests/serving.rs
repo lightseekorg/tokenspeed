@@ -10326,14 +10326,14 @@ fn scheduler_metrics_follow_dispatched_forwards_and_return_to_zero() {
                     role != Role::Plain && !deferred_allocation,
                 ),
                 (
-                    "prefill_schedule_wait_seconds",
+                    "pd_prefill_schedule_wait_seconds",
                     role == Role::Prefill && !deferred_allocation,
                 ),
-                ("prefill_dispatch_wait_seconds", role == Role::Prefill),
-                ("prefill_time_seconds", role == Role::Prefill),
-                ("prefill_kv_transfer_tail_seconds", role == Role::Prefill),
-                ("decode_kv_reserve_wait_seconds", role == Role::Decode),
-                ("decode_kv_arrival_wait_seconds", role == Role::Decode),
+                ("pd_prefill_dispatch_wait_seconds", role == Role::Prefill),
+                ("pd_prefill_time_seconds", role == Role::Prefill),
+                ("pd_prefill_kv_transfer_tail_seconds", role == Role::Prefill),
+                ("pd_decode_kv_reserve_wait_seconds", role == Role::Decode),
+                ("pd_decode_kv_arrival_wait_seconds", role == Role::Decode),
                 ("decode_ready_wait_seconds", role == Role::Decode),
             ] {
                 assert_eq!(

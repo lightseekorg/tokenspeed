@@ -565,27 +565,27 @@ impl PdPhase {
                 "PD scheduler submission to bootstrap agreement, once per request.",
             ),
             Self::PrefillScheduleWait => (
-                "tokenspeed:prefill_schedule_wait_seconds",
+                "tokenspeed:pd_prefill_schedule_wait_seconds",
                 "P bootstrap agreement to its first forward plan, once per request.",
             ),
             Self::PrefillDispatchWait => (
-                "tokenspeed:prefill_dispatch_wait_seconds",
+                "tokenspeed:pd_prefill_dispatch_wait_seconds",
                 "P first forward plan to first dispatch, including DP agreement, once per request.",
             ),
             Self::Prefill => (
-                "tokenspeed:prefill_time_seconds",
+                "tokenspeed:pd_prefill_time_seconds",
                 "P first dispatch to final prompt commit, including all chunks and host waits, once per request.",
             ),
             Self::PrefillKvTransferTail => (
-                "tokenspeed:prefill_kv_transfer_tail_seconds",
+                "tokenspeed:pd_prefill_kv_transfer_tail_seconds",
                 "P prompt completion to observing transfer completion, excluding earlier overlapping transfer, once per request.",
             ),
             Self::DecodeKvReserveWait => (
-                "tokenspeed:decode_kv_reserve_wait_seconds",
+                "tokenspeed:pd_decode_kv_reserve_wait_seconds",
                 "D bootstrap agreement to reserving KV landing pages, once per request.",
             ),
             Self::DecodeKvArrivalWait => (
-                "tokenspeed:decode_kv_arrival_wait_seconds",
+                "tokenspeed:pd_decode_kv_arrival_wait_seconds",
                 "D landing admission to complete KV and bootstrap-token arrival, including preparation and P execution, once per request.",
             ),
         }

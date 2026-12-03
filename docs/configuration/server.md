@@ -1637,12 +1637,12 @@ and chunks do not create duplicate phase samples.
 | Metric | Role | Boundaries |
 | --- | --- | --- |
 | `tokenspeed:pd_bootstrap_wait_seconds` | P/D | `submitted` to `bootstrapped` |
-| `tokenspeed:prefill_schedule_wait_seconds` | P | `bootstrapped` to `first_planned` |
-| `tokenspeed:prefill_dispatch_wait_seconds` | P | `first_planned` to `first_dispatched` |
-| `tokenspeed:prefill_time_seconds` | P | `first_dispatched` to `prompt_done`, including all chunks and host waits |
-| `tokenspeed:prefill_kv_transfer_tail_seconds` | P | `prompt_done` to P `transfer_done`; earlier overlapping transfer is excluded |
-| `tokenspeed:decode_kv_reserve_wait_seconds` | D | `bootstrapped` to `remote_admitted`, when KV landing pages are reserved |
-| `tokenspeed:decode_kv_arrival_wait_seconds` | D | `remote_admitted` to D `transfer_done`; includes preparation, P execution and transfer |
+| `tokenspeed:pd_prefill_schedule_wait_seconds` | P | `bootstrapped` to `first_planned` |
+| `tokenspeed:pd_prefill_dispatch_wait_seconds` | P | `first_planned` to `first_dispatched` |
+| `tokenspeed:pd_prefill_time_seconds` | P | `first_dispatched` to `prompt_done`, including all chunks and host waits |
+| `tokenspeed:pd_prefill_kv_transfer_tail_seconds` | P | `prompt_done` to P `transfer_done`; earlier overlapping transfer is excluded |
+| `tokenspeed:pd_decode_kv_reserve_wait_seconds` | D | `bootstrapped` to `remote_admitted`, when KV landing pages are reserved |
+| `tokenspeed:pd_decode_kv_arrival_wait_seconds` | D | `remote_admitted` to D `transfer_done`; includes preparation, P execution and transfer |
 
 With early PD allocation, the first three P phases split the
 scheduler-submission-to-dispatch interval of `tokenspeed:request_queue_time_seconds`.
