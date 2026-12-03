@@ -20,41 +20,18 @@
 
 """The Iris hidden-shard all-gather on gfx950 and gfx1250 GPUs."""
 
-import socket
 import traceback
 
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
+from iris_dist_utils import get_open_port, skip_if_unsupported, spawn_and_collect
 from tokenspeed_kernel.platform import current_platform
 
 pytestmark = pytest.mark.skipif(
     not (current_platform().is_cdna4 or current_platform().is_cdna5),
     reason="The Iris column all-gather targets gfx950 and gfx1250",
 )
-
-
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
-
-
-def _skip_if_unsupported(world_size: int) -> None:
-    if world_size > torch.cuda.device_count():
-        pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
-    try:
-        import tokenspeed_kernel.ops.communication._iris  # noqa: F401
-    except ImportError:
-        pytest.skip("iris is not installed")
-
-
-def _spawn_and_collect(worker_fn, args, world_size: int) -> None:
-    error_dict = mp.Manager().dict()
-    mp.spawn(worker_fn, args=args + (error_dict,), nprocs=world_size, join=True)
-    if error_dict:
-        raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))
 
 
 def _column_shards(rows: int, world_size: int, local_hidden: int, device):
@@ -162,7 +139,7 @@ def _column_all_gather_worker_fn(rank, world_size, port, error_dict):
 @pytest.mark.parametrize("world_size", [4, 8])
 def test_iris_column_all_gather_concatenates_hidden_shards(world_size):
     """TP4/TP8 hidden-shard gathers: published, chunked, and graph-replayed."""
-    _skip_if_unsupported(world_size)
-    _spawn_and_collect(
-        _column_all_gather_worker_fn, (world_size, _get_open_port()), world_size
+    skip_if_unsupported(world_size, "column all-gather")
+    spawn_and_collect(
+        _column_all_gather_worker_fn, (world_size, get_open_port()), world_size
     )

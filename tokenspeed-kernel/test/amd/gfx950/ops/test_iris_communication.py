@@ -21,7 +21,6 @@
 
 import math
 import os
-import socket
 import time
 import traceback
 from typing import List, Tuple
@@ -31,6 +30,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from iris_dist_utils import get_open_port, skip_if_unsupported, spawn_and_collect
 from tokenspeed_kernel.platform import current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -49,38 +49,6 @@ def _require_iris():
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
-
-
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
-
-
-def _skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip(f"CUDA/ROCm is required for {reason_prefix}")
-    if world_size > torch.cuda.device_count():
-        pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
-    if not current_platform().is_amd:
-        pytest.skip(f"{reason_prefix} only targets AMD ROCm")
-    try:
-        import tokenspeed_kernel.ops.communication._iris  # noqa: F401
-    except ImportError:
-        pytest.skip("iris is not installed")
-
-
-def _spawn_and_collect(worker_fn, args, world_size: int) -> None:
-    error_dict = mp.Manager().dict()
-    mp.spawn(
-        worker_fn,
-        args=args + (error_dict,),
-        nprocs=world_size,
-        join=True,
-    )
-
-    if error_dict:
-        raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))
 
 
 @pytest.mark.parametrize(
@@ -222,7 +190,7 @@ def test_discover_world_tells_hosts_apart_as_iris_does(hosts, spans_hosts, reaso
     results = mp.Manager().dict()
     mp.spawn(
         _discover_world_worker_fn,
-        args=(2, _get_open_port(), hosts, results),
+        args=(2, get_open_port(), hosts, results),
         nprocs=2,
         join=True,
     )
@@ -1141,9 +1109,9 @@ def _check_gated_projection_attnres(k3_state, rank: int, device) -> None:
 
 
 def _run_ar_test(world_size: int, allocator_type: str | None) -> None:
-    _skip_if_unsupported(world_size, "Iris all-reduce tests")
-    port = _get_open_port()
-    _spawn_and_collect(_ar_worker_fn, (world_size, port, allocator_type), world_size)
+    skip_if_unsupported(world_size, "Iris all-reduce tests")
+    port = get_open_port()
+    spawn_and_collect(_ar_worker_fn, (world_size, port, allocator_type), world_size)
 
 
 @pytest.mark.parametrize("allocator_type", ["torch", "vmem"])
@@ -1278,12 +1246,12 @@ def _ar_epoch_worker_main(rank, world_size, port, path, rows):
     ],
 )
 def test_iris_all_reduce_epoch_rollover(world_size, path, rows):
-    _skip_if_unsupported(world_size, "Iris epoch rollover tests")
+    skip_if_unsupported(world_size, "Iris epoch rollover tests")
     if path != "staged_one_shot" and not current_platform().is_cdna4:
         pytest.skip("Producer-direct Iris reductions require CDNA4")
-    _spawn_and_collect(
+    spawn_and_collect(
         _ar_epoch_worker_fn,
-        (world_size, _get_open_port(), path, rows),
+        (world_size, get_open_port(), path, rows),
         world_size,
     )
 
@@ -1348,9 +1316,9 @@ def _ar_subgroup_worker_fn(rank, world_size, port, error_dict):
 
 def test_iris_all_reduce_noncontiguous_subgroups():
     world_size = 8
-    _skip_if_unsupported(world_size, "Iris subgroup all-reduce tests")
-    port = _get_open_port()
-    _spawn_and_collect(_ar_subgroup_worker_fn, (world_size, port), world_size)
+    skip_if_unsupported(world_size, "Iris subgroup all-reduce tests")
+    port = get_open_port()
+    spawn_and_collect(_ar_subgroup_worker_fn, (world_size, port), world_size)
 
 
 def _check_placed_all_reduce(rank: int, world_size: int, gpu: int) -> None:
@@ -1398,10 +1366,10 @@ def _partial_placement_worker_fn(
 @pytest.mark.parametrize("allocator_type", ["torch", "vmem", "vmem_chunked"])
 def test_iris_all_reduce_on_gpus_past_the_rank_index(allocator_type):
     """Two ranks on GPUs 2-3 of four, as with a base GPU offset of 2."""
-    _skip_if_unsupported(4, "Iris partial-placement tests")
-    _spawn_and_collect(
+    skip_if_unsupported(4, "Iris partial-placement tests")
+    spawn_and_collect(
         _partial_placement_worker_fn,
-        (2, _get_open_port(), 2, allocator_type),
+        (2, get_open_port(), 2, allocator_type),
         2,
     )
 
@@ -1628,9 +1596,9 @@ def _check_arrms_one(state, rank, world_size, tokens, weight, device) -> None:
 
 
 def _run_arrms_test(world_size: int, persistent: bool) -> None:
-    _skip_if_unsupported(world_size, "Iris fused tests")
-    port = _get_open_port()
-    _spawn_and_collect(_arrms_worker_fn, (world_size, port, persistent), world_size)
+    skip_if_unsupported(world_size, "Iris fused tests")
+    port = get_open_port()
+    spawn_and_collect(_arrms_worker_fn, (world_size, port, persistent), world_size)
 
 
 @pytest.mark.parametrize("persistent", [False, True], ids=["per_row", "persistent"])
@@ -1743,6 +1711,6 @@ def _arrms_hint_worker_main(rank: int, world_size: int, port: int) -> None:
 
 @pytest.mark.parametrize("world_size", [2, 8])
 def test_iris_ar_rmsnorm_aligned_peer_loads_match_unhinted(world_size: int):
-    _skip_if_unsupported(world_size, "Iris fused tests")
-    port = _get_open_port()
-    _spawn_and_collect(_arrms_hint_worker_fn, (world_size, port), world_size)
+    skip_if_unsupported(world_size, "Iris fused tests")
+    port = get_open_port()
+    spawn_and_collect(_arrms_hint_worker_fn, (world_size, port), world_size)

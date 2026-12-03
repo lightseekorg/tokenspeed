@@ -21,50 +21,17 @@
 
 """Bit-preserving TP4/TP8 broadcast under noncontiguous groups and graph replay."""
 
-import socket
 import traceback
 
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
+from iris_dist_utils import get_open_port, skip_if_unsupported, spawn_and_collect
 from tokenspeed_kernel.platform import current_platform
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_cdna4, reason="TP4/TP8 broadcast requires gfx950"
 )
-
-
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
-
-
-def _skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip(f"CUDA/ROCm is required for {reason_prefix}")
-    if world_size > torch.cuda.device_count():
-        pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
-    if not current_platform().is_amd:
-        pytest.skip(f"{reason_prefix} only targets AMD ROCm")
-    try:
-        import iris  # noqa: F401
-    except ImportError:
-        pytest.skip("iris is not installed")
-
-
-def _spawn_and_collect(worker_fn, args, world_size: int) -> None:
-    error_dict = mp.Manager().dict()
-    mp.spawn(
-        worker_fn,
-        args=args + (error_dict,),
-        nprocs=world_size,
-        join=True,
-    )
-
-    if error_dict:
-        raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))
 
 
 def _communication_worker(rank, world_size, port, check, backend, error_dict):
@@ -159,9 +126,9 @@ def _broadcast_worker(rank, world_size, device, subgroup):
 
 @pytest.mark.parametrize("check", [_broadcast_subgroup_worker, _broadcast_world_worker])
 def test_iris_broadcast_mailbox_replay_and_tails(check):
-    _skip_if_unsupported(8, "Iris TP4/TP8 broadcast subgroup tests")
-    _spawn_and_collect(
+    skip_if_unsupported(8, "Iris TP4/TP8 broadcast subgroup tests")
+    spawn_and_collect(
         _communication_worker,
-        (8, _get_open_port(), check, "gloo"),
+        (8, get_open_port(), check, "gloo"),
         8,
     )

@@ -710,6 +710,10 @@ def test_the_workspace_exchange_is_prepared_for_armed_16_bit_gathers(monkeypatch
 def test_hidden_gathers_take_iris_on_cdna(routing, monkeypatch, platform):
     _switches(monkeypatch, force=False, invariant=False)
     monkeypatch.setattr(auto_module, "current_platform", lambda: platform)
+    # The fixture's groups are node-local, but Iris serves them only once the
+    # world verdict says one heap maps every rank, and deciding it needs a real
+    # process group.
+    monkeypatch.setattr(routing, "_iris_maps_world", lambda: True)
     routing._trtllm_ar.has_trtllm_ar.return_value = False
     group = tuple(range(8))
     assert routing.all_gather(ROWS, group, -1) is routing._iris.all_gather.return_value

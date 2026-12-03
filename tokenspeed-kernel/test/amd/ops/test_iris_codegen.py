@@ -25,22 +25,14 @@ import re
 import pytest
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 
+pytestmark = pytest.mark.skipif(
+    not current_platform().is_amd, reason="Iris requires AMD ROCm"
+)
+
 _ARCH_VERSIONS = {"gfx950": ArchVersion(9, 5), "gfx1250": ArchVersion(12, 5)}
 
-_ARCHS = (
-    pytest.param(
-        "gfx950",
-        marks=pytest.mark.skipif(
-            not current_platform().is_cdna4, reason="gfx950 codegen"
-        ),
-    ),
-    pytest.param(
-        "gfx1250",
-        marks=pytest.mark.skipif(
-            not current_platform().is_cdna5, reason="gfx1250 codegen"
-        ),
-    ),
-)
+# Codegen cross-compiles for an explicit target, so any AMD host checks both.
+_ARCHS = ("gfx950", "gfx1250")
 
 
 @pytest.fixture(autouse=True)
@@ -323,7 +315,6 @@ def test_iris_allgather_rmsnorm_mxfp4_stores_reach_l2_before_release():
     assert releases[1][2], releases
 
 
-@pytest.mark.skipif(not current_platform().is_cdna5, reason="gfx1250 codegen")
 @pytest.mark.parametrize("world_size", (2, 4, 8))
 def test_iris_lamport_codegen_gfx1250(world_size, tmp_path):
     """Each lane moves two 16-byte packs, and every peer read retries.
