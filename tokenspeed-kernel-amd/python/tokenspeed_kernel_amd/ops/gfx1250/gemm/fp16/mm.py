@@ -189,6 +189,8 @@ def _wmma_tdm_dense_kernel(
     stride_ag,
     stride_bg,
     stride_og,
+    gate_ptr,
+    stride_gate_m,
     ACTUAL_M,
     N,
     BLOCK_M: gl.constexpr,
@@ -201,9 +203,10 @@ def _wmma_tdm_dense_kernel(
     EVEN_N: gl.constexpr,
     ADD3: gl.constexpr,
     GROUPS: gl.constexpr,
+    GATE: gl.constexpr = False,
     NUM_XCDS: gl.constexpr = 1,
 ):
-    """CDNA5 dense projection with an optional add3 epilogue.
+    """CDNA5 dense projection with an optional add3 or sigmoid-gate epilogue.
 
     Program ``(n, split, m)`` owns one BLOCK_M-row, BLOCK_N-column output tile
     over one K partition, so B streams once per row tile. WARP_BASES places the
@@ -216,6 +219,10 @@ def _wmma_tdm_dense_kernel(
     every group's column tiles, group g reads A, B and writes the output at
     element offsets g * stride_ag/bg/og, and its partials are columns
     [g * N, (g + 1) * N) of ``GROUPS * N``-wide partial rows.
+
+    ``GATE`` multiplies the output-dtype product by the sigmoid of the gate
+    element at its position (rows ``stride_gate_m`` apart, group g at
+    g * stride_og), in FP32.
     """
     pid_n = gl.program_id(0)
     pid_split = gl.program_id(1)
@@ -246,6 +253,8 @@ def _wmma_tdm_dense_kernel(
         b_ptr += group * stride_bg
         out_ptr += group * stride_og
         partial_ptr += group * N
+        if GATE:
+            gate_ptr += group * stride_og
 
     gl.static_assert(
         BLOCK_M == 16 or BLOCK_M == 32 or BLOCK_M == 64 or BLOCK_M == 128,
@@ -261,6 +270,7 @@ def _wmma_tdm_dense_kernel(
     gl.static_assert(K % BLOCK_K == 0, "K must tile exactly into BLOCK_K")
     gl.static_assert((K // BLOCK_K) % SPLIT_K == 0, "split-K must divide the K tiles")
     gl.static_assert(not ADD3 or SPLIT_K == 1, "add3 needs the complete K sum")
+    gl.static_assert(not GATE or SPLIT_K == 1, "the gate needs the complete K sum")
 
     wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
         version=3,
@@ -401,6 +411,15 @@ def _wmma_tdm_dense_kernel(
                 mask=mask,
             )
             result = (result + addend_a + addend_b).to(gl.bfloat16)
+        if GATE:
+            gate = gl.amd.cdna5.buffer_load(
+                gate_ptr,
+                (tile_m[:, None] * stride_gate_m + tile_n[None, :]).to(gl.int32),
+                mask=mask,
+            ).to(gl.float32)
+            result = (result.to(gl.float32) * (1.0 / (1.0 + gl.exp(-gate)))).to(
+                out_ptr.dtype.element_ty
+            )
         gl.amd.cdna5.buffer_store(result, out_ptr, output_offsets, mask=mask)
     else:
         partial_offsets = (
@@ -587,6 +606,7 @@ def _launch_wmma_tdm_dense_tiles(
     addends: tuple[torch.Tensor, torch.Tensor] | None = None,
     fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
     num_xcds: int = 1,
+    gate: torch.Tensor | None = None,
 ) -> None:
     """Launch one dense WMMA grid over every ``block_m``-row tile of ``A``.
 
@@ -599,6 +619,8 @@ def _launch_wmma_tdm_dense_tiles(
     ``fp8_out`` (codes ``[M, G * N]``, scales ``[M, G * N / 32]``) replaces
     ``out`` with the group-32 FP8 quantization of the BF16 result, written by
     the split-K reduction, so it needs more than one K split.
+    ``gate`` (``[M, G * N]`` with unit column stride) scales the product
+    stored in ``out``'s dtype by its sigmoid in FP32, and needs one K split.
     """
     grouped = A.ndim == 3
     groups = A.shape[1] if grouped else 1
@@ -608,8 +630,19 @@ def _launch_wmma_tdm_dense_tiles(
     if split_k is None:
         split_k = (
             1
-            if addends is not None
+            if addends is not None or gate is not None
             else _dense_split_k(groups * n, block_n, k_tiles, num_buffers)
+        )
+    if gate is not None and (
+        split_k != 1
+        or addends is not None
+        or fp8_out is not None
+        or gate.stride(-1) != 1
+        or (grouped and out.stride(-2) != n)
+    ):
+        raise ValueError(
+            "the gate epilogue needs split_k=1, no other epilogue, a unit "
+            "column stride and contiguous groups"
         )
     if k_tiles % split_k != 0:
         raise ValueError(f"split_k={split_k} must divide K/{block_k}={k_tiles}")
@@ -671,6 +704,8 @@ def _launch_wmma_tdm_dense_tiles(
         partial.stride(1),
         *addend_args,
         *group_strides,
+        gate,
+        0 if gate is None else gate.stride(0),
         ACTUAL_M=m,
         N=n,
         BLOCK_M=block_m,
@@ -683,6 +718,7 @@ def _launch_wmma_tdm_dense_tiles(
         EVEN_N=n % block_n == 0,
         ADD3=addends is not None,
         GROUPS=groups,
+        GATE=gate is not None,
         NUM_XCDS=num_xcds,
         num_warps=1 << len(warp_bases),
         num_stages=1,
