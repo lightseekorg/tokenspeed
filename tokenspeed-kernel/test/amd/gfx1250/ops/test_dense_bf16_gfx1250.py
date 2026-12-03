@@ -42,7 +42,8 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
 # 16- and 64-row tiles store the strided output both directly and through the
 # split-K reduction. Every split appears; 8 leaves four K tiles per split, which
 # also caps the TDM ring at four. Selection (None) picks 1 for 16 x 7168 and,
-# on 64 x 64 tiles, 8 for 64 x 128.
+# on 64 x 64 tiles, 8 for 64 x 128. Mid-M splits run through the XCD remap on
+# tile counts that leave some XCDs one tile more (132 and 660 tiles).
 @pytest.mark.parametrize(
     "m,n,split_k",
     [
@@ -56,6 +57,8 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
             (17, 128, 4),
             (64, 128, 2),
             (64, 128, None),
+            (96, 1040, 2),
+            (288, 2112, 4),
         )
     ],
 )
