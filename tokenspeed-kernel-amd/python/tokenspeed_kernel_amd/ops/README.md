@@ -2972,6 +2972,67 @@ logits reach memory without a round trip through BF16.
 
 All kernels mask partial row tiles, so they accept any token count.
 
+### gfx950 fused router and sigmoid-bias top-k
+
+`gluon_router_sigmoid_bias_topk_gfx950` (`moe/router_sigmoid_topk.py`) serves
+`moe_topk(None, score_function="sigmoid", hidden_states=, gate_weight=)`:
+DeepSeek-V3 `noaux_tc` routing with one expert group over a plain BF16
+router, in one launch instead of the router GEMM (two hipBLASLt kernels at
+decode sizes) and the top-k kernel. `MoEBlockFusion.ROUTER_TOPK` uses it.
+
+#### Contract
+
+- BF16 tokens `[M, H]` (unit inner stride), contiguous BF16 weight `[E, H]`,
+  `[E]` correction bias; `1 <= M <= 32`, `H % 512 == 0`, `E` in
+  {128, 256, 512}. Returns FP32 weights and INT32 ids `[M, top_k]` ordered by
+  descending choice.
+- Logits are FP32 sums rounded to BF16, as the separate GEMM returns them;
+  only the FP32 summation order differs from hipBLASLt's. Scores are
+  `sigmoid` rounded to BF16, selection is by `score + bias` in FP32 with ties
+  to the lower expert id, and the selected BF16 scores are summed, divided
+  and scaled in BF16 (the torch reference on BF16 logits and the decode
+  route kernel). The prefill route kernel this replaces for 17-32 tokens kept
+  the scaled weights in FP32.
+- Zeroed int32 arrival counters (one per token tile, plus one counting
+  routed tiles) come from `zeroed_state`; the launch leaves them zeroed.
+- The token count is a runtime argument; one binary serves 1-16 tokens and
+  one 17-32.
+- Given the A4W4 experts' prepared routing
+  (`prepare_gluon_mxfp4_a4w4_moe_routing_gfx950`, the plan's
+  `prepare_routing`), the launch also does their prep launch's work, so the
+  experts skip it: trailing programs quantize the tokens to MXFP4, and the
+  last token tile to be routed groups every route by expert with the prep's
+  grouping program. The buffers hold what the prep launch writes, so the
+  experts' output is bitwise unchanged.
+
+#### Algorithm
+
+Programs enumerate `(token tile, K split, expert tile)`: a token tile holds
+one token per wave (the first rows of a 16-row MFMA tile), a program covers
+16 experts per wave, and its BF16 weight slice is loaded once into registers
+and multiplied with `V_MFMA_F32_16X16X32_BF16`. Each program writes its FP32
+partial through to memory and bumps the token tile's arrival counter; the
+last one sums the partials in split order and routes the tile, one token per
+wave, as a tournament: a lane owns `E / 64` experts as sorted heads, so each
+of the `top_k` rounds is one cross-lane max of one 64-bit key per lane (two
+32-bit maxima). A key holds the order-preserving choice bits over the
+inverted expert id and the BF16 score, so the winner carries its weight.
+Small batches take 512-wide K splits on 4-wave programs, 17-32 tokens 256-wide
+splits on 8-wave programs. Past 32 tokens the token tiles re-read the weight
+too often to beat the separate GEMM and top-k kernels.
+hipBLASLt's decode router GEMM (`MT16x16x1024`, workgroup `16_4_4`: local
+split-U 4, used from 20 to at least 256 tokens) accumulates each wave's
+256-wide K chunk of every 1024 in order and sums the four waves in order,
+so a launch with 16-token tiles over those four K partitions, and the
+per-row top-k kernel's weight arithmetic, reproduces the separate path's
+logits, ids and weights bit for bit (GLM-5.3 routers, 33-128 tokens). It
+was still slower at 64 tokens than the GEMM, top-k and prep launches: each
+partition sums six chunks in order, so each program streams six chunks of
+weight and tokens, and the 16-row top-k adds its own latency on top.
+Taking over the A4W4 prep saves its launch but puts the sort after the
+routing, on the router's critical path, which gives back part of the saved
+launch.
+
 ### gfx950 softmax top-k routing
 
 `gluon_softmax_topk_gfx950` serves `moe_topk(score_function="softmax")`
@@ -3228,6 +3289,11 @@ clamped). It replaces the portable Triton path on gfx950.
   included, and matches the separate shared expert bit for bit up to FP32
   accumulation order. A deferred output holds its `[M, H]` rows after the
   routed ones.
+- The quantized tokens and the route grouping can come from an earlier
+  launch: `prepare_gluon_mxfp4_a4w4_moe_routing_gfx950` (the plan's
+  `prepare_routing`) makes the buffers, the fused gfx950 router fills them,
+  and the apply takes them as `routing_prepared`, skipping its prep launch.
+  The router's ids are always in `[0, E)`, so no route row needs zeroing.
 
 #### Algorithm
 
