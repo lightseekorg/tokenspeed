@@ -1403,8 +1403,9 @@ class MuseSparkAttention(nn.Module):
         The heads [rows, heads * head_dim] go to the token owners (an
         all-to-all). With ``gate``, the owner's rows of every rank's gate
         (``owned_gate_columns``), the heads come ungated and each owner
-        normalizes and gates its rows; None means they are gated already.
-        Each owner then projects its rows through the whole output
+        normalizes and gates its rows, writing the gated rows over ``gate``
+        in place (its values are gone afterwards); None means they are gated
+        already. Each owner then projects its rows through the whole output
         projection. Replaces the per-rank partial projection plus
         owned-row reduce-scatter (``--owned-attention-output all-to-all``); a
         summation-order change. Returns this rank's owned rows [ceil(rows /
@@ -1416,7 +1417,8 @@ class MuseSparkAttention(nn.Module):
         if gate is None:
             return self.owned_output_proj(gathered)[0], None, 1
         # One row per rank's heads: the same per-head tiles, so the same bits,
-        # as gating on the head ranks. The gated rows overwrite the gate's
+        # as gating on the head ranks (BF16 payload; under int8-block16 the
+        # gate here was never encoded). The gated rows overwrite the gate's
         # borrowed buffer (acquire_owned_gate) instead of new storage.
         local_width = self.num_heads * self.head_dim
         gated = weightless_rmsnorm_gated_sigmoid(

@@ -264,15 +264,23 @@ def _weightless_rmsnorm_gated_sigmoid_kernel(
     tl.store(out_ptr + offsets, output, mask=mask)
 
 
-def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
+def _overlaps(first: torch.Tensor, second: torch.Tensor) -> bool:
     """Whether the byte ranges two 2-D row-major views span intersect."""
 
-    def span(t: torch.Tensor) -> tuple[int, int]:
-        last = (t.shape[0] - 1) * t.stride(0) + (t.shape[1] - 1) * t.stride(1)
-        return t.data_ptr(), t.data_ptr() + (last + 1) * t.element_size()
+    def span(view: torch.Tensor) -> tuple[int, int]:
+        rows, columns = view.shape
+        row_stride, column_stride = view.stride()
+        last = (rows - 1) * row_stride + (columns - 1) * column_stride
+        start = view.data_ptr()
+        return start, start + (last + 1) * view.element_size()
 
-    (a0, a1), (b0, b1) = span(a), span(b)
-    return a.numel() > 0 and b.numel() > 0 and a0 < b1 and b0 < a1
+    (first_start, first_end), (second_start, second_end) = span(first), span(second)
+    return (
+        first.numel() > 0
+        and second.numel() > 0
+        and first_start < second_end
+        and second_start < first_end
+    )
 
 
 @register_kernel(
@@ -315,9 +323,9 @@ def triton_weightless_rmsnorm_gated_sigmoid(
     # out may be x or gate itself; a partial overlap would let one token's
     # store reach another token's unread input.
     if out is not None and any(
-        _overlaps(out, t)
-        and (out.data_ptr(), out.stride()) != (t.data_ptr(), t.stride())
-        for t in (x, gate)
+        _overlaps(out, source)
+        and (out.data_ptr(), out.stride()) != (source.data_ptr(), source.stride())
+        for source in (x, gate)
     ):
         raise ValueError("out may alias x or gate only exactly")
     output = torch.empty_like(x) if out is None else out
