@@ -26,6 +26,7 @@ import logging
 import mmap
 import os
 import stat
+from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 
 HOST_BUFFER_ALIGNMENT_BYTES = 4096
@@ -93,7 +94,7 @@ def allocate_host_buffer(
 
 
 @contextmanager
-def pages_on_node(numa_node: int | None):
+def pages_on_node(numa_node: int | None) -> Iterator[None]:
     """Bind the pages this thread allocates to ``numa_node``, then restore its policy.
 
     Binding, unlike preferring, reclaims the node's page cache instead of
