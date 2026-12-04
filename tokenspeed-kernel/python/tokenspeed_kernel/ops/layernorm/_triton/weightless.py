@@ -264,6 +264,17 @@ def _weightless_rmsnorm_gated_sigmoid_kernel(
     tl.store(out_ptr + offsets, output, mask=mask)
 
 
+def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether the byte ranges two 2-D row-major views span intersect."""
+
+    def span(t: torch.Tensor) -> tuple[int, int]:
+        last = (t.shape[0] - 1) * t.stride(0) + (t.shape[1] - 1) * t.stride(1)
+        return t.data_ptr(), t.data_ptr() + (last + 1) * t.element_size()
+
+    (a0, a1), (b0, b1) = span(a), span(b)
+    return a.numel() > 0 and b.numel() > 0 and a0 < b1 and b0 < a1
+
+
 @register_kernel(
     "layernorm",
     "weightless_rmsnorm_gated_sigmoid",
@@ -301,7 +312,14 @@ def triton_weightless_rmsnorm_gated_sigmoid(
     ):
         raise ValueError("out must be a contiguous tensor like x")
     # One program reads its token's x and gate rows whole before storing, so
-    # out may alias either.
+    # out may be x or gate itself; a partial overlap would let one token's
+    # store reach another token's unread input.
+    if out is not None and any(
+        _overlaps(out, t)
+        and (out.data_ptr(), out.stride()) != (t.data_ptr(), t.stride())
+        for t in (x, gate)
+    ):
+        raise ValueError("out may alias x or gate only exactly")
     output = torch.empty_like(x) if out is None else out
     if x.shape[0] == 0:
         return output

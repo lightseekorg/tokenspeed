@@ -3985,6 +3985,11 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         if heads_to_owners:
             # Before the KV cache is sized: the owners' gate rows reuse it.
             state.prepare_owned_gate()
+            gate = state.owned_gate
+            logger.info(
+                f"Muse owners' gate buffer for --owned-attention-output "
+                f"all-to-all: {gate.numel() * gate.element_size()} bytes a rank"
+            )
         self.model.iris_state = state
         # Startup might not reduce any payload in the two-shot pull's window.
         state.warmup_reduce_outputs()

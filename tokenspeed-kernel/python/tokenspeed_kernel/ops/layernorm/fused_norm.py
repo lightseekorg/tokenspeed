@@ -120,8 +120,9 @@ def weightless_rmsnorm_gated_sigmoid(
         eps: Epsilon added to each per-head variance.
         enable_pdl: Enable NVIDIA programmatic dependent launch.
         out: Optional contiguous destination with ``x``'s shape and dtype; it
-            may be ``x`` or ``gate`` itself (each token's row is read whole
-            before it is written). None allocates the output.
+            may be ``x`` or ``gate`` itself, the same view (each token's row
+            is read whole before it is written), and must not otherwise
+            overlap them. None allocates the output.
 
     Returns:
         Gated, normalized attention output with ``x``'s shape and dtype
