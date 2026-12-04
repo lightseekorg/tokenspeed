@@ -2074,6 +2074,8 @@ def _attention_dsv41_dense_prefill(width: int, heads: int) -> object:
         lens,
         attn_sink,
         512**-0.5,
+        override=None,
+        solution=None,
     )
 
 
@@ -2095,6 +2097,8 @@ def _attention_dsv41_dense_prefill_i64() -> object:
         torch.tensor([640], dtype=torch.int64),
         torch.empty((16,), dtype=torch.float32),
         512**-0.5,
+        override=None,
+        solution=None,
     )
 
 
