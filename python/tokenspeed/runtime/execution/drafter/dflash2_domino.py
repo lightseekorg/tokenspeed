@@ -173,9 +173,9 @@ class DFlash2Domino(DFlash):
 
     @override
     def _configure_target_head(self) -> None:
-        """The corrector scores the head's rows in ``_sample_block``, which the
-        shared-head path bypasses, so a head sharded over attention-DP ranks is
-        replicated, as for the DFlash2 selector."""
+        """Keep the head unshared, since the corrector scores its rows in
+        ``_sample_block``, which the shared-head path bypasses. ``__init__``
+        refuses attention DP, so no head is replicated here."""
         self._shares_dp_head = False
         self._head_max_bs = int(self.input_buffers.max_bs)
         self._replicate_head_over_attention_dp()
@@ -426,6 +426,8 @@ class DFlash2Domino(DFlash):
         hidden = draft_hidden[:, 1:]
         candidate_ids, base_scores = self._candidate_pool(hidden)
         context, context_valid = self._context_window(bs)
+        # A real anchor is the target's sampled token, inside the vocabulary;
+        # the clamp keeps rows with no request, such as graph padding, in range.
         anchors = block_ids[:, 0].to(torch.int64).clamp(0, self.draft_vocab_size - 1)
         next_tokens[:, 0] = block_ids[:, 0]
         domino_propose(
