@@ -421,7 +421,7 @@ void DiskTransferManager::StartCleaning() {
         DiskCache::VictimAvoidPredicate avoid_clean_parent;
         if (disk_pool != nullptr && !reserve.counted_disk_clean_parents.empty()) {
             const bool multi_state = store.NumStateGroups() > 1;
-            avoid_clean_parent = [&](std::uint32_t gid, CacheBlockLocation disk_loc) {
+            avoid_clean_parent = [&, multi_state](std::uint32_t gid, CacheBlockLocation disk_loc) {
                 const auto vkey = store.Groups()[gid].Index().KeyOf(*disk_pool, disk_loc);
                 if (!vkey) return false;
                 const auto hentry = store.Groups()[gid].Index().Inspect(host_pool, *vkey);

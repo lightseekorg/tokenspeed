@@ -1083,9 +1083,15 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
         // holds a pinned entry, pending store, or dirty Host-only entry that
         // would force planHostSegments to drop dirty data.
         std::unordered_map<const BoundaryTree::Node*, bool> subtree_clean_cache;
+        const auto node_covered_by_device = [&](const BoundaryTree::Node& node) {
+            return (store_.NumStateGroups() == 0 || node.HasCheckpoint(BoundaryTree::kDevice)) &&
+                   store_.DeviceBoundaryResidency(CacheKey{.content_hash = node.hash}, node.tail_tokens) ==
+                       CacheStore::BoundaryResidency::kComplete;
+        };
         const auto node_self_clean = [&](const BoundaryTree::Node& node) {
             if (node.PendingHostStores() > 0) return false;
             const bool dead_tail = node.tail_tokens > 0 && !store_.Boundaries().Tails().Contains(node.hash);
+            const bool device_covered = !dead_tail && node_covered_by_device(node);
             bool clean = true;
             store_.ForEachBoundaryKey(CacheKey{.content_hash = node.hash}, node.tail_tokens,
                                       [&](std::size_t g, const CacheKey& bkey) {
@@ -1100,7 +1106,7 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
                                               return;
                                           if (store_.GroupIsState(g)) {
                                               if (!evictor_.IsDemotedEntry(entry->metadata)) clean = false;
-                                          } else if (!store_.Groups()[g].Index().Contains(store_.DevicePool(), bkey)) {
+                                          } else if (!device_covered) {
                                               clean = false;
                                           }
                                       });
@@ -1155,7 +1161,7 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
                                                   node->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] > 0;
                     clean = all_host_state_clean(key.content_hash) && (independent_ckpt || subtree_clean(node));
                 } else {
-                    clean = group.Index().Contains(store_.DevicePool(), key) || subtree_clean(node);
+                    clean = subtree_clean(node);
                 }
                 if (clean && record_clean_location(entry.location)) met = true;
             });
