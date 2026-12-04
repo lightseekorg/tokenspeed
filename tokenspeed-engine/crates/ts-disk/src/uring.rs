@@ -243,10 +243,9 @@ impl Ring {
         if self.r_disabled {
             if let Err(error) = self.ring.submitter().register_enable_rings() {
                 tracing::error!(%error, "io_uring register_enable_rings failed");
-                let (finished, abandoned_gates) = shared.queues.lock().break_down();
+                let finished = shared.queues.lock().break_down();
                 shared.wake();
                 dispatch::report(finished);
-                drop(abandoned_gates);
                 return;
             }
         }
@@ -286,9 +285,7 @@ impl Ring {
                         .lock()
                         .finish(inflight.chunk, Err(IoError::Cancelled));
                     shared.work.notify_all();
-                    if let Some(retired) = finished {
-                        dispatch::report(vec![retired]);
-                    }
+                    dispatch::report(finished);
                     continue;
                 }
                 to_issue.push(inflight);
@@ -356,10 +353,9 @@ impl Ring {
                 // Interrupted, or the completion queue is full: reap first.
                 if !matches!(error.raw_os_error(), Some(libc::EINTR | libc::EBUSY)) {
                     tracing::error!(%error, "io_uring broke down; requests it holds never report");
-                    let (finished, abandoned_gates) = shared.queues.lock().break_down();
+                    let finished = shared.queues.lock().break_down();
                     shared.wake();
                     dispatch::report(finished);
-                    drop(abandoned_gates);
                     // The kernel may still write into the memory, bounce pool,
                     // and counter: keep them, and the ring, for the process.
                     std::mem::forget(self.ring);

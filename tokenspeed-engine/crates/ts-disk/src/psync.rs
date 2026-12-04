@@ -75,9 +75,7 @@ pub(crate) fn run(shared: &Shared, file: &DiskFile, max_io_bytes: usize) {
         );
         let finished = shared.queues.lock().finish(chunk, result);
         shared.work.notify_all();
-        if let Some(retired) = finished {
-            dispatch::report(vec![retired]);
-        }
+        dispatch::report(finished);
     }
 }
 

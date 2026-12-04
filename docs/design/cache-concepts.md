@@ -117,20 +117,22 @@ multiple completions arrive together. Each submission is bounded by the
 available staging slots.
 
 The holder checks cancellation and the job deadline before arming the acquired
-slots' reuse cutoffs, and passes that same gate to `submit_batch_if`. The
-executor evaluates the gate outside its queue lock after validation and
-splitting (so expired or cancelled waves are not admitted or woken), and
-rechecks the gate outside the queue lock whenever the pacer inspects the backlog
-head or a worker claims a queued chunk for issue (or retries a short/transient
-chunk). If cancellation or deadline expiry occurs while a sibling read is still
-queued, the executor discards the remaining queued chunks without issuing new
-kernel I/O; once any previously claimed chunks retire, the job reports
-`IoError::Cancelled` unless a claimed chunk recorded an I/O error, which takes
-precedence over cancellation (native I/O already claimed still follows the
-configured retirement bound). Admission assigns contiguous job IDs and notifies
-the backend once. If the executor rejects or aborts the batch, the holder
-clears the cutoffs and releases the slots for immediate reuse. On completion it
-checks slot ownership before touching the bytes.
+slots' reuse cutoffs, and passes a structured `ts_disk::IssueGate` carrying
+that cancellation flag and deadline to `submit_batch_if`. Because the gate
+holds only executor-owned synchronization state (no user callbacks or
+destructors), the executor evaluates it atomically under the queue lock at
+admission (after validation and splitting, so expired or cancelled waves are
+not admitted or woken), at write-pacing release, at worker chunk claim, and
+before retrying a short/transient chunk (alongside committed cancellation and
+sibling-error state). If cancellation or deadline expiry occurs while a sibling
+read is still queued, the executor discards the remaining queued chunks without
+issuing new kernel I/O; once any previously claimed chunks retire, the job
+reports `IoError::Cancelled` unless a claimed chunk recorded an I/O error,
+which takes precedence over cancellation (native I/O already claimed still
+follows the configured retirement bound). Admission assigns contiguous job IDs
+and notifies the backend once. If the executor rejects or aborts the batch, the
+holder clears the cutoffs and releases the slots for immediate reuse. On
+completion it checks slot ownership before touching the bytes.
 
 The holder checks the same job deadline before each RDMA WRITE. A failed read,
 cancellation, or deadline expiry stops new holder submissions and writes: the
