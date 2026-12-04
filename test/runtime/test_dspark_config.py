@@ -321,8 +321,8 @@ def test_geometry_applies_the_family_convention() -> None:
         SimpleNamespace(block_size=7), spec_num_tokens=4, spec_algorithm="DSPARK"
     ) == (4, 3)
     assert _resolve_block_geometry(SimpleNamespace(block_size=8), 4, "DFLASH") == (4, 3)
-    # A DFlash launch may also draft a wider block: K3.1's DFlash2 (block 5)
-    # drafts 7 tokens at low concurrency. A DSpark one may not.
+    # A DFlash launch may also draft a wider block than its checkpoint's; a
+    # DSpark one may not.
     assert _resolve_block_geometry(SimpleNamespace(block_size=5), 8, "DFLASH") == (8, 7)
 
     with pytest.raises(ValueError, match=r"--speculative-num-steps 7"):
@@ -420,7 +420,7 @@ def test_model_config_checks_explicit_widths_against_the_checkpoint() -> None:
 
 
 def test_model_config_keeps_explicit_dflash_widths_wider_than_the_checkpoint() -> None:
-    """K3.1's DFlash2 (block 5) drafts 7 tokens at low concurrency."""
+    """A block-5 DFlash2 checkpoint launched at 7 drafts."""
     cfg = SimpleNamespace(dflash_config={"block_size": 5})
     args = _spec_args("DFLASH", steps=7, draft_tokens=8, explicit=True)
 

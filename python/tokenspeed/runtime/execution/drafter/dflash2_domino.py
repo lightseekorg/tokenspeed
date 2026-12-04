@@ -61,8 +61,8 @@ from tokenspeed.runtime.utils.nvtx import nvtx_range
 if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 
-# The candidates a block's slots choose among. The drafts' reference
-# acceptance lengths were measured with this pool.
+# The candidates a block's slots choose among. The corrector only proposes
+# tokens in the pool, so its size changes the proposals.
 CANDIDATE_POOL_SIZE = 2048
 
 # Vocabulary ids per chunk of the token table's embedding lookups.

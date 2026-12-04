@@ -572,7 +572,7 @@ def _conv_block_sizes(model) -> list[int]:
 
 def test_every_conv_takes_the_launch_verify_width() -> None:
     """Each conv mixes the rows of one request's block, so a launch wider
-    than the checkpoint's block (K3.1's block-5 DFlash2 drafting 7 tokens)
+    than the checkpoint's block (a block-5 checkpoint drafting 7 tokens)
     lays them out at its own verify width."""
     model = _draft_with_convs(5)
     model.set_block_size(8)
