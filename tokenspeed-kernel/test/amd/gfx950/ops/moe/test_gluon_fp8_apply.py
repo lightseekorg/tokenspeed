@@ -247,16 +247,24 @@ def test_gluon_block_fp8_decode_matches_torch(
     torch.testing.assert_close(actual.float(), expected, rtol=0.08, atol=0.04)
 
 
-def test_gluon_block_fp8_exact_mfma_matches_materialized_bf16() -> None:
+@pytest.mark.parametrize(("experts", "route_tile"), ((4, 64), (16, 16)))
+def test_gluon_block_fp8_exact_mfma_matches_materialized_bf16(
+    experts: int, route_tile: int
+) -> None:
+    """Both routed-row tiles preserve exact BF16 arithmetic."""
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
         gluon_fp8_block_dequantize,
         gluon_fp8_block_exact_mfma_moe,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.exact_mfma import (
+        _select_exact_fp8_block_size,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp16 import gluon_bf16_moe
 
     generator = torch.Generator(device="cuda").manual_seed(17)
     tokens, hidden, intermediate = 64, 512, 512
-    experts, topk = 4, 2
+    topk = 2
+    assert _select_exact_fp8_block_size(tokens, topk, experts) == route_tile
     x = torch.randn(
         tokens, hidden, device="cuda", dtype=torch.bfloat16, generator=generator
     )
