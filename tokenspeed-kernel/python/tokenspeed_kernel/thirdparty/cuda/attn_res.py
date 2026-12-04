@@ -162,17 +162,27 @@ class AttnResJunction:
     ``[8, ceil(max_rows / 8), H]`` and reduced rows ``[max_rows, H]``; a junction
     and the next one on its parity must be separated by another collective of
     the group. Built collectively before graph capture; calls are sequential.
+
+    Args:
+        group: The 8-rank process group; every rank constructs with equal arguments.
+        max_rows: Most rows a junction reduces.
+        hidden_size: Row width; the kernel is built for 7168.
     """
 
     RANKS = 8
 
     def __init__(self, group: dist.ProcessGroup, max_rows: int, hidden_size: int):
         import torch.distributed._symmetric_memory as symm_mem
+        from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
+            PLAIN_ALL_REDUCE_MIN_BYTES,
+        )
 
         device = torch.device("cuda", torch.cuda.current_device())
         self.max_rows = max_rows
         self.hidden_size = hidden_size
         self.rank = group.rank()
+        # From the plain BT all-reduce's threshold on, so the sums keep its bits.
+        self.min_rows = -(-PLAIN_ALL_REDUCE_MIN_BYTES // (2 * hidden_size))
         recv_rows = -(-max_rows // self.RANKS)
         bf16 = dict(dtype=torch.bfloat16, device=device)
         self.recv = symm_mem.empty((2, self.RANKS, recv_rows, hidden_size), **bf16)
@@ -199,6 +209,24 @@ class AttnResJunction:
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
+    def serves(self, partial: torch.Tensor) -> bool:
+        """Whether a junction reduces this partial.
+
+        Args:
+            partial: A rank's partial rows.
+
+        Returns:
+            Whether ``partial`` is contiguous BF16 ``[T, H]`` with ``T`` from
+            ``min_rows`` through ``max_rows``.
+        """
+        return (
+            partial.ndim == 2
+            and partial.shape[1] == self.hidden_size
+            and partial.dtype == torch.bfloat16
+            and partial.is_contiguous()
+            and self.min_rows <= partial.shape[0] <= self.max_rows
+        )
+
     def __call__(
         self,
         partial: torch.Tensor,
@@ -212,11 +240,22 @@ class AttnResJunction:
         out_norm_weight: torch.Tensor,
         rms_eps: float,
     ) -> torch.Tensor:
-        """All-reduce ``partial`` [T, H] and mix it as :func:`attn_res_fwd_packed`.
+        """All-reduce ``partial`` and mix it as :func:`attn_res_fwd_packed`.
 
-        With ``has_delta`` the sum is added into ``layer_residual`` in place,
-        else written to it; ``block_residual`` is ``[num_blocks, T, H]``. Returns
-        the normed mix, ``rmsnorm(mix) * out_norm_weight`` with ``rms_eps``.
+        Args:
+            partial: This rank's partial rows that :meth:`serves` accepts.
+            parity: 0 or 1, alternating between consecutive junctions.
+            layer_residual: BF16 ``[T, H]`` residual, updated in place.
+            has_delta: Add the sum into ``layer_residual``; else write it there.
+            block_residual: BF16 ``[num_blocks, T, H]`` snapshots.
+            num_blocks: Number of snapshots mixed before the residual.
+            res_weight: BF16 ``[H]`` scorer projection weight.
+            rms_weight: BF16 ``[H]`` score RMSNorm weight.
+            out_norm_weight: BF16 ``[H]`` output RMSNorm weight.
+            rms_eps: Epsilon of both RMS normalizations.
+
+        Returns:
+            BF16 ``[T, H]`` normed mix, ``rmsnorm(mix) * out_norm_weight``.
         """
         output = torch.empty_like(partial)
         _load_attn_res_module().attn_res_junction(

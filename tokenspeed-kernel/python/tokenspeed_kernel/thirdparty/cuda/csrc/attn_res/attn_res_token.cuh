@@ -20,8 +20,7 @@
  * SOFTWARE.
  *
  * Token-parallel AttnRes forward (attn_res_fwd_token.cu): one cluster of
- * ``cluster`` (1, 2 or 4) CTAs per token, bit-identical to online v2. The
- * junction variant runs the TP8 all-reduce of the layer residual first.
+ * ``cluster`` (1, 2 or 4) CTAs per token, bit-identical to online v2.
  */
 #pragma once
 

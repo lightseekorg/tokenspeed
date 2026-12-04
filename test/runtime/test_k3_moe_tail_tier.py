@@ -223,7 +223,9 @@ def test_routed_implementations_use_same_second_stage(monkeypatch, enabled, defe
     )
     values = (local_routed, object(), object())
     routed_latent = comm.routed_ar_fusion(values if deferred else local_routed, m)
-    result = comm.up_proj_inject_ar(routed_latent, shared, residual)
+    result = comm.up_proj_inject_ar(
+        routed_latent, shared, residual, attention_mix=None
+    )
     if enabled:
         fused_reduce.assert_called_once_with(
             local_routed,
@@ -284,7 +286,9 @@ def test_up_proj_inject_ar_selects_collective(monkeypatch, m, use_multimem, inje
         comm.inject_residual(shared, residual)
         assert torch.all(shared[:, 4:6] == 4)
         assert torch.all(shared[:, :4] == 1) and torch.all(shared[:, 6:] == 1)
-    output = comm.up_proj_inject_ar(latent, shared, None if injected else residual)
+    output = comm.up_proj_inject_ar(
+        latent, shared, None if injected else residual, attention_mix=None
+    )
     if use_multimem:
         ordinary.assert_not_called()
         multimem.assert_called_once()
@@ -331,6 +335,6 @@ def test_one_rank_tail_keeps_the_residual_in_add3():
     with pytest.raises(ValueError, match="add3"):
         comm.inject_residual(shared, torch.ones_like(shared))
     with pytest.raises(ValueError, match="add3"):
-        comm.up_proj_inject_ar(latent, shared, None)
+        comm.up_proj_inject_ar(latent, shared, None, attention_mix=None)
     comm.up_proj.forward_add3.assert_not_called()
     assert torch.all(shared == 1)
