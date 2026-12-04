@@ -1152,3 +1152,39 @@ def test_draft_capture_does_not_replace_persistent_residual(monkeypatch, initial
     assert not residual.any()
     if buffer is not None:
         assert torch.all(buffer == 3)
+
+
+def test_copy_target_head_fp8_rewrites_the_copy_in_place() -> None:
+    """A live target update re-copies the head into the FP8 tensors the
+    candidate top-k and captured graphs hold."""
+    from tokenspeed.runtime.layers.dense.fp8_weight_only import (
+        quantize_fp8_weight_rows,
+    )
+    from tokenspeed.runtime.layers.quantization.fp8_weight_only import (
+        Fp8WeightOnlyConfig,
+    )
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+
+    head = ParallelLMHead(
+        320, 64, params_dtype=torch.bfloat16, tp_rank=0, tp_size=1, tp_group=(0,)
+    )
+    torch.manual_seed(16)
+    with torch.no_grad():
+        head.weight.copy_(torch.randn_like(head.weight) * 0.05)
+    draft = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    torch.nn.Module.__init__(draft)
+    draft.quant_config = Fp8WeightOnlyConfig()
+    draft.fp8_head = None
+    draft.copy_target_head_fp8(head)
+    q, scale = draft.fp8_head
+    with torch.no_grad():
+        head.weight.mul_(-2.0)
+
+    draft.copy_target_head_fp8(head)
+
+    expected_q, expected_scale = quantize_fp8_weight_rows(
+        head.weight[: int(head.shard_indices.num_org_elements)]
+    )
+    assert draft.fp8_head[0] is q and draft.fp8_head[1] is scale
+    assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
+    assert torch.equal(scale, expected_scale)

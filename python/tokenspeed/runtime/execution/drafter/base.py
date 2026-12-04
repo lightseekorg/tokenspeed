@@ -39,6 +39,7 @@ from tokenspeed.runtime.execution.slot_state import (
     slot_state_image_bytes,
     unpack_slot_rows,
 )
+from tokenspeed.runtime.layers.dense.fp8_weight_only import Fp8WeightOnlyLMHead
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -397,9 +398,16 @@ class BaseDrafter:
         """Refresh draft-side state derived from shared target weights.
 
         Called after an in-place target weight update completes and before the
-        device thread accepts another forward. Most drafters do not cache
-        derived target weights and therefore need no action.
+        device thread accepts another forward. The base re-quantizes the
+        draft's FP8 copies of the shared head
+        (``--speculative-draft-lm-head-quantization``); drafters that derive
+        more from the target extend it.
         """
+        if self.draft_model_runner is None:
+            return
+        for module in self.draft_model_runner.model.modules():
+            if isinstance(module, Fp8WeightOnlyLMHead):
+                module.requantize()
 
     def idle_forward_global_num_tokens(
         self,

@@ -297,6 +297,7 @@ class DeepseekV41DSpark(BaseDrafter):
             self._confidence_admission_ids[slot] = admission_id
 
     def on_target_weights_updated(self) -> None:
+        super().on_target_weights_updated()
         # A hot reload must not reuse or overwrite the boot checkpoint's costs.
         self._verify_cache = None
         self._cached_verify_profiles = ()

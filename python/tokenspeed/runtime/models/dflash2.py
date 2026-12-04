@@ -46,7 +46,10 @@ from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfi
 from tokenspeed.runtime.layers.quantization.fp8_weight_only import (
     Fp8WeightOnlyConfig,
 )
-from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
+from tokenspeed.runtime.model_loader.weight_utils import (
+    bind_or_copy,
+    default_weight_loader,
+)
 from tokenspeed.runtime.models.deepseek_v3 import absorb_mla_kv_b_proj
 from tokenspeed.runtime.models.dflash import (
     DFlashDecoderLayer,
@@ -568,9 +571,17 @@ class DFlash2DraftModel(DFlashDraftModel):
                 scale=self.output_multiplier,
                 softcap=self.final_logit_softcapping,
             )
+        self.copy_target_head_fp8(target_model.lm_head)
+
+    def copy_target_head_fp8(self, head: nn.Module) -> None:
+        """Copy the target's 16-bit head shard to FP8 under ``fp8_weight_only``.
+
+        A live target weight update re-runs this; the copy is written in
+        place, so captured CUDA graphs and the candidate top-k keep their
+        addresses.
+        """
         if not isinstance(self.quant_config, Fp8WeightOnlyConfig):
             return
-        head = target_model.lm_head
         shard = head.shard_indices
         if head.weight.dtype not in (torch.bfloat16, torch.float16) or (
             should_apply_lm_head_quant_method(head, head.quant_method)
@@ -579,9 +590,9 @@ class DFlash2DraftModel(DFlashDraftModel):
                 "fp8_weight_only drafting needs the target's 16-bit LM head, "
                 f"got {head.weight.dtype} with {type(head.quant_method).__name__}"
             )
-        self.fp8_head = quantize_fp8_weight_rows(
-            head.weight[: int(shard.num_org_elements)]
-        )
+        q, scale = quantize_fp8_weight_rows(head.weight[: int(shard.num_org_elements)])
+        existing = self.fp8_head if self.fp8_head is not None else (None, None)
+        self.fp8_head = (bind_or_copy(existing[0], q), bind_or_copy(existing[1], scale))
 
     def final_norm(
         self,
