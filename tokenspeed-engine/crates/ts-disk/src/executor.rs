@@ -466,19 +466,36 @@ impl Executor {
     where
         F: FnOnce(JobReport) + Send + 'static,
     {
-        self.submit_batch_if(jobs, || true)
+        self.submit_batch_inner(jobs, None)
     }
 
-    /// Like [`Self::submit_batch`], but rechecks `should_admit` under the queue
-    /// lock after validating and splitting every job. If `should_admit` returns
-    /// `false`, no jobs are queued, no backend wake is issued, callbacks are
-    /// dropped outside the queue lock, and `Ok(Vec::new())` is returned.
-    /// `should_admit` runs under the queue lock, so it must be fast and must
-    /// not call back into this executor.
+    /// Like [`Self::submit_batch`], but gates both admission and chunk issue on
+    /// `should_issue`. After validating and splitting every job, `should_issue`
+    /// is evaluated under the queue lock: if it returns `false`, no jobs are
+    /// queued, no backend wake is issued, callbacks are dropped outside the
+    /// queue lock, and `Ok(Vec::new())` is returned. If it returns `true`, the
+    /// gate is attached to every admitted job and rechecked under the queue
+    /// lock whenever a backend worker claims a queued chunk for issue (or
+    /// retries a partial/transient chunk); once it returns `false`, remaining
+    /// queued chunks of that job are discarded without entering the kernel and
+    /// the job reports [`IoError::Cancelled`] after any previously claimed
+    /// chunks retire. `should_issue` runs under the queue lock, so it must be
+    /// fast and must not call back into this executor.
     pub fn submit_batch_if<F>(
         &self,
         jobs: impl IntoIterator<Item = (Job, F)>,
-        should_admit: impl FnOnce() -> bool,
+        should_issue: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Vec<JobId>, SubmitError>
+    where
+        F: FnOnce(JobReport) + Send + 'static,
+    {
+        self.submit_batch_inner(jobs, Some(Arc::new(should_issue)))
+    }
+
+    fn submit_batch_inner<F>(
+        &self,
+        jobs: impl IntoIterator<Item = (Job, F)>,
+        should_issue: Option<dispatch::IssueGate>,
     ) -> Result<Vec<JobId>, SubmitError>
     where
         F: FnOnce(JobReport) + Send + 'static,
@@ -499,13 +516,19 @@ impl Executor {
             drop(queues);
             return Err(SubmitError::Closed);
         }
-        if !should_admit() {
+        if should_issue.as_ref().is_some_and(|gate| !gate()) {
             drop(queues);
             return Ok(Vec::new());
         }
         let now = Instant::now();
         for (direction, chunks, done) in prepared {
-            submitted.push(JobId(queues.admit(direction, chunks, done, now)));
+            submitted.push(JobId(queues.admit_gated(
+                direction,
+                chunks,
+                done,
+                should_issue.clone(),
+                now,
+            )));
         }
         drop(queues);
         self.shared.wake();
@@ -1028,6 +1051,15 @@ mod tests {
         let completed = Arc::new(TwoWorkerRendezvous::default());
 
         thread::scope(|scope| {
+            // Ensure scoped workers waiting in `psync::run` wake and exit even
+            // if an assertion or timeout unwinds before the explicit close below.
+            struct CloseOnDrop<'a>(&'a Executor);
+            impl Drop for CloseOnDrop<'_> {
+                fn drop(&mut self) {
+                    let _ = self.0.close(TIMEOUT);
+                }
+            }
+            let _close = CloseOnDrop(&executor);
             let mut workers = Vec::new();
             for _ in 0..2 {
                 let (shared, file, parked_tx, woken) =
@@ -1097,41 +1129,34 @@ mod tests {
     }
 
     #[test]
-    fn submit_batch_if_skips_admission_and_drops_callbacks_outside_lock_when_aborted() {
-        struct DropProbe {
-            slot: usize,
-            shared: Arc<Shared>,
-            dropped: mpsc::Sender<(usize, bool)>,
-        }
-        impl Drop for DropProbe {
-            fn drop(&mut self) {
-                let unlocked = self.shared.queues.try_lock().is_some();
-                let _ = self.dropped.send((self.slot, unlocked));
-            }
-        }
+    fn submit_batch_if_skips_admission_under_lock_and_drops_callbacks_outside_lock() {
         let memory = Memory::map(2 * ALIGNMENT).unwrap();
         let executor = idle_executor(&memory);
         let (dropped_tx, dropped_rx) = mpsc::channel();
+        let predicate_shared = executor.shared.clone();
+        let predicate_saw_locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let predicate_flag = predicate_saw_locked.clone();
         let ids = executor
             .submit_batch_if(
                 (0..2).map(|page| {
-                    let drop_guard = DropProbe {
-                        slot: page,
-                        shared: executor.shared.clone(),
-                        dropped: dropped_tx.clone(),
-                    };
                     (
                         page_job(&memory, page, Direction::Read),
-                        move |_report: JobReport| {
-                            let _keep = drop_guard;
-                        },
+                        guarded_callback(&executor, &dropped_tx, page),
                     )
                 }),
-                || false,
+                move || {
+                    predicate_flag.store(
+                        predicate_shared.queues.try_lock().is_none(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    false
+                },
             )
             .unwrap();
+        assert!(predicate_saw_locked.load(std::sync::atomic::Ordering::SeqCst));
         assert!(ids.is_empty());
         assert_eq!(executor.pressure(), Pressure::default());
+        assert_eq!(executor.stats(), Stats::default());
         assert_eq!(wake_count(&executor), 0);
         let mut drops = [
             dropped_rx.try_recv().unwrap(),
@@ -1139,6 +1164,72 @@ mod tests {
         ];
         drops.sort_unstable_by_key(|(slot, _)| *slot);
         assert_eq!(drops, [(0, true), (1, true)]);
+    }
+
+    #[test]
+    fn submit_batch_if_cancels_queued_jobs_at_issue_claim_when_gate_flips() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for backend in [Backend::Psync, Backend::IoUring] {
+            let temp = batch_file(&format!("issue-gate-{backend:?}"));
+            let memory = Memory::map(2 * ALIGNMENT).unwrap();
+            let file = DiskFile::create(&temp.0, memory.size() as u64).unwrap();
+            let executor = Executor::start(
+                file,
+                &[(memory.address(), memory.size())],
+                ExecutorConfig {
+                    backend,
+                    queue_depth: 1,
+                    write_queue_depth: 1,
+                    max_io_bytes: ALIGNMENT,
+                    write_bytes_per_second: 1 << 30,
+                },
+            )
+            .unwrap();
+            let live = Arc::new(AtomicBool::new(true));
+            let live_gate = live.clone();
+            let live_cb = live.clone();
+            let (tx, rx) = mpsc::channel();
+            let tx0 = tx.clone();
+            let tx1 = tx;
+            let ids = executor
+                .submit_batch_if(
+                    [
+                        (
+                            page_job(&memory, 0, Direction::Read),
+                            Box::new(move |report: JobReport| {
+                                // Flip the gate before returning from job 0's callback
+                                // (for queue_depth=1, job 1 is still queued until job 0
+                                // finishes and the worker claims the next chunk).
+                                live_cb.store(false, Ordering::Release);
+                                tx0.send((0usize, report)).unwrap();
+                            }) as Box<dyn FnOnce(JobReport) + Send>,
+                        ),
+                        (
+                            page_job(&memory, 1, Direction::Read),
+                            Box::new(move |report: JobReport| {
+                                tx1.send((1usize, report)).unwrap();
+                            }) as Box<dyn FnOnce(JobReport) + Send>,
+                        ),
+                    ],
+                    move || live_gate.load(Ordering::Acquire),
+                )
+                .unwrap();
+            assert_eq!(ids.len(), 2);
+            let mut reports = [
+                rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+                rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            ];
+            reports.sort_unstable_by_key(|(idx, _)| *idx);
+            assert_eq!(reports[0].1.outcome, Ok(()));
+            assert!(reports[0].1.queued.is_some());
+            assert_eq!(reports[1].1.outcome, Err(IoError::Cancelled));
+            assert_eq!(reports[1].1.queued, None);
+            let stats = executor.stats();
+            assert_eq!(stats.read_jobs, 1);
+            assert_eq!(stats.read_bytes, ALIGNMENT as u64);
+            assert_eq!(stats.cancelled_jobs, 1);
+            executor.close(Duration::from_secs(10)).unwrap();
+        }
     }
 
     fn batch_round_trip(backend: Backend) {

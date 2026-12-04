@@ -29,6 +29,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     os::fd::{AsRawFd, OwnedFd},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -38,6 +39,11 @@ use crate::executor::{Direction, IoError, JobReport, Pressure, Stats};
 
 /// What a job runs once it ended: its report.
 pub(crate) type Done = Box<dyn FnOnce(JobReport) + Send>;
+
+/// Optional predicate evaluated under the queue lock at admission and when
+/// claiming each queued chunk for issue. Returning `false` cancels the job's
+/// remaining queued chunks without issuing them to the kernel.
+pub(crate) type IssueGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Jobs that ended under the lock, reported after it is released.
 pub(crate) type Finished = Vec<(Done, JobReport)>;
@@ -70,6 +76,7 @@ struct JobEntry {
     inflight: usize,
     error: Option<IoError>,
     cancelled: bool,
+    should_issue: Option<IssueGate>,
     done: Option<Done>,
 }
 
@@ -115,6 +122,18 @@ impl Queues {
         done: Done,
         now: Instant,
     ) -> u64 {
+        self.admit_gated(direction, chunks, done, None, now)
+    }
+
+    /// Queue a job's chunks with an optional issue-time gate; returns its id.
+    pub(crate) fn admit_gated(
+        &mut self,
+        direction: Direction,
+        chunks: impl IntoIterator<Item = Chunk>,
+        done: Done,
+        should_issue: Option<IssueGate>,
+        now: Instant,
+    ) -> u64 {
         self.next_job += 1;
         let job = self.next_job;
         let mut queued = 0;
@@ -139,6 +158,7 @@ impl Queues {
                 inflight: 0,
                 error: None,
                 cancelled: false,
+                should_issue,
                 done: Some(done),
             },
         );
@@ -146,25 +166,67 @@ impl Queues {
     }
 
     /// The next chunk to issue within `limits`, now counted in flight.
+    #[cfg(test)]
     pub(crate) fn next(&mut self, limits: Limits) -> Option<Chunk> {
+        let mut cancelled = Vec::new();
+        let chunk = self.next_or_cancel(limits, &mut cancelled);
+        debug_assert!(cancelled.is_empty());
+        chunk
+    }
+
+    /// The next chunk to issue within `limits`, discarding queued chunks of
+    /// any job whose `should_issue` gate has stopped and appending retired
+    /// stopped jobs to `cancelled`.
+    pub(crate) fn next_or_cancel(
+        &mut self,
+        limits: Limits,
+        cancelled: &mut Finished,
+    ) -> Option<Chunk> {
         if self.broken || self.inflight_reads + self.inflight_writes >= limits.depth {
             return None;
         }
-        let chunk = match self.reads.pop_front() {
-            Some(chunk) => chunk,
-            None if self.inflight_writes < limits.write_depth => self.writes.pop_front()?,
-            None => return None,
-        };
-        match chunk.direction {
-            Direction::Read => self.inflight_reads += 1,
-            Direction::Write => self.inflight_writes += 1,
+        loop {
+            let chunk = match self.reads.pop_front() {
+                Some(chunk) => chunk,
+                None if self.inflight_writes < limits.write_depth => self.writes.pop_front()?,
+                None => return None,
+            };
+            let stopped = self
+                .jobs
+                .get(&chunk.job)
+                .expect("a queued chunk's job")
+                .should_issue
+                .as_ref()
+                .is_some_and(|gate| !gate());
+            if stopped {
+                let entry = self.jobs.get_mut(&chunk.job).expect("a queued chunk's job");
+                entry.cancelled = true;
+                entry.queued = 0;
+                self.drop_queued(chunk.job);
+                if let Some(done) = self.end_if_retired(chunk.job) {
+                    cancelled.push(done);
+                }
+                continue;
+            }
+            match chunk.direction {
+                Direction::Read => self.inflight_reads += 1,
+                Direction::Write => self.inflight_writes += 1,
+            }
+            self.inflight_bytes += chunk.len as u64;
+            let entry = self.jobs.get_mut(&chunk.job).expect("a queued chunk's job");
+            entry.queued -= 1;
+            entry.inflight += 1;
+            entry.issued_at.get_or_insert_with(Instant::now);
+            return Some(chunk);
         }
-        self.inflight_bytes += chunk.len as u64;
-        let entry = self.jobs.get_mut(&chunk.job).expect("a queued chunk's job");
-        entry.queued -= 1;
-        entry.inflight += 1;
-        entry.issued_at.get_or_insert_with(Instant::now);
-        Some(chunk)
+    }
+
+    /// Whether an in-flight job has already been cancelled or its issue gate
+    /// has expired, so pending short/transient retries should not be re-issued.
+    pub(crate) fn job_stopped(&self, job: u64) -> bool {
+        self.jobs.get(&job).is_some_and(|entry| {
+            entry.cancelled || entry.should_issue.as_ref().is_some_and(|gate| !gate())
+        })
     }
 
     /// A chunk retired with `result`; returns its job if that ended.
@@ -184,8 +246,13 @@ impl Queues {
             .expect("an issued chunk's job");
         entry.inflight -= 1;
         if let Err(error) = result {
-            entry.error.get_or_insert(error);
-            // Its other chunks are not issued: the job failed already.
+            match error {
+                IoError::Cancelled => entry.cancelled = true,
+                error => {
+                    entry.error.get_or_insert(error);
+                }
+            }
+            // Its other chunks are not issued: the job failed or cancelled already.
             if entry.queued > 0 {
                 entry.queued = 0;
                 self.drop_queued(chunk.job);

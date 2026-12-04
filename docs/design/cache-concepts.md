@@ -103,22 +103,29 @@ Set `TOKENSPEED_PEER_PUSH_COALESCE` to `0` or `false` (case-insensitive)
 to emit uncoalesced spans. Coalescing is enabled by default, and changes take
 effect on process restart.
 
-The holder submits block reads through `ts-disk::Executor::submit_batch_if`.
+The holder submits block reads through `ts_disk::Executor::submit_batch_if`.
 It refills the per-push window whenever slots are available to keep the disk
-queue fed. On each poll turn, it caps the total completions processed before
-attempting a refill (including the first completion) at
+queue fed. On each poll turn, it caps the completed blocks processed before
+attempting a refill (including the first completed block) at
 `drain_cap = max(1, max_per_job / 2)` while more blocks remain, and also stops
 draining early once the available refill quota (`max_per_job - inflight`)
-reaches `drain_cap`. This bounds synchronous RDMA WRITE batches between refills
-and forms batched read submissions whenever multiple completions arrive
-together. Each submission is bounded by the available staging slots. Each
-completed block uses the same RDMA WRITE coalescing within its destination
-registration.
+reaches `drain_cap`. Each completed block may issue one synchronous RDMA WRITE
+batch per destination registration (using the same RDMA WRITE coalescing within
+each registration), so bounding completed blocks processed per turn keeps refills
+interleaved with writes while still forming batched read submissions whenever
+multiple completions arrive together. Each submission is bounded by the
+available staging slots.
 
 The holder checks cancellation and the job deadline before arming the acquired
-slots' reuse cutoffs, and rechecks them under the executor's queue lock via
-`submit_batch_if` after validation and splitting so expired or cancelled waves
-are not admitted or woken. Admission assigns contiguous job IDs and notifies
+slots' reuse cutoffs, and passes that same gate to `submit_batch_if`. The
+executor evaluates the gate under its queue lock after validation and splitting
+(so expired or cancelled waves are not admitted or woken), and rechecks the gate
+under the queue lock whenever a worker claims a queued chunk for issue (or
+retries a short/transient chunk). If cancellation or deadline expiry occurs
+while a sibling read is still queued, the executor discards the remaining queued
+chunks without issuing new kernel I/O and reports `IoError::Cancelled` once any
+previously claimed chunks retire (native I/O already claimed still follows the
+configured retirement bound). Admission assigns contiguous job IDs and notifies
 the backend once. If the executor rejects or aborts the batch, the holder
 clears the cutoffs and releases the slots for immediate reuse. On completion it
 checks slot ownership before touching the bytes.

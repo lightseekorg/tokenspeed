@@ -29,7 +29,7 @@ use std::{
 };
 
 use crate::{
-    dispatch::{Chunk, Shared},
+    dispatch::{self, Chunk, Shared},
     executor::{Direction, IoError},
     file::{DiskFile, ALIGNMENT},
     memory::Memory,
@@ -61,17 +61,28 @@ pub(crate) fn run(shared: &Shared, file: &DiskFile, max_io_bytes: usize) {
     let mut bounce: Option<Memory> = None;
     let mut piece_states: Vec<PieceIoState> = Vec::new();
     loop {
-        let chunk = {
+        let (chunk, cancelled) = {
             let mut queues = shared.queues.lock();
             loop {
-                if let Some(chunk) = queues.next(shared.limits) {
-                    break chunk;
+                let mut cancelled = Vec::new();
+                if let Some(chunk) = queues.next_or_cancel(shared.limits, &mut cancelled) {
+                    break (Some(chunk), cancelled);
+                }
+                if !cancelled.is_empty() {
+                    break (None, cancelled);
                 }
                 if queues.closing() && queues.drained() {
                     return;
                 }
                 shared.work.wait(&mut queues);
             }
+        };
+        if !cancelled.is_empty() {
+            shared.work.notify_all();
+            dispatch::report(cancelled);
+        }
+        let Some(chunk) = chunk else {
+            continue;
         };
         let result = transfer(
             file.raw_fd(),

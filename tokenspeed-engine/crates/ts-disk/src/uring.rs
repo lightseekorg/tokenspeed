@@ -275,12 +275,20 @@ impl Ring {
             };
             let max_issue = free.len().min(sq_space);
             to_issue.clear();
-            {
+            let mut cancelled = Vec::new();
+            let stop = {
                 let mut queues = shared.queues.lock();
                 while to_issue.len() < max_issue {
                     let inflight = match retries.pop_front() {
-                        Some(inflight) => inflight,
-                        None => match queues.next(shared.limits) {
+                        Some(inflight) => {
+                            if queues.job_stopped(inflight.chunk.job) {
+                                cancelled
+                                    .extend(queues.finish(inflight.chunk, Err(IoError::Cancelled)));
+                                continue;
+                            }
+                            inflight
+                        }
+                        None => match queues.next_or_cancel(shared.limits, &mut cancelled) {
                             Some(chunk) => InFlight {
                                 chunk,
                                 done: 0,
@@ -291,14 +299,18 @@ impl Ring {
                     };
                     to_issue.push(inflight);
                 }
-                if queues.closing()
+                queues.closing()
                     && queues.drained()
                     && retries.is_empty()
                     && to_issue.is_empty()
                     && free.len() == self.depth
-                {
-                    break;
-                }
+            };
+            if !cancelled.is_empty() {
+                shared.work.notify_all();
+                dispatch::report(cancelled);
+            }
+            if stop {
+                break;
             }
             {
                 let mut submission = self.ring.submission();
