@@ -93,12 +93,17 @@ pub(crate) fn run(shared: &Shared, file: &DiskFile, max_io_bytes: usize) {
             continue;
         };
         let mut should_retry = || {
-            let (stopped, panics) = {
+            let (stopped, refunded_writes, panics) = {
                 let mut queues = shared.queues.lock();
+                let refunded_before = queues.refunded_write_bytes();
                 let stopped = queues.job_stopped(chunk.job);
+                let refunded = queues.refunded_write_bytes() > refunded_before;
                 let panics = queues.drain_deferred_panics();
-                (stopped, panics)
+                (stopped, refunded, panics)
             };
+            if refunded_writes {
+                shared.work.notify_all();
+            }
             dispatch::drop_panic_payloads(panics);
             !stopped
         };

@@ -95,16 +95,20 @@ pub(crate) fn report(finished: Finished) {
     for retired in finished {
         let RetiredJob { done, report, gate } = retired;
         if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| done(report))) {
-            let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            if let Err(log_payload) = panic::catch_unwind(AssertUnwindSafe(|| {
                 tracing::error!("disk completion callback panicked");
-            }));
+            })) {
+                drop_panic_payload(log_payload);
+            }
             drop_panic_payload(payload);
         }
         if let Some(gate) = gate {
             if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(move || drop(gate))) {
-                let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+                if let Err(log_payload) = panic::catch_unwind(AssertUnwindSafe(|| {
                     tracing::error!("disk job issue gate destructor panicked");
-                }));
+                })) {
+                    drop_panic_payload(log_payload);
+                }
                 drop_panic_payload(payload);
             }
         }
@@ -308,6 +312,9 @@ impl Queues {
 
     /// Whether an in-flight job has already been cancelled or its issue gate
     /// has expired, so pending short/transient retries should not be re-issued.
+    /// When the gate rejects or panics, marks the job cancelled and drops any
+    /// remaining queued sibling chunks under the same lock so no other worker
+    /// can claim them later.
     pub(crate) fn job_stopped(&mut self, job: u64) -> bool {
         let Some(entry) = self.jobs.get(&job) else {
             return false;
@@ -315,7 +322,7 @@ impl Queues {
         if entry.cancelled {
             return true;
         }
-        match entry.should_issue.as_ref() {
+        let stopped = match entry.should_issue.as_ref() {
             Some(gate) => match eval_gate_catching(gate) {
                 Ok(keep) => !keep,
                 Err(payload) => {
@@ -324,7 +331,16 @@ impl Queues {
                 }
             },
             None => false,
+        };
+        if stopped {
+            let entry = self.jobs.get_mut(&job).expect("checked job exists");
+            entry.cancelled = true;
+            if entry.queued > 0 {
+                entry.queued = 0;
+                self.drop_queued(job);
+            }
         }
+        stopped
     }
 
     pub(crate) fn drain_deferred_panics(&mut self) -> Vec<Box<dyn std::any::Any + Send>> {
@@ -921,42 +937,99 @@ mod tests {
         };
         // Start pacer with burst = 4096 and rate = 1 B/s: it immediately spends
         // the burst releasing chunk 1 into `writes`, leaving chunk 2 in backlog.
-        let pacer_shared = shared.clone();
-        let pacer = std::thread::spawn(move || pace(&pacer_shared, 1, 4096));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let queues = shared.queues.lock();
-            if queues.writes.len() == 1 && queues.backlog.len() == 2 {
-                break;
+        struct CloseQueuesOnDrop<'a>(&'a Shared);
+        impl Drop for CloseQueuesOnDrop<'_> {
+            fn drop(&mut self) {
+                let finished = self.0.queues.lock().close();
+                self.0.wake();
+                report(finished);
             }
-            assert!(Instant::now() < deadline, "pacer did not release chunk 1");
-            drop(queues);
-            std::thread::yield_now();
         }
-        // Expire job 1's gate and wake the pacer: backlog_front_or_cancel drops
-        // chunk 2 (backlog) AND chunk 1 (writes -> refunded 4096 bytes) while
-        // `cancelled` stays empty because chunk 0 is still in flight. The pacer
-        // must credit that refund immediately and release live Job 2 without
-        // waiting ~4096 seconds for the 1 B/s token bucket.
-        gate_open.store(false, std::sync::atomic::Ordering::Release);
-        shared.wake();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let queues = shared.queues.lock();
-            if queues.writes.len() == 1 && queues.backlog.is_empty() {
-                assert_eq!(queues.writes.front().unwrap().job, job2);
-                break;
+        std::thread::scope(|scope| {
+            let pacer_shared = &shared;
+            let pacer = scope.spawn(move || pace(pacer_shared, 1, 4096));
+            let _cleanup = CloseQueuesOnDrop(&shared);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let queues = shared.queues.lock();
+                if queues.writes.len() == 1 && queues.backlog.len() == 2 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "pacer did not release chunk 1");
+                drop(queues);
+                std::thread::yield_now();
             }
-            assert!(
-                Instant::now() < deadline,
-                "pacer failed to credit refund from backlog_front_or_cancel"
-            );
-            drop(queues);
-            std::thread::yield_now();
-        }
-        let finished = shared.queues.lock().close();
-        shared.wake();
-        report(finished);
-        pacer.join().unwrap();
+            // Expire job 1's gate and wake the pacer: backlog_front_or_cancel drops
+            // chunk 2 (backlog) AND chunk 1 (writes -> refunded 4096 bytes) while
+            // `cancelled` stays empty because chunk 0 is still in flight. The pacer
+            // must credit that refund immediately and release live Job 2 without
+            // waiting ~4096 seconds for the 1 B/s token bucket.
+            gate_open.store(false, std::sync::atomic::Ordering::Release);
+            shared.wake();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let queues = shared.queues.lock();
+                if queues.writes.len() == 1 && queues.backlog.is_empty() {
+                    assert_eq!(queues.writes.front().unwrap().job, job2);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "pacer failed to credit refund from backlog_front_or_cancel"
+                );
+                drop(queues);
+                std::thread::yield_now();
+            }
+            drop(_cleanup);
+            pacer.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn job_stopped_cancels_queued_siblings_and_refunds_writes_atomically() {
+        let mut queues = Queues::default();
+        let now = Instant::now();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_gate = calls.clone();
+        let (done, seen) = recorder();
+        let job = queues.admit_gated(
+            Direction::Write,
+            [
+                chunk(Direction::Write, 4096),
+                chunk(Direction::Write, 4096),
+                chunk(Direction::Write, 4096),
+            ],
+            done,
+            Some(Arc::new(move || {
+                // Allow chunk 0 claim (call 0), panic on retry check (call 1),
+                // then return true afterwards to verify no sibling can be claimed.
+                match calls_gate.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => true,
+                    1 => panic!("transient gate panic"),
+                    _ => true,
+                }
+            })),
+            now,
+        );
+        queues.release_write();
+        queues.release_write();
+        let inflight = queues.next(LIMITS).unwrap();
+        assert_eq!(inflight.job, job);
+        assert_eq!(queues.writes.len(), 1);
+        assert_eq!(queues.backlog.len(), 1);
+
+        assert!(queues.job_stopped(job));
+        assert_eq!(queues.drain_deferred_panics().len(), 1);
+        assert!(queues.writes.is_empty());
+        assert!(queues.backlog.is_empty());
+        assert_eq!(queues.take_refunded_write_bytes(), 4096);
+
+        let mut cancelled = Vec::new();
+        assert_eq!(queues.next_or_cancel(LIMITS, &mut cancelled), None);
+        assert!(cancelled.is_empty());
+
+        let retired = queues.finish(inflight, Err(IoError::Cancelled)).unwrap();
+        report(vec![retired]);
+        assert_eq!(*seen.lock(), vec![Err(IoError::Cancelled)]);
     }
 }
