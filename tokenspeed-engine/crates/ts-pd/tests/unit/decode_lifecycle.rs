@@ -21,7 +21,11 @@
 //! Connect worker retirement through real peers, bootstrap HTTP and control sockets.
 
 use super::*;
-use crate::{net::Sockets, tests_support::NativeLibrary, BootstrapServer, PeerConfig, Registry};
+use crate::{
+    net::Sockets,
+    tests_support::{captured, transfer_labeled_samples, transfer_sample, NativeLibrary},
+    BootstrapServer, PeerConfig, Registry,
+};
 use ts_collective::Listener;
 
 fn setup(
@@ -39,21 +43,77 @@ fn setup_with_retirement_timeout(
     retirement_timeout: Option<Duration>,
     protocol: &str,
 ) -> (DecodePeer, DecodeOutbox, Mesh, Group) {
+    setup_with(
+        native,
+        heartbeat_interval,
+        waiting_timeout,
+        None,
+        Vec::new(),
+        retirement_timeout,
+        protocol,
+    )
+}
+
+fn setup_with_metrics(
+    native: &NativeLibrary,
+    heartbeat_interval: Duration,
+    waiting_timeout: Duration,
+    metrics: Option<Arc<ts_metrics::KvTransferMetrics>>,
+) -> (DecodePeer, DecodeOutbox, Mesh, Group) {
+    setup_with(
+        native,
+        heartbeat_interval,
+        waiting_timeout,
+        metrics,
+        Vec::new(),
+        None,
+        "rdma",
+    )
+}
+
+fn setup_with_regions(
+    native: &NativeLibrary,
+    heartbeat_interval: Duration,
+    waiting_timeout: Duration,
+    metrics: Option<Arc<ts_metrics::KvTransferMetrics>>,
+    regions: Vec<(usize, usize)>,
+) -> (DecodePeer, DecodeOutbox, Mesh, Group) {
+    setup_with(
+        native,
+        heartbeat_interval,
+        waiting_timeout,
+        metrics,
+        regions,
+        None,
+        "rdma",
+    )
+}
+
+fn setup_with(
+    native: &NativeLibrary,
+    heartbeat_interval: Duration,
+    waiting_timeout: Duration,
+    metrics: Option<Arc<ts_metrics::KvTransferMetrics>>,
+    regions: Vec<(usize, usize)>,
+    retirement_timeout: Option<Duration>,
+    protocol: &str,
+) -> (DecodePeer, DecodeOutbox, Mesh, Group) {
     let (peer, outbox) = DecodePeer::start(DecodeConfig {
         peer: PeerConfig {
             library: native.path().to_path_buf(),
             local_ip: "127.0.0.1".to_owned(),
             protocol: protocol.to_owned(),
             ib_device: String::new(),
-            regions: Vec::new(),
+            regions,
             engine_rank: 0,
-            metrics: None,
+            metrics,
         },
         arena_base: 0x1000,
         layout: crate::layout::contract::tests::wire().into_bytes(),
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout,
+        pinned_timeout: waiting_timeout + Duration::from_secs(60),
         retirement_timeout,
         heartbeat_interval,
         heartbeat_max_failures: 2,
@@ -63,6 +123,440 @@ fn setup_with_retirement_timeout(
     let address = format!("127.0.0.1:{}", listener.port().unwrap());
     let mesh = Mesh::connect(0, listener, &[address], Duration::from_secs(2)).unwrap();
     (peer, outbox, mesh, Group::new(0, vec![0], 0).unwrap())
+}
+
+/// A cancellation during a frozen round starts its drain, so the pinned
+/// diagnostics bound it without waiting for the loop to resume.
+#[test]
+fn a_cancellation_during_a_frozen_round_starts_its_drain() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    let room = 11;
+    peer.receivers.insert(
+        "r".to_owned(),
+        Receiver {
+            room,
+            addr: "127.0.0.1:41000".to_owned(),
+            started: Instant::now(),
+            noticed: None,
+            local: TransferPoll::Bootstrapped,
+            concluded: None,
+            draining: None,
+        },
+    );
+    {
+        let mut state = peer.shared.state();
+        // A real accepted room: tracked, admitted, one unacknowledged target.
+        state.tracked.insert(room);
+        state.rooms.update(room, TransferPoll::Bootstrapped);
+        state.admissions.insert(room, 0);
+        state.targets.insert(
+            room,
+            Arc::new(vec![Target {
+                rank: 0,
+                host: "127.0.0.1".to_owned(),
+                port: 41000,
+                is_dummy: false,
+            }]),
+        );
+    }
+    peer.cancel("r");
+    let since = peer.receivers["r"]
+        .draining
+        .as_ref()
+        .expect("the cancellation starts a drain")
+        .since;
+    assert!(since.elapsed() < Duration::from_secs(5));
+    // Past the pinned bound the frozen-round diagnostics count it.
+    assert_eq!(
+        peer.check_pinned(Instant::now() + peer.pinned_timeout + Duration::from_secs(1)),
+        1
+    );
+}
+
+/// A poll that first sees an already-recorded failure keeps the later of the
+/// failure and the cancellation it sends for the drain's clock, not the
+/// round's instant.
+#[test]
+fn a_poll_gives_the_cancellation_its_window_for_a_new_drain() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    let room = 11;
+    peer.receivers.insert(
+        "r".to_owned(),
+        Receiver {
+            room,
+            addr: "127.0.0.1:41000".to_owned(),
+            started: Instant::now(),
+            noticed: None,
+            local: TransferPoll::Bootstrapped,
+            concluded: Some(TransferPoll::Failed),
+            draining: None,
+        },
+    );
+    peer.order.push("r".to_owned());
+    let failed_at = {
+        let mut state = peer.shared.state();
+        state.tracked.insert(room);
+        state.rooms.update(room, TransferPoll::Bootstrapped);
+        state.admissions.insert(room, 0);
+        state.targets.insert(
+            room,
+            Arc::new(vec![Target {
+                rank: 0,
+                host: "127.0.0.1".to_owned(),
+                port: 41000,
+                is_dummy: false,
+            }]),
+        );
+        state.fail(room, "the remote prefill reported a failure");
+        *state.failed_since.get(&room).expect("a failure time")
+    };
+    let _ = peer.poll(&mut mesh, &group).unwrap();
+    let since = peer.receivers["r"]
+        .draining
+        .as_ref()
+        .expect("the poll starts the drain")
+        .since;
+    let sent = peer.shared.state().cancellations[&room]
+        .sent
+        .expect("the poll sends the cancellation");
+    assert_eq!(since, sent);
+    assert!(since >= failed_at);
+}
+
+/// A local cancellation after a recorded failure gives the cancellation its
+/// own window: the drain starts at the later of the failure and the send.
+#[test]
+fn a_cancel_starts_the_drain_at_its_send() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    let room = 11;
+    peer.receivers.insert(
+        "r".to_owned(),
+        Receiver {
+            room,
+            addr: "127.0.0.1:41000".to_owned(),
+            started: Instant::now(),
+            noticed: None,
+            local: TransferPoll::Bootstrapped,
+            concluded: None,
+            draining: None,
+        },
+    );
+    let failed_at = {
+        let mut state = peer.shared.state();
+        state.tracked.insert(room);
+        state.rooms.update(room, TransferPoll::Bootstrapped);
+        state.fail(room, "the remote prefill reported a failure");
+        *state.failed_since.get(&room).expect("a failure time")
+    };
+    peer.cancel("r");
+    let since = peer.receivers["r"]
+        .draining
+        .as_ref()
+        .expect("the cancellation starts a drain")
+        .since;
+    let sent = peer.shared.state().cancellations[&room]
+        .sent
+        .expect("the cancellation is sent");
+    assert_eq!(since, sent);
+    assert!(since >= failed_at);
+}
+
+/// A failure the status thread records while the loop is paused has no poll
+/// to start its drain; the observational round sends its cancellation and
+/// adopts it at the later of the failure and that send.
+#[test]
+fn a_failure_while_paused_starts_its_drain_on_observe() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    let room = 11;
+    peer.receivers.insert(
+        "r".to_owned(),
+        Receiver {
+            room,
+            addr: "127.0.0.1:41000".to_owned(),
+            started: Instant::now(),
+            noticed: None,
+            local: TransferPoll::Bootstrapped,
+            concluded: None,
+            draining: None,
+        },
+    );
+    let failed_at = {
+        let mut state = peer.shared.state();
+        state.tracked.insert(room);
+        state.rooms.update(room, TransferPoll::Bootstrapped);
+        // An admitted room with one target: its pages need a fence.
+        state.admissions.insert(room, 0);
+        state.targets.insert(
+            room,
+            Arc::new(vec![Target {
+                rank: 0,
+                host: "127.0.0.1".to_owned(),
+                port: 41000,
+                is_dummy: true,
+            }]),
+        );
+        state.fail(room, "the remote prefill reported a failure");
+        *state.failed_since.get(&room).expect("a failure time")
+    };
+    peer.observe();
+    let drain = peer.receivers["r"]
+        .draining
+        .as_ref()
+        .expect("the observational round starts the drain");
+    let sent = peer.shared.state().cancellations[&room]
+        .sent
+        .expect("the observational round sends the cancellation");
+    assert_eq!(drain.since, sent);
+    assert!(drain.since >= failed_at);
+    // The cancellation the room owes was sent, so the clock is real.
+    assert!(peer.shared.state().cancellations.contains_key(&room));
+    assert_eq!(
+        peer.check_pinned(Instant::now() + peer.pinned_timeout + Duration::from_secs(1)),
+        1
+    );
+}
+
+/// A frozen round retransmits the cancellation of a room that is already
+/// draining: the polling round that would otherwise retry it does not run, so
+/// one refused enqueue must not strand the acknowledgment.
+#[test]
+fn a_paused_draining_room_retransmits_its_cancellation() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    let room = 11;
+    let now = Instant::now();
+    let first_attempt = now - Duration::from_secs(30);
+    // A real target that receives the retransmitted frame.
+    let (frames, received) = mpsc::channel();
+    let listener = Sockets::start_at("127.0.0.1", 0, frames).unwrap();
+    peer.receivers.insert(
+        "r".to_owned(),
+        Receiver {
+            room,
+            addr: "127.0.0.1:41000".to_owned(),
+            started: first_attempt,
+            noticed: None,
+            local: TransferPoll::Failed,
+            concluded: Some(TransferPoll::Failed),
+            draining: Some(Draining {
+                rid: "r".to_owned(),
+                room,
+                since: first_attempt,
+            }),
+        },
+    );
+    {
+        let mut state = peer.shared.state();
+        state.tracked.insert(room);
+        state.rooms.update(room, TransferPoll::Failed);
+        // The route attached but the room never admitted pages: it is
+        // retired for page safety and still owes its Prefill rank the
+        // cancellation.
+        state.targets.insert(
+            room,
+            Arc::new(vec![Target {
+                rank: 0,
+                host: "127.0.0.1".to_owned(),
+                port: listener.port(),
+                is_dummy: true,
+            }]),
+        );
+        state.fail(room, "the remote prefill reported a failure");
+        state.cancellations.insert(
+            room,
+            Cancellation {
+                cache_id: "cache".to_owned(),
+                sent: Some(first_attempt),
+                resent_at: Some(first_attempt),
+                ..Cancellation::default()
+            },
+        );
+    }
+    peer.advance_recovery(now);
+    // The retransmission reaches the target, not just the attempt marker.
+    let frames = received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the retransmitted cancellation frame");
+    assert!(crate::wire::is_cancellation(&frames), "{frames:?}");
+    let cancellation = &peer.shared.state().cancellations[&room];
+    // The first attempt keeps the drain's window; only the send is retried.
+    assert_eq!(cancellation.sent, Some(first_attempt));
+    assert!(
+        cancellation.resent_at.expect("a retransmission") > first_attempt,
+        "the paused round must retransmit the cancellation"
+    );
+    assert_eq!(
+        peer.receivers["r"].draining.as_ref().unwrap().since,
+        first_attempt
+    );
+}
+
+/// A wake's restore replaces the cache identity a revocation fences against,
+/// so it is refused while recovery still owns the cache.
+#[test]
+fn a_restore_is_refused_while_recovery_owns_the_cache() {
+    let native = NativeLibrary::new();
+    let (peer, outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    peer.shared.state().revoking = true;
+    assert!(outbox.restore_registration().is_err());
+    {
+        let mut state = peer.shared.state();
+        state.revoking = false;
+        state.tracked.insert(7);
+    }
+    let error = outbox.restore_registration().unwrap_err();
+    assert!(error.contains("KV receives are in flight"), "{error}");
+    // A wake installs an engine that can fence again: the old engine's
+    // failure and cooldown do not survive it.
+    {
+        let mut state = peer.shared.state();
+        state.tracked.clear();
+        state.revocation_start_failed = true;
+        state.revocation_not_before = Some(Instant::now() + Duration::from_secs(600));
+    }
+    outbox.restore_registration().unwrap();
+    let state = peer.shared.state();
+    assert!(!state.revocation_start_failed);
+    assert!(state.revocation_not_before.is_none());
+}
+
+/// A frozen round starts the revocation a pinned room is owed, not just the
+/// diagnostics: recovery state advances even when the data-plane poll does not.
+#[test]
+fn a_frozen_round_starts_a_due_revocation() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    // The revocation's fresh engine cannot start, so the attempt ends with a
+    // recorded start failure instead of running a fence.
+    native.fail_creates();
+    let room = 11;
+    let since = Instant::now() - Duration::from_secs(600);
+    peer.receivers.insert(
+        "r".to_owned(),
+        Receiver {
+            room,
+            addr: "127.0.0.1:41000".to_owned(),
+            started: since,
+            noticed: None,
+            local: TransferPoll::Failed,
+            concluded: Some(TransferPoll::Failed),
+            draining: Some(Draining {
+                rid: "r".to_owned(),
+                room,
+                since,
+            }),
+        },
+    );
+    {
+        let mut state = peer.shared.state();
+        let cache = state.cache_id.clone();
+        state.tracked.insert(room);
+        state.rooms.update(room, TransferPoll::Failed);
+        state.admissions.insert(room, 0);
+        state.attached_caches.insert(room, cache);
+        state.targets.insert(
+            room,
+            Arc::new(vec![Target {
+                rank: 0,
+                host: "127.0.0.1".to_owned(),
+                port: 41000,
+                is_dummy: false,
+            }]),
+        );
+        state.cancellations.insert(
+            room,
+            Cancellation {
+                cache_id: "cache".to_owned(),
+                sent: Some(since),
+                ..Cancellation::default()
+            },
+        );
+    }
+    peer.observe();
+    until(|| peer.shared.state().revocation_start_failed);
+}
+
+/// A failure recorded while paused for a room that never named pages retires
+/// with its cancellation instead of being counted as pinned.
+#[test]
+fn a_paused_failure_before_admission_is_not_pinned() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    let room = 11;
+    peer.receivers.insert(
+        "r".to_owned(),
+        Receiver {
+            room,
+            addr: "127.0.0.1:41000".to_owned(),
+            started: Instant::now(),
+            noticed: None,
+            local: TransferPoll::Bootstrapped,
+            concluded: None,
+            draining: None,
+        },
+    );
+    {
+        let mut state = peer.shared.state();
+        state.tracked.insert(room);
+        state.rooms.update(room, TransferPoll::Bootstrapped);
+        state.fail(room, "the remote prefill reported a failure");
+    }
+    peer.observe();
+    assert!(peer.shared.state().cancellations.contains_key(&room));
+    // Nothing named these pages, so the cancellation retires the room at once
+    // and it needs no drain to wait on.
+    assert!(peer.shared.state().cancellation_retired(room));
+    assert!(
+        peer.receivers["r"].draining.is_none(),
+        "a retired room needs no drain"
+    );
+    assert_eq!(
+        peer.check_pinned(Instant::now() + peer.pinned_timeout + Duration::from_secs(1)),
+        0
+    );
+}
+
+/// The pinned bound must exceed the waiting bound on a transport whose
+/// deregistration fences writes; the peer rejects a smaller value.
+#[test]
+fn an_rdma_pinned_bound_must_exceed_the_waiting_bound() {
+    let native = NativeLibrary::new();
+    let config = DecodeConfig {
+        peer: PeerConfig {
+            library: native.path().to_path_buf(),
+            local_ip: "127.0.0.1".to_owned(),
+            protocol: "rdma".to_owned(),
+            ib_device: String::new(),
+            regions: Vec::new(),
+            engine_rank: 0,
+            metrics: None,
+        },
+        arena_base: 0x1000,
+        layout: crate::layout::contract::tests::wire().into_bytes(),
+        tp_size: 1,
+        tp_rank: 0,
+        waiting_timeout: Duration::from_secs(60),
+        pinned_timeout: Duration::from_secs(60),
+        retirement_timeout: None,
+        heartbeat_interval: Duration::from_secs(60),
+        heartbeat_max_failures: 2,
+    };
+    assert!(matches!(
+        DecodePeer::start(config),
+        Err(crate::StartError::Config(_))
+    ));
 }
 
 fn bootstrap(port: u16, room: u64) -> BootstrapInfo {
@@ -188,7 +682,7 @@ fn lost_routes_release_workers_on_idle_polls_and_recreate_them_on_demand() {
             // Exercise the same route invalidation used by the heartbeat,
             // including loss when no request remains to drive the poll loop.
             peer.shared
-                .lose_node(&join_host_port(&info.host, info.port));
+                .lose_node(&crate::net::join_host_port(&info.host, info.port));
             assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
             assert!(peer.connect.is_empty());
             until(|| Arc::strong_count(&peer.shared) == owners);
@@ -598,6 +1092,7 @@ fn announcements_after_a_revocation_name_the_cache_their_room_registered() {
         shared: peer.shared.clone(),
         retry_at: Instant::now(),
         ended: false,
+        replaced_cache_id: None,
     };
     peer.shared.revoke(&mut revocation);
     drop(revocation);
@@ -629,6 +1124,7 @@ fn revocation_outcomes_are_logged_as_events() {
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout: Duration::from_secs(60),
+        pinned_timeout: Duration::from_secs(120),
         retirement_timeout: None,
         heartbeat_interval: Duration::from_secs(60),
         heartbeat_max_failures: 2,
@@ -641,6 +1137,7 @@ fn revocation_outcomes_are_logged_as_events() {
             shared: peer.shared.clone(),
             retry_at: Instant::now(),
             ended: false,
+            replaced_cache_id: None,
         };
         peer.shared.revoke(&mut revocation);
     };
@@ -692,6 +1189,7 @@ fn a_revocation_marks_its_rooms_as_it_ends() {
         shared: peer.shared.clone(),
         retry_at: Instant::now(),
         ended: false,
+        replaced_cache_id: None,
     };
     peer.shared.revoke(&mut revocation);
     {
@@ -730,6 +1228,7 @@ fn a_registration_interrupted_by_a_revocation_connects_under_the_fresh_cache() {
         shared: peer.shared.clone(),
         retry_at: Instant::now(),
         ended: false,
+        replaced_cache_id: None,
     };
     peer.shared.revoke(&mut revocation);
     drop(revocation);
@@ -978,4 +1477,720 @@ fn one_rank_retirement_timeout_stops_the_whole_replica_without_a_false_stopped_e
             worker.join().unwrap();
         }
     });
+}
+
+/// The pinned bound belongs to the room: the first acknowledgment from each
+/// target restarts it while it still waits for another target's.
+#[test]
+fn a_room_restarts_its_pinned_bound_for_a_targets_first_acknowledgment() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    peer.pinned_timeout = Duration::from_secs(60);
+    let room = 11;
+    let failed_at = Instant::now() - Duration::from_secs(600);
+    {
+        let mut state = peer.shared.state();
+        state.tracked.insert(room);
+        state.rooms.update(room, TransferPoll::Failed);
+        // An admitted room whose manifest named this cache: its cancellation
+        // is only retired once every target acknowledges.
+        state.admissions.insert(room, 1);
+        state.targets.insert(
+            room,
+            Arc::new(vec![
+                Target {
+                    rank: 0,
+                    host: "127.0.0.1".to_owned(),
+                    port: 41000,
+                    is_dummy: false,
+                },
+                Target {
+                    rank: 1,
+                    host: "127.0.0.1".to_owned(),
+                    port: 41001,
+                    is_dummy: false,
+                },
+                Target {
+                    rank: 2,
+                    host: "127.0.0.1".to_owned(),
+                    port: 41002,
+                    is_dummy: false,
+                },
+            ]),
+        );
+        state.cancellations.insert(
+            room,
+            Cancellation {
+                cache_id: "cache".to_owned(),
+                ..Cancellation::default()
+            },
+        );
+        // This rank has no fence to offer, so a room that waits out its
+        // bound is reported.
+        state.revocation_start_failed = true;
+    }
+    peer.receivers.insert(
+        "r".to_owned(),
+        Receiver {
+            room,
+            addr: "127.0.0.1:41000".to_owned(),
+            started: failed_at,
+            noticed: None,
+            local: TransferPoll::Failed,
+            concluded: Some(TransferPoll::Failed),
+            draining: Some(Draining {
+                rid: "r".to_owned(),
+                room,
+                since: failed_at,
+            }),
+        },
+    );
+    // One target acknowledges now; the other never does.
+    peer.shared
+        .state()
+        .acknowledge_cancellation(room, "cache", 0);
+    // A retransmission from the same target adds nothing: the clock moves
+    // only on a target's first acknowledgment.
+    let acked = *peer
+        .shared
+        .state()
+        .last_cancellation_ack
+        .get(&room)
+        .unwrap();
+    peer.shared
+        .state()
+        .acknowledge_cancellation(room, "cache", 0);
+    assert_eq!(
+        *peer
+            .shared
+            .state()
+            .last_cancellation_ack
+            .get(&room)
+            .unwrap(),
+        acked
+    );
+    let acked_at = Instant::now();
+    // The failure is ten minutes old, but the room's own acknowledgment
+    // restarted its clock: it is not idle for `pinned_timeout` yet.
+    assert_eq!(
+        peer.check_pinned(acked_at + peer.pinned_timeout - Duration::from_secs(1)),
+        0,
+        "its own acknowledgment restarts the bound"
+    );
+    // Once its own clock runs out, the room is counted.
+    assert_eq!(
+        peer.check_pinned(acked_at + peer.pinned_timeout + Duration::from_secs(1)),
+        1,
+        "the bound elapses from the room's own last acknowledgment"
+    );
+    // Another target's first acknowledgment restarts the clock too: backdate
+    // the room's clock, let the second target answer, and the bound runs from
+    // there while the third target still has not.
+    peer.shared
+        .state()
+        .last_cancellation_ack
+        .insert(room, failed_at);
+    peer.shared
+        .state()
+        .acknowledge_cancellation(room, "cache", 1);
+    let again_at = Instant::now();
+    assert_eq!(
+        peer.check_pinned(again_at + peer.pinned_timeout - Duration::from_secs(1)),
+        0,
+        "another target's first acknowledgment restarts the bound"
+    );
+    assert_eq!(
+        peer.check_pinned(again_at + peer.pinned_timeout + Duration::from_secs(1)),
+        1,
+        "the bound elapses from that acknowledgment"
+    );
+    // A retired room leaves no progress behind for a reused room id.
+    peer.shared.state().clear(room, "127.0.0.1:41000");
+    assert!(peer.shared.state().last_cancellation_ack.is_empty());
+}
+
+/// A failed deregistration only unfences the rooms whose manifests named the
+/// engine it left registered: a later engine's rooms can still be retired.
+#[test]
+fn a_failed_deregistration_unfences_only_its_own_engine_rooms() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    peer.pinned_timeout = Duration::from_secs(60);
+    let room = 11;
+    let failed_at = Instant::now() - Duration::from_secs(600);
+    peer.receivers.insert(
+        "r".to_owned(),
+        Receiver {
+            room,
+            addr: "127.0.0.1:41000".to_owned(),
+            started: failed_at,
+            noticed: None,
+            local: TransferPoll::Failed,
+            concluded: Some(TransferPoll::Failed),
+            draining: Some(Draining {
+                rid: "r".to_owned(),
+                room,
+                since: failed_at,
+            }),
+        },
+    );
+    {
+        let mut state = peer.shared.state();
+        state.unfenced_caches.insert("old".to_owned());
+        // The room's manifest named a later engine than the unfenced one.
+        state.attached_caches.insert(room, "new".to_owned());
+    }
+    // It counts in the gauge, but its own engine can still be fenced, so no
+    // pinned log.
+    assert_eq!(peer.check_pinned(Instant::now()), 1);
+    assert!(peer.pinned_logged_at.is_none());
+    // A room whose manifest named the unfenceable engine is logged.
+    peer.shared
+        .state()
+        .attached_caches
+        .insert(room, "old".to_owned());
+    assert_eq!(peer.check_pinned(Instant::now()), 1);
+    assert!(peer.pinned_logged_at.is_some());
+}
+
+/// A running revocation is bounded by the pinned budget in both diagnostics:
+/// while its own native calls may still return it may still fence, so the
+/// pinned report waits even though the room has been idle past its bound.
+#[test]
+fn a_running_revocation_holds_the_pinned_report_to_the_same_bound() {
+    let native = NativeLibrary::new();
+    let directory = std::env::temp_dir().join(format!("ts-pd-pinned-bound-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = std::sync::Arc::new(ts_metrics::KvTransferMetrics::new(&exporter, "m", ""));
+    let (mut peer, _outbox, _mesh, _group) = setup_with_metrics(
+        &native,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Some(metrics),
+    );
+    peer.pinned_timeout = Duration::from_secs(600);
+    let room = 11;
+    let failed_at = Instant::now() - Duration::from_secs(3600);
+    peer.receivers.insert(
+        "r".to_owned(),
+        Receiver {
+            room,
+            addr: "127.0.0.1:41000".to_owned(),
+            started: failed_at,
+            noticed: None,
+            local: TransferPoll::Failed,
+            concluded: Some(TransferPoll::Failed),
+            draining: Some(Draining {
+                rid: "r".to_owned(),
+                room,
+                since: failed_at,
+            }),
+        },
+    );
+    // Past the receive budget but inside the pinned budget: the revocation
+    // may still return and fence, so the pinned log waits.
+    {
+        let mut state = peer.shared.state();
+        // The room attached under the current engine; only its cancellation
+        // acknowledgment is outstanding.
+        let cache = state.cache_id.clone();
+        state.attached_caches.insert(room, cache);
+        state.revoking = true;
+        state.revocation_started = Some(Instant::now() - Duration::from_secs(120));
+    }
+    assert_eq!(peer.check_pinned(Instant::now()), 1);
+    peer.check_revocation_hang(Instant::now());
+    assert!(
+        peer.pinned_logged_at.is_none(),
+        "a revocation that may still fence suppresses the pinned log"
+    );
+    // Both diagnostics agree: the hung gauge stays 0 inside the budget.
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_hung_revocations"),
+        0.0
+    );
+    // The pinned gauge counts the room on every transport, even while the
+    // revocation could still fence; only the log waits.
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_pinned_rooms"),
+        1.0
+    );
+    let samples = transfer_labeled_samples(&directory, "tokenspeed:kv_transfer_pinned_rooms");
+    assert_eq!(samples.len(), 1, "{samples:?}");
+    let labels = samples[0]["labels"].as_object().unwrap();
+    assert_eq!(
+        labels.get("rank").and_then(|value| value.as_str()),
+        Some("0")
+    );
+    assert_eq!(labels.len(), 3, "{labels:?}");
+    // Past the pinned budget the revocation fences nothing, so the room is
+    // logged and the hung gauge flips with it.
+    peer.shared.state().revocation_started = Some(Instant::now() - Duration::from_secs(601));
+    assert_eq!(peer.check_pinned(Instant::now()), 1);
+    peer.check_revocation_hang(Instant::now());
+    assert!(
+        peer.pinned_logged_at.is_some(),
+        "a revocation past its budget reports the room"
+    );
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_hung_revocations"),
+        1.0
+    );
+}
+
+/// An empty round clears a stale pinned gauge even with no rooms left, so a
+/// rank that retired its last room in an earlier round never keeps reporting
+/// it (and a future decoupling of `order` and `receivers` cannot leak it).
+#[test]
+fn an_empty_round_clears_a_stale_pinned_gauge() {
+    let native = NativeLibrary::new();
+    let directory = std::env::temp_dir().join(format!("ts-pd-pinned-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = std::sync::Arc::new(ts_metrics::KvTransferMetrics::new(&exporter, "m", ""));
+    let (mut peer, _outbox, mut mesh, group) = setup_with_metrics(
+        &native,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Some(metrics),
+    );
+    // A gauge left behind with no room to recount it.
+    peer.shared
+        .metrics
+        .as_ref()
+        .unwrap()
+        .record_pinned_rooms(1, &peer.shared.engine_rank_label);
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_pinned_rooms"),
+        1.0
+    );
+    // No room is tracked: the round runs the diagnostics only.
+    assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_pinned_rooms"),
+        0.0
+    );
+}
+
+/// A pinned room that still awaits a revocation no round has started has no
+/// fence yet: on rdma the pinned log must not be suppressed.
+#[test]
+fn a_pinned_room_awaiting_a_revocation_is_reported() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    peer.pinned_timeout = Duration::from_secs(60);
+    let room = 11;
+    let failed_at = Instant::now() - Duration::from_secs(600);
+    peer.receivers.insert(
+        "r".to_owned(),
+        Receiver {
+            room,
+            addr: "127.0.0.1:41000".to_owned(),
+            started: failed_at,
+            noticed: None,
+            local: TransferPoll::Failed,
+            concluded: Some(TransferPoll::Failed),
+            draining: Some(Draining {
+                rid: "r".to_owned(),
+                room,
+                since: failed_at,
+            }),
+        },
+    );
+    {
+        let mut state = peer.shared.state();
+        let cache = state.cache_id.clone();
+        state.tracked.insert(room);
+        state.rooms.update(room, TransferPoll::Failed);
+        state.admissions.insert(room, 0);
+        state.attached_caches.insert(room, cache);
+        state.targets.insert(
+            room,
+            Arc::new(vec![Target {
+                rank: 0,
+                host: "127.0.0.1".to_owned(),
+                port: 41000,
+                is_dummy: false,
+            }]),
+        );
+        state.cancellations.insert(
+            room,
+            Cancellation {
+                cache_id: "cache".to_owned(),
+                ..Cancellation::default()
+            },
+        );
+    }
+    assert_eq!(peer.check_pinned(Instant::now()), 1);
+    assert!(
+        peer.pinned_logged_at.is_some(),
+        "a revocation that has not started is no fence"
+    );
+}
+
+/// A new revocation attempt keeps the failures of earlier attempts until it
+/// replaces the transport: until then the rank still has no fence to offer.
+#[test]
+fn a_new_revocation_attempt_keeps_the_failures_it_has_not_undone() {
+    let native = NativeLibrary::new();
+    // A region, so the fresh engine has to register before it can fence.
+    let region = Arc::new(vec![0u8; 32]);
+    let (peer, _outbox, _mesh, _group) = setup_with_regions(
+        &native,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        None,
+        vec![(region.as_ptr() as usize, region.len())],
+    );
+    peer.shared.state().revocation_start_failed = true;
+    native.block_creates();
+    native.block_register_at(1);
+    peer.shared.start_revocation(Instant::now(), Duration::ZERO);
+    assert!(native.wait_create_entered(Duration::from_secs(5)));
+    assert!(
+        peer.shared.state().revocation_start_failed,
+        "an attempt that has not replaced the transport undoes nothing"
+    );
+    // Creation succeeded; the registration still has to return before the
+    // fence is installed, so the count must survive that window too.
+    native.release_creates();
+    assert!(native.wait_register_entered(Duration::from_secs(5)));
+    assert!(
+        peer.shared.state().revocation_start_failed,
+        "a created engine has not replaced the transport yet"
+    );
+    native.release_registers();
+    until(|| !peer.shared.state().revoking);
+    // The fresh engine is in: the count starts over.
+    assert!(!peer.shared.state().revocation_start_failed);
+}
+
+/// A wake replaces the engine with one that can fence again, so the start
+/// failures of the engine it released no longer describe the rank.
+#[test]
+fn a_wake_restarts_the_revocation_failures() {
+    let native = NativeLibrary::new();
+    let (peer, outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    peer.shared.state().revocation_start_failed = true;
+    outbox.restore_registration().unwrap();
+    assert!(!peer.shared.state().revocation_start_failed);
+}
+
+/// A revocation is stamped with the instant it starts, not the round's
+/// captured entry time: a long round must not age it.
+#[test]
+fn a_revocation_is_stamped_when_it_starts() {
+    let native = NativeLibrary::new();
+    let (peer, _outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    native.block_creates();
+    peer.shared
+        .start_revocation(Instant::now() - Duration::from_secs(3600), Duration::ZERO);
+    assert!(native.wait_create_entered(Duration::from_secs(5)));
+    let started = peer
+        .shared
+        .state()
+        .revocation_started
+        .expect("the revocation is running");
+    assert!(started.elapsed() < Duration::from_secs(5), "{started:?}");
+    native.release_creates();
+    until(|| !peer.shared.state().revoking);
+}
+
+/// A revocation that unwinds after installing its fresh engine never
+/// deregistered the engine it replaced: the cache must stay unfenced.
+#[test]
+fn a_revocation_that_unwinds_after_installing_unfences_the_cache() {
+    let native = NativeLibrary::new();
+    let (peer, _outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    drop(Revocation {
+        shared: peer.shared.clone(),
+        retry_at: Instant::now(),
+        ended: false,
+        replaced_cache_id: Some("replaced".to_owned()),
+    });
+    let state = peer.shared.state();
+    assert!(state.unfenced_caches.contains("replaced"));
+    // The fresh engine was installed, so rooms under it still have a fence:
+    // only the replaced cache identity is unfenced, not a start failure.
+    assert!(!state.revocation_start_failed);
+}
+
+/// A revocation attempt that never reaches a conclusion installed no fence:
+/// it counts like one that could not create a fresh engine, so the rooms it
+/// cannot retire are still reported.
+#[test]
+fn a_revocation_that_never_concludes_counts_as_a_start_failure() {
+    let native = NativeLibrary::new();
+    let (peer, _outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    {
+        let mut state = peer.shared.state();
+        state.revoking = true;
+        state.revocation_started = Some(Instant::now());
+        state.revocation_start_failed = false;
+    }
+    // Dropping an attempt that never called `end` (a failed spawn, an unwind)
+    // is exactly the case the count exists for.
+    drop(Revocation {
+        shared: peer.shared.clone(),
+        retry_at: Instant::now(),
+        ended: false,
+        replaced_cache_id: None,
+    });
+    let state = peer.shared.state();
+    assert!(state.revocation_start_failed);
+    assert!(!state.revoking);
+    assert!(state.revocation_not_before.is_some());
+}
+
+/// A revocation that never returns holds the rank out of service — no room
+/// connects and the cache is not released — so it is reported on its own, not
+/// by the rooms still draining, even in a round with none left.
+#[test]
+fn a_hung_revocation_is_reported_with_no_room_left() {
+    let native = NativeLibrary::new();
+    let directory =
+        std::env::temp_dir().join(format!("ts-pd-hung-revocation-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = std::sync::Arc::new(ts_metrics::KvTransferMetrics::new(&exporter, "m", ""));
+    let (mut peer, _outbox, mut mesh, group) = setup_with_metrics(
+        &native,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Some(metrics),
+    );
+    peer.pinned_timeout = Duration::from_secs(1);
+    {
+        let mut state = peer.shared.state();
+        state.revoking = true;
+        state.revocation_started = Some(Instant::now() - Duration::from_secs(2));
+    }
+    // No room drains, and the empty round reports it anyway.
+    assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_hung_revocations"),
+        1.0
+    );
+    // Under the bound, the same state reports nothing.
+    peer.shared.state().revocation_started = Some(Instant::now());
+    assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_hung_revocations"),
+        0.0
+    );
+    // Zero disables the bound: a revocation older than any positive bound is
+    // neither reported nor counted.
+    peer.pinned_timeout = Duration::ZERO;
+    peer.shared.state().revocation_started = Some(Instant::now() - Duration::from_secs(3600));
+    assert!(!peer.check_revocation_hang(Instant::now()));
+    assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_hung_revocations"),
+        0.0
+    );
+}
+
+/// An admission that reaches the remote prefill before its route attached has
+/// nowhere to send its manifest, so it fails its room instead of recording an
+/// admission no writer will ever serve.
+#[test]
+fn an_admission_without_a_route_fails_its_room() {
+    let native = NativeLibrary::new();
+    let (peer, outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    {
+        let mut state = peer.shared.state();
+        state.tracked.insert(7);
+        state.rooms_by_rid.insert("r".to_owned(), 7);
+        state.rooms.update(7, TransferPoll::Bootstrapping);
+    }
+    let logs = captured(|| outbox.receive("r", 7, 3, b"manifest"));
+    let state = peer.shared.state();
+    assert_eq!(state.rooms.get(7), Some(TransferPoll::Failed));
+    assert!(!state.admissions.contains_key(&7));
+    assert_eq!(
+        state.rooms.failure(7),
+        Some("the request reached its remote prefill before its route attached")
+    );
+    assert!(
+        logs.contains("event=ts_decode_admission_without_route"),
+        "{logs}"
+    );
+    assert!(logs.contains("room=7"), "{logs}");
+}
+
+/// An admission whose route attached under a transfer engine a revocation has
+/// since replaced fails its room: its manifest would name an engine its writes
+/// never registered with, so no revocation could retire it later.
+#[test]
+fn an_admission_after_its_cache_was_replaced_fails_its_room() {
+    let native = NativeLibrary::new();
+    let (peer, outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    {
+        let mut state = peer.shared.state();
+        state.cache_id = "current".to_owned();
+        state.tracked.insert(7);
+        state.rooms_by_rid.insert("r".to_owned(), 7);
+        state.rooms.update(7, TransferPoll::Bootstrapping);
+        state.attached_caches.insert(7, "replaced".to_owned());
+        state.targets.insert(
+            7,
+            Arc::new(vec![Target {
+                rank: 0,
+                host: "127.0.0.1".to_owned(),
+                port: 41000,
+                is_dummy: true,
+            }]),
+        );
+    }
+    outbox.receive("r", 7, 3, b"manifest");
+    let state = peer.shared.state();
+    assert_eq!(state.rooms.get(7), Some(TransferPoll::Failed));
+    assert!(!state.admissions.contains_key(&7));
+    assert_eq!(
+        state.rooms.failure(7),
+        Some("the request's route attached under a replaced transfer engine")
+    );
+}
+
+/// A cancellation acknowledgment is logged with the Prefill rank and how many
+/// of the room's targets have answered; a retransmission adds no event.
+#[test]
+fn a_cancellation_ack_is_logged_with_its_rank_and_counts() {
+    let native = NativeLibrary::new();
+    let (peer, _outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    let room = 7;
+    {
+        let mut state = peer.shared.state();
+        state.targets.insert(
+            room,
+            Arc::new(vec![
+                Target {
+                    rank: 0,
+                    host: "127.0.0.1".to_owned(),
+                    port: 41000,
+                    is_dummy: false,
+                },
+                Target {
+                    rank: 1,
+                    host: "127.0.0.1".to_owned(),
+                    port: 41001,
+                    is_dummy: false,
+                },
+            ]),
+        );
+        state.cancellations.insert(
+            room,
+            Cancellation {
+                cache_id: "cache".to_owned(),
+                ..Cancellation::default()
+            },
+        );
+    }
+    let first = peer
+        .shared
+        .state()
+        .acknowledge_cancellation(room, "cache", 0);
+    let retransmission = peer
+        .shared
+        .state()
+        .acknowledge_cancellation(room, "cache", 0);
+    // Only a target's first acknowledgment is reported.
+    assert_eq!(first.as_ref().map(|ack| ack.acknowledged), Some(1));
+    assert!(retransmission.is_none());
+    let logs = captured(|| {
+        if let Some(ack) = &first {
+            super::log_cancellation_ack(ack);
+        }
+    });
+    assert_eq!(
+        logs.matches("event=ts_decode_cancellation_ack").count(),
+        1,
+        "{logs}"
+    );
+    assert!(logs.contains("room=7"), "{logs}");
+    assert!(logs.contains("prefill_rank=0"), "{logs}");
+    assert!(logs.contains("acknowledged=1"), "{logs}");
+    assert!(logs.contains("targets=2"), "{logs}");
+}
+
+/// A failed deregistration keeps the cache registered for the rest of the
+/// process's life: the rank must stay reported after every room retires,
+/// which the room-scoped gauges cannot show.
+#[test]
+fn a_failed_deregistration_keeps_the_rank_reported_after_its_rooms_retire() {
+    let native = NativeLibrary::new();
+    let directory = std::env::temp_dir().join(format!("ts-pd-unreleasable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = std::sync::Arc::new(ts_metrics::KvTransferMetrics::new(&exporter, "m", ""));
+    let (mut peer, outbox, mut mesh, group) = setup_with_metrics(
+        &native,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Some(metrics),
+    );
+    peer.shared
+        .state()
+        .unfenced_caches
+        .insert("replaced".to_owned());
+    // No room is draining: exactly the state in which the room-scoped gauges
+    // read zero while the cache can never be released. It is reported from
+    // the diagnostics entry and from an empty poll, and with the pinned bound
+    // disabled, because it does not depend on either.
+    peer.pinned_timeout = Duration::ZERO;
+    peer.observe();
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_unreleasable"),
+        1.0
+    );
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_pinned_rooms"),
+        0.0
+    );
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_hung_revocations"),
+        0.0
+    );
+    // An empty round reports it too.
+    assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
+    assert_eq!(
+        transfer_sample(&directory, "tokenspeed:kv_transfer_unreleasable"),
+        1.0
+    );
+    // The same rank refuses every cache release for the rest of its life.
+    assert!(outbox
+        .release_registration()
+        .unwrap_err()
+        .contains("kept it registered"));
 }

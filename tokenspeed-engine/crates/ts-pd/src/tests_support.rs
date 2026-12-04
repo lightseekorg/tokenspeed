@@ -34,6 +34,19 @@ use std::{
 
 static NEXT_LIBRARY: AtomicU64 = AtomicU64::new(0);
 
+/// Releases a destroy barrier even when the test unwinds: an engine blocked
+/// on it drops before its [`NativeLibrary`] does, which would deadlock.
+pub(crate) struct BlockedDestroys<'a> {
+    native: &'a NativeLibrary,
+}
+
+impl Drop for BlockedDestroys<'_> {
+    fn drop(&mut self) {
+        // A Drop must not panic while a test unwinds: release best effort.
+        let _ = std::fs::remove_file(self.native.directory.join("destroy-blocked"));
+    }
+}
+
 /// An isolated native library; its global engine state belongs to one test.
 pub(crate) struct NativeLibrary {
     directory: PathBuf,
@@ -47,21 +60,35 @@ impl NativeLibrary {
             "tokenspeed-pd-native-{}-{sequence}",
             std::process::id()
         ));
-        std::fs::create_dir(&directory).expect("create native test directory");
+        // A crashed earlier run with a reused PID may have left the directory.
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("create native test directory");
         std::fs::write(directory.join("owner-alive"), b"").expect("mark native test owner alive");
         let source = directory.join("native.c");
         let path = directory.join("libnative.so");
         let native = format!(
-            "#define WRITE_BLOCK_PATH {}\n#define WRITE_ENTERED_PATH {}\n#define WRITE_OWNER_PATH {}\n#define UNREGISTER_FAIL_PATH {}\n#define WRITE_FAIL_SESSION_PATH {}\n{NATIVE}",
+            "#define WRITE_BLOCK_PATH {}\n#define WRITE_ENTERED_PATH {}\n#define WRITE_OWNER_PATH {}\n#define UNREGISTER_FAIL_PATH {}\n#define WRITE_FAIL_SESSION_PATH {}\n#define WRITE_DELAY_US_PATH {}\n#define CREATE_FAIL_PATH {}\n#define CREATE_BLOCK_PATH {}\n#define CREATE_ENTERED_PATH {}\n#define REGISTER_FAIL_PATH {}\n#define REGISTER_BLOCK_AT_PATH {}\n#define REGISTER_COUNT_PATH {}\n#define REGISTER_ENTERED_PATH {}\n#define DESTROY_BLOCK_PATH {}\n#define DESTROY_ENTERED_PATH {}\n{NATIVE}",
             c_path(&directory.join("write-blocked")),
             c_path(&directory.join("write-entered")),
             c_path(&directory.join("owner-alive")),
             c_path(&directory.join("unregister-fails")),
             c_path(&directory.join("write-fail-session")),
+            c_path(&directory.join("write-delay-us")),
+            c_path(&directory.join("create-fails")),
+            c_path(&directory.join("create-blocked")),
+            c_path(&directory.join("create-entered")),
+            c_path(&directory.join("register-fails")),
+            c_path(&directory.join("register-block-at")),
+            c_path(&directory.join("register-count")),
+            c_path(&directory.join("register-entered")),
+            c_path(&directory.join("destroy-blocked")),
+            c_path(&directory.join("destroy-entered")),
         );
         std::fs::write(&source, native).expect("write native test library");
         let output = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
-            .args(["-shared", "-fPIC", "-pthread", "-O0"])
+            // C99 for the fixture's loop declarations and compound literals:
+            // GCC before 5 defaults to gnu89.
+            .args(["-shared", "-fPIC", "-pthread", "-O0", "-std=gnu99"])
             .arg(&source)
             .arg("-o")
             .arg(&path)
@@ -95,16 +122,10 @@ impl NativeLibrary {
 
     #[allow(dead_code)]
     pub(crate) fn retirement_samples(&self) -> Vec<serde_json::Value> {
-        let output = Command::new("python3")
-            .env("PROMETHEUS_MULTIPROC_DIR", self.directory.join("metrics"))
-            .args(["-c", "import json; from prometheus_client import CollectorRegistry, multiprocess; r=CollectorRegistry(); multiprocess.MultiProcessCollector(r); print(json.dumps([{'value': s.value, 'labels': s.labels} for m in r.collect() for s in m.samples if s.name == 'tokenspeed:transfer_retirement_errors_total']))"])
-            .output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice(&output.stdout).unwrap()
+        transfer_labeled_samples(
+            &self.directory.join("metrics"),
+            "tokenspeed:transfer_retirement_errors_total",
+        )
     }
 
     /// Hold native writes before they inspect or copy registered memory.
@@ -125,7 +146,37 @@ impl NativeLibrary {
     /// Wait until `count` writes entered the native library's barrier.
     #[allow(dead_code)]
     pub(crate) fn wait_writes_entered(&self, count: usize, timeout: Duration) -> bool {
-        let entered = self.directory.join("write-entered");
+        self.wait_entered("write-entered", count, timeout)
+    }
+
+    /// Block every later engine creation inside the native library, as a
+    /// wedged device would, so the caller waits while holding its lock.
+    #[allow(dead_code)]
+    pub(crate) fn block_creates(&self) {
+        let _ = std::fs::remove_file(self.directory.join("create-entered"));
+        std::fs::write(self.directory.join("create-blocked"), b"")
+            .expect("block native test engine creation");
+    }
+
+    /// Wait until at least one engine creation entered the barrier.
+    #[allow(dead_code)]
+    pub(crate) fn wait_create_entered(&self, timeout: Duration) -> bool {
+        self.wait_entered("create-entered", 1, timeout)
+    }
+
+    /// Let blocked engine creations finish; later ones proceed normally.
+    #[allow(dead_code)]
+    pub(crate) fn release_creates(&self) {
+        match std::fs::remove_file(self.directory.join("create-blocked")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("release native test engine creations: {error}"),
+        }
+    }
+
+    /// Wait until `count` native calls entered the barrier `<name>`.
+    fn wait_entered(&self, name: &str, count: usize, timeout: Duration) -> bool {
+        let entered = self.directory.join(name);
         let deadline = Instant::now() + timeout;
         loop {
             if std::fs::read_to_string(&entered)
@@ -140,6 +191,22 @@ impl NativeLibrary {
         }
     }
 
+    /// Make every later region registration fail, as an exhausted device
+    /// would: a fresh engine cannot carry a cache write.
+    #[allow(dead_code)]
+    pub(crate) fn fail_registers(&self) {
+        std::fs::write(self.directory.join("register-fails"), b"")
+            .expect("fail native test region registration");
+    }
+
+    /// Make every later engine creation fail, as a retired or exhausted
+    /// device would: a revocation cannot start.
+    #[allow(dead_code)]
+    pub(crate) fn fail_creates(&self) {
+        std::fs::write(self.directory.join("create-fails"), b"")
+            .expect("fail native test engine creation");
+    }
+
     /// Make every later deregistration fail, keeping the range registered.
     #[allow(dead_code)]
     pub(crate) fn fail_unregistrations(&self) {
@@ -152,6 +219,66 @@ impl NativeLibrary {
     pub(crate) fn fail_writes_to(&self, session: &str) {
         std::fs::write(self.directory.join("write-fail-session"), session)
             .expect("fail writes to one native session");
+    }
+
+    /// Make every later native write take `micros`, as a slow but healthy
+    /// device would.
+    #[allow(dead_code)]
+    pub(crate) fn delay_writes(&self, micros: u64) {
+        std::fs::write(self.directory.join("write-delay-us"), micros.to_string())
+            .expect("delay native test writes");
+    }
+
+    /// Hold the `at`-th region registration (1-based, counted from arming)
+    /// inside the library until [`Self::release_registers`].
+    #[allow(dead_code)]
+    pub(crate) fn block_register_at(&self, at: u64) {
+        let _ = std::fs::remove_file(self.directory.join("register-count"));
+        let _ = std::fs::remove_file(self.directory.join("register-entered"));
+        std::fs::write(self.directory.join("register-block-at"), at.to_string())
+            .expect("arm native test registration barrier");
+    }
+
+    /// Wait until a registration entered the barrier.
+    #[allow(dead_code)]
+    pub(crate) fn wait_register_entered(&self, timeout: Duration) -> bool {
+        self.wait_entered("register-entered", 1, timeout)
+    }
+
+    /// Block every later engine destruction inside the native library until
+    /// the returned guard drops, including while a test unwinds.
+    #[allow(dead_code)]
+    pub(crate) fn block_destroys(&self) -> BlockedDestroys<'_> {
+        let _ = std::fs::remove_file(self.directory.join("destroy-entered"));
+        std::fs::write(self.directory.join("destroy-blocked"), b"")
+            .expect("block native test engine destruction");
+        BlockedDestroys { native: self }
+    }
+
+    /// Wait until at least one engine destruction entered the barrier.
+    #[allow(dead_code)]
+    pub(crate) fn wait_destroy_entered(&self, timeout: Duration) -> bool {
+        self.wait_entered("destroy-entered", 1, timeout)
+    }
+
+    /// Let blocked engine destructions finish.
+    #[allow(dead_code)]
+    pub(crate) fn release_destroys(&self) {
+        match std::fs::remove_file(self.directory.join("destroy-blocked")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("release native test engine destructions: {error}"),
+        }
+    }
+
+    /// Let the held registration finish.
+    #[allow(dead_code)]
+    pub(crate) fn release_registers(&self) {
+        match std::fs::remove_file(self.directory.join("register-block-at")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("release native test region registrations: {error}"),
+        }
     }
 
     /// Let blocked writes finish; subsequent writes proceed normally.
@@ -171,6 +298,9 @@ impl Drop for NativeLibrary {
         // unblocking it so cleanup never copies into their freed memory.
         let _ = std::fs::remove_file(self.directory.join("owner-alive"));
         let _ = std::fs::remove_file(self.directory.join("write-blocked"));
+        let _ = std::fs::remove_file(self.directory.join("create-blocked"));
+        let _ = std::fs::remove_file(self.directory.join("register-block-at"));
+        let _ = std::fs::remove_file(self.directory.join("destroy-blocked"));
         let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
@@ -184,6 +314,102 @@ fn c_path(path: &Path) -> String {
         .map(|byte| format!("\\{byte:03o}"))
         .collect();
     format!("\"{bytes}\"")
+}
+
+/// The value of one exported metric, read through the same Prometheus files
+/// the exporter writes.
+#[allow(dead_code)]
+pub(crate) fn transfer_sample(directory: &Path, name: &str) -> f64 {
+    transfer_samples(directory, name, "")
+}
+
+/// The log lines emitted while `emit` runs on this thread.
+#[allow(dead_code)]
+pub(crate) fn captured(emit: impl FnOnce()) -> String {
+    use std::{
+        io::Write,
+        sync::{Arc, Mutex},
+    };
+
+    /// An in-memory sink: a bounded pipe here would block an emitting test
+    /// that logs more than its buffer.
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
+        type Writer = Buffer;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let buffer = Buffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(buffer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, emit);
+    let log = buffer.0.lock().unwrap_or_else(|error| error.into_inner());
+    String::from_utf8_lossy(&log).into_owned()
+}
+
+/// Every sample named `name` with its labels, read through the same
+/// Prometheus files the exporter writes.
+#[allow(dead_code)]
+pub(crate) fn transfer_labeled_samples(directory: &Path, name: &str) -> Vec<serde_json::Value> {
+    let output = std::process::Command::new("python3")
+        .env("PROMETHEUS_MULTIPROC_DIR", directory)
+        .arg("-c")
+        .arg("import sys, json; from prometheus_client import CollectorRegistry, multiprocess; r=CollectorRegistry(); multiprocess.MultiProcessCollector(r); print(json.dumps([{'value': s.value, 'labels': s.labels} for m in r.collect() for s in m.samples if s.name == sys.argv[1]]))")
+        .arg(name)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// The value of one exported metric, summed over every sample whose `outcome`
+/// label matches `outcome` (empty matches all).
+#[allow(dead_code)]
+pub(crate) fn transfer_samples(directory: &Path, name: &str, outcome: &str) -> f64 {
+    let result = std::process::Command::new("python3")
+        .env("PROMETHEUS_MULTIPROC_DIR", directory)
+        .arg("-c")
+        .arg("import sys; from prometheus_client import CollectorRegistry, multiprocess; r=CollectorRegistry(); multiprocess.MultiProcessCollector(r); print(sum(s.value for m in r.collect() for s in m.samples if s.name == sys.argv[1] and (not sys.argv[2] or s.labels.get('outcome') == sys.argv[2])))")
+        .arg(name)
+        .arg(outcome)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
 }
 
 const NATIVE: &str = r#"
@@ -221,6 +447,54 @@ static int wait_for_write_release(void) {
     return access(WRITE_OWNER_PATH, F_OK) == 0;
 }
 
+/* Engine creation can wedge inside the device while the caller may hold a
+   lock. Release it like writes, and fail it once the owner is gone. */
+static int wait_for_create_release(void) {
+    if (access(CREATE_BLOCK_PATH, F_OK) == 0) {
+        FILE *entered = fopen(CREATE_ENTERED_PATH, "a");
+        if (entered) { fputs("entered\n", entered); fclose(entered); }
+        while (access(CREATE_BLOCK_PATH, F_OK) == 0
+               && access(WRITE_OWNER_PATH, F_OK) == 0) usleep(1000);
+        if (access(WRITE_OWNER_PATH, F_OK) != 0) return 0;
+    }
+    return 1;
+}
+
+/* Hold one region registration inside the library, so a test can observe the
+   watchdog while that native call is still running. Registrations after the
+   barrier file is written are numbered from one. */
+static int wait_for_register_release(void) {
+    FILE *file = fopen(REGISTER_BLOCK_AT_PATH, "r");
+    if (!file) return 1;
+    long at = 0;
+    if (fscanf(file, "%ld", &at) != 1) at = 0;
+    fclose(file);
+    long count = 0;
+    file = fopen(REGISTER_COUNT_PATH, "r");
+    if (file) { if (fscanf(file, "%ld", &count) != 1) count = 0; fclose(file); }
+    count += 1;
+    file = fopen(REGISTER_COUNT_PATH, "w");
+    if (file) { fprintf(file, "%ld", count); fclose(file); }
+    if (at <= 0 || count != at) return 1;
+    FILE *entered = fopen(REGISTER_ENTERED_PATH, "a");
+    if (entered) { fputs("entered\n", entered); fclose(entered); }
+    while (access(REGISTER_BLOCK_AT_PATH, F_OK) == 0
+           && access(WRITE_OWNER_PATH, F_OK) == 0) usleep(1000);
+    return access(WRITE_OWNER_PATH, F_OK) == 0;
+}
+
+/* A slow but healthy device: every native call takes this long. */
+static void sleep_from(const char *path) {
+    FILE *file = fopen(path, "r");
+    if (!file) return;
+    long micros = 0;
+    if (fscanf(file, "%ld", &micros) != 1) micros = 0;
+    fclose(file);
+    if (micros > 0) usleep((useconds_t)micros);
+}
+
+static void delay_write(void) { sleep_from(WRITE_DELAY_US_PATH); }
+
 static int fail_write_to(const char *session) {
     FILE *file = fopen(WRITE_FAIL_SESSION_PATH, "r");
     if (!file) return 0;
@@ -234,6 +508,10 @@ int ts_mooncake_abi_version(void) { return 1; }
 
 void *ts_mooncake_create(const char *host, const char *metadata,
                         const char *protocol, const char *devices) {
+    /* RDMA fences a deregistered range against remote writes; the CPU fixture
+       copies in-process, so it can stand in for either transport. */
+    if (!wait_for_create_release()) return NULL;
+    if (access(CREATE_FAIL_PATH, F_OK) == 0) return NULL;
     if (strcmp(protocol, "rdma") != 0 && strcmp(protocol, "ascend_direct") != 0 && strcmp(protocol, "tcp") != 0) return NULL;
     pthread_mutex_lock(&mutex);
     Engine *engine = NULL;
@@ -253,6 +531,12 @@ void *ts_mooncake_create(const char *host, const char *metadata,
 
 void ts_mooncake_destroy(void *raw) {
     Engine *engine = raw;
+    if (access(DESTROY_BLOCK_PATH, F_OK) == 0) {
+        FILE *entered = fopen(DESTROY_ENTERED_PATH, "a");
+        if (entered) { fputs("entered\n", entered); fclose(entered); }
+        while (access(DESTROY_BLOCK_PATH, F_OK) == 0
+               && access(WRITE_OWNER_PATH, F_OK) == 0) usleep(1000);
+    }
     pthread_mutex_lock(&mutex);
     engines[engine->slot] = NULL;
     free(engine);
@@ -265,6 +549,10 @@ int ts_mooncake_rpc_port(void *raw) {
 
 int ts_mooncake_register(void *raw, void *address, size_t size) {
     Engine *engine = raw;
+    /* A device or pinned-memory exhaustion: the fresh engine cannot carry a
+       cache write. */
+    if (access(REGISTER_FAIL_PATH, F_OK) == 0) return -1;
+    if (!wait_for_register_release()) return -1;
     pthread_mutex_lock(&mutex);
     int result = -1;
     for (int i = 0; i < REGIONS; ++i) {
@@ -324,6 +612,7 @@ int ts_mooncake_write(void *raw, const char *session, const uint64_t *sources,
                       const uint64_t *destinations, const uint64_t *lengths, size_t count) {
     Engine *sender = raw;
     if (!wait_for_write_release()) return -4;
+    delay_write();
     if (fail_write_to(session)) return -5;
     pthread_mutex_lock(&mutex);
     Engine *receiver = target(sender, session);
@@ -339,6 +628,7 @@ int ts_mooncake_write_pages(void *raw, const char *session, const int64_t *sourc
                             size_t field_count, size_t max_batch) {
     Engine *sender = raw;
     if (!wait_for_write_release()) return -4;
+    delay_write();
     pthread_mutex_lock(&mutex);
     Engine *receiver = target(sender, session);
     int result = receiver ? 0 : -2;

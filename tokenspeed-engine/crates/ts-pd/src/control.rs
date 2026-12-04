@@ -63,6 +63,14 @@ fn parse_unsafe_retirement_timeout(raw: Option<&str>) -> Option<Duration> {
     }
 }
 
+/// How often a frozen round refreshes the rank-wide diagnostics. The paused
+/// loop runs every millisecond, and unchanged gauges need no refresh.
+pub(crate) const OBSERVE_DIAGNOSTICS: Duration = Duration::from_secs(1);
+
+/// How often an unacknowledged cancellation is retransmitted, and how often
+/// failed rooms are scanned for one. One interval paces both sides.
+pub(crate) const CANCEL_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 /// A failed or cancelled transfer whose readers or writers may still touch
 /// its request's pages ([`PdEvent::Stopped`] has not been reported).
 pub(crate) struct Draining {
@@ -210,6 +218,17 @@ pub trait TransferPeer {
     /// member of `replica` sees them: a rank reports the least advanced
     /// state any member holds. Every member calls this in the same rounds.
     fn poll(&mut self, mesh: &mut Mesh, replica: &Group) -> Result<Vec<PdEvent>, PdError>;
+
+    /// Advance recovery that must not wait for a poll: send the cancellations
+    /// failed rooms owe, start a due revocation, and report gauges and
+    /// throttled diagnostics. The scheduling loop calls this in frozen rounds
+    /// too, where it skips `poll`, because native writes and revocation
+    /// threads keep running while forward planning is paused. Recovery state
+    /// may advance; request scheduling state and events do not.
+    ///
+    /// Required: a peer that stopped advancing recovery in frozen rounds
+    /// would strand deliveries silently, so there is no default.
+    fn observe(&mut self);
 
     /// P role: a committed prompt's usage, sent with its completion: the
     /// prompt tokens served from the cache and the first token's scores.

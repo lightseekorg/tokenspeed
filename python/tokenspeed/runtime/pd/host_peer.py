@@ -41,6 +41,7 @@ from __future__ import annotations
 import importlib.util
 import ipaddress
 import json
+import math
 import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -97,6 +98,11 @@ class PrefillSettings:
         failed_session_ttl_s: How long a session whose transfer failed
             fails fast; 0 disables.
         transfer_workers: Transfer worker threads.
+        write_timeout_s: How long one write task may run before its worker
+            counts as lost: creating or registering an engine, the copy calls
+            and releasing the engine are included, each copy call that
+            returns restarts the budget, and queueing for another writer's
+            sender replacement is excluded; 0 disables the bound.
         layout: This rank's cache transfer contract's wire bytes, with its
             fields' landing addresses: the stage's resident fields only
             under a pipeline.
@@ -117,6 +123,7 @@ class PrefillSettings:
     bootstrap_timeout_s: float
     failed_session_ttl_s: float
     transfer_workers: int
+    write_timeout_s: float
     layout: bytes
     wire_layout: bytes
     arena_base: int
@@ -141,9 +148,14 @@ class DecodeSettings:
             from publication until KV arrival; cancellation still fences remote writes,
             and a failed receive still unfenced after another such wait revokes the
             transfer engine.
-        heartbeat_interval_s: How often the Prefill nodes' health is checked.
+        pinned_timeout_s: How long a failed receive's room may wait for its
+            cancellation acknowledgments before it counts in the pinned-rooms
+            gauge; the rank logs it when no fence can retire it. The first
+            acknowledgment from each Prefill target restarts the room's clock;
+            0 disables the bound.
         retirement_timeout_s: Optional cancellation drain deadline; expiry fails
             the engine without releasing unfenced KV pages.
+        heartbeat_interval_s: How often the Prefill nodes' health is checked.
         heartbeat_max_failures: Failed checks after which a node is lost.
     """
 
@@ -152,6 +164,7 @@ class DecodeSettings:
     tp_size: int
     tp_rank: int
     waiting_timeout_s: float
+    pinned_timeout_s: float
     retirement_timeout_s: float | None
     heartbeat_interval_s: float
     heartbeat_max_failures: int
@@ -172,6 +185,142 @@ def enable_mooncake_ipv6_for_host(hostname: str) -> None:
 def mooncake_protocol() -> str:
     """The native transport for this rank's device, resolved at startup."""
     return "ascend_direct" if current_platform().is_npu else "rdma"
+
+
+def _strict_env_int(name: str, value: int) -> int:
+    """The raw setting when it is set, parsed once; a malformed bound must
+    fail startup, not select the field's default."""
+    raw = os.environ.get(name)
+    if raw is not None:
+        try:
+            return int(raw)
+        except ValueError:
+            raise ValueError(f"{name} must be an integer, got {raw!r}") from None
+    return value
+
+
+def _strict_env_float(name: str, value: float) -> float:
+    """Reject a set environment value the float parser replaced with its
+    default, and any non-finite value. A set value is returned as parsed, not
+    as the field's fallback."""
+    raw = os.environ.get(name)
+    if raw is not None:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            raise ValueError(f"{name} must be a number, got {raw!r}") from None
+        if not math.isfinite(parsed):
+            raise ValueError(f"{name} must be finite, got {raw!r}")
+        return parsed
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value}")
+    return value
+
+
+def _env_int(field, name: str) -> int:
+    """The field's value, parsed from the raw setting before the field's own
+    parser can log the fallback default it would select."""
+    return _strict_env_int(name, 0 if name in os.environ else field.get())
+
+
+def _env_float(field, name: str) -> float:
+    """The field's value, parsed from the raw setting before the field's own
+    parser can log the fallback default it would select."""
+    return _strict_env_float(name, 0.0 if name in os.environ else field.get())
+
+
+def _heartbeat_interval() -> float:
+    """The Prefill health poll interval, with its two-second floor."""
+    value = _env_float(
+        envs.TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL,
+        "TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL",
+    )
+    if value < 0:
+        raise ValueError(
+            "TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL must be >= 0, "
+            f"got {value:g}"
+        )
+    return max(value, 2.0)
+
+
+def _heartbeat_max_failures() -> int:
+    """Failed Prefill health checks in a row before a node counts as lost."""
+    value = _env_int(
+        envs.TOKENSPEED_DISAGGREGATION_HEARTBEAT_MAX_FAILURE,
+        "TOKENSPEED_DISAGGREGATION_HEARTBEAT_MAX_FAILURE",
+    )
+    if value < 0:
+        raise ValueError(
+            "TOKENSPEED_DISAGGREGATION_HEARTBEAT_MAX_FAILURE must be >= 0, "
+            f"got {value}"
+        )
+    return max(value, 1)
+
+
+def _recovery_seconds(value: int, name: str, *, zero_meaning: str) -> float:
+    """A recovery bound in seconds: a negative value is a configuration error
+    rather than a second way to disable it. ``zero_meaning`` states what zero
+    does in the error, so a rejected value is reported against its own bound.
+    """
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0 (0 {zero_meaning}), got {value}")
+    try:
+        return float(value)
+    except OverflowError:
+        raise ValueError(
+            f"{name} is out of range for a duration in seconds: {value}"
+        ) from None
+
+
+# The grace the pinned bound's default keeps over the waiting bound it must
+# exceed: a revocation starts only after the waiting bound, and the pinned
+# bound must give it time to start before the room is counted.
+_PINNED_TIMEOUT_GRACE_S = 600.0
+
+
+def _waiting_timeout() -> float:
+    """The receive budget in seconds: a negative value is a configuration
+    error rather than an immediate timeout."""
+    return _recovery_seconds(
+        _env_int(
+            envs.TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT,
+            "TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT",
+        ),
+        "TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT",
+        zero_meaning="times out immediately",
+    )
+
+
+def _pinned_timeout(waiting_timeout_s: float) -> float:
+    """The pinned bound: ``TOKENSPEED_DISAGGREGATION_PINNED_TIMEOUT``, else
+    the waiting bound plus its grace, because a revocation starts only after
+    the waiting bound and needs time to start before the pinned bound counts
+    the room."""
+    name = "TOKENSPEED_DISAGGREGATION_PINNED_TIMEOUT"
+    # Unset (or set to None) derives the bound; a set value is parsed once by
+    # the strict reader, before EnvInt could log its fallback default.
+    if name not in os.environ:
+        return waiting_timeout_s + _PINNED_TIMEOUT_GRACE_S
+    return _recovery_seconds(
+        _env_int(envs.TOKENSPEED_DISAGGREGATION_PINNED_TIMEOUT, name),
+        name,
+        zero_meaning="disables the bound",
+    )
+
+
+def _validate_pinned_timeout(
+    protocol: str, waiting_timeout_s: float, pinned_timeout_s: float
+) -> None:
+    """On a transport whose revocation can fence its writers, the pinned bound
+    must leave the revocation time to start after the waiting bound before the
+    pinned bound counts the room."""
+    if protocol == "rdma" and 0 < pinned_timeout_s <= waiting_timeout_s:
+        raise ValueError(
+            "TOKENSPEED_DISAGGREGATION_PINNED_TIMEOUT must exceed "
+            f"TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT ({waiting_timeout_s:g}s) on "
+            "rdma, so a revocation has time to start after the waiting bound before "
+            "the pinned bound counts the room"
+        )
 
 
 def mooncake_library() -> str:
@@ -310,10 +459,11 @@ def build_host_peer(
     topology = PDParallelTopology.from_mapping(server_args.mapping)
     local_ip = get_local_ip_by_remote()
     enable_mooncake_ipv6_for_host(local_ip)
+    protocol = mooncake_protocol()
     settings = PeerSettings(
         library=mooncake_library(),
         local_ip=local_ip,
-        protocol=mooncake_protocol(),
+        protocol=protocol,
         ib_device=kv_args.ib_device or "",
         engine_rank=topology.global_rank,
         regions=tuple(
@@ -328,6 +478,11 @@ def build_host_peer(
             _prefill_settings(server_args, kv_args, topology, local_ip),
         )
     if server_args.disaggregation_mode == "decode":
+        waiting_timeout_s = _waiting_timeout()
+        pinned_timeout_s = _pinned_timeout(waiting_timeout_s)
+        _validate_pinned_timeout(protocol, waiting_timeout_s, pinned_timeout_s)
+        heartbeat_interval_s = _heartbeat_interval()
+        heartbeat_max_failures = _heartbeat_max_failures()
         return HostDecodePeer(
             outbox,
             settings,
@@ -336,16 +491,11 @@ def build_host_peer(
                 layout=kv_args.cache_layout.to_wire_bytes(),
                 tp_size=topology.tp_size,
                 tp_rank=topology.tp_rank,
-                waiting_timeout_s=float(
-                    envs.TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT.get()
-                ),
+                waiting_timeout_s=waiting_timeout_s,
+                pinned_timeout_s=pinned_timeout_s,
                 retirement_timeout_s=server_args.disaggregation_retirement_timeout,
-                heartbeat_interval_s=max(
-                    envs.TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL.get(), 2.0
-                ),
-                heartbeat_max_failures=max(
-                    envs.TOKENSPEED_DISAGGREGATION_HEARTBEAT_MAX_FAILURE.get(), 1
-                ),
+                heartbeat_interval_s=heartbeat_interval_s,
+                heartbeat_max_failures=heartbeat_max_failures,
             ),
         )
     raise NotImplementedError(
@@ -400,13 +550,31 @@ def _prefill_settings(
         status_rank=status_rank,
         bootstrap_url=f"http://{join_host_port(bootstrap_ip, bootstrap_port)}/route",
         bootstrap_payload=json.dumps(payload),
-        bootstrap_timeout_s=float(
-            envs.TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+        bootstrap_timeout_s=_recovery_seconds(
+            _env_int(
+                envs.TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT,
+                "TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT",
+            ),
+            "TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT",
+            zero_meaning="times out immediately",
         ),
-        failed_session_ttl_s=float(
-            max(envs.TOKENSPEED_DISAGGREGATION_FAILED_SESSION_TTL.get(), 0)
+        failed_session_ttl_s=_recovery_seconds(
+            _env_int(
+                envs.TOKENSPEED_DISAGGREGATION_FAILED_SESSION_TTL,
+                "TOKENSPEED_DISAGGREGATION_FAILED_SESSION_TTL",
+            ),
+            "TOKENSPEED_DISAGGREGATION_FAILED_SESSION_TTL",
+            zero_meaning="disables the bound",
         ),
         transfer_workers=envs.TOKENSPEED_DISAGGREGATION_QUEUE_SIZE.get(),
+        write_timeout_s=_recovery_seconds(
+            _env_int(
+                envs.TOKENSPEED_DISAGGREGATION_WRITE_TIMEOUT,
+                "TOKENSPEED_DISAGGREGATION_WRITE_TIMEOUT",
+            ),
+            "TOKENSPEED_DISAGGREGATION_WRITE_TIMEOUT",
+            zero_meaning="disables the bound",
+        ),
         layout=kv_args.cache_layout.to_wire_bytes(),
         wire_layout=wire_layout,
         arena_base=kv_args.kv_data_ptr,

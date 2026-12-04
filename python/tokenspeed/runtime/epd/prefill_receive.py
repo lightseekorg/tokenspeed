@@ -62,6 +62,7 @@ from tokenspeed.runtime.epd.recv_pool import (
 from tokenspeed.runtime.multimodal.inputs import MultimodalDataItem
 from tokenspeed.runtime.pd.host_peer import (
     PeerSettings,
+    _waiting_timeout,
     enable_mooncake_ipv6_for_host,
     mooncake_library,
     mooncake_protocol,
@@ -535,7 +536,7 @@ def build_epd_receive(
         dtype=str(facts.dtype),
         element_size=facts.dtype.itemsize,
         shard=shards is not None,
-        timeout_s=float(envs.TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT.get()),
+        timeout_s=_waiting_timeout(),
     )
     publisher = EmbeddingPublisher(
         pools,

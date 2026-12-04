@@ -68,6 +68,8 @@ from tokenspeed.runtime.metrics.service import metrics_service
 from tokenspeed.runtime.multimodal.embedder import _item_token_count
 from tokenspeed.runtime.multimodal.inputs import MultimodalDataItem
 from tokenspeed.runtime.pd.host_peer import (
+    _env_int,
+    _recovery_seconds,
     enable_mooncake_ipv6_for_host,
     mooncake_library,
     mooncake_protocol,
@@ -624,8 +626,13 @@ class EncodeBootstrap:
             local_ip=local_ip,
             protocol=mooncake_protocol(),
             ib_device=server_args.disaggregation_ib_device or "",
-            bootstrap_timeout_s=float(
-                envs.TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+            bootstrap_timeout_s=_recovery_seconds(
+                _env_int(
+                    envs.TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT,
+                    "TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT",
+                ),
+                "TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT",
+                zero_meaning="times out immediately",
             ),
             transfer_workers=envs.TOKENSPEED_DISAGGREGATION_QUEUE_SIZE.get(),
             ring_slots=ring.slots,
