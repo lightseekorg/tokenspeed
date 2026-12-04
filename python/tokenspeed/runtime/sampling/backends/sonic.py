@@ -383,8 +383,12 @@ class SonicSamplingBackend(SamplingBackend):
         """The slot state's own rows, which the drafter samples its proposals with.
 
         The fp32 rows hold each request's temperature and top-p, and the slot
-        state its top-k (1 for greedy requests) and Philox seed, all written
-        on admission and part of the slot image.
+        state holds its Philox seed and top-k (1 for greedy requests). Under
+        ``enable_speculative_sampling``, ``top_k`` is ``_proposal_top_k`` — the
+        raw per-request top-k with the ``_TOP_K_DISABLED`` (``1 << 30``)
+        sentinel rather than the ``MAX_K``-capped ``state.top_k`` — so fused
+        renorm treats ``top_k > 128`` as disabled. All rows are written on
+        admission and exported in the slot image via ``slot_state_rows``.
         """
         return SpeculativeSamplingPools(
             temperature=self._exact_state.temperature,
