@@ -71,9 +71,11 @@ def test_initialize_dummy_weights_fp8_multi_chunk_and_noncontiguous(monkeypatch)
     assert torch.equal(mod_a.bf16_weight, mod_b.bf16_weight)
 
     bf16_f32 = mod_a.bf16_weight.to(torch.float32)
+    bf16_low = float(torch.tensor(-1e-2, dtype=torch.bfloat16))
+    bf16_high = float(torch.tensor(1e-2, dtype=torch.bfloat16))
     assert torch.isfinite(bf16_f32).all()
-    assert float(bf16_f32.min()) >= -1e-2
-    assert float(bf16_f32.max()) <= 1e-2
+    assert float(bf16_f32.min()) >= bf16_low
+    assert float(bf16_f32.max()) <= bf16_high
     assert float(bf16_f32.abs().max()) > 0.0
 
     for tensor in (mod_a.fp8_weight, mod_a.fp8_noncontig):
