@@ -126,8 +126,9 @@ class ScatterTests:
     ) -> None:
         width = x.shape[-1]
         rows = locations.numel()
+        # Backend scatter tuning (not a correctness bound): 32-row tiles past 512 rows.
         use_tile_32 = rows > 512
-        # The backend scatter's launch, direct for caps that aren't page multiples.
+        # One program per AIV (48); direct launch for caps that aren't page multiples.
         grid = (min(48, self.triton.cdiv(rows, 32 if use_tile_32 else 4)),)
         self.scatter[grid](
             x.view(self.torch.int16),
