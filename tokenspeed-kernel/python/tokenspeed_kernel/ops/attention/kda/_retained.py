@@ -427,14 +427,13 @@ def batched_prepare(
     from tokenspeed_kernel.ops.attention.kda._triton import retained
 
     keys = triton.next_power_of_2(head_dim)
-    # Split a request's heads over about 16 programs per SM, so every SM keeps
-    # loads in flight when few requests fold (a batch-1 fold of 69 layers takes
-    # 52 us on GB300, 70 us at 2 programs per SM); a large batch keeps one
-    # program per request so rows that do not fold cost one early exit each.
-    splits = min(
-        num_heads,
-        max(1, triton.cdiv(16 * current_platform().sm_count, layers * batch)),
-    )
+    platform = current_platform()
+    splits = max(1, triton.cdiv(16 * platform.sm_count, layers * batch))
+    # Many rows keep their dense base. More head parallelism keeps the
+    # smaller set of folding rows from leaving NVIDIA SMs idle.
+    if platform.is_nvidia:
+        splits *= 4
+    splits = min(num_heads, splits)
     retained.retained_batched_prepare_kernel[(layers, batch, splits)](
         descriptors,
         group_indices,

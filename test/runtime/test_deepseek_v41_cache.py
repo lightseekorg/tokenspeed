@@ -2043,7 +2043,11 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         _cache_kvp_rank=0,
         drafter=None,
     )
-    handle = DeviceHandle(device_executor, host_cache_executor=executor)
+    handle = DeviceHandle(
+        device_executor,
+        host_cache_executor=executor,
+        fence_l2_transfers_before_forward=False,
+    )
     handle.bind_forward_thread()
 
     groups = [group.group_id for group in executor.layout.groups]
