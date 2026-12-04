@@ -32,13 +32,14 @@ Read these documents with this one:
 | Model directory | Model |
 |---|---|
 | [`muse_spark/`](muse_spark/README.md) | Muse Spark Open: TP8 decoder layers with MXFP4 routed experts. |
-| [`qwen4_exp/`](qwen4_exp/README.md) | Qwen3.8-Flash-Next: Gated DeltaNet and QSA attention layers. |
+| [`qwen4_exp/`](qwen4_exp/README.md) | Qwen4-Exp (Qwen3.8-Flash-Next, Qwen4-35B-A3B): Gated DeltaNet and QSA attention layers, their dimensions a plan parameter. |
 
 ## Adding a model's kernels
 
 These are the gfx950 steps of "Adding a model" in the kernel boundary's
-README. The [Qwen3.8-Flash-Next kernels](qwen4_exp/README.md) are the full
-example. Their README gives the stages, the placement, and the rows and verify
+README. The [Qwen4-Exp kernels](qwen4_exp/README.md) are the full example,
+also of one stage source serving several checkpoints' dimensions
+(`Plan.dims`). Their README gives the stages, the placement, and the rows and verify
 design. Their module docstrings give each stage's math and task split.
 
 1. **Write one stage module per block** in `<model>/`. A module has:
@@ -406,8 +407,11 @@ from a measurement:
      the first task that its CTA runs (see "Issue early on shared CTAs" in
      [Writing a stage](#writing-a-stage)).
    - Give a long serial task its own CTA.
-   - For a selection over many items, poll the inputs once into LDS, then
-     run chunk tasks plus one final task. Do not poll again for each pass.
+   - For a selection over many items, poll the inputs once into LDS in
+     chunk tasks, and let the chunks exchange only the counts of each radix
+     pass. Do not poll the items again for each pass, and do not pass
+     candidates through levels of tasks: each level costs a poll, a select
+     and a compaction.
 3. Time layer kernels cold, with several copies of the weights in
    rotation. Warm replays hit the Infinity Cache and hide 2 to 4 us.
 4. Compare the old and new kernels in interleaved runs in one process, also

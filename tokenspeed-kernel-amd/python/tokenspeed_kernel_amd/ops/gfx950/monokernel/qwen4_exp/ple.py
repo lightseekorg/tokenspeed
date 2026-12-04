@@ -23,16 +23,20 @@
 P1 serves every row of the launch in each task and reads each weight once.
 P2 runs one row per task (``mb`` is that row's view).
 
-* projection (P1), 200 tasks of 64 rows of ``kv_proj`` (BF16, 320 KiB a
-  task) on the token's n-gram embedding row. Each task forms the row itself, as
+The plan's dimensions (``dims.Dims``) give ``HIDDEN`` (a stream's width, and
+the embedding row's: 16 n-gram heads of ``HIDDEN / 16``) and ``WIDTH = 4
+HIDDEN``.
+
+* projection (P1), ``5 HIDDEN / 64`` tasks of 64 rows of ``kv_proj`` (BF16,
+  ``128 HIDDEN`` bytes a task) on the token's n-gram embedding row. Each task forms the row itself, as
   TokenSpeed's lookup does:
 
   1. The 16 n-gram ids hash the token with the two previous ones (from the
      row's context page). An EOS blocks the older one.
-  2. The task gathers 16 table rows of 160 values.
+  2. The task gathers 16 table rows of ``HIDDEN / 16`` values.
   3. It projects key ``[4 * HIDDEN]`` then value ``[HIDDEN]``, BF16 out.
-* gate and conv (P2), 40 tasks of 256 channels of one stream ``b``, in
-  two passes of 128 channels. At 4 rows, the stage then fits the grid in
+* gate and conv (P2), ``WIDTH / 256`` tasks of 256 channels of one stream
+  ``b``, in two passes of 128 channels. At 4 rows, the stage then fits the grid in
   one round. The stage computes as TokenSpeed's fused kernels do:
 
   - ``kn``, ``qn`` are the Gemma-normed key and stream (BF16 ``1 + w``).
@@ -60,48 +64,58 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import hc
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import (
     EPS,
-    HIDDEN,
-    WIDTH,
+    TILE_ROWS,
+    Dims,
 )
 
-KV_N = gl.constexpr(12800)  # key WIDTH, then value HIDDEN
-PROJ_TASKS = gl.constexpr(200)  # KV_N / 64
 CHUNK = gl.constexpr(128)  # channels of one P2 pass
 PASSES = gl.constexpr(2)  # passes of a P2 task
-CONV_TASKS = gl.constexpr(40)  # WIDTH / (CHUNK * PASSES)
 STATE = gl.constexpr(9)  # (kernel 4 - 1) * dilation 3
-INV_SQRT_D = gl.constexpr(0.019764235376052372)  # 1 / sqrt(HIDDEN)
 NGRAM_HEADS = gl.constexpr(16)  # 8 bigram heads, then 8 trigram heads
-NGRAM_DIM = gl.constexpr(160)  # HIDDEN / NGRAM_HEADS
-
-REGIONS = (
-    ("pkv", 6400),  # BF16 pairs of the key and value projections
-    ("ph", 5120),  # BF16 pairs of the new streams
-)
 
 
-def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
+def conv_tasks(dims: Dims) -> int:
+    """P2 tasks a row: 256 channels of one stream."""
+    return dims.width // (int(CHUNK) * int(PASSES))
+
+
+def regions(dims: Dims) -> tuple[tuple[str, int], ...]:
+    """The mailbox regions of P1 and P2."""
+    return (
+        ("pkv", dims.ple_rows // 2),  # BF16 pairs of the key and value projections
+        ("ph", dims.width // 2),  # BF16 pairs of the new streams
+    )
+
+
+def stages(bases: dict[str, int], rows: int, dims: Dims) -> tuple[Stage, ...]:
     """P1 and P2, placed by ``bases``."""
     p1, p2 = placement(bases, ("p1", "p2"))
     return (
-        Stage("p1", int(PROJ_TASKS), p1, writes=("pkv",)),
-        Stage("p2", int(CONV_TASKS) * rows, p2, reads=("pkv",), writes=("ph",)),
+        Stage("p1", dims.ple_rows // TILE_ROWS, p1, writes=("pkv",)),
+        Stage("p2", conv_tasks(dims) * rows, p2, reads=("pkv",), writes=("ph",)),
     )
+
+
+@gluon.constexpr_function
+def _inv_sqrt(n):
+    """``1 / sqrt(n)`` as TokenSpeed's gate scales by it (a Python float)."""
+    return 1.0 / n**0.5
 
 
 @aggregate
 class Weights:
     """The PLE block's weights (``weights.PleWeights``)."""
 
-    kv_w: gl.tensor  # kv_proj, BF16 [KV_N, HIDDEN] (weights.bf16_tiles)
+    kv_w: gl.tensor  # kv_proj, BF16 [WIDTH + HIDDEN, HIDDEN] (weights.bf16_tiles)
     gk: gl.tensor  # norm_key as the BF16 1 + w [WIDTH]
     gq: gl.tensor  # norm_query, the same
     gc: gl.tensor  # norm_conv, the same
     conv_w: gl.tensor  # depthwise conv weight, BF16 [WIDTH, 4]
-    # n-gram embedding table [rows, NGRAM_DIM]: BF16, or FP8 E4M3 whose
-    # values are row * table_scale
+    # n-gram embedding table [rows, HIDDEN / NGRAM_HEADS]: BF16, or FP8
+    # E4M3 whose values are row * table_scale
     table: gl.tensor
     table_scale: gl.tensor  # FP32 scale of an FP8 table (unused for BF16)
     multipliers: gl.tensor  # int64 [3], the n-gram hash multipliers
@@ -170,8 +184,8 @@ def _context(weights, step, tok: gl.constexpr):
 
 
 @gluon.jit
-def _ngram_rows(weights, step, tok: gl.constexpr, e):
-    """Table element of embedding element ``e`` (head ``e // 160``).
+def _ngram_rows(weights, step, tok: gl.constexpr, e, NGRAM_DIM: gl.constexpr):
+    """Table element of embedding element ``e`` (head ``e // NGRAM_DIM``).
 
     Head ``h`` hashes ``t * m0 ^ (t-1) * m1`` (bigram heads). Trigram heads
     also apply ``^ (t-2) * m2``, with ``t-2`` replaced by EOS after an EOS
@@ -212,6 +226,9 @@ def projection_stage(mb, task, weights, step, STAGE: gl.constexpr):
     """P1 task ``task``: 64 rows of ``kv_proj`` on each row's n-gram
     embedding row (``weights``: :class:`Weights`, ``step``: :class:`Step`)."""
     mb.stamp(STAGE, trace.START)
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HIDDEN: gl.constexpr = D.hidden
+    GP: gl.constexpr = D.group_slots
     tiles = bf16.load_weight_tiles(
         weights.kv_w,
         nb0=task * 4,
@@ -223,13 +240,11 @@ def projection_stage(mb, task, weights, step, STAGE: gl.constexpr):
         GROUP=4,
         GROUP_STRIDE=0,
     )
-    # Each row as 128 k-iterations of 32 values (80 used).
+    # Each row as GP k-iterations of 32 values (HIDDEN / 32 used).
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
-    bl: gl.constexpr = gl.BlockedLayout(
-        [1, 1, 8], [1, 16, 4], [1, gl.num_warps(), 1], [2, 1, 0]
-    )
-    g = gl.arange(0, 128, gl.SliceLayout(0, gl.SliceLayout(2, bl)))
+    bl: gl.constexpr = hc.stream_layout(gl.num_warps(), GP)
+    g = gl.arange(0, GP, gl.SliceLayout(0, gl.SliceLayout(2, bl)))
     j = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(1, bl)))
     used = (g < HIDDEN // 32)[None, :, None] & (j >= 0)[None, None, :]
     e = gl.minimum(g, HIDDEN // 32 - 1)[None, :, None] * 32 + j[None, None, :]
@@ -240,12 +255,13 @@ def projection_stage(mb, task, weights, step, STAGE: gl.constexpr):
             step.row(r, schedule.chain(mb.plan)),
             r % schedule.chain(mb.plan),
             e,
+            D.ngram_dim,
         )
         xs += (_table_rows(weights, ids, used),)
     gl.amd.hint.sched_barrier()
     # Rows end in 32 bytes of padding (see bf16.load_rows).
     x_smem = gl.allocate_shared_memory(
-        gl.bfloat16, [RP, 128, 32], mx._padded_rows([RP, 128, 32], 128 * 32, 16)
+        gl.bfloat16, [RP, GP, 32], mx._padded_rows([RP, GP, 32], GP * 32, 16)
     )
     for r in gl.static_range(R):
         x_smem.slice(r, 1, 0).store(xs[r])
@@ -268,8 +284,9 @@ def _table_rows(weights, ids, used):
 
 
 @gluon.jit
-def _gemma(x, gamma):
-    """Gemma RMS norm over the whole tensor, ``gamma`` the BF16 ``1 + w``."""
+def _gemma(x, gamma, HIDDEN: gl.constexpr):
+    """Gemma RMS norm over the whole tensor (``HIDDEN`` values), ``gamma``
+    the BF16 ``1 + w``."""
     n = gl.sum(gl.sum(x * x, axis=1), axis=0) * (1.0 / HIDDEN)
     return x * gl.rsqrt(n + EPS) * gamma
 
@@ -277,7 +294,8 @@ def _gemma(x, gamma):
 @gluon.jit
 def conv_stage(mb, task, tok, streams, weights, step, STAGE: gl.constexpr):
     """P2 task ``task`` of a row that is token ``tok`` of its request: stream
-    ``b = task // 10``, channels ``256 (task % 10) ..`` in two passes.
+    ``b = task // (HIDDEN / 256)``, channels ``256 (task % (HIDDEN / 256))
+    ..`` in two passes.
 
     The task loads the conv inputs before it polls the key and value.
 
@@ -295,14 +313,19 @@ def conv_stage(mb, task, tok, streams, weights, step, STAGE: gl.constexpr):
     out_rows = step.page_out
     out_stride = step.conv_out_stride
     mb.stamp(STAGE, trace.START)
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HIDDEN: gl.constexpr = D.hidden
+    # A stream as [SR, CHUNK] rows of CHUNK channels, a power of two of them.
+    SR: gl.constexpr = triton.next_power_of_2(HIDDEN // CHUNK)
     N: gl.constexpr = schedule.chain(mb.plan)
     TASK_CH: gl.constexpr = CHUNK * PASSES
     b = task // (HIDDEN // TASK_CH)
     first = b * HIDDEN
     cb0 = (task % (HIDDEN // TASK_CH)) * TASK_CH
-    # The whole stream as [32, 128] (rows 20-31 empty) for the norms and gate.
+    # The whole stream as [SR, 128] (rows past HIDDEN / 128 empty) for the
+    # norms and gate.
     sl: gl.constexpr = gl.BlockedLayout([1, 2], [1, 64], [gl.num_warps(), 1], [1, 0])
-    r = gl.arange(0, 32, gl.SliceLayout(1, sl))
+    r = gl.arange(0, SR, gl.SliceLayout(1, sl))
     c = gl.arange(0, CHUNK, gl.SliceLayout(0, sl))
     valid = (r < HIDDEN // CHUNK)[:, None] & (c >= 0)[None, :]
     e = gl.minimum(r, HIDDEN // CHUNK - 1)[:, None] * CHUNK + c[None, :]
@@ -360,7 +383,7 @@ def conv_stage(mb, task, tok, streams, weights, step, STAGE: gl.constexpr):
             streams.element(-3, first + e), mask=valid & (tok >= 3), other=0.0
         ).to(gl.float32)
     gl.amd.hint.sched_barrier()
-    gated, nrm = _gated_norm(mb, q, first, e, valid, wk, wq, wc)
+    gated, nrm = _gated_norm(mb, q, first, e, valid, wk, wq, wc, HIDDEN)
     mb.stamp(STAGE, trace.READY)
     nrm0 = nrm
     if N > 3:
@@ -368,7 +391,7 @@ def conv_stage(mb, task, tok, streams, weights, step, STAGE: gl.constexpr):
         # it from that token's inputs (3 rows back) and does not read it from
         # the task of that token.
         if tok >= 3:
-            _, nrm0 = _gated_norm(mb.row(-3), q0, first, e, valid, wk, wq, wc)
+            _, nrm0 = _gated_norm(mb.row(-3), q0, first, e, valid, wk, wq, wc, HIDDEN)
     page = gl.load(out_rows)
     for k in gl.static_range(PASSES):
         cb = cb0 + k * CHUNK
@@ -407,30 +430,32 @@ def conv_stage(mb, task, tok, streams, weights, step, STAGE: gl.constexpr):
 
 
 @gluon.jit
-def _gated_norm(mb, q, first, e, valid, wk, wq, wc):
-    """``(gated, nrm)`` of stream ``q`` (``[32, 128]``, from element
+def _gated_norm(mb, q, first, e, valid, wk, wq, wc, HIDDEN: gl.constexpr):
+    """``(gated, nrm)`` of stream ``q`` (``[SR, 128]``, from element
     ``first``) with the key and value of ``mb``'s row (polled)."""
+    WIDTH: gl.constexpr = 4 * HIDDEN
+    INV_SQRT_D: gl.constexpr = _inv_sqrt(HIDDEN)
     got_k, got_v = mb.poll_many(("pkv", "pkv"), ((first + e) // 2, (WIDTH + e) // 2))
     k = gl.where(valid, mx.bf16_half(got_k, e), 0.0)
     v = gl.where(valid, mx.bf16_half(got_v, e), 0.0)
-    kn = _gemma(k, wk).to(gl.bfloat16).to(gl.float32)
-    qn = _gemma(q, wq).to(gl.bfloat16).to(gl.float32)
+    kn = _gemma(k, wk, HIDDEN).to(gl.bfloat16).to(gl.float32)
+    qn = _gemma(q, wq, HIDDEN).to(gl.bfloat16).to(gl.float32)
     g = gl.sum(gl.sum(kn * qn, axis=1), axis=0) * INV_SQRT_D
     m = gl.sqrt(gl.maximum(gl.abs(g), 1e-6))
     g = gl.where(g > 0, m, gl.where(g < 0, -m, 0.0))
     gate = 1.0 / (1.0 + gl.exp(-g))
     gated = (gate * v).to(gl.bfloat16).to(gl.float32)
-    nrm = _gemma(gated, wc).to(gl.bfloat16).to(gl.float32)
+    nrm = _gemma(gated, wc, HIDDEN).to(gl.bfloat16).to(gl.float32)
     return gated, nrm
 
 
 __all__ = [
-    "CONV_TASKS",
-    "PROJ_TASKS",
-    "REGIONS",
     "Step",
     "Weights",
     "conv_stage",
+    "conv_tasks",
     "projection_stage",
+    "regions",
+    "stages",
     "write_context",
 ]

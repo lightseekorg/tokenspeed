@@ -18,9 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Time one Qwen3.8-Flash-Next decode monokernel layer launch on one GPU.
+"""Time one Qwen4-Exp decode monokernel layer launch on one GPU.
 
-The layer has random weights of the real shapes (MXFP4 or BF16 experts) and
+The layer has random weights of the real shapes of ``--geometry``
+(Qwen3.8-Flash-Next or Qwen4-35B-A3B; MXFP4 or BF16 experts) and
 the caches of ``--requests`` requests at ``--lengths`` tokens each: shuffled
 KV pages, compressed keys and recent ring of the QSA indexer, or the Gated
 DeltaNet conv and SSM state pages. Each request runs ``--chain`` rows: 1 for
@@ -63,9 +64,30 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import trace as trace_mod
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import layer
 
-HIDDEN, WIDTH, LOWRANK = 2560, 10240, 320
-QKV, KEY, VALUE, VALUE_HEADS = 10240, 2048, 6144, 48
-EXPERTS, INTER = 512, 640
+# Each geometry's dimensions: hidden, low rank, experts, top k, expert
+# intermediate, GDN key / value heads (of 128), attention heads (of 256).
+GEOMETRIES = {
+    "flash-next": (2560, 320, 512, 10, 640, 16, 48, 24),
+    "qwen4-35b": (2048, 256, 256, 8, 512, 16, 32, 16),
+}
+HIDDEN = WIDTH = LOWRANK = QKV = KEY = VALUE = VALUE_HEADS = 0
+# The longest context the QSA layer is packed for (--max-positions).
+MAX_POSITIONS = 262144
+EXPERTS = TOP_K = INTER = HEADS = 0
+
+
+def _set_geometry(name: str) -> None:
+    """Set the module's dimensions to geometry ``name``."""
+    global HIDDEN, WIDTH, LOWRANK, QKV, KEY, VALUE, VALUE_HEADS
+    global EXPERTS, TOP_K, INTER, HEADS
+    HIDDEN, LOWRANK, EXPERTS, TOP_K, INTER, key_heads, VALUE_HEADS, HEADS = GEOMETRIES[
+        name
+    ]
+    WIDTH = 4 * HIDDEN
+    KEY, VALUE = key_heads * 128, VALUE_HEADS * 128
+    QKV = 2 * KEY + VALUE
+
+
 KV_DTYPES = {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}
 LAUNCHES = 24
 POINTS = ("start", "ready", "computed", "end")
@@ -114,6 +136,7 @@ def _moe(g, experts: str) -> dict:
         "router_w": _bf16(g, EXPERTS, HIDDEN, scale=0.02),
         "shared_gate_w": _bf16(g, 1, HIDDEN, scale=0.02),
         "experts": experts,
+        "top_k": TOP_K,
     }
     if experts == "bf16":
         tensors["w13"] = _bf16(g, EXPERTS, 2 * INTER, HIDDEN, scale=0.02)
@@ -146,13 +169,16 @@ def _moe(g, experts: str) -> dict:
 def _qsa_tensors(g, experts: str, final: bool, weights: str) -> dict:
     tensors = {
         "attn_mixer": _mixer(g),
-        "qkv": _dense(_bf16(g, 13312, HIDDEN, scale=0.02), weights),
+        "qkv": _dense(_bf16(g, (2 * HEADS + 4) * 256, HIDDEN, scale=0.02), weights),
         "index_qk": _dense(_bf16(g, 640, HIDDEN, scale=0.02), weights),
         "q_norm_w": _bf16(g, 256, scale=0.1),
         "k_norm_w": _bf16(g, 256, scale=0.1),
         "iq_norm_w": _bf16(g, 128, scale=0.1),
         "ik_norm_w": _bf16(g, 128, scale=0.1),
-        "out": _dense(_bf16(g, HIDDEN, 6144, scale=0.02), weights),
+        "index_compress": 4,
+        "index_topk_blocks": 512,
+        "index_max_positions": MAX_POSITIONS,
+        "out": _dense(_bf16(g, HIDDEN, HEADS * 256, scale=0.02), weights),
         "mlp_mixer": _mixer(g),
         **_moe(g, experts),
     }
@@ -165,10 +191,12 @@ def _qsa_tensors(g, experts: str, final: bool, weights: str) -> dict:
 def _delta_tensors(g, experts: str, weights: str) -> dict:
     return {
         "attn_mixer": _mixer(g),
-        "qkvzba": _dense(_bf16(g, QKV + VALUE + 96, HIDDEN, scale=0.02), weights),
+        "qkvzba": _dense(
+            _bf16(g, QKV + VALUE + 2 * VALUE_HEADS, HIDDEN, scale=0.02), weights
+        ),
         "conv_w": _bf16(g, QKV, 4, scale=0.5),
-        "a_log": torch.randn(48, generator=g, device="cuda") * 0.5,
-        "dt_bias": torch.randn(48, generator=g, device="cuda") * 0.5,
+        "a_log": torch.randn(VALUE_HEADS, generator=g, device="cuda") * 0.5,
+        "dt_bias": torch.randn(VALUE_HEADS, generator=g, device="cuda") * 0.5,
         "norm_w": (1 + _bf16(g, 128, scale=0.1).float()).bfloat16(),
         "out": _dense(_bf16(g, HIDDEN, VALUE, scale=0.02), weights),
         "mlp_mixer": _mixer(g),
@@ -222,7 +250,7 @@ def qsa_launcher(args, length: int, g):
             torch.zeros(rows, 128, dtype=torch.bfloat16, device="cuda"),
             torch.zeros(rows, 3, dtype=torch.int64, device="cuda"),
             torch.zeros(rows, dtype=torch.int64, device="cuda"),
-            torch.zeros(rows, dtype=torch.int32, device="cuda"),
+            torch.zeros(rows, dtype=torch.int64, device="cuda"),
         )
     elif args.draft:
         draft = (
@@ -267,7 +295,9 @@ def qsa_launcher(args, length: int, g):
             trace_buf=trace_buf,
         )
 
-    plan = layer.qsa_plan(args.final, rows, chain, args.experts, False)
+    plan = layer.qsa_plan(
+        fused.weights.dims, args.final, rows, chain, args.experts, False
+    )
     return launch, step, plan
 
 
@@ -321,7 +351,7 @@ def delta_launcher(args, length: int, g):
             warm=None,
         )
 
-    plan = layer.delta_plan(False, rows, chain, args.experts)
+    plan = layer.delta_plan(fused.weights.dims, False, rows, chain, args.experts)
     return launch, step, plan
 
 
@@ -412,7 +442,15 @@ def run(args, length: int) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--kind", choices=("qsa", "delta"), default="qsa")
+    p.add_argument("--geometry", choices=tuple(GEOMETRIES), default="flash-next")
     p.add_argument("--lengths", type=int, nargs="+", default=[8192])
+    p.add_argument(
+        "--max-positions",
+        type=int,
+        default=262144,
+        help="longest context the QSA layer serves (it sizes the block "
+        "selection's chunks)",
+    )
     p.add_argument("--requests", type=int, default=1)
     p.add_argument("--chain", type=int, default=1, help="rows per request")
     p.add_argument("--draft", action="store_true", help="an MTP draft step")
@@ -429,6 +467,9 @@ def main() -> None:
     p.add_argument("--replays", type=int, default=50)
     p.add_argument("--trace", action="store_true")
     args = p.parse_args()
+    global MAX_POSITIONS
+    MAX_POSITIONS = args.max_positions
+    _set_geometry(args.geometry)
     if args.draft and args.chain != 1:
         p.error("a draft step has one row per request")
     for length in args.lengths:
