@@ -318,6 +318,8 @@ class BaseCausalLM(nn.Module):
 
     def resolve_logits_processor(self, config: PretrainedConfig) -> LogitsProcessor:
 
+        if getattr(config, "tie_word_embeddings", False):
+            return self._tied_logits_processor(config)
         return self.logits_processor_cls(
             config,
             skip_all_gather=self.mapping.attn.has_dp,
@@ -326,6 +328,32 @@ class BaseCausalLM(nn.Module):
             tp_group=self.mapping.lm_head.tp_group,
             attn_tp_size=self.mapping.attn.tp_size,
             dp_lm_head_tp=self.mapping.attn.has_dp and self.mapping.lm_head.has_tp,
+        )
+
+    def _tied_logits_processor(self, config: PretrainedConfig) -> LogitsProcessor:
+        """The processor of a head tied to the embedding.
+
+        The head is the embedding, vocab-sharded over attention TP, and the
+        ranks of that group hold the same rows with or without attention DP,
+        so the vocabulary is gathered over it as without DP.
+        ``mapping.lm_head`` (replicated under attention DP by default) does
+        not describe this head.
+        """
+        attn, lm_head = self.mapping.attn, self.mapping.lm_head
+        if lm_head.has_tp and lm_head.tp_group != attn.tp_group:
+            raise ValueError(
+                "a tied LM head is the embedding, sharded over the attention TP "
+                f"group; --lm-head-tp-size {lm_head.tp_size} cannot reshard it "
+                f"(attention TP {attn.tp_size})"
+            )
+        return self.logits_processor_cls(
+            config,
+            skip_all_gather=False,
+            tp_rank=attn.tp_rank,
+            tp_size=attn.tp_size,
+            tp_group=attn.tp_group,
+            attn_tp_size=attn.tp_size,
+            dp_lm_head_tp=False,
         )
 
     def post_init(self) -> None:
