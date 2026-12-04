@@ -457,6 +457,8 @@ def test_a_q_pe_view_with_singleton_strides_is_the_rope_channels():
 
 
 def test_an_mla_override_past_its_token_head_limit_raises():
+    if not current_platform().is_nvidia:
+        pytest.skip("only NVIDIA caps the one-launch MLA prologue's token-heads")
     tokens, heads, rank, rope = 2049, 16, 512, 64
     q_nope, q_pe, latent = mla_inputs(tokens, heads, rank, rope, seed=145)
     with pytest.raises(ValueError, match="does not serve"):
@@ -473,6 +475,47 @@ def test_an_mla_override_past_its_token_head_limit_raises():
             solution=None,
             override="triton_mla_prologue",
         )
+
+
+def test_amd_prefill_chunks_take_the_one_launch_mla_prologue():
+    """On AMD a prefill chunk (here 4096 rows of 16 heads, past NVIDIA's
+    token-head cap) selects the one-launch MLA prologue, which agrees with the
+    composite: the same cache rows, the FP8 query within one E4M3 step where
+    the two round the rotation differently."""
+    if not current_platform().is_amd:
+        pytest.skip("the uncapped one-launch MLA prologue is AMD's")
+    tokens, heads, rank, rope = 4096, 16, 512, 64
+    q_nope, q_pe, latent = mla_inputs(tokens, heads, rank, rope, seed=146)
+    g = torch.Generator(device="cuda").manual_seed(147)
+    rotary = Rotary(
+        cos_sin_cache(rope, max_pos=8192),
+        torch.randint(0, 8192, (tokens,), device="cuda", generator=g),
+        RopeStyle.GPTJ,
+        None,
+    )
+    destination = torch.randperm(2 * tokens, device="cuda", generator=g)[:tokens]
+    runs = []
+    for override in (None, "composite_mla_prologue"):
+        cache = poisoned_latent(2 * tokens, rank + rope, FP8)
+        out = mla_prologue(
+            mla_query(q_nope, rope),
+            q_pe,
+            latent.clone(),
+            expanded=None,
+            rotary=rotary,
+            cache=latent_target(cache, destination),
+            solution=None,
+            override=override,
+        )
+        runs.append((out.query, cache[destination]))
+    (query, rows), (composite_query, composite_rows) = runs
+    assert query.dtype == composite_query.dtype == FP8
+    torch.testing.assert_close(
+        query.float(), composite_query.float(), rtol=2**-3, atol=2**-9
+    )
+    torch.testing.assert_close(
+        rows.float(), composite_rows.float(), rtol=2**-3, atol=2**-9
+    )
 
 
 @pytest.mark.parametrize("override", ["composite_mla_prologue", "triton_mla_prologue"])
@@ -1699,11 +1742,19 @@ def test_mla_triton_declines_what_it_does_not_cover(case):
     "token_heads,expected",
     [
         (32768, "triton_mla_prologue"),
-        (32769, "composite_mla_prologue"),
+        (
+            32769,
+            (
+                "composite_mla_prologue"
+                if current_platform().is_nvidia
+                else "triton_mla_prologue"
+            ),
+        ),
     ],
 )
 def test_mla_selection_follows_the_measured_limit(token_heads, expected):
-    """DeepSeek at TP8 with 16 heads reaches 32768 at 2048 tokens."""
+    """DeepSeek at TP8 with 16 heads reaches 32768 at 2048 tokens; NVIDIA
+    caps the one-launch write there, AMD measured it faster at every size."""
     traits = {
         "token_heads": token_heads,
         "expanded": False,

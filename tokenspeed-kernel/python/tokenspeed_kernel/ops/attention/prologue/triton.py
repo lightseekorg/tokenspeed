@@ -50,8 +50,10 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
-# Above this the one-launch write loses to the composite (measured at 16-64 heads).
-_MLA_MAX_TOKEN_HEADS = 2048 * 16
+# On NVIDIA the one-launch write loses to the composite above this (measured
+# at 16-64 heads). On AMD it wins at every size measured (1-16K tokens x 8-64
+# heads), so a prefill chunk takes it too.
+_MLA_MAX_TOKEN_HEADS = 2048 * 16 if current_platform().is_nvidia else 2**31 - 1
 
 
 @triton.jit
