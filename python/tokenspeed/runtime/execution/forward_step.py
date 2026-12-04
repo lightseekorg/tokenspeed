@@ -1549,6 +1549,12 @@ class ForwardStepRunner:
             )
         else:
             settle()
+            query_shard = self.input_buffers.query_shard
+            staged_plan = None if query_shard is None else query_shard.plan
+            if staged_plan != ctx.query_shard:
+                raise RuntimeError(
+                    f"query shard plan mismatch: context={ctx.query_shard}, staged={staged_plan}"
+                )
             # Extend/mixed (and the never-in-practice eager idle): dynamic
             # shapes, fresh construction.
             self._init_forward_metadata(
@@ -1565,7 +1571,7 @@ class ForwardStepRunner:
                 extend_replay_lens_cpu=extend_replay_lens_cpu,
                 extend_prompt_lens_cpu=extend_prompt_lens_cpu,
                 extend_state_checkpoint_lens_cpu=extend_state_checkpoint_lens_cpu,
-                query_shard=ctx.query_shard,
+                query_shard=query_shard,
                 positions=positions,
                 global_num_tokens=ctx.global_num_tokens,
                 all_decode_or_idle=ctx.all_decode_or_idle,

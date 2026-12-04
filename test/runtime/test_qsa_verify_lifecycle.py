@@ -156,6 +156,7 @@ def _runner(
         req_pool_indices_buf=torch.tensor([2, 3, 0, 0], dtype=torch.int32),
         seq_lens_buf=torch.tensor([10, 10, 1, 1], dtype=torch.int32),
         state_write_req_pool_indices_buf=torch.zeros(4, dtype=torch.int32),
+        query_shard=None,
     )
     wrapper.token_to_kv_pool = SimpleNamespace(
         arena=SimpleNamespace(cache_group_specs=())
@@ -192,7 +193,7 @@ def _runner(
     return wrapper, events, commits
 
 
-def _run(wrapper, mode, *, bs=2):
+def _run(wrapper, mode, query_shard=None, *, bs=2):
     ctx = SimpleNamespace(
         attn_backend=wrapper.attn_backend,
         bs=bs,
@@ -203,7 +204,7 @@ def _run(wrapper, mode, *, bs=2):
         capture_hidden_mode=None,
         input_num_tokens=bs * wrapper.max_tokens_per_req,
         output_layout=None,
-        query_shard=None,
+        query_shard=query_shard,
     )
     empty = torch.empty(0, dtype=torch.int32)
     result = wrapper(
@@ -263,6 +264,30 @@ def test_npu_host_length_updates_follow_the_captured_bucket():
         expected = [] if bs == 1 else [list(range(n, n + bs)) for n in (10, 20)]
         assert graph.lengths == expected
         assert graph.replays == 2
+
+
+@pytest.mark.parametrize("context_rank,staged_rank", [(None, 0), (0, None), (0, 1)])
+def test_extend_rejects_mismatched_staged_query_shard(context_rank, staged_rank):
+    from tokenspeed.runtime.execution.query_shard import (
+        QueryShardInputs,
+        QueryShardPlan,
+    )
+
+    wrapper, _, _ = _runner(
+        use_graph=False, has_drafter=False, consumers=(), fail_forward=False
+    )
+    args = dict(total_tokens=8, input_lengths=[4, 4], size=2)
+    plan = (
+        None
+        if context_rank is None
+        else QueryShardPlan.from_forward(**args, rank=context_rank)
+    )
+    if staged_rank is not None:
+        wrapper.input_buffers.query_shard = QueryShardInputs.from_forward(
+            **args, rank=staged_rank, device="cpu"
+        )
+    with pytest.raises(RuntimeError, match="query shard plan mismatch"):
+        _run(wrapper, ForwardMode.EXTEND, plan)
 
 
 @pytest.mark.parametrize(

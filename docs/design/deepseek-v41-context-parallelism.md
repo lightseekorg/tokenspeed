@@ -40,7 +40,9 @@ coordinates always describe the complete span; only compute rows are local.
 - CED narrowing keeps each retained row on the rank that owned it in the
   encoder: the decoder plan retains the original row owners and gathers
   selected rows back into canonical order, without redistribution. The backend plans these row maps once
-  per forward from host spans.
+  per forward from host spans. The backend exposes the forward-wide encoder
+  inputs through `require_query_shard_inputs()` and the narrowed inputs through
+  `prefill_query_shard().decoder_plan`.
 - Ranks without local rows still join every collective: projection and SWA
   gathers, KVP history gathers, Engram and MoE.
 - With TP-sharded Engram tables, Engram gathers hash IDs and reduce-scatters

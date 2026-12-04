@@ -782,6 +782,7 @@ class TestDummyGroupTablesTest:
         pg.dp_size = 1
         pg.drafter = drafter
         pg.input_buffers = InputBuffers(
+            query_shard_size=pg.config.query_shard_size,
             max_bs=16,
             max_num_tokens=4096,
             state_write_padding_pool_index=0,
@@ -873,32 +874,50 @@ class TestDummyGroupTablesTest:
         one, so the autotune's dummy carries the plan a real extend of these
         rows would -- on the context and in the metadata hand-off -- and an
         engine that does not shard carries none."""
+        from dataclasses import fields
+
         import torch
 
-        from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+        from tokenspeed.runtime.execution.query_shard import (
+            QueryShardInputs,
+            QueryShardPlan,
+        )
 
         spec = _spec("full_attention", block_granularity=64)
         seen = self._dummy_batch_probe(
-            num_tokens=1737,
+            num_tokens=15,
             context_len=2048,
             physical=2048,
             specs=(spec,),
             capture_bs=2,
-            query_shard=(4, 3),
+            query_shard=(2, 0),
         )
-        plan = seen["ctx"].query_shard
-        expected = QueryShardPlan.from_forward(
-            total_tokens=1737, input_lengths=[869, 868], size=4, rank=3, device="cpu"
-        )
-        assert plan.rank == 3 and plan.row_counts == expected.row_counts
-        assert torch.equal(plan.local_row_ids, expected.local_row_ids)
-        assert (seen["query_shard"]) is (plan)
-        assert (sum(plan.row_counts)) == (1737)
-        assert (plan.local_rows) == (plan.row_counts[3])
-        # The whole span still fills the buffers and the metadata; the model
-        # takes its rows (ModelExecutor.autotune).
-        assert (seen["num_tokens"]) == (1737)
-        assert (seen["extend_seq_lens_cpu"].tolist()) == ([869, 868])
+        ctx = seen["ctx"]
+        plan = ctx.query_shard
+        assert type(plan) is QueryShardPlan
+        assert plan == QueryShardPlan(2, 0, (7, 8), (4, 3), (2, 0))
+        for field in fields(plan):
+            value = getattr(plan, field.name)
+            assert type(value) is int or (
+                type(value) is tuple and all(type(count) is int for count in value)
+            )
+        inputs = seen["query_shard"]
+        assert isinstance(inputs, QueryShardInputs)
+        assert inputs.plan is plan
+        # Rank zero owns the first and last quarter of each request.
+        span = torch.arange(ctx.input_num_tokens)
+        assert span.index_select(0, inputs.local_row_ids).tolist() == [
+            0,
+            1,
+            6,
+            7,
+            8,
+            9,
+            14,
+        ]
+        assert ctx.gather_ids.tolist() == [7, 14]
+        assert seen["num_tokens"] == 15
+        assert seen["extend_seq_lens_cpu"].tolist() == [8, 7]
         unsharded = self._dummy_batch_probe(
             num_tokens=1737,
             context_len=2048,

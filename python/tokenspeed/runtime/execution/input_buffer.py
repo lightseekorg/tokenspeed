@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from itertools import accumulate, compress
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,10 @@ from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_
 
 from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_prep
 from tokenspeed.runtime.execution.forward_batch_info import compute_position_triton
+from tokenspeed.runtime.execution.query_shard import (
+    QueryShardInputs,
+    _forward_dimensions,
+)
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.types import NGramInputs
 from tokenspeed.runtime.multimodal.inputs import Modality, substitute_mm_pad_
@@ -58,8 +63,10 @@ class InputBuffers:
         state_write_padding_pool_index: int,
         device: str = "cuda",
         reads_state_checkpoints: bool = False,
+        query_shard_size: int = 1,
     ):
         self.device = device
+        self.query_shard: QueryShardInputs | None = None
         # Whether the scheduler may give extend rows in-forward State
         # checkpoints (--enable-state-checkpoint-in-forward), so the batch
         # carries extend_state_checkpoint_lens (a scheduler build without the
@@ -84,6 +91,12 @@ class InputBuffers:
         self.mm_pad_substitute_ids: dict[Modality, int] = {}
 
         with torch.device(device):
+            # Three span maps, local row IDs, local sampled IDs and request order.
+            self._query_shard_buffer = (
+                torch.empty(4 * max_num_tokens + 2 * max_bs, dtype=torch.int64)
+                if query_shard_size > 1
+                else None
+            )
             # Initialise buffers to the *padding* values the captured graph
             # expects for padded rows (input_ids=1, positions=0, req_pool=0,
             # seq_lens=1, execution slot=max_bs + 1). Each iteration
@@ -143,6 +156,33 @@ class InputBuffers:
         # State checkpoint, 0 for none.
         self.extend_state_checkpoint_lens_cpu = torch.zeros(max_bs, dtype=torch.int32)
         self._pad_tape = self._record_pad_tape()
+
+    def prepare_query_shard(
+        self,
+        *,
+        total_tokens: int,
+        input_lengths: Sequence[int],
+        size: int,
+        rank: int,
+    ) -> QueryShardInputs:
+        """Publish views for this round. Target and draft finish reading before reuse."""
+        dimensions = _forward_dimensions(total_tokens, input_lengths, size, rank)
+        total_tokens, lengths, _, _ = dimensions
+        if self._query_shard_buffer is None:
+            raise RuntimeError("query shard storage requires QCP-enabled input buffers")
+        if total_tokens > self.max_num_tokens or len(lengths) > self.max_bs:
+            raise ValueError(
+                f"query shard exceeds input buffer capacity: {total_tokens} tokens "
+                f"and {len(lengths)} requests (limits {self.max_num_tokens}, {self.max_bs})"
+            )
+        inputs = QueryShardInputs._from_forward_dimensions(
+            *dimensions, device=self.device, out=self._query_shard_buffer
+        )
+        self.query_shard = inputs
+        return inputs
+
+    def clear_query_shard(self) -> None:
+        self.query_shard = None
 
     def prepare_request_token_history_inputs(
         self,

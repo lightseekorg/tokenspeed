@@ -35,6 +35,7 @@ import sys
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
+from test.runtime.cache_pool_test_utils import execute_cached_extend
 from test.runtime.dsa_index_k_test_utils import (
     expected_index_k_rows,
     index_k_pool,
@@ -46,7 +47,7 @@ import pytest
 import torch
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+from tokenspeed.runtime.execution.query_shard import QueryShardInputs, QueryShardPlan
 from tokenspeed.runtime.layers.attention.backends.paged import dsa
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.dsa import (
@@ -181,26 +182,27 @@ def _page_table() -> torch.Tensor:
     return torch.tensor([[1, 2, 3, 0], [4, 5, 6, 0], [7, 8, 9, 0]], dtype=torch.int32)
 
 
-def _plan(rank: int) -> QueryShardPlan:
-    return QueryShardPlan.from_forward(
-        total_tokens=sum(EXTEND),
+def _plan(rank: int) -> QueryShardInputs:
+    return QueryShardInputs.from_plan(
+        plan=QueryShardPlan.from_forward(
+            total_tokens=sum(EXTEND), input_lengths=EXTEND, size=WORLD, rank=rank
+        ),
         input_lengths=EXTEND,
-        size=WORLD,
-        rank=rank,
         device="cpu",
     )
 
 
-def _init(backend: dsa.DSABackend, plan: QueryShardPlan) -> None:
+def _init(backend: dsa.DSABackend, plan: QueryShardInputs, *, lengths=EXTEND) -> None:
     table = _page_table()
     backend.init_forward_metadata(
         3,
         3,
-        torch.tensor(HISTORY, dtype=torch.int32),
+        torch.tensor(PREFIX, dtype=torch.int32)
+        + torch.tensor(lengths, dtype=torch.int32),
         table,
         ForwardMode.EXTEND,
-        extend_seq_lens=torch.tensor(EXTEND, dtype=torch.int32),
-        extend_seq_lens_cpu=torch.tensor(EXTEND, dtype=torch.int32),
+        extend_seq_lens=torch.tensor(lengths, dtype=torch.int32),
+        extend_seq_lens_cpu=torch.tensor(lengths, dtype=torch.int32),
         extend_prefix_lens=torch.tensor(PREFIX, dtype=torch.int32),
         extend_prefix_lens_cpu=torch.tensor(PREFIX, dtype=torch.int32),
         extend_with_prefix=True,
@@ -225,6 +227,7 @@ def test_the_plan_groups_requests_and_slices_this_ranks_queries(rank):
     assert delegate_calls[0]["page_table_cpu"] is None
     meta = backend.require_query_shard_metadata()
     assert meta.plan is plan
+    assert backend.require_query_shard_inputs() is plan
     assert [g.requests for g in meta.groups] == [slice(0, 1), slice(1, 3)]
     assert [g.rows for g in meta.groups] == [6, 10]
     assert [g.row_base for g in meta.groups] == [0, 6]
@@ -1254,3 +1257,62 @@ def test_construction_refuses_mxfp4_under_query_context_parallelism():
     backend.batch_invariant = True
     with pytest.raises(ValueError, match="workspace-row order .* 'mxfp4'"):
         backend._probe_history_gather_topk_leaf(SimpleNamespace(index_n_heads=16))
+
+
+def test_dsa_draft_refresh_keeps_shard_and_history_until_pure_decode(monkeypatch):
+    backend = _backend(0, workspace_rows=11, index_k_format="fp8_scaled")
+    inputs = _plan(0)
+    _init(backend, inputs)
+    groups = backend.require_query_shard_metadata().groups
+    assert len(groups) == 2
+    backend._dense_backend.refresh_decode_metadata = lambda *a, **kw: None
+    backend._dense_backend.forward_decode_metadata = SimpleNamespace(
+        _dsa_seq_lens_2d=None, _dsa_kv_seq_lens=None
+    )
+    # Only the GPU top-k planner is unavailable in this CPU metadata test.
+    monkeypatch.setattr(dsa, "dsa_plan", lambda **kw: None)
+    for num_extends in (3, 0):
+        backend.refresh_decode_metadata(
+            3,
+            3,
+            torch.tensor(HISTORY, dtype=torch.int32),
+            _page_table(),
+            num_extends=num_extends,
+        )
+        if num_extends:
+            assert backend.require_query_shard_inputs() is inputs
+            assert backend.require_query_shard_metadata().groups is groups
+        else:
+            with pytest.raises(RuntimeError, match="not a sharded DSA extend"):
+                backend.require_query_shard_inputs()
+
+
+def test_cached_round_invalidates_target_and_draft_shards():
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+
+    buffers = InputBuffers(3, sum(EXTEND), 0, device="cpu", query_shard_size=WORLD)
+    target = _backend(0, workspace_rows=11, index_k_format="fp8_scaled")
+    draft = _backend(0, workspace_rows=11, index_k_format="fp8_scaled")
+
+    def prepare(lengths):
+        inputs = buffers.prepare_query_shard(
+            total_tokens=sum(lengths),
+            input_lengths=lengths,
+            size=WORLD,
+            rank=0,
+        )
+        for backend in (target, draft):
+            _init(backend, inputs, lengths=lengths)
+            assert backend.require_query_shard_inputs() is inputs
+        return inputs
+
+    previous = prepare(EXTEND)
+    result = execute_cached_extend(buffers, target, draft, group_id="dsa")
+    assert result.output_tokens.numel() == 0
+    assert result.output_lengths.tolist() == [0]
+    assert buffers.query_shard is None
+    for backend in (target, draft):
+        with pytest.raises(RuntimeError, match="not a sharded DSA extend"):
+            backend.require_query_shard_inputs()
+    current = prepare((2, 1, 3))
+    assert current.plan != previous.plan

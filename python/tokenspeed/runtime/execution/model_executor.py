@@ -97,7 +97,6 @@ from tokenspeed.runtime.execution.prefill_graph import (
     get_prefill_token_buckets,
     narrowing_prefill_model,
 )
-from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.execution.slot_state import SlotStateExporter
 from tokenspeed.runtime.execution.tree_spec import TreeSpec, TreeSpecConfig
@@ -753,6 +752,7 @@ class ModelExecutor:
                 state_write_padding_pool_index=config.max_req_pool_size,
                 device=self.device,
                 reads_state_checkpoints=config.state_checkpoint_in_forward,
+                query_shard_size=config.query_shard_size,
             )
             # Group-keyed zeroing requests carry scheduler (virtual) block IDs; this
             # rank's position in the KVP group selects the pages it owns.
@@ -1501,7 +1501,7 @@ class ModelExecutor:
         rows = (
             slice(0, num_tokens)
             if ctx.query_shard is None
-            else ctx.query_shard.local_row_ids
+            else self.input_buffers.query_shard.local_row_ids
         )
         positions = (
             ib.mrope_positions_buf[:, rows]
@@ -1719,7 +1719,7 @@ class ModelExecutor:
         rows = (
             slice(0, ctx.input_num_tokens)
             if ctx.query_shard is None
-            else ctx.query_shard.local_row_ids
+            else self.input_buffers.query_shard.local_row_ids
         )
         positions = self._active_positions_override
         if positions is None:
@@ -2816,6 +2816,13 @@ class ModelExecutor:
         done.record(self.default_stream)
         return done
 
+    def _clear_query_shard_inputs(self) -> None:
+        """A fully cached round publishes no target or draft row indices."""
+        self.input_buffers.clear_query_shard()
+        self.attn_backend.clear_query_shard_inputs()
+        if self.draft_attn_backend is not None:
+            self.draft_attn_backend.clear_query_shard_inputs()
+
     def complete_pending_drafting(self) -> None:
         """Finish a draft round the last forward left pending."""
         if self.drafter is not None:
@@ -2920,7 +2927,8 @@ class ModelExecutor:
         self._reset_valid_cache_length(forward_op)
         self.log_step += 1
         num_extends = forward_op.num_extends()
-        total_tokens = sum(forward_op.input_lengths)
+        input_lengths = forward_op.input_lengths
+        total_tokens = sum(input_lengths)
         self._active_multimodal_context = multimodal_context
         self._active_positions_override = None
         timing_enabled = LOG_MM_TIMING
@@ -3075,6 +3083,7 @@ class ModelExecutor:
             forward_logprobs = None
             if total_tokens == 0:
                 settle()
+                self._clear_query_shard_inputs()
                 # Fully prefix-cached prefill: no tokens to process.
                 output_tokens = torch.zeros(0, dtype=torch.int32, device=self.device)
                 output_lengths = torch.zeros(bs, dtype=torch.int32, device=self.device)
@@ -3123,7 +3132,7 @@ class ModelExecutor:
                 if num_extends and self.attn_backend.skips_incomplete_prefill_outputs:
                     output_layout = ForwardOutputLayout.from_prefill(
                         prefix_lengths=forward_op.extend_prefix_lens,
-                        input_lengths=forward_op.input_lengths[:num_extends],
+                        input_lengths=input_lengths[:num_extends],
                         prompt_lengths=forward_op.prefill_lengths[:num_extends],
                         num_decodes=bs - num_extends,
                         decode_width=self.config.output_length,
@@ -3138,13 +3147,16 @@ class ModelExecutor:
                             "query context parallelism shards pure extend "
                             f"forwards; got {bs - num_extends} decode requests"
                         )
-                    query_shard = QueryShardPlan.from_forward(
+                    # A deferred draft may still have work on its round stream.
+                    self.complete_pending_drafting()
+                    query_shard = self.input_buffers.prepare_query_shard(
                         total_tokens=total_tokens,
-                        input_lengths=forward_op.input_lengths[:bs],
+                        input_lengths=input_lengths,
                         size=self.config.query_shard_size,
                         rank=self.config.query_shard_rank,
-                        device=self.device,
-                    )
+                    ).plan
+                else:
+                    self.input_buffers.clear_query_shard()
                 ctx = ForwardContext(
                     attn_backend=self.attn_backend,
                     token_to_kv_pool=self.token_to_kv_pool,
@@ -3160,7 +3172,7 @@ class ModelExecutor:
                     ),
                     gather_ids=gather_ids,
                     input_logprob_rows=self._input_logprob_rows(
-                        input_logprob_plan, num_extends, total_tokens, query_shard
+                        input_logprob_plan, num_extends, total_tokens
                     ),
                     sampled_top_k=sampled_top_k if num_extends > 0 else 0,
                     decode_input_ids=decode_input_ids,
@@ -3394,7 +3406,6 @@ class ModelExecutor:
         plan: InputLogprobPlan | None,
         num_extends: int,
         total_tokens: int,
-        query_shard: QueryShardPlan | None,
     ) -> InputLogprobRows | None:
         """Expand the plan into device rows, targets and slots for the logits processor.
 
@@ -3415,7 +3426,7 @@ class ModelExecutor:
         ``rows`` the ones inside its shard, as indices into it, with the
         per-rank counts of their gather and the index that puts the gathered
         rows back in plan order: host arithmetic over the shard's row tables
-        (``QueryShardPlan.split_rows``).
+        (``QueryShardInputs.split_rows``).
         """
         if plan is None:
             return None
@@ -3429,6 +3440,7 @@ class ModelExecutor:
         rows_cpu = torch.arange(plan.num_rows, dtype=torch.int64) + first_row[slots_cpu]
         split = None
         host = [rows_cpu, slots_cpu]
+        query_shard = self.input_buffers.query_shard
         if query_shard is not None and query_shard.size > 1:
             split = query_shard.split_rows(rows_cpu)
             host += [split.local_ids, split.to_rows_order]

@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+from tokenspeed.runtime.execution.query_shard import QueryShardInputs, QueryShardPlan
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ci_system.ci_register import register_cuda_ci
@@ -39,11 +39,11 @@ register_cuda_ci(est_time=5, suite="runtime-1gpu")
 def test_row_payloads_survive_sharding_and_selected_row_gathers(size, lengths):
     total = sum(lengths)
     plans = [
-        QueryShardPlan.from_forward(
-            total_tokens=total,
+        QueryShardInputs.from_plan(
+            plan=QueryShardPlan.from_forward(
+                total_tokens=total, input_lengths=lengths, size=size, rank=rank
+            ),
             input_lengths=lengths,
-            size=size,
-            rank=rank,
             device="cpu",
         )
         for rank in range(size)
@@ -86,11 +86,11 @@ def test_row_payloads_survive_sharding_and_selected_row_gathers(size, lengths):
 def test_successive_row_selections_keep_their_gather_order(size, device):
     lengths = [5, 1, 9]
     plans = [
-        QueryShardPlan.from_forward(
-            total_tokens=sum(lengths),
+        QueryShardInputs.from_plan(
+            plan=QueryShardPlan.from_forward(
+                total_tokens=sum(lengths), input_lengths=lengths, size=size, rank=rank
+            ),
             input_lengths=lengths,
-            size=size,
-            rank=rank,
             device=device,
         )
         for rank in range(size)
@@ -124,11 +124,11 @@ def test_equal_segments_balance_causal_visible_key_work_per_request(size):
     )
     per_rank = []
     for rank in range(size):
-        plan = QueryShardPlan.from_forward(
-            total_tokens=sum(lengths),
+        plan = QueryShardInputs.from_plan(
+            plan=QueryShardPlan.from_forward(
+                total_tokens=sum(lengths), input_lengths=lengths, size=size, rank=rank
+            ),
             input_lengths=lengths,
-            size=size,
-            rank=rank,
             device="cpu",
         )
         per_rank.append(costs[plan.local_row_ids].sum().item())
@@ -145,8 +145,12 @@ def test_retained_rows_keep_their_original_owner(size, kept):
     span = torch.arange(45).reshape(15, 3)
     pieces, outputs = [], []
     for rank in range(size):
-        parent = QueryShardPlan.from_forward(
-            total_tokens=15, input_lengths=lengths, size=size, rank=rank, device="cpu"
+        parent = QueryShardInputs.from_plan(
+            plan=QueryShardPlan.from_forward(
+                total_tokens=15, input_lengths=lengths, size=size, rank=rank
+            ),
+            input_lengths=lengths,
+            device="cpu",
         )
         child = parent.select_rows(
             kept, input_lengths=retained_lengths, sampled_rows=samples
@@ -165,6 +169,219 @@ def test_retained_rows_keep_their_original_owner(size, kept):
     assert torch.equal(
         torch.cat(outputs)[child.sampled_to_request], span[kept][samples]
     )
+
+
+@pytest.mark.parametrize("size", [1, 2, 8])
+@pytest.mark.parametrize("lengths", [[], [1], [2, 1, 3], [17, 9, 31]])
+def test_host_layout_contains_only_counts(size, lengths):
+    from dataclasses import fields
+
+    for rank in range(size):
+        plan = QueryShardPlan.from_forward(
+            total_tokens=sum(lengths), input_lengths=lengths, size=size, rank=rank
+        )
+        for field in fields(plan):
+            value = getattr(plan, field.name)
+            assert type(value) is int or (
+                type(value) is tuple and all(type(count) is int for count in value)
+            )
+        inputs = QueryShardInputs.from_plan(
+            plan=plan, input_lengths=lengths, device="cpu"
+        )
+        assert inputs.plan is plan
+        assert plan.total_rows == sum(lengths)
+        assert plan.max_rows == max(plan.row_counts)
+        assert plan.all_equal == (len(set(plan.row_counts)) == 1)
+        assert plan.sampled_rows_total == len(lengths)
+        assert plan.local_sampled_rows == inputs.local_sampled_index.numel()
+        # The six device views share one transfer/allocation, even on empty ranks.
+        storage = inputs.span_to_gather.untyped_storage()
+        for tensor in (
+            inputs.local_row_ids,
+            inputs.gather_to_span,
+            inputs.local_index_of_row,
+            inputs.local_sampled_index,
+            inputs.sampled_to_request,
+        ):
+            assert tensor.untyped_storage().data_ptr() == storage.data_ptr()
+
+
+def test_plan_counts_stay_on_host_under_a_device_context():
+    with torch.device("meta"):
+        plan = QueryShardPlan.from_forward(
+            total_tokens=4, input_lengths=[4], size=2, rank=0
+        )
+    assert plan.row_counts == (2, 2)
+    assert plan.sampled_rows_per_rank == (1, 0)
+
+
+def test_input_lengths_must_describe_the_supplied_plan():
+    plan = QueryShardPlan.from_forward(
+        total_tokens=9, input_lengths=[4, 5], size=2, rank=0
+    )
+    with pytest.raises(ValueError, match="does not match input lengths"):
+        QueryShardInputs.from_plan(plan=plan, input_lengths=[5, 4], device="cpu")
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        {"row_counts": (4, 5), "local_rows_per_request": (2, 2)},
+        {"local_rows_per_request": (3, 2)},
+        {"sampled_rows_per_rank": (1, 1)},
+    ],
+)
+def test_supplied_plan_counts_are_validated(counts):
+    from dataclasses import replace
+
+    plan = QueryShardPlan.from_forward(
+        total_tokens=9, input_lengths=[4, 5], size=2, rank=0
+    )
+    with pytest.raises(
+        ValueError, match="query shard plan does not match input lengths"
+    ):
+        QueryShardInputs.from_plan(
+            plan=replace(plan, **counts), input_lengths=[4, 5], device="cpu"
+        )
+
+
+def test_empty_sampled_counts_rejected():
+    with pytest.raises(ValueError, match="sampled_rows_per_rank must name every rank"):
+        QueryShardPlan(
+            size=1,
+            rank=0,
+            row_counts=(0,),
+            local_rows_per_request=(),
+            sampled_rows_per_rank=(),
+        )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"size": True},
+        {"rank": torch.tensor(0)},
+        {"row_counts": (torch.tensor(2),)},
+        {"local_rows_per_request": [2]},
+        {"sampled_rows_per_rank": (True,)},
+    ],
+)
+def test_plan_rejects_non_integer_or_mutable_counts(changes):
+    from dataclasses import replace
+
+    plan = QueryShardPlan.from_forward(
+        total_tokens=2, input_lengths=[2], size=1, rank=0
+    )
+    with pytest.raises(TypeError):
+        replace(plan, **changes)
+
+
+def test_sampled_rows_cannot_exceed_owned_rows():
+    with pytest.raises(ValueError, match="sampled rows cannot exceed"):
+        QueryShardPlan(2, 0, (1, 0), (1,), (0, 1))
+
+
+def test_staging_reuses_storage_for_different_zigzag_layouts():
+    out = torch.empty(40, dtype=torch.int64)
+    for lengths in ([8], [3, 2], [1]):
+        inputs = QueryShardInputs.from_forward(
+            total_tokens=sum(lengths),
+            input_lengths=lengths,
+            size=2,
+            rank=1,
+            device="cpu",
+            out=out,
+        )
+        expected = QueryShardInputs.from_plan(
+            plan=QueryShardPlan.from_forward(
+                total_tokens=sum(lengths), input_lengths=lengths, size=2, rank=1
+            ),
+            input_lengths=lengths,
+            device="cpu",
+        )
+        for name in (
+            "local_row_ids",
+            "gather_to_span",
+            "span_to_gather",
+            "local_index_of_row",
+            "local_sampled_index",
+            "sampled_to_request",
+        ):
+            view = getattr(inputs, name)
+            assert view.untyped_storage().data_ptr() == out.data_ptr()
+            assert torch.equal(view, getattr(expected, name))
+
+
+@pytest.mark.parametrize("factory", [QueryShardPlan, QueryShardInputs])
+@pytest.mark.parametrize("field", ["total_tokens", "input_lengths", "size", "rank"])
+@pytest.mark.parametrize("invalid", [1.9, True, 1.0, torch.tensor(1)])
+def test_forward_factories_require_integer_dimensions(factory, field, invalid):
+    kwargs = {"total_tokens": 1, "input_lengths": [1], "size": 2, "rank": 1}
+    kwargs[field] = [invalid] if field == "input_lengths" else invalid
+    if factory is QueryShardInputs:
+        kwargs["device"] = "cpu"
+    with pytest.raises(TypeError, match="must be integers"):
+        factory.from_forward(**kwargs)
+
+
+@pytest.mark.parametrize("factory", [QueryShardPlan, QueryShardInputs])
+def test_forward_factories_accept_integer_scalars(factory):
+    import numpy as np
+
+    kwargs = {
+        "total_tokens": np.int32(1),
+        "input_lengths": [np.int64(1)],
+        "size": np.int64(2),
+        "rank": np.int32(0),
+    }
+    if factory is QueryShardInputs:
+        kwargs["device"] = "cpu"
+    result = factory.from_forward(**kwargs)
+    assert result.row_counts == (1, 0)
+
+
+def test_nonempty_span_requires_a_request_even_on_an_empty_rank():
+    with pytest.raises(ValueError, match="per-request row counts"):
+        QueryShardPlan(2, 1, (7, 0), (), (0, 0))
+    assert QueryShardPlan(2, 1, (0, 0), (), (0, 0)).total_rows == 0
+    assert QueryShardPlan(2, 1, (0, 0), (0,), (0, 0)).total_rows == 0
+
+
+def test_indexed_cpu_output_uses_the_same_device_as_its_allocation():
+    out = torch.empty(6, dtype=torch.int64, device="cpu:0")
+    args = {
+        "total_tokens": 1,
+        "input_lengths": [1],
+        "size": 1,
+        "rank": 0,
+        "device": "cpu:0",
+    }
+    shard = QueryShardInputs.from_forward(**args, out=out)
+    assert shard.local_row_ids.data_ptr() == out.data_ptr()
+    with pytest.raises(ValueError, match="wrong device"):
+        QueryShardInputs.from_forward(**args, out=torch.empty_like(out, device="meta"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA streams")
+def test_fixed_shard_storage_across_warmup_and_serving_streams():
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+
+    warmup, serving = torch.cuda.Stream(), torch.cuda.Stream()
+    with torch.cuda.stream(warmup):
+        buffers = InputBuffers(2, 130, 0, device="cuda", query_shard_size=2)
+        first = buffers.prepare_query_shard(
+            total_tokens=65, input_lengths=[64, 1], size=2, rank=0
+        )
+    with torch.cuda.stream(serving):
+        serving.wait_stream(warmup)
+        observed = first.local_row_ids.clone()
+        second = buffers.prepare_query_shard(
+            total_tokens=130, input_lengths=[130], size=2, rank=0
+        )
+    serving.synchronize()
+    assert first.local_row_ids.data_ptr() == second.local_row_ids.data_ptr()
+    assert torch.equal(observed.cpu(), first.local_row_ids_cpu)
+    assert torch.equal(second.local_row_ids.cpu(), second.local_row_ids_cpu)
 
 
 if __name__ == "__main__":

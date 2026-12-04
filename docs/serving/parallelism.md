@@ -920,8 +920,10 @@ partials, summed in the fold's order.
 `--tp-batch-invariant attn` needs an unquantized `o_proj`, as on the decode
 side.
 
-A model supports the layout by slicing its rows by `ctx.query_shard` and,
-for head TP, threading the attention module's head-TP hooks around its
+A model supports the layout by consuming the local rows selected by the executor.
+It reads shard counts from `ctx.query_shard`, obtains row indices from
+`ctx.attn_backend.require_query_shard_inputs()` when needed and,
+for head TP, threads the attention module's head-TP hooks around its
 sparse core (`docs/design/unified_path.md`, "Query context parallelism").
 Every other model refuses it at construction.
 

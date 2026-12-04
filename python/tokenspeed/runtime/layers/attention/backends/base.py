@@ -62,7 +62,7 @@ from tokenspeed.runtime.layers.attention.backends.support import (  # noqa: F401
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-    from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+    from tokenspeed.runtime.execution.query_shard import QueryShardInputs
     from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
         TreeDraftInputs,
         TreeVerifyInputs,
@@ -186,6 +186,9 @@ class SparseTopKShare:
 
 class CachePoolBinding:
     """A node's bound cache pool."""
+
+    def clear_query_shard_inputs(self) -> None:
+        """Drop this forward's staged indices on backends that own them."""
 
     def preallocate_prefill_workspace(self, pool_options: object | None = None) -> int:
         """Allocate recipe-budgeted Prefill storage; options belong to its owner."""
@@ -707,6 +710,10 @@ class AttentionBackend(CachePoolBinding, ABC):
             f"{type(self).__name__} must implement init_cuda_graph_state"
         )
 
+    def require_query_shard_inputs(self) -> QueryShardInputs:
+        """Return the prepared query indices for this forward, or reject it."""
+        raise RuntimeError("this backend has no prepared query shard inputs")
+
     def init_forward_metadata(
         self,
         bs: int,
@@ -723,7 +730,7 @@ class AttentionBackend(CachePoolBinding, ABC):
         extend_replay_lens_cpu: torch.Tensor,
         extend_prompt_lens_cpu: torch.Tensor,
         extend_with_prefix: bool,
-        query_shard: QueryShardPlan | None,
+        query_shard: QueryShardInputs | None,
         **kwargs,
     ) -> None:
         """Build metadata for an extend / mixed (or idle warmup) forward.
@@ -1125,7 +1132,7 @@ class AttentionBackend(CachePoolBinding, ABC):
         raise NotImplementedError()
 
 
-def reject_query_shard(query_shard: QueryShardPlan | None, node: str) -> None:
+def reject_query_shard(query_shard: QueryShardInputs | None, node: str) -> None:
     """Fail loud when a forward shards its query rows over a node that attends
     every row.
 
@@ -1135,7 +1142,7 @@ def reject_query_shard(query_shard: QueryShardPlan | None, node: str) -> None:
     accept the shard.
 
     Args:
-        query_shard: The forward's shard plan, or ``None`` when not sharded.
+        query_shard: The forward's staged shard inputs, or ``None`` when not sharded.
         node: Backend name for the diagnostic.
     """
     if query_shard is not None and query_shard.size > 1:
