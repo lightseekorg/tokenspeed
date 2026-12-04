@@ -40,8 +40,7 @@ def twoshot_batches(tp):
 
 
 def engine(batch, tp):
-    """Producer engine (GB300 above B8): grouped mma.sync for TP8 B9-16, else
-    tcgen05."""
+    """Producer engine: grouped mma.sync for TP8 B9-16, else tcgen05."""
     # The B<=8 mma.sync pass loads its whole shard before any MMA; tcgen05 streams it.
     default = "mma" if tp == 8 and 8 < batch <= 16 else "umma"
     return default
