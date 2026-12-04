@@ -82,6 +82,8 @@ class QSASparseMetadata:
     block_size: int
     workspace: QSAWorkspace
     seq_lens: torch.Tensor
+    # Optional device mirror of query_start_loc from the forward metadata.
+    cu_query_lens: torch.Tensor | None = None
 
     def validate(
         self, rows: int, selected_width: int, *, query_width: int | None

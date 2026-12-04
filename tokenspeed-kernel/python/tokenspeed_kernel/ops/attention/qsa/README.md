@@ -511,7 +511,8 @@ the page size, slot width and PDL are compile-time.
 
 On SM107 with twelve query heads per KV head over two KV heads,
 `qsa_prefill_reads_fp8_cache` holds and the runtime skips the scratch: its
-large prefill calls run the direct-slot kernel on the FP8 cache through the
+large target prefills with logical selections use the six-query kernel
+described below. The physical-slot route on the same FP8 cache uses the
 unregistered `cute_dsl_blackwell_qsa_sparse_attention_prefill`
 (`prefill=True`). That prefill tactic keeps three FP8 copies in flight and
 computes the 0-3 token private tail on the otherwise idle MMA warp as a
@@ -536,3 +537,36 @@ would otherwise read. The softmax masks padded entries by their ids, so the
 output is unchanged; rows near request starts have many of them.
 `cute_dsl_blackwell_qsa_sparse_attention` also accepts a caller-owned `out`,
 so the runtime's scratch path allocates nothing while serving.
+
+### Six-query FP8 prefill on SM107
+
+The registered SM107 kernel `cute_dsl_qsa_byte_union_prefill` groups six
+consecutive queries per request. It packs their BF16 query heads and builds
+their physical slot union in one CuTe DSL kernel launch. A membership byte for each
+token selects which of the six queries may attend to it, including private
+causal tails. Page sizes are multiples of four tokens. The builder retains
+a block when its page ID is positive and all four physical slots fit in int32.
+A 128-token by 72-head CuTe kernel gathers physical E4M3FN
+keys and values, converts each tile once per KV head and writes BF16 output
+directly to its original row. Each group stages its live union tiles. An empty
+group executes one zero-masked tile and writes zero output.
+The shared-memory allocation covers up to 512 four-token blocks per query.
+The target's FP8 prefill plan selects this kernel for pure eager extends
+within its row budget. The host's longest visible sequence bounds the page
+bitmap. Calls whose page geometry or bitmap cannot fit the builder use the
+physical-slot prefill tactic. The grouped route reuses the reserved output
+and frees its temporary union and packed queries after the call. Its reduction
+order can change BF16 rounding relative to the physical-slot tactic.
+
+Three softmax warpgroups each handle 24 consecutive heads in eight-column
+TMEM stripes. Each four-head slice shares one query membership bit. A
+warpgroup uses a zero pivot while its absolute base-2 logits stay within
+64. When a tile crosses the bound, the group switches to online maxima for
+that tile and the rest of the union. Heads with prior mass start this
+transition at zero. Empty heads adopt their first valid maximum.
+
+With a single P buffer and four conversion stages, retiring the last half of
+K makes the scores available, and retiring the last half of V makes P reusable.
+A group that changes its pivot corrects O before publishing P. The final PV
+signals that the numerator is ready to read. Each output warp normalizes one
+head using a shared denominator across its feature dimensions.

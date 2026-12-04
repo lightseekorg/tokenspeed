@@ -1257,6 +1257,69 @@ def test_direct_route_matches_the_scratch_route_bitwise(requests, shared):
     assert torch.equal(_bits(output), _bits(call.bf16_reference()))
 
 
+@pytest.mark.skipif(
+    not qsa_prefill_reads_fp8_cache(24, 2), reason="grouped FP8 prefill requires SM107"
+)
+def test_large_logical_prefill_uses_grouped_attention_on_the_reserved_output():
+    from tokenspeed_kernel.ops.attention.qsa import QSASparseMetadata, QSAWorkspace
+
+    call = _GpuCall(_SEVERAL_REQUESTS, page_size=64, pool_pages=320, shared=7, seed=31)
+    scratch = QSABf16PrefillScratch(_gpu_plan(reads_fp8_cache=True), device="cuda")
+    # A service page table reserves its full context. Only the live columns
+    # fit in the union builder's bitmap for this call.
+    reserved = torch.nn.functional.pad(call.table, (0, 131072))
+    logical = QSASparseMetadata(
+        selected_blocks=call.selected_blocks,
+        block_table=reserved,
+        token_to_request=call.owners,
+        query_positions=call.positions,
+        query_start_loc=call.offsets,
+        page_size=call.page_size,
+        block_size=4,
+        workspace=QSAWorkspace(),
+        seq_lens=call.seq_lens,
+        cu_query_lens=torch.tensor(call.offsets, dtype=torch.int32, device="cuda"),
+    )
+
+    def attend(metadata):
+        return scratch.attention(
+            call.q,
+            call.k,
+            call.v,
+            call.selected,
+            page_table=reserved,
+            seq_lens=call.seq_lens,
+            lengths=call.lengths,
+            scale=0.0625,
+            sparse_metadata=metadata,
+        )
+
+    with kernel_warmup(enabled=True):
+        assert attend(logical) is None
+    torch.cuda.synchronize()
+    live_bytes = torch.cuda.memory_allocated()
+    with (
+        _kernel_test_utils().assert_no_cute_compile(),
+        torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as profile,
+    ):
+        output = attend(logical)
+        torch.cuda.synchronize()
+    assert output is not None and output.data_ptr() == scratch.output.data_ptr()
+    assert torch.cuda.memory_allocated() == live_bytes
+    assert any(
+        "_qsa_build_byte_union_kernel" in event.name for event in profile.events()
+    )
+    expected = call.bf16_reference()
+    torch.testing.assert_close(output, expected, rtol=2e-2, atol=2e-2)
+    # Physical-slot callers can omit the GPU offsets. Startup also compiled
+    # their original tactic and it retains the BF16 path's bitwise result.
+    with _kernel_test_utils().assert_no_cute_compile():
+        physical = attend(replace(logical, cu_query_lens=None))
+    assert torch.equal(_bits(physical), _bits(expected))
+
+
 @requires_cute_qsa
 def test_direct_route_serves_past_the_scratch_capacity_and_compiles_nothing():
     utils = _kernel_test_utils()
