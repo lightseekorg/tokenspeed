@@ -65,8 +65,14 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (  # noqa: E402
     supports_gluon_mm_a16w16_prefill_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (  # noqa: E402
+    DECODE_M_BUCKETS,
+    DECODE_MIN_M,
     SPLITK_COUNTER_STRIDE,
+    _choose_decode_bucket,
     _choose_mfma_lds_mediumm_config,
+    _decode_configs,
+    _decode_tile_rows,
+    _decode_weight_nt,
     _derived_decode_config,
     _get_partial_scratch,
     _launch_decode_config,
@@ -639,7 +645,10 @@ def test_decode_gemm_row_tail_matches_reference(n, k, config, m) -> None:
         a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
         # Rows past M guard against stores of a partial last row tile.
         out = torch.full((m + 64, n), float("nan"), device="cuda", dtype=torch.bfloat16)
-        _launch_decode_config(a, b, out[:m], counters, config, warm=False)
+        # Both weight cache hints: one row tile reads the weight once.
+        _launch_decode_config(
+            a, b, out[:m], counters, config, m <= rows_per_tile, warm=False
+        )
         torch.testing.assert_close(
             out[:m], _decode_reference(a, b, torch.bfloat16), atol=1e-4, rtol=_RTOL
         )
@@ -680,6 +689,39 @@ def test_decode_gemm_warmup_compiles_every_row_bucket(n: int, k: int) -> None:
     )
 
 
+# Kimi K3 shared gate/up (32-row tiles up to 128 rows, then row tails), the
+# Qwen3.8 MTP fc (a 32-row tile for 64 rows), the Kimi K3 KDA projection (a
+# tile per bucket), the Qwen4 router (derived, 64-row tiles to 256 rows) and
+# the Kimi K3 shared down (two 64-row tiles measured faster non-temporal).
+@pytest.mark.parametrize(
+    "n,k,cached",
+    [
+        (1536, 7168, {64, 128, 288}),
+        (2560, 2560, {64}),
+        (6288, 7168, set()),
+        (256, 2048, {128, 256}),
+        (7168, 768, {256}),
+    ],
+)
+def test_decode_gemm_weight_hint_follows_row_tiles_and_measurements(
+    n: int, k: int, cached: set[int]
+) -> None:
+    configs = _decode_configs(n, k)
+    row_tiles: dict[int, set[int]] = {}
+    for m in range(DECODE_MIN_M, DECODE_M_BUCKETS[-1] + 1):
+        bucket = _choose_decode_bucket(m, n, k)
+        if bucket is not None:
+            tiles = triton.cdiv(m, _decode_tile_rows(configs[bucket]))
+            row_tiles.setdefault(bucket, set()).add(tiles)
+    assert set(row_tiles) == set(configs)
+    hints = {bucket: _decode_weight_nt(n, k, bucket) for bucket in configs}
+    # A bucket whose launches all read the weight once copies it non-temporally;
+    # one that re-reads it for a second row tile does only where that measured
+    # faster.
+    assert all(hints[bucket] for bucket, tiles in row_tiles.items() if tiles == {1})
+    assert {bucket for bucket, hint in hints.items() if not hint} == cached
+
+
 # Shapes and CU counts beyond the measured ones: ragged N, a K that is not a
 # power of two, a long K that splits deep, and GPUs with fewer CUs. The
 # derived config must launch and keep one BF16 rounding of the FP32 sum.
@@ -710,7 +752,9 @@ def test_derived_decode_configs_launch_on_other_shapes_and_cu_counts(
     for m in (bucket // 2 + 1, bucket):
         a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
         out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
-        _launch_decode_config(a, b, out, counters, config, warm=False)
+        _launch_decode_config(
+            a, b, out, counters, config, bucket <= block_m, warm=False
+        )
         torch.testing.assert_close(
             out, _decode_reference(a, b, torch.bfloat16), atol=1e-4, rtol=_RTOL
         )

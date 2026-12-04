@@ -363,14 +363,23 @@ def gluon_qsa_sparse_attention_prefill_gfx950(
     num_tiles = gl.cdiv(num_union, BLOCKS_PER_TILE)
     k_n: gl.constexpr = gl.SliceLayout(1, k_word_load)
     v_n: gl.constexpr = gl.SliceLayout(1, v_word_load)
+    # Cached gathers: the rows of a prefill request are many and select
+    # overlapping blocks, so later row groups re-read what earlier ones
+    # gathered. Non-temporal gathers measured 9-25% slower here (MI350X,
+    # 8192-row chunks at 8k-60k tokens, 4 x 1024 rows at 90k, 32 x 500).
+    GATHER_NT: gl.constexpr = False
     k_slots, k_masks_unused = _union_tile_slots(
         lslot_smem, lmask_smem, 0, num_union, k_n, BLOCKS_PER_TILE, BLOCK_SIZE
     )
     v_slots, v_masks_unused = _union_tile_slots(
         lslot_smem, lmask_smem, 0, num_union, v_n, BLOCKS_PER_TILE, BLOCK_SIZE
     )
-    k_cur = _gather_rows(k_words, k_slots, k_head, k_row_words, k_word_load, K_WORDS)
-    v_cur = _gather_rows(v_words, v_slots, v_head, v_row_words, v_word_load, V_WORDS)
+    k_cur = _gather_rows(
+        k_words, k_slots, k_head, k_row_words, k_word_load, K_WORDS, GATHER_NT
+    )
+    v_cur = _gather_rows(
+        v_words, v_slots, v_head, v_row_words, v_word_load, V_WORDS, GATHER_NT
+    )
     for tile in range(0, num_tiles):
         # Gather the next tile (the tail tile after the last union tile).
         nxt = tile + 1
@@ -386,10 +395,10 @@ def gluon_qsa_sparse_attention_prefill_gfx950(
         k_slots = gl.where(is_tail, tail_slot_smem.gather(kn, 0), k_slots)
         v_slots = gl.where(is_tail, tail_slot_smem.gather(vn, 0), v_slots)
         k_nxt = _gather_rows(
-            k_words, k_slots, k_head, k_row_words, k_word_load, K_WORDS
+            k_words, k_slots, k_head, k_row_words, k_word_load, K_WORDS, GATHER_NT
         )
         v_nxt = _gather_rows(
-            v_words, v_slots, v_head, v_row_words, v_word_load, V_WORDS
+            v_words, v_slots, v_head, v_row_words, v_word_load, V_WORDS, GATHER_NT
         )
         s_slots_unused, tile_masks = _union_tile_slots(
             lslot_smem,

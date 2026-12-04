@@ -33,6 +33,7 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 import tokenspeed_kernel.ops.attention.qsa  # noqa: E402,F401
+from tokenspeed_kernel.ops.attention.qsa import qsa_sparse_attention  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention import (  # noqa: E402
     gluon_qsa_sparse_attention_gfx950,
     gluon_qsa_sparse_attention_merge_gfx950,
@@ -122,6 +123,72 @@ def test_gluon_qsa_sparse_attention_matches_reference(
     expected = _reference(q[check], k_cache, v_cache, selected[check], scale)
     torch.testing.assert_close(output[check], expected, atol=4e-3, rtol=1e-2)
     assert torch.all(output[-1] == 0)
+
+
+# Prefill rows (``max_seqlen_q`` None): up to 16 rows gather non-temporally as
+# decode rows do, more rows with cached loads; split and unsplit grids.
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("rows", [3, 16, 17, 192, 1500])
+def test_gluon_qsa_sparse_attention_prefill_rows_match_reference(
+    cache_dtype, rows
+) -> None:
+    q, k_cache, v_cache, selected = _inputs(rows, 24, 2, cache_dtype)
+    scale = 256**-0.5
+    fp8 = cache_dtype == torch.float8_e4m3fn
+    output = launch_gluon_qsa_sparse_attention_gfx950(
+        q,
+        k_cache,
+        v_cache,
+        selected,
+        scale=scale,
+        max_seqlen_q=None,
+        metadata_capacity_rows=None,
+        k_scale=1.0 if fp8 else None,
+        v_scale=1.0 if fp8 else None,
+    )
+    # The gathers' cache hint changes no bit: one-row decode requests always
+    # gather non-temporally.
+    decode = launch_gluon_qsa_sparse_attention_gfx950(
+        q,
+        k_cache,
+        v_cache,
+        selected,
+        scale=scale,
+        max_seqlen_q=1,
+        metadata_capacity_rows=None,
+        k_scale=1.0 if fp8 else None,
+        v_scale=1.0 if fp8 else None,
+    )
+    assert torch.equal(output, decode)
+    check = sorted({0, 1, 2, rows // 2, rows - 2, rows - 1})
+    expected = _reference(q[check], k_cache, v_cache, selected[check], scale)
+    torch.testing.assert_close(output[check], expected, atol=4e-3, rtol=1e-2)
+    assert torch.all(output[-1] == 0)
+
+
+# Through the op, with and without the logical metadata the per-row kernel
+# ignores: a prefill and one-row decode requests of the same rows.
+@pytest.mark.parametrize("max_seqlen_q", [None, 1])
+@pytest.mark.parametrize("rows", [9, 40])
+def test_gluon_qsa_sparse_attention_runs_through_the_op(max_seqlen_q, rows) -> None:
+    q, k_cache, v_cache, selected = _inputs(rows, 24, 2, torch.bfloat16)
+    scale = 256**-0.5
+    output = qsa_sparse_attention(
+        q,
+        k_cache,
+        v_cache,
+        selected,
+        scale=scale,
+        max_seqlen_q=max_seqlen_q,
+        metadata_capacity_rows=None,
+        k_scale=None,
+        v_scale=None,
+        override="gluon_qsa_sparse_attention_gfx950",
+        solution=None,
+        sparse_metadata=None,
+    )
+    expected = _reference(q, k_cache, v_cache, selected, scale)
+    torch.testing.assert_close(output, expected, atol=4e-3, rtol=1e-2)
 
 
 def _request_inputs(rows, q_len, num_heads, num_kv_heads, cache_dtype, share, seed=0):

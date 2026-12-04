@@ -58,6 +58,15 @@ _MAX_SPLITS = 32
 # neighbours' (L2 sharing). Both measured slower than separate rows below
 # this size, where latency rather than gathered bytes bounds the kernel.
 _PAIR_MIN_PROGRAMS = 2 * _GFX950_CU_COUNT
+# Most rows of one request for non-temporal gathers. Rows of a request select
+# overlapping slots, so a request with more rows re-reads the cache rows it
+# gathers, and non-temporal loads keep them out of the caches the later rows
+# would hit. Measured on MI350X (per-row kernel, 20k-token contexts,
+# cold-cache HIP-graph replays), non-temporal against cached gathers by rows
+# per request: 1.13-1.66x faster at 1, 1.05-1.5x at 4, the same at 16, then
+# 6-10% slower at 64, 12-19% at 256 and 20-37% from 1024, whatever the number
+# of requests (256 to 4096 rows in all).
+_GATHER_NT_MAX_REQUEST_ROWS = 16
 
 
 def _attention_metadata(grid, kernel, args):
@@ -172,17 +181,21 @@ def _gather_rows(
     row_words,
     layout: gl.constexpr,
     DIM_WORDS: gl.constexpr,
+    NONTEMPORAL: gl.constexpr,
 ):
     # The cache rows of one head at ``slots`` as 32-bit words, 16 bytes a
     # lane with consecutive lanes on one row, so every load instruction
     # reads whole cache lines. Words keep FP8 values packed across the loop.
     # 64-bit addressing: per-layer caches exceed the 2 GiB reach of buffer
-    # loads. ``.cg`` skips the vector L1: gathered rows are not reused within a
-    # CU, and L1 tag handling halved the gather rate.
+    # loads. ``NONTEMPORAL`` (``.cg``) skips the vector L1 and keeps the rows
+    # out of the caches: for launches whose rows gather a cache row about once
+    # (see ``_GATHER_NT_MAX_REQUEST_ROWS``), where L1 tag handling halved the
+    # gather rate.
+    CACHE: gl.constexpr = ".cg" if NONTEMPORAL else ""
     d = gl.arange(0, DIM_WORDS, layout=gl.SliceLayout(0, layout))
     return gl.load(
         cache_words + head_words + slots.to(gl.int64)[:, None] * row_words + d[None, :],
-        cache_modifier=".cg",
+        cache_modifier=CACHE,
     )
 
 
@@ -265,6 +278,7 @@ def _load_tile(
     BLOCK_N: gl.constexpr,
     WIDTH_HEAD: gl.constexpr,
     WIDTH_TAIL: gl.constexpr,
+    GATHER_NT: gl.constexpr,
 ):
     # Slot ids come from LDS: a global load here would wait for the in-order
     # gathers still in flight.
@@ -301,8 +315,12 @@ def _load_tile(
         ),
         1,
     )
-    keys = _gather_rows(k_words, k_slots, k_head, k_row_words, k_load, K_WORDS)
-    values = _gather_rows(v_words, v_slots, v_head, v_row_words, v_load, V_WORDS)
+    keys = _gather_rows(
+        k_words, k_slots, k_head, k_row_words, k_load, K_WORDS, GATHER_NT
+    )
+    values = _gather_rows(
+        v_words, v_slots, v_head, v_row_words, v_load, V_WORDS, GATHER_NT
+    )
     return keys, values, s_n < end
 
 
@@ -420,6 +438,7 @@ def gluon_qsa_sparse_attention_gfx950(
     BLOCK_N: gl.constexpr,
     SPLIT: gl.constexpr,
     PAIR: gl.constexpr,
+    GATHER_NT: gl.constexpr,
     num_warps: gl.constexpr,
 ):
     BLOCK_M: gl.constexpr = 16
@@ -610,6 +629,7 @@ def gluon_qsa_sparse_attention_gfx950(
         BLOCK_N,
         WIDTH_HEAD,
         WIDTH_TAIL,
+        GATHER_NT,
     )
     for i in range(first, last):
         start, end, kind_nxt, head_base, tail_base, num_head_valid = _tile_source(
@@ -650,6 +670,7 @@ def gluon_qsa_sparse_attention_gfx950(
             BLOCK_N,
             WIDTH_HEAD,
             WIDTH_TAIL,
+            GATHER_NT,
         )
         m_i, l_i, acc = _attend_tile(
             q_op,
@@ -772,6 +793,17 @@ def _num_splits(programs: int, width: int) -> int:
     return max(1, min(max_splits, _RESIDENT_WORKGROUPS // programs))
 
 
+def _gather_nt(rows: int, max_seqlen_q: int | None) -> bool:
+    """Whether a launch gathers cache rows non-temporally.
+
+    The rows of one request are bounded by ``max_seqlen_q`` on decode calls
+    and by the row count on prefill calls (``max_seqlen_q`` None), whose
+    request bounds only the device reads.
+    """
+    request_rows = rows if max_seqlen_q is None else max_seqlen_q
+    return request_rows <= _GATHER_NT_MAX_REQUEST_ROWS
+
+
 def launch_gluon_qsa_sparse_attention_gfx950(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -787,9 +819,11 @@ def launch_gluon_qsa_sparse_attention_gfx950(
     """QSA sparse attention on GFX950; see ``qsa_sparse_attention``.
 
     Every query row attends independently to its own selected slots, so
-    ``max_seqlen_q`` does not change the result: a value other than 1 only
-    allows row pairs (consecutive rows that may share slots), and the kernels
-    keep no metadata workspace sized by ``metadata_capacity_rows``.
+    ``max_seqlen_q`` (the rows of each decode request; None for prefill) does
+    not change the result: decode requests of several rows allow row pairs
+    (consecutive rows that may share slots), and the rows a request may have
+    pick the gathers' cache hint (``_gather_nt``). The kernels keep no
+    metadata workspace sized by ``metadata_capacity_rows``.
     """
 
     del metadata_capacity_rows
@@ -816,11 +850,12 @@ def launch_gluon_qsa_sparse_attention_gfx950(
     if rows == 0:
         return output
     # A workgroup owns the 16 query heads of one row, or of two consecutive rows
-    # when the GQA group has at most 8 heads, a request has several rows and
-    # there are enough workgroups to keep the GPU's memory system busy even
+    # when the GQA group has at most 8 heads, a decode request has several rows
+    # and there are enough workgroups to keep the GPU's memory system busy even
     # when each walks two rows (see ``_PAIR_MIN_PROGRAMS``).
     pair_rows = (
         group * 2 <= 16
+        and max_seqlen_q is not None
         and max_seqlen_q != 1
         and rows * num_kv_heads >= _PAIR_MIN_PROGRAMS
     )
@@ -879,6 +914,7 @@ def launch_gluon_qsa_sparse_attention_gfx950(
         BLOCK_N=_BLOCK_N,
         SPLIT=use_split,
         PAIR=pair_rows,
+        GATHER_NT=_gather_nt(rows, max_seqlen_q),
         num_warps=1,
     )
     if use_split:

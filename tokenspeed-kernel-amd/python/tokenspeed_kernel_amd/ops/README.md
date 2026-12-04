@@ -230,9 +230,18 @@ Decode GEMMs are weight-bandwidth bound, so the decode kernel uses 16- to
 output alone has too few tiles to fill the GPU. Tiles whose operands fill
 `4096 / BLOCK_K` rows can run on eight waves. The weight copies are
 non-temporal (`WEIGHT_NT`, the `nt` cache bit; only the decode launcher sets
-it): without the hint the weight stream evicts the activation every column
-tile re-reads, and the decode launches ran 3-38% slower on MI350X (Qwen4
-router, Qwen3.8 projections). A derived config applies the bandwidth model
+it) in the M buckets whose rows fit one row tile, which read each weight
+byte once: without the hint the weight stream evicts the activation every
+column tile re-reads, and those launches ran 2-45% slower on MI350X (Kimi K3
+LM head and KDA projections, Muse post-expert, Qwen3.8 MTP fc, Qwen4
+router). A bucket with more rows than a tile reads the weight once per row
+tile and keeps cached copies: non-temporal ones ran 5-26% slower there
+(Kimi K3 shared gate/up at 48-96 rows of 32-row tiles, Qwen3.8 MTP fc at
+64 rows, Qwen4 router at 128-256 rows), unless it measured faster
+non-temporal and is listed in `_DECODE_NT_ROW_TILE_BUCKETS` (Kimi K3 shared
+down at 72-96 rows of 64-row tiles: 11.2 against 12.3-12.7 us). The hint
+follows the bucket, not the row count, so a bucket keeps one binary.
+A derived config applies the bandwidth model
 of the gfx950 Gluon tutorials (a CU needs about 24-32 KB of non-temporal
 loads in flight to stream at the whole-GPU ceiling, so the rate grows with
 the busy CUs, and each program pays one memory round trip before its first
@@ -2501,9 +2510,22 @@ columns, such as the unselected middle of a short context, cost neither
 gathers nor MFMAs. Each 16-slot tile's K and V rows are gathered as 32-bit
 words, 16 bytes a lane with consecutive lanes on one cache row, so every load
 instruction reads whole 128-byte lines; the next tile's gathers are issued
-before the current one is consumed. The gathers bypass the vector L1 (`.cg`):
-no CU reuses a gathered row, and with L1 tag handling in the path gathers from
-distinct requests ran at 2.5 TB/s; without it they run 1.8 times faster.
+before the current one is consumed. Launches whose requests have at most 16
+rows gather non-temporally (`.cg`, bypassing the vector L1): no CU reuses a
+gathered row, and with L1 tag handling in the path gathers from distinct
+requests ran at 2.5 TB/s; without it they run 1.8 times faster. The rows of
+one request select overlapping slots, though, so a request with many rows
+re-reads the cache rows it gathers, and non-temporal loads keep them out of
+the caches its later rows would hit. By rows per request, non-temporal
+against cached gathers (MI350X, 20k-token contexts, 256 to 4096 rows, cold
+cache): 1.13-1.66x faster at 1, 1.05-1.5x at 4, the same at 16, 6-10% slower
+at 64, 12-19% at 256 and 20-37% from 1024, whatever the number of requests.
+The launcher bounds a request's rows by `max_seqlen_q` on decode calls and
+by the row count on prefill calls (`max_seqlen_q` None; the request bounds
+are on device), so a prefill of many few-row requests gathers cached, up to
+12% slower than it could (256 requests of 4 rows). The registration carries
+the `qsa_sparse_metadata` feature only so that `qsa_sparse_attention` hands
+it `max_seqlen_q` as given; it ignores the metadata.
 The tile then passes through per-wave LDS
 buffers into the MFMA operands: K is read back in the 16x16x32 B-operand
 layout, V with `ds_read_b64_tr_b8` transposed reads for the 16x16x16 PV MFMA.
@@ -2611,7 +2633,10 @@ holds the 8 query heads of two rows in the 16 MFMA M rows.
    a 32-bit word). A prefix sum compacts the occupied entries into a slot
    list and a mask list that reuse the key table's LDS.
 2. Tiles. Eight union blocks (32 slots) form a tile, gathered one tile ahead
-   into registers as whole 16-byte lines (`.cg`), passed through LDS into the
+   into registers as whole 16-byte lines with cached loads (a request's later
+   row groups re-read much of what earlier ones gathered; non-temporal
+   gathers, which the tables below were measured with, are 9-25% slower in
+   the kernel benchmark's prefill cases), passed through LDS into the
    MFMA operand layouts (K as stored, V with transposed reads) and used by all
    four waves. A head's score for a slot whose block its row did not select is
    `-inf` (mask bit test), so the streaming softmax over tiles sees exactly the
@@ -3716,10 +3741,13 @@ long sequences use the KDA time-group split (summary, chain, walk).
 
 The prepare grid covers `ceil(T / 64) + N - 1` chunks, which bounds the
 chunks of any lengths summing to at most `T`. Each program finds its
-`(sequence, local chunk)` by scanning the bounds in blocks of `64 * warps`
-sequences (one or two vector loads for serving batches); programs past the
-live chunks exit. Chunks are counted from each sequence's own start, as
-before, so padding never moves a chunk boundary.
+`(sequence, local chunk)` by scanning the bounds in blocks of 64 sequences
+(two vector loads for serving batches); every wave holds a copy of the
+block, so the scan's prefix sum and reductions stay inside a wave (spread
+over the waves they exchange through LDS: 15 us of a 4 x 1024-token prefill
+of 48 value heads). Programs past the live chunks exit. Chunks are counted
+from each sequence's own start, as before, so padding never moves a chunk
+boundary.
 
 Whether a sequence splits into time groups, and into how many, is decided
 per sequence on device: a sequence of at least 24 chunks gets
@@ -3734,7 +3762,14 @@ size the grids and the group storage (`_split_bounds`); the storage is
 indexed by the rank among long sequences, so it holds at most
 `CUs // 4 // HV` of them. Programs past a sequence's groups exit. The row
 block of the walk still follows `(T, N)`; it changes which programs compute
-a value row, not its arithmetic.
+a value row, not its arithmetic. A walk that may split takes half-height
+row blocks only while the half blocks of every plane (sequence, value
+head) fit the CUs: each plane walks at least one group, so past that the
+extra programs queue instead of filling idle CUs. A shape that can hold a
+split costs a 4 x 1024-token prefill whose sequences do not split about
+10 us over one that cannot (Qwen3.8-Flash-Next TP1, 48 value heads, 246
+against 235 us on MI350X): the grids of groups that exit and the empty
+summary and chain launches.
 
 ### KDA chunked prefill (gfx950 / gfx1250)
 

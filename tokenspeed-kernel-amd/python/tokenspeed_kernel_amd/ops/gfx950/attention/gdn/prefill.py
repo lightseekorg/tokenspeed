@@ -116,10 +116,14 @@ def _locate_chunk(cu_seqlens, num_sequences, chunk, BT: gl.constexpr, NW: gl.con
 
     Every sequence is cut into ``BT``-token chunks from its own start, and the
     chunks are numbered sequence after sequence; the sequence is -1 for a
-    chunk past the last one. The bounds are read in blocks of sequences, so
-    the cost per program is one or two vector loads for serving batch sizes.
+    chunk past the last one. The bounds are read in blocks of 64 sequences,
+    so the cost per program is two vector loads for serving batch sizes. A
+    block fills one wave and every wave holds a copy of it, so the prefix sum
+    and the reductions stay inside a wave: spread over the waves (64 lanes
+    each of a wider block) they exchange through LDS, which cost a
+    4 x 1024-token prefill of 48 value heads 15 us on MI350X (3216 programs).
     """
-    BLOCK: gl.constexpr = 64 * NW
+    BLOCK: gl.constexpr = 64
     layout: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
     lanes = gl.arange(0, BLOCK, layout=layout)
     sequence = chunk * 0 - 1
@@ -701,8 +705,9 @@ def _time_groups(
     NW: gl.constexpr,
 ):
     """``(time groups, long rank)`` of ``sequence``; the rank counts the long
-    sequences before it (see ``_SPLIT_MIN_CHUNKS``)."""
-    BLOCK: gl.constexpr = 64 * NW
+    sequences before it (see ``_SPLIT_MIN_CHUNKS``). The bounds are scanned as
+    in ``_locate_chunk``."""
+    BLOCK: gl.constexpr = 64
     layout: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
     lanes = gl.arange(0, BLOCK, layout=layout)
     long_count = sequence * 0
@@ -733,7 +738,7 @@ def _time_groups(
 @gluon.jit
 def _long_sequence(cu_seqlens, num_sequences, rank, BT: gl.constexpr, NW: gl.constexpr):
     """Index of the long sequence of this ``rank`` (0-based), or -1."""
-    BLOCK: gl.constexpr = 64 * NW
+    BLOCK: gl.constexpr = 64
     layout: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
     lanes = gl.arange(0, BLOCK, layout=layout)
     found = rank * 0 - 1
@@ -1268,7 +1273,11 @@ def _launch_state_walk(
     chunk_limited = chunk_capacity // max(num_sequences, 1) // 4 < cus // max(
         group_planes, 1
     )
-    split_block = value_dim // 2 if chunk_limited else value_dim
+    # Half blocks give a split walk more programs than its groups alone, but
+    # every plane walks at least one group: when the half blocks of all planes
+    # already exceed the CUs they only queue (a 4 x 1024-token prefill of 48
+    # value heads, none of them split: 27 us slower on MI350X).
+    split_block = value_dim // 2 if chunk_limited and planes * 2 <= cus else value_dim
     split_block = _WALK_CONFIG.get("split_block", split_block)
     common = dict(
         HQ=q_heads,

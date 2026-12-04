@@ -105,8 +105,19 @@ def test_registry_selects_gluon_prefill() -> None:
         [2048],
         [4096, 3000, 1100],
         [16] * 40 + [700],
+        # More sequences than one 64-sequence block of the bounds scan: chunks
+        # located, and a split sequence ranked, past the first block.
+        [16] * 70 + [700] + [40] * 60,
+        [8] * 100 + [8000, 5],
     ],
-    ids=["chunk_edges", "single", "varlen", "many_short"],
+    ids=[
+        "chunk_edges",
+        "single",
+        "varlen",
+        "many_short",
+        "many_sequences",
+        "split_after_many",
+    ],
 )
 @pytest.mark.parametrize("qk_l2norm", [True, False])
 def test_gluon_prefill_matches_triton(lengths: list[int], qk_l2norm: bool) -> None:
