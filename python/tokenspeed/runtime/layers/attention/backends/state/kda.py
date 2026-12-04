@@ -42,7 +42,6 @@ from tokenspeed_kernel.ops.attention.kda import (
     kda_fused_paged_verify,
     kda_fused_paged_verify_fuses_producers,
     kda_fused_paged_verify_uses_split_producers,
-    kda_materialize_retained_pages,
     kda_materialize_retained_state,
     kda_paged_prefill,
     kda_paged_prefill_fuses_conv,
@@ -57,6 +56,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     kda_verify_conv_update,
     refresh_kda_prefill_plan,
     resolve_kda_batched_retained_commit,
+    resolve_kda_batched_retained_materialize,
     resolve_kda_batched_retained_prepare,
 )
 from tokenspeed_kernel.platform import current_platform
@@ -175,13 +175,11 @@ class KdaAttnBackend(CapacityPrefillBackend):
     Executing requests keep FP32 replay records and one shared accepted count
     per execution slot (``bind_execution_slots``), outside the cache arena, so
     the workspace scales with ``max_bs`` rather than resident requests; cache
-    pages hold only dense checkpoints. A decode commit only
-    advances the count, except in the forward that ends a request, where it
-    folds the records into the live State block; a retraction folds them
-    before imaging. Before each verify round, one launch over every layer
-    readies each request's live block: a request whose count would overflow
-    the history capacity has its records folded into it, and a request that
-    moves to a private live block has its dense base copied there
+    pages hold only dense checkpoints. A decode commit updates live conv
+    windows and advances the shared count (or folds the records and clears the
+    count when the request ends); retraction folds them in one cross-layer
+    launch before imaging. Before each verify round, one launch over every
+    layer readies each live block from its shared count ``H``
     (``_prepare_retained_history``). Standard decode is a one-token window
     with one accepted token.
     KDA also replaces the scan seams: its decay gate is
@@ -231,11 +229,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
         )
         self._batched_replay_kernel = None
         self._batched_prepare_kernel = None
+        self._batched_materialize_kernel = None
         self._verify_split_producers = False
-        # RuntimeStates.stopped and the executor's per-row request_ends, bound
-        # by the executor (bind_request_stop_flags).
+        # RuntimeStates.stopped, bound by the executor (bind_request_stop_flags).
         self._request_stopped: torch.Tensor | None = None
-        self._request_ends: torch.Tensor | None = None
         # INT64 [max_bs]: bound InputBuffers.execution_slots_buf (survives pool rebind).
         self._execution_slots: torch.Tensor | None = None
         # Whether the prefill kernel reads a forward's shared plan, each
@@ -327,33 +324,14 @@ class KdaAttnBackend(CapacityPrefillBackend):
         self._replay_descriptors: torch.Tensor | None = None
         self._replay_group_indices: torch.Tensor | None = None
         self._descriptor_row_by_layer: dict[int, int] = {}
+        # Group order of the descriptors' group indices. Group ids change
+        # only when a pool is published, which resets this workspace.
         self._replay_group_ids: tuple[str, ...] = ()
-        self._replay_group_rows: dict[str, int] = {}
-        # Host cache of each group's (table offset in elements, row stride,
-        # column count, source-page output pointer). Upload only when these
-        # change; a new packed table base alone does not invalidate the cache.
-        self._replay_commit_table_descriptors_host: tuple[
-            tuple[int, int, int, int], ...
-        ] = ()
-        # Device INT64 [groups, 4] copy of the host descriptors for the commit planner.
-        self._replay_commit_tables: torch.Tensor | None = None
-        # Fixed-capacity INT32 page buffers, viewed as [groups, batch] at use.
-        # Reads preserve source checkpoint IDs before page outputs are updated.
-        self._replay_commit_reads: torch.Tensor | None = None
-        # Destination state-page IDs selected for the accepted endpoints.
-        self._replay_commit_pages: torch.Tensor | None = None
-        # INT32 [max_bs] accepted counts, clamped by the shared commit planner.
-        self._replay_commit_steps: torch.Tensor | None = None
-        # Split-producer INT64 [max_bs, 3]: (slot, generation, checkpoint
-        # position). Refreshed before verify; PR1 uses the batch row as slot.
-        self._replay_record_metadata: torch.Tensor | None = None
-        # INT64 [layers, max_bs, draft_tokens, 2]: (absolute position,
-        # generation). Producers stamp records; recovery checks these stamps
-        # before reading payloads to reject stale or overwritten records.
-        self._replay_record_stamps: torch.Tensor | None = None
-        # Incremented for each metadata refresh to identify this round's
-        # workspace ownership, even when a batch slot is reused.
-        self._replay_record_generation = 0
+        # Refreshed [groups, padded_bs] (source, live) page bank owned by
+        # MambaStateAttentionBackend.state_{in,out}_tables, its rows in
+        # _replay_group_ids order, which commit_verified_state reads directly.
+        # The refresh sets it whenever it arms the verify commit.
+        self._verify_page_bank: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @property
     @override
@@ -432,6 +410,9 @@ class KdaAttnBackend(CapacityPrefillBackend):
         self._batched_prepare_kernel = resolve_kda_batched_retained_prepare(
             self.dtype, recurrent_layout=self.kda_recurrent_layout, **shape
         )
+        self._batched_materialize_kernel = resolve_kda_batched_retained_materialize(
+            self.dtype, recurrent_layout=self.kda_recurrent_layout, **shape
+        )
         self._verify_split_producers = kda_fused_paged_verify_uses_split_producers(
             self.dtype,
             recurrent_layout=self.kda_recurrent_layout,
@@ -495,62 +476,93 @@ class KdaAttnBackend(CapacityPrefillBackend):
         return frozenset(self._state_groups())
 
     @override
-    def bind_request_stop_flags(
-        self, stopped: torch.Tensor, request_ends: torch.Tensor
-    ) -> None:
+    def bind_request_stop_flags(self, stopped: torch.Tensor) -> None:
         if stopped.ndim != 1 or stopped.dtype != torch.bool:
             raise ValueError("request stop flags must be a bool vector")
-        if request_ends.ndim != 1 or request_ends.dtype != torch.int32:
-            raise ValueError("request ends must be an INT32 vector")
         self._request_stopped = stopped
-        self._request_ends = request_ends
 
     @override
     def fold_deferred_state(
         self, state_folds: Mapping[str, torch.Tensor], *, stream: torch.Stream
     ) -> None:
-        """Fold each victim's accepted records into its listed State block.
+        """Fold each victim's accepted records into its State block in one launch.
 
-        The scheduler lists a retraction victim's live block per group, the
-        block its decode commits wrote in place, using column 1 (execution
-        slot). Every layer reads the shared counts, then one launch clears
-        them ahead of any fresh-slot reset or forward in this plan. A group
-        the plan does not list for a victim
-        (its publication swapped in an equal, complete entry) needs none of
-        the victim's records, which the released slot no longer keeps.
+        Each group in ``state_folds`` maps to an ``(n, 2)`` int32 CPU tensor of
+        ``(page_id, execution_slot)``. Clears the listed execution slots' shared
+        counts once after the cross-layer fold completes.
         """
         if self._retained_records is None or not state_folds:
             return
+        group_starts = [0]
+        page_parts = []
+        slot_parts = []
+        max_group_rows = 0
+        for group_id in self._replay_group_ids:
+            group_pairs = state_folds.get(group_id)
+            count = 0 if group_pairs is None else int(group_pairs.shape[0])
+            if count:
+                max_group_rows = max(max_group_rows, count)
+                page_parts.append(group_pairs[:, 0])
+                slot_parts.append(group_pairs[:, 1])
+            group_starts.append(group_starts[-1] + count)
+        total_rows = group_starts[-1]
+        if total_rows == 0:
+            return
+        num_starts = len(group_starts)
         with stream_scope(stream):
-            # Every group's (page, execution slot) rows in one upload; per
-            # group, unit-stride views of the page and slot vectors the
-            # kernels take.
-            rows = torch.cat(tuple(state_folds.values()))
-            rows = rows.pin_memory().to(self.device, non_blocking=True)
-            pages, slots = rows[:, 0].contiguous(), rows[:, 1].to(torch.int64)
-            folds, begin = {}, 0
-            for group_id, group_rows in state_folds.items():
-                end = begin + group_rows.shape[0]
-                folds[group_id] = (pages[begin:end], slots[begin:end])
-                begin = end
-            for layer_id in self._state_layer_ids():
-                fold = folds.get(self._state_group_for(layer_id))
-                if fold is None:
-                    continue
-                group_pages, group_slots = fold
-                _, recurrent = self._state_components(layer_id)
-                kda_materialize_retained_pages(
-                    recurrent,
-                    history=self._history_for_rows(layer_id, group_pages, group_slots),
-                    source_indices=group_pages,
-                    recurrent_layout=self.kda_recurrent_layout,
+            # One pinned H2D copy of CSR group starts, pages and execution slots
+            # keeps retraction asynchronous at 3 ops.
+            packed = torch.cat(
+                (
+                    torch.tensor(group_starts, dtype=torch.int32),
+                    *page_parts,
+                    *slot_parts,
                 )
+            )
+            packed = packed.pin_memory().to(self.device, non_blocking=True)
+            pages = packed[num_starts : num_starts + total_rows]
+            slots = packed[num_starts + total_rows :]
+            self._materialize_retained_rows(
+                packed[:num_starts],
+                pages,
+                slots,
+                max_group_rows=max_group_rows,
+            )
             kda_reset_retained_length(
                 self._replay_length,
                 write_indices=pages,
                 record_slots=slots,
                 page_count=self._state_page_count(),
             )
+
+    def _materialize_retained_rows(
+        self,
+        group_starts: torch.Tensor,
+        pages: torch.Tensor,
+        record_slots: torch.Tensor,
+        *,
+        max_group_rows: int,
+    ) -> None:
+        """Launch the cross-layer fold over CSR-grouped ``(page, slot)`` rows."""
+        correction, key, decay = self._retained_records.unbind(2)
+        _, _, heads, capacity, dim = correction.shape
+        self._batched_materialize_kernel(
+            descriptors=self._replay_descriptors,
+            group_indices=self._replay_group_indices,
+            group_starts=group_starts,
+            pages=pages,
+            record_slots=record_slots,
+            max_group_rows=max_group_rows,
+            record_slot_count=self._record_slot_count,
+            retained_correction=correction,
+            retained_key=key,
+            retained_decay=decay,
+            replay_length=self._replay_length,
+            history_capacity=capacity,
+            num_heads=heads,
+            head_dim=dim,
+            recurrent_state_dtype=self._retained_state_dtype,
+        )
 
     def _prepare_prefill_state_inputs(
         self,
@@ -611,7 +623,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             layer_id: row for row, layer_id in enumerate(layer_ids)
         }
         self._replay_group_ids = tuple(self._state_groups())
-        self._replay_group_rows = {
+        group_rows = {
             group_id: row for row, group_id in enumerate(self._replay_group_ids)
         }
         with torch.inference_mode(False):
@@ -624,10 +636,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 device=self.device,
             )
             group_indices = torch.tensor(
-                [
-                    self._replay_group_rows[self._state_group_for(layer_id)]
-                    for layer_id in layer_ids
-                ],
+                [group_rows[self._state_group_for(layer_id)] for layer_id in layer_ids],
                 dtype=torch.int32,
                 device=self.device,
             )
@@ -690,34 +699,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
             )
             self._replay_descriptors = addresses
             self._replay_group_indices = group_indices
-            self._replay_commit_tables = torch.empty(
-                (len(self._replay_group_ids), 4),
-                dtype=torch.int64,
-                device=self.device,
-            )
-            self._replay_commit_pages = torch.empty(
-                len(self._replay_group_ids) * self.max_bs,
-                dtype=torch.int32,
-                device=self.device,
-            )
-            self._replay_commit_reads = torch.empty_like(self._replay_commit_pages)
-            self._replay_commit_steps = torch.empty(
-                self.max_bs, dtype=torch.int32, device=self.device
-            )
-            self._replay_record_metadata = torch.full(
-                (self.max_bs, 3), -1, dtype=torch.int64, device=self.device
-            )
-            self._replay_record_stamps = torch.full(
-                (
-                    len(layer_ids),
-                    self.max_bs,
-                    self.speculative_num_draft_tokens,
-                    2,
-                ),
-                -1,
-                dtype=torch.int64,
-                device=self.device,
-            )
             if first_state.is_cuda and not torch.cuda.is_current_stream_capturing():
                 # Compile the prepare launches before serving: one padding row
                 # over the null record row takes the serving signature and
@@ -734,92 +715,29 @@ class KdaAttnBackend(CapacityPrefillBackend):
                     torch.zeros(2, dtype=torch.int32, device=self.device),
                     self._decode_execution_slots[:1],
                 )
+                # Compile the retraction fold and reset launches before serving.
+                pad_page = torch.full(
+                    (1,), self.pad_slot_id, dtype=torch.int32, device=self.device
+                )
+                pad_slot = torch.zeros(1, dtype=torch.int32, device=self.device)
+                self._materialize_retained_rows(
+                    torch.zeros(
+                        len(self._replay_group_ids) + 1,
+                        dtype=torch.int32,
+                        device=self.device,
+                    ),
+                    pad_page,
+                    pad_slot,
+                    max_group_rows=1,
+                )
+                kda_reset_retained_length(
+                    self._replay_length,
+                    write_indices=pad_page,
+                    record_slots=pad_slot,
+                    page_count=self._state_page_count(),
+                )
 
         self._replay_workspace_ready = True
-
-    @override
-    def _verify_state_blocks(
-        self,
-        bs: int,
-        padded_bs: int,
-        block_tables: Mapping[str, torch.Tensor],
-        *,
-        pages_out: Mapping[str, torch.Tensor],
-        live_pages_out: Mapping[str, torch.Tensor] | None = None,
-    ) -> dict[str, torch.Tensor]:
-        # The scheduler names input and live pages in fixed table slots.
-        tables = super()._verify_state_blocks(
-            bs,
-            padded_bs,
-            block_tables,
-            pages_out=pages_out,
-            live_pages_out=live_pages_out,
-        )
-        if (
-            self._replay_commit_tables is not None
-            and self._replay_commit_tables.is_cuda
-        ):
-            rows = [tables[group] for group in self._replay_group_ids]
-            if any(
-                table.dtype != torch.int32 or table.stride(1) != 1 for table in rows
-            ):
-                raise ValueError(
-                    "KDA commit requires INT32 tables with contiguous columns"
-                )
-            # Packed tables can move without changing their relative geometry.
-            # Masking stopped rows allocates each table separately, so those
-            # offsets can change even when the batch shape stays the same.
-            table_base = rows[0]
-            table_descriptors = tuple(
-                (
-                    (table.data_ptr() - table_base.data_ptr())
-                    // table_base.element_size(),
-                    table.stride(0),
-                    table.shape[1],
-                    pages_out[group].data_ptr(),
-                )
-                for group, table in zip(self._replay_group_ids, rows, strict=True)
-            )
-            if table_descriptors != self._replay_commit_table_descriptors_host:
-                # Keep the forward thread ahead of the GPU. The pinned allocator
-                # retains this staging allocation until the async copy completes.
-                self._replay_commit_tables.copy_(
-                    torch.tensor(
-                        table_descriptors,
-                        dtype=torch.int64,
-                        device="cpu",
-                        pin_memory=True,
-                    ),
-                    non_blocking=True,
-                )
-                self._replay_commit_table_descriptors_host = table_descriptors
-        return tables
-
-    @override
-    def _prepare_verify_records(
-        self,
-        bs: int,
-        seq_lens: torch.Tensor,
-        draft_token_num: int,
-        req_pool_indices: torch.Tensor,
-    ) -> None:
-        self._decode_request_slots = req_pool_indices[:bs]
-        if self._replay_record_metadata is not None and seq_lens.is_cuda:
-            from tokenspeed_kernel.ops.attention.kda.vllm_recoverssm import (
-                prepare_recoverssm_metadata,
-            )
-
-            # Refresh the live rows before verify writes candidate records.
-            # A new generation prevents recovery from consuming an older
-            # round's records when the same workspace slots are reused.
-            self._replay_record_generation += 1
-            prepare_recoverssm_metadata(
-                seq_lens,
-                self._replay_record_metadata,
-                batch=bs,
-                generation=self._replay_record_generation,
-                draft_token_num=draft_token_num,
-            )
 
     @override
     def refresh_decode_metadata(
@@ -854,21 +772,22 @@ class KdaAttnBackend(CapacityPrefillBackend):
             self._decode_execution_slots[:bs].copy_(
                 self._execution_slots[num_extends : num_extends + bs]
             )
+            self._decode_request_slots = req_pool_indices[:bs]
+            self._verify_page_bank = (
+                self.state_in_tables[bs - 1],
+                self.state_out_tables[bs - 1],
+            )
             self._prepare_retained_history(bs, actual_bs)
+        else:
+            self._decode_request_slots = None
+            self._verify_page_bank = None
 
     def _prepare_retained_history(self, bs: int, actual_bs: int) -> None:
-        """Ready every layer's retained history for this round's verify.
+        """Ready every layer's retained history for verify in one cross-layer launch.
 
-        One launch for all layers, ordered after the refresh wrote the
-        round's pages and boundaries and before the forward.
-        Verify reads at most capacity - window records, so a request whose
-        shared count exceeds that overflows: every layer gets its source state
-        with the records applied in its live block, and the verify and the
-        commit apply none. Otherwise a request that moves to a private live
-        block gets its source state copied there in that group's layers, and
-        its records stay valid on top of it. The launch only reads the count;
-        the commit is its only writer in a decode round. Verify then reads
-        only live blocks, and never writes a block or a count.
+        Reads shared count ``H`` only: copies dense base into distinct live
+        blocks when fitting (``0 <= H <= C - T``), folds ``[0, H)`` when
+        overflowing (``C - T < H <= C``), or copies the base when invalid.
         """
         if not self._replay_descriptors.is_cuda:
             # CPU-only metadata tests run no kernels, as in the record refresh.
@@ -910,51 +829,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
         )
 
     @override
-    def _resolve_verify_commit_pages(
-        self, accepted_length: torch.Tensor, group_ids: Sequence[str]
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Use the shared resolver when no GPU replay workspace is available.
-        # Otherwise, plan all state groups in one launch after acceptance.
-        if self._replay_commit_tables is None or not accepted_length.is_cuda:
-            return super()._resolve_verify_commit_pages(accepted_length, group_ids)
-        from tokenspeed_kernel.ops.attention.kda.triton import (
-            commit_state_groups,
-        )
-
-        # Descriptor rows and output rows must refer to the same state groups.
-        if tuple(group_ids) != self._replay_group_ids:
-            raise ValueError(
-                "commit group order must match the prepared table descriptors"
-            )
-        assert self._replay_commit_reads is not None
-        assert self._replay_commit_pages is not None
-        assert self._replay_commit_steps is not None
-        tables, width, _ = self._verify_commit_ctx
-        batch = accepted_length.shape[0]
-        # Reuse fixed-capacity storage, packed for the current batch size.
-        # Returned views remain valid until the next planner call overwrites them.
-        pages = self._replay_commit_pages[: len(group_ids) * batch].view(
-            len(group_ids), batch
-        )
-        steps = self._replay_commit_steps[:batch]
-        # Preserve source page IDs for recovery and select destination pages
-        # from each group's live slot. Counts include the target token and are
-        # clamped to [1, width]. This plans the commit; it does not write states.
-        commit_state_groups(
-            accepted_length,
-            tables[self._replay_group_ids[0]],
-            self._replay_commit_tables,
-            batch_size=batch,
-            draft_tokens=width,
-            pages_out=pages,
-            reads_out=self._replay_commit_reads[: len(group_ids) * batch].view(
-                len(group_ids), batch
-            ),
-            steps_out=steps,
-        )
-        return pages, steps
-
-    @override
     def _ensure_verify_scratch(self, bs: int, draft_token_num: int) -> None:
         self._allocate_replay_workspace()
 
@@ -971,12 +845,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
             for tensor in (
                 self._replay_descriptors,
                 self._replay_group_indices,
-                self._replay_commit_tables,
-                self._replay_commit_pages,
-                self._replay_commit_reads,
-                self._replay_commit_steps,
-                self._replay_record_metadata,
-                self._replay_record_stamps,
                 self._decode_execution_slots,
             )
             if tensor is not None
@@ -1086,17 +954,13 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 raise ValueError("fused KDA convolution does not support a bias")
             # The registered kernel owns an absent gate's projection.
             split_producers = {"g_raw": None if g_raw is None else g_raw[:rows]}
-        # FP32 records belong to execution slots. Generation stamps index batch rows.
-        assert self._replay_record_metadata is not None
-        assert self._replay_record_stamps is not None
+        # FP32 records belong to execution slots.
         live_indices = self.forward_metadata.state_out_blocks_by_group[
             self._state_group_for(layer_id)
         ]
         retained_records = KdaRetainedRecords(
             history=self._retained_history(layer_id, live_indices),
             original_qkv=None if split else qkv[:rows, : mixed_qkv.shape[-1]],
-            metadata=self._replay_record_metadata[:batch_size],
-            stamps=self._replay_record_stamps[self._descriptor_row_by_layer[layer_id]],
             query_start_loc=self.forward_metadata.query_start_loc[: batch_size + 1],
         )
         num_value_heads = value_dim // attn_tp_size // head_v_dim
@@ -1136,55 +1000,39 @@ class KdaAttnBackend(CapacityPrefillBackend):
 
         _, draft_token_num, _ = ctx
         bs = accepted_length.shape[0]
-        group_ids = list(self._replay_group_ids or self._state_groups())
-        write_stack, steps = self._resolve_verify_commit_pages(
-            accepted_length, group_ids
-        )
+        # The refresh that armed ctx set the page bank, over the groups of the
+        # prepared descriptors (a pool publication resets both).
+        source_pages, live_pages = self._verify_page_bank
         metadata = (
             self._mixed_forward_metadata.decode
             if self._mixed_forward_metadata is not None
             else self.forward_metadata
         )
-        # The decode rows follow a mixed forward's extend rows in request_ends.
-        first_row = (
-            self._mixed_forward_metadata.num_extends
-            if self._mixed_forward_metadata is not None
-            else 0
-        )
         first_layer = self._state_layer_ids()[0]
         conv, state = self._state_components(first_layer)
-        if self._request_stopped is None or self._request_ends is None:
+        if self._request_stopped is None:
             raise RuntimeError(
-                "the KDA decode commit needs the request stop flags and ends "
+                "the KDA decode commit needs the request stop flags "
                 "(bind_request_stop_flags)"
             )
         correction, key, decay = self._retained_records.unbind(2)
-        # The planner clamps each active interval to at least one accepted
-        # token. Every layer of a request shares its count, which the second
-        # launch writes once from the round's acceptance. A request that
-        # ended in this forward has its records folded into its live block,
-        # which its finish publishes; if a layer that carried it rejects its
-        # commit, its row in request_ends says the block is incomplete.
+        # Reuse the refreshed [groups, padded_bs] page bank; launch 1 updates
+        # conv (and folds stopped requests), launch 2 publishes shared counts.
         self._batched_replay_kernel(
             descriptors=self._replay_descriptors,
             group_indices=self._replay_group_indices,
-            read_indices=self._replay_commit_reads[: len(group_ids) * bs].view(
-                len(group_ids), bs
-            ),
-            write_indices=write_stack,
-            accepted_length=steps,
+            read_indices=source_pages[:, :bs],
+            write_indices=live_pages[:, :bs],
+            accepted_length=accepted_length,
             query_start_loc=metadata.query_start_loc[: bs + 1],
             record_slots=self._decode_execution_slots[:bs],
             record_slot_count=self._record_slot_count,
-            record_metadata=self._replay_record_metadata[:bs],
-            record_stamps=self._replay_record_stamps,
             retained_correction=correction,
             retained_key=key,
             retained_decay=decay,
             replay_length=self._replay_length,
             request_slots=self._decode_request_slots[:bs],
             request_stopped=self._request_stopped,
-            request_ends=self._request_ends[first_row : first_row + bs],
             draft_token_num=draft_token_num,
             history_capacity=self._retained_capacity,
             num_heads=state.shape[1],
@@ -1196,6 +1044,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         )
         self._verify_commit_ctx = None
         self._decode_request_slots = None
+        self._verify_page_bank = None
         return
 
     @override

@@ -1243,7 +1243,9 @@ class _SituLaunchDouble:
         output,
         enable_pdl,
         do_finalize,
+        routing_metadata,
     ):
+        assert routing_metadata is None
         assert x is self.prepared_x
         assert hidden_states_scale.data_ptr() == self.prepared_scales.data_ptr()
         mode = "kernel_routing" if topk_ids is None else "precomputed_topk"
@@ -1286,6 +1288,8 @@ def _situ_backend(monkeypatch, calls, fail, tuning):
     monkeypatch.setattr(mxfp4_module, "_call_mxfp4_situ_moe", launch)
     monkeypatch.setattr(mxfp4_module, "mxfp8_quantize", quantizer)
     monkeypatch.setattr(mxfp4_module, "is_autotuning", lambda: tuning)
+    # The doubles keep routing inside the launch, as FlashInfer does without a tile.
+    monkeypatch.setattr(mxfp4_module, "_mxfp4_situ_routing_slot", lambda *args: None)
     return quantizer
 
 
@@ -1562,6 +1566,7 @@ def test_situ_shared_launcher_preserves_ep_routing_and_return_contract(
         output=output,
         enable_pdl=True,
         do_finalize=finalize,
+        routing_metadata=None,
     )
     assert len(fi.calls) == 1
     args = fi.calls[0]

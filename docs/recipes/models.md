@@ -812,6 +812,12 @@ Install `flash-linear-attention` for the KDA layers, as for
 [Kimi K3](#kimi-k3), then serve with the DSpark draft on 8 Blackwell GPUs.
 On 2 nodes of 4 Vera Rubin (SM107) GPUs it serves with
 `--kv-parallel-size 8 --decode-context-parallel-size 8` added.
+There, adding `--ep-size 2 --moe-tp-size 4`
+([mixed MoE TP and EP](../serving/parallelism.md#mixed-moe-tp-and-ep)) cut the
+decode step by 3 to 5% at 16 to 64 concurrent requests and the time to first
+token of 8k- and 16k-token prompts by about 3.5%, but it turns off the Kimi-K3
+decode chain, which needs MoE EP 1, so 8 concurrent requests decode about 8%
+slower.
 For a deployment on 2 nodes with 4 GPUs each, start each node with the command
 below plus
 `--nnodes 2 --node-rank <rank> --dist-init-addr <first-node>:<port>`, where
@@ -1270,6 +1276,70 @@ tokenspeed serve Qwen/Qwen3.8-27B-FP8 \
   --speculative-draft-model-path Qwen/Qwen3.8-27B-FP8 \
   --speculative-num-steps 3
 ```
+
+## Qwen4 MoE
+
+Serve a `qwen4_moe` or `qwen4_moe_text` checkpoint with `Qwen4MoeForCausalLM` or
+`Qwen4MoeForConditionalGeneration` in its `architectures` list:
+
+```bash
+ts serve --model /path/to/qwen4-moe
+```
+
+Set `--tensor-parallel-size` for the checkpoint and available GPUs. Pass
+`--speculative-algorithm MTP` to use the MTP head included in the checkpoint.
+TokenSpeed uses the same runtime as
+Qwen4-Exp for gated residuals, GDN, optional QSA and PLE, and the MoE layers.
+When Transformers has a Qwen4 MoE config parser or the checkpoint supplies
+trusted `AutoConfig` code, TokenSpeed uses the Transformers loader. Otherwise,
+TokenSpeed reads `config.json` with its built-in Qwen4 MoE configs. It can
+identify these configs by `model_type` or by the first `architectures` entry.
+The built-in configs use full rotary for text by default and preserve explicit
+RoPE settings, including legacy `rope_scaling` fields.
+For image and video requests, the serving frontend supplies Qwen-VL inputs.
+
+A QSA checkpoint needs `indexer_kv_heads=1` and an
+`indexer_budget / indexer_compress_ratio` of 512 or 2048.
+
+### Qwen4-35B-A3B
+
+Serve Qwen4-35B-A3B on a single NVIDIA Blackwell or Hopper GPU with a
+TokenSpeed build that supports Qwen4 MoE and NVFP4 KV cache. Use a checkpoint
+with QSA in both the target model and its MTP head. Host KVStore is enabled
+by default.
+
+#### FP8 weights
+
+The following command uses `flashinfer_trtllm` on Blackwell. On Hopper, set
+`--moe-backend flashinfer_cutlass`.
+
+```bash
+ts serve \
+    --model /path/to/Qwen4-35B-A3B-FP8 \
+    --trust-remote-code \
+    --tensor-parallel-size 1 \
+    --quantization fp8 \
+    --moe-backend flashinfer_trtllm \
+    --kv-cache-dtype nvfp4 \
+    --speculative-algorithm MTP \
+    --speculative-num-steps 3
+```
+
+#### BF16 weights
+
+```bash
+ts serve \
+    --model /path/to/Qwen4-35B-A3B \
+    --trust-remote-code \
+    --tensor-parallel-size 1 \
+    --moe-backend flashinfer_cutlass \
+    --kv-cache-dtype nvfp4 \
+    --speculative-algorithm MTP \
+    --speculative-num-steps 3
+```
+
+In both commands, replace `/path/to/Qwen4-35B-A3B...` with the local
+directory containing the corresponding FP8 or BF16 checkpoint.
 
 ## Qwen3.8 Flash Next
 

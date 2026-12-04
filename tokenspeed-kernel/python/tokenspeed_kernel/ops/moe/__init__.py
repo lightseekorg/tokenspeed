@@ -2405,6 +2405,10 @@ def moe_plan(
     supports_peer_weights = True in apply_spec.traits.get(
         "supports_peer_weights", frozenset({False})
     )
+    # The rank's partial needs only its EP expert range and its MoE TP weight shard.
+    supports_mixed_tp_ep = True in apply_spec.traits.get(
+        "supports_mixed_tp_ep", frozenset({False})
+    )
     sorted_route_rows = apply_spec.traits.get("sorted_route_rows", frozenset())
     sorted_route_block_sizes = apply_spec.traits.get(
         "sorted_route_block_size", frozenset()
@@ -2455,6 +2459,7 @@ def moe_plan(
         "supports_prequantized_input": supports_prequantized_input,
         "supports_fp8_per_tensor_input": supports_fp8_per_tensor_input,
         "supports_peer_weights": supports_peer_weights,
+        "supports_mixed_tp_ep": supports_mixed_tp_ep,
         "sorted_route_rows": sorted_route_rows,
         "sorted_route_block_size": next(iter(sorted_route_block_sizes), None),
         # All-to-all EP (DeepEP, Petit): each rank runs its own tokens'

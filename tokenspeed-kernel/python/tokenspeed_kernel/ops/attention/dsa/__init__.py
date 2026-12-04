@@ -793,6 +793,8 @@ def dsa_decode_projected_value(
     k_scale: float = 1.0,
     solution: str | None = None,
     slot_order: str,
+    fp8_out: torch.Tensor | None = None,
+    fp8_scales_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """:func:`dsa_decode` with the per-head value projection of its latent,
     ``mla_project_value(latent, value_weight, gate=gate, out=out)``: the key
@@ -805,12 +807,26 @@ def dsa_decode_projected_value(
         value_weight: Per-head projection ``[heads, R, value_head_dim]``.
         gate: Optional raw sigmoid gate ``[tokens, heads * value_head_dim]``.
         out: Contiguous ``[tokens, heads * value_head_dim]`` output.
+        fp8_out: Optional contiguous ``torch.float8_e4m3fn`` codes of
+            ``out``'s shape. With ``fp8_scales_out`` (given exactly when this
+            is) the leaf also quantizes the BF16 ``out`` rows per 128-column
+            group for an FP8 block-scale GEMM, bit for bit as the token-group
+            quantizer's reciprocal form does (scale ``max(amax, 1e-10) /
+            448``, codes ``clamp(x * (1 / scale))``). ``out`` is unchanged by
+            them. Every leaf of this op fills them in its own launch (on
+            gfx950, an epilogue of the projected reduction), so there is no
+            separate quantization; ``value_head_dim`` must be a multiple of
+            128.
+        fp8_scales_out: Optional contiguous FP32 ``[tokens, heads *
+            value_head_dim / 128]`` scales, one a row and group.
         Others: As for :func:`dsa_decode`.
 
     Returns:
-        ``out``, bit for bit what :func:`dsa_decode` then
-        :func:`mla_project_value` give. Raises ``NoKernelFoundError`` for a
-        size :func:`dsa_decode_projected_value_supported` refuses.
+        ``out``: what :func:`dsa_decode` then :func:`mla_project_value`
+        give, bit for bit where the leaf repeats both launches' rounding
+        (gfx950's grouped decode GEMM shape) and otherwise within a BF16
+        step (see the leaf). Raises ``NoKernelFoundError`` for a size
+        :func:`dsa_decode_projected_value_supported` refuses.
     """
     tokens, num_heads, head_dim = q.shape
     kernel = select_kernel(
@@ -869,6 +885,8 @@ def dsa_decode_projected_value(
             value_weight=value_weight,
             gate=gate,
             out=out,
+            fp8_out=fp8_out,
+            fp8_scales_out=fp8_scales_out,
             q_len_per_req=q_len_per_req,
             k_scale=k_scale,
             **slot_order_kwargs,

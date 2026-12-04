@@ -39,7 +39,15 @@ import torch.multiprocessing as mp
 
 @torch.no_grad()
 def _worker(
-    rank, world_size, rendezvous, kind, quantized, input_size, output_size, capacity
+    rank,
+    world_size,
+    rendezvous,
+    kind,
+    quantized,
+    input_size,
+    output_size,
+    capacity,
+    enable_pdl,
 ):
     # Keep optional CUDA implementation imports out of test discovery.
     from tokenspeed_kernel.ops.communication.cute_dsl import (
@@ -50,6 +58,7 @@ def _worker(
         cute_dsl_fused_fp8_dp_column_linear,
         cute_dsl_fused_fp8_dp_row_linear,
     )
+    from tokenspeed_kernel.platform import pdl_enabled
 
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.comm_ops import (
@@ -66,6 +75,7 @@ def _worker(
     launched_with_torchrun = rendezvous == "env://"
     local_rank = int(os.environ["LOCAL_RANK"]) if launched_with_torchrun else rank
     torch.cuda.set_device(local_rank)
+    pdl_enabled(enable_pdl)
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     device = torch.device("cuda", local_rank)
     dist.init_process_group(
@@ -376,12 +386,13 @@ def _launch_native_projection(
     kind,
     world_size,
     quantized,
+    enable_pdl,
     input_size,
     output_size,
     capacity,
     supported_arches,
 ):
-    args = (kind, quantized, input_size, output_size, capacity)
+    args = (kind, quantized, input_size, output_size, capacity, enable_pdl)
     if "TORCHELASTIC_RUN_ID" in os.environ:
         assert (
             int(os.environ["WORLD_SIZE"]) == world_size
@@ -405,20 +416,31 @@ def _launch_native_projection(
     ("kind", "world_size"),
     (("column", 2), ("column", 4), ("column", 8), ("row", 2), ("row", 4), ("row", 8)),
 )
-def test_native_bf16_tp_projection(tmp_path, kind, world_size):
+@pytest.mark.parametrize("enable_pdl", (False, True), ids=("pdl-off", "pdl-on"))
+def test_native_bf16_tp_projection(tmp_path, kind, world_size, enable_pdl):
     _launch_native_projection(
-        tmp_path, kind, world_size, False, 1024, 1024, 128, ((10, 0), (10, 3))
+        tmp_path,
+        kind,
+        world_size,
+        False,
+        enable_pdl,
+        1024,
+        1024,
+        128,
+        ((10, 0), (10, 3)),
     )
 
 
 @pytest.mark.parametrize("kind", ("column", "row"))
 @pytest.mark.parametrize("world_size", (2, 4, 8))
-def test_native_fp8_tp_projection_smoke(tmp_path, kind, world_size):
+@pytest.mark.parametrize("enable_pdl", (False, True), ids=("pdl-off", "pdl-on"))
+def test_native_fp8_tp_projection_smoke(tmp_path, kind, world_size, enable_pdl):
     _launch_native_projection(
         tmp_path,
         kind,
         world_size,
         True,
+        enable_pdl,
         1024,
         384 if kind == "row" else 1024,
         64,
@@ -428,5 +450,5 @@ def test_native_fp8_tp_projection_smoke(tmp_path, kind, world_size):
 
 def test_native_bf16_dsa_column_projection(tmp_path):
     _launch_native_projection(
-        tmp_path, "column", 4, False, 7168, 14592, 2048, ((10, 0), (10, 3))
+        tmp_path, "column", 4, False, True, 7168, 14592, 2048, ((10, 0), (10, 3))
     )

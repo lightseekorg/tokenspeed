@@ -715,20 +715,24 @@ class CommManager:
 
     # ---- Fused allreduce+norm ----
 
-    def use_all_reduce_norm_fusion(self) -> bool:
+    def use_all_reduce_norm_fusion(self, is_moe: bool) -> bool:
+        """Whether the ``is_moe`` layout's all-reduce may fuse with the next norm."""
         from tokenspeed.runtime.utils.env import global_server_args_dict
 
         # A query-sharded model's rows are never replicated at the
         # all-reduce boundary, so the fused all-reduce + norm has no place.
         return (
             not self.query_sharded
-            and self.use_all_reduce(self.is_moe)
+            and self.use_all_reduce(is_moe)
             and self.mapping.has_attn_tp
             and global_server_args_dict.get("enable_allreduce_fusion", False)
         )
 
     def should_fuse(self, num_tokens: int) -> bool:
-        """Whether this launch's fused all-reduce+norm kernel runs here.
+        """Whether this layer's all-reduces fuse with the following norm.
+
+        They fuse after attention, after the MLP (``post_mlp_fused`` then leaves
+        the reduction to the next layer's input norm) and at the final norm.
 
         The trainer-order switches veto it at the point that relies on the
         veto, not only in ``resolve_numerics``: the unfused boundary norm needs
@@ -736,12 +740,26 @@ class CommManager:
         MoE combine returns complete rows a fused all-reduce would sum
         ``tp_size`` times.
         """
+        return self._should_fuse(num_tokens, is_moe=self.is_moe)
+
+    def should_fuse_input(self, num_tokens: int) -> bool:
+        """Whether the input norm completes the producer's pending all-reduce.
+
+        The producer decided by its own layout: the previous layer in
+        ``post_mlp_fused``, so a layer whose MLP layout differs (a MoE layer
+        after a dense one) follows the previous layer's, not its own. The
+        first layer's producer is the embedding, which asks this predicate.
+        """
+        producer_is_moe = self.prev_is_moe if self.layer_id > 0 else self.is_moe
+        return self._should_fuse(num_tokens, is_moe=producer_is_moe)
+
+    def _should_fuse(self, num_tokens: int, *, is_moe: bool) -> bool:
         from tokenspeed.runtime.utils.env import global_server_args_dict
 
         if self.layer_boundary_norm == "unfused" or self.moe_combine_order == "slot":
             return False
         return (
-            self.use_all_reduce_norm_fusion()
+            self.use_all_reduce_norm_fusion(is_moe)
             and num_tokens > 0
             and num_tokens <= global_server_args_dict["comm_fusion_max_num_tokens"]
         )
@@ -751,10 +769,12 @@ class CommManager:
         norm: torch.nn.Module,
         hidden_states: torch.Tensor,
         residual: torch.Tensor,
+        *,
+        fuse_all_reduce: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Add the residual and normalize in one kernel (the fp32 sum feeds
-        the norm), fused with the all-reduce when the launch allows it."""
-        if self.should_fuse(hidden_states.shape[0]):
+        the norm), fused with the pending all-reduce when ``fuse_all_reduce``."""
+        if fuse_all_reduce:
             hidden_states, residual, *_ = norm.forward_with_allreduce_fusion(
                 self.mapping.attn.tp_rank,
                 self.mapping.attn.tp_group,
@@ -792,7 +812,10 @@ class CommManager:
             )
         else:
             hidden_states, residual = self._fused_add_norm(
-                self.input_layernorm, hidden_states, residual
+                self.input_layernorm,
+                hidden_states,
+                residual,
+                fuse_all_reduce=self.should_fuse_input(hidden_states.shape[0]),
             )
         return hidden_states, residual
 
@@ -800,12 +823,19 @@ class CommManager:
         """An add+norm inside a physical layer on ``input_layernorm`` (LongCat's
         second attention branch). Not a layer boundary, so it keeps the fused
         form under every ``--layer-boundary-norm``, as the trainer does."""
-        return self._fused_add_norm(self.input_layernorm, hidden_states, residual)
+        return self._fused_add_norm(
+            self.input_layernorm,
+            hidden_states,
+            residual,
+            fuse_all_reduce=self.should_fuse(hidden_states.shape[0]),
+        )
 
     def post_attn_reduce_norm(
         self, hidden_states: torch.Tensor, residual: torch.Tensor, ctx: ForwardContext
     ):
         if self.should_fuse(hidden_states.shape[0]):
+            # An RSAG -> AR switch: post_attn_comm would gather the residual too.
+            residual = self.gather_residual(residual, ctx)
             hidden_states, residual, *_ = (
                 self.post_attn_layernorm.forward_with_allreduce_fusion(
                     self.mapping.attn.tp_rank,

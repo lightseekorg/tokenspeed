@@ -53,9 +53,6 @@ const PENDING_ABORT_TTL: Duration = Duration::from_secs(300);
 /// request, in that forward or an earlier one (`REQUEST_ENDED` in
 /// `tokenspeed_kernel.ops.metadata.stop_conditions`); 0 while it runs.
 pub const REQUEST_ENDED: i32 = 1;
-/// The entry when the device ended the request but could not complete a
-/// decode state it defers (`REQUEST_ENDED_INCOMPLETE`).
-pub const REQUEST_ENDED_INCOMPLETE: i32 = 2;
 
 /// Owned, flat binary output. A row is borrowed only while committing this result.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -96,9 +93,9 @@ pub struct ForwardResult {
     pub output_token_cumulative_probs: Option<Vec<f64>>,
     /// Per-row NaN-guard flags; `None` with the guard off.
     pub nan_flags: Option<Vec<i32>>,
-    /// Per row, whether the device ended the request ([`REQUEST_ENDED`],
-    /// [`REQUEST_ENDED_INCOMPLETE`]) or not (0): what a cache that defers
-    /// decode state (`OutputProcessor::defers_decode_state`) publishes on.
+    /// Per row, whether the device ended the request ([`REQUEST_ENDED`]) or
+    /// not (0): what a cache that defers decode state
+    /// (`OutputProcessor::defers_decode_state`) publishes on.
     pub request_ends: Option<Vec<i32>>,
     /// P role: each row's sampled token and the drafter's candidates, the
     /// bootstrap payload a completed prompt's remote decode carries; `None`
@@ -429,10 +426,6 @@ pub enum CommitError {
     /// A decode row kept no token although its request runs.
     #[error("decode request {0} kept no token")]
     EmptyDecode(String),
-    /// The device ended a request but could not complete the decode state
-    /// it defers: the state its finish would publish lacks accepted tokens.
-    #[error("request {0} ended with a deferred decode state the device did not complete")]
-    IncompleteDecodeState(String),
     /// A cache that defers decode state needs the device's request ends.
     #[error("forward result lacks {0}")]
     MissingColumn(&'static str),
@@ -1775,9 +1768,6 @@ impl OutputProcessor {
                 && batch.extend_prefix_lens[i] + batch.input_lengths[i] < batch.prefill_lengths[i];
             let nan_flag = result.nan_flags.as_ref().is_some_and(|flags| flags[i] != 0);
             let request_end = result.request_ends.as_ref().map_or(0, |ends| ends[i]);
-            if request_end == REQUEST_ENDED_INCOMPLETE {
-                return Err(CommitError::IncompleteDecodeState(rid.to_owned()));
-            }
 
             let Some(state) = self.states.get_mut(rid) else {
                 // It ended while this forward was in flight. The forward still
@@ -5099,24 +5089,6 @@ mod tests {
             .unwrap();
         assert_eq!(c.outputs[0].finish_reason, Some("stop"));
         assert_eq!(c.events[1].kind, ForwardEventKind::Abort);
-    }
-
-    #[test]
-    fn a_state_the_device_could_not_complete_is_an_engine_error() {
-        // The device ended the request but rejected a layer's commit: the
-        // state its finish would publish lacks accepted tokens.
-        let mut p = deferring_processor(None);
-        register(&mut p, "s", 2, 10, &[7]);
-        p.commit(&batch(&[("s", 2, 0, 2)], 1), None, &result(&[3], &[1]))
-            .unwrap();
-        let error = p
-            .commit(
-                &batch(&[("s", 1, 0, 2)], 0),
-                None,
-                &ended(&[7], &[1], REQUEST_ENDED_INCOMPLETE),
-            )
-            .unwrap_err();
-        assert!(matches!(error, CommitError::IncompleteDecodeState(rid) if rid == "s"));
     }
 
     #[test]
