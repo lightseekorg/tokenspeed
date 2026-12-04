@@ -1590,6 +1590,7 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
 
     layer = Layer(
         layer_id=0,
+        monokernel=None,
         hc_attn_packed_weight=None,
         hc_ffn_packed_weight=None,
         ced_decoder_start=0 if kept is not None else 20,
