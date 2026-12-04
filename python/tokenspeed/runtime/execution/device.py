@@ -446,8 +446,8 @@ class DeviceHandle:
         forward_reloader: ForwardReloader | None = None,
         peer_outbox=None,
     ) -> None:
-        # Private by convention AND by absence: nothing below returns it.
         self._rebuild_peer_geometry = rebuild_peer_geometry
+        # Private by convention AND by absence: nothing below returns it.
         self._executor = executor
         # State commit fences (``ExecutionPlan.state_commit_fence``): each
         # one's ACK waits on an event behind its plan's retraction commits.

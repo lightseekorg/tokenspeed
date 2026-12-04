@@ -778,6 +778,17 @@ impl Attempt {
                     if let Some(p) = self.plan.take() {
                         let metrics = meter.map(|(m, rank)| (m, self.lookup.holder.as_str(), rank));
                         self.job = reads.and_then(|w| {
+                            // The native engine caches descriptors by address.
+                            // A new holder can reuse a port even after the old holder
+                            // drained. Fall back without submitting any reads.
+                            if self.require_retirement
+                                && !w.claim_sessions(
+                                    &self.key.as_ref().expect("granted read has a key").holder,
+                                    &p.reads,
+                                )
+                            {
+                                return None;
+                            }
                             w.submit_member_observed(
                                 p.reads,
                                 p.pushes,

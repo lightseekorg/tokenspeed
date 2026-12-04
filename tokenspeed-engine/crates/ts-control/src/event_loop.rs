@@ -747,6 +747,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// A scheduler resume cancels memory calls at the next common gate.
     cancel_memory: bool,
     peer_release_deadline: Option<Instant>,
+    /// The first round checks that every rank takes the same Peer memory path.
+    mixed_peer_memory: Option<bool>,
     /// Accepted cache clear waiting for native completions between rounds.
     cache_clear_started: Option<Instant>,
     /// Warm-up drives its clear directly between serving rounds, without a
@@ -800,6 +802,8 @@ struct MemoryCall {
 
 /// Bound the wait for independently delivered control calls, before any drain.
 const MEMORY_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const MIXED_PEER_MEMORY: &str =
+    "remappable Peer KV must be enabled on every rank in the memory domain or on none";
 
 /// What a round starts from, the same on every replica member.
 struct Relayed {
@@ -881,6 +885,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             memory_calls: VecDeque::new(),
             cancel_memory: false,
             peer_release_deadline: None,
+            mixed_peer_memory: None,
             cache_clear_started: None,
             startup_cache_clear: false,
             deferred_flushes: 0,
@@ -1101,6 +1106,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         stop_requested: bool,
         submitted: Vec<EngineRequest>,
     ) -> Result<bool, LoopError> {
+        if self.mixed_peer_memory.is_none() {
+            self.check_memory_participation()?;
+        }
         // Hand off to a waiting peer servicer even in rounds with no device,
         // transfer, collective, or frontend wait. With no waiter this costs
         // one atomic read.
@@ -2710,6 +2718,25 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(result[0] != 0)
     }
 
+    fn check_memory_participation(&mut self) -> Result<(), LoopError> {
+        let coordinated = self.config.controls.replica_memory_transitions;
+        let remappable = self.peer.as_ref().is_some_and(Peer::follows_memory);
+        let (mesh, domain) = self.ranks.memory_domain();
+        let counts = mesh.all_reduce(
+            domain,
+            &[i64::from(coordinated), i64::from(remappable)],
+            Reduce::Sum,
+        )?;
+        let ranks = domain.size() as i64;
+        if (counts[0] != 0 && counts[0] != ranks) || (counts[0] == 0 && counts[1] != 0) {
+            return Err(LoopError::Control(
+                "all ranks in the memory domain must use the same memory transition protocol. Remappable Peer KV requires coordinated transitions".into(),
+            ));
+        }
+        self.mixed_peer_memory = Some(counts[1] != 0 && counts[1] != ranks);
+        Ok(())
+    }
+
     /// Match at the common gate before any participant pauses or touches its allocator.
     fn prepare_memory_call(&mut self) -> Result<bool, LoopError> {
         let call = self
@@ -2772,7 +2799,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if peer_kv {
             self.restore_peer_registration()?;
         }
-        self.controls.finish_resume_with_dispatch(&tags, !peer_kv);
+        self.controls.finish_resume(&tags);
         Ok(false)
     }
 
@@ -3500,6 +3527,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         self.controls.cancel_memory_release(&message);
                         return Ok(());
                     }
+                    self.controls.hold_dispatch_after_memory_resume();
                 }
                 if clears_kv {
                     let cleared = self.scheduler.clear_l1_cache();
@@ -3603,6 +3631,29 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// Act on a control operation as it arrives.
     fn control(&mut self, request: ControlRequest) -> Result<(), LoopError> {
+        if self.mixed_peer_memory == Some(true) {
+            match &request {
+                ControlRequest::ReleaseMemoryOccupation(_) => {
+                    self.controls
+                        .refuse_memory_transition(true, MIXED_PEER_MEMORY);
+                    return Ok(());
+                }
+                ControlRequest::ResumeMemoryOccupation(_) => {
+                    self.controls
+                        .refuse_memory_transition(false, MIXED_PEER_MEMORY);
+                    return Ok(());
+                }
+                op if control::is_weight_load(op) => {
+                    self.controls.reply(control::gated_reply(
+                        op,
+                        false,
+                        MIXED_PEER_MEMORY.to_owned(),
+                    ));
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         // A shared L2 pool has no weight version: its pages would be read
         // back under weights or a forward that did not compute them. Such an
         // operation is refused here, before it drains or flushes anything.

@@ -3112,26 +3112,47 @@ class ServerArgs:
             self.peer_prefix_landing_tier,
             ("device", "host"),
         )
-        if self.enable_memory_saver and (
-            self.device != "npu"
-            or self.disaggregation_mode not in ("prefill", "decode")
-            or self.mapping.attn.tp_size != 1
-            or self.mapping.attn.kvp_size != 1
-            or self.peer_prefix_landing_tier != "device"
-            or self.weight_memory_policy != "discard"
-            or self.model_update_config is None
-            or self.speculative_algorithm != "DFLASH"
-            or self.model_update_draft_weights != "retain"
-            or not self.weight_version.strip()
-            or self.weight_version.strip() == "default"
-            or self.disk_tier_paths is not None
-            or self.shared_l2_config is not None
-        ):
-            raise ValueError(
-                "Peer memory saver requires Ascend P/D TP1/KVP1, Device landing, "
-                "discard policy, DFlash draft retain, an explicit weight version "
-                "and Model Updater, with local cache tiers"
-            )
+        if self.enable_memory_saver:
+            weight_version = self.weight_version.strip()
+            missing = [
+                requirement
+                for supported, requirement in (
+                    (self.device == "npu", "Ascend"),
+                    (
+                        self.disaggregation_mode in ("prefill", "decode"),
+                        "a Prefill or Decode worker",
+                    ),
+                    (
+                        self.mapping.attn.tp_size == self.mapping.attn.kvp_size == 1,
+                        "one member per replica (attention TP1/KVP1)",
+                    ),
+                    (
+                        self.peer_prefix_landing_tier == "device",
+                        "--peer-prefix-landing-tier device",
+                    ),
+                    (
+                        self.weight_memory_policy == "discard",
+                        "--weight-memory-policy discard",
+                    ),
+                    (self.model_update_config is not None, "--model-update-config"),
+                    (self.speculative_algorithm == "DFLASH", "DFlash speculation"),
+                    (
+                        self.model_update_draft_weights == "retain",
+                        "--model-update-draft-weights retain",
+                    ),
+                    (
+                        weight_version not in ("", "default"),
+                        "an explicit --weight-version",
+                    ),
+                    (
+                        self.disk_tier_paths is None and self.shared_l2_config is None,
+                        "local Device/Host cache tiers",
+                    ),
+                )
+                if not supported
+            ]
+            if missing:
+                raise ValueError("Peer memory saver requires " + ", ".join(missing))
         unsupported = [
             setting
             for setting, refused in (

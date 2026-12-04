@@ -24,6 +24,7 @@
 //! thread, each job reporting once all of it retired.
 
 use std::{
+    collections::HashMap,
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -38,6 +39,7 @@ use parking_lot::Mutex;
 use crate::peer::{
     geometry::Spans,
     push::{PagePusher, PushOutcome, PushTarget},
+    v1::Generation,
 };
 
 /// What moves a read's bytes.
@@ -303,6 +305,8 @@ pub struct Reads {
     active: Arc<AtomicUsize>,
     jobs: Option<mpsc::Sender<MemberJob>>,
     workers: Vec<thread::JoinHandle<()>>,
+    /// Owners whose address may already be cached by the current native engine.
+    session_owners: Mutex<HashMap<String, Generation>>,
 }
 
 impl Reads {
@@ -322,6 +326,7 @@ impl Reads {
             active: Arc::default(),
             jobs: Some(jobs),
             workers: Vec::with_capacity(concurrency.get()),
+            session_owners: Mutex::new(HashMap::new()),
         };
         for index in 0..concurrency.get() {
             let (reader, pusher, incoming) = (reader.clone(), pusher.clone(), incoming.clone());
@@ -341,6 +346,27 @@ impl Reads {
 
     pub(super) fn idle(&self) -> bool {
         self.active.load(Ordering::Acquire) == 0
+    }
+
+    pub(super) fn claim_sessions(&self, holder: &Generation, batches: &[(String, Spans)]) -> bool {
+        let mut owners = self.session_owners.lock();
+        for (session, _) in batches {
+            if let Some(owner) = owners.get(session) {
+                if owner != holder {
+                    tracing::debug!(%session, ?owner, ?holder, "peer transport address reused");
+                    return false;
+                }
+            } else {
+                owners.insert(session.clone(), holder.clone());
+            }
+        }
+        true
+    }
+
+    /// The old native engine and all its reads have retired.
+    pub(super) fn reset_sessions(&mut self) {
+        debug_assert!(self.idle());
+        self.session_owners.get_mut().clear();
     }
 
     /// Queue this member's entire negotiated plan after its destination fence.

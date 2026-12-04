@@ -304,6 +304,9 @@ pub struct Controls {
     drain: Option<Drain>,
     /// Memory regions released.
     released: Vec<String>,
+    /// Releasing remappable Peer KV requires the caller to resume dispatch
+    /// after both P/D endpoints wake, even if the regions wake separately.
+    dispatch_resume_required: bool,
     /// A release was accepted and has not freed its regions or failed.
     release_pending: bool,
     /// The admission state to restore if a coordinated release is refused.
@@ -364,6 +367,7 @@ impl Controls {
             state: PauseState::Unpaused,
             drain: None,
             released: Vec::new(),
+            dispatch_resume_required: false,
             release_pending: false,
             release_prior_pause: None,
             reload_pending: false,
@@ -631,15 +635,14 @@ impl Controls {
         self.reply(release_reply(true, ""));
     }
 
-    /// Memory regions were resumed.
-    pub fn finish_resume(&mut self, tags: &[String]) {
-        self.finish_resume_with_dispatch(tags, true);
+    pub(crate) fn hold_dispatch_after_memory_resume(&mut self) {
+        self.dispatch_resume_required = true;
     }
 
-    /// The caller resumes dispatch after both P/D endpoints wake.
-    pub(crate) fn finish_resume_with_dispatch(&mut self, tags: &[String], dispatch: bool) {
+    /// Memory regions were resumed.
+    pub fn finish_resume(&mut self, tags: &[String]) {
         self.released.retain(|tag| !tags.contains(tag));
-        if dispatch && !tags.is_empty() && self.released.is_empty() {
+        if !self.dispatch_resume_required && !tags.is_empty() && self.released.is_empty() {
             // Fully awake: schedule again.
             self.state = PauseState::Unpaused;
         }
@@ -916,6 +919,7 @@ impl Controls {
             None => {}
         }
         self.state = PauseState::Unpaused;
+        self.dispatch_resume_required = false;
         self.abort_all = false;
         self.cancel_unscheduled = false;
         self.reply(resume_reply(true, ""));

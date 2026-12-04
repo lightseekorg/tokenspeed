@@ -248,6 +248,7 @@ impl Peer {
     }
 
     pub(crate) fn install_registration(&mut self, layout: Arc<registered::Replica>) {
+        self.reads.lock().reset_sessions();
         self.control.lock().install_layout(layout);
         self.unregister_started = false;
     }

@@ -2508,8 +2508,7 @@ fields. Once the Decode worker evicts those pages, it cannot serve them.
 
 Peer sharing is refused with
 `--kvstore-storage-backend`, `--pipeline-parallel-size > 1`,
-`--query-context-parallel-size > 1` and `--enable-memory-saver` (releasing
-Device KV memory invalidates registered Mooncake MRs). KV-page sharding
+`--query-context-parallel-size > 1`. KV-page sharding
 requires the [sharded peer protocol](../rfcs/0004-peer-prefix-sharing.md).
 RDMA devices come from `--disaggregation-ib-device`. Replicas read
 each other within one namespace when their configured model and draft revisions,
@@ -2519,6 +2518,14 @@ startup, rank 0 warns if the version is left at its default and any loaded targe
 or draft revision is unpinned. Live peers trust the configured versions.
 A flushed weight update must name its `weight_version`,
 which moves the namespace, as it does for L3.
+
+With `--enable-memory-saver`, the supported configuration is Ascend Prefill
+or Decode with a single member per replica (attention TP1/KVP1), Device
+landing and local cache tiers. It uses a model recipe with a transferable
+cache ABI, DFlash draft retention, target weight discard and an explicit
+weight version with the WeightStore updater. After releasing Peer KV, call
+`resume_scheduler` after restoring all memory regions on both P/D endpoints.
+Separate calls to restore KV and graph memory leave scheduler dispatch paused.
 
 ### Local Disk tier
 
