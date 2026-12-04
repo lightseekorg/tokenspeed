@@ -256,7 +256,69 @@ int64_t attn_res_fwd_plan(int64_t tokens, int64_t num_blocks, bool has_delta,
                                     has_out_norm, dev, attn_res_fwd_grid_size(dev));
 }
 
+// TP8 all-reduce of ``partial`` [T, H] (FlashInfer BT's owner sum) feeding attn_res_fwd_out_norm
+// in one launch. ``recv`` [8, R, H] and ``gather`` [>= T, H] are this rank's Lamport mailboxes,
+// ``recv_peers`` int64 [8] every rank's ``recv`` address and ``gather_multicast`` the
+// multicast address of every ``gather``. With ``has_delta`` the reduced rows are added
+// into ``layer_residual`` [T, H] in place, else they are written to it.
+void attn_res_junction(TensorView partial, TensorView recv, TensorView recv_peers,
+                       TensorView gather, int64_t gather_multicast, int64_t rank,
+                       TensorView layer_residual, bool has_delta, TensorView block_residual,
+                       TensorView res_weight, TensorView rms_weight, TensorView out_norm_weight,
+                       TensorView output, int64_t num_blocks, double rms_eps, bool enable_pdl) {
+  cudaSetDevice(partial.device().device_id);
+  const int64_t T = partial.size(0);
+  const int N = static_cast<int>(num_blocks) + 1;
+  TVM_FFI_ICHECK(N >= 1 && N <= 12) << "attn_res_junction: N=" << N << " must be in [1, 12]";
+  TVM_FFI_ICHECK_EQ(partial.ndim(), 2) << "attn_res_junction: partial must be [T, H]";
+  TVM_FFI_ICHECK_EQ(partial.size(1), 7168) << "attn_res_junction: H must be 7168";
+  TVM_FFI_ICHECK(T >= 1 && T <= gather.size(0)) << "attn_res_junction: T exceeds the mailbox";
+  TVM_FFI_ICHECK_EQ(recv.ndim(), 3) << "attn_res_junction: recv must be [8, R, H]";
+  TVM_FFI_ICHECK_EQ(recv.size(0), 8) << "attn_res_junction: the junction reduces over 8 ranks";
+  TVM_FFI_ICHECK(8 * recv.size(1) >= T) << "attn_res_junction: T exceeds the receive slots";
+  TVM_FFI_ICHECK_EQ(recv_peers.numel(), 8) << "attn_res_junction: recv_peers must hold 8 ranks";
+  TVM_FFI_ICHECK(rank >= 0 && rank < 8) << "attn_res_junction: rank must be in [0, 8)";
+  TVM_FFI_ICHECK_EQ(layer_residual.ndim(), 2) << "attn_res_junction: layer_residual must be [T, H]";
+  TVM_FFI_ICHECK_EQ(layer_residual.size(0), T) << "attn_res_junction: layer_residual must have T rows";
+  TVM_FFI_ICHECK_EQ(block_residual.ndim(), 3) << "attn_res_junction: block_residual must be [K, T, H]";
+  TVM_FFI_ICHECK(num_blocks <= block_residual.size(0) && block_residual.size(1) == T)
+      << "attn_res_junction: block_residual must hold num_blocks snapshots of T rows";
+  TVM_FFI_ICHECK(T * 7168 <= std::numeric_limits<int>::max())
+      << "attn_res_junction: the block-residual stride must fit in int32";
+  for (TensorView tensor : {partial, recv, gather, layer_residual, block_residual, res_weight,
+                            rms_weight, out_norm_weight, output}) {
+    TVM_FFI_ICHECK_EQ(encode_dlpack_dtype(tensor.dtype()), bfloat16_code)
+        << "attn_res_junction: tensors must be bf16";
+    CHECK_CONTIGUOUS(tensor);
+  }
+  TVM_FFI_ICHECK_EQ(output.numel(), T * 7168) << "attn_res_junction: output must be [T, H]";
+  const JunctionArgs args{
+      reinterpret_cast<const bf16_t*>(partial.data_ptr()),
+      reinterpret_cast<bf16_t*>(recv.data_ptr()),
+      reinterpret_cast<const long long*>(recv_peers.data_ptr()),
+      reinterpret_cast<bf16_t*>(gather.data_ptr()),
+      static_cast<long long>(gather_multicast),
+      static_cast<int>(rank),
+      static_cast<int>(T),
+      static_cast<int>(recv.size(1)),
+      N > 1 ? reinterpret_cast<const bf16_t*>(block_residual.data_ptr()) : nullptr,
+      reinterpret_cast<bf16_t*>(layer_residual.data_ptr()),
+      reinterpret_cast<const bf16_t*>(res_weight.data_ptr()),
+      reinterpret_cast<const bf16_t*>(rms_weight.data_ptr()),
+      reinterpret_cast<const bf16_t*>(out_norm_weight.data_ptr()),
+      reinterpret_cast<bf16_t*>(output.data_ptr()),
+      7168,
+      static_cast<int>(T * 7168),
+      static_cast<float>(rms_eps)};
+  const int dev = partial.device().device_id;
+  const cudaError_t status =
+      run_attn_res_junction(args, N, has_delta, dev, get_stream(partial.device()), enable_pdl);
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "attn_res_junction: launch failed: " << cudaGetErrorString(status);
+}
+
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_fwd, attn_res_fwd);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_fwd_out_norm, attn_res_fwd_out_norm);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_fwd_on, attn_res_fwd_on);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_fwd_plan, attn_res_fwd_plan);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_junction, attn_res_junction);

@@ -20,7 +20,8 @@
  * SOFTWARE.
  *
  * Token-parallel AttnRes forward (attn_res_fwd_token.cu): one cluster of
- * ``cluster`` (1, 2 or 4) CTAs per token, bit-identical to online v2.
+ * ``cluster`` (1, 2 or 4) CTAs per token, bit-identical to online v2. The
+ * junction variant runs the TP8 all-reduce of the layer residual first.
  */
 #pragma once
 
@@ -39,3 +40,33 @@ cudaError_t run_attn_res_fwd_token(const bf16_t* block_residual, bf16_t* layer_r
                                    int N, int T, int block_stride_m, int block_stride_r,
                                    float rms_eps, int cluster, int dev,
                                    cudaStream_t stream, bool enable_pdl);
+
+// One junction launch: this rank's ``partial`` [T, H] rows are all-reduced over 8 ranks
+// through symmetric mailboxes, then mixed as attn_res_fwd with the output norm.
+struct JunctionArgs {
+  const bf16_t* partial;
+  bf16_t* recv;                 // this rank's receive slots [8, recv_rows, H]
+  const long long* recv_peers;  // every rank's ``recv`` address, by rank
+  bf16_t* gather;               // this rank's reduced rows [>= T, H]
+  long long gather_multicast;   // multicast address of every rank's ``gather``
+  int rank;
+  int T;
+  int recv_rows;
+  const bf16_t* block_residual;
+  bf16_t* layer_residual;
+  const bf16_t* res_weight;
+  const bf16_t* rms_weight;
+  const bf16_t* output_norm_weight;
+  bf16_t* output;
+  int block_stride_m;
+  int block_stride_r;
+  float rms_eps;
+};
+
+// CTAs of the junction kernel device ``dev`` keeps resident at once, into ``ctas``.
+cudaError_t attn_res_junction_resident_ctas(int N, bool has_delta, int dev, int* ctas);
+
+// Launches on ``dev``, which must be the current device; the reduced rows are a delta
+// for ``layer_residual`` with ``has_delta``, else its new rows.
+cudaError_t run_attn_res_junction(const JunctionArgs& args, int N, bool has_delta, int dev,
+                                  cudaStream_t stream, bool enable_pdl);
