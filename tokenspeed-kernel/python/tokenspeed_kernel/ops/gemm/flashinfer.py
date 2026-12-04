@@ -1086,10 +1086,8 @@ if _bf16_splitk is not None:
 TGV_DECODE_MIN_M = 32
 TGV_DECODE_MAX_M = 512
 # Measured on GB300 against cuBLASLt in a captured PDL chain (an RMSNorm, then
-# this GEMM on a weight cold in L2): with K in this window TGV was faster on
-# most shapes; outside it, it lost on many shapes, down to 0.73x cuBLASLt's
-# speed: at K of 512 to 1024, at K >= 4096 with few weight rows, and on some
-# shapes at K = 1536.
+# this GEMM on a weight cold in L2): below this K, TGV lost on many shapes, down
+# to 0.73x cuBLASLt's speed at K of 512 to 1024 and on some shapes at K = 1536.
 TGV_DECODE_MIN_K = 2048
 # K-columns a pipeline stage holds (FlashInfer's _TGV_CUTE_EXT_CTA_K).
 TGV_CTA_K = 128
@@ -1097,7 +1095,7 @@ TGV_CTA_K = 128
 TGV_DECODE_TILE_ROWS = (16, 32, 64, 128)
 # Pipeline bytes a grid may stage; above it, larger grids lost on a 212-SM GPU.
 TGV_DECODE_STAGED_BYTES = 36 << 20
-# Weight rows per SM below which TGV lost on GEMMs that stream most of K.
+# Rows per SM below which TGV lost when most of K streams (on GB300 too, at K >= 4096).
 TGV_DECODE_MIN_ROWS_PER_SM = 10
 
 
