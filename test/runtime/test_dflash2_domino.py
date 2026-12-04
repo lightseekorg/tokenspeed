@@ -920,6 +920,7 @@ def _sampling_drafter(monkeypatch, device: torch.device) -> tuple:
     backend.prepare_step([2, 1], [2, 1], params, verify)
     drafter.runtime_states, drafter.input_buffers = states, buffers
     drafter.spec_num_tokens, drafter.device = verify, device
+    drafter._shares_dp_head = False
     drafter.logits_processor = SimpleNamespace(require_full_vocab_logits=lambda: None)
     drafter.bind_sampling_backend(backend)
     return drafter, states
