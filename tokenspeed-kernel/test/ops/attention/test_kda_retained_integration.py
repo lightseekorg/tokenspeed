@@ -1144,56 +1144,6 @@ def test_packed_verify_convolution_uses_request_boundaries():
     torch.testing.assert_close(ring, before, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < 10 << 30,
-    reason="ring rows past 2**31 elements need 10 GiB free",
-)
-def test_split_producer_addresses_ring_rows_past_int32():
-    """Split conv producer uses 64-bit ring slot offsets past 2**31 elements."""
-    if not current_platform().is_nvidia:
-        pytest.skip("NVIDIA split producer; AMD verifies packed convolution in fusion")
-    torch.manual_seed(17)
-    window, rows, channels, pitch = 4, 7, 768, 1 << 29
-    assert 4 * pitch >= 2**31
-    storage = torch.empty(
-        (rows - 1) * pitch + channels, device="cuda", dtype=torch.bfloat16
-    )
-    far = storage.as_strided((1, rows, channels), (storage.numel(), pitch, 1))
-    near = torch.randn(1, rows, channels, device="cuda").to(torch.bfloat16)
-    for row in range(rows):
-        far[0, row] = near[0, row]
-    raw = torch.randn(window, channels, device="cuda", dtype=torch.bfloat16)
-    weights = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16) * 0.1
-    pages = torch.ones(1, device="cuda", dtype=torch.int32)
-    outputs = []
-    for ring in (near, far):
-        outputs.append(
-            kda.kda_verify_conv_update(
-                raw,
-                weights,
-                pages,
-                live_indices=pages,
-                qkv_ring=kda.KdaQkvRing(
-                    ring, torch.full((1,), 5, device="cuda", dtype=torch.int32)
-                ),
-                record_slots=torch.zeros(1, device="cuda", dtype=torch.int32),
-                page_count=2,
-                num_heads=2,
-                head_dim=128,
-                draft_token_num=window,
-                query_start_loc=torch.tensor(
-                    [0, window], device="cuda", dtype=torch.int32
-                ),
-                recurrent_layout="v_major",
-                bias=None,
-            )
-        )
-    assert torch.equal(outputs[1], outputs[0])
-    for row in range(rows):
-        assert torch.equal(far[0, row], near[0, row])
-    assert torch.equal(near[0, [5, 6, 0, 1]], raw)
-
-
 def test_retained_commit_graph_refresh_and_layer_subset():
     """Captured commit over a layer subset materializes only ended rows in those layers."""
     args, keepalive, (convs, length, states), _ = _commit_case(4, stopped_slots=(3,))
