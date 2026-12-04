@@ -20,6 +20,8 @@
 
 """GFX950 Gluon Qwen4 hyper-connection kernels."""
 
+from unittest import mock
+
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.residual import torch_hyperconnection_mix
@@ -35,6 +37,7 @@ from tokenspeed_kernel.ops.residual import (  # noqa: E402
 from tokenspeed_kernel.profiling import ShapeCapture  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950 import hyperconnection  # noqa: E402
 
+MAX_ROWS = hyperconnection.MAX_ROWS
 HC_COUNT = 4
 HIDDEN_SIZE = 2560
 LOWRANK = 320
@@ -92,19 +95,39 @@ def _fp64_reference(normalized, projection, up, projection_scale):
     )
 
 
-# Up to MAX_ROWS (192) rows run the split-K pair; larger batches run the GEMM
+# Up to MAX_ROWS (512) rows run the split-K pair; larger batches run the GEMM
 # down projection and the pipelined up projection, including partial tiles.
 def _epilogue_cases():
-    """Both sides of each split-K row bucket's bound (<= 16, <= 32, up to
-    MAX_ROWS), then one partial, two whole and a multi-tile partial 128-row
-    tile past it, with and without the inject rows, padded or not; the
+    """Both sides of the decode up bound (16) and of the down/up row buckets,
+    MAX_ROWS itself, then one partial, two whole and a multi-tile partial
+    128-row tile past it, with and without the inject rows, padded or not; the
     projection scale, a runtime multiplier, once per weight layout."""
     cases = []
     # Serving stores the projection padded to eight rows (324 -> 328).
     for padded in (True, False):
         for projection_rows in (LOWRANK + HC_COUNT, LOWRANK):
             for scale, rows_list in (
-                (1.0, (1, 16, 17, 32, 33, 192, 193, 256, 1000)),
+                (
+                    1.0,
+                    (
+                        1,
+                        16,
+                        17,
+                        24,
+                        25,
+                        48,
+                        49,
+                        64,
+                        65,
+                        192,
+                        193,
+                        320,
+                        321,
+                        512,
+                        513,
+                        1000,
+                    ),
+                ),
                 (0.25, (33,)),
             ):
                 for rows in rows_list:
@@ -151,7 +174,7 @@ def test_mix_dispatch_and_float16():
     capture.enabled = True
     capture.clear()
     try:
-        for rows in (1, 64, 192, 193, 4096):
+        for rows in (1, 64, 512, 513, 4096):
             _mix(_inputs(rows, LOWRANK + HC_COUNT, torch.float16, seed=5), None)
         names = [record.kernel_name for record in capture._records]
     finally:
@@ -159,7 +182,7 @@ def test_mix_dispatch_and_float16():
         capture.clear()
     # Decode and prefill batches select the same kernel.
     assert names == ["gluon_hyperconnection_mix_gfx950"] * 5
-    for rows in (48, 300):
+    for rows in (48, 300, 500):
         inputs = _inputs(rows, LOWRANK + HC_COUNT, torch.float16, seed=6)
         mixed, _ = _mix(inputs, "gluon_hyperconnection_mix_gfx950")
         exact_mixed, _ = _fp64_reference(*inputs, 1.0)
@@ -246,7 +269,7 @@ def test_mix_supports_rank_tails_that_fill_an_mfma_step(tail):
 
 
 def test_mix_row_count_does_not_recompile():
-    inputs = _inputs(256, LOWRANK + HC_COUNT, torch.bfloat16, seed=11)
+    inputs = _inputs(MAX_ROWS, LOWRANK + HC_COUNT, torch.bfloat16, seed=11)
 
     def run(rows):
         normalized, projection, up = inputs
@@ -261,14 +284,17 @@ def test_mix_row_count_does_not_recompile():
             1.0,
         )
 
-    # Row buckets (<= 16, <= 32, larger) select the tile shape.
-    for rows in (16, 32, 64):
+    # One representative per down bucket (<= 24, 48, 128, 192, 320, larger) and
+    # up bucket (decode up <= 16, then <= 64, 192, MAX_ROWS) selects each tile
+    # shape; everything else is a runtime row count.
+    for rows in (16, 24, 48, 128, 192, 320, MAX_ROWS):
         run(rows)
     with assert_no_triton_compile(
-        hyperconnection.gluon_hyperconnection_mix_gfx950,
+        hyperconnection.gluon_hc_down_pipelined_gfx950,
         hyperconnection.gluon_hyperconnection_mix_up_gfx950,
+        hyperconnection.gluon_hyperconnection_mix_up_prefill_gfx950,
     ):
-        for rows in (1, 3, 15, 17, 31, 33, 63, 65, 150, 192):
+        for rows in (1, 3, 15, 17, 31, 33, 63, 65, 150, 191, 257, 333, 511):
             run(rows)
 
 
@@ -338,3 +364,136 @@ def test_prefill_up_projection_offsets_past_int32():
     )
     expected = _prefill_up_reference(tail_activated, up, tail_normalized)
     torch.testing.assert_close(mixed[-checked:].float(), expected, rtol=8e-3, atol=4e-3)
+
+
+def _down_reference(normalized, projection, projection_scale, dtype):
+    """FP64 projection rounded to ``dtype`` like a standalone GEMM, then
+    scale, SiLU (activation) and the raw scaled inject logits."""
+    value = (normalized.double() @ projection.double().T).to(dtype).float()
+    value = value * projection_scale
+    return torch.nn.functional.silu(value), value
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("padded", [True, False])
+@pytest.mark.parametrize(
+    "rows",
+    [1, 2, 7, 16, 17, 24, 25, 48, 49, 100, 128, 129, 192, 193, 320, 321, 500, 512],
+)
+def test_down_pipelined_matches_fp64_reference(rows, padded, dtype):
+    projection_rows = LOWRANK + HC_COUNT
+    normalized, projection, _ = _inputs(rows, projection_rows, dtype, seed=rows + 100)
+    weight = (
+        pad_gated_residual_projection_weight(
+            projection, projection_rows=projection_rows
+        )
+        if padded
+        else projection
+    )
+    scale = 0.25
+    activated, inject = hyperconnection.launch_gluon_hc_down_pipelined_gfx950(
+        normalized, weight, HC_COUNT, HIDDEN_SIZE, LOWRANK, projection_rows, scale
+    )
+    assert activated.shape == (rows, LOWRANK) and inject.shape == (rows, HC_COUNT)
+    assert activated.dtype == dtype and inject.dtype == dtype
+    silu, value = _down_reference(normalized, projection, scale, dtype)
+    eps = torch.finfo(dtype).eps
+    # FP32 accumulation order and the hardware reciprocal move an output by at
+    # most one ulp of the input dtype.
+    torch.testing.assert_close(
+        activated.float(), silu[:, :LOWRANK], rtol=2 * eps, atol=eps * 1e-2
+    )
+    torch.testing.assert_close(
+        inject.float(), value[:, LOWRANK:], rtol=2 * eps, atol=eps * 1e-2
+    )
+    mismatch = (activated.float() != silu[:, :LOWRANK].to(dtype).float()).float()
+    assert mismatch.mean().item() < 2e-2
+
+
+def test_down_pipelined_without_inject_rows():
+    normalized, projection, _ = _inputs(33, LOWRANK, torch.bfloat16, seed=21)
+    activated, inject = hyperconnection.launch_gluon_hc_down_pipelined_gfx950(
+        normalized, projection, HC_COUNT, HIDDEN_SIZE, LOWRANK, LOWRANK, 1.0
+    )
+    assert inject is None
+    silu, _ = _down_reference(normalized, projection, 1.0, torch.bfloat16)
+    eps = torch.finfo(torch.bfloat16).eps
+    torch.testing.assert_close(activated.float(), silu, rtol=eps, atol=eps * 1e-2)
+
+
+def test_down_pipelined_is_deterministic_and_resets_counters():
+    normalized, projection, _ = _inputs(100, LOWRANK + HC_COUNT, torch.bfloat16, 22)
+    outputs = [
+        hyperconnection.launch_gluon_hc_down_pipelined_gfx950(
+            normalized, projection, HC_COUNT, HIDDEN_SIZE, LOWRANK, LOWRANK + 4, 1.0
+        )
+        for _ in range(4)
+    ]
+    torch.cuda.synchronize()
+    for activated, inject in outputs[1:]:
+        torch.testing.assert_close(activated, outputs[0][0], rtol=0, atol=0)
+        torch.testing.assert_close(inject, outputs[0][1], rtol=0, atol=0)
+    # The last split of every tile resets its counter.
+    for _, counters in hyperconnection._workspaces.values():
+        assert not counters.any()
+
+
+@pytest.mark.parametrize("rows", [0, MAX_ROWS + 1])
+def test_down_pipelined_rejects_unsupported_row_counts(rows):
+    normalized, projection, _ = _inputs(
+        max(rows, 1), LOWRANK + HC_COUNT, torch.bfloat16, seed=23
+    )
+    with pytest.raises(ValueError, match="rows"):
+        hyperconnection.launch_gluon_hc_down_pipelined_gfx950(
+            normalized[:rows],
+            projection,
+            HC_COUNT,
+            HIDDEN_SIZE,
+            LOWRANK,
+            LOWRANK + HC_COUNT,
+            1.0,
+        )
+
+
+@pytest.mark.parametrize(
+    ("rows", "up_kernel"),
+    [
+        (1, "gluon_hyperconnection_mix_up_gfx950"),
+        (16, "gluon_hyperconnection_mix_up_gfx950"),
+        (17, "gluon_hyperconnection_mix_up_prefill_gfx950"),
+        (MAX_ROWS, "gluon_hyperconnection_mix_up_prefill_gfx950"),
+    ],
+)
+def test_mix_launches_the_pipelined_down_kernel(rows, up_kernel):
+    inputs = _inputs(rows, LOWRANK + HC_COUNT, torch.bfloat16, seed=24)
+    kernels = {
+        name: getattr(hyperconnection, name)
+        for name in ("gluon_hc_down_pipelined_gfx950", up_kernel)
+    }
+    wrapped = {
+        name: mock.patch.object(kernel, "run", wraps=kernel.run)
+        for name, kernel in kernels.items()
+    }
+    with wrapped[up_kernel] as up, wrapped["gluon_hc_down_pipelined_gfx950"] as down:
+        _mix(inputs, "gluon_hyperconnection_mix_gfx950")
+    assert (down.call_count, up.call_count) == (1, 1)
+
+
+def test_mix_row_count_above_max_rows_uses_the_gemm_path():
+    inputs = _inputs(MAX_ROWS + 1, LOWRANK + HC_COUNT, torch.bfloat16, seed=25)
+    kernel = hyperconnection.gluon_hc_down_pipelined_gfx950
+    with mock.patch.object(kernel, "run", wraps=kernel.run) as down:
+        _mix(inputs, "gluon_hyperconnection_mix_gfx950")
+    assert down.call_count == 0
+
+
+def test_mix_rejects_ranks_the_pipelined_up_kernel_cannot_tile():
+    # 288 is a valid decode up rank (256 + 32) but is not a multiple of the
+    # 64-deep slices used from 17 rows on.
+    lowrank = 288
+    assert hyperconnection.supports_gluon_hyperconnection_mix_gfx950(
+        16, HC_COUNT, HIDDEN_SIZE, lowrank
+    )
+    assert not hyperconnection.supports_gluon_hyperconnection_mix_gfx950(
+        17, HC_COUNT, HIDDEN_SIZE, lowrank
+    )
