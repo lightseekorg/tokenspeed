@@ -180,6 +180,7 @@ def _prepare(
 
 
 def test_sonic_supports_packed_verify_and_config_from_server_args():
+    """Verify Sonic packed-verify support and ServerArgs validation."""
     assert SonicSamplingBackend.supports_packed_verify is True
     base = [
         "--model",
@@ -225,6 +226,7 @@ def test_sonic_supports_packed_verify_and_config_from_server_args():
 
 @pytest.mark.parametrize("vocab", [1024, 151936])
 def test_sonic_packed_verify_shortened_empty_grammar_and_logprobs(vocab):
+    """Verify packed Sonic handles shortened/empty spans, grammar, logprobs."""
     torch.manual_seed(17)
     backend = _make_backend(vocab, enable_output_logprobs=True)
     sps = [
@@ -239,7 +241,7 @@ def test_sonic_packed_verify_shortened_empty_grammar_and_logprobs(vocab):
     starts = torch.tensor([0, 4, 6, 6, 7], dtype=torch.int64, device="cuda")
     padded_rows = 10
     logits = torch.randn((padded_rows, vocab), dtype=torch.bfloat16, device="cuda")
-    # Ensure req 0 matches its first 2 drafts and stops cleanly, req 1 picks allowed grammar tokens.
+    # Force req 0 to accept 2 drafts and req 1 to pick allowed grammar tokens.
     logits[0, 11] = 12.0
     logits[1, 12] = 12.0
     logits[2, 13] = 12.0
@@ -327,6 +329,7 @@ def test_sonic_packed_verify_shortened_empty_grammar_and_logprobs(vocab):
 
 
 def test_sonic_packed_verify_n1_handles_empty_and_padded_rows():
+    """Verify N==1 packed Sonic skips empty intervals and padded tail rows."""
     vocab = 1024
     backend = _make_backend(vocab, max_n=1, enable_output_logprobs=True)
     sps = [
@@ -381,6 +384,7 @@ def test_sonic_packed_verify_n1_handles_empty_and_padded_rows():
 
 
 def test_sonic_packed_verify_rejects_unsupported_modes():
+    """Verify packed Sonic rejects tree, synthetic, and speculative modes."""
     from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch
 
     vocab = 1024
@@ -435,6 +439,7 @@ def test_sonic_packed_verify_rejects_unsupported_modes():
 
 
 def test_sonic_packed_verify_cuda_graph_replay_and_no_compile():
+    """Verify packed Sonic replays in CUDA graphs with zero Triton JITs."""
     from tokenspeed_kernel.thirdparty.sonic_sampler.ops import (
         multistep,
         prologue,

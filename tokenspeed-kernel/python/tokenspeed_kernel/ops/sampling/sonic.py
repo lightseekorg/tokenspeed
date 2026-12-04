@@ -432,7 +432,7 @@ def shard_candidates(
     draft_probs: Tensor | None = None,
     query_start_loc: Tensor | None = None,
 ) -> Tensor:
-    """This rank's best ``MAX_K`` candidates per logits row, for the ranks' gather.
+    """Return this rank's top ``MAX_K`` candidates per row for gather.
 
     Args:
         logits: ``[rows, V_s]`` bf16 or fp32 raw head logits of this rank's shard.
@@ -860,7 +860,7 @@ def verify(
     candidate_drafts: Tensor | None = None,
     query_start_loc: Tensor | None = None,
 ) -> None:
-    """Verify each request's drafts against its slot's distribution by rejection sampling.
+    """Verify drafts against target distributions via rejection sampling.
 
     Point-draw drafts (``draft_probs`` None, or a slot's ``Indicator``
     greedy-draft bit set): accepts draft ``j`` with probability ``p(draft)``

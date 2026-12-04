@@ -149,7 +149,7 @@ def get_batch_sizes_to_capture(config: ModelExecutorConfig | DecodeLadderArgs):
                 capture_bs += list(range(capture_bs[-1] + 8, dense_cap, 8))
                 capture_bs.append(dense_cap)
             stride = 16
-        # The default ladder ends at 160 (or 448 when padded); carry it to the cap.
+        # The default ladder ends at 160 (448 when padded); extend to cap.
         if effective_max > capture_bs[-1]:
             capture_bs += list(range(capture_bs[-1] + stride, effective_max, stride))
             capture_bs.append(effective_max)

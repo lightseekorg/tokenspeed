@@ -127,7 +127,7 @@ class _CompletedDeviceBudget:
 
 @dataclass
 class _VerifyBudgetBuffers:
-    """Persistent budget state; async DMA slots rotate via non-blocking rings."""
+    """Persistent budget state with non-blocking DMA ring slots."""
 
     scores: torch.Tensor
     counts: torch.Tensor
@@ -1004,7 +1004,7 @@ class DeepseekV41DSpark(BaseDrafter):
             return
         if graph_bs in self._verify_budget_buffers:
             return
-        if self._verification_group and len(self._verification_group) > 1:
+        if len(self._verification_group) > 1:
             pg_manager.init_process_group(
                 self._verification_group,
                 backend="gloo",
@@ -1110,8 +1110,11 @@ class DeepseekV41DSpark(BaseDrafter):
         self._restore_verify_calibration(graph_bs)
         self._sync_device_calibration(buffers, graph_bs)
         if self.dp_local_graph and int(self.draft_model.mapping.attn.tp_size) == 1:
-            # Warm the serving-time device budget kernel for this captured graph_bs
-            # so finish_round never triggers Triton JIT compilation while serving.
+            # Warm the serving-time device budget kernel for this bucket so
+            # finish_round never triggers Triton JIT compilation while serving.
+            # Size dummy candidates to the real bucket count so CAP_BLOCK
+            # matches serving when graph_bs >= 416 (>128 candidates).
+            n_cap = max(len(self.decode_graph_query_capacities(graph_bs)) - 1, 1)
             with torch.cuda.stream(stream):
                 dsv41.select_verify_budget(
                     self.confidence_scores,
@@ -1123,11 +1126,14 @@ class DeepseekV41DSpark(BaseDrafter):
                     profile_native_ms=torch.ones(
                         1, dtype=torch.float32, device=self.device
                     ),
-                    profile_capacities=torch.tensor(
-                        [max(graph_bs, 1)], dtype=torch.int32, device=self.device
+                    profile_capacities=torch.full(
+                        (n_cap,),
+                        max(graph_bs, 1),
+                        dtype=torch.int32,
+                        device=self.device,
                     ),
                     profile_step_ms=torch.ones(
-                        (1, 1), dtype=torch.float32, device=self.device
+                        (1, n_cap), dtype=torch.float32, device=self.device
                     ),
                     selected_out=torch.empty(3, dtype=torch.int32, device=self.device),
                     padded_bs=graph_bs,

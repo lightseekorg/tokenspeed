@@ -1046,7 +1046,7 @@ def bitpacked_reduction_kernel(
 
             else:
 
-                # Top-K selection by bf16 keys; exact logits are re-read at the candidates.
+                # Top-K by bf16 keys; exact logits are re-read at candidates.
 
                 top_k_reduction(
                     y_ptr,
@@ -1154,7 +1154,7 @@ def whole_reduction_kernel(
 
     if row_valid:
 
-        # The noise's step: the row's own in the window, or the one ``u_ptr`` gives it.
+        # Noise step: row's step in the window, or the one ``u_ptr`` supplies.
         draw_step = step_id
 
         if u_ptr is not None:

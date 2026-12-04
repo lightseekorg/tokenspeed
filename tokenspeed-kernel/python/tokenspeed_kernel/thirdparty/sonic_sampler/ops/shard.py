@@ -293,7 +293,7 @@ def shard_candidates_kernel(
 
             if exact:
 
-                # Re-read the candidates' exact values: bf16 keys only chose them.
+                # Re-read exact candidate values (bf16 keys only chose them).
 
                 values, indices = exact_candidates(
                     x_ptr,
@@ -340,7 +340,7 @@ def shard_candidates_kernel(
 
         if d_ptr is not None:
 
-            # Only this rank holds q over its columns, so its candidates carry q to the merge.
+            # Only this rank holds q over its columns; carry q to the merge.
             drafts = tl.zeros((max_k,), dtype=tl.float32)
 
             if ((indicator & 0x40) == 0) & (step_id < req_timesteps - 1):

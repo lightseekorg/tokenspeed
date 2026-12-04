@@ -2255,6 +2255,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 @torch.inference_mode()
 def test_dp_local_device_budget_finish_round_replay_and_invalidation():
+    """Verify TP1 DP-local GPU budget selection, replay, and invalidation."""
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolicy
     from tokenspeed.runtime.execution.drafter.verify_calibration import (
@@ -2329,7 +2330,7 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
         )
 
     drafter.prepare_request_state([101, 102, 103, 104], [1, 3, 5, 7], num_extends=4)
-    # Device selector sees live slot confidence without host VerifyFeedback copies.
+    # Device selector reads live slot scores without VerifyFeedback copies.
     drafter.confidence_scores[1] = torch.tensor(
         [8.0, 8.0, 8.0, 8.0, 8.0], device="cuda"
     )
@@ -2354,7 +2355,7 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
     assert drafter._verify_indptr.diff().cpu().tolist() == [6, 2, 2, 2]
     assert drafter._verify_budget_buffers[4].scores.abs().sum().item() == 0.0
 
-    # Padded batch (`actual_bs=3 < padded_bs=4`) uses slot 0..2 and leaves tail row at 1.
+    # Padded batch (`actual_bs=3 < padded_bs=4`) leaves trailing slot at 1.
     drafter.input_buffers.req_pool_indices_buf[:3].copy_(
         torch.tensor([1, 3, 5], dtype=torch.int32, device="cuda")
     )
@@ -2377,7 +2378,7 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
     assert counts[-1] == 1
     assert sum(counts) == 16
 
-    # Re-admission / calibration update invalidates pending and completed device budgets.
+    # Re-admission and calibration updates invalidate pending/completed state.
     drafter.prepare_request_state([201, 102, 103], [1, 3, 5], num_extends=1)
     assert (
         drafter.prepare_decode_graph_token_layout(_ctx(3), actual_bs=3, padded_bs=4)

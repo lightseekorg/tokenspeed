@@ -170,7 +170,7 @@ class BaseDrafter:
     def bind_memory_saver_adapter(
         self, memory_saver_adapter: TorchMemorySaverAdapter
     ) -> None:
-        """Bind the executor's memory-saver adapter for persistent drafter buffers."""
+        """Bind the memory-saver adapter for persistent drafter buffers."""
         self.memory_saver_adapter = memory_saver_adapter
 
     def set_cache_pool(self, token_to_kv_pool: CachePool | None) -> None:

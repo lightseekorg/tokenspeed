@@ -179,12 +179,12 @@ class _Ranks:
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("point_drafts", [False, True])
 def test_packed_verify_matches_fullwidth_and_skips_padding_rows(dtype, point_drafts):
-    """Packed CSR rows match full-width steps while shortened bonus steps and tail padding stay exact."""
+    """Verify packed CSR rows match full-width steps and skip tail padding."""
     rows_full = REQUESTS * TIMESTEPS
     slots = torch.arange(REQUESTS, dtype=torch.int64, device="cuda")
     offsets = torch.full((SLOTS,), 7, dtype=torch.int64, device="cuda")
     full_logits = _logits(dtype, rows_full, 41)
-    # Force strong peaks on row 0..3 so greedy / low-temp requests accept cleanly.
+    # Force strong peaks on rows 0..3 so low-temp requests accept cleanly.
     full_view = full_logits.view(REQUESTS, TIMESTEPS, VOCAB)
     full_view[:, :, 777] = 18.0
     full_view[0, :, 12345] = 22.0
@@ -241,7 +241,7 @@ def test_packed_verify_matches_fullwidth_and_skips_padding_rows(dtype, point_dra
     assert (drafted_eq[cols > acc_eq] == 0).all()
     assert torch.equal(eq_state.decode_counts, full_state.decode_counts)
 
-    # Shortened ragged windows + poisoned tail logits beyond query_start_loc[-1].
+    # Shortened ragged windows with poisoned tail beyond query_start_loc[-1].
     counts = [4, 2, 1, 3, 2, 1, 4, 2]
     starts = [0]
     gather_rows = []
@@ -285,7 +285,7 @@ def test_packed_verify_matches_fullwidth_and_skips_padding_rows(dtype, point_dra
             drafted_packed[req, cnt:],
             torch.zeros((TIMESTEPS - cnt,), dtype=torch.int32, device="cuda"),
         )
-        # Anchor-only requests never emit a drafted token and cannot output Nan/poison.
+        # Anchor-only requests emit no drafted token and cannot output NaN.
         if cnt == 1:
             assert acc == 0
             assert 0 <= int(drafted_packed[req, 0]) < VOCAB
@@ -293,12 +293,12 @@ def test_packed_verify_matches_fullwidth_and_skips_padding_rows(dtype, point_dra
         if cnt == TIMESTEPS:
             assert acc == int(acc_full[req])
             assert torch.equal(drafted_packed[req], drafted_full[req])
-    # Greedy shortened request accepts up to cnt - 1 and draws bonus without NaN.
+    # Greedy shortened request accepts up to cnt - 1 and draws cleanly.
     assert int(acc_packed[0]) == int(acc_full[0])
 
 
 def test_packed_verify_handles_empty_requests_and_zero_rows():
-    """Empty intervals (``c_b == 0``) output ``accepted = -1``, zeroed predictions, and skip counts."""
+    """Verify empty CSR intervals output accepted=-1 and leave counts intact."""
     counts = [3, 0, 2, 0]
     starts = torch.tensor([0, 3, 3, 5, 5], dtype=torch.int32, device="cuda")
     bs = len(counts)
@@ -307,7 +307,7 @@ def test_packed_verify_handles_empty_requests_and_zero_rows():
     logits = _logits(torch.bfloat16, 7, 19)
     logits[5:] = float("nan")
     state = _state(TIMESTEPS, logits)
-    # Seed distinct non-zero decode count on empty row 1 to ensure it stays untouched.
+    # Seed a distinct decode count on empty row 1 to verify it stays intact.
     before_row1 = state.decode_counts[1].clone()
     drafted = torch.randint(0, VOCAB, (bs, TIMESTEPS), dtype=torch.int32, device="cuda")
     accepted = torch.empty((bs, 1), dtype=torch.int32, device="cuda")
@@ -376,7 +376,7 @@ def test_packed_verify_handles_empty_requests_and_zero_rows():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("use_draft_probs", [False, True])
 def test_packed_verify_sharded_matches_whole_rows(dtype, use_draft_probs):
-    """Sharded ``sonic.verify(..., query_start_loc=...)`` matches whole-row results bit-for-bit."""
+    """Verify sharded packed ``sonic.verify`` matches whole-row results."""
     counts = [4, 2, 0, 1, 3, 2, 4, 1]
     starts = [0]
     for cnt in counts:
@@ -418,7 +418,7 @@ def test_packed_verify_sharded_matches_whole_rows(dtype, use_draft_probs):
                 * 0.25,
                 dim=-1,
             )
-            # Slot 4 exercises missing-proposal sentinel fallback on shortened window.
+            # Slot 4 tests missing-proposal sentinel on a shortened window.
             draft_probs[4] = THRESHOLD + 1.0
 
         results = []
@@ -477,7 +477,7 @@ def test_packed_verify_sharded_matches_whole_rows(dtype, use_draft_probs):
 
 
 def test_packed_verify_runtime_query_start_loc_does_not_compile():
-    """Varying CSR layouts and padded row counts compile no new Triton specializations."""
+    """Verify varying CSR layouts and padded rows trigger no Triton JITs."""
     from tokenspeed_kernel.thirdparty.sonic_sampler.ops import (
         multistep,
         prologue,

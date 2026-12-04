@@ -6207,67 +6207,67 @@ def triton_dsv41_snapshot_swa_prefix(cache, descriptor, cache_format):
 
 @triton.jit(
     do_not_specialize=[
-        "BS",
-        "PADDED_BS",
-        "CONTEXT_ADVANCE",
-        "MIN_BATCH_SIZE",
-        "MIN_GAIN",
-        "NUM_PROFILES",
-        "NUM_CANDIDATES",
-        "LATEST_ROWS",
-        "LATEST_STRIDE",
-        "PROF_STRIDE",
+        "bs",
+        "padded_bs",
+        "context_advance",
+        "min_batch_size",
+        "min_gain",
+        "num_profiles",
+        "num_candidates",
+        "latest_rows",
+        "latest_stride",
+        "prof_stride",
     ]
 )
 def _select_verify_budget_kernel(
-    Latest,
-    Slots,
-    SeqLens,
-    ProfRanges,
-    ProfNativeMs,
-    ProfCapacities,
-    ProfStepMs,
-    Out,
-    BS,
-    PADDED_BS,
-    CONTEXT_ADVANCE,
-    MIN_BATCH_SIZE,
-    MIN_GAIN,
-    NUM_PROFILES,
-    NUM_CANDIDATES,
-    LATEST_ROWS,
-    LATEST_STRIDE,
-    PROF_STRIDE,
-    DRAFT: tl.constexpr,
-    BLOCK: tl.constexpr,
-    REQ_BLOCK: tl.constexpr,
-    PROF_BLOCK: tl.constexpr,
-    CAP_BLOCK: tl.constexpr,
+    latest_ptr,
+    slots_ptr,
+    seq_lens_ptr,
+    prof_ranges_ptr,
+    prof_native_ms_ptr,
+    prof_capacities_ptr,
+    prof_step_ms_ptr,
+    out_ptr,
+    bs,
+    padded_bs,
+    context_advance,
+    min_batch_size,
+    min_gain,
+    num_profiles,
+    num_candidates,
+    latest_rows,
+    latest_stride,
+    prof_stride,
+    draft: tl.constexpr,
+    block: tl.constexpr,
+    req_block: tl.constexpr,
+    prof_block: tl.constexpr,
+    cap_block: tl.constexpr,
 ):
-    full = (PADDED_BS * (DRAFT + 1)).to(tl.int32)
-    req = tl.arange(0, REQ_BLOCK)
-    req_ok = req < BS
-    seq_len = tl.load(SeqLens + req, mask=req_ok, other=0).to(tl.int32)
+    full = (padded_bs * (draft + 1)).to(tl.int32)
+    req = tl.arange(0, req_block)
+    req_ok = req < bs
+    seq_len = tl.load(seq_lens_ptr + req, mask=req_ok, other=0).to(tl.int32)
     has_zero_ctx = tl.sum((req_ok & (seq_len <= 0)).to(tl.int32), axis=0) > 0
     min_ctx = tl.where(
-        BS > 0, tl.min(tl.where(req_ok, seq_len, 0x7FFFFFFF), axis=0), 0
+        bs > 0, tl.min(tl.where(req_ok, seq_len, 0x7FFFFFFF), axis=0), 0
     ).to(tl.int32)
-    max_ctx = tl.where(BS > 0, tl.max(tl.where(req_ok, seq_len, 0), axis=0), 0).to(
+    max_ctx = tl.where(bs > 0, tl.max(tl.where(req_ok, seq_len, 0), axis=0), 0).to(
         tl.int32
     )
-    upper_ctx = max_ctx + CONTEXT_ADVANCE
+    upper_ctx = max_ctx + context_advance
 
-    index = tl.arange(0, BLOCK).to(tl.int64)
-    request = index // DRAFT
-    column = index % DRAFT
-    live = request < BS
-    slot = tl.load(Slots + request, mask=live, other=0).to(tl.int64)
-    slot_ok = live & (slot >= 0) & (slot < LATEST_ROWS)
+    index = tl.arange(0, block).to(tl.int64)
+    request = index // draft
+    column = index % draft
+    live = request < bs
+    slot = tl.load(slots_ptr + request, mask=live, other=0).to(tl.int64)
+    slot_ok = live & (slot >= 0) & (slot < latest_rows)
 
     finite = slot_ok
-    survival = tl.full((BLOCK,), 1.0, tl.float32)
-    for j in tl.static_range(DRAFT):
-        value = tl.load(Latest + slot * LATEST_STRIDE + j, mask=slot_ok, other=0.0)
+    survival = tl.full((block,), 1.0, tl.float32)
+    for j in tl.static_range(draft):
+        value = tl.load(latest_ptr + slot * latest_stride + j, mask=slot_ok, other=0.0)
         finite = finite & (tl.abs(value) < float("inf"))
         clamped = tl.minimum(tl.maximum(value, -60.0), 60.0)
         prob = tl.div_rn(1.0, 1.0 + libdevice.exp(-clamped))
@@ -6279,44 +6279,46 @@ def _select_verify_budget_kernel(
     positive_gains = tl.where(sorted_gains >= 0.0, sorted_gains, 0.0)
     cum_gains = tl.cumsum(positive_gains, axis=0)
 
-    prof_idx = tl.arange(0, PROF_BLOCK)
-    prof_ok = prof_idx < NUM_PROFILES
-    p_min = tl.load(ProfRanges + prof_idx * 2, mask=prof_ok, other=0).to(tl.int32)
-    p_max = tl.load(ProfRanges + prof_idx * 2 + 1, mask=prof_ok, other=0).to(tl.int32)
+    prof_idx = tl.arange(0, prof_block)
+    prof_ok = prof_idx < num_profiles
+    p_min = tl.load(prof_ranges_ptr + prof_idx * 2, mask=prof_ok, other=0).to(tl.int32)
+    p_max = tl.load(prof_ranges_ptr + prof_idx * 2 + 1, mask=prof_ok, other=0).to(
+        tl.int32
+    )
     prof_match = prof_ok & (upper_ctx >= p_min) & (upper_ctx <= p_max)
-    best_prof = tl.min(tl.where(prof_match, prof_idx, PROF_BLOCK), axis=0)
-    has_profile = best_prof < NUM_PROFILES
+    best_prof = tl.min(tl.where(prof_match, prof_idx, prof_block), axis=0)
+    has_profile = best_prof < num_profiles
 
-    native_vals = tl.load(ProfNativeMs + prof_idx, mask=prof_ok, other=1.0).to(
+    native_vals = tl.load(prof_native_ms_ptr + prof_idx, mask=prof_ok, other=1.0).to(
         tl.float32
     )
     native_ms = tl.sum(tl.where(prof_idx == best_prof, native_vals, 0.0), axis=0)
-    safe_prof = tl.minimum(best_prof, tl.maximum(NUM_PROFILES - 1, 0)).to(tl.int64)
+    safe_prof = tl.minimum(best_prof, tl.maximum(num_profiles - 1, 0)).to(tl.int64)
 
-    cap_idx = tl.arange(0, CAP_BLOCK)
-    cap_ok = cap_idx < NUM_CANDIDATES
-    caps = tl.load(ProfCapacities + cap_idx, mask=cap_ok, other=full).to(tl.int32)
+    cap_idx = tl.arange(0, cap_block)
+    cap_ok = cap_idx < num_candidates
+    caps = tl.load(prof_capacities_ptr + cap_idx, mask=cap_ok, other=full).to(tl.int32)
     step_vals = tl.load(
-        ProfStepMs + safe_prof * PROF_STRIDE + cap_idx, mask=cap_ok, other=-1.0
+        prof_step_ms_ptr + safe_prof * prof_stride + cap_idx, mask=cap_ok, other=-1.0
     ).to(tl.float32)
 
-    extra_k = tl.minimum(tl.maximum(caps - PADDED_BS, 0), BS * DRAFT)
+    extra_k = tl.minimum(tl.maximum(caps - padded_bs, 0), bs * draft)
     pos_k = tl.maximum(extra_k - 1, 0)
     prefix_k = tl.gather(cum_gains, pos_k, axis=0)
     prefix_k = tl.where(extra_k > 0, prefix_k, 0.0)
-    reward_k = BS.to(tl.float32) + prefix_k
+    reward_k = bs.to(tl.float32) + prefix_k
 
-    full_k = BS * DRAFT
+    full_k = bs * draft
     full_pos = tl.maximum(full_k - 1, 0)
     full_prefix = tl.sum(tl.where(index == full_pos, cum_gains, 0.0), axis=0)
     full_reward = tl.where(
-        full_k > 0, BS.to(tl.float32) + full_prefix, BS.to(tl.float32)
+        full_k > 0, bs.to(tl.float32) + full_prefix, bs.to(tl.float32)
     )
-    threshold = (full_reward / tl.maximum(native_ms, 1e-30)) * (1.0 + MIN_GAIN)
+    threshold = (full_reward / tl.maximum(native_ms, 1e-30)) * (1.0 + min_gain)
 
     cand_ok = (
         cap_ok
-        & (caps >= PADDED_BS)
+        & (caps >= padded_bs)
         & (caps < full)
         & (step_vals > 0.0)
         & (step_vals < float("inf"))
@@ -6324,8 +6326,8 @@ def _select_verify_budget_kernel(
     rates = tl.where(cand_ok, reward_k / step_vals, -1.0)
     best_rate = tl.max(rates, axis=0)
     improved = (
-        (BS >= MIN_BATCH_SIZE)
-        & (BS > 0)
+        (bs >= min_batch_size)
+        & (bs > 0)
         & (~has_zero_ctx)
         & (invalid_slots == 0)
         & has_profile
@@ -6334,7 +6336,7 @@ def _select_verify_budget_kernel(
         & (best_rate > threshold)
     )
     winner_idx = tl.min(
-        tl.where(cand_ok & (rates == best_rate), cap_idx, CAP_BLOCK), axis=0
+        tl.where(cand_ok & (rates == best_rate), cap_idx, cap_block), axis=0
     )
     winner_q = tl.sum(tl.where(cap_idx == winner_idx, caps, 0), axis=0).to(tl.int32)
     selected_q = tl.where(improved, winner_q, full).to(tl.int32)
@@ -6343,7 +6345,7 @@ def _select_verify_budget_kernel(
     out_vals = tl.where(
         out_idx == 0, selected_q, tl.where(out_idx == 1, min_ctx, max_ctx)
     )
-    tl.store(Out + out_idx, out_vals, mask=out_idx < 3)
+    tl.store(out_ptr + out_idx, out_vals, mask=out_idx < 3)
 
 
 @register_kernel(
@@ -6370,6 +6372,23 @@ def triton_dsv41_select_verify_budget(
     min_batch_size,
     min_gain,
 ):
+    """Select an adaptive verification budget on GPU via Triton.
+
+    Args:
+        latest_scores: Slot-indexed FP32 confidence logits ``[slots, draft]``.
+        request_slots: Active request slot indices ``[bs]`` on device.
+        seq_lens: Active request sequence lengths ``[bs]`` on device.
+        profile_ranges: Calibration context intervals ``[P, 2]`` in int32.
+        profile_native_ms: Full-width latency ``[P]`` in FP32 milliseconds.
+        profile_capacities: Candidate query capacities ``[C]`` in int32.
+        profile_step_ms: Candidate latencies ``[P, C]`` in FP32 milliseconds.
+        selected_out: Output int32 buffer ``[3]`` receiving
+            ``[selected_q, min_ctx, max_ctx]``.
+        padded_bs: Captured decode graph batch size.
+        context_advance: Context headroom added to ``max(seq_lens)``.
+        min_batch_size: Minimum live batch size eligible for shortening.
+        min_gain: Minimum relative throughput gain required to shorten.
+    """
     if not latest_scores.is_cuda:
         raise ValueError("device budget selection requires a CUDA or ROCm GPU")
     bs = int(request_slots.shape[0])
@@ -6395,10 +6414,10 @@ def triton_dsv41_select_verify_budget(
         latest_scores.shape[0],
         latest_scores.stride(0),
         profile_step_ms.stride(0),
-        DRAFT=draft,
-        BLOCK=triton.next_power_of_2(max(padded_bs * draft, 1)),
-        REQ_BLOCK=triton.next_power_of_2(max(padded_bs, 1)),
-        PROF_BLOCK=triton.next_power_of_2(max(num_profiles, 16)),
-        CAP_BLOCK=triton.next_power_of_2(max(num_candidates, 128)),
+        draft=draft,
+        block=triton.next_power_of_2(max(padded_bs * draft, 1)),
+        req_block=triton.next_power_of_2(max(padded_bs, 1)),
+        prof_block=triton.next_power_of_2(max(num_profiles, 16)),
+        cap_block=triton.next_power_of_2(max(num_candidates, 128)),
         num_warps=4,
     )

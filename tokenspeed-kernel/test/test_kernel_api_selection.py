@@ -8437,6 +8437,7 @@ def test_dsv41_index_topk_fp8_rows_select_triton(
 def test_dsv41_select_verify_budget_selects_triton(
     b300_platform, mi350_platform, selected_kernel_spy
 ):
+    """Verify dsv41.select_verify_budget resolves to the Triton kernel."""
     case = _case(
         lambda _platform: True,
         "portable",
