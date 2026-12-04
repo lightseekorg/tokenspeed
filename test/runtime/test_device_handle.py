@@ -342,7 +342,7 @@ def _peer(trace=None):
     return _Peer()
 
 
-def _handle(trace, **kwargs):
+def _handle(trace, *, fence_l2_transfers_before_forward: bool, **kwargs):
     return DeviceHandle(
         SimpleNamespace(
             device="cpu",
@@ -368,6 +368,7 @@ def _handle(trace, **kwargs):
                 )
             ),
         ),
+        fence_l2_transfers_before_forward=fence_l2_transfers_before_forward,
         **kwargs,
     )
 
@@ -556,7 +557,10 @@ def test_forward_profile_range_preserves_real_batch_metadata_and_result(mode):
             torch.ones(2, device="cpu").add_(1)
         return result
 
-    handle = DeviceHandle(SimpleNamespace(device="cpu", execute_forward_op=cpu_forward))
+    handle = DeviceHandle(
+        SimpleNamespace(device="cpu", execute_forward_op=cpu_forward),
+        fence_l2_transfers_before_forward=False,
+    )
     planned = replace(_planned(num_extends=batch.num_extends()), forward_op=batch)
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CPU]
@@ -600,7 +604,10 @@ def test_profile_range_closes_and_propagates_original_forward_exception():
     def cpu_forward(*args, **kwargs):
         raise failure
 
-    handle = DeviceHandle(SimpleNamespace(device="cpu", execute_forward_op=cpu_forward))
+    handle = DeviceHandle(
+        SimpleNamespace(device="cpu", execute_forward_op=cpu_forward),
+        fence_l2_transfers_before_forward=False,
+    )
     planned = replace(_planned(num_extends=1), forward_op=batch)
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CPU]
@@ -630,7 +637,7 @@ def test_unprofiled_forward_never_reads_profile_metadata(monkeypatch, missing_st
     else:
         assert not torch.autograd.profiler._is_profiler_enabled
     trace = []
-    handle = _handle(trace)
+    handle = _handle(trace, fence_l2_transfers_before_forward=False)
     handle._launch_forward(_planned(num_extends=0))
     assert trace == ["forward"]
 
@@ -642,7 +649,9 @@ def test_unprofiled_forward_never_reads_profile_metadata(monkeypatch, missing_st
 
 def test_remote_prefill_landing_writes_both_on_the_device():
     trace: list = []
-    _handle(trace).run_remote_prefill_landing((7, [11, 12]), 7)
+    _handle(trace, fence_l2_transfers_before_forward=False).run_remote_prefill_landing(
+        (7, [11, 12]), 7
+    )
     # The candidates precede the readiness arm: hydration reads the row the
     # candidates were just written into.
     assert trace == [("candidates", 7, [11, 12]), ("ready", 7)]
@@ -650,7 +659,9 @@ def test_remote_prefill_landing_writes_both_on_the_device():
 
 def test_a_landing_without_device_work_touches_nothing():
     trace: list = []
-    _handle(trace).run_remote_prefill_landing(None, None)
+    _handle(trace, fence_l2_transfers_before_forward=False).run_remote_prefill_landing(
+        None, None
+    )
     assert trace == []
 
 
@@ -658,7 +669,9 @@ def test_an_aborted_request_lands_its_candidates_without_arming():
     # The control plane passes no slot for a request aborted while its KV
     # moved: the candidates still land, the slot is not armed.
     trace: list = []
-    _handle(trace).run_remote_prefill_landing((7, [11, 12]), None)
+    _handle(trace, fence_l2_transfers_before_forward=False).run_remote_prefill_landing(
+        (7, [11, 12]), None
+    )
     assert trace == [("candidates", 7, [11, 12])]
 
 
@@ -693,6 +706,7 @@ def test_one_plan_orders_write_backs_zeroing_then_load_backs(wire_ops):
             ),
             poll_results=lambda: ["done"],
         ),
+        fence_l2_transfers_before_forward=False,
     )
     handle._executor.zero_cache_pages = lambda pages: trace.append(
         ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()})
@@ -734,6 +748,7 @@ def test_page_copies_follow_the_stores_and_precede_the_zeroing(wire_ops):
                 ("load_backs", ops)
             ),
         ),
+        fence_l2_transfers_before_forward=False,
     )
     handle._executor.copy_cache_pages = lambda pairs: trace.append(
         ("copy", {gid: arr.tolist() for gid, arr in pairs.items()})
@@ -773,6 +788,7 @@ def _peer_handle(trace, host_cache_executor=None):
         trace,
         peer_outbox=_PeerOutbox(trace),
         host_cache_executor=host_cache_executor,
+        fence_l2_transfers_before_forward=False,
     )
     executor = handle._executor
     executor.copy_cache_pages = lambda pairs: trace.append("copy")
@@ -862,7 +878,7 @@ def test_a_failed_page_copy_fails_the_plan(wire_ops):
     plan's ``execute`` itself, before the zeroing and the forward behind it
     run."""
     trace: list = []
-    handle = _handle(trace)
+    handle = _handle(trace, fence_l2_transfers_before_forward=False)
 
     def failing_copy(pairs):
         raise IndexError("local block ID 99 outside [0, 8)")
@@ -910,6 +926,7 @@ def test_snapshot_stores_fence_before_zeroing_and_restores_follow_it(wire_ops):
             submit_write_backs=submit_write_backs,
             submit_load_backs=submit_load_backs,
         ),
+        fence_l2_transfers_before_forward=False,
     )
     handle._executor.zero_cache_pages = lambda pages: trace.append(
         ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()})
@@ -989,6 +1006,7 @@ def test_a_peer_pins_the_retracted_endpoints_only_behind_their_commit(wire_ops):
             ),
             poll_results=lambda: [],
         ),
+        fence_l2_transfers_before_forward=False,
     )
     handle._executor.device_module = SimpleNamespace(Event=_Event)
 
@@ -1033,6 +1051,7 @@ def test_a_victims_slot_regranted_in_the_same_plan_is_read_behind_the_fence(
                 "load_backs"
             ),
         ),
+        fence_l2_transfers_before_forward=False,
     )
     handle._executor.zero_cache_pages = lambda pages: trace.append("zero")
     handle._executor.execute_forward_op = lambda op, *a, **k: trace.append(
@@ -1060,7 +1079,7 @@ def test_a_refused_images_folds_run_with_no_cache_op():
     folds them behind any pending draft round, with no cache op, zeroing or
     forward to carry them."""
     trace: list = []
-    handle = _handle(trace)
+    handle = _handle(trace, fence_l2_transfers_before_forward=False)
     handle._executor.complete_pending_drafting = lambda: trace.append("settle")
 
     _execute(
@@ -1081,7 +1100,7 @@ def test_a_refused_images_folds_run_with_no_cache_op():
 
 def test_page_zeroing_without_l2_runs_only_zeroing():
     trace: list = []
-    handle = _handle(trace)
+    handle = _handle(trace, fence_l2_transfers_before_forward=False)
     handle._executor.zero_cache_pages = lambda pages: trace.append(
         ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()})
     )
@@ -1103,6 +1122,7 @@ def test_a_plan_with_no_device_work_only_points_the_load_waits_at_no_load():
                 ("load_backs", ops, prerequisite_stream)
             ),
         ),
+        fence_l2_transfers_before_forward=False,
     )
     handle._executor.complete_pending_drafting = lambda: trace.append("settle")
 
@@ -1127,6 +1147,7 @@ def test_a_failed_cache_submission_fails_the_plan(wire_ops):
                 "load_backs"
             ),
         ),
+        fence_l2_transfers_before_forward=False,
     )
 
     with pytest.raises(ValueError, match="bad cache op"):
@@ -1141,17 +1162,18 @@ def test_shutdown_cache_closes_the_host_cache():
         host_cache_executor=SimpleNamespace(
             shutdown=lambda: trace.append("l2_shutdown"),
         ),
+        fence_l2_transfers_before_forward=False,
     )
 
     handle.shutdown_cache()
     # Without a Host cache there is nothing to close.
-    _handle(trace).shutdown_cache()
+    _handle(trace, fence_l2_transfers_before_forward=False).shutdown_cache()
 
     assert trace == ["l2_shutdown"]
 
 
 def test_device_without_a_host_cache_polls_idle_and_rejects_host_cache_ops(wire_ops):
-    handle = _handle([])
+    handle = _handle([], fence_l2_transfers_before_forward=False)
     assert handle.poll_cache_results() == []
     plan = _plan(cache=[_WriteBackOp("store")])
     with pytest.raises(RuntimeError, match="require a Host cache executor"):
@@ -1167,7 +1189,9 @@ def test_an_unrecognized_transfer_peer_is_refused():
     """The role is read off the peer at construction, so a peer of the wrong
     type is a startup error, not a surprise at the first transfer."""
     with pytest.raises(TypeError, match="transfer peer"):
-        _handle([], kv_transfer=SimpleNamespace())
+        _handle(
+            [], kv_transfer=SimpleNamespace(), fence_l2_transfers_before_forward=False
+        )
 
 
 def test_the_remote_decode_keeps_the_forward_order():
@@ -1175,7 +1199,9 @@ def test_the_remote_decode_keeps_the_forward_order():
     them in the forward thread's order, not by the loop's scheduling
     rules."""
     trace: list = []
-    handle = _handle(trace, kv_transfer=_peer(trace))
+    handle = _handle(
+        trace, kv_transfer=_peer(trace), fence_l2_transfers_before_forward=False
+    )
 
     chunk = _planned(num_extends=1, label="CHUNK")
     remote_decode = SimpleNamespace(request_ids=["done"])
@@ -1207,6 +1233,7 @@ def _receiving_handle(trace, *, prepare=None, host_cache_executor=None):
         trace,
         kv_transfer=_decode_peer(trace),
         host_cache_executor=host_cache_executor,
+        fence_l2_transfers_before_forward=False,
     )
     executor = handle._executor
     executor.prepare_remote_cache_slots = prepare or (
@@ -1421,6 +1448,7 @@ def test_landing_waits_for_host_load_without_delaying_current_forward(
         host_cache_executor=device,
         kv_transfer=device if landing == "pd" else None,
         peer_outbox=device if landing == "peer" else None,
+        fence_l2_transfers_before_forward=False,
     )
     _execute(
         handle,
@@ -1599,7 +1627,10 @@ def test_the_forward_thread_takes_the_device_the_handle_was_built_on():
     previous = torch.cuda.current_device()
     torch.cuda.set_device(1)
     try:
-        handle = DeviceHandle(SimpleNamespace(device="cuda"))
+        handle = DeviceHandle(
+            SimpleNamespace(device="cuda"),
+            fence_l2_transfers_before_forward=False,
+        )
     finally:
         torch.cuda.set_device(previous)
     thread = threading.Thread(target=forward_thread, args=(handle,))
@@ -1689,7 +1720,8 @@ def test_expert_load_reset_and_dump_ride_the_execution_stream(tmp_path):
             device_module=_DeviceModule(),
             execution_stream="execution-stream",
             complete_pending_drafting=lambda: None,
-        )
+        ),
+        fence_l2_transfers_before_forward=False,
     )
     expert_location.set_global_expert_location_metadata(placement)
     try:
@@ -1801,7 +1833,8 @@ def test_expert_load_snapshot_reads_then_zeroes_on_the_execution_stream():
             device_module=_DeviceModule(),
             execution_stream="execution-stream",
             complete_pending_drafting=lambda: None,
-        )
+        ),
+        fence_l2_transfers_before_forward=False,
     )
     expert_location.set_global_expert_location_metadata(placement)
     try:
@@ -1855,7 +1888,8 @@ def test_expert_placement_chunk_applies_then_synchronizes_the_execution_stream()
             execution_stream=stream,
             model_runner=SimpleNamespace(expert_location_updater=_Updater()),
             complete_pending_drafting=lambda: None,
-        )
+        ),
+        fence_l2_transfers_before_forward=False,
     )
     handle.apply_expert_placement((0,), rows, moves, draft=False)
     assert trace == [
@@ -1868,7 +1902,8 @@ def test_expert_placement_chunk_applies_then_synchronizes_the_execution_stream()
             device="cpu",
             model_runner=SimpleNamespace(expert_location_updater=None),
             complete_pending_drafting=lambda: None,
-        )
+        ),
+        fence_l2_transfers_before_forward=False,
     )
     with pytest.raises(RuntimeError, match="--enable-eplb"):
         handle.apply_expert_placement((0,), rows, moves, draft=False)
@@ -1879,7 +1914,7 @@ def test_device_rejects_storage_commands_before_submitting_any_work():
 
     plan = storage_scheduler().next_execution_plan()
     trace = []
-    handle = _handle(trace)
+    handle = _handle(trace, fence_l2_transfers_before_forward=False)
     with pytest.raises(TypeError, match="unsupported Device cache op"):
         handle.execute(plan, None, cache_ops=storage_ops(plan))
     assert trace == []
@@ -1910,7 +1945,7 @@ def test_device_consumes_the_explicit_snapshot_without_reading_plan_cache():
     plan = Plan()
     prepared = cache_ops_from_plan(plan, request_admission={}.__getitem__)
     trace = []
-    handle = _handle(trace)
+    handle = _handle(trace, fence_l2_transfers_before_forward=False)
     handle.execute(plan, None, cache_ops=prepared.device)
     assert plan.reads == 1 and trace == []
 
@@ -1920,7 +1955,7 @@ def test_every_task_but_a_forward_runs_behind_a_pending_draft_round():
     finishes it itself, and every other forward-thread task finishes it
     first."""
     trace: list = []
-    handle = _handle(trace)
+    handle = _handle(trace, fence_l2_transfers_before_forward=False)
     handle._executor.complete_pending_drafting = lambda: trace.append("settle")
     handle._executor.zero_cache_pages = lambda pages: trace.append("zero")
     handle._executor.execute_idle_forward = lambda dp: trace.append("idle")
@@ -2010,7 +2045,9 @@ class _RegisteringDecodePeer:
 def test_kv_release_quiesces_copies_and_deregisters_the_peer():
     trace = []
     handle = DeviceHandle(
-        _SleepExecutor(trace), kv_transfer=_RegisteringDecodePeer(trace)
+        _SleepExecutor(trace),
+        kv_transfer=_RegisteringDecodePeer(trace),
+        fence_l2_transfers_before_forward=False,
     )
 
     handle.prepare_kv_release()
@@ -2030,7 +2067,9 @@ def test_kv_release_quiesces_copies_and_deregisters_the_peer():
 
 def test_kv_release_without_a_peer_only_quiesces_and_repairs():
     trace = []
-    handle = DeviceHandle(_SleepExecutor(trace))
+    handle = DeviceHandle(
+        _SleepExecutor(trace), fence_l2_transfers_before_forward=False
+    )
 
     handle.prepare_kv_release()
     handle.finish_kv_resume(synchronize_before_registration=False)
@@ -2047,7 +2086,9 @@ def test_kv_release_without_a_peer_only_quiesces_and_repairs():
 def test_replica_kv_resume_completes_clear_before_registration_and_reply():
     trace = []
     handle = DeviceHandle(
-        _SleepExecutor(trace), kv_transfer=_RegisteringDecodePeer(trace)
+        _SleepExecutor(trace),
+        kv_transfer=_RegisteringDecodePeer(trace),
+        fence_l2_transfers_before_forward=False,
     )
 
     with handle.complete_memory_transition():
@@ -2100,7 +2141,9 @@ def test_ascend_weights_only_sleep_keeps_cache_pages_usable():
         {group: np.asarray(ids, np.int32) for group, ids in pages.items()}
     )
     handle = AscendMemorySaverDeviceHandle(
-        executor, weight_memory=WeightMemoryState(policy="cpu_backup", models=[])
+        executor,
+        weight_memory=WeightMemoryState(policy="cpu_backup", models=[]),
+        fence_l2_transfers_before_forward=False,
     )
     plan = _plan(pages_to_copy={"kv": [(1, 2)]}, pages_to_zero=[1])
     pages = arena.field("data").view(-1, 16, 8)
@@ -2145,7 +2188,9 @@ def test_ascend_saver_forwards_replay_retirement():
     executor = _SleepExecutor([])
     saver = SimpleNamespace(assert_active=mock.Mock())
     executor.model_runner = SimpleNamespace(memory_saver_adapter=saver)
-    handle = AscendMemorySaverDeviceHandle(executor)
+    handle = AscendMemorySaverDeviceHandle(
+        executor, fence_l2_transfers_before_forward=False
+    )
     with mock.patch.object(handle, "retire_replay") as retire:
         handle.execute(
             _plan(), None, cache_ops=(), retirement_slots=[2], retirement_id=9
@@ -2170,7 +2215,9 @@ def test_ascend_saver_refuses_to_launch_with_unavailable_pools(operation):
         memory_saver_adapter=UnavailableMemorySaver()
     )
     handle = AscendMemorySaverDeviceHandle(
-        executor, weight_memory=WeightMemoryState(policy="cpu_backup", models=[])
+        executor,
+        weight_memory=WeightMemoryState(policy="cpu_backup", models=[]),
+        fence_l2_transfers_before_forward=False,
     )
 
     with pytest.raises(RuntimeError, match="Memory is unavailable"):
@@ -2204,7 +2251,9 @@ def test_nccl_suspend_and_resume_reach_the_communicators(
     monkeypatch.setattr(
         device_module, "resume_nccl_communicators", lambda: trace.append("resume")
     )
-    handle = DeviceHandle(_SleepExecutor(trace))
+    handle = DeviceHandle(
+        _SleepExecutor(trace), fence_l2_transfers_before_forward=False
+    )
     handle._forward_device = torch.device(device_type)
     handle._executor.config.enforce_eager = enforce_eager
     monkeypatch.setattr(torch.version, "hip", hip)
@@ -2233,3 +2282,85 @@ def test_nccl_suspend_and_resume_reach_the_communicators(
     if device_type == "cuda" and hip is None:
         expected += ["stack.trim", ("stack.restore", 2048)]
     assert trace == [*expected, "resume"]
+
+
+def test_cooperative_mega_moe_fences_l2_transfers_before_forward(wire_ops):
+    """MegaMoE rounds fence L2 streams onto default_stream before forward."""
+    trace: list = []
+    store, load = _WriteBackOp("store"), _LoadBackOp("load")
+    l2 = SimpleNamespace(
+        submit_write_backs=lambda ops, *, prerequisite_stream, fence_stream: (
+            trace.append(("write_backs", ops))
+        ),
+        submit_load_backs=lambda ops, *, prerequisite_stream: trace.append(
+            ("load_backs", ops)
+        ),
+        fence_pending_transfers=lambda stream: trace.append(("fence_l2", stream)),
+    )
+
+    unisolated = _handle(
+        trace,
+        host_cache_executor=l2,
+        fence_l2_transfers_before_forward=False,
+    )
+    _execute(unisolated, _plan(cache=[store, load]), _planned(num_extends=0))
+    assert ("fence_l2", unisolated._executor.default_stream) not in trace
+
+    trace.clear()
+    isolated = _handle(
+        trace,
+        host_cache_executor=l2,
+        fence_l2_transfers_before_forward=True,
+    )
+    default = isolated._executor.default_stream
+
+    # Idle/no-forward plans leave async L2 transfers running asynchronously.
+    _execute(isolated, _plan(cache=[store, load]), None)
+    assert ("fence_l2", default) not in trace
+
+    # A round with a forward fences pending transfers before forward launch.
+    trace.clear()
+    _execute(isolated, _plan(cache=[store, load]), _planned(num_extends=0))
+    assert trace == [
+        ("write_backs", (store, load)),
+        ("default waits", "execution-stream"),
+        ("load_backs", (store, load)),
+        ("fence_l2", default),
+        "forward",
+    ]
+
+    # Even with empty cache_ops, residual transfers from prior rounds fence.
+    trace.clear()
+    _execute(isolated, _plan(cache=[]), _planned(num_extends=0))
+    assert trace == [("load_backs", ()), ("fence_l2", default), "forward"]
+
+    # DP-idle rounds participate in MegaMoE collectives and fence as well.
+    trace.clear()
+    isolated._executor.execute_idle_forward = lambda dp_metadata: trace.append(
+        ("idle_forward", dp_metadata)
+    )
+    isolated.run_idle_forward("dp-meta")
+    assert trace == [("fence_l2", default), ("idle_forward", "dp-meta")]
+
+
+@pytest.mark.parametrize(
+    ("moe_backend", "draft_moe_backend", "expected"),
+    [
+        ("mega_moe", None, True),
+        ("deep_gemm_mega_moe", None, True),
+        ("gluon_petit", None, True),
+        ("flashinfer_trtllm", "mega_moe", True),
+        ("flashinfer_trtllm", "deep_gemm_mega_moe", True),
+        ("flashinfer_trtllm", "gluon_petit", True),
+        ("auto", None, False),
+        ("flashinfer_trtllm", "auto", False),
+    ],
+)
+def test_uses_cooperative_mega_moe_detects_target_and_draft_backends(
+    moe_backend: str, draft_moe_backend: str | None, expected: bool
+) -> None:
+    """Cooperative MegaMoE detection covers target and draft backends."""
+    from tokenspeed.runtime.execution.device import _uses_cooperative_mega_moe
+
+    args = SimpleNamespace(moe_backend=moe_backend, draft_moe_backend=draft_moe_backend)
+    assert _uses_cooperative_mega_moe(args) is expected

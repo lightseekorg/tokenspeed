@@ -1320,9 +1320,10 @@ def test_dflash_block_without_a_sampler_stays_greedy(monkeypatch):
 
     # The vocab-parallel argmax needs the process group and buffers that
     # ``DFlash.__init__`` sets up; stand in a plain argmax over the same head.
-    def greedy(hidden_states, out=None):
+    def greedy(hidden_states, out=None, *, base_logits=None):
         argmax_inputs.append(hidden_states)
-        out.copy_((hidden_states @ head.weight.T).argmax(-1).view_as(out))
+        logits = hidden_states @ head.weight.T if base_logits is None else base_logits
+        out.copy_(logits.argmax(-1).view_as(out))
         return out
 
     monkeypatch.setattr(drafter, "_greedy_sample_from_vocab_parallel_head", greedy)

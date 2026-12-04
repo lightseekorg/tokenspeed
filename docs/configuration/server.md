@@ -22,6 +22,10 @@ For a compact compatibility table, see
 | `--download-dir` | Hugging Face download/cache directory. |
 | `--hf-overrides` | JSON overrides for model configuration values. |
 
+When constructing `ServerArgs` or `ModelConfig` in Python, remote code is
+disabled by default. Pass `trust_remote_code=True` to allow custom code from
+the model repository.
+
 Safetensors checkpoints only need read permission. The loader does not create
 shared writable mappings of source shards. Models that need shared writable
 host storage must own separate working storage.
@@ -572,6 +576,13 @@ Choosing 2 or 4 tasks still creates that pool. Leave registration disabled or
 use one task in environments with tight thread or virtual-memory limits.
 These options affect all PyTorch pinned allocations, including the snapshot
 pool. They do not bind CPUs or memory to NUMA nodes.
+
+On NVIDIA, TokenSpeed binds the Host L2 and snapshot pools to the host NUMA
+node the GPU reports (`CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`; this needs libnuma).
+Binding reclaims that node's page cache, such as checkpoint files just read,
+instead of placing pages on another node, where the GPU's write-through stores
+run several times slower and stall its other kernels meanwhile. Pages that
+PyTorch's parallel registration threads touch keep those threads' policy.
 
 The L2 buffer uses a 4 KiB-aligned view when the Disk tier requires direct I/O
 alignment, or on NVIDIA with the native allocator and registration enabled.
@@ -2509,8 +2520,7 @@ fields. Once the Decode worker evicts those pages, it cannot serve them.
 
 Peer sharing is refused with
 `--kvstore-storage-backend`, `--pipeline-parallel-size > 1`,
-`--query-context-parallel-size > 1` and `--enable-memory-saver` (releasing
-Device KV memory invalidates registered Mooncake MRs). KV-page sharding
+`--query-context-parallel-size > 1`. KV-page sharding
 requires the [sharded peer protocol](../rfcs/0004-peer-prefix-sharing.md).
 RDMA devices come from `--disaggregation-ib-device`. Replicas read
 each other within one namespace when their configured model and draft revisions,
@@ -2520,6 +2530,14 @@ startup, rank 0 warns if the version is left at its default and any loaded targe
 or draft revision is unpinned. Live peers trust the configured versions.
 A flushed weight update must name its `weight_version`,
 which moves the namespace, as it does for L3.
+
+With `--enable-memory-saver`, the supported configuration is Ascend Prefill
+or Decode with a single member per replica (attention TP1/KVP1), Device
+landing and local cache tiers. It uses a model recipe with a transferable
+cache ABI, DFlash draft retention, target weight discard and an explicit
+weight version with the WeightStore updater. After releasing Peer KV, call
+`resume_scheduler` after restoring all memory regions on both P/D endpoints.
+Separate calls to restore KV and graph memory leave scheduler dispatch paused.
 
 ### Local Disk tier
 

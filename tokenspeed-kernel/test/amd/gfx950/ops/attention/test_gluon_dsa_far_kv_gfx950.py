@@ -90,7 +90,8 @@ def _far(rows: torch.Tensor, pool: torch.Tensor) -> torch.Tensor:
     return torch.where(rows >= 0, rows + (pool.shape[0] - _FAR_ROWS), rows)
 
 
-@pytest.mark.parametrize("tokens", (1, 4, 32))
+# From 32 rows a decode takes the 128-key decode core (160 rows: one split).
+@pytest.mark.parametrize("tokens", (1, 4, 32, 160))
 @pytest.mark.parametrize(
     "launch",
     (
@@ -108,7 +109,8 @@ def test_far_rows_read_as_near_rows(far_pool, launch, tokens: int) -> None:
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
 
 
-@pytest.mark.parametrize("tokens", (4, 32))
+# 32 rows take the decode core's two KV stages, 160 rows its one.
+@pytest.mark.parametrize("tokens", (4, 32, 160))
 def test_far_rows_project_as_near_rows(far_pool, tokens: int) -> None:
     pool, near = far_pool
     q, rows, lens = _selection(tokens, seed=100 + tokens)

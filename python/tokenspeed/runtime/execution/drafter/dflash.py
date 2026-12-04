@@ -38,7 +38,13 @@ from tokenspeed_kernel.ops.sampling.cute_dsl import (
 )
 from typing_extensions import override
 
-from tokenspeed.runtime.distributed.comm_ops import all_gather, all_gather_single
+from tokenspeed.runtime.distributed.comm_backend.registry import get_global_backend
+from tokenspeed.runtime.distributed.comm_manager import dp_group_row_counts
+from tokenspeed.runtime.distributed.comm_ops import (
+    all_gather,
+    all_gather_single,
+    token_all_gather_rows,
+)
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     HandoffSlot,
@@ -245,6 +251,8 @@ class DFlash(BaseDrafter):
         self._first_layer_input = "full"
         self._greedy_gathered_ids: torch.Tensor | None = None
         self._greedy_gather_cap = 0
+        self._shares_dp_head = False
+        self._head_max_bs = int(self.input_buffers.max_bs)
         self._init_fused_kv_helper()
         self._init_context_taps()
         # Prefill rounds' block drafts, one graph per request count.
@@ -300,8 +308,10 @@ class DFlash(BaseDrafter):
         The base method reads ``draft_model_runner.model.logits_processor``,
         which a DFLASH draft model does not have: ``wire_target`` binds the
         target's head and processor here instead.
+        DP-shared heads request full logits per call, preserving the target's policy.
         """
-        self.logits_processor.require_full_vocab_logits()
+        if not self._shares_dp_head:
+            self.logits_processor.require_full_vocab_logits()
 
     @override
     def idle_forward_global_num_tokens(
@@ -508,7 +518,7 @@ class DFlash(BaseDrafter):
             )
         self.lm_head = target_model.lm_head
         self.logits_processor = language_model.logits_processor
-        self._replicate_head_over_attention_dp()
+        self._configure_target_head()
 
     def _first_layer_embeds(self, flat_ids: torch.Tensor) -> torch.Tensor:
         """This rank's embedding input to the draft's first layer.
@@ -560,23 +570,28 @@ class DFlash(BaseDrafter):
             )
         return "partial"
 
+    def _configure_target_head(self) -> None:
+        """Keep the target's head layout and size the draft's collective rows."""
+        processor = self.logits_processor
+        self._shares_dp_head = processor.dp_lm_head_tp
+        if not self._shares_dp_head:
+            return
+        if not isinstance(self.lm_head, VocabParallelEmbedding):
+            raise ValueError(
+                "Shared drafting requires a vocabulary-sharded target head"
+            )
+        if self.lm_head.weight.dtype not in _REPLICABLE_HEAD_DTYPES:
+            raise ValueError("Shared drafting requires an unquantized target head")
+        self._head_max_bs = int(self.input_buffers.max_bs) * processor.tp_size
+        logger.info(
+            f"Block draft shares the target's {processor.tp_size}-way LM-head shards"
+        )
+
     def _replicate_head_over_attention_dp(self) -> None:
-        """Replace the wired head and processor with replicated ones when the
-        target's head is vocab-sharded over attention-DP ranks.
+        """Replicate a DP-sharded head for candidate-selection runtimes.
 
-        Every route from a vocab-sharded head to a token is a collective over
-        the head's TP group (this drafter's argmax all-gathers the per-shard
-        maxima; ``LogitsProcessor._get_logits`` all-gathers the rows). Under
-        ``dp_lm_head_tp`` that group spans attention-DP ranks holding DIFFERENT
-        rows, and the target's forward keeps every one of them in the exchange.
-        A drafter has no such guarantee: only the rank holding a request
-        drafts, while its peers' idle forward skips the drafter
-        (``ModelExecutor.execute_idle_forward``), so a collective one rank
-        enters and the rest skip never completes.
-
-        The shards are therefore gathered ONCE here, at setup, where every rank
-        is running, into a rank-local full-vocabulary copy. Drafting then needs
-        no collective, and the target keeps its ``--lm-head-tp-size``.
+        DFlash2's selector consumes rank-local full-vocabulary rows. Its head
+        setup calls this before cache profiling, while every rank is running.
         """
         processor = self.logits_processor
         if not processor.dp_lm_head_tp:
@@ -673,7 +688,7 @@ class DFlash(BaseDrafter):
             return None
         return self.logits_processor.acquire_dist_argmax_state(
             head,
-            max_M=self.input_buffers.max_bs * max(self.spec_num_tokens - 1, 1),
+            max_M=self._head_max_bs * max(self.spec_num_tokens - 1, 1),
             # Back-to-back walk rounds carry no cross-rank sync between them,
             # which skip_ping_pong would require.
             skip_ping_pong=False,
@@ -689,7 +704,7 @@ class DFlash(BaseDrafter):
         worst case is ``tp_size * max_bs * (spec_num_tokens - 1)``.
         """
         tp_size = int(self.logits_processor.tp_size)
-        return tp_size * self.input_buffers.max_bs * max(self.spec_num_tokens - 1, 1)
+        return tp_size * self._head_max_bs * max(self.spec_num_tokens - 1, 1)
 
     def _ensure_greedy_gather_buffers(
         self,
@@ -722,21 +737,35 @@ class DFlash(BaseDrafter):
             or self._greedy_gathered_max.device != device
             or self._greedy_gathered_ids.dtype != ids_dtype
         ):
-            self._greedy_gathered_max = torch.empty(
-                (cap,), dtype=max_dtype, device=device
-            )
-            self._greedy_gathered_ids = torch.empty(
-                (cap,), dtype=ids_dtype, device=device
+            self._greedy_gathered_max, self._greedy_gathered_ids = (
+                self._allocate_greedy_gather_buffers(cap, max_dtype, ids_dtype, device)
             )
             self._greedy_gather_cap = cap
         return self._greedy_gathered_max, self._greedy_gathered_ids
+
+    def _allocate_greedy_gather_buffers(
+        self,
+        capacity: int,
+        max_dtype: torch.dtype,
+        ids_dtype: torch.dtype,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with self.draft_model_runner.memory_saver_adapter.named_region("workspace"):
+            return (
+                torch.empty(capacity, dtype=max_dtype, device=device),
+                torch.empty(capacity, dtype=ids_dtype, device=device),
+            )
 
     def _greedy_sample_from_vocab_parallel_head(
         self,
         hidden_states: torch.Tensor,
         out: torch.Tensor | None = None,
+        *,
+        base_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self._greedy_argmax_vocab_parallel(hidden_states, out=out)
+        return self._greedy_argmax_vocab_parallel(
+            hidden_states, out=out, base_logits=base_logits
+        )
 
     def _greedy_argmax_vocab_parallel(
         self,
@@ -1556,14 +1585,18 @@ class DFlash(BaseDrafter):
             ]
         return current
 
-    def draft(self, current_tokens: torch.Tensor) -> torch.Tensor:
-        return self._draft_native(current_tokens)
+    def draft(
+        self, current_tokens: torch.Tensor, *, base_ctx: ForwardContext | None = None
+    ) -> torch.Tensor:
+        return self._draft_native(current_tokens, base_ctx=base_ctx)
 
     @nvtx_range("dflash_native_draft", color="purple")
     def _draft_native(
         self,
         current_tokens: torch.Tensor,
         prepared: bool = False,
+        *,
+        base_ctx: ForwardContext | None = None,
     ) -> torch.Tensor:
         bs = current_tokens.shape[0]
         req_pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
@@ -1638,7 +1671,88 @@ class DFlash(BaseDrafter):
         draft_hidden = draft_hidden.view(bs, self.draft_query_width, self.hidden_size)
 
         next_tokens = self.next_tokens_buf[:bs]
-        return self._sample_block(draft_hidden, block_ids, next_tokens)
+        return self._sample_native_block(
+            draft_hidden, block_ids, next_tokens, base_ctx=base_ctx
+        )
+
+    def _sample_native_block(
+        self,
+        draft_hidden: torch.Tensor,
+        block_ids: torch.Tensor,
+        next_tokens: torch.Tensor,
+        *,
+        base_ctx: ForwardContext | None,
+    ) -> torch.Tensor:
+        if not self._shares_dp_head:
+            return self._sample_block(draft_hidden, block_ids, next_tokens)
+        if base_ctx is None:
+            raise ValueError(
+                "Shared drafting requires the target forward's batch counts"
+            )
+        processor = self.logits_processor
+        group = processor.tp_group
+        rows, positions, hidden = draft_hidden.shape
+        counts = dp_group_row_counts(
+            base_ctx.global_bs, group, group[processor.tp_rank], rows
+        )
+        total = sum(counts)
+        if total == 0:
+            return next_tokens
+        if self.draft_sampler is not None:
+            first_query = 0 if self.sample_from_anchor else 1
+            proposal_hidden = draft_hidden[:, first_query:, :]
+            proposal_positions = proposal_hidden.shape[1]
+            metadata = LogitsMetadata(
+                forward_mode=ForwardMode.DECODE,
+                query_shard=None,
+                all_decode_or_idle=True,
+                global_num_tokens=[
+                    count * proposal_positions for count in base_ctx.global_bs
+                ],
+            )
+            logits = self.logits_processor._get_logits(
+                proposal_hidden.transpose(0, 1).reshape(
+                    rows * proposal_positions, hidden
+                ),
+                self.lm_head,
+                metadata,
+                require_full_vocab=True,
+            )
+            if rows == 0:
+                return next_tokens
+            return self._sample_block(
+                draft_hidden,
+                block_ids,
+                next_tokens,
+                block_logits=logits.view(proposal_positions, rows, -1),
+            )
+        backend = get_global_backend()
+        gathered_hidden = token_all_gather_rows(
+            draft_hidden.view(rows * positions, hidden),
+            group,
+            [count * positions for count in counts],
+            backend=backend,
+        )
+        gathered_ids = token_all_gather_rows(block_ids, group, counts, backend=backend)
+        gathered_tokens = next_tokens.new_empty((total, self.spec_num_tokens))
+        self._sample_block(
+            gathered_hidden.view(total, positions, hidden),
+            gathered_ids,
+            gathered_tokens,
+        )
+        start = sum(counts[: processor.tp_rank])
+        next_tokens.copy_(gathered_tokens[start : start + rows])
+        return next_tokens
+
+    @override
+    def finish_idle_forward(self, ctx: ForwardContext) -> None:
+        if self._shares_dp_head:
+            hidden = self.lm_head.weight.new_empty(
+                (0, self.draft_query_width, self.hidden_size)
+            )
+            self._sample_native_block(
+                hidden, self.block_ids_buf[:0], self.next_tokens_buf[:0], base_ctx=ctx
+            )
 
     def _block_context(self, bs: int, num_extends: int) -> ForwardContext:
         """The block forward's context: ``bs`` requests of the draft query width."""
@@ -1663,16 +1777,26 @@ class DFlash(BaseDrafter):
         draft_hidden: torch.Tensor,
         block_ids: torch.Tensor,
         next_tokens: torch.Tensor,
+        *,
+        block_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Sample the block draft tokens from the draft hidden states."""
         next_tokens[:, 0] = block_ids[:, 0]
         if self.draft_sampler is None:
+            projected = (
+                None
+                if block_logits is None
+                else block_logits.transpose(0, 1).reshape(-1, block_logits.shape[-1])
+            )
             self._greedy_sample_from_vocab_parallel_head(
                 draft_hidden[:, 1:, :].reshape(-1, self.hidden_size),
                 out=next_tokens[:, 1:],
+                base_logits=projected,
             )
         else:
-            self._sample_block_from_q(draft_hidden, self.draft_sampler, next_tokens)
+            self._sample_block_from_q(
+                draft_hidden, self.draft_sampler, next_tokens, block_logits=block_logits
+            )
         next_tokens.clamp_(min=0)
         return next_tokens
 
@@ -1681,6 +1805,8 @@ class DFlash(BaseDrafter):
         draft_hidden: torch.Tensor,
         sampler: DraftProposalSampler,
         next_tokens: torch.Tensor,
+        *,
+        block_logits: torch.Tensor | None = None,
     ) -> None:
         """Sample each block row from ``softmax(logits / T)`` and record its q.
 
@@ -1701,19 +1827,22 @@ class DFlash(BaseDrafter):
         bs = draft_hidden.shape[0]
         num_steps = self.spec_num_tokens - 1
         # Step-major, so each step's logits are one contiguous [bs, V] block.
-        rows = draft_hidden[:, 1:, :].transpose(0, 1).reshape(-1, self.hidden_size)
-        metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
-        logits = self.logits_processor._get_logits(
-            rows,
-            self.lm_head,
-            metadata,
-            embedding_bias=None,
-            plan=None,
-            require_full_vocab=True,
-        )
-        logits = logits.view(num_steps, bs, logits.shape[-1])
+        if block_logits is None:
+            rows = draft_hidden[:, 1:, :].transpose(0, 1).reshape(-1, self.hidden_size)
+            metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
+            logits = self.logits_processor._get_logits(
+                rows,
+                self.lm_head,
+                metadata,
+                embedding_bias=None,
+                plan=None,
+                require_full_vocab=True,
+            )
+            block_logits = logits.view(num_steps, bs, logits.shape[-1])
         for step in range(num_steps):
-            next_tokens[:, step + 1].copy_(sampler.propose(logits[step], step=step))
+            next_tokens[:, step + 1].copy_(
+                sampler.propose(block_logits[step], step=step)
+            )
 
     # ------------------------------------------------------------------
     # Prefill-round block graphs
@@ -1900,7 +2029,7 @@ class DFlash(BaseDrafter):
                 draft_query_width=self.draft_query_width,
                 max_draft_prefix=max_draft_prefix,
             )
-            return self._draft_native(current_tokens, prepared=True)
+            return self._draft_native(current_tokens, prepared=True, base_ctx=base_ctx)
 
         self._current_tokens_from_output(
             output_tokens,
@@ -1915,4 +2044,4 @@ class DFlash(BaseDrafter):
             with active_forward(graph.ctx):
                 graph.capture.replay()
             return self.next_tokens_buf[:bs]
-        return self.draft(current_tokens)
+        return self.draft(current_tokens, base_ctx=base_ctx)

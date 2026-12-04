@@ -118,6 +118,11 @@ struct CacheProgress {
     // block no forward wrote: a finish at the prompt end, whose first decode
     // ran as a padding row, publishes slot 0 (CompletedPages::state_slot).
     bool prompt_end_rotated{false};
+    // Leading contiguous full pages of prefix_hashes confirmed to be in the
+    // shared L2 pool at first admission or freshly queued for it by an earlier
+    // streaming publication. Maintained only with a shared L2 pool; finish
+    // skips them so they are not re-queued and pinned as duplicate stores.
+    std::int32_t shared_l2_covered_prefix_pages{0};
 };
 
 inline std::span<const std::int32_t> ComputeShiftedInputIds(const TokenContainer* token_container,
@@ -189,6 +194,7 @@ struct AdmissionResources {
     SharedL2LookupState shared_l2_lookup_state{SharedL2LookupState::kNotAsked};
     std::vector<CacheBlockRef> shared_l2_hit_blocks;
     std::int32_t shared_l2_kv_tokens{0};
+    std::int32_t shared_l2_hit_prefix_pages{0};
 };
 
 // Eligible for ordinary admission. A pending L3 dependency is Prefetching.
