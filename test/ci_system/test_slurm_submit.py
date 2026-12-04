@@ -842,6 +842,45 @@ def test_write_report_collects_logs_and_results(monkeypatch, tmp_path):
     )
 
 
+def test_report_surfaces_eval_threshold_failure(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    failure = "eval score 0.9 does not satisfy threshold >= 0.93"
+    runs = tmp_path / "runs"
+    directory = runs / "123"
+    directory.mkdir(parents=True)
+    (directory / "result.json").write_text(
+        json.dumps(
+            {
+                "ok": False,
+                "error": failure,
+                "eval_score_check": {
+                    "score": 0.9,
+                    "threshold": ">= 0.93",
+                    "passed": False,
+                },
+            }
+        )
+    )
+    log = directory / "task.log"
+    log.write_text(
+        "evalscope - INFO: evaluation finished\n"
+        f"error: {failure}\n" + "cleanup noise\n" * 50
+    )
+    task = Task("eval.yaml", "example-eval", "eval", "b200-4gpu", 4)
+    states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
+    report = tmp_path / "report"
+
+    write_report([Submission(task, "123", log)], states, runs, report)
+
+    assert f"FAILED (exit 1:0). error: {failure}" in capsys.readouterr().out
+    row = next(
+        line
+        for line in (report / "summary.md").read_text().splitlines()
+        if line.startswith("| 123 |")
+    )
+    assert f"| error: {failure} |" in row
+
+
 def test_pack_report_surfaces_failed_test_without_failing_sibling(
     monkeypatch, tmp_path, capsys
 ):

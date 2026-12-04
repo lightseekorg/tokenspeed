@@ -537,7 +537,7 @@ def main() -> None:
         q_len_per_req=q_len,
         index_k_cache=k31_full,
         seq_lens_2d=seq2d,
-        plan=dsa_plan(page_size=64, seq_lens_2d=seq2d),
+        plan=dsa_plan(page_size=64, seq_lens_2d=seq2d.view(-1, q_len)),
         solution="deep_gemm",
         slot_order="selection",
         logits_dtype=torch.float32,

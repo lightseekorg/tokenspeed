@@ -535,7 +535,10 @@ def test_block_fp8_routed_experts_select_the_block_fp8_moe_config(monkeypatch) -
         uneven.get_moe_quant_config("model.layers.5.mlp")
 
 
-def test_excluded_kda_projections_exclude_their_fused_projection(monkeypatch) -> None:
+@pytest.mark.parametrize("suffix", ["", ".weight"])
+def test_excluded_kda_projections_exclude_their_fused_projection(
+    monkeypatch, suffix: str
+) -> None:
     attn = "model.language_model.layers.0.self_attn"
     components = ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"]
     _mock_platform(monkeypatch, is_amd=True)
@@ -543,7 +546,7 @@ def test_excluded_kda_projections_exclude_their_fused_projection(monkeypatch) ->
     def linear(excluded: list[str]) -> ReplicatedLinear:
         config = _amd_quark_mxfp4_config(
             _fp4_e8m0_per_group(is_dynamic=True),
-            exclude=[f"{attn}.{component}" for component in excluded],
+            exclude=[f"{attn}.{component}{suffix}" for component in excluded],
         )
         return _linear(
             Mxfp4Config.from_config(config),

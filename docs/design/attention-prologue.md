@@ -6,7 +6,9 @@ operation: optional per-head QK RMSNorm or relative attention's head steps
 multimodal), quantization, and the KV cache write. Models describe which steps apply to a
 `PagedAttention` layer. They never apply its per-head norm, rotate, quantize, or
 write its new K/V rows themselves. An MLA model still normalizes its latent
-and projects its absorbed query before the prologue. DeepSeek V4.1
+and projects its absorbed query before the prologue; a GLM DSA decode round
+may fold that absorption into the Triton solution's launch
+(`mla_absorb_rope_set_kv_buffer`, see [Solutions](#solutions)). DeepSeek V4.1
 attention is not a `PagedAttention` layer and keeps its own fused steps over
 its own cache groups.
 
@@ -149,6 +151,10 @@ The entries validate each request once, from metadata only, and raise
 * MXFP8 caches hold 128-wide FP8 heads, their scale pages span a positive
   multiple of 128 tokens, and their scale planes are dense e8m0 starting and
   ending on a 4-byte boundary, with one scale per 32 channels of every row.
+* FP4 caches hold uint8 rows of a 16-divisible head dim. Each head uses
+  `head_dim // 2` payload bytes and `head_dim // 16` E4M3 scale bytes. A
+  FlatKV head stores the scale bytes after the payload. A plane-based cache
+  supplies dense uint8 scale tensors over the same slots.
 
 A solution's own limits raise from the solution once it is selected. The one
 in-tree case is the composite MLA store's `kv_lora_rank` rule in the
@@ -159,8 +165,10 @@ per activation).
 
 ## Numerics
 
-In the fused solutions the steps compute in fp32. Every output (query, key,
-value, and cache row) rounds once. Relative head steps are `rel_mha_head_norms`'
+In the fused solutions the steps compute in fp32. Outputs normally round once.
+For FP4 caches the Triton prologue preserves activation rounding after Q/K
+normalization and RoPE before packing the cache or casting the query.
+Relative head steps are `rel_mha_head_norms`'
 numerics: each clipped or normalized head rounds once, the relative logits are
 the matmul of the stored clipped heads, and the cache rows are the rounded
 key and value heads. A K/V convolution is `inkling_ring_sconv`'s: taps
@@ -210,9 +218,11 @@ Where a fused solution covers only part of a shape's range (a token-head
 bound or absorbed attention only), a row's bytes can depend on its batch.
 Crossing to the CUDA RoPE kernel changes the flushed subnormals and NaN
 payloads: MLA layers between `triton` and the composite, on NVIDIA. Crossing to a
-composite that rounds between steps (the MLA composite on an FP8 cache on AMD,
-or any composite writing fp16 rows into a bf16 cache) adds that rounding. Both
-sides are at least as precise as the step-by-step path.
+composite that rounds between steps (any composite writing fp16 rows into a
+bf16 cache) adds that rounding. Both sides are at least as precise as the
+step-by-step path. On AMD the one-launch MLA write has no token-head bound (it
+measured faster than the composite at every size, prefill chunks included), so
+an absorbed MLA layer's rows never cross there.
 
 ## Who writes the KV cache
 
@@ -360,6 +370,32 @@ prologue returns, so extend keeps the activation dtype.
 MXFP8 is a GQA format for 128-wide key and value heads. FP8 per-token-head is
 an MLA format.
 
+FP4 is a GQA format for Qwen4-Exp QSA attention (`--kv-cache-dtype nvfp4`):
+uint8 payloads pack two E2M1 channels per byte (even channel in the low
+nibble), with one E4M3 scale byte per 16 channels and no global scale. In
+FlatKV, both K and V scales are token-major. In the plane-based layout,
+K scales are token-major and V scales interleave four consecutive tokens
+per head. Per block the scale is `clamp(amax / 6, 2^-9, 448)`
+rounded to E4M3; a block whose amax is not finite stores scale byte 127 (E4M3
+NaN) while its payload quantizes against 448. Channels divide by the stored
+scale with IEEE division and round to E2M1 with ties to even. QSA shares the
+Triton E2M1 codec with DeepSeek V4.1. The pool's `kv_write_target` supplies
+the K/V rows and includes `FP4BlockScales` when scales use separate planes.
+The Triton prologue looks up RoPE positions, transforms Q/K, and packs and
+writes FP4 K/V in one launch. The composite uses the same quantization in its
+cache store. PrimTS and portable Triton decode the stored bytes during prefill, decode and verify,
+so quantization error is part of the attention numerics. FP4 writes to padding
+slot 0 are masked to keep the null page finite for grouped reads. The prologue
+derives the logical head width from the format so norm and RoPE keep their
+full-width contract. The QSA indexer's compressed keys and raw-key tail stay
+BF16. Checkpoint per-tensor KV scales are incompatible with FP4 KV.
+
+For aligned 256-channel Q/K with RMSNorm on Blackwell, batches above 256
+rows use a warp per token-head row. The warp reproduces the reference RMSNorm
+reduction across four 64-channel groups in registers, then applies RoPE and
+packs K/V with the native E2M1x2 conversion. Both FP4 scale layouts share the
+same byte contract and padding rules.
+
 Ascend native DSA exposes BF16 KV cache storage in the runtime.
 
 ## MLA shapes
@@ -382,13 +418,13 @@ and values in the returned query's dtype.
 
 `("attention", "gqa_prologue")`: per-head QK RMSNorm, RoPE (NEOX or GPT-J,
 full or partial, or multimodal M-RoPE sections), then the K/V store into a
-native, FP8, or MXFP8 cache; every step but the write is optional.
+native, FP8, MXFP8, or FP4 cache; every step but the write is optional.
 
 | Solution | Kernel | Covers |
 | --- | --- | --- |
-| `triton` | one launch; each program takes a tile of tokens of one head (4 at decode sizes, up to 2048 elements past 256 tokens) | AMD and NVIDIA, native or FP8 caches; no relative head steps |
+| `triton` | one launch over tiles of one head, with RoPE lookup and KV packing in the kernel | AMD and NVIDIA, native, FP8 or FP4 caches. FP4 supports inline and separate scales. |
 | `triton` (`triton_relative_gqa_prologue`) | relative head steps and the K/V store in `rel_mha_head_norms`' launch, whose K and V programs first convolve their rows over a decode batch; past 128 tokens the clipped relative heads go through one GEMM | relative head steps, no RoPE, native caches of the activation dtype, K/V convolutions of decode batches |
-| `composite` | `qk_rmsnorm`, `embedding.rope`, then the cache store; or `inkling_ring_sconv` per K/V stream, `rel_mha_head_norms`, then the cache store | everything; rounds between steps; the path for MXFP8 caches, Ascend and K/V convolutions of extend batches |
+| `composite` | `qk_rmsnorm`, `embedding.rope`, then the cache store; or `inkling_ring_sconv` per K/V stream, `rel_mha_head_norms`, then the cache store | everything. Rounds between steps. Serves Ascend, MXFP8 GQA, and K/V convolutions of extend batches. |
 
 The tiled Triton kernel beats the CUDA `embedding.rope` with its fused K/V
 store at every size measured (1 to 8192 tokens, 64 to 512 wide heads), so no
@@ -402,8 +438,21 @@ returns per-head keys and values.
 
 | Solution | Kernel | Covers |
 | --- | --- | --- |
-| `triton` | one launch that also assembles the query | absorbed, dense cache, full write, up to 32768 token-heads |
+| `triton` | one launch that also assembles the query | absorbed, dense cache, full write; on NVIDIA up to 32768 token-heads (past that the composite is faster), on AMD any size (faster at every size measured) |
 | `composite` | `embedding.rope` or `embedding.rope_mla`, then the latent store | everything on AMD and NVIDIA; Ascend BF16 native absorbed and expanded writes; its latent store needs `kv_lora_rank` a multiple of 256 below 512 written rows and a power of two above (every in-tree MLA model uses 512); the only solution of the store-less form (`cache=None`, trait `store=False`), whose returned latent `latent_store(latent, kv_lora_rank=, cache=)` writes into a native cache |
+
+A GLM DSA decode round (`GlmDsaSparseAttentionMixin._absorbing_decode_prologue`)
+runs the `triton` MLA solution's write with the query absorption in the same
+launch, `mla_absorb_rope_set_kv_buffer`: absorption tiles first, then the
+solution's per-token programs, compiled with its options, so the RoPE part
+and the latent rows are its bytes. The absorbed part sums each output as one
+MFMA chain over K, which a GEMM library need not do, so a row may differ from
+the standalone `bmm`'s by one BF16 step before the FP8 store; bitwise
+numerics (an `absorption_kernel_plan`) keep the two launches. It serves the
+rows `mla_absorb_prologue_folds` admits (BF16 decode rounds of up to 1024
+rows on gfx950, MTP verify rounds included) wherever the `triton` solution
+is selected, and otherwise hands the rows to the ordinary absorption and
+prologue.
 
 ## Adding a fused kernel
 

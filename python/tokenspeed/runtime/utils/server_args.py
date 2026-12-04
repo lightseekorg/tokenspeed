@@ -491,7 +491,7 @@ class ServerArgs:
     tokenizer_mode: str = "auto"
     load_format: str = "auto"
     model_loader_extra_config: str | dict | None = None
-    trust_remote_code: bool = True
+    trust_remote_code: bool = False
     dtype: str = "auto"
     kv_cache_dtype: str = "auto"
     kv_cache_quant_method: str = "none"
@@ -605,7 +605,6 @@ class ServerArgs:
     log_level: str = "info"
     enable_async_logging: bool = False
     enable_log_request_stats: bool = False
-    ttft_trace_sampling_percentage: int = 0
     enable_metrics: bool = False
     decode_log_interval: int = 40
     metrics_reporters: list[str] | None = None
@@ -1037,6 +1036,7 @@ class ServerArgs:
     dense_tp_size: int | None = None
     moe_tp_size: int | None = None
     moe_weight_sharing_size: int | None = None
+    dense_weight_sharing_size: int | None = None
     mapping: Mapping | None = None
     emulate_rank_zero: bool = False
 
@@ -1806,6 +1806,7 @@ class ServerArgs:
             moe_ep_size=moe_ep_size,
             moe_dp_size=moe_dp_size,
             moe_weight_sharing_size=self.moe_weight_sharing_size,
+            dense_weight_sharing_size=self.dense_weight_sharing_size,
             vision_tp_size=vision_tp_size,
             vision_dp_size=vision_dp_size,
             pp_size=pp_size,
@@ -1816,6 +1817,13 @@ class ServerArgs:
             gpu_id_step=self.gpu_id_step,
         )
 
+        if self.dense_weight_sharing_size is not None:
+            if self.device != "cuda":
+                raise ValueError("Dense weight sharing requires CUDA peer storage")
+            if not self.enforce_eager or not self.disable_prefill_graph:
+                raise ValueError(
+                    "Dense weight sharing currently requires eager prefill"
+                )
         if self.moe_weight_sharing_size is not None:
             if self.load_format not in ("auto", "safetensors", "dummy"):
                 raise ValueError(
@@ -3112,6 +3120,47 @@ class ServerArgs:
             self.peer_prefix_landing_tier,
             ("device", "host"),
         )
+        if self.enable_memory_saver:
+            weight_version = self.weight_version.strip()
+            missing = [
+                requirement
+                for supported, requirement in (
+                    (self.device == "npu", "Ascend"),
+                    (
+                        self.disaggregation_mode in ("prefill", "decode"),
+                        "a Prefill or Decode worker",
+                    ),
+                    (
+                        self.mapping.attn.tp_size == self.mapping.attn.kvp_size == 1,
+                        "one member per replica (attention TP1/KVP1)",
+                    ),
+                    (
+                        self.peer_prefix_landing_tier == "device",
+                        "--peer-prefix-landing-tier device",
+                    ),
+                    (
+                        self.weight_memory_policy == "discard",
+                        "--weight-memory-policy discard",
+                    ),
+                    (self.model_update_config is not None, "--model-update-config"),
+                    (self.speculative_algorithm == "DFLASH", "DFlash speculation"),
+                    (
+                        self.model_update_draft_weights == "retain",
+                        "--model-update-draft-weights retain",
+                    ),
+                    (
+                        weight_version not in ("", "default"),
+                        "an explicit --weight-version",
+                    ),
+                    (
+                        self.disk_tier_paths is None and self.shared_l2_config is None,
+                        "local Device/Host cache tiers",
+                    ),
+                )
+                if not supported
+            ]
+            if missing:
+                raise ValueError("Peer memory saver requires " + ", ".join(missing))
         unsupported = [
             setting
             for setting, refused in (
@@ -3139,10 +3188,6 @@ class ServerArgs:
                 (
                     "--query-context-parallel-size > 1",
                     self.query_context_parallel_size > 1,
-                ),
-                (
-                    "--enable-memory-saver (Peer Mooncake MRs do not yet re-register across TorchMemorySaver HBM unmap/remap)",
-                    self.enable_memory_saver,
                 ),
             )
             if refused
@@ -3809,13 +3854,6 @@ class ServerArgs:
         self.validate_prefix_cache_eviction()
         self.validate_engram_group()
         self.validate_decode_extra_slots()
-        if (
-            type(self.ttft_trace_sampling_percentage) is not int
-            or not 0 <= self.ttft_trace_sampling_percentage <= 100
-        ):
-            raise ValueError(
-                "--ttft-trace-sampling-percentage must be an integer in [0, 100]"
-            )
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
@@ -4155,7 +4193,7 @@ class ServerArgs:
         parser.add_argument(
             "--trust-remote-code",
             action=argparse.BooleanOptionalAction,
-            default=False,
+            default=ServerArgs.trust_remote_code,
             help="Whether or not to allow for custom models defined on the Hub in their own modeling files.",
         )
         parser.add_argument(
@@ -4176,13 +4214,16 @@ class ServerArgs:
             "--kv-cache-dtype",
             type=str,
             default=ServerArgs.kv_cache_dtype,
-            choices=["auto", "bfloat16", "fp8", "fp8_e4m3", "mxfp8"],
+            choices=["auto", "bfloat16", "fp8", "fp8_e4m3", "mxfp8", "nvfp4"],
             help='Data type for kv cache storage. "auto" and "bfloat16" store BF16 '
             'rows (fp16 activations convert on write). "fp8" is an alias for '
             '"fp8_e4m3" (unit scale, or the checkpoint\'s per-tensor KV-cache '
             'scales where the model loads them). "mxfp8" stores '
             "block-scaled fp8-e4m3 (one UE8M0 scale per 32 head_dim elements) and "
-            "requires an MHA attention backend.",
+            "requires an MHA attention backend. "
+            '"nvfp4" stores packed E2M1 payloads with one E4M3 scale per 16 '
+            "head_dim elements and requires Qwen4-Exp QSA attention. FlatKV "
+            "stores the scales inline. The plane-based layout uses separate scales.",
         )
         parser.add_argument(
             "--kv-cache-quant-method",
@@ -4870,12 +4911,6 @@ class ServerArgs:
             help="The logging level of all loggers.",
         )
         parser.add_argument(
-            "--ttft-trace-sampling-percentage",
-            type=int,
-            default=ServerArgs.ttft_trace_sampling_percentage,
-            help="Log engine TTFT phases for this percentage of PD bootstrap rooms (0 disables).",
-        )
-        parser.add_argument(
             "--enable-log-request-stats",
             "--enable-request-time-stats-logging",
             action=argparse.BooleanOptionalAction,
@@ -5314,10 +5349,10 @@ class ServerArgs:
             action=argparse.BooleanOptionalAction,
             dest="qwen4_exp_flat_kv",
             default=ServerArgs.qwen4_exp_flat_kv,
-            help="Qwen4-Exp layout (on by default): target/draft KV, recurrent, PLE "
-            "and QSA caches share one plane, preserving logical groups. "
-            "Full-history block IDs translate to contiguous atom pages; state "
-            "and recent windows use explicit strides. Requires PP=1 and non-MXFP8 KV. "
+            help="Qwen4-Exp target/draft KV, recurrent, PLE and QSA caches share "
+            "one plane per pipeline stage by default. Full-history block IDs "
+            "translate to contiguous atom pages. State and recent windows use "
+            "explicit strides. Requires uniform per-view KV heads and excludes MXFP8 KV. "
             "Use --no-qwen4-exp-flat-kv for the plane-based layout.",
         )
         parser.add_argument(
@@ -6295,6 +6330,14 @@ class ServerArgs:
             help="Share immutable expert weights across this many workers while executing "
             "each batch locally (DWDP). Omission keeps resident weights. Requires "
             "prefill, TP1/EP1 compute, and disabled model CUDA graphs.",
+        )
+        parser.add_argument(
+            "--dense-weight-sharing-size",
+            type=int,
+            default=ServerArgs.dense_weight_sharing_size,
+            help="Share processed dense weights across the expert DWDP group. "
+            "Requires the same --moe-weight-sharing-size and eager prefill; "
+            "omission keeps dense weights resident.",
         )
         parser.add_argument(
             "--moe-tp-size",

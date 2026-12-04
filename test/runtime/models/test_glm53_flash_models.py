@@ -678,6 +678,9 @@ def test_nextn_keeps_flat_kv_prefill_slots_when_compacting_topk() -> None:
         kv_workspace_slots=torch.tensor(
             [10, 11, -1, 20, 21, 22, 30, 31, 32], dtype=torch.int32
         ),
+        topk_slots=torch.tensor(
+            [[10, 11, -1], [20, 21, 22], [30, 31, 32]], dtype=torch.int32
+        ),
     )
     decode = GlmDsaDecodeTopK(
         topk_indices=torch.tensor(

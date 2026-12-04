@@ -131,8 +131,9 @@ A request whose ring state is 0 gets ring rows 0..2 of every layer it takes
 part in seeded from its source page's three convolution taps (its verify starts
 at ring head 3), and the launch writes each row's `prepared_round_state` `(eff, head)`.
 Records overflow and page moves leave the ring alone. Padding rows keep their
-pages and rings; heads are split across programs only when SM occupancy would
-otherwise be low.
+pages and rings. Heads are split across programs when SM occupancy would
+otherwise be low, with more head parallelism on NVIDIA for sparse folding rows.
+AMD keeps its existing launch policy.
 
 The core CuTe window solver keeps main's chunked equations, compensated gate
 prefix sums, value tiles and clustered producer sharing. Bounded windows with

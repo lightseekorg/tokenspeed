@@ -144,6 +144,9 @@ the read-only source in a writable tensor nor creates an intermediate token
 copy. The pinned allocation must remain per-round: overlap can prepare the
 next round while the previous upload is still reading its source.
 
+Active and idle forwards share the configured inference-mode or no-grad context,
+including eager collective writes into preallocated workspaces.
+
 NPU graph task updates and replay run in inference mode because they write the
 output tensors allocated during capture. This applies to active and idle DP
 ranks; callers need not establish an inference context.
@@ -510,6 +513,9 @@ Each padded stage also marks the same live prefix in the expert load recording
 mask when recording is configured. Both filters are restored before eager
 narrowing or the next forward. Exact fits use (1, 1) directly.
 
+FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
+graph filler and unused workspace rows together without additional storage.
+
 For full decode the pair counts requests, so one pair serves the replay's forwards
 of different rows per request, such as the DeepSeek V4.1 target's rows and
 its DSpark drafter's block rows, where a row mask would need one per row
@@ -700,10 +706,11 @@ geometry, selection budgets and launch configurations stay static. Warmup
 covers encountered static signatures, including aligned and partial stream
 top-k query groups; other variants compile on demand.
 
-PrimTS prepares native group/scheduler variants only during FlashInfer
-autotuning, retaining its runtime heuristic. Preparation uses scratch state
-independent of serving KV bindings and graph plans. Each actual geometry still
-needs an eager plan before graph capture.
+PrimTS prepares BF16 group and scheduler variants during FlashInfer autotuning.
+FP4 startup warmup also covers automatic split-KV fanouts for the configured
+decode and verification shapes, including when tactic profiling is disabled.
+Preparation uses scratch state independent of serving KV bindings and graph
+plans. Each actual geometry still needs an eager plan before graph capture.
 
 QSA logits scoring uses the same paged kernel for every query layout. A batch
 whose request lengths are all available on the host may shorten its compressed
@@ -1721,10 +1728,18 @@ prefill on SM107 through the TMA gather solution. The TMA gather prefill path ta
 consecutive query positions within each request span and uses the existing logical
 metadata. KV lengths are views of the existing forward layout, without per-layer
 reconstruction. The TMA gather prefill path keeps no request state or persistent
-scratch. PrimTS accepts supported BF16
-prefill and decode with logical block candidates on SM100/SM103; groups stay
-within each request.
-Other supported NVIDIA inputs use FA2 over equivalent physical slots.
+scratch. PrimTS accepts supported BF16 and D256 FP4 KV in prefill, decode and
+verification with logical block candidates on SM100/SM103. Groups stay within
+each request. The FP4 reader uses strided views of the existing cache for
+both inline and separate scales. Uniform FP4 decode and verification allow
+automatic split-KV.
+Ragged prefill uses one KV partition per group. On SM90, D256 inline-scale
+FP4, scalar-scaled FP8, and default-scale BF16 KV with logical candidates use
+FlashInfer's default `qsa_sparse_paged_attention` when available, expanding
+logical blocks to packed logical token indices without page-table lookup. Triton
+handles FP4 calls with only physical slots or outside the supported FlashInfer
+geometries, including separate scale planes on SM90.
+Other supported NVIDIA inputs use FA2 or Triton over equivalent physical slots.
 All kernels share the cache writer and sparse-attention call. The indexer
 returns physical slots across graph breaks and keeps logical candidates
 in the existing per-forward share for both stages. Draft steps carrying
@@ -1740,7 +1755,8 @@ clears the initial metadata tensor defaults in FlashInfer's single-query plan
 in place. Each launch passes the current logical candidates and row layout to
 the initialized plan.
 
-QSA padding writes land in slot 0 and may contain NaN/Inf. FA2 and the direct-slot
+BF16 and FP8 QSA padding writes land in slot 0 and may contain NaN/Inf.
+The FP4 writer masks slot 0. FA2 and the direct-slot
 CuTe kernel read invalid candidates from the zero-initialized slot 1 of the
 reserved null page. TMA gather masks the entire null page before scoring.
 Writers must leave that read slot untouched. The indexer retains its `-1`
@@ -2017,6 +2033,16 @@ A drafter sharing a target head constructs its head and logits processor from
 `mapping.lm_head`, just like the target. Attention TP is a separate layout:
 under attention DP the head is normally replicated even when attention uses
 multiple ranks. The factory checks the two logits layouts before binding.
+
+DFlash and DSpark retain the target's head shards across attention-DP ranks.
+Their shared head projection gathers the group's request rows; greedy
+proposals select across vocabulary shards, while sampled proposals return
+full logits to their owning ranks. DSpark adds its Markov walk after projection;
+DFlash selects each proposal independently. Eager idle ranks join the same collectives.
+The target and drafter keep the same head storage, so no additional full head
+is retained when cache capacity is profiled. Persistent head-group walk and
+gather scratch use the memory saver's workspace region.
+DFlash2 retains a replicated head for its rank-local candidate selector.
 
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's
