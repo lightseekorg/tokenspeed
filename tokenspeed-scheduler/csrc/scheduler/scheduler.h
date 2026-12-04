@@ -562,18 +562,25 @@ private:
     // hit does not fit a 1x-sized pool:
     // - Lone first chunk whose prefix hit needs both slot 0 and slot 1 retries
     //   as a cold start (evicting cached checkpoints so slot 1 fits).
-    std::optional<AdmissionResult> tryAdmitLoneFirstChunkWithoutPrefixHit(
+    struct ColdFirstChunkAdmission {
+        AdmissionResult admission;
+        std::int32_t tokens{0};
+    };
+    std::optional<ColdFirstChunkAdmission> tryAdmitLoneFirstChunkWithoutPrefixHit(
         ExecutionPlan& plan, Request& request, fsm::PrefillSource source, std::vector<BlockTable>& tables,
         std::int32_t unyielded_budget, std::int32_t decode_input_tokens, std::int64_t kv_token_limit,
-        std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint,
-        std::int32_t& tokens_this_round);
+        std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint);
     // - Intermediate chunk whose junction/checkpoint rotation cannot fit
     //   degrades to in-place evolution (kRelease, kChunk), skipping State
     //   publication at that boundary.
-    std::optional<AdmissionResult> tryAdmitPrefillWithoutStatePublication(
+    struct InPlacePrefillAdmission {
+        AdmissionResult admission;
+        bool published_materialized_checkpoint{false};
+    };
+    std::optional<InPlacePrefillAdmission> tryAdmitPrefillWithoutStatePublication(
         ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request, std::int32_t prefill_tokens,
         std::int32_t unscheduled, std::int32_t first_pos, std::int32_t reserve_num_tokens_in_next_schedule_event,
-        std::optional<CopyInPoint> copy_in_point, bool& published_materialized_checkpoint);
+        std::optional<CopyInPoint> copy_in_point);
     // - Fused first decode whose prompt-end rotation cannot fit degrades to
     //   in-place decode (kRelease, kChunk), skipping prompt-end publication and
     //   releasing any unused prompt-end copy-in blocks.

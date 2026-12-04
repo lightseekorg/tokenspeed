@@ -206,24 +206,30 @@ public:
             if (hold.empty()) {
                 continue;
             }
-            bool has_device_block = false;
             std::vector<CacheKey> device_keys;
+            std::size_t host_count = 0;
             for (const CacheBlockRef& block : hold) {
                 if (!coordinator_.IsDeviceBlock(block)) {
+                    if (block) {
+                        ++host_count;
+                    }
                     continue;
                 }
-                has_device_block = true;
                 std::optional<CacheKey> key = coordinator_.DeviceCacheKeyOf(block);
                 _assert(key.has_value(), "a retained input-checkpoint Device block is indexed");
                 device_keys.push_back(std::move(*key));
             }
-            if (!has_device_block) {
+            if (device_keys.empty()) {
                 continue;  // Host-only holds cannot free Device capacity.
             }
-            std::vector<CacheBlockRef> host_blocks;
+            // Reserve full restoration capacity before clearing `hold` so
+            // ~ScopedPeerRetainedInputRelease restores without allocating.
+            std::vector<CacheBlockRef> blocks;
+            blocks.reserve(device_keys.size() + host_count);
+            entries_.reserve(entries_.size() + 1);
             for (CacheBlockRef& block : hold) {
                 if (block && !coordinator_.IsDeviceBlock(block)) {
-                    host_blocks.push_back(std::move(block));
+                    blocks.push_back(std::move(block));
                 }
             }
             hold.clear();
@@ -231,17 +237,17 @@ public:
             entries_.push_back(Entry{
                 .request = candidate.get(),
                 .device_keys = std::move(device_keys),
-                .host_blocks = std::move(host_blocks),
+                .blocks = std::move(blocks),
             });
         }
     }
     ScopedPeerRetainedInputRelease(const ScopedPeerRetainedInputRelease&) = delete;
     ScopedPeerRetainedInputRelease& operator=(const ScopedPeerRetainedInputRelease&) = delete;
+    ScopedPeerRetainedInputRelease(ScopedPeerRetainedInputRelease&&) = delete;
+    ScopedPeerRetainedInputRelease& operator=(ScopedPeerRetainedInputRelease&&) = delete;
 
-    ~ScopedPeerRetainedInputRelease() {
+    ~ScopedPeerRetainedInputRelease() noexcept {
         for (Entry& entry : entries_) {
-            std::vector<CacheBlockRef> restored;
-            restored.reserve(entry.device_keys.size() + entry.host_blocks.size());
             bool all_survived = true;
             for (const CacheKey& key : entry.device_keys) {
                 CacheBlockRef ref = coordinator_.AcquireDeviceCachedBlock(key);
@@ -249,13 +255,14 @@ public:
                     all_survived = false;
                     break;
                 }
-                restored.push_back(std::move(ref));
+                // `entry.blocks` was reserved to `device_keys.size() + host_count`
+                // during construction, so pushing cannot allocate.
+                entry.blocks.push_back(std::move(ref));
             }
             if (all_survived) {
-                for (CacheBlockRef& block : entry.host_blocks) {
-                    restored.push_back(std::move(block));
-                }
-                entry.request->CacheProgressRef().retained_input_checkpoint = std::move(restored);
+                entry.request->CacheProgressRef().retained_input_checkpoint = std::move(entry.blocks);
+            } else {
+                entry.blocks.clear();
             }
         }
     }
@@ -266,7 +273,9 @@ private:
     struct Entry {
         Request* request{nullptr};
         std::vector<CacheKey> device_keys;
-        std::vector<CacheBlockRef> host_blocks;
+        // Holds Host-tier refs while unpinned and receives reacquired Device
+        // refs on destruction using storage reserved in construction.
+        std::vector<CacheBlockRef> blocks;
     };
 
     const CacheCoordinator& coordinator_;
@@ -638,10 +647,10 @@ std::optional<AdmissionResult> Scheduler::admitStep(ExecutionPlan& plan, Admissi
     return admission;
 }
 
-std::optional<AdmissionResult> Scheduler::tryAdmitLoneFirstChunkWithoutPrefixHit(
+std::optional<Scheduler::ColdFirstChunkAdmission> Scheduler::tryAdmitLoneFirstChunkWithoutPrefixHit(
     ExecutionPlan& plan, Request& request, fsm::PrefillSource source, std::vector<BlockTable>& tables,
     std::int32_t unyielded_budget, std::int32_t decode_input_tokens, std::int64_t kv_token_limit,
-    std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint, std::int32_t& tokens_this_round) {
+    std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint) {
     const std::int32_t prompt_tokens = request.PrefillSize();
     const std::int32_t landing_end = source == fsm::PrefillSource::kRemote ? prompt_tokens : 0;
     std::int32_t cold_tokens = landing_end;
@@ -673,16 +682,19 @@ std::optional<AdmissionResult> Scheduler::tryAdmitLoneFirstChunkWithoutPrefixHit
     if (!admission) {
         admission = lone_requests_.AdmitFirstChunk(plan, request, std::move(empty_probe), demands, copy_in_point);
     }
-    if (admission) {
-        tokens_this_round = cold_plan.chunk_tokens;
+    if (!admission) {
+        return std::nullopt;
     }
-    return admission;
+    return ColdFirstChunkAdmission{
+        .admission = std::move(*admission),
+        .tokens = cold_plan.chunk_tokens,
+    };
 }
 
-std::optional<AdmissionResult> Scheduler::tryAdmitPrefillWithoutStatePublication(
+std::optional<Scheduler::InPlacePrefillAdmission> Scheduler::tryAdmitPrefillWithoutStatePublication(
     ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request, std::int32_t prefill_tokens,
     std::int32_t unscheduled, std::int32_t first_pos, std::int32_t reserve_num_tokens_in_next_schedule_event,
-    std::optional<CopyInPoint> copy_in_point, bool& published_materialized_checkpoint) {
+    std::optional<CopyInPoint> copy_in_point) {
     fsm::CacheProgress& cache_progress = request.CacheProgressRef();
     StagedCacheProgress staged{cache_progress};
     if (first_pos >= cache_progress.junction_tokens) {
@@ -717,9 +729,11 @@ std::optional<AdmissionResult> Scheduler::tryAdmitPrefillWithoutStatePublication
     }
     staged.Commit();
     cache_progress.shared_l2_covered_prefix_pages = next_covered_pages;
-    published_materialized_checkpoint =
-        progress.completed_pages && progress.completed_pages->state_checkpoint_pages > 0;
-    return admission;
+    return InPlacePrefillAdmission{
+        .admission = std::move(*admission),
+        .published_materialized_checkpoint =
+            progress.completed_pages && progress.completed_pages->state_checkpoint_pages > 0,
+    };
 }
 
 bool Scheduler::tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& plan, AdmissionFeedback& feedback,
@@ -943,10 +957,11 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         // quiescent so the cached checkpoint can be evicted to fund slot 1.
         if (!admission && !others_hold_pages && !must_complete && coordinator_.NumStateGroups() > 0 &&
             source != fsm::PrefillSource::kPeer && had_state_hit && lone_requests_.QuiescentForFirstChunk()) {
-            admission = tryAdmitLoneFirstChunkWithoutPrefixHit(plan, *request, source, tables, unyielded_budget,
-                                                               decode_input_tokens, kv_token_limit, yield_tokens,
-                                                               headroom, state_checkpoint, tokens_this_round);
-            if (admission) {
+            if (std::optional<ColdFirstChunkAdmission> cold_admission = tryAdmitLoneFirstChunkWithoutPrefixHit(
+                    plan, *request, source, tables, unyielded_budget, decode_input_tokens, kv_token_limit, yield_tokens,
+                    headroom, state_checkpoint)) {
+                admission = std::move(cold_admission->admission);
+                tokens_this_round = cold_admission->tokens;
                 hit_tokens = 0;
                 junction_tokens = 0;
                 unscheduled = request->PrefillSize();
@@ -1206,9 +1221,12 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
         }
     }
     if (!admission && rotates_chunk_state) {
-        admission = tryAdmitPrefillWithoutStatePublication(plan, feedback, *request, prefill_tokens, unscheduled,
-                                                           first_pos, reserve_num_tokens_in_next_schedule_event,
-                                                           copy_in_point, published_state_checkpoint);
+        if (std::optional<InPlacePrefillAdmission> in_place =
+                tryAdmitPrefillWithoutStatePublication(plan, feedback, *request, prefill_tokens, unscheduled, first_pos,
+                                                       reserve_num_tokens_in_next_schedule_event, copy_in_point)) {
+            admission = std::move(in_place->admission);
+            published_state_checkpoint = in_place->published_materialized_checkpoint;
+        }
     }
     if (!admission) {
         return std::nullopt;
