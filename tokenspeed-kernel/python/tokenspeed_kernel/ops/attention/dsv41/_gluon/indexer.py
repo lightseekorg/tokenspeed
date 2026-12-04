@@ -24,8 +24,15 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.attention.dsv41._inputs import PreparedIndexQuery
+from tokenspeed_kernel.ops.attention.dsv41._inputs import (
+    IndexQueryInput,
+    PreparedIndexQuery,
+)
 from tokenspeed_kernel.ops.attention.dsv41._metadata import tiled_index_logit_rows
+from tokenspeed_kernel.ops.attention.dsv41._triton.rope import (
+    triton_dsv41_index_query_rope_quant,
+    triton_dsv41_index_query_rope_weights,
+)
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _index_gather_heads,
     _index_topk_outputs,
@@ -213,8 +220,17 @@ def run_dsv41_csa2_index_topk(
     logits tiles and 256-query chunks instead of tiled_index_logit_rows.
     """
     del index_metadata
+    if isinstance(index_q, IndexQueryInput) and index_q.values.shape[1] != 32:
+        # Only 32-head queries have a fused pack; rotate the rest as before.
+        index_q, weights = triton_dsv41_index_query_rope_weights(
+            index_q.values.clone(),
+            weights,
+            index_q.positions,
+            index_q.cos_sin_cache,
+            index_q.weight_scale,
+        )
     out = _index_topk_outputs(
-        index_q,
+        index_q.values if isinstance(index_q, IndexQueryInput) else index_q,
         weights,
         index_cache,
         page_table,
@@ -270,6 +286,19 @@ def run_dsv41_csa2_index_topk(
         if weights.dtype != torch.float32:
             raise ValueError("Prepared index queries need FP32 head weights")
         values, scales, folded = index_q.data, index_q.scales, weights
+        if not make_blocks:
+            block_lens.zero_()
+    elif isinstance(index_q, IndexQueryInput) and index_q.values.shape[1] == 32:
+        # A deferred 32-head query is rotated and packed in one launch, in the
+        # layout _pack_index_q writes.
+        (values, scales), folded = triton_dsv41_index_query_rope_quant(
+            index_q.values,
+            weights,
+            index_q.positions,
+            index_q.cos_sin_cache,
+            index_q.weight_scale,
+            torch.float32,
+        )
         if not make_blocks:
             block_lens.zero_()
     else:
