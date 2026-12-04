@@ -203,7 +203,9 @@ runs only the expert GEMMs from that routing slot
 (`trtllm_fp4_block_scale_routed_moe(routing_metadata=...)`). The slot holds
 what FlashInfer's routing kernel would write, with each expert's routes in
 token order; the expert outputs and their combination do not depend on that
-order. Up to 8,192 routes (512 rows at top-16) are planned this way, while
+order. A row that picks one expert several times, as the argmax top-k does for
+a row of NaN logits, takes one permuted row per pick, as in FlashInfer's
+routing. Up to 8,192 routes (512 rows at top-16) are planned this way, while
 autotuning, larger batches, and calls FlashInfer serves with no routing tile
 keep FlashInfer's routing. FlashInfer's own slot allocator stops at top-8 and
 512 experts, so the adapter sizes the slot itself. Under PDL the launch waits
