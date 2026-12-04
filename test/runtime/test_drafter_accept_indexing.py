@@ -159,8 +159,16 @@ def _run_idle_round(drafter) -> list[ForwardMode]:
     modes."""
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.execution.types import DpForwardMetadata
+    from tokenspeed.runtime.utils.common import maybe_inference_mode
 
     target_calls: list[ForwardMode] = []
+    with maybe_inference_mode():
+        workspace = torch.zeros(1, requires_grad=True)
+
+    def target_forward(ctx, **kwargs):
+        workspace.add_(1)
+        target_calls.append(ctx.forward_mode)
+
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = "cpu"
     executor.device_module = torch.get_device_module(executor.device)
@@ -176,9 +184,7 @@ def _run_idle_round(drafter) -> list[ForwardMode]:
     )
     executor.attn_backend = SimpleNamespace()
     executor.token_to_kv_pool = SimpleNamespace()
-    executor.model_runner = SimpleNamespace(
-        forward=lambda ctx, **kwargs: target_calls.append(ctx.forward_mode)
-    )
+    executor.model_runner = SimpleNamespace(forward=target_forward)
     executor._model_input_kwargs = lambda num_tokens, bs, rows: {}
     executor.forward_step = SimpleNamespace(can_run=lambda bs, ctx: False)
     executor.drafter = drafter
@@ -194,6 +200,7 @@ def _run_idle_round(drafter) -> list[ForwardMode]:
             need_idle_forward=True,
         )
     )
+    assert workspace.item() == 1
     return target_calls
 
 

@@ -49,6 +49,8 @@ Partial exchanges and failed imports close every descriptor they acquired.
 Physical source storage, both staging pools, full per-expert metadata, kernel
 workspace, and maximum-batch activations must be accounted for before sizing KV
 cache. Reserved virtual addresses are not physical cache consumption.
+Unused startup allocator blocks are released before serving, including eager
+execution, so freed processed weights do not occupy runtime driver headroom.
 
 ## Forward ordering
 
