@@ -3719,6 +3719,7 @@ if platform.is_amd:
             "tokens": frozenset(range(1, _ROUTES_MAX_TOKENS_GFX1250 + 1)),
             "top_k": frozenset({16}),
             "weights_dtype": frozenset({torch.float32, torch.bfloat16}),
+            "shared_down": frozenset({False, True}),
         },
     )
     def gluon_latent_input_routes_decode_gfx1250(**kwargs):
@@ -3740,6 +3741,8 @@ if platform.is_amd:
             routed_scaling_factor=kwargs["routed_scaling_factor"],
             renormalize=kwargs["renormalize"],
             weights_dtype=kwargs["weights_dtype"],
+            shared_down_weight=kwargs["shared_down_weight"],
+            shared_out=kwargs["shared_out"],
         )
 
     @register_kernel(

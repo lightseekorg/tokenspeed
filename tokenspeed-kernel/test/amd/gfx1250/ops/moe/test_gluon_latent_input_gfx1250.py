@@ -40,7 +40,11 @@ from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (  # noqa: E402
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import triton  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_decode import (  # noqa: E402
+    _ROUTED_DOWN_CONFIG,
     LATENT_INPUT_ROUTES_MAX_TOKENS,
+    _counter_cache,
+    _down_cache,
+    _partials_cache,
     _pieces_cache,
     gluon_latent_input_decode_gfx1250,
     gluon_latent_input_decode_nosplit_gfx1250,
@@ -205,7 +209,7 @@ def _routing_weights(ties: bool = False):
     return packed, list(packed.split(WIDTHS)), bias
 
 
-def _route(hidden, packed, views, bias, renormalize=True):
+def _route(hidden, packed, views, bias, renormalize=True, **shared_down):
     return launch_gluon_latent_input_routes_decode_gfx1250(
         hidden,
         *views,
@@ -215,6 +219,7 @@ def _route(hidden, packed, views, bias, renormalize=True):
         linear_beta=UP_CLAMP,
         routed_scaling_factor=ROUTED_SCALING_FACTOR,
         renormalize=renormalize,
+        **shared_down,
     )
 
 
@@ -274,6 +279,8 @@ def test_routed_decode_replays_in_a_graph() -> None:
         graph.replay()
         for output, reference in zip(captured, run(), strict=True):
             torch.testing.assert_close(output, reference, atol=0.0, rtol=0.0)
+    for counters in _counter_cache.values():
+        assert not counters.any()
     for pieces in _pieces_cache.values():
         assert (pieces == -1).all()
 
@@ -287,6 +294,124 @@ def test_routed_launcher_rejects_wide_batches_and_bad_biases() -> None:
         _route(wide, packed, views, bias)
     with pytest.raises(ValueError, match="bias"):
         _route(wide[:1], packed, views, bias.bfloat16())
+
+
+def _shared_down_weight():
+    shared_n = WIDTHS[2] // 2
+    weight = torch.randn(HIDDEN, shared_n, device="cuda") / shared_n**0.5
+    return weight.bfloat16()
+
+
+def _shared_down_reference(shared, weight):
+    return (shared.float() @ weight.float().T).bfloat16()
+
+
+# 7 leaves a partial row tile; 16 is the widest batch the launch routes.
+@pytest.mark.parametrize("tokens", [1, 7, 8, 16])
+@pytest.mark.parametrize("strided", [False, True])
+def test_routed_decode_applies_the_shared_down_projection(
+    tokens: int, strided: bool
+) -> None:
+    """The other outputs are the launch's without the down projection, bit
+    for bit, and the projection is its shared input's to within the order
+    of an FP32 sum. A strided output keeps the rows' neighbors intact."""
+    packed, views, bias = _routing_weights()
+    weight = _shared_down_weight()
+    hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    lanes = torch.randn(tokens, 2 * HIDDEN, dtype=torch.bfloat16, device="cuda")
+    before = lanes.clone()
+    out = lanes[:, HIDDEN:] if strided else None
+    got = _route(hidden, packed, views, bias, shared_down_weight=weight, shared_out=out)
+    plain = _route(hidden, packed, views, bias)
+    for index in (0, 1, 3, 4):
+        torch.testing.assert_close(got[index], plain[index], atol=0.0, rtol=0.0)
+    expected = _shared_down_reference(plain[2], weight)
+    torch.testing.assert_close(got[2], expected, atol=1e-2, rtol=1e-2)
+    if strided:
+        assert got[2].data_ptr() == out.data_ptr()
+        torch.testing.assert_close(lanes[:, :HIDDEN], before[:, :HIDDEN])
+
+
+def test_shared_down_replays_alternate_the_exchange() -> None:
+    """Launches alternate between halves of the activation exchange, each
+    putting the markers back in the half the next launch uses: a stale
+    half would project the previous launch's activation, perhaps of other
+    rows, and a stale partial would be summed before it landed. Batches of
+    several sizes follow each other, five to a graph, so replays reach each
+    launch with either half."""
+    packed, views, bias = _routing_weights()
+    weight = _shared_down_weight()
+    hiddens = [
+        torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
+        for tokens in (8, 3, 16, 1, 5)
+    ]
+
+    def run():
+        return [
+            _route(hidden, packed, views, bias, shared_down_weight=weight)[2]
+            for hidden in hiddens
+        ]
+
+    def check(outputs):
+        for output, hidden in zip(outputs, hiddens, strict=True):
+            plain = _route(hidden, packed, views, bias)[2]
+            expected = _shared_down_reference(plain, weight)
+            torch.testing.assert_close(output, expected, atol=1e-2, rtol=1e-2)
+
+    check(run())
+    # Capture on the stream that warmed up, so that the graph reuses its
+    # exchange rather than allocating its own.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = run()
+    for _ in range(4):
+        for hidden in hiddens:
+            hidden.copy_(torch.randn_like(hidden))
+        graph.replay()
+        for output, reference in zip(captured, run(), strict=True):
+            torch.testing.assert_close(output, reference, atol=0.0, rtol=0.0)
+        check(captured)
+    torch.cuda.synchronize()
+    # Each launch bumps a block's counters once per shared program of it.
+    per_launch = 2 * _ROUTED_DOWN_CONFIG.shared_split
+    for exchange, counters in _down_cache.values():
+        assert (counters == counters[0, 0]).all()
+        assert int(counters[0, 0]) % per_launch == 0
+        upcoming = int(counters[0, 0]) // per_launch % 2
+        assert (exchange[upcoming] == -1).all()
+    for partials in _partials_cache.values():
+        assert (partials == -1).all()
+
+
+def test_shared_down_rejects_bad_tensors() -> None:
+    packed, views, bias = _routing_weights()
+    weight = _shared_down_weight()
+    hidden = torch.randn(2, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    lanes = torch.empty(2, 2 * HIDDEN, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match="down weight"):
+        _route(hidden, packed, views, bias, shared_down_weight=weight.T)
+    with pytest.raises(ValueError, match="down out"):
+        _route(
+            hidden,
+            packed,
+            views,
+            bias,
+            shared_down_weight=weight,
+            shared_out=lanes[:, ::2],
+        )
+    with pytest.raises(ValueError, match="needs the shared down weight"):
+        _route(
+            hidden,
+            packed,
+            views,
+            bias,
+            shared_out=torch.empty(2, HIDDEN, dtype=torch.bfloat16, device="cuda"),
+        )
 
 
 @pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
@@ -320,6 +445,30 @@ def test_registry_routes_decode_batches(weights_dtype: torch.dtype) -> None:
         LATENT_INPUT_ROUTES_MAX_TOKENS + 1, HIDDEN, dtype=torch.bfloat16, device="cuda"
     )
     assert route(wide) is None
+
+
+def test_registry_applies_the_shared_down_projection() -> None:
+    packed, views, bias = _routing_weights()
+    weight = _shared_down_weight()
+    hidden = torch.randn(8, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty(8, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    fused = try_latent_moe_input_routes(
+        hidden,
+        *views,
+        bias,
+        gate_clamp=GATE_CLAMP,
+        up_clamp=UP_CLAMP,
+        top_k=16,
+        routed_scaling_factor=ROUTED_SCALING_FACTOR,
+        renormalize=True,
+        shared_down_weight=weight,
+        shared_out=out,
+    )
+    assert fused is not None
+    assert fused[2].data_ptr() == out.data_ptr()
+    expected = _route(hidden, packed, views, bias, shared_down_weight=weight)
+    for output, reference in zip(fused, expected, strict=True):
+        torch.testing.assert_close(output, reference, atol=0.0, rtol=0.0)
 
 
 def _expected(hidden, packed, router_n, latent_n, shared_n, beta, linear_beta):
@@ -374,16 +523,21 @@ def test_decode_small_batch_pipeline(
         router,
         routed,
         shared,
-        # Routing is off: no bias, expert id, weight or piece buffer is touched.
-        router,
-        router,
-        router,
-        router,
         beta,
         linear_beta,
         hidden.stride(0),
         packed.stride(0),
         tokens,
+        # Routing and the down projection are off: no bias, expert id,
+        # weight, piece or down buffer is touched.
+        router,
+        router,
+        router,
+        router,
+        router,
+        router,
+        router,
+        0,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=128,
@@ -399,6 +553,7 @@ def test_decode_small_batch_pipeline(
         NORMALIZE=False,
         TOP_K=16,
         ROUTER_SPLIT=2,
+        DOWN=False,
         num_warps=1,
         num_stages=1,
         waves_per_eu=0,

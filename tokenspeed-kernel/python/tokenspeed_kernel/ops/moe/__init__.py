@@ -576,6 +576,8 @@ def try_latent_moe_input_routes(
     routed_scaling_factor: float,
     renormalize: bool,
     weights_dtype: torch.dtype = torch.float32,
+    shared_down_weight: torch.Tensor | None = None,
+    shared_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Project like :func:`try_latent_moe_input_projections` and route too.
 
@@ -589,6 +591,12 @@ def try_latent_moe_input_routes(
     Args:
         correction_bias: FP32 selection bias shaped ``[num_experts]``.
         top_k: Experts per token.
+        shared_down_weight: Optional shared-expert down weight shaped
+            ``[hidden_size, shared_size]``. The launch then also applies it
+            to the shared input and returns that projection in the shared
+            input's place.
+        shared_out: Optional ``[tokens, hidden_size]`` output for the down
+            projection, with unit inner stride; allocated when omitted.
         Other arguments follow :func:`try_latent_moe_input_projections`.
 
     Returns:
@@ -613,6 +621,17 @@ def try_latent_moe_input_routes(
         )
     if correction_bias.shape != (router_weight.shape[0],):
         raise ValueError("correction_bias must have shape [num_experts]")
+    if shared_down_weight is not None and (
+        shared_down_weight.shape != (hidden_size, shared_gate_up_weight.shape[0] // 2)
+        or shared_down_weight.dtype != hidden_states.dtype
+        or shared_down_weight.device != hidden_states.device
+    ):
+        raise ValueError(
+            "shared_down_weight must have shape [hidden_size, shared_size] and "
+            "match the input dtype and device"
+        )
+    if shared_out is not None and shared_down_weight is None:
+        raise ValueError("shared_out needs shared_down_weight")
 
     signature = format_signature(
         hidden_states=dense_tensor_format(hidden_states.dtype),
@@ -634,6 +653,7 @@ def try_latent_moe_input_routes(
         "weights_packed": _weights_packed(weights),
         "top_k": top_k,
         "weights_dtype": weights_dtype,
+        "shared_down": shared_down_weight is not None,
     }
     try:
         kernel = select_kernel("moe", "latent_input_routes", signature, traits=traits)
@@ -660,6 +680,8 @@ def try_latent_moe_input_routes(
             routed_scaling_factor=routed_scaling_factor,
             renormalize=renormalize,
             weights_dtype=weights_dtype,
+            shared_down_weight=shared_down_weight,
+            shared_out=shared_out,
         )
 
 
