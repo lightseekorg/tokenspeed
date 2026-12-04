@@ -69,7 +69,7 @@ from collections import Counter
 from collections.abc import Iterable
 from copy import copy
 from dataclasses import dataclass, replace
-from weakref import WeakValueDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import torch
 import torch.nn.functional as F
@@ -3864,6 +3864,99 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
         return logits
 
 
+# The LM head group's Iris word MAX and pull exchange, shared by the target
+# and its DSpark draft, which prepare the same group in turn. Keyed by the
+# Iris backend holding them, so a replaced global backend prepares afresh.
+_IRIS_GREEDY_EXCHANGES: WeakKeyDictionary[
+    object, dict[Group, tuple[object | None, object]]
+] = WeakKeyDictionary()
+
+
+def _prepare_iris_greedy_exchange(
+    group: Group, *, word_max_rows: int, exchange_bytes: int
+) -> bool:
+    """Take the LM head group's greedy exchanges off RCCL on CDNA4.
+
+    Installs an Iris word MAX of ``word_max_rows`` int64 keys for the
+    vocab-parallel argmax (``VocabParallelArgmax``) and an Iris pull exchange
+    of ``exchange_bytes`` for the DSpark greedy walk's candidate gather
+    (``sample_dspark_block_greedy``). Both move int64 words exactly, so the
+    tokens are those of the RCCL MAX all-reduce and all-gather they replace;
+    larger calls keep RCCL. Collective over ``group``: every rank calls it at
+    the same point, before cache planning and graph capture.
+
+    Returns:
+        Whether the group's exchanges are prepared.
+    """
+    if not current_platform().is_cdna4 or len(group) <= 1:
+        return False
+    from tokenspeed.runtime.distributed.comm_backend import get_global_backend
+    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+
+    backend = get_global_backend()
+    if not isinstance(backend, AutoBackend) or not backend.prepare_all_reduce_runtime(
+        group, torch.bfloat16
+    ):
+        return False
+    prepared_groups = _IRIS_GREEDY_EXCHANGES.setdefault(backend.iris, {})
+    prepared = prepared_groups.get(group)
+    if prepared is not None:
+        word_max, exchange = prepared
+        if exchange.max_bytes < exchange_bytes or (
+            word_max is not None
+            and word_max.max_rows < min(word_max_rows, word_max.MAX_ROWS)
+        ):
+            raise RuntimeError("Cannot grow a prepared DSv4.1 Iris greedy exchange")
+        return True
+    from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
+        IrisPullExchange,
+    )
+    from tokenspeed_kernel.ops.communication._iris.word_max import LamportWordMax
+    from tokenspeed_kernel.ops.communication.iris import (
+        iris_lamport_word_max_supported,
+        prepare_iris_lamport_word_max,
+    )
+
+    all_reduce = backend.iris.state(group, torch.bfloat16)
+    word_max = None
+    if word_max_rows > 0 and iris_lamport_word_max_supported(len(group)):
+        word_max = prepare_iris_lamport_word_max(
+            all_reduce, min(word_max_rows, LamportWordMax.MAX_ROWS)
+        )
+        backend.iris.install_word_max(group, word_max)
+    exchange = IrisPullExchange(all_reduce.peers, max(exchange_bytes, 16))
+    all_reduce.peers.finish_prepare()
+    backend.iris.install_pull_exchange(group, exchange)
+    prepared_groups[group] = (word_max, exchange)
+    word_max_rows = None if word_max is None else word_max.max_rows
+    logger.info(
+        f"V4.1 Iris greedy exchanges prepared on group {group}: word max "
+        f"{word_max_rows} rows, pull exchange {exchange.max_bytes} bytes"
+    )
+    return True
+
+
+def _v41_greedy_exchange_sizes(local_vocab: int) -> tuple[int, int]:
+    """Word MAX rows and pull exchange bytes of the largest greedy step.
+
+    The target's greedy verify argmax reduces one int64 key per verify row;
+    the DSpark walk gathers one int64 per candidate tile and request, for a
+    request count rounded up to even (see ``sample_dspark_block_greedy``).
+    The request bound covers the drafter's workspace (``max_num_seqs`` per
+    DP rank).
+    """
+    from tokenspeed_kernel.ops.sampling.triton import dspark_block_candidate_tiles
+
+    args = global_server_args_dict
+    requests = max(
+        int(args["max_cudagraph_capture_size"] or 0),
+        int(args["max_num_seqs"] or 0),
+    )
+    verify_rows = requests * max(1, int(args["speculative_num_draft_tokens"] or 0))
+    tiles = dspark_block_candidate_tiles(local_vocab)
+    return verify_rows, (requests + requests % 2) * tiles * 8
+
+
 class DeepseekV41ForCausalLM(BaseCausalLM):
     """V4.1 language and vision model with strict checkpoint coverage."""
 
@@ -3937,11 +4030,43 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             self.model.initialize_engram(tokenizer)
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
-        """Size the decode all-reduce buffers before cache sizing and capture."""
-        if self.model is None:
+        """Prepare the model's communication before cache sizing and capture.
+
+        Sizes the decode all-reduce buffers first: the greedy exchanges then
+        create the LM head group's Iris state, which cannot grow afterwards.
+        """
+        prepared = False
+        if self.model is not None:
+            prepared = prepare_v41_all_reduce_buffers(
+                self.mapping, int(self.model.config.hidden_size), max_num_tokens
+            )
+        return self._prepare_v41_greedy_exchanges() or prepared
+
+    def _prepare_v41_greedy_exchanges(self) -> bool:
+        """Prepare the LM head group's Iris greedy exchanges.
+
+        The target's greedy argmax and the DSpark draft's greedy walk then
+        reduce and gather their int64 words through Iris rather than RCCL.
+        A no-op off CDNA4, for a replicated head and for a single-rank head.
+        """
+        lm_head, logits_processor = self.lm_head, self.logits_processor
+        if (
+            not current_platform().is_cdna4
+            or not isinstance(lm_head, VocabParallelEmbedding)
+            or logits_processor is None
+            or logits_processor.tp_group is None
+            or len(logits_processor.tp_group) <= 1
+        ):
             return False
-        return prepare_v41_all_reduce_buffers(
-            self.mapping, int(self.model.config.hidden_size), max_num_tokens
+        # The walk's tiles follow the Markov projection's local vocabulary,
+        # which the drafter checks equals this head's.
+        word_max_rows, exchange_bytes = _v41_greedy_exchange_sizes(
+            int(lm_head.num_embeddings_per_partition)
+        )
+        return _prepare_iris_greedy_exchange(
+            logits_processor.tp_group,
+            word_max_rows=word_max_rows,
+            exchange_bytes=exchange_bytes,
         )
 
     def get_ngram_hash_parameters(self):
