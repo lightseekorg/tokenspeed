@@ -435,7 +435,7 @@ def retained_materialize_kernel(
             other=0,
         )
         value = value * dv + uv * kv
-    gl.store(ptr, value, mask=mask)
+    gl.store(ptr, value.to(state.dtype.element_ty), mask=mask)
 
 
 # Retraction folds pack pages and slots into one buffer, so these slices may
@@ -606,7 +606,7 @@ def retained_fold_ended_request(
                     other=0,
                 )
                 value = value * dv + uv * kv
-            gl.store(ptr, value, mask=mask)
+            gl.store(ptr, value.to(STATE), mask=mask)
 
 
 @gluon.jit

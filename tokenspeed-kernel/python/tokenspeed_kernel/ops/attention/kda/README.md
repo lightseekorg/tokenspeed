@@ -194,7 +194,7 @@ Retained tests cover accepted-prefix rounds, single-launch commit (publish +
 ended-row fold/conv write), ring seeding/wrap/materialization, batched
 retraction and prefill gathers, out-of-range skips, graph refresh, 64-bit
 offsets, FP32/BF16 base, norm fusion, and compile reuse (plus backend ring
-lifecycle in `test/runtime/test_kda_qkv_ring.py`). AMD follows the same
+lifecycle in `test/runtime/test_kda_preconv_ring.py`). AMD follows the same
 contract via Gluon kernels and the shared prepare.
 
 The `kda_fused_paged_verify` and `kda_retained_commit` benchmarks accept

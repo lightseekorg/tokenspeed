@@ -170,7 +170,7 @@ def fused_kda_verify_conv_update(
     block_c: int = 512,
     num_warps: int = 4,
 ) -> torch.Tensor:
-    """Compute verify conv1d + SiLU reading 3 taps from ``qkv_ring`` ring and storing
+    """Compute verify conv1d + SiLU reading 3 taps from ``qkv_ring`` and storing
     raw candidate rows back into the ring for active requests.
     """
     T = draft_token_num

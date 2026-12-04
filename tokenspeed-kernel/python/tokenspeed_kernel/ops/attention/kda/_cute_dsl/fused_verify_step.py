@@ -118,7 +118,7 @@ def _prefetch_l2(byte_addr: Int64, size: int, *, loc=None, ip=None):
 
 @dsl_user_op
 def _ldg_bf16_if(present: Int32, byte_addr: Int64, *, loc=None, ip=None) -> Float32:
-    """Predicated BF16 load returning 0 when ``pred`` is false."""
+    """Predicated BF16 load returning 0 when ``present`` is false."""
     return Float32(
         _asm(
             T.f32(),

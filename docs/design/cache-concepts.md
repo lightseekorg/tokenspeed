@@ -840,7 +840,7 @@ Cache recipes size per-slot records, pre-convolution rings (`T + 3` rows of
 `3 * heads * head_dim` elements, independent of `--kda-history-capacity`), and
 `retained_slot_state` to `RequestSlotLayout(max_bs).capacity` rows via
 `kda_execution_slot_bytes`, independent of `max_resident_requests`. Routing and
-`prepared_round_state` is budgeted by verify batch size; prefill-only engines
+`prepared_round_state` are budgeted by verify batch size; prefill-only engines
 allocate no decode records. On Kimi-K3 TP8 (`T = 4`, `C = 16`, 69 layers,
 4,608 BF16 channels): 4.245 MiB ring + 19.41 MiB FP32 records + 8 B state =
 23.65 MiB/slot. Adding LCM pages grows dense checkpoint capacity without

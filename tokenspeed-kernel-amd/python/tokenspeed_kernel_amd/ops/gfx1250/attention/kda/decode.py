@@ -327,8 +327,11 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
                 )
         return
 
+    RING: gl.constexpr = TOKENS_PER_SEQUENCE + 3
     valid = (
-        (start >= 0)
+        (qkv_ring_head >= 0)
+        & (qkv_ring_head < RING)
+        & (start >= 0)
         & (token_count >= 0)
         & (token_count <= TOKENS_PER_SEQUENCE)
         & (start + token_count <= CAPACITY)
@@ -370,7 +373,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
 
     # The slot's ring keeps the 3 inputs before the window at rows
     # (head - 3 + i) mod RING, and takes candidate t at row (head + t) mod RING.
-    RING: gl.constexpr = TOKENS_PER_SEQUENCE + 3
     qkv_ring_rows = qkv_ring + slot * QKV_RING_SLOT_STRIDE
     history_row0 = qkv_ring_head - 3
     history_row0 = gl.where(history_row0 < 0, history_row0 + RING, history_row0)

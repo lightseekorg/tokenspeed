@@ -97,7 +97,7 @@ def _reference_tokens(running, taps, raw, weights, gate, beta, begin, end):
 
 
 def _ring(slots, window, channels, *, dtype=torch.bfloat16):
-    """Create a padded [slots, window + 3, channels] ring and ring-head tensor."""
+    """Create a padded [slots, window + 3, channels] ring and a tap-slice helper."""
     rows = window + 3
     ring = torch.randn(slots + 1, rows, channels + 5, device="cuda").to(dtype)[
         1:, :, :channels
@@ -1815,15 +1815,6 @@ def test_retained_capability_requires_every_explicit_contract():
         )
         == current_platform().is_nvidia
     )
-
-
-_FUSES_GEOMETRY = dict(
-    recurrent_layout="v_major",
-    num_heads=2,
-    head_dim=128,
-    draft_token_num=1,
-    batch_size=1,
-)
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
