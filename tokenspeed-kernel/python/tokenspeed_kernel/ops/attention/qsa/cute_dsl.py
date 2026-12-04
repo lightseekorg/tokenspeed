@@ -738,10 +738,10 @@ def can_use_cute_dsl_qsa_byte_union(
         or k.shape[1:] != (2, _HEAD_DIM)
         or v.shape != k.shape
         or v.dtype != k.dtype
-        or any(not t.is_contiguous() or t.data_ptr() % 16 for t in (q, k, v))
+        or any(not t.is_contiguous() or t.data_ptr() % 16 != 0 for t in (q, k, v))
         or metadata.cu_query_lens is None
         or metadata.block_size != 4
-        or metadata.page_size % 4
+        or metadata.page_size % 4 != 0
         or metadata.selected_blocks.shape[1] > 512
     ):
         return False
@@ -819,7 +819,7 @@ def cute_dsl_qsa_byte_union_prefill(
             or out.dtype != q.dtype
             or out.device != q.device
             or not out.is_contiguous()
-            or out.data_ptr() % 16
+            or out.data_ptr() % 16 != 0
         ):
             raise ValueError("out must be 16-byte aligned, contiguous and match q")
         if _tensor_byte_ranges_overlap(out, k) or _tensor_byte_ranges_overlap(out, v):

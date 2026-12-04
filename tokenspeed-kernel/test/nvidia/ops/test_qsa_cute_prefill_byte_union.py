@@ -72,10 +72,13 @@ def case():
             selected.extend([selected[0], 999])
             blocks.append(selected + [-1] * (48 - len(selected)))
             positions.append(pos)
-            logical = {
-                4 * b + j for b in selected if 0 <= b < (pos + 1) // 4 for j in range(4)
-            }
-            logical.update(range((pos + 1) // 4 * 4, pos + 1))
+            complete_blocks = (pos + 1) // 4
+            logical = set()
+            for block in selected:
+                if 0 <= block < complete_blocks:
+                    start = 4 * block
+                    logical.update(range(start, start + 4))
+            logical.update(range(4 * complete_blocks, pos + 1))
             slots.append(
                 sorted(
                     {
@@ -222,6 +225,15 @@ def test_byte_union_prefill_large_physical_offset():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def _slots_for_blocks(blocks: list[int], *, base_slot: int) -> list[int]:
+    """Expand one row's four-token blocks in a contiguous physical slot range."""
+    slots = []
+    for block in blocks:
+        start = base_slot + 4 * block
+        slots.extend(range(start, start + 4))
+    return slots
+
+
 def test_byte_union_late_extrema_with_empty_and_live_heads():
     # Four tiles share a 512-token union. Queries see different subsets before
     # tile 2 crosses the fixed-pivot bound. Some heads see a very negative first
@@ -256,9 +268,7 @@ def test_byte_union_late_extrema_with_empty_and_live_heads():
         scale=1 / 16,
         enable_pdl=True,
     )
-    slots = [
-        [128 + 4 * b + offset for b in row for offset in range(4)] for row in selected
-    ]
+    slots = [_slots_for_blocks(row, base_slot=128) for row in selected]
     torch.testing.assert_close(
         out.double(), oracle(q, k, v, slots), atol=0.014, rtol=0.004
     )
@@ -317,7 +327,7 @@ def test_byte_union_pv_reuse_after_independent_warpgroup_transitions():
         )
 
     pos, table, cu = i32([511] * group), i32([[1, 2, 3, 4]]), i32([0, group])
-    slots = [[page + 4 * b + j for b in row for j in range(4)] for row in chosen]
+    slots = [_slots_for_blocks(row, base_slot=page) for row in chosen]
     run()
     graph = torch.cuda.CUDAGraph()
     with assert_no_cute_compile(), torch.cuda.graph(graph):
