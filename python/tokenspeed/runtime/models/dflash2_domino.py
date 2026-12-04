@@ -407,11 +407,12 @@ def _fused_steps_fit(plan: DominoRolloutPlan, pool: int) -> bool:
 
     inner = plan.blocks[0].down.shape[0]
     sizes = (plan.width, inner, plan.context_cos.shape[0], pool, plan.head_out.shape[1])
+    # The normed projections load a row's whole width as one tile.
     return (
         all(pow2(n) for n in sizes)
         and pow2(plan.head_dim)
         and plan.head_dim >= 32
-        and plan.width >= 64
+        and 64 <= plan.width <= 256
         and inner >= 64
     )
 
