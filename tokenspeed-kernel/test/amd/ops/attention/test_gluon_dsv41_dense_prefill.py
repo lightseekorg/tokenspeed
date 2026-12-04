@@ -18,16 +18,16 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GFX950/GFX1250 dense ``dsv4_prefill`` gluon checks for H=16 serving widths."""
+"""GFX950/GFX1250 dense ``dsv41_dense_prefill`` gluon checks for H=16 serving widths."""
 
 from __future__ import annotations
 
 import pytest
 import torch
-from tokenspeed_kernel.numerics.torch.attention.dsv4 import (
-    torch_dsv4_selected_attention,
+from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
+    torch_dsv41_dense_attention,
 )
-from tokenspeed_kernel.ops.attention import dsv4
+from tokenspeed_kernel.ops.attention import dsv41
 
 pytest.importorskip("tokenspeed_triton")
 pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package is optional")
@@ -43,11 +43,11 @@ def _reference(
     sink: torch.Tensor,
     scale: float,
 ) -> torch.Tensor:
-    return torch_dsv4_selected_attention(q, kv, indices, lens, sink, scale)[0]
+    return torch_dsv41_dense_attention(q, kv, indices, lens, sink, scale)[0]
 
 
 @pytest.mark.skipif(
-    not (is_cdna4() or is_cdna5()), reason="AMD dense dsv4_prefill gluon"
+    not (is_cdna4() or is_cdna5()), reason="AMD dsv41_dense_prefill gluon"
 )
 # Heads are runtime: a partial 16-head group, a full one, and several groups.
 @pytest.mark.parametrize(
@@ -60,7 +60,7 @@ def _reference(
         (16, 640),
     ],
 )
-def test_gluon_dsv4_prefill_matches_reference(heads: int, width: int) -> None:
+def test_gluon_dsv41_dense_prefill_matches_reference(heads: int, width: int) -> None:
     torch.manual_seed(17)
     device = torch.device("cuda:0")
     tokens = 5
@@ -74,9 +74,31 @@ def test_gluon_dsv4_prefill_matches_reference(heads: int, width: int) -> None:
     sink = torch.linspace(-4, 4, heads, dtype=torch.float32, device=device)
     scale = 512**-0.5
     expected = _reference(q, kv, indices, lens, sink, scale)
-    actual = dsv4.dsv4_prefill(q, kv, indices, lens, sink, scale)
+    actual = dsv41.dense_prefill(
+        q,
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
+    )
     torch.testing.assert_close(actual, expected, atol=8e-3, rtol=8e-3)
-    triton = dsv4.dsv4_prefill(q, kv, indices, lens, sink, scale, solution="triton")
+    triton = dsv41.dense_prefill(
+        q,
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution="triton",
+    )
     torch.testing.assert_close(actual, triton, atol=8e-3, rtol=8e-3)
     assert torch.count_nonzero(actual[2]).item() == 0
 
@@ -123,25 +145,38 @@ def _serving_case(
 
 
 @pytest.mark.skipif(
-    not (is_cdna4() or is_cdna5()), reason="AMD dense dsv4_prefill gluon"
+    not (is_cdna4() or is_cdna5()), reason="AMD dsv41_dense_prefill gluon"
 )
 @pytest.mark.parametrize(
     "tokens, start, ratio",
     [(70, 0, 2), (64, 4000, 2), (37, 100, 0), (128, 7872, 1)],
 )
-def test_gluon_dsv4_prefill_serving_layout(tokens: int, start: int, ratio: int) -> None:
+def test_gluon_dsv41_dense_prefill_serving_layout(
+    tokens: int, start: int, ratio: int
+) -> None:
     q, kv, indices, lens, sink = _serving_case(tokens, start, ratio, 16, seed=3)
     scale = 512**-0.5
-    actual = dsv4.dsv4_prefill(q, kv, indices, lens, sink, scale)
+    actual = dsv41.dense_prefill(
+        q,
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
+    )
     expected = _reference(q, kv, indices, lens, sink, scale)
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
 
 
 @pytest.mark.skipif(
-    not (is_cdna4() or is_cdna5()), reason="AMD dense dsv4_prefill gluon"
+    not (is_cdna4() or is_cdna5()), reason="AMD dsv41_dense_prefill gluon"
 )
 @pytest.mark.parametrize("width", [384, 512, 768, 1024, 1152])
-def test_gluon_dsv4_prefill_registered_widths(width: int) -> None:
+def test_gluon_dsv41_dense_prefill_registered_widths(width: int) -> None:
     torch.manual_seed(5)
     device = torch.device("cuda:0")
     tokens, heads, kv_rows = 6, 16, width + 40
@@ -156,20 +191,31 @@ def test_gluon_dsv4_prefill_registered_widths(width: int) -> None:
     sink = torch.full((heads,), -float("inf"), dtype=torch.float32, device=device)
     sink[::2] = 0.5
     scale = 512**-0.5
-    actual = dsv4.dsv4_prefill(q, kv, indices, lens, sink, scale)
+    actual = dsv41.dense_prefill(
+        q,
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
+    )
     expected = _reference(q, kv, indices, lens, sink, scale).nan_to_num(0.0)
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
 
 
-@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 dense dsv4_prefill gluon")
+@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 dsv41_dense_prefill gluon")
 @pytest.mark.parametrize("requests", [1, 16])
-def test_gluon_dsv4_prefill_dspark_window(requests: int) -> None:
+def test_gluon_dsv41_dense_prefill_dspark_window(requests: int) -> None:
     """DSpark draft attention: 5 block rows select a 128-row window plus the block.
 
     The 64 heads include 48 zero-padded ones.
     """
-    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv4.prefill import (
-        launch_gluon_dsv4_prefill_gfx1250,
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41.dense_prefill import (
+        launch_gluon_dsv41_dense_prefill_gfx1250,
     )
 
     torch.manual_seed(9)
@@ -190,31 +236,60 @@ def test_gluon_dsv4_prefill_dspark_window(requests: int) -> None:
     sink = torch.full((heads,), -float("inf"), dtype=torch.float32, device=device)
     sink[:real_heads] = torch.linspace(-3, 3, real_heads, device=device)
     scale = 512**-0.5
-    actual = dsv4.dsv4_prefill(q, kv, indices, lens, sink, scale)
+    actual = dsv41.dense_prefill(
+        q,
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
+    )
     expected = _reference(q, kv, indices, lens, sink, scale)
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
-    direct = launch_gluon_dsv4_prefill_gfx1250(q, kv, indices, lens, sink, scale)
+    direct = launch_gluon_dsv41_dense_prefill_gfx1250(q, kv, indices, lens, sink, scale)
     assert torch.equal(actual, direct)
 
 
 @pytest.mark.skipif(
-    not (is_cdna4() or is_cdna5()), reason="AMD dense dsv4_prefill gluon"
+    not (is_cdna4() or is_cdna5()), reason="AMD dsv41_dense_prefill gluon"
 )
-def test_gluon_dsv4_prefill_does_not_recompile() -> None:
+def test_gluon_dsv41_dense_prefill_does_not_recompile() -> None:
     if is_cdna4():
-        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv4.prefill import (
-            gluon_dsv4_prefill_gfx950 as kernel,
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill import (
+            gluon_dsv41_dense_prefill_gfx950 as kernel,
         )
     else:
-        from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv4.prefill import (
-            gluon_dsv4_prefill_gfx1250 as kernel,
+        from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41.dense_prefill import (
+            gluon_dsv41_dense_prefill_gfx1250 as kernel,
         )
 
     scale = 512**-0.5
     # Token counts, kv rows, and lengths vary per batch; none may specialize.
-    dsv4.dsv4_prefill(*_serving_case(17, 33, 2, 16, seed=0), scale)
+    dsv41.dense_prefill(
+        *_serving_case(17, 33, 2, 16, seed=0),
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
+    )
     with assert_no_triton_compile(kernel):
         for tokens, start in ((1, 0), (16, 64), (32, 160), (129, 7000), (641, 3)):
             q, kv, indices, lens, sink = _serving_case(tokens, start, 2, 16, seed=1)
             lens[::3] = 17
-            dsv4.dsv4_prefill(q, kv, indices, lens, sink, scale)
+            dsv41.dense_prefill(
+                q,
+                kv,
+                indices,
+                lens,
+                sink,
+                scale,
+                out=None,
+                lse=None,
+                override=None,
+                solution=None,
+            )

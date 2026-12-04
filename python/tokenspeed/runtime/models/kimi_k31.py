@@ -783,10 +783,9 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             when the value projection applied it).
         """
         kv_a = latent_cache[..., : self.kv_lora_rank]
-        # Decode gates in the value projection; an FP8 o_proj gates in its input quant.
+        # An FP8 o_proj gates in its input quant; BF16 gates in the value projection.
         fuse_value_gate = (
             gate is not None
-            and ctx.num_extends == 0
             and self.absorbed_weights_k_major
             and not self.o_proj.supports_fp8_group128_input
         )

@@ -40,7 +40,7 @@ from tokenspeed_kernel.ops.attention.dsa import (  # isort: skip
     dsa_decode_dcp_records_supported,
     dsa_decode_dcp_records_workspace_bytes,
 )
-from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (  # isort: skip
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import (  # isort: skip
     dispatch_dcp_attention_partials,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # isort: skip

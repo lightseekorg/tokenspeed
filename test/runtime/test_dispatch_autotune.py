@@ -2233,6 +2233,39 @@ def test_mm_runs_the_pinned_tgv_tile_only_before_serving(
     assert len(generic_calls) == int(not routed)
 
 
+@pytest.mark.parametrize("tactic", [None, 21])
+@pytest.mark.parametrize("serving", [False, True])
+def test_qkvfab_projection_runs_the_pinned_tgv_tile_only_before_serving(
+    monkeypatch, tactic, serving
+):
+    """K3's KDA input projection asks the TGV policy about the rows its own
+    dispatch leaves to torch.mm, only before serving, and runs the tactic
+    the adapter picks."""
+    decisions, tgv_calls = [], []
+    monkeypatch.setattr(gemm_module, "autotune_bf16_gemm", lambda *args: None)
+    monkeypatch.setattr(
+        gemm_module,
+        "flashinfer_tgv_decode_tactic",
+        lambda a, b, out: decisions.append((a, b, out)) or tactic,
+    )
+    monkeypatch.setattr(
+        gemm_module,
+        "flashinfer_tgv_decode_gemm",
+        lambda a, b, out, chosen: tgv_calls.append(chosen) or a @ b.T,
+    )
+    monkeypatch.setattr(gemm_module, "is_serving", lambda: serving)
+    x = torch.randn(48, 16, dtype=torch.bfloat16)
+    w = torch.randn(24, 16, dtype=torch.bfloat16)
+    result = gemm_module.kimi3_qkvfab_projection(x, w)
+    torch.testing.assert_close(result, x @ w.T)
+    if serving:
+        assert decisions == []
+    else:
+        ((a, weight, destination),) = decisions
+        assert a is x and weight is w and destination is None
+    assert tgv_calls == ([tactic] if not serving and tactic is not None else [])
+
+
 # ---------------------------------------------------------------------------
 # Dense unquantized apply
 # ---------------------------------------------------------------------------

@@ -22,7 +22,7 @@
 
 Reads page-planar SWA (E4M3/E8M0, 528B) and global (E2M1/E4M3, 288B) caches
 directly. One online softmax includes both segments and a single sink. This
-replaces the portable gather-then-``dsv4_prefill`` path.
+replaces the portable gather-then-``dsv41_dense_prefill`` path.
 
 A workgroup owns one query row, up to 64 heads and a contiguous share of the
 row's selected tiles, so each selected row is loaded and dequantized once per
@@ -951,7 +951,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             raise ValueError("prefill_kv requires prefill_indices")
         if rope_cos_sin is not None:
             raise ValueError("output RoPE needs paged decode inputs")
-        from tokenspeed_kernel.ops.attention.dsv4 import dsv4_prefill
+        from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
         out = _output(out, q.shape, q.dtype, q.device)
         lengths = torch.full(
@@ -960,7 +960,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             dtype=torch.int32,
             device=q.device,
         )
-        dsv4_prefill(
+        dense_prefill(
             q=q.contiguous(),
             kv=prefill_kv,
             indices=prefill_indices,
@@ -968,6 +968,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             attn_sink=attn_sink.contiguous(),
             softmax_scale=softmax_scale,
             out=out,
+            lse=None,
             override=None,
             solution=None,
         )

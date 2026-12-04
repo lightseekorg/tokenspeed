@@ -130,8 +130,8 @@ def _resolve_block_geometry(
         ``(verify_width, draft_block_size)``.
 
     Raises:
-        ValueError: The verify width leaves no room for a draft, or drafts
-            more than the checkpoint's block.
+        ValueError: The verify width leaves no room for a draft, or a DSpark
+            one drafts more than the checkpoint's block.
     """
     verify_width = int(spec_num_tokens)
     if verify_width < 2:
@@ -294,9 +294,12 @@ class DFlash(BaseDrafter):
                 kind = "sparse" if self.records_sparse_draft_q else "dense"
                 raise ValueError(
                     f"{type(self).__name__} records a {kind} draft q that "
-                    f"{type(sampling_backend).__name__} does not read: use "
-                    "--sampling-backend triton for DFlash2, and flashinfer, "
-                    "flashinfer_full or sonic for a base DFLASH draft"
+                    f"{type(sampling_backend).__name__} does not read: a "
+                    "DFlash2 draft needs --sampling-backend triton, and a base "
+                    "DFLASH draft or a Domino corrector flashinfer, "
+                    "flashinfer_full or sonic, unless "
+                    "--speculative-rejection-sample-method block, under which "
+                    "every DFLASH draft records a dense q"
                 )
         # A no-op unless the executor allocated draft_probs (base DFLASH, DSpark).
         super().bind_sampling_backend(sampling_backend)
@@ -1054,19 +1057,31 @@ class DFlash(BaseDrafter):
             )
         with torch.inference_mode():
             ctx_hidden = model.project_target_hidden(target_hidden)
-            if decode_only and self._fused_kv_enabled:
-                self._write_native_cache_fused(
-                    ctx_hidden, target_positions, target_cache_locs
-                )
-                return
-            # The draft model owns its KV layout (GQA k/v vs MLA latent).
-            model.write_context_kv(
-                ctx_hidden,
-                target_positions,
-                target_cache_locs,
-                self.token_to_kv_pool,
-                attn_backend=self.attn_backend,
+            self._write_context(
+                ctx_hidden, target_positions, target_cache_locs, decode_only
             )
+
+    def _write_context(
+        self,
+        ctx_hidden: torch.Tensor,
+        target_positions: torch.Tensor,
+        target_cache_locs: torch.Tensor,
+        decode_only: bool,
+    ) -> None:
+        """Write projected context rows to the draft's KV cache."""
+        if decode_only and self._fused_kv_enabled:
+            self._write_native_cache_fused(
+                ctx_hidden, target_positions, target_cache_locs
+            )
+            return
+        # The draft model owns its KV layout (GQA k/v vs MLA latent).
+        self.draft_model_runner.model.write_context_kv(
+            ctx_hidden,
+            target_positions,
+            target_cache_locs,
+            self.token_to_kv_pool,
+            attn_backend=self.attn_backend,
+        )
 
     def warmup_extend(self, num_tokens: int) -> None:
         """Write the context of ``num_tokens`` rows of zero taps, as an extend

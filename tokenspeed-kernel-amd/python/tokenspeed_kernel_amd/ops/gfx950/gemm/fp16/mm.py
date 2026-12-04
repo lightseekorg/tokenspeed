@@ -2043,6 +2043,23 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     (13312, 2560): {
         256: (128, 128, 64, 4, 2, 3, 1, 8),
     },
+    # Qwen4-35B-A3B TP1 at speculative verify of 5-16 requests (17-64 rows):
+    # 12-32% faster than hipBLASLt in HIP-graph replay with cold weights on
+    # MI350X. Fewer rows take the GEMV; the wider projections keep hipBLASLt.
+    # MoE router gate and QSA indexer query/key projection.
+    (256, 2048): {
+        32: (16, 16, 512, 1, 4, 3, 1, 1),
+        64: (16, 16, 512, 1, 4, 3, 1, 1),
+    },
+    (640, 2048): {
+        32: (16, 16, 512, 1, 4, 3, 1, 1),
+        64: (16, 16, 512, 1, 4, 3, 1, 1),
+    },
+    # Gated DeltaNet out_proj and attention o_proj.
+    (2048, 4096): {
+        32: (32, 32, 256, 2, 2, 3, 4, 1),
+        64: (64, 32, 256, 2, 2, 3, 4, 1),
+    },
     # QSA indexer query/key projection.
     (640, 2560): {
         4: (16, 64, 128, 1, 4, 4, 5, 8),
