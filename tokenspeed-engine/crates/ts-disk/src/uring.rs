@@ -275,39 +275,44 @@ impl Ring {
             };
             let max_issue = free.len().min(sq_space);
             to_issue.clear();
-            while to_issue.len() < max_issue {
-                let Some(inflight) = retries.pop_front() else {
-                    break;
-                };
-                if shared.is_job_stopped(inflight.chunk.job) {
-                    let finished = shared
-                        .queues
-                        .lock()
-                        .finish(inflight.chunk, Err(IoError::Cancelled));
-                    shared.work.notify_all();
-                    dispatch::report(finished);
-                    continue;
+            let mut finished = dispatch::Finished::new();
+            let (stop, refunded_writes) = {
+                let mut queues = shared.queues.lock();
+                let refunded_before = queues.refunded_write_bytes();
+                while to_issue.len() < max_issue {
+                    let Some(inflight) = retries.pop_front() else {
+                        break;
+                    };
+                    if queues.is_job_stopped(inflight.chunk.job) {
+                        finished.extend(queues.finish(inflight.chunk, Err(IoError::Cancelled)));
+                        continue;
+                    }
+                    to_issue.push(inflight);
                 }
-                to_issue.push(inflight);
-            }
-            while to_issue.len() < max_issue {
-                let Some(chunk) = shared.claim_nonblocking(shared.limits) else {
-                    break;
-                };
-                to_issue.push(InFlight {
-                    chunk,
-                    done: 0,
-                    retries: 0,
-                });
-            }
-            let stop = {
-                let queues = shared.queues.lock();
-                queues.closing()
+                while to_issue.len() < max_issue {
+                    let Some(chunk) = queues.next_or_cancel(shared.limits, &mut finished) else {
+                        break;
+                    };
+                    to_issue.push(InFlight {
+                        chunk,
+                        done: 0,
+                        retries: 0,
+                    });
+                }
+                let refunded = queues.refunded_write_bytes() > refunded_before;
+                let stop = queues.closing()
                     && queues.drained()
                     && retries.is_empty()
                     && to_issue.is_empty()
-                    && free.len() == self.depth
+                    && free.len() == self.depth;
+                (stop, refunded)
             };
+            if !finished.is_empty() || refunded_writes {
+                shared.work.notify_all();
+            }
+            if !finished.is_empty() {
+                dispatch::report(finished);
+            }
             if stop {
                 break;
             }

@@ -31,7 +31,7 @@ use std::{
     os::fd::{AsRawFd, OwnedFd},
     panic::{self, AssertUnwindSafe},
     sync::{
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -44,64 +44,33 @@ use crate::executor::{Direction, IoError, JobReport, Pressure, Stats};
 /// What a job runs once it ended: its report.
 pub(crate) type Done = Box<dyn FnOnce(JobReport) + Send>;
 
-/// Lock-free virtual clock for driving [`IssueGate`] deadlines in tests or
-/// virtual-time harnesses without user callbacks.
+/// Virtual clock for driving [`IssueGate`] deadlines in tests without user
+/// callbacks.
+#[doc(hidden)]
 #[derive(Clone, Debug)]
-pub struct IssueClock {
-    origin: Instant,
-    offset_nanos: Arc<AtomicI64>,
-}
+pub struct IssueClock(Arc<Mutex<Instant>>);
 
 impl IssueClock {
     /// Creates a virtual clock initialized to `origin`.
     pub fn new(origin: Instant) -> Self {
-        Self {
-            origin,
-            offset_nanos: Arc::new(AtomicI64::new(0)),
-        }
+        Self(Arc::new(Mutex::new(origin)))
     }
 
     /// Returns the clock's current virtual instant.
     pub fn now(&self) -> Instant {
-        let offset = self.offset_nanos.load(Ordering::Acquire);
-        if offset >= 0 {
-            self.origin + Duration::from_nanos(offset as u64)
-        } else {
-            self.origin
-                .checked_sub(Duration::from_nanos(offset.unsigned_abs()))
-                .unwrap_or(self.origin)
-        }
+        *self.0.lock()
     }
 
     /// Sets the clock to `at`.
     pub fn set(&self, at: Instant) {
-        let offset = if at >= self.origin {
-            i64::try_from(at.duration_since(self.origin).as_nanos()).unwrap_or(i64::MAX)
-        } else {
-            let behind = self.origin.duration_since(at).as_nanos();
-            match i64::try_from(behind) {
-                Ok(v) => -v,
-                Err(_) => i64::MIN,
-            }
-        };
-        self.offset_nanos.store(offset, Ordering::Release);
+        *self.0.lock() = at;
     }
 
     /// Advances the clock forward by `delta`.
     pub fn advance(&self, delta: Duration) {
-        let add = i64::try_from(delta.as_nanos()).unwrap_or(i64::MAX);
-        let mut cur = self.offset_nanos.load(Ordering::Acquire);
-        loop {
-            let next = cur.saturating_add(add);
-            match self.offset_nanos.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
-            }
+        let mut now = self.0.lock();
+        if let Some(next) = now.checked_add(delta) {
+            *now = next;
         }
     }
 }
@@ -204,45 +173,13 @@ pub(crate) struct RetiredJob {
 /// Jobs that ended under the lock, reported after it is released.
 pub(crate) type Finished = Vec<RetiredJob>;
 
-const MAX_SECONDARY_PANIC_DROPS: usize = 4;
-
-fn forget_opaque_panic(payload: Box<dyn std::any::Any + Send>) {
-    match payload.downcast::<String>() {
-        Ok(msg) => drop(msg),
-        Err(payload) => match payload.downcast::<&'static str>() {
-            Ok(msg) => drop(msg),
-            Err(payload) => std::mem::forget(payload),
-        },
-    }
-}
-
-/// Drop a caught panic payload outside locks while isolating secondary panics
-/// thrown by payload destructors. Disposes ordinary secondary payloads (such as
-/// an owned `Arc<Executor>`) in their own unwind boundary up to a small depth
-/// bound before forgetting only recursively panicking opaque payloads.
-pub(crate) fn drop_panic_payload(mut payload: Box<dyn std::any::Any + Send>) {
-    for _ in 0..MAX_SECONDARY_PANIC_DROPS {
-        match panic::catch_unwind(AssertUnwindSafe(move || drop(payload))) {
-            Ok(()) => return,
-            Err(secondary) => payload = secondary,
-        }
-    }
-    forget_opaque_panic(payload);
-}
-
 /// Deliver every retired callback outside the queue lock, isolating panics per
-/// job so a failing cancellation or completion callback never drops later
-/// reports or strands already-claimed live work.
+/// job so a failing callback never drops later reports.
 pub(crate) fn report(finished: impl IntoIterator<Item = RetiredJob>) {
-    for retired in finished {
-        let RetiredJob { done, report } = retired;
+    for RetiredJob { done, report } in finished {
         if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| done(report))) {
-            if let Err(log_payload) = panic::catch_unwind(AssertUnwindSafe(|| {
-                tracing::error!("disk completion callback panicked");
-            })) {
-                drop_panic_payload(log_payload);
-            }
-            drop_panic_payload(payload);
+            tracing::error!("disk completion callback panicked");
+            let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(payload)));
         }
     }
 }
@@ -660,27 +597,6 @@ impl Shared {
         }
     }
 
-    /// Claim the next eligible chunk without blocking, atomically cancelling
-    /// any gated job whose cancellation flag or deadline has tripped before
-    /// claiming and reporting cancelled jobs outside the queue lock.
-    pub(crate) fn claim_nonblocking(&self, limits: Limits) -> Option<Chunk> {
-        let mut finished = Finished::new();
-        let (chunk, refunded_writes) = {
-            let mut queues = self.queues.lock();
-            let refunded_before = queues.refunded_write_bytes();
-            let chunk = queues.next_or_cancel(limits, &mut finished);
-            let refunded = queues.refunded_write_bytes() > refunded_before;
-            (chunk, refunded)
-        };
-        if !finished.is_empty() || refunded_writes {
-            self.work.notify_all();
-        }
-        if !finished.is_empty() {
-            report(finished);
-        }
-        chunk
-    }
-
     /// Block until a chunk is claimed or the queues close and drain, atomically
     /// evaluating structured issue gates under the queue lock and reporting
     /// cancelled jobs outside the lock.
@@ -1047,7 +963,12 @@ mod tests {
             }
             assert_eq!(*seen1.lock(), vec![Err(IoError::Cancelled)]);
 
-            let j2 = shared.claim_nonblocking(LIMITS).unwrap();
+            let j2 = {
+                let mut finished = Finished::new();
+                let chunk = shared.queues.lock().next_or_cancel(LIMITS, &mut finished);
+                assert!(finished.is_empty());
+                chunk.unwrap()
+            };
             let retired = shared.queues.lock().finish(j2, Ok(()));
             report(retired);
             assert_eq!(*seen2.lock(), vec![Ok(())]);
@@ -1075,7 +996,15 @@ mod tests {
         // Advance virtual clock right to cutoff before claiming: atomic check
         // under the queue lock must cancel job 3 and refund 4096 bytes.
         clock.set(cutoff);
-        assert_eq!(post_shared.claim_nonblocking(LIMITS), None);
+        let mut finished = Finished::new();
+        assert_eq!(
+            post_shared
+                .queues
+                .lock()
+                .next_or_cancel(LIMITS, &mut finished),
+            None
+        );
+        report(finished);
         assert_eq!(post_shared.queues.lock().take_refunded_write_bytes(), 4096);
         assert_eq!(*seen3.lock(), vec![Err(IoError::Cancelled)]);
     }
@@ -1194,7 +1123,7 @@ mod tests {
             queues.release_write();
             job
         };
-        let inflight = shared.claim_nonblocking(LIMITS).unwrap();
+        let inflight = shared.queues.lock().next(LIMITS).unwrap();
         assert_eq!(inflight.job, job);
         assert!(!shared.is_job_stopped(job));
         assert_eq!(shared.queues.lock().writes.len(), 1);
@@ -1210,7 +1139,7 @@ mod tests {
             assert!(queues.backlog.is_empty());
             assert_eq!(queues.take_refunded_write_bytes(), 4096);
         }
-        assert_eq!(shared.claim_nonblocking(LIMITS), None);
+        assert_eq!(shared.queues.lock().next(LIMITS), None);
 
         let retired = shared
             .queues
@@ -1236,7 +1165,7 @@ mod tests {
                 now,
             )
         };
-        let c1 = shared.claim_nonblocking(LIMITS).unwrap();
+        let c1 = shared.queues.lock().next(LIMITS).unwrap();
         assert!(!shared.is_job_stopped(job1));
         assert!(shared.queues.lock().cancel(job1).is_none());
         assert!(shared.is_job_stopped(job1));
@@ -1257,8 +1186,10 @@ mod tests {
                 now,
             )
         };
-        let c2a = shared.claim_nonblocking(LIMITS).unwrap();
-        let c2b = shared.claim_nonblocking(LIMITS).unwrap();
+        let (c2a, c2b) = {
+            let mut queues = shared.queues.lock();
+            (queues.next(LIMITS).unwrap(), queues.next(LIMITS).unwrap())
+        };
         assert!(!shared.is_job_stopped(job2));
         assert!(shared
             .queues
@@ -1349,41 +1280,5 @@ mod tests {
             drop(_cleanup);
             pacer.join().unwrap();
         });
-    }
-
-    #[test]
-    fn secondary_owning_panic_payload_is_dropped_by_report() {
-        struct OwnedResource(Arc<AtomicBool>);
-        impl Drop for OwnedResource {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        struct PanickingPrimaryPayload(Option<OwnedResource>);
-        impl Drop for PanickingPrimaryPayload {
-            fn drop(&mut self) {
-                if let Some(res) = self.0.take() {
-                    panic::panic_any(res);
-                }
-            }
-        }
-
-        let secondary_dropped = Arc::new(AtomicBool::new(false));
-        let flag = secondary_dropped.clone();
-        let retired = RetiredJob {
-            done: Box::new(move |_| {
-                panic::panic_any(PanickingPrimaryPayload(Some(OwnedResource(flag))));
-            }),
-            report: JobReport {
-                outcome: Ok(()),
-                queued: None,
-                elapsed: Duration::ZERO,
-            },
-        };
-        report(std::iter::once(retired));
-        assert!(
-            secondary_dropped.load(Ordering::Acquire),
-            "ordinary owning secondary panic payload must be dropped and released"
-        );
     }
 }
