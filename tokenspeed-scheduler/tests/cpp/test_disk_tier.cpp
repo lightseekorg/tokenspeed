@@ -2561,6 +2561,41 @@ TEST(DiskTierTest, LruCleanReserveMatchesSegmentEvictionUnderTruncationAndShared
         cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
         EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(b4_key));
     }
+
+    // 3. Exclusive dirty ancestor above clean terminal checkpoint (Full+State):
+    //    evicting the terminal checkpoint climbs upward to sweep its exclusive
+    //    history pages, so dropping Disk's copy of page 0 must make CleanReserve
+    //    report meets_target == false and trigger cleaning repair before Host
+    //    allocation falls back to dirty LRU eviction.
+    {
+        DiskConfig limits = Limits();
+        limits.max_host_blocks = 4;
+        limits.max_write_host_blocks = 1;
+        limits.max_blocks_per_operation = 4;
+        DiskTierCache cache(FullAndState(), /*disk_parents=*/16, limits, /*host_parents=*/3);
+
+        Prompt prompt(2, 30);
+        const auto keys = cache.OnHostOnly(prompt);  // KV0, KV1, State1 across 3 Host parents
+        ASSERT_EQ(cache.host.NumEmptyLcmBlocks(), 0);
+        CopyToDisk(cache, keys);
+        ASSERT_TRUE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/1).meets_target);
+
+        // Invalidate Disk's copy of ancestor KV0 while KV1 and State1 remain on Disk.
+        ASSERT_TRUE(cache.coordinator.Disk().DropUnreadableEntry(keys[0]));
+        EXPECT_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/1).meets_target);
+
+        cache.disks.StartCleaning();
+        const auto writes = cache.disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u) << "dirty exclusive ancestor above terminal checkpoint must trigger repair";
+        cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(keys[0]));
+        EXPECT_TRUE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/1).meets_target);
+
+        const auto placed = cache.PlaceSegment(1);
+        ASSERT_EQ(placed.stats.allocated, 1u);
+        EXPECT_GT(cache.coordinator.Evictor().HostEvictions().clean.blocks, 0u);
+        EXPECT_EQ(cache.coordinator.Evictor().HostEvictions().lru.blocks, 0u);
+    }
 }
 
 TEST(DiskTierTest, CleanReserveRejectsGroupBoundHolesFractionalTargetAndCountsWholeParents) {

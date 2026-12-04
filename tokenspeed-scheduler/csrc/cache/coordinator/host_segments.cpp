@@ -1148,6 +1148,35 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
             return subtree_clean_cache.at(root);
         };
 
+        const auto node_has_pinned_host_entry = [&](const BoundaryTree::Node& node) {
+            bool pinned = false;
+            store_.ForEachBoundaryKey(CacheKey{.content_hash = node.hash}, node.tail_tokens,
+                                      [&](std::size_t g, const CacheKey& bkey) {
+                                          if (pinned) return;
+                                          const auto entry = store_.Groups()[g].Index().Inspect(*host_pool, bkey);
+                                          if (entry && entry->pinned) pinned = true;
+                                      });
+            return pinned;
+        };
+        const auto segment_clean = [&](const BoundaryTree::Node* node) {
+            // Match planHostSegments' upward climb: with State groups, evicting
+            // a segment also sweeps exclusive Host ancestors serving no other
+            // Host or Device checkpoint.
+            const BoundaryTree::Node* top = node;
+            if (store_.NumStateGroups() > 0) {
+                while (top->parent != nullptr && top->parent->OnHost() && top->parent->PendingHostStores() == 0 &&
+                       top->parent->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] ==
+                           node->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] &&
+                       top->parent->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] ==
+                           node->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] &&
+                       !node_has_pinned_host_entry(*top->parent)) {
+                    top = top->parent;
+                }
+            }
+            if (top->parent != nullptr && top->parent->PendingHostStores() > 0) return false;
+            return subtree_clean(top);
+        };
+
         for (const auto& group : store_.Groups()) {
             const bool is_state = store_.GroupIsState(group.Id());
             bool met = false;
@@ -1159,9 +1188,9 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
                 if (is_state) {
                     const bool independent_ckpt = node->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] >= 2 ||
                                                   node->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] > 0;
-                    clean = all_host_state_clean(key.content_hash) && (independent_ckpt || subtree_clean(node));
+                    clean = all_host_state_clean(key.content_hash) && (independent_ckpt || segment_clean(node));
                 } else {
-                    clean = subtree_clean(node);
+                    clean = segment_clean(node);
                 }
                 if (clean && record_clean_location(entry.location)) met = true;
             });

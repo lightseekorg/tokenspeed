@@ -3931,7 +3931,7 @@ clean-reserve thrashing. Pending writes do not count as prerequisites, and
 failed placement stops at the first infeasible row so only the
 dependency-ordered prefix commits Disk evictions. Repeated Disk write errors
 enter an exponential tick cooldown that probes periodically and resets on any
-successful Disk transfer. Maintenance
+successful Disk write. Maintenance
 source handles let peer no-write-back demotion reach queued and issued
 cleaning; issued buffers retire at ACK and demoted results are not published.
 A newer real use cancels an older demotion. Failed reads invalidate only their

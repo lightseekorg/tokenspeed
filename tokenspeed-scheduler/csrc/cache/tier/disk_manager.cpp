@@ -68,7 +68,9 @@ constexpr std::uint32_t kInitialWriteBackoffTicks = 8;
 constexpr std::uint32_t kMaxWriteBackoffTicks = 256;
 
 struct PlannedBranch {
-    const BoundaryTree::Node* tip{nullptr};
+    std::optional<ContentHash> tip_hash;
+    std::int32_t tip_boundary_tokens{0};
+    std::int32_t tip_tail_tokens{0};
     // True when this branch repairs lost ancestor rows beneath an already
     // published Disk tip/checkpoint whose Disk entries must stay pinned during
     // AcquireDiskBlocksPrefix and validated through ACK.
@@ -337,18 +339,19 @@ void DiskTransferManager::StartCleaning() {
         if (new_rows.empty()) return PlaceOutcome::kNoNewRows;
 
         const bool repair_branch =
-            branch.is_repair || (branch.tip != nullptr && branch.tip->boundary_tokens >= max_boundary &&
+            branch.is_repair || (branch.tip_hash.has_value() && branch.tip_boundary_tokens >= max_boundary &&
                                  std::ranges::any_of(branch.disk_deps, [&](const auto& d) {
-                                     return d.second.content_hash == branch.tip->hash;
+                                     return d.second.content_hash == *branch.tip_hash;
                                  }));
         const bool repair_state =
             branch.tip_has_existing_state ||
-            (branch.tip != nullptr && branch.tip->boundary_tokens >= max_boundary &&
+            (branch.tip_hash.has_value() && branch.tip_boundary_tokens >= max_boundary &&
              std::ranges::any_of(branch.disk_deps, [&](const auto& d) {
-                 return d.second.content_hash == branch.tip->hash && store.GroupIsState(d.second.group_id);
+                 return d.second.content_hash == *branch.tip_hash && store.GroupIsState(d.second.group_id);
              }));
-        const std::int32_t pre_dep_max_boundary =
-            repair_branch && branch.tip != nullptr ? std::max(max_boundary, branch.tip->boundary_tokens) : max_boundary;
+        const std::int32_t pre_dep_max_boundary = repair_branch && branch.tip_hash.has_value()
+                                                      ? std::max(max_boundary, branch.tip_boundary_tokens)
+                                                      : max_boundary;
         const bool pre_dep_need_state = has_state_row || repair_state;
 
         std::vector<std::pair<std::int32_t, CacheKey>> required_published;
@@ -463,7 +466,7 @@ void DiskTransferManager::StartCleaning() {
         for (std::size_t r = 0; r < kept; ++r) {
             const auto& [boundary_tokens, key] = new_rows[r];
             chosen.insert(key);
-            if (branch.tip != nullptr && key.content_hash == branch.tip->hash) {
+            if (branch.tip_hash.has_value() && key.content_hash == *branch.tip_hash) {
                 kept_reaches_tip = true;
             }
             ticket.keys.push_back(key);
@@ -475,15 +478,15 @@ void DiskTransferManager::StartCleaning() {
         }
         const std::size_t past_end_row = ticket.keys.size();
 
-        const std::int32_t post_dep_max_boundary = repair_branch && branch.tip != nullptr
-                                                       ? std::max(max_kept_boundary, branch.tip->boundary_tokens)
+        const std::int32_t post_dep_max_boundary = repair_branch && branch.tip_hash.has_value()
+                                                       ? std::max(max_kept_boundary, branch.tip_boundary_tokens)
                                                        : max_kept_boundary;
         const bool post_dep_need_state = has_kept_state || repair_state;
         Ticket::Branch tb{.first_row = first_row, .past_end_row = past_end_row};
-        if (branch.tip != nullptr && branch.tip->tail_tokens > 0 &&
+        if (branch.tip_hash.has_value() && branch.tip_tail_tokens > 0 &&
             (kept_reaches_tip || repair_branch || max_kept_boundary < config_.min_clean_tokens ||
              config_.require_reuse_for_cleaning)) {
-            tb.required_tail_hash = branch.tip->hash;
+            tb.required_tail_hash = *branch.tip_hash;
         }
         for (const auto& [dep_boundary, dep_key] : required_published) {
             if (dep_boundary <= post_dep_max_boundary &&
@@ -515,8 +518,13 @@ void DiskTransferManager::StartCleaning() {
         const PlaceOutcome outcome = try_place_branch(branch);
         switch (outcome) {
             case PlaceOutcome::kNoNewRows:
-            case PlaceOutcome::kDeclinedByReserve:
                 return true;
+            case PlaceOutcome::kDeclinedByReserve:
+                if (placed) {
+                    return false;
+                }
+                ++failed_attempts;
+                return failed_attempts < kMaxPlacementAttempts;
             case PlaceOutcome::kPlacedFull:
                 placed = true;
                 return ticket.keys.size() < credits;
@@ -577,7 +585,12 @@ void DiskTransferManager::StartCleaning() {
                 return std::tuple{an->boundary_tokens, store.GroupIsState(a.group_id), a.group_id, a.page_offset} <
                        std::tuple{bn->boundary_tokens, store.GroupIsState(b.group_id), b.group_id, b.page_offset};
             });
-            PlannedBranch branch{.tip = node};
+            PlannedBranch branch{};
+            if (node != nullptr) {
+                branch.tip_hash = node->hash;
+                branch.tip_boundary_tokens = node->boundary_tokens;
+                branch.tip_tail_tokens = node->tail_tokens;
+            }
             for (const auto& key : candidate.keys) {
                 const auto* bn = store.Boundaries().Find(key.content_hash);
                 const std::int32_t boundary_tokens = bn != nullptr ? bn->boundary_tokens : 0;
@@ -939,7 +952,8 @@ void DiskTransferManager::StartCleaning() {
             // device_deps. Derive prerequisite tiers from the resolved recovery
             // route so Disk copies redundant with the Device prefix are tracked
             // as Device prerequisites instead of over-pinning Disk blocks.
-            PlannedBranch branch{.tip = &tip};
+            PlannedBranch branch{
+                .tip_hash = tip.hash, .tip_boundary_tokens = tip.boundary_tokens, .tip_tail_tokens = tip.tail_tokens};
             const auto emit_key = [&](const BoundaryTree::Node& bn, std::size_t g, const CacheKey& key, bool is_state,
                                       bool supplied_by_device) -> bool {
                 const HdStatus st = host_or_disk_status(g, key, is_state);
@@ -1551,8 +1565,6 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
     ticket.completed = true;
     if (ticket.kind == DiskOpKind::kRead) {
         if (event.success) {
-            consecutive_write_failures_ = 0;
-            write_backoff_ticks_remaining_ = 0;
             read_blocks_ += ticket.keys.size();
             if (!ticket.detached) {
                 for (std::size_t i = 0; i < ticket.keys.size(); ++i) {
