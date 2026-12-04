@@ -569,6 +569,18 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
     if (!config_.disable_prefix_cache) {
         for (const std::unique_ptr<Request>& request : pending_requests) {
             request->PromptPrefixHashes();
+            if (!shared_l2_proxy_ && config_.role != Role::kD) {
+                const std::int32_t max_tokens = cacheablePrefixTokens(*request);
+                if (max_tokens > 0) {
+                    const PromptPrefix prompt{
+                        .prefix_hashes = request->PromptPrefixHashes(max_tokens / config_.prefix_granularity),
+                        .tokens = request->TokenSlice(0, max_tokens),
+                        .max_tokens = max_tokens};
+                    const auto probe = coordinator_.Prober().ProbePromptPrefix(prompt);
+                    request->AdmissionResourcesPtr()->cached_prefix_tokens =
+                        std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
+                }
+            }
         }
     }
 
