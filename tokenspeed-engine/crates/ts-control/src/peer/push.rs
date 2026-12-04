@@ -5201,24 +5201,16 @@ mod tests {
             let clock = Arc::new(Mutex::new(start));
             let mut job = Running::new(None);
             state.slots.clock = Some(clock.clone());
-            let mut _release_worker_guard = None;
+            let mut release_worker_tx = None;
             if max_per_job == 2 {
                 let (retired, second_read) = mpsc::channel();
                 let second_read = Mutex::new(second_read);
-                let release_on_drop = retired.clone();
-                struct DisconnectOnDrop(Option<mpsc::Sender<()>>);
-                impl Drop for DisconnectOnDrop {
-                    fn drop(&mut self) {
-                        let _ = self.0.take();
-                    }
-                }
-                _release_worker_guard = Some(DisconnectOnDrop(Some(release_on_drop)));
+                release_worker_tx = Some(retired.clone());
                 job.after_read_completion = Some(Arc::new(move |index| {
                     if index == 0 {
                         // Keep the only disk worker parked until the queued
-                        // second read retires or the channel disconnects on
-                        // failure cleanup, avoiding a wall-clock timeout race.
-                        let _ = second_read.lock().recv();
+                        // second read retires or the unwind guard signals it.
+                        let _ = second_read.lock().recv_timeout(Duration::from_secs(5));
                     } else {
                         let _ = retired.send(());
                     }
@@ -5254,6 +5246,17 @@ mod tests {
             state.source.writer = writer.clone();
             let state = Arc::new(state);
             assert!(state_ref.set(Arc::downgrade(&state)).is_ok());
+            // Declared after `state` so on unwind it drops first and unblocks
+            // the parked disk worker before `state` drops the executor.
+            struct SendOnDrop(Option<mpsc::Sender<()>>);
+            impl Drop for SendOnDrop {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.0.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            let _release_worker_guard = SendOnDrop(release_worker_tx);
 
             let key = JobKey {
                 reply_to: format!("127.0.0.1:{}", reader.port()),

@@ -67,16 +67,25 @@ fn forget_opaque_panic(payload: Box<dyn std::any::Any + Send>) {
     }
 }
 
+/// Drop a caught panic payload outside locks while isolating any secondary
+/// panic thrown by the payload's own destructor.
+pub(crate) fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(secondary) = panic::catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        forget_opaque_panic(secondary);
+    }
+}
+
+pub(crate) fn drop_panic_payloads(payloads: Vec<Box<dyn std::any::Any + Send>>) {
+    for payload in payloads {
+        drop_panic_payload(payload);
+    }
+}
+
 /// Evaluate a user-supplied issue gate while isolating panics so a panicking
 /// predicate never strands queue accounting or poisons the executor mutex.
-pub(crate) fn eval_gate(gate: &IssueGate) -> bool {
-    match panic::catch_unwind(AssertUnwindSafe(|| gate())) {
-        Ok(keep) => keep,
-        Err(payload) => {
-            forget_opaque_panic(payload);
-            false
-        }
-    }
+/// Returns any caught panic payload so the caller can drop it after unlocking.
+pub(crate) fn eval_gate_catching(gate: &IssueGate) -> Result<bool, Box<dyn std::any::Any + Send>> {
+    panic::catch_unwind(AssertUnwindSafe(|| gate()))
 }
 
 /// Deliver every callback and drop every retired issue gate outside the queue
@@ -89,14 +98,14 @@ pub(crate) fn report(finished: Finished) {
             let _ = panic::catch_unwind(AssertUnwindSafe(|| {
                 tracing::error!("disk completion callback panicked");
             }));
-            forget_opaque_panic(payload);
+            drop_panic_payload(payload);
         }
         if let Some(gate) = gate {
             if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(move || drop(gate))) {
                 let _ = panic::catch_unwind(AssertUnwindSafe(|| {
                     tracing::error!("disk job issue gate destructor panicked");
                 }));
-                forget_opaque_panic(payload);
+                drop_panic_payload(payload);
             }
         }
     }
@@ -156,6 +165,7 @@ pub(crate) struct Queues {
     inflight_writes: usize,
     inflight_bytes: u64,
     refunded_write_bytes: u64,
+    deferred_panics: Vec<Box<dyn std::any::Any + Send>>,
     next_job: u64,
     closing: bool,
     broken: bool,
@@ -242,13 +252,22 @@ impl Queues {
             } else {
                 return None;
             };
-            let stopped = self
+            let stopped = match self
                 .jobs
                 .get(&chunk.job)
                 .expect("a queued chunk's job")
                 .should_issue
                 .as_ref()
-                .is_some_and(|gate| !eval_gate(gate));
+            {
+                Some(gate) => match eval_gate_catching(gate) {
+                    Ok(keep) => !keep,
+                    Err(payload) => {
+                        self.deferred_panics.push(payload);
+                        true
+                    }
+                },
+                None => false,
+            };
             if stopped {
                 if from_reads {
                     self.reads.pop_front();
@@ -289,14 +308,27 @@ impl Queues {
 
     /// Whether an in-flight job has already been cancelled or its issue gate
     /// has expired, so pending short/transient retries should not be re-issued.
-    pub(crate) fn job_stopped(&self, job: u64) -> bool {
-        self.jobs.get(&job).is_some_and(|entry| {
-            entry.cancelled
-                || entry
-                    .should_issue
-                    .as_ref()
-                    .is_some_and(|gate| !eval_gate(gate))
-        })
+    pub(crate) fn job_stopped(&mut self, job: u64) -> bool {
+        let Some(entry) = self.jobs.get(&job) else {
+            return false;
+        };
+        if entry.cancelled {
+            return true;
+        }
+        match entry.should_issue.as_ref() {
+            Some(gate) => match eval_gate_catching(gate) {
+                Ok(keep) => !keep,
+                Err(payload) => {
+                    self.deferred_panics.push(payload);
+                    true
+                }
+            },
+            None => false,
+        }
+    }
+
+    pub(crate) fn drain_deferred_panics(&mut self) -> Vec<Box<dyn std::any::Any + Send>> {
+        std::mem::take(&mut self.deferred_panics)
     }
 
     /// A chunk retired with `result`; returns its job if that ended.
@@ -347,9 +379,14 @@ impl Queues {
     pub(crate) fn close(&mut self) -> Finished {
         self.closing = true;
         let jobs: Vec<u64> = self.jobs.keys().copied().collect();
-        jobs.into_iter()
+        let finished = jobs
+            .into_iter()
             .filter_map(|job| self.cancel(job))
-            .collect()
+            .collect();
+        // The pacer exits immediately once closing is set, so no consumer will
+        // drain write refunds afterward.
+        self.refunded_write_bytes = 0;
+        finished
     }
 
     /// The backend can no longer reap what it issued: issue nothing more.
@@ -377,13 +414,22 @@ impl Queues {
     pub(crate) fn backlog_front_or_cancel(&mut self, cancelled: &mut Finished) -> Option<usize> {
         loop {
             let chunk = *self.backlog.front()?;
-            let stopped = self
+            let stopped = match self
                 .jobs
                 .get(&chunk.job)
                 .expect("a queued chunk's job")
                 .should_issue
                 .as_ref()
-                .is_some_and(|gate| !eval_gate(gate));
+            {
+                Some(gate) => match eval_gate_catching(gate) {
+                    Ok(keep) => !keep,
+                    Err(payload) => {
+                        self.deferred_panics.push(payload);
+                        true
+                    }
+                },
+                None => false,
+            };
             if !stopped {
                 return Some(chunk.len);
             }
@@ -401,8 +447,13 @@ impl Queues {
         }
     }
 
-    pub(crate) fn has_refunded_write_bytes(&self) -> bool {
-        self.refunded_write_bytes > 0
+    pub(crate) fn refunded_write_bytes(&self) -> u64 {
+        self.refunded_write_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writes_len(&self) -> usize {
+        self.writes.len()
     }
 
     pub(crate) fn take_refunded_write_bytes(&mut self) -> u64 {
@@ -572,18 +623,28 @@ pub(crate) fn pace(shared: &Shared, rate: u64, max_chunk: usize) {
     let mut queues = shared.queues.lock();
     loop {
         if queues.closing() {
+            let panics = queues.drain_deferred_panics();
+            drop(queues);
+            drop_panic_payloads(panics);
             return;
         }
+        let mut cancelled = Vec::new();
+        let next = queues.backlog_front_or_cancel(&mut cancelled);
+        // Drain refunds after backlog_front_or_cancel so any already-released
+        // sibling chunks dropped from `writes` are credited immediately before
+        // `bucket.take` or waiting.
         let refund = queues.take_refunded_write_bytes();
         if refund > 0 {
             bucket.refund(refund);
         }
-        let mut cancelled = Vec::new();
-        let next = queues.backlog_front_or_cancel(&mut cancelled);
-        if !cancelled.is_empty() {
+        let panics = queues.drain_deferred_panics();
+        if !cancelled.is_empty() || !panics.is_empty() {
             drop(queues);
-            shared.wake();
-            report(cancelled);
+            if !cancelled.is_empty() {
+                shared.wake();
+                report(cancelled);
+            }
+            drop_panic_payloads(panics);
             queues = shared.queues.lock();
             continue;
         }
@@ -813,5 +874,89 @@ mod tests {
         assert_eq!(queues.take_refunded_write_bytes(), 4096);
         report(cancelled2);
         assert_eq!(*seen3.lock(), vec![Err(IoError::Cancelled)]);
+    }
+
+    #[test]
+    fn pace_credits_refund_generated_by_backlog_cancel_while_sibling_is_inflight() {
+        let shared = Arc::new(Shared::new(
+            Limits {
+                depth: 2,
+                write_depth: 1,
+            },
+            None,
+        ));
+        let now = Instant::now();
+        let gate_open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let g = gate_open.clone();
+        let (done1, _seen1) = recorder();
+        let (done2, _seen2) = recorder();
+        // Job 1 has 3 chunks of 4096 bytes: chunk 0 in flight, chunk 1 released
+        // into `writes` (spending the entire 4096-byte burst), chunk 2 still in
+        // `backlog`, followed by live Job 2 in `backlog`.
+        let job2 = {
+            let mut queues = shared.queues.lock();
+            queues.admit_gated(
+                Direction::Write,
+                [
+                    chunk(Direction::Write, 4096),
+                    chunk(Direction::Write, 4096),
+                    chunk(Direction::Write, 4096),
+                ],
+                done1,
+                Some(Arc::new(move || {
+                    g.load(std::sync::atomic::Ordering::Acquire)
+                })),
+                now,
+            );
+            let job2 = queues.admit(
+                Direction::Write,
+                [chunk(Direction::Write, 4096)],
+                done2,
+                now,
+            );
+            // Release chunk 0 and claim it in flight, leaving chunk 1 and chunk 2 in backlog.
+            queues.release_write();
+            let _inflight = queues.next(shared.limits).unwrap();
+            job2
+        };
+        // Start pacer with burst = 4096 and rate = 1 B/s: it immediately spends
+        // the burst releasing chunk 1 into `writes`, leaving chunk 2 in backlog.
+        let pacer_shared = shared.clone();
+        let pacer = std::thread::spawn(move || pace(&pacer_shared, 1, 4096));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let queues = shared.queues.lock();
+            if queues.writes.len() == 1 && queues.backlog.len() == 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "pacer did not release chunk 1");
+            drop(queues);
+            std::thread::yield_now();
+        }
+        // Expire job 1's gate and wake the pacer: backlog_front_or_cancel drops
+        // chunk 2 (backlog) AND chunk 1 (writes -> refunded 4096 bytes) while
+        // `cancelled` stays empty because chunk 0 is still in flight. The pacer
+        // must credit that refund immediately and release live Job 2 without
+        // waiting ~4096 seconds for the 1 B/s token bucket.
+        gate_open.store(false, std::sync::atomic::Ordering::Release);
+        shared.wake();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let queues = shared.queues.lock();
+            if queues.writes.len() == 1 && queues.backlog.is_empty() {
+                assert_eq!(queues.writes.front().unwrap().job, job2);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pacer failed to credit refund from backlog_front_or_cancel"
+            );
+            drop(queues);
+            std::thread::yield_now();
+        }
+        let finished = shared.queues.lock().close();
+        shared.wake();
+        report(finished);
+        pacer.join().unwrap();
     }
 }
