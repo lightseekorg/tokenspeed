@@ -61,52 +61,10 @@ pub(crate) fn run(shared: &Shared, file: &DiskFile, max_io_bytes: usize) {
     let mut bounce: Option<Memory> = None;
     let mut piece_states: Vec<PieceIoState> = Vec::new();
     loop {
-        let (chunk, cancelled, refunded_writes, panics) = {
-            let mut queues = shared.queues.lock();
-            loop {
-                let mut cancelled = Vec::new();
-                let refunded_before = queues.refunded_write_bytes();
-                if let Some(chunk) = queues.next_or_cancel(shared.limits, &mut cancelled) {
-                    let refunded = queues.refunded_write_bytes() > refunded_before;
-                    let panics = queues.drain_deferred_panics();
-                    break (Some(chunk), cancelled, refunded, panics);
-                }
-                let refunded = queues.refunded_write_bytes() > refunded_before;
-                let panics = queues.drain_deferred_panics();
-                if !cancelled.is_empty() || refunded || !panics.is_empty() {
-                    break (None, cancelled, refunded, panics);
-                }
-                if queues.closing() && queues.drained() {
-                    return;
-                }
-                shared.work.wait(&mut queues);
-            }
+        let Some(chunk) = shared.claim_blocking() else {
+            return;
         };
-        if !cancelled.is_empty() || refunded_writes {
-            shared.work.notify_all();
-        }
-        if !cancelled.is_empty() {
-            dispatch::report(cancelled);
-        }
-        dispatch::drop_panic_payloads(panics);
-        let Some(chunk) = chunk else {
-            continue;
-        };
-        let mut should_retry = || {
-            let (stopped, refunded_writes, panics) = {
-                let mut queues = shared.queues.lock();
-                let refunded_before = queues.refunded_write_bytes();
-                let stopped = queues.job_stopped(chunk.job);
-                let refunded = queues.refunded_write_bytes() > refunded_before;
-                let panics = queues.drain_deferred_panics();
-                (stopped, refunded, panics)
-            };
-            if refunded_writes {
-                shared.work.notify_all();
-            }
-            dispatch::drop_panic_payloads(panics);
-            !stopped
-        };
+        let mut should_retry = || !shared.is_job_stopped(chunk.job);
         let result = transfer(
             file.raw_fd(),
             chunk,

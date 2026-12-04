@@ -487,16 +487,18 @@ impl Executor {
 
     /// Like [`Self::submit_batch`], but gates both admission and chunk issue on
     /// `should_issue`. After validating and splitting every job, `should_issue`
-    /// is evaluated under the queue lock: if it returns `false`, no jobs are
-    /// queued, no backend wake is issued, callbacks are dropped outside the
-    /// queue lock, and `Ok(Vec::new())` is returned. If it returns `true`, the
-    /// gate is attached to every admitted job and rechecked under the queue
-    /// lock whenever a backend worker claims a queued chunk for issue (or
-    /// retries a partial/transient chunk); once it returns `false`, remaining
-    /// queued chunks of that job are discarded without entering the kernel and
-    /// the job reports [`IoError::Cancelled`] after any previously claimed
-    /// chunks retire. `should_issue` runs under the queue lock, so it must be
-    /// fast and must not call back into this executor.
+    /// is evaluated outside the queue lock: if it returns `false`, no jobs are
+    /// queued, no backend wake is issued, callbacks and the gate are dropped
+    /// outside the queue lock, and `Ok(Vec::new())` is returned. If it returns
+    /// `true`, the gate is attached to every admitted job and rechecked outside
+    /// the queue lock whenever the pacer inspects the backlog head or a backend
+    /// worker claims a queued chunk for issue (or retries a partial/transient
+    /// chunk); once it returns `false` (or panics), remaining queued chunks of
+    /// that job are discarded without entering the kernel, and once any
+    /// previously claimed chunks retire the job reports [`IoError::Cancelled`]
+    /// unless a claimed chunk recorded an I/O error (which takes precedence
+    /// over cancellation). `should_issue` runs on submitter, pacer, and worker
+    /// threads, so it must be fast.
     pub fn submit_batch_if<F>(
         &self,
         jobs: impl IntoIterator<Item = (Job, F)>,
@@ -529,29 +531,24 @@ impl Executor {
         if prepared.is_empty() {
             return Ok(Vec::new());
         }
+        if let Some(gate) = should_issue.as_ref() {
+            if self.shared.queues.lock().closing() {
+                return Err(SubmitError::Closed);
+            }
+            match dispatch::eval_gate_catching(gate) {
+                Ok(true) => {}
+                Ok(false) => return Ok(Vec::new()),
+                Err(payload) => {
+                    dispatch::drop_gate_panic(payload);
+                    return Ok(Vec::new());
+                }
+            }
+        }
         let mut submitted = Vec::with_capacity(prepared.len());
         let mut queues = self.shared.queues.lock();
         if queues.closing() {
             drop(queues);
             return Err(SubmitError::Closed);
-        }
-        let mut gate_panic = None;
-        let gate_rejected = match should_issue.as_ref() {
-            Some(gate) => match dispatch::eval_gate_catching(gate) {
-                Ok(keep) => !keep,
-                Err(payload) => {
-                    gate_panic = Some(payload);
-                    true
-                }
-            },
-            None => false,
-        };
-        if gate_rejected {
-            drop(queues);
-            if let Some(payload) = gate_panic {
-                dispatch::drop_gate_panic(payload);
-            }
-            return Ok(Vec::new());
         }
         let now = Instant::now();
         let last_idx = prepared.len() - 1;
@@ -625,8 +622,9 @@ impl Executor {
     }
 
     /// Cancel what is queued, wait up to `timeout` for what is in flight to
-    /// retire, and stop the threads. On failure the threads are left
-    /// running and the memory must stay mapped.
+    /// retire, and stop the threads (a `timeout` that exceeds the representable
+    /// [`Instant`] range waits without a deadline). On failure the threads are
+    /// left running and the memory must stay mapped.
     ///
     /// Calls from an executor worker thread, concurrent or re-entrant calls
     /// while another `close` is in progress, and calls after an earlier
@@ -660,11 +658,17 @@ impl Executor {
         if let Some(hook) = on_exit_wait {
             hook();
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         if let Some(exited) = exited {
             for _ in 0..threads.len() {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if exited.recv_timeout(remaining).is_err() {
+                let timed_out = match deadline {
+                    Some(deadline) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        exited.recv_timeout(remaining).is_err()
+                    }
+                    None => exited.recv().is_err(),
+                };
+                if timed_out {
                     // Leave the threads: they hold the file and finish when the
                     // kernel retires their requests.
                     return Err(CloseError);
@@ -832,15 +836,17 @@ mod tests {
         let memory = Memory::map(2 * ALIGNMENT).unwrap();
         for broken in [false, true] {
             let executor = idle_executor(&memory);
+            let (issued_tx, issued_rx) = mpsc::channel();
             let issued = if broken {
-                let finished = executor.shared.queues.lock().break_down();
+                let (finished, abandoned_gates) = executor.shared.queues.lock().break_down();
                 dispatch::report(finished);
+                drop(abandoned_gates);
                 None
             } else {
                 // Begin shutdown while an issued read still has to retire.
                 let id = executor
-                    .submit(page_job(&memory, 0, Direction::Read), |report| {
-                        assert_eq!(report.outcome, Err(IoError::Cancelled));
+                    .submit(page_job(&memory, 0, Direction::Read), move |report| {
+                        issued_tx.send(report.outcome).unwrap();
                     })
                     .unwrap();
                 assert_eq!(id, JobId(1));
@@ -884,6 +890,7 @@ mod tests {
             if let Some(chunk) = issued {
                 let finished = executor.shared.queues.lock().finish(chunk, Ok(()));
                 dispatch::report(finished.into_iter().collect());
+                assert_eq!(issued_rx.try_recv().unwrap(), Err(IoError::Cancelled));
             }
             executor.close(Duration::from_secs(1)).unwrap();
             assert_eq!(wake_count(&executor), 1);
@@ -1060,8 +1067,9 @@ mod tests {
             executor.submit_batch(jobs).unwrap();
             assert_eq!(wake_count(&executor), 1);
             if broken {
-                let finished = executor.shared.queues.lock().break_down();
+                let (finished, abandoned_gates) = executor.shared.queues.lock().break_down();
                 dispatch::report(finished);
+                drop(abandoned_gates);
             } else {
                 executor.close(Duration::from_secs(1)).unwrap();
             }
@@ -1093,7 +1101,9 @@ mod tests {
             assert_eq!(empty.unwrap(), Ok(Vec::new()));
             assert_eq!(wake_count(&executor), 0);
             if broken {
-                dispatch::report(executor.shared.queues.lock().break_down());
+                let (finished, abandoned_gates) = executor.shared.queues.lock().break_down();
+                dispatch::report(finished);
+                drop(abandoned_gates);
             } else {
                 executor.close(Duration::from_secs(1)).unwrap();
                 assert_eq!(wake_count(&executor), 1);
@@ -1239,14 +1249,14 @@ mod tests {
     }
 
     #[test]
-    fn submit_batch_if_skips_admission_under_lock_and_drops_callbacks_outside_lock() {
+    fn submit_batch_if_evaluates_gate_and_drops_callbacks_outside_lock() {
         let memory = Memory::map(2 * ALIGNMENT).unwrap();
         let executor = idle_executor(&memory);
         let (dropped_tx, dropped_rx) = mpsc::channel();
         let invoked = Arc::new(AtomicBool::new(false));
         let predicate_shared = executor.shared.clone();
-        let predicate_saw_locked = Arc::new(AtomicBool::new(false));
-        let predicate_flag = predicate_saw_locked.clone();
+        let predicate_saw_unlocked = Arc::new(AtomicBool::new(false));
+        let predicate_flag = predicate_saw_unlocked.clone();
         let ids = executor
             .submit_batch_if(
                 (0..2).map(|page| {
@@ -1257,14 +1267,14 @@ mod tests {
                 }),
                 move || {
                     predicate_flag.store(
-                        predicate_shared.queues.try_lock().is_none(),
+                        predicate_shared.queues.try_lock().is_some(),
                         Ordering::SeqCst,
                     );
                     false
                 },
             )
             .unwrap();
-        assert!(predicate_saw_locked.load(Ordering::SeqCst));
+        assert!(predicate_saw_unlocked.load(Ordering::SeqCst));
         assert!(ids.is_empty());
         assert_eq!(executor.pressure(), Pressure::default());
         assert_eq!(executor.stats(), Stats::default());
@@ -1878,7 +1888,22 @@ mod tests {
         let (worker_busy_tx, worker_busy) = mpsc::channel();
         let (release_worker_tx, release_worker) = mpsc::channel();
         let release_worker = Mutex::new(release_worker);
-        // Park the single psync worker so an ordinary ungated write sits in `writes`.
+        struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+        impl ReleaseOnDrop {
+            fn release(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+        let mut release_guard = ReleaseOnDrop(Some(release_worker_tx));
+        // Park the single psync worker until explicitly released (or test
+        // unwind drops the sender) so an ungated write sits in `writes`.
         executor
             .submit(
                 Job {
@@ -1891,7 +1916,7 @@ mod tests {
                 },
                 move |_| {
                     worker_busy_tx.send(()).unwrap();
-                    let _ = release_worker.lock().recv_timeout(Duration::from_secs(5));
+                    let _ = release_worker.lock().recv();
                 },
             )
             .unwrap();
@@ -1926,7 +1951,7 @@ mod tests {
             write_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             Err(IoError::Cancelled)
         );
-        release_worker_tx.send(()).unwrap();
+        release_guard.release();
         assert!(close_thread.join().unwrap().is_ok());
     }
 
@@ -2072,8 +2097,7 @@ mod tests {
                 [(
                     page_job(&memory, 0, Direction::Read),
                     move |report: JobReport| {
-                        assert_eq!(report.outcome, Ok(()));
-                        in_cb_tx.send(()).unwrap();
+                        in_cb_tx.send(report.outcome).unwrap();
                         // Wait until outer close() has finished reporting and
                         // reached the exact worker-exit wait boundary.
                         entered_wait_rx
@@ -2088,7 +2112,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ids.len(), 1);
-        in_cb_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            in_cb_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(())
+        );
 
         // Outer close must not deadlock when the live worker drops the gate
         // and calls close() while outer close is at the worker-exit wait.
@@ -2278,6 +2305,7 @@ mod tests {
                 .unwrap(),
             );
             let (drop_tx, drop_rx) = mpsc::channel();
+            let (read_tx, read_rx) = mpsc::channel();
             let worker_result = Arc::new(Mutex::new(None));
             let guard = CloseOnDrop {
                 executor: executor.clone(),
@@ -2289,7 +2317,7 @@ mod tests {
                     [(
                         page_job(&memory, 0, Direction::Read),
                         move |report: JobReport| {
-                            assert_eq!(report.outcome, Ok(()));
+                            read_tx.send(report.outcome).unwrap();
                         },
                     )],
                     move || {
@@ -2299,6 +2327,10 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(ids.len(), 1);
+            assert_eq!(
+                read_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Ok(())
+            );
             // The worker retires the job, drops the gate, and calls close()
             // FIRST; it must fail immediately without waiting on its own exit.
             drop_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -2343,8 +2375,7 @@ mod tests {
                     [(
                         page_job(&memory, 0, Direction::Read),
                         move |report: JobReport| {
-                            assert_eq!(report.outcome, Ok(()));
-                            in_cb_tx.send(()).unwrap();
+                            in_cb_tx.send(report.outcome).unwrap();
                             release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                         },
                     )],
@@ -2355,7 +2386,10 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(ids.len(), 1);
-            in_cb_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                in_cb_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Ok(())
+            );
 
             // Queue a second job while the single worker is busy in job 1's callback.
             executor
@@ -2386,6 +2420,129 @@ mod tests {
                 );
                 thread::sleep(Duration::from_millis(10));
             }
+        }
+    }
+
+    #[test]
+    fn fatal_breakdown_detaches_abandoned_gates_holding_executor_arc() {
+        let memory = Memory::map(ALIGNMENT).unwrap();
+        let executor = Arc::new(idle_executor(&memory));
+        let weak_shared = Arc::downgrade(&executor.shared);
+        let (abandoned_tx, abandoned_rx) = mpsc::channel::<Result<(), IoError>>();
+        let gate_executor = executor.clone();
+        let ids = executor
+            .submit_batch_if(
+                [(
+                    page_job(&memory, 0, Direction::Read),
+                    move |report: JobReport| {
+                        let _ = abandoned_tx.send(report.outcome);
+                    },
+                )],
+                move || {
+                    let _ = &gate_executor;
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        // Move the single chunk into flight (as io_uring does before a fatal
+        // submit_and_wait error) so break_down leaves the JobEntry abandoned.
+        let claimed = executor
+            .shared
+            .claim_nonblocking(executor.shared.limits)
+            .unwrap();
+        assert_eq!(claimed.job, ids[0].0);
+
+        let (finished, abandoned_gates) = executor.shared.queues.lock().break_down();
+        assert!(finished.is_empty());
+        assert_eq!(abandoned_gates.len(), 1);
+        dispatch::report(finished);
+        drop(abandoned_gates);
+
+        // Once the external Arc<Executor> drops, detaching the gate must break
+        // the Executor -> Shared -> Queues -> JobEntry -> IssueGate cycle so
+        // Shared drops and the abandoned callback's sender disconnects.
+        drop(executor);
+        assert!(weak_shared.upgrade().is_none());
+        assert_eq!(
+            abandoned_rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn close_with_duration_max_succeeds_without_panicking_or_losing_ownership() {
+        for backend in [Backend::Psync, Backend::IoUring] {
+            let temp = batch_file(&format!("close-duration-max-{backend:?}"));
+            let memory = Memory::map(ALIGNMENT).unwrap();
+            let file = DiskFile::create(&temp.0, memory.size() as u64).unwrap();
+            let executor = Executor::start(
+                file,
+                &[(memory.address(), memory.size())],
+                ExecutorConfig {
+                    backend,
+                    queue_depth: 1,
+                    write_queue_depth: 1,
+                    max_io_bytes: ALIGNMENT,
+                    write_bytes_per_second: 1 << 30,
+                },
+            )
+            .unwrap();
+            assert!(executor.close(Duration::MAX).is_ok());
+            assert!(executor.close(Duration::ZERO).is_ok());
+        }
+    }
+
+    #[test]
+    fn gate_evaluating_executor_stats_and_panicking_does_not_deadlock() {
+        for backend in [Backend::Psync, Backend::IoUring] {
+            let temp = batch_file(&format!("gate-reentrant-stats-{backend:?}"));
+            let memory = Memory::map(ALIGNMENT).unwrap();
+            let file = DiskFile::create(&temp.0, memory.size() as u64).unwrap();
+            let executor = Arc::new(
+                Executor::start(
+                    file,
+                    &[(memory.address(), memory.size())],
+                    ExecutorConfig {
+                        backend,
+                        queue_depth: 1,
+                        write_queue_depth: 1,
+                        max_io_bytes: ALIGNMENT,
+                        write_bytes_per_second: 1 << 30,
+                    },
+                )
+                .unwrap(),
+            );
+            let gate_exec = Arc::downgrade(&executor);
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (tx, rx) = mpsc::channel();
+            let ids = executor
+                .submit_batch_if(
+                    [(
+                        page_job(&memory, 0, Direction::Read),
+                        move |report: JobReport| tx.send(report.outcome).unwrap(),
+                    )],
+                    move || {
+                        // Re-entering Executor::stats() on both admission (call 0)
+                        // and worker claim (call 1, which then panics) must never
+                        // deadlock on Shared::queues.
+                        if let Some(exec) = gate_exec.upgrade() {
+                            let _ = exec.stats();
+                        }
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            true
+                        } else {
+                            panic!("reentrant claim gate panic");
+                        }
+                    },
+                )
+                .unwrap();
+            assert_eq!(ids.len(), 1);
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Err(IoError::Cancelled)
+            );
+            assert!(executor.close(Duration::from_secs(5)).is_ok());
         }
     }
 }

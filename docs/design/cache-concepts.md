@@ -118,13 +118,15 @@ available staging slots.
 
 The holder checks cancellation and the job deadline before arming the acquired
 slots' reuse cutoffs, and passes that same gate to `submit_batch_if`. The
-executor evaluates the gate under its queue lock after validation and splitting
-(so expired or cancelled waves are not admitted or woken), and rechecks the gate
-under the queue lock whenever a worker claims a queued chunk for issue (or
-retries a short/transient chunk). If cancellation or deadline expiry occurs
-while a sibling read is still queued, the executor discards the remaining queued
-chunks without issuing new kernel I/O and reports `IoError::Cancelled` once any
-previously claimed chunks retire (native I/O already claimed still follows the
+executor evaluates the gate outside its queue lock after validation and
+splitting (so expired or cancelled waves are not admitted or woken), and
+rechecks the gate outside the queue lock whenever the pacer inspects the backlog
+head or a worker claims a queued chunk for issue (or retries a short/transient
+chunk). If cancellation or deadline expiry occurs while a sibling read is still
+queued, the executor discards the remaining queued chunks without issuing new
+kernel I/O; once any previously claimed chunks retire, the job reports
+`IoError::Cancelled` unless a claimed chunk recorded an I/O error, which takes
+precedence over cancellation (native I/O already claimed still follows the
 configured retirement bound). Admission assigns contiguous job IDs and notifies
 the backend once. If the executor rejects or aborts the batch, the holder
 clears the cutoffs and releases the slots for immediate reuse. On completion it
@@ -132,14 +134,17 @@ checks slot ownership before touching the bytes.
 
 The holder checks the same job deadline before each RDMA WRITE. A failed read,
 cancellation, or deadline expiry stops new holder submissions and writes: the
-holder cancels outstanding reads and drains their completions (queued sibling
-reads can still be claimed until their per-job cancellation reaches the
-executor). While draining, it polls every `DISK_READ_POLL_INTERVAL` (50 ms) and checks `executor.broken()`; if the disk
-executor breaks down with reads still in flight, the holder quarantines their
-staging slots. A final WRITE started before the deadline can finish after it
-and still land the push if all blocks land and the job is still live. A write
-with unknown retirement follows the same fencing rules whether it reads from
-the original slot, its tail, or a spare slot.
+holder cancels outstanding reads and drains their completions. On a failed read
+(which flips local `ok` without tripping the `submit_batch_if` gate), queued
+sibling reads can still be claimed until their per-job cancellation reaches the
+executor; cancellation and deadline expiry already stop queued siblings at claim
+time via the gate. While draining, it polls every `DISK_READ_POLL_INTERVAL`
+(50 ms) and checks `executor.broken()`; if the disk executor breaks down with
+reads still in flight, the holder quarantines their staging slots. A final WRITE
+started before the deadline can finish after it and still land the push if all
+blocks land and the job is still live. A write with unknown retirement follows
+the same fencing rules whether it reads from the original slot, its tail, or a
+spare slot.
 
 After all reader members have retired their reads (or finished quarantining an
 unknown retirement), a missing RELEASE reply

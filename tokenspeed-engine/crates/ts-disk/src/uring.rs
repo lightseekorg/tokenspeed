@@ -243,9 +243,10 @@ impl Ring {
         if self.r_disabled {
             if let Err(error) = self.ring.submitter().register_enable_rings() {
                 tracing::error!(%error, "io_uring register_enable_rings failed");
-                let finished = shared.queues.lock().break_down();
+                let (finished, abandoned_gates) = shared.queues.lock().break_down();
                 shared.wake();
                 dispatch::report(finished);
+                drop(abandoned_gates);
                 return;
             }
         }
@@ -275,47 +276,41 @@ impl Ring {
             };
             let max_issue = free.len().min(sq_space);
             to_issue.clear();
-            let mut cancelled = Vec::new();
-            let (stop, refunded_writes, panics) = {
-                let mut queues = shared.queues.lock();
-                let refunded_before = queues.refunded_write_bytes();
-                while to_issue.len() < max_issue {
-                    let inflight = match retries.pop_front() {
-                        Some(inflight) => {
-                            if queues.job_stopped(inflight.chunk.job) {
-                                cancelled
-                                    .extend(queues.finish(inflight.chunk, Err(IoError::Cancelled)));
-                                continue;
-                            }
-                            inflight
-                        }
-                        None => match queues.next_or_cancel(shared.limits, &mut cancelled) {
-                            Some(chunk) => InFlight {
-                                chunk,
-                                done: 0,
-                                retries: 0,
-                            },
-                            None => break,
-                        },
-                    };
-                    to_issue.push(inflight);
+            while to_issue.len() < max_issue {
+                let Some(inflight) = retries.pop_front() else {
+                    break;
+                };
+                if shared.is_job_stopped(inflight.chunk.job) {
+                    let finished = shared
+                        .queues
+                        .lock()
+                        .finish(inflight.chunk, Err(IoError::Cancelled));
+                    shared.work.notify_all();
+                    if let Some(retired) = finished {
+                        dispatch::report(vec![retired]);
+                    }
+                    continue;
                 }
-                let stop = queues.closing()
+                to_issue.push(inflight);
+            }
+            while to_issue.len() < max_issue {
+                let Some(chunk) = shared.claim_nonblocking(shared.limits) else {
+                    break;
+                };
+                to_issue.push(InFlight {
+                    chunk,
+                    done: 0,
+                    retries: 0,
+                });
+            }
+            let stop = {
+                let queues = shared.queues.lock();
+                queues.closing()
                     && queues.drained()
                     && retries.is_empty()
                     && to_issue.is_empty()
-                    && free.len() == self.depth;
-                let refunded = queues.refunded_write_bytes() > refunded_before;
-                let panics = queues.drain_deferred_panics();
-                (stop, refunded, panics)
+                    && free.len() == self.depth
             };
-            if !cancelled.is_empty() || refunded_writes {
-                shared.work.notify_all();
-            }
-            if !cancelled.is_empty() {
-                dispatch::report(cancelled);
-            }
-            dispatch::drop_panic_payloads(panics);
             if stop {
                 break;
             }
@@ -361,9 +356,10 @@ impl Ring {
                 // Interrupted, or the completion queue is full: reap first.
                 if !matches!(error.raw_os_error(), Some(libc::EINTR | libc::EBUSY)) {
                     tracing::error!(%error, "io_uring broke down; requests it holds never report");
-                    let finished = shared.queues.lock().break_down();
+                    let (finished, abandoned_gates) = shared.queues.lock().break_down();
                     shared.wake();
                     dispatch::report(finished);
+                    drop(abandoned_gates);
                     // The kernel may still write into the memory, bounce pool,
                     // and counter: keep them, and the ring, for the process.
                     std::mem::forget(self.ring);
