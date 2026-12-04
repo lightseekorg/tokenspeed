@@ -73,6 +73,7 @@ def _scheduler(ts, make_config):
     return ts.Scheduler(
         make_config(
             prefix_cache_evict_policy="lru",
+            block_placement_policy="hole-first",
             prefix_cache_gds_prefill_cost=None,
             prefix_cache_gds_disk_block_costs=(),
             num_device_pages=65,

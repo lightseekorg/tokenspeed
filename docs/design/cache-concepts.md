@@ -215,16 +215,18 @@ update together on every occupancy transition, and a parent with zero occupants
 is unbound and returned to the global empty-parent FIFO.
 
 Device placement defaults to hole-first
-(`SchedulerConfig::block_placement_policy = BlockPlacementPolicy::kHoleFirst`),
+(`--block-placement-policy hole-first`,
+`SchedulerConfig::block_placement_policy = BlockPlacementPolicy::kHoleFirst`),
 filling the densest compatible partial parent before opening an empty FIFO
 parent.
 
-Opting into `BlockPlacementPolicy::kRequestAware` enables **request-aware
-placement** (`ParentAffinity`) for packed non-State Device groups with virtual
-packing (`physical_packing * shard_count`) in `(1, 64]`, keeping concurrent
-requests' private pages off shared LCM parents for whole-parent reclamation.
-Affinity is derived from the request's private tail without extra per-request
-state and never picks shared or cached prefix parents. Each step tries:
+Opting into `--block-placement-policy request-aware`
+(`BlockPlacementPolicy::kRequestAware`) enables **request-aware placement**
+(`ParentAffinity`) for packed non-State Device groups with virtual packing
+(`physical_packing * shard_count`) in `(1, 64]`, keeping concurrent requests'
+private pages off shared LCM parents for whole-parent reclamation. Affinity is
+derived from the request's private tail without extra per-request state and
+never picks shared or cached prefix parents. Each step tries:
 
 * **Preferred parent** — a free slot in the request's current private parent,
   preserving KV-parallel bucket balance.

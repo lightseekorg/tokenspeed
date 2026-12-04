@@ -125,6 +125,7 @@ def make_config(
     role: str,
     *,
     prefix_cache_evict_policy: str,
+    block_placement_policy: str,
     prefix_cache_gds_prefill_cost: Sequence[float] | None,
     prefix_cache_gds_disk_block_costs: Sequence[float],
     max_resident_requests: int,
@@ -296,6 +297,12 @@ def make_config(
             (``--shared-l2-config``), the scheduler's limits on its writes, a
             ``SharedL2Config``: the Host pages are then the pool's proxy and
             hold no bytes. None without a pool.
+        block_placement_policy: ``--block-placement-policy``: Device physical
+            placement policy for eligible packed non-State groups
+            (``"hole-first"`` or ``"request-aware"``). ``"hole-first"`` leaves
+            the scheduler binding's default untouched on older wheels;
+            ``"request-aware"`` requires a scheduler wheel exposing
+            ``SchedulerConfig.BlockPlacementPolicy``.
     """
     if prefill_scheduling_policy is not None and enable_short_prefill_first:
         raise ValueError(
@@ -367,6 +374,15 @@ def make_config(
         cfg.drop_short_prompt_end_checkpoints = True
     if prefix_cache_evict_policy != "lru":
         cfg.prefix_cache_evict_policy = prefix_cache_evict_policy
+    if block_placement_policy not in ("hole-first", "request-aware"):
+        raise ValueError(
+            f"block_placement_policy must be 'hole-first' or 'request-aware', "
+            f"got {block_placement_policy!r}"
+        )
+    if block_placement_policy != "hole-first":
+        # Resolve only an explicit opt-in: older scheduler wheels stay on
+        # hole-first by default and reject an explicit request-aware choice.
+        cfg.block_placement_policy = SchedulerConfig.BlockPlacementPolicy.RequestAware
     if prefix_cache_gds_prefill_cost is not None:
         cfg.prefix_cache_gds_prefill_cost = prefix_cache_gds_prefill_cost
     if prefix_cache_gds_disk_block_costs:
