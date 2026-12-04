@@ -1164,15 +1164,16 @@ def select_tgv_decode_tile(
     its activation-row tiles. While the producer runs, each CTA stages the
     first ``num_ab_stage * TGV_CTA_K`` columns of its weight rows.
 
-    - When the deepest tile stages at least half of K, the first of the 16-,
-      32- and 64-row tiles whose grid holds at most
+    - When the deepest tile stages at least half of K, the policy chooses the
+      first of the 16-, 32- and 64-row tiles whose grid holds at most
       :data:`TGV_DECODE_STAGED_BYTES` of ``smem_bytes`` pipelines and fits
       in one wave.
     - Otherwise most of K streams after the producer, each weight tile's K
-      on one CTA: only weights of at least
-      :data:`TGV_DECODE_MIN_ROWS_PER_SM` rows per SM, on the first of the
-      four tiles within that bound, else, for weights of twice as many rows,
-      on the one whose grid has the fewest CTAs if it fits in one wave.
+      on one CTA. The policy then routes only weights of at least
+      :data:`TGV_DECODE_MIN_ROWS_PER_SM` rows per SM and chooses the first
+      of the four tiles within that bound; failing that, for weights of
+      twice as many rows, it chooses the tile whose grid has the fewest CTAs
+      if that grid fits in one wave.
 
     Args:
         m: Activation rows.

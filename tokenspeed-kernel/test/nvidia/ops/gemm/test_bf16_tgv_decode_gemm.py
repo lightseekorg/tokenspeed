@@ -374,7 +374,7 @@ def test_without_pdl_mm_keeps_cublaslt_and_warms_no_tile(tgv_compiles):
 
 def test_warmup_compiles_the_tiles_for_every_row_and_weight(tgv_compiles):
     """TGV compiles per tile, PDL setting and operand layout, so warmup on one
-    weight compiles the three tiles, and no row count of that weight or of
+    weight compiles the four tiles, and no row count of that weight or of
     another routed weight compiles again."""
     module, compiled = tgv_compiles
     pairs = [
