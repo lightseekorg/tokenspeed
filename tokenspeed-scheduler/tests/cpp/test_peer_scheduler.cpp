@@ -228,8 +228,8 @@ protected:
     // between the pin and the release when `head_between` is set.
     std::int32_t Fetch(const PeerFetchOperation& fetch, bool read_succeeds, bool head_between = false) {
         const PeerAnswer pinned = servicer_.Pin(fetch.lease);
-        // Every destination has a holder page at its slot.
-        const PeerAnswer& looked_up = servicer_.Answer(fetch.lease);
+        // Copy before Release erases the lookup record from servicer_.
+        const PeerAnswer looked_up = servicer_.Answer(fetch.lease);
         for (const PeerPage& destination : fetch.destinations) {
             EXPECT_TRUE(std::ranges::any_of(looked_up.pages,
                                             [&](const PeerPage& page) {
