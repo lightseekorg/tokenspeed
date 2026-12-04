@@ -229,9 +229,245 @@ def _route(mb, k):
     return wave_uniform_i32(expert), weight
 
 
+@gluon.constexpr_function
+def up_rows(rows):
+    """MFMA rows of a multi-row up task: every row's pick of one expert."""
+    return 8 if int(rows) <= 8 else 16
+
+
+@gluon.jit
+def _expert_picks(mb, u, R: gl.constexpr, M: gl.constexpr):
+    """Slot ``u`` of the launch's distinct experts, in first-pick order
+    (picks row-major, route-minor): ``(active, expert, rows, routes, live)``,
+    the last three ``[M]``: the picks of the expert, in pick order (a row
+    picks an expert once)."""
+    P: gl.constexpr = R * TOP_K
+    PP: gl.constexpr = triton.next_power_of_2(P)
+    NW: gl.constexpr = gl.num_warps()
+    l2: gl.constexpr = gl.BlockedLayout([1, 1], [8, 8], [NW, 1], [1, 0])
+    p = gl.arange(0, PP, gl.SliceLayout(1, l2))
+    q = gl.arange(0, PP, gl.SliceLayout(0, l2))
+    got = mb.poll("rt", mb.row_offset(gl.minimum(p // TOP_K, R - 1)) + p % TOP_K)
+    ep = gl.where(p < P, got, -1 - p)  # padding picks match nothing
+    eq = gl.convert_layout(ep, gl.SliceLayout(0, l2))
+    same = ep[:, None] == eq[None, :]
+    earlier = q[None, :] < p[:, None]
+    first = (gl.sum(gl.where(same & earlier, 1, 0), axis=1) == 0) & (p < P)
+    fq = gl.convert_layout(first.to(gl.int32), gl.SliceLayout(0, l2))
+    slot = gl.sum(gl.where(earlier, fq[None, :], 0), axis=1)
+    rank = gl.sum(gl.where(same & earlier, 1, 0), axis=1)
+    active = u < gl.sum(first.to(gl.int32), axis=0)
+    expert = gl.sum(gl.where(first & (slot == u), ep, 0), axis=0)
+    lm: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [1, NW], [1, 0])
+    j = gl.arange(0, M, gl.SliceLayout(1, lm))[:, None]
+    pm = gl.arange(0, PP, gl.SliceLayout(0, lm))[None, :]
+    em = gl.convert_layout(ep, gl.SliceLayout(0, lm))[None, :]
+    rm = gl.convert_layout(rank, gl.SliceLayout(0, lm))[None, :]
+    sel = (em == expert) & (rm == j) & (pm < P)
+    rows = gl.sum(gl.where(sel, pm // TOP_K, 0), axis=1)
+    routes = gl.sum(gl.where(sel, pm % TOP_K, 0), axis=1)
+    live = gl.sum(gl.where(sel, 1, 0), axis=1) > 0
+    return active, wave_uniform_i32(expert), rows, routes, live
+
+
+@gluon.jit
+def _stage_rows(
+    xb, row_bytes, live, code0, scale0, NKT: gl.constexpr, K_SCALES: gl.constexpr
+):
+    """Copy the MXFP4 K tiles of ``M`` rows (row ``j`` at byte ``row_bytes[j]``
+    of ``xb``, its codes from ``code0`` and exponents from ``scale0``) into
+    LDS, past the caches: tile ``kt`` is rows ``M kt ..``. Dead rows read
+    as 0 (exponent 127)."""
+    M: gl.constexpr = row_bytes.shape[0]
+    TP: gl.constexpr = triton.next_power_of_2(NKT)
+    NW: gl.constexpr = gl.num_warps()
+    l3: gl.constexpr = gl.BlockedLayout([1, 1, 16], [16, 1, 4], [NW, 1, 1], [2, 1, 0])
+    t3 = gl.arange(0, TP, gl.SliceLayout(1, gl.SliceLayout(2, l3)))[:, None, None]
+    b3 = gl.arange(0, KP, gl.SliceLayout(0, gl.SliceLayout(1, l3)))[None, None, :]
+    rb3 = gl.convert_layout(row_bytes, gl.SliceLayout(0, gl.SliceLayout(2, l3)))
+    lv3 = gl.convert_layout(live, gl.SliceLayout(0, gl.SliceLayout(2, l3)))
+    codes = gl.amd.cdna4.buffer_load(
+        xb,
+        rb3[None, :, None] + code0 + t3 * KP + b3,
+        mask=(t3 < NKT) & lv3[None, :, None] & (b3 >= 0),
+        other=0,
+        cache=".cv",
+    )
+    ls: gl.constexpr = gl.BlockedLayout([1, 1, 4], [16, 4, 1], [NW, 1, 1], [2, 1, 0])
+    ts = gl.arange(0, TP, gl.SliceLayout(1, gl.SliceLayout(2, ls)))[:, None, None]
+    js = gl.arange(0, KS, gl.SliceLayout(0, gl.SliceLayout(1, ls)))[None, None, :]
+    rs3 = gl.convert_layout(row_bytes, gl.SliceLayout(0, gl.SliceLayout(2, ls)))
+    lvs = gl.convert_layout(live, gl.SliceLayout(0, gl.SliceLayout(2, ls)))
+    scales = gl.amd.cdna4.buffer_load(
+        xb,
+        rs3[None, :, None] + scale0 + ts * KS + js,
+        mask=(ts * KS + js < K_SCALES) & lvs[None, :, None],
+        other=127,
+        cache=".cv",
+    )
+    flat2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    a_smem = gl.allocate_shared_memory(gl.uint8, [TP * M, KP], flat2)
+    s_smem = gl.allocate_shared_memory(gl.uint8, [TP * M, KS], flat2)
+    a_smem.store(gl.reshape(codes, [TP * M, KP]))
+    s_smem.store(gl.reshape(scales, [TP * M, KS]))
+    gl.barrier()
+    return a_smem, s_smem
+
+
 @gluon.jit
 def up_stage(mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.constexpr):
     """Task ``task`` of up."""
+    if schedule.rows(mb.plan) > 1:
+        _up_stage_slots(mb, task, ops, H, INTER, STAGE)
+    else:
+        _up_stage_route(mb, task, ops, H, INTER, STAGE)
+
+
+@gluon.jit
+def _up_stage_slots(
+    mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.constexpr
+):
+    """Task ``task`` of up past one row: slot ``task // NB`` of the launch's
+    distinct experts, every row that picked it on its own MFMA row (each row
+    the chain of a route's task, bit for bit); no work past the last slot."""
+    mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    M: gl.constexpr = up_rows(R)
+    UP_N: gl.constexpr = up_n(R)
+    NB: gl.constexpr = 2 * INTER // UP_N
+    u = task // NB
+    nb = task % NB
+    active, expert, rows, routes, live = _expert_picks(mb, u, R, M)
+    if active:
+        layouts: gl.constexpr = _direct_mxfp4_mfma_layouts(M, UP_N, KS, gl.num_warps())
+        mfma: gl.constexpr = layouts[0]
+        dot_a: gl.constexpr = layouts[1]
+        dot_b: gl.constexpr = layouts[2]
+        a_scale_l: gl.constexpr = layouts[3]
+        b_scale_l: gl.constexpr = layouts[4]
+        bk = gl.arange(0, KP, gl.SliceLayout(1, dot_b))[:, None]
+        bn = gl.arange(0, UP_N, gl.SliceLayout(0, dot_b))[None, :]
+        bsn = gl.arange(0, UP_N, gl.SliceLayout(1, b_scale_l))[:, None]
+        bsk = gl.arange(0, KS, gl.SliceLayout(0, b_scale_l))[None, :]
+        n_cols = nb * UP_N + bn
+        n_cols_s = nb * UP_N + bsn
+        w_off = expert.to(gl.int64) * ops.w13_stride_e
+        s_off = expert.to(gl.int64) * ops.w13s_stride_e
+        NKT: gl.constexpr = H // 128
+        K_PACKED: gl.constexpr = H // 2
+        N_PHYS: gl.constexpr = 2 * INTER
+        DEPTH: gl.constexpr = UP_DEPTH
+        weights = ()
+        for kt in gl.static_range(DEPTH):
+            weights += (
+                _direct_mxfp4_load_weight_tile(
+                    kt,
+                    bk,
+                    bsk,
+                    ops.w13,
+                    ops.w13_scale,
+                    w_off,
+                    s_off,
+                    n_cols,
+                    n_cols_s,
+                    ops.w13s_stride_lin,
+                    ops.w13s_stride_nb,
+                    N_PHYS,
+                    H,
+                    2 * INTER,
+                    K_PACKED,
+                    KP,
+                    KS,
+                    False,
+                ),
+            )
+        lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+        q = gl.arange(0, triton.next_power_of_2(H // moe_input.COLUMNS), lanes)
+        mb.poll_flags("xflag", gl.minimum(q, H // moe_input.COLUMNS - 1))
+        gl.barrier()
+        mb.stamp(STAGE, trace.READY)
+        xb = mb._words("xw").to(gl.pointer_type(gl.uint8), bitcast=True)
+        a_smem, s_smem = _stage_rows(
+            xb,
+            8 * mb.row_offset(rows),
+            live,
+            4 * moe_input.x4_word(H),
+            4 * moe_input.x4s_word(H),
+            NKT,
+            H // 32,
+        )
+        acc = gl.zeros((M, UP_N), dtype=gl.float32, layout=mfma)
+        for kt in gl.static_range(NKT):
+            if kt + DEPTH < NKT:
+                weights += (
+                    _direct_mxfp4_load_weight_tile(
+                        kt + DEPTH,
+                        bk,
+                        bsk,
+                        ops.w13,
+                        ops.w13_scale,
+                        w_off,
+                        s_off,
+                        n_cols,
+                        n_cols_s,
+                        ops.w13s_stride_lin,
+                        ops.w13s_stride_nb,
+                        N_PHYS,
+                        H,
+                        2 * INTER,
+                        K_PACKED,
+                        KP,
+                        KS,
+                        False,
+                    ),
+                )
+            a = a_smem.slice(kt * M, M, 0).load(dot_a)
+            a_s = s_smem.slice(kt * M, M, 0).load(a_scale_l)
+            acc = _direct_mxfp4_mfma(acc, a, weights[kt][0], a_s, weights[kt][1])
+        mb.stamp(STAGE, trace.COMPUTED)
+        OUT: gl.constexpr = UP_N // 2
+        out = _direct_swiglu_reduce(acc, 1.0, LIMIT, 0.0, OUT)
+        packed, scale = _mxfp4_quantize_tile(out)
+        words = mx.pack_bytes(packed)  # [M, OUT / 8]
+        CW: gl.constexpr = INTER // 8 + INTER // 32
+        wl: gl.constexpr = gl.BlockedLayout(
+            [1, 4], [16, 4], [gl.num_warps(), 1], [1, 0]
+        )
+        words = gl.convert_layout(words, wl)
+        wj = gl.arange(0, OUT // 8, gl.SliceLayout(0, wl))[None, :]
+        base = 2 * mb.row_offset(rows) + routes * CW
+        wbase = gl.convert_layout(base, gl.SliceLayout(1, wl))[:, None]
+        wlive = gl.convert_layout(live, gl.SliceLayout(1, wl))[:, None]
+        mb.store_words("hw", wbase + nb * (OUT // 8) + wj, words, mask=wlive)
+        sl: gl.constexpr = gl.BlockedLayout(
+            [1, 1], [32, 2], [gl.num_warps(), 1], [1, 0]
+        )
+        scale = gl.convert_layout(scale.to(gl.int32), sl)
+        sj = gl.arange(0, OUT // 32, gl.SliceLayout(0, sl))[None, :]
+        sbase = gl.convert_layout(base, gl.SliceLayout(1, sl))[:, None]
+        slive = gl.convert_layout(live, gl.SliceLayout(1, sl))[:, None]
+        mb.store_words(
+            "hw", sbase + INTER // 8 + nb * (OUT // 32) + sj, scale, mask=slive
+        )
+        # A flag a pick: route k's block nb of the pick's row.
+        fl: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+        flag = gl.convert_layout(mb.row_offset(rows) + routes * NB + nb, fl)
+        flive = gl.convert_layout(live, fl)
+        jj = gl.arange(0, M, fl)
+        indices = ()
+        masks = ()
+        for i in gl.static_range(M):
+            indices += (gl.sum(gl.where(jj == i, flag, 0), axis=0),)
+            masks += (gl.sum(gl.where((jj == i) & flive, 1, 0), axis=0) > 0,)
+        mb.raise_flags("hflag", indices, masks)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def _up_stage_route(
+    mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.constexpr
+):
+    """Task ``task`` of up at one row: a route's block."""
     mb.stamp(STAGE, trace.START)
     UP_N: gl.constexpr = up_n(schedule.rows(mb.plan))
     NB: gl.constexpr = 2 * INTER // UP_N
