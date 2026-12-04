@@ -342,7 +342,6 @@ class ToyRunner:
         device: str,
         *,
         dp_size: int = 1,
-        requires_forward_coordination: bool = False,
         world_size: int = 1,
         pp_size: int = 1,
     ) -> None:
@@ -350,7 +349,6 @@ class ToyRunner:
         self.device = device
         self.mapping = SimpleNamespace(
             attn=SimpleNamespace(dp_size=dp_size),
-            requires_forward_coordination=requires_forward_coordination,
             world_size=world_size,
             pp_size=pp_size,
         )
@@ -387,7 +385,6 @@ def make_eagle(
     device: str = "cpu",
     spec_num_steps: int = STEPS,
     dp_size: int = 1,
-    requires_forward_coordination: bool = False,
     world_size: int = 1,
     pp_size: int = 1,
     max_bs: int = MAX_BS,
@@ -399,7 +396,6 @@ def make_eagle(
         model if model is not None else ToyDraftModel(device),
         device,
         dp_size=dp_size,
-        requires_forward_coordination=requires_forward_coordination,
         world_size=world_size,
         pp_size=pp_size,
     )

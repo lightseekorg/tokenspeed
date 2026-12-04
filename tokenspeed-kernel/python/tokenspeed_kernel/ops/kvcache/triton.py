@@ -61,10 +61,16 @@ STAGED_TRANSFER_BYTE_CHUNK_BYTES = 4096
 logger = logging.getLogger(__name__)
 
 _is_nvidia = current_platform().is_nvidia
+_is_npu = current_platform().is_npu
 
 
 def _use_pdl(enable_pdl: bool | None) -> bool:
     return bool((pdl_enabled() if enable_pdl is None else enable_pdl) and _is_nvidia)
+
+
+@functools.lru_cache(maxsize=16)
+def _npu_vector_core_count(device_index: int) -> int:
+    return int(torch.npu.get_device_properties(device_index).vector_core_num)
 
 
 __all__ = [
@@ -749,6 +755,7 @@ def _zero_page_fields_kernel(
     num_ranges,
     BLOCK_SIZE: tl.constexpr,
 ):
+    zeros = tl.zeros((BLOCK_SIZE,), dtype=tl.uint8)
     for entry in range(tl.program_id(0), num_ranges, tl.num_programs(0)):
         page = tl.load(pages_ptr + entry // num_fields).to(tl.int64)
         field = fields_ptr + (entry % num_fields) * 3
@@ -760,7 +767,7 @@ def _zero_page_fields_kernel(
             byte_offsets = start + tl.arange(0, BLOCK_SIZE)
             tl.store(
                 backing_ptr + range_offset + byte_offsets,
-                0,
+                zeros,
                 mask=byte_offsets < range_size,
             )
 
@@ -806,20 +813,28 @@ def zero_page_fields(
     if num_ranges == 0:
         return
 
-    block_size = 1024
-    # Same CTA budget as zero_byte_ranges: bound short ranges, keep a few
-    # large ones wide enough to occupy the device.
-    tiles_per_range = max(32, triton.cdiv(1024, num_ranges))
-    grid = (
-        num_ranges,
-        min(tiles_per_range, triton.cdiv(max_field_bytes, block_size)),
-    )
-    # Ascend's launch limit applies to the flattened grid. Stride the ranges
-    # when long-context admission exceeds it; every requested page is cleared.
-    # With num_ranges >= 1, tiles_per_range <= 1024, so this cap always
-    # leaves at least one program in the first dimension.
     if backing.device.type == "npu":
-        grid = (min(grid[0], 65535 // grid[1]), grid[1])
+        # Wide 16 KB stores over an AIV-core-bounded grid avoid launching
+        # tens of thousands of small blocks on Ascend NPU.
+        block_size = 16384
+        npu_cores = _npu_vector_core_count(backing.device.index or 0)
+        if num_ranges >= npu_cores:
+            grid = (npu_cores, 1)
+        else:
+            tiles = min(
+                triton.cdiv(max_field_bytes, block_size),
+                max(1, npu_cores // num_ranges),
+            )
+            grid = (num_ranges, tiles)
+    else:
+        block_size = 1024
+        # Same CTA budget as zero_byte_ranges: bound short ranges, keep a few
+        # large ones wide enough to occupy the device.
+        tiles_per_range = max(32, triton.cdiv(1024, num_ranges))
+        grid = (
+            num_ranges,
+            min(tiles_per_range, triton.cdiv(max_field_bytes, block_size)),
+        )
     _zero_page_fields_kernel[grid](
         backing,
         pages,
@@ -2535,6 +2550,62 @@ def _store_kv_cache_kernel(
         )
 
 
+@triton.jit(do_not_specialize=["k_dst_ptr", "v_dst_ptr", "n_tokens"])
+def _store_kv_cache_npu_kernel(
+    k_src_ptr,
+    v_src_ptr,
+    k_dst_ptr,
+    v_dst_ptr,
+    loc_ptr,
+    n_tokens,
+    k_src_token_stride,
+    v_src_token_stride,
+    k_dst_row_stride,
+    v_dst_row_stride,
+    dst_page_size,
+    k_dst_page_stride,
+    v_dst_page_stride,
+    n_kv_per_token: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ROWS_ALIGNED: tl.constexpr,
+    PAGE_SHIFT: tl.constexpr,
+):
+    """NPU KV scatter: one program per AIV core loops over a token range and writes K and V."""
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < n_kv_per_token
+
+    pid = tl.program_id(0).to(tl.int64)
+    num_progs = tl.num_programs(0).to(tl.int64)
+    rows_per_prog = tl.cdiv(n_tokens, num_progs)
+    row_start = tl.minimum(pid * rows_per_prog, n_tokens)
+    row_end = tl.minimum(row_start + rows_per_prog, n_tokens)
+    for row in range(row_start, row_end):
+        dst_row = tl.load(loc_ptr + row).to(tl.int64)
+        if PAGE_SHIFT == 0:
+            page_id = dst_row
+            page_off = tl.zeros((), dtype=tl.int64)
+        elif PAGE_SHIFT > 0:
+            page_id = dst_row >> PAGE_SHIFT
+            page_off = dst_row & ((1 << PAGE_SHIFT) - 1)
+        else:
+            page_id = dst_row // dst_page_size
+            page_off = dst_row - page_id * dst_page_size
+
+        k_src_val = tl.load(
+            k_src_ptr + row * k_src_token_stride + offsets, mask=mask, other=0
+        )
+        v_src_val = tl.load(
+            v_src_ptr + row * v_src_token_stride + offsets, mask=mask, other=0
+        )
+        k_row = k_dst_ptr + page_id * k_dst_page_stride + page_off * k_dst_row_stride
+        v_row = v_dst_ptr + page_id * v_dst_page_stride + page_off * v_dst_row_stride
+        if ROWS_ALIGNED:
+            k_row = tl.multiple_of(k_row, _CACHE_ROW_ALIGN_BYTES)
+            v_row = tl.multiple_of(v_row, _CACHE_ROW_ALIGN_BYTES)
+        tl.store(k_row + offsets, k_src_val, mask=mask)
+        tl.store(v_row + offsets, v_src_val, mask=mask)
+
+
 def store_kv_cache(
     k_src: torch.Tensor,
     v_src: torch.Tensor,
@@ -2559,6 +2630,15 @@ def store_kv_cache(
     """
     n_tokens = k_src.shape[0]
     if n_tokens == 0:
+        return
+    # Ascend flattens the K and V grids and caps the launch at 65,535 tasks.
+    max_npu_tokens = 65_535 // 2
+    if _is_npu and n_tokens > max_npu_tokens:
+        for start in range(0, n_tokens, max_npu_tokens):
+            rows = slice(start, start + max_npu_tokens)
+            store_kv_cache(
+                k_src[rows], v_src[rows], k_dst, v_dst, loc[rows], enable_pdl
+            )
         return
     n_kv_k = k_src.numel() // n_tokens
     n_kv_v = v_src.numel() // n_tokens
@@ -2597,6 +2677,36 @@ def store_kv_cache(
         _log_unaligned_store()
     if use_pdl:
         kwargs["launch_pdl"] = True
+    dst_page_size = k_dst.shape[1] if k_dst.ndim == 4 else 1
+    k_dst_page_stride = k_dst.stride(0) if k_dst.ndim == 4 else k_dst_stride
+    v_dst_page_stride = v_dst.stride(0) if v_dst.ndim == 4 else v_dst_stride
+    if k_src.device.type == "npu":
+        page_shift = (
+            dst_page_size.bit_length() - 1
+            if dst_page_size > 0 and (dst_page_size & (dst_page_size - 1)) == 0
+            else -1
+        )
+        grid = (min(_npu_vector_core_count(k_src.device.index or 0), n_tokens),)
+        _store_kv_cache_npu_kernel[grid](
+            k_src,
+            v_src,
+            k_dst,
+            v_dst,
+            loc,
+            n_tokens,
+            k_src_stride,
+            v_src_stride,
+            k_dst_stride,
+            v_dst_stride,
+            dst_page_size,
+            k_dst_page_stride,
+            v_dst_page_stride,
+            n_kv_k,
+            BLOCK=block,
+            ROWS_ALIGNED=rows_aligned,
+            PAGE_SHIFT=page_shift,
+        )
+        return
     _store_kv_cache_kernel[(n_tokens, 2)](
         k_src,
         v_src,
@@ -2607,9 +2717,9 @@ def store_kv_cache(
         v_src_stride,
         k_dst_stride,
         v_dst_stride,
-        k_dst.shape[1] if k_dst.ndim == 4 else 1,
-        k_dst.stride(0) if k_dst.ndim == 4 else k_dst_stride,
-        v_dst.stride(0) if v_dst.ndim == 4 else v_dst_stride,
+        dst_page_size,
+        k_dst_page_stride,
+        v_dst_page_stride,
         n_kv_k,
         BLOCK=block,
         ENABLE_PDL=use_pdl,

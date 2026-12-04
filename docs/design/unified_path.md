@@ -1036,10 +1036,8 @@ extend (MIXED rounds run eager), no attention DP or query shard, a captured
 request count. The decode steps need a chain drafter of more than one step
 without a draft sampler, token history or a top-k carried across steps, and
 one replay decision on every rank that runs the round's collectives: no
-attention DP kept in step, no pipeline. Tensor- and expert-parallel ranks run
-the same round, so they replay alike; attention-DP ranks that advance
-independently run no collective together and decide alone, like a lone
-replica.
+attention DP, no pipeline. Tensor- and expert-parallel ranks run the same
+round, so they replay alike.
 
 A block drafter (DFlash, DSpark) over an MLA draft writes the round's draft
 context K/V eagerly, as its rows follow the round's tokens, and replays the
@@ -2039,6 +2037,16 @@ A drafter sharing a target head constructs its head and logits processor from
 under attention DP the head is normally replicated even when attention uses
 multiple ranks. The factory checks the two logits layouts before binding.
 
+DFlash and DSpark retain the target's head shards across attention-DP ranks.
+Their shared head projection gathers the group's request rows; greedy
+proposals select across vocabulary shards, while sampled proposals return
+full logits to their owning ranks. DSpark adds its Markov walk after projection;
+DFlash selects each proposal independently. Eager idle ranks join the same collectives.
+The target and drafter keep the same head storage, so no additional full head
+is retained when cache capacity is profiled. Persistent head-group walk and
+gather scratch use the memory saver's workspace region.
+DFlash2 retains a replicated head for its rank-local candidate selector.
+
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's
 mixer, before input-layer normalization or snapshot mutation; the final tap
@@ -2355,8 +2363,11 @@ request's final state. Unused request slots have no tokens and block `-1`, so
 they read no state page and write none. The n-gram, conv and page kernels
 read all of it on device, so the layer and its prefetch record inline (no
 `run_eager` break) and the forward's live rows match the unpadded call bit for
-bit. A forward that stores in-forward State checkpoints keeps the break, as
-the capture stores none.
+bit. The capture also records the in-forward State checkpoint writes, one per
+request slot: the index holds each slot's checkpoint offset and block, offset
+0 and block `-1` for a slot without one, which writes nothing. A replay
+cannot return a recorded layer to its break, so every forward on a retained
+shape refreshes the index, checkpoints included.
 
 For retained shapes, the hybrid wrapper can omit the KDA attention break and
 capture neighboring projections, KDA kernels, and post-attention compute together.
@@ -2369,14 +2380,9 @@ handoff copy and tail scrub when the layer is captured.
 
 The ordinary outer capture is retained for mixed batches and other request
 counts beyond captured capacity. All variants share the outer pool and execute serially, as existing
-bucket captures do. Layerwise PD transfer and attention-DP ranks whose forwards
-are kept in step retain the ordinary route: host cache-step callbacks must
-remain live, and their admission must stay rank-uniform. Attention-DP ranks
-that advance independently (`ModelExecutorConfig.coordinated_dp_size` 1: no
-forward spans ranks, see `Mapping.requires_forward_coordination`) share no
-replay decision, so each captures, selects and prepares its metadata like a
-lone replica, inline variants and eager preparation included; so do the
-drafter's extend graphs. Retained metadata rejects a replacement cache pool; graph
+bucket captures do. Layerwise PD transfer and data parallelism retain the
+ordinary route: host cache-step callbacks must remain live, and DP admission
+must stay rank-uniform. Retained metadata rejects a replacement cache pool; graph
 release and recapture remain the orchestrator's responsibility.
 
 Replay uses a captured request capacity and refreshes live counts, row
@@ -3096,10 +3102,8 @@ reserved write extent. The sampled path currently requires attention TP1.
 
 ## Deferred GDN accepted state
 
-`--enable-deferred-gdn-state` opts BF16 K128/V128 chain T4 verify (NVIDIA
-SM90+ and AMD gfx950) into accepted recurrent replay at the next layer's WY
-read. A `gdn_decode_mtp` kernel declaring `pending_replay` provides it;
-without one the flag has no effect. Convolution still
+`--enable-deferred-gdn-state` opts NVIDIA BF16 K128/V128 chain T4 verify into
+accepted recurrent replay at the next layer's WY read. Convolution still
 commits during acceptance. Token and KV frontiers advance normally; pending
 recurrent state is a separate fact, never an artificially shortened frontier.
 

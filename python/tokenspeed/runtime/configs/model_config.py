@@ -747,7 +747,7 @@ class ModelConfig:
     def __init__(
         self,
         model_path: str,
-        trust_remote_code: bool = True,
+        trust_remote_code: bool = False,
         revision: str | None = None,
         context_length: int | None = None,
         model_override_args: dict | None = None,

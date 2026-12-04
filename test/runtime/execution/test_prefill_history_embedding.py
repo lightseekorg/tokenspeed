@@ -325,7 +325,6 @@ def test_history_model_without_embedding_seam_stays_eager():
 def test_dp_multimodal_restriction_follows_active_model(active):
     config = _config()
     config.data_parallel_size = 2
-    config.requires_forward_coordination = True
     runner = _Runner(_HistoryModel(), _ModelConfig(True, active), is_multimodal=True)
     owner = PrefillGraph(
         runner,
@@ -336,62 +335,6 @@ def test_dp_multimodal_restriction_follows_active_model(active):
         memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False, device="cpu"),
     )
     assert bool(owner.capture_plan) is not active
-
-
-@pytest.mark.parametrize(
-    "data_parallel_size,requires_forward_coordination,expected",
-    [(1, False, 1), (1, True, 1), (2, False, 1), (2, True, 2)],
-)
-def test_coordinated_dp_size_counts_only_ranks_kept_in_step(
-    data_parallel_size, requires_forward_coordination, expected
-):
-    config = _config()
-    config.data_parallel_size = data_parallel_size
-    config.requires_forward_coordination = requires_forward_coordination
-
-    assert config.coordinated_dp_size == expected
-
-
-class _InlineAttention(_NoAttention):
-    """Admits every prefill shape into the graph, as inline KDA/GDN does."""
-
-    def admits_prefill_graph(self, token_capacity, bs, forward_mode):
-        return True
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("requires_forward_coordination", [False, True])
-def test_independent_dp_ranks_capture_like_a_lone_replica(
-    requires_forward_coordination,
-):
-    """Ranks that advance independently keep the multimodal prefill graph and
-    its inline variants; ranks kept in step capture neither."""
-    lone = PrefillGraph(
-        _Runner(_TextModel(), _ModelConfig(False, True), is_multimodal=True),
-        _InlineAttention(),
-        _pool(),
-        InputBuffers(2, 32, 4),
-        _config(),
-        memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False, device="cpu"),
-    )
-    config = _config()
-    config.max_num_seqs = 4
-    config.data_parallel_size = 2
-    config.requires_forward_coordination = requires_forward_coordination
-    rank = PrefillGraph(
-        _Runner(_TextModel(), _ModelConfig(False, True), is_multimodal=True),
-        _InlineAttention(),
-        _pool(),
-        InputBuffers(2, 32, 4),
-        config,
-        memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False, device="cpu"),
-    )
-
-    assert any(bs is not None for _, bs in lone.capture_plan["prefill"])
-    if requires_forward_coordination:
-        assert rank.capture_plan == {}
-    else:
-        assert rank.capture_plan == lone.capture_plan
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

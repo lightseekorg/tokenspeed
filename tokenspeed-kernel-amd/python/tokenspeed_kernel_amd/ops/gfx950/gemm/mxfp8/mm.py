@@ -2562,7 +2562,7 @@ FP8_CHANNEL_PREFERRED_MIN_M: dict[tuple[int, int], int] = {
     (13312, 2560): 1024,
     (2560, 6144): 4096,
     (640, 2560): 16384,
-    # Qwen4-35B-A3B TP1 (scratch/audit harness: weights rotated over >= 2 GB,
+    # Qwen4-35B-A3B TP1 (audit harness: weights rotated over >= 2 GB,
     # graph replay, 10 interleaved rounds, both after the same token
     # quantizer): the input projection is 0.72-0.95x of the Triton row-wise
     # GEMM from 2048 rows (1536 and 2047 tie it), the output projection

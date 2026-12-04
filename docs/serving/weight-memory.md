@@ -111,10 +111,14 @@ memory. Check that a `pause` returns the region's bytes
 (`test/runtime/memory_saver_gpu.py` probes this and skips the GPU release tests
 otherwise).
 
-With the native CUDA allocator, TokenSpeed temporarily disables expandable
+With the native CUDA or ROCm allocator, TokenSpeed temporarily disables expandable
 segments in memory-saver allocation, graph capture, pause, and resume scopes.
-Other allocations can still use expandable segments. PyTorch's setting is
-process-wide, so other CUDA allocation threads must be idle during these scopes.
+KV cache arenas also need non-expandable device storage for RDMA
+registration, whether the memory saver is enabled or disabled. If expandable
+segments are active, TokenSpeed disables them and calls `torch.cuda.empty_cache()`
+before allocating the arena. It restores the previous allocator settings on
+scope exit, including when allocation fails. PyTorch's setting is process-wide,
+so other GPU allocation threads must be idle during these scopes.
 
 When CUDA graphs operate on remapped storage, set `NCCL_GRAPH_REGISTER=0` before
 launch so NCCL does not retain graph registrations across remapping. This does

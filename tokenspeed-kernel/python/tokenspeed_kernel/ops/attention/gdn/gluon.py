@@ -18,8 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Registration shims for the AMD Gluon GDN decode, verify (committed and
-deferred accepted state), prefill and ReplaySSM commit kernels."""
+"""Registration shims for the AMD Gluon GDN decode, verify, prefill and
+ReplaySSM commit kernels."""
 
 from __future__ import annotations
 
@@ -40,7 +40,6 @@ if TYPE_CHECKING:
 if current_platform().is_amd:
     from tokenspeed_kernel.ops.attention.gdn import (
         GdnChunkPrefillResult,
-        GdnPendingReplay,
         GdnStateCheckpoints,
     )
     from tokenspeed_kernel.ops.tuning import is_warming_up
@@ -56,13 +55,6 @@ if current_platform().is_amd:
         GDN_DECODE_STEP_STATE_DTYPES,
         GDN_DECODE_STEP_VALUE_DIMS,
         launch_gluon_gdn_decode_step_gfx950,
-    )
-    from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.deferred_mtp import (
-        GDN_DEFERRED_MTP_KEY_DIM,
-        GDN_DEFERRED_MTP_STATE_DTYPES,
-        GDN_DEFERRED_MTP_TOKENS,
-        GDN_DEFERRED_MTP_VALUE_DIM,
-        launch_gluon_gdn_deferred_mtp_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.prefill import (
         GDN_CHUNK_PREFILL_CHUNK_SIZE,
@@ -221,100 +213,6 @@ if current_platform().is_amd:
             norm_gate=None if output_norm is None else output_norm.gate,
             norm_weight=None if output_norm is None else output_norm.weight,
             norm_eps=None if output_norm is None else output_norm.eps,
-        )
-
-    @register_kernel(
-        "attention",
-        "gdn_decode_mtp",
-        name="gluon_gdn_deferred_mtp_gfx950",
-        solution="gluon",
-        capability=_GFX950,
-        signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
-        # Above the committed-state verify; only pending-replay calls match.
-        priority=Priority.SPECIALIZED + 1,
-        traits={
-            "head_dim": frozenset({GDN_DEFERRED_MTP_KEY_DIM}),
-            "value_head_dim": frozenset({GDN_DEFERRED_MTP_VALUE_DIM}),
-            "state_dtype": GDN_DEFERRED_MTP_STATE_DTYPES,
-            "padding_safe": frozenset({False, True}),
-            "verify_tokens": frozenset({GDN_DEFERRED_MTP_TOKENS}),
-            "output_only": frozenset({True}),
-            "tree": frozenset({False}),
-            "varlen": frozenset({False}),
-            "pending_replay": frozenset({True}),
-            "output_norm": frozenset({False, True}),
-            "strided_qkv": frozenset({False, True}),
-            "strided_state": frozenset({False, True}),
-        },
-    )
-    def gluon_gdn_deferred_mtp_gfx950(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        *,
-        A_log: torch.Tensor,
-        a: torch.Tensor,
-        dt_bias: torch.Tensor,
-        b: torch.Tensor,
-        initial_state: torch.Tensor,
-        initial_state_indices: torch.Tensor,
-        scale: float | None,
-        disable_state_update: bool,
-        use_qk_l2norm: bool,
-        intermediate_states_buffer: torch.Tensor | None,
-        output_state_indices: torch.Tensor | None,
-        output_state: torch.Tensor | None,
-        tree_ancestors: torch.Tensor | None,
-        replay_payload: torch.Tensor | None,
-        pending_replay: GdnPendingReplay,
-        output_norm: KdaOutputNorm | None = None,
-    ) -> torch.Tensor:
-        """gfx950 deferred-state chain ``gdn_decode_mtp``: commit each
-        request's pending accepted tokens in place, then verify (see
-        ``cute_dsl_gdn_deferred_mtp`` for the contract).
-
-        Arguments follow ``gdn_decode_mtp``; ``pending_replay`` is required.
-        The stored states equal ``gluon_gdn_replay_commit_gfx950``'s and the
-        outputs equal a commit followed by ``gluon_gdn_decode_mtp_gfx950``,
-        bit for bit. ``gdn_decode_mtp`` passes ``output_norm`` only when set.
-        Startup warmup also compiles the waves-per-head variants other batch
-        sizes select.
-        """
-        if not disable_state_update or any(
-            x is not None
-            for x in (
-                intermediate_states_buffer,
-                output_state_indices,
-                output_state,
-                tree_ancestors,
-                replay_payload,
-            )
-        ):
-            raise ValueError(
-                "the deferred GDN verify is an output-only chain over payload "
-                "banks written by convolution"
-            )
-        return launch_gluon_gdn_deferred_mtp_gfx950(
-            q,
-            k,
-            v,
-            a,
-            b,
-            A_log,
-            dt_bias,
-            state=initial_state,
-            read_indices=initial_state_indices,
-            payload=pending_replay.payload,
-            layer=pending_replay.layer,
-            pending_rows=pending_replay.rows,
-            pending_steps=pending_replay.steps,
-            pending_pages=pending_replay.pages,
-            scale=q.shape[-1] ** -0.5 if scale is None else scale,
-            use_qk_l2norm=use_qk_l2norm,
-            norm_gate=None if output_norm is None else output_norm.gate,
-            norm_weight=None if output_norm is None else output_norm.weight,
-            norm_eps=None if output_norm is None else output_norm.eps,
-            warm_variants=is_warming_up(),
         )
 
     @register_kernel(

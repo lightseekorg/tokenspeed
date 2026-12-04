@@ -31,35 +31,20 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_REPO_ROOT))
 from test.ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=45, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=45,
+    suite="runtime-1gpu",
+    disabled_on_runners=["amd-*"],
+    disabled_on_runners_reason="Deferred WY requires NVIDIA SM90+",
+)
 
-if not torch.cuda.is_available():
-    pytest.skip("deferred GDN requires a GPU", allow_module_level=True)
+if not torch.cuda.is_available() or not current_platform().is_hopper_plus:
+    pytest.skip("deferred GDN requires NVIDIA SM90+", allow_module_level=True)
+pytest.importorskip("cutlass")
 
-from test.runtime.gdn_verify_test_utils import _HEADS, make_case
-
-from tokenspeed_kernel.ops.attention.gdn import gdn_pending_replay_supported
-
-if not gdn_pending_replay_supported(
-    torch.bfloat16, geometry=(_HEADS, 4, 128, 128), state_dtype=torch.bfloat16
-):
-    pytest.skip(
-        "no pending-replay GDN verify kernel on this platform",
-        allow_module_level=True,
-    )
+from test.runtime.test_gdn_cute_dsl_replay import make_case
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-
-
-def assert_matches(actual, expected, *, atol):
-    """Deferred against immediate replay. The gfx950 deferred verify replays
-    with the ReplaySSM commit's arithmetic and verifies the rounded state,
-    so it matches bit for bit; NVIDIA's uses continuous WY algebra (see
-    docs/design/numerics.md)."""
-    if current_platform().is_amd:
-        assert torch.equal(actual, expected)
-    else:
-        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=atol)
 
 
 def case(defer):
@@ -163,15 +148,18 @@ def test_repeated_steps_reorder_dropout_stop_and_slot_reuse(graph):
         else:
             tape.replay()
             actual = graphed_output
-        assert_matches(
+        torch.testing.assert_close(
             actual[:, : len(request_slots) * 4],
             expected[:, : len(request_slots) * 4],
+            rtol=2e-2,
             atol=8e-4,
         )
         for frontier in frontiers:
             frontier.index_add_(0, slots.long(), accepted)
     deferred.backend.materialize_recurrent_state(None)
-    assert_matches(deferred.state[5:7], regular.state[5:7], atol=1e-3)
+    torch.testing.assert_close(
+        deferred.state[5:7], regular.state[5:7], rtol=2e-2, atol=1e-3
+    )
     assert deferred.backend._pending_state.records[1, 1].item() == -1
 
 
@@ -208,7 +196,9 @@ def test_padded_verify_commits_the_live_rotated_state():
         refresh(value, [1], pages=[2])
         run(value, slots, frontier, stopped, accepted)
     assert not torch.equal(regular.state[5], before[0])
-    assert_matches(deferred.state[5], regular.state[5], atol=1e-3)
+    torch.testing.assert_close(
+        deferred.state[5], regular.state[5], rtol=2e-2, atol=1e-3
+    )
     torch.testing.assert_close(deferred.state[6], before[1], rtol=0, atol=0)
 
 
@@ -331,11 +321,13 @@ def test_graph_target_with_eager_acceptance_reenables_deferral_after_prefill():
         )
         deferred.backend.commit_verified_state(accepted, accepted_path=None)
         assert deferred.backend._pending_state.valid.any().item()
-        assert_matches(output, expected, atol=8e-4)
+        torch.testing.assert_close(output, expected, rtol=2e-2, atol=8e-4)
         for frontier in frontiers:
             frontier.index_add_(0, slots.long(), accepted)
     deferred.backend.materialize_recurrent_state(None)
-    assert_matches(deferred.state[5:7], regular.state[5:7], atol=1e-3)
+    torch.testing.assert_close(
+        deferred.state[5:7], regular.state[5:7], rtol=2e-2, atol=1e-3
+    )
 
 
 def test_runtime_release_materializes_replay_on_the_execution_stream():
@@ -440,7 +432,7 @@ def test_runtime_release_materializes_replay_on_the_execution_stream():
 
     executor = Executor(value.backend, torch.cuda.Stream(), torch.cuda.current_stream())
     executor.execution_stream.wait_stream(executor.default_stream)
-    handle = DeviceHandle(executor)
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
     plane = _data_plane(handle, defer_recurrent_state=True)
     rids = [request.request_id for request in requests]
     plane.admit(
@@ -472,7 +464,9 @@ def test_runtime_release_materializes_replay_on_the_execution_stream():
     finally:
         torch.cuda.set_sync_debug_mode(previous_debug)
     executor.default_stream.synchronize()
-    assert_matches(value.state[5:7], reference.state[5:7], atol=1e-3)
+    torch.testing.assert_close(
+        value.state[5:7], reference.state[5:7], rtol=2e-2, atol=1e-3
+    )
     assert not value.backend._pending_state.valid.any().item()
     assert plane.poll_replay_retirement() == 2
     assert handle.poll_cache_results() == []
@@ -489,18 +483,6 @@ def test_pending_metadata_and_mode_switch_materialization_do_not_recompile():
         _gdn_selected_requests,
     )
 
-    commit_kernels = (
-        _gdn_replay_commit_kernel,
-        _gdn_replay_commit_ring_kernel,
-        _gdn_selected_requests,
-    )
-    if current_platform().is_amd:
-        from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.replay_commit import (
-            gluon_gdn_replay_commit_gfx950,
-        )
-
-        # gfx950 materializes through the Gluon commit (masked in place).
-        commit_kernels += (gluon_gdn_replay_commit_gfx950,)
     path = Path(__file__).resolve().parents[2] / "tokenspeed-kernel/test/utils.py"
     spec = importlib.util.spec_from_file_location("gdn_kernel_test_utils", path)
     helper = importlib.util.module_from_spec(spec)
@@ -517,7 +499,12 @@ def test_pending_metadata_and_mode_switch_materialization_do_not_recompile():
     value.backend.prepare_pending_recurrent_state(
         torch.zeros_like(slots), frontier, allow_defer=True
     )
-    with helper.assert_no_triton_compile(pending_metadata, *commit_kernels):
+    with helper.assert_no_triton_compile(
+        pending_metadata,
+        _gdn_replay_commit_kernel,
+        _gdn_replay_commit_ring_kernel,
+        _gdn_selected_requests,
+    ):
         refresh(value, [1, 2])
         run(value, slots, frontier, stopped, accepted)
         frontier.index_add_(0, slots.long(), accepted)
@@ -554,4 +541,4 @@ def test_discarded_replay_cannot_write_to_the_next_owner_of_the_same_slot_and_pa
     refresh(reference, [1])
     actual = run(value, slots, frontier, stopped, accepted)
     expected = run(reference, slots, frontier, stopped, accepted)
-    assert_matches(actual[:, :4], expected[:, :4], atol=8e-4)
+    torch.testing.assert_close(actual[:, :4], expected[:, :4], rtol=2e-2, atol=8e-4)

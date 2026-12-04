@@ -498,7 +498,7 @@ class ServerArgs:
     tokenizer_mode: str = "auto"
     load_format: str = "auto"
     model_loader_extra_config: str | dict | None = None
-    trust_remote_code: bool = True
+    trust_remote_code: bool = False
     dtype: str = "auto"
     kv_cache_dtype: str = "auto"
     kv_cache_quant_method: str = "none"
@@ -612,7 +612,6 @@ class ServerArgs:
     log_level: str = "info"
     enable_async_logging: bool = False
     enable_log_request_stats: bool = False
-    ttft_trace_sampling_percentage: int = 0
     enable_metrics: bool = False
     decode_log_interval: int = 40
     metrics_reporters: list[str] | None = None
@@ -3123,6 +3122,47 @@ class ServerArgs:
             self.peer_prefix_landing_tier,
             ("device", "host"),
         )
+        if self.enable_memory_saver:
+            weight_version = self.weight_version.strip()
+            missing = [
+                requirement
+                for supported, requirement in (
+                    (self.device == "npu", "Ascend"),
+                    (
+                        self.disaggregation_mode in ("prefill", "decode"),
+                        "a Prefill or Decode worker",
+                    ),
+                    (
+                        self.mapping.attn.tp_size == self.mapping.attn.kvp_size == 1,
+                        "one member per replica (attention TP1/KVP1)",
+                    ),
+                    (
+                        self.peer_prefix_landing_tier == "device",
+                        "--peer-prefix-landing-tier device",
+                    ),
+                    (
+                        self.weight_memory_policy == "discard",
+                        "--weight-memory-policy discard",
+                    ),
+                    (self.model_update_config is not None, "--model-update-config"),
+                    (self.speculative_algorithm == "DFLASH", "DFlash speculation"),
+                    (
+                        self.model_update_draft_weights == "retain",
+                        "--model-update-draft-weights retain",
+                    ),
+                    (
+                        weight_version not in ("", "default"),
+                        "an explicit --weight-version",
+                    ),
+                    (
+                        self.disk_tier_paths is None and self.shared_l2_config is None,
+                        "local Device/Host cache tiers",
+                    ),
+                )
+                if not supported
+            ]
+            if missing:
+                raise ValueError("Peer memory saver requires " + ", ".join(missing))
         unsupported = [
             setting
             for setting, refused in (
@@ -3150,10 +3190,6 @@ class ServerArgs:
                 (
                     "--query-context-parallel-size > 1",
                     self.query_context_parallel_size > 1,
-                ),
-                (
-                    "--enable-memory-saver (Peer Mooncake MRs do not yet re-register across TorchMemorySaver HBM unmap/remap)",
-                    self.enable_memory_saver,
                 ),
             )
             if refused
@@ -3820,13 +3856,6 @@ class ServerArgs:
         self.validate_prefix_cache_eviction()
         self.validate_engram_group()
         self.validate_decode_extra_slots()
-        if (
-            type(self.ttft_trace_sampling_percentage) is not int
-            or not 0 <= self.ttft_trace_sampling_percentage <= 100
-        ):
-            raise ValueError(
-                "--ttft-trace-sampling-percentage must be an integer in [0, 100]"
-            )
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
@@ -4166,7 +4195,7 @@ class ServerArgs:
         parser.add_argument(
             "--trust-remote-code",
             action=argparse.BooleanOptionalAction,
-            default=False,
+            default=ServerArgs.trust_remote_code,
             help="Whether or not to allow for custom models defined on the Hub in their own modeling files.",
         )
         parser.add_argument(
@@ -4882,12 +4911,6 @@ class ServerArgs:
             type=str,
             default=ServerArgs.log_level,
             help="The logging level of all loggers.",
-        )
-        parser.add_argument(
-            "--ttft-trace-sampling-percentage",
-            type=int,
-            default=ServerArgs.ttft_trace_sampling_percentage,
-            help="Log engine TTFT phases for this percentage of PD bootstrap rooms (0 disables).",
         )
         parser.add_argument(
             "--enable-log-request-stats",
@@ -5843,8 +5866,7 @@ class ServerArgs:
             "--enable-deferred-gdn-state",
             action="store_true",
             default=ServerArgs.enable_deferred_gdn_state,
-            help="Defer accepted GDN recurrent replay to the next layer's WY "
-            "(BF16 T4 chains on NVIDIA SM90+ and AMD gfx950).",
+            help="Defer accepted GDN recurrent replay to the next layer's WY (BF16 T4 chains).",
         )
         parser.add_argument(
             "--disable-replay-ssm",

@@ -36,6 +36,8 @@ import torch
 
 # Child exit status for "this stack's memory saver does not release memory".
 SAVER_UNAVAILABLE = 77
+# Child exit status for "this platform's kernels do not take the path under test".
+CHECK_NOT_APPLICABLE = 78
 
 
 def ordinary_bytes() -> int:
@@ -92,7 +94,8 @@ def run_in_saver_child(check: str, *, timeout: int = 1200) -> None:
     """Run ``check`` (``"module:function(args)"``) in a child under the saver hooks.
 
     Skips the calling test when the saver's hooks are not installed or do not
-    release memory here; fails it when the check fails.
+    release memory here, or when the check exits with
+    ``CHECK_NOT_APPLICABLE``; fails it when the check fails.
     """
     memory_saver = pytest.importorskip("torch_memory_saver")
     module, call = check.split(":", 1)
@@ -118,4 +121,6 @@ def run_in_saver_child(check: str, *, timeout: int = 1200) -> None:
         hooks.__exit__(None, None, None)
     if result.returncode == SAVER_UNAVAILABLE:
         pytest.skip("the installed memory saver does not release device memory here")
+    if result.returncode == CHECK_NOT_APPLICABLE:
+        pytest.skip("the selected kernels do not take the path this check covers")
     assert result.returncode == 0, f"{check} failed with status {result.returncode}"

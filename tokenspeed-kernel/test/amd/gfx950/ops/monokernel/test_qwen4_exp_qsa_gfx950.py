@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import pytest
 import torch
-from qwen4_exp_reference import FLASH_NEXT, QWEN4_35B, QWEN4_35B_1M, a16w8
 from qwen4_exp_reference import bf as _bf
 from qwen4_exp_reference import cos_sin as _cos_sin
 from qwen4_exp_reference import fp8_rows
@@ -40,6 +39,12 @@ if not is_cdna4():
 from monokernel_testing import (  # noqa: E402
     fill,
     payloads,
+)
+from qwen4_exp_reference import (  # noqa: E402
+    FLASH_NEXT,
+    QWEN4_35B,
+    QWEN4_35B_1M,
+    a16w8,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402

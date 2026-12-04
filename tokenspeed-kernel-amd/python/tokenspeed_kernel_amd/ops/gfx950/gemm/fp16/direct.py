@@ -397,7 +397,7 @@ class _RowRange(NamedTuple):
 # three runs). Qwen4-35B-A3B TP1; the ratios are to the solution the rows had
 # before (hipBLASLt or regtile).
 #
-# Audit (scratch/audit; every row of 1-64 and 4-step rows to 256, the range
+# Audit (every row of 1-64 and 4-step rows to 256, the range
 # edges and prefill rows; weights rotated over >= 2 GB so every launch reads
 # cold weights, no cache-clear writes, graph replay, Proton device time,
 # interleaved rounds, two placements, ratio CI over the paired rounds; the

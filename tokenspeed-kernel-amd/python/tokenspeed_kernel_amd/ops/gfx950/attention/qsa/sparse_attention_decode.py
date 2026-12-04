@@ -465,8 +465,16 @@ def gluon_qsa_sparse_attention_decode_gfx950(
         BLOCKS_PER_TILE,
         BLOCK_SIZE,
     )
-    k_cur = _gather_rows(k_words, k_slots, k_head, k_row_words, k_word_load, K_WORDS)
-    v_cur = _gather_rows(v_words, v_slots, v_head, v_row_words, v_word_load, V_WORDS)
+    # Non-temporal gathers: a workgroup gathers its request's union once and
+    # requests share no slots, so no cache row is read twice (1.37-1.5x
+    # faster than cached gathers at 90k-token contexts on MI350X).
+    GATHER_NT: gl.constexpr = True
+    k_cur = _gather_rows(
+        k_words, k_slots, k_head, k_row_words, k_word_load, K_WORDS, GATHER_NT
+    )
+    v_cur = _gather_rows(
+        v_words, v_slots, v_head, v_row_words, v_word_load, V_WORDS, GATHER_NT
+    )
     for tile in range(first, last):
         nxt = gl.where(tile + 1 < last, tile + 1, num_tiles)
         k_slots, k_unused = _tile_slots(
@@ -496,10 +504,10 @@ def gluon_qsa_sparse_attention_decode_gfx950(
             BLOCK_SIZE,
         )
         k_nxt = _gather_rows(
-            k_words, k_slots, k_head, k_row_words, k_word_load, K_WORDS
+            k_words, k_slots, k_head, k_row_words, k_word_load, K_WORDS, GATHER_NT
         )
         v_nxt = _gather_rows(
-            v_words, v_slots, v_head, v_row_words, v_word_load, V_WORDS
+            v_words, v_slots, v_head, v_row_words, v_word_load, V_WORDS, GATHER_NT
         )
         s_unused, tile_masks = _tile_slots(
             union_slot_smem,

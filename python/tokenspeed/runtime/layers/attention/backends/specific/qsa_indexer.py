@@ -100,7 +100,11 @@ class QSAPrefillRows:
     def leading(self, rows: int) -> QSAPrefillRows:
         """The first ``rows`` entries of each field, at the same addresses."""
         return QSAPrefillRows(
-            *(getattr(self, name)[:rows] for name in self.__dataclass_fields__)
+            logical_positions=self.logical_positions[:rows],
+            request_indices=self.request_indices[:rows],
+            qsa_locs=self.qsa_locs[:rows],
+            recent_locs=self.recent_locs[:rows],
+            complete_blocks=self.complete_blocks[:rows],
         )
 
 

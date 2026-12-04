@@ -314,7 +314,7 @@ def _num_cus(device_index: int) -> int:
 # heuristic changes solution at 33, 65, 129 and 208 rows), so some ranges
 # have holes. Qwen4-35B-A3B TP1; the ratios are to torch.mm.
 #
-# Audit (scratch/audit, unbiased harness: cold weights from a >= 2 GB rotation,
+# Audit (unbiased harness: cold weights from a >= 2 GB rotation,
 # graph replay, Proton device time, interleaved rounds, two placements): o_proj
 # 65-128 rows are 0.58-0.68x as quoted, MTP fc 33-128 0.53-0.92x, but o_proj
 # 49-64 rows are 1.07-1.13x hipBLASLt (all 16 timed rows lose, 0.8-1.2 us a

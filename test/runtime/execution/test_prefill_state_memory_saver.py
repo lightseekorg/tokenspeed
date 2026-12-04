@@ -33,6 +33,7 @@ import sys
 from dataclasses import fields, is_dataclass, replace
 from test.ci_system.ci_register import register_cuda_ci
 from test.runtime.memory_saver_gpu import (
+    CHECK_NOT_APPLICABLE,
     ordinary_bytes,
     run_in_saver_child,
     segment_pools,
@@ -202,7 +203,8 @@ def _check_qsa_prefill_rows_survive_release() -> None:
         root.init_prefill_graph_state(bucket, slots)
         probe = torch.empty(1, device="cuda")
     if not indexer.admits_prefill_graph(bucket, slots, ForwardMode.EXTEND):
-        pytest.skip("the selected QSA kernels do not read their bounds on device")
+        # The selected QSA kernels do not read their bounds on device.
+        sys.exit(CHECK_NOT_APPLICABLE)
     pools = segment_pools([probe.data_ptr()])
     storage = indexer._prefill_row_storage
     assert (
@@ -291,7 +293,8 @@ def _check_gdn_retained_capacity_survives_release() -> None:
     pools = segment_pools([probe.data_ptr()])
     backend.cache_pool = object()
     if not backend.admits_prefill_graph(2 * PAGE, 4, ForwardMode.EXTEND):
-        pytest.skip("the selected GDN scan is not graph-capturable here")
+        # The selected GDN scan is not graph-capturable here.
+        sys.exit(CHECK_NOT_APPLICABLE)
 
     def prepare(lengths, bucket, slots, capture):
         # Scheduler metadata is per forward, an ordinary allocation; hold it

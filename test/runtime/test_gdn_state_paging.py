@@ -1208,7 +1208,7 @@ class TestGDNStatePagingGPUTest:
         q_ref = q_ref.view(1, total, H, D)
         k_ref = k_ref.view(1, total, H, D)
         v_ref = v_ref.view(1, total, H, D)
-        g_ref = fused_gdn_gating(A_log, a_full, dt_bias).view(1, total, H)
+        g_ref = fused_gdn_gating(A_log, a_full, dt_bias, b_full)[0].view(1, total, H)
         beta_ref = b_full.sigmoid().to(torch.bfloat16).view(1, total, H)
         o_ref, st_ref = chunk_gated_delta_rule(
             q=q_ref,

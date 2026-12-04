@@ -107,8 +107,9 @@ launch (shared by both vendors) that reads the shared count H:
 - `0 <= H <= C - T` (`eff = H`): copies the source dense base when `live != source`, else no-op.
 - `C - T < H <= C` (`eff = 0`): folds records `[0, H)` onto the source dense base into `live`.
 - `H < 0` or `H > C` (`eff = 0`): writes the source dense base into `live` with no records applied.
-Padding rows keep their pages; heads are split across programs only when SM
-occupancy would otherwise be low.
+Padding rows keep their pages. Heads are split across programs when SM
+occupancy would otherwise be low, with more head parallelism on NVIDIA for
+sparse folding rows. AMD keeps its existing launch policy.
 
 The core CuTe window solver keeps main's chunked equations, compensated gate
 prefix sums, value tiles and clustered producer sharing. Bounded windows with

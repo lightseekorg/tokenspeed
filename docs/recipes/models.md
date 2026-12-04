@@ -1293,7 +1293,7 @@ The following command uses `flashinfer_trtllm` on Blackwell. On Hopper, set
 
 ```bash
 ts serve \
-    --model /path/to/Qwen4-35B-A3B-FP8 \
+    --model Qwen/Qwen4-35B-A3B-FP8 \
     --trust-remote-code \
     --tensor-parallel-size 1 \
     --quantization fp8 \
@@ -1307,7 +1307,7 @@ ts serve \
 
 ```bash
 ts serve \
-    --model /path/to/Qwen4-35B-A3B \
+    --model Qwen/Qwen4-35B-A3B \
     --trust-remote-code \
     --tensor-parallel-size 1 \
     --moe-backend flashinfer_cutlass \
@@ -1365,21 +1365,6 @@ ts serve \
   limit is the table minus that pad. `--max-model-len 1048576` starts with a
   warning that the pad indexes past the table (reads of a finished request's
   dead KV only). The limit does not change decode speed.
-- N independent replicas in one server: add `--data-parallel-size N
-  --dist-init-addr 127.0.0.1:<port> --moe-tp-size 1 --ple-table-layout
-  attn_tp_sharded` and set `--max-num-seqs` to N times the per-GPU batch. With
-  the defaults the ranks share MoE tensor parallelism and a sharded PLE table,
-  so every layer runs cross-rank collectives and each rank decodes about 45%
-  slower per cycle at 64 requests per GPU (DP4). With these two flags no
-  forward spans ranks: each rank advances on its own (no per-round agreement)
-  and captures and replays its decode graphs, prefill graphs (inline GDN, PLE
-  and QSA variants included) and MTP draft extend graphs like a TP1 server.
-  Per GPU this matches a TP1 server in steady decode, GSM8K churn throughput,
-  time to first token and accuracy (measured at DP2, 8 to 64 requests per
-  GPU). Each rank holds the whole PLE table (about 2% less KV cache than TP1).
-  The gateway places each request on a rank itself (`data_parallel_rank` is not
-  honored), so a repeated prefix hits the prefix cache only when it lands on
-  the rank that holds it.
 - Three draft steps are the fastest MTP depth here at 1 to 64 concurrent
   requests; 2 steps are a few percent slower and 4 or 5 steps 10 to 20%
   slower. `--speculative-eagle-topk` above 1 is not supported: these
@@ -1411,7 +1396,7 @@ ts serve \
   two requests (the 3-step MTP verify of 4 or 8 rows) as one gfx950 launch,
   the Qwen4-Exp monokernels at this checkpoint's dimensions (both
   checkpoints), and the MTP draft layer of a draft step of up to 8 requests.
-  One request decodes about 30% faster (a 3.8 instead of 5.1 ms cycle), two
+  One request decodes about 30% faster (a 3.5 instead of 4.7 ms cycle), two
   about 5% faster, four to eight 1-3% faster; larger batches keep the regular
   path. Keep `--speculative-draft-moe-quantization mxfp4` with it on the
   MXFP4 checkpoint: the draft's monokernel reads the MXFP4 routed and shared

@@ -1300,7 +1300,7 @@ def test_outer_capture_records_one_variant_per_configured_request_count():
 
 
 @pytest.mark.parametrize(
-    "mode,coordinated_dp_size,use_graph,prepared",
+    "mode,dp_size,use_graph,prepared",
     [
         ("EXTEND", 1, False, True),
         ("EXTEND", 1, True, False),
@@ -1310,7 +1310,7 @@ def test_outer_capture_records_one_variant_per_configured_request_count():
     ],
 )
 def test_executor_prepares_eager_prefill_metadata_before_any_layer(
-    mode, coordinated_dp_size, use_graph, prepared
+    mode, dp_size, use_graph, prepared
 ):
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
@@ -1327,9 +1327,7 @@ def test_executor_prepares_eager_prefill_metadata_before_any_layer(
         output_layout=ForwardOutputLayout(1, 1, 1, 1),
     )
     executor = object.__new__(ModelExecutor)
-    executor.config = SimpleNamespace(
-        pp_size=1, coordinated_dp_size=coordinated_dp_size
-    )
+    executor.config = SimpleNamespace(pp_size=1, data_parallel_size=dp_size)
     executor._active_positions_override = torch.arange(7)
     executor._active_multimodal_context = None
     executor.runtime_states = SimpleNamespace(has_request_token_history=False)
@@ -1451,7 +1449,11 @@ def kimi_host_cache():
     model_executor._cache_runtime_contract = pool.arena.runtime_contract
     model_executor._cache_kvp_rank = 0
     model_executor.drafter = None
-    handle = DeviceHandle(model_executor, host_cache_executor=executor)
+    handle = DeviceHandle(
+        model_executor,
+        host_cache_executor=executor,
+        fence_l2_transfers_before_forward=False,
+    )
     handle.bind_forward_thread()
 
     leaf = object.__new__(Leaf)

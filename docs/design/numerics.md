@@ -752,19 +752,6 @@ a 0.05 state scale) and BF16/FP16 pools differ in ~2e-6 of the entries by
 one unit in the last place; a run that compares states across vendors or
 solutions uses that tolerance, not `torch.equal`.
 
-Deferred accepted state (`--enable-deferred-gdn-state`) moves that replay
-into the next forward's verify, which therefore computes the same function
-on each vendor in a different order. The gfx950 Gluon deferred verify keeps
-the bits of the two-launch sequence: it replays with the Gluon commit's
-layout and operation order, rounds once to the pool dtype, and verifies the
-rounded state with the ordinary verify's arithmetic, so its stored states
-equal the commit's and its outputs equal a commit followed by a verify, bit
-for bit, and greedy tokens do not depend on the flag. The NVIDIA CuTe DSL
-deferred verify evaluates the outputs from the unrounded accepted state in
-WY form with split BF16 MMA operands, so its outputs differ from the
-two-launch sequence by about the state's BF16 rounding (its tests use
-`rtol=2e-2`, `atol=8e-4` for outputs and `atol=1e-3` for states).
-
 ## Retraction is a byte copy: the bitwise continuation oracle
 
 A capacity retraction suspends a request with its image -- every cache

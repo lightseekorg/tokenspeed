@@ -1582,7 +1582,10 @@ def prepare_dsa_decode_topk(
     seq_lens = torch.full((batch,), sequence_length, dtype=torch.int32, device="cuda")
     # The runtime builds the per-row request lengths and their plan once per forward.
     seq_lens_2d = seq_lens.repeat_interleave(q_len_per_req).unsqueeze(1)
-    plan = dsa_ops.dsa_plan(page_size=config.kv_page_size, seq_lens_2d=seq_lens_2d)
+    plan = dsa_ops.dsa_plan(
+        page_size=config.kv_page_size,
+        seq_lens_2d=seq_lens_2d.view(batch, q_len_per_req),
+    )
     out = torch.empty((rows, config.topk_tokens), dtype=torch.int32, device="cuda")
     lens_out = torch.empty(rows, dtype=torch.int32, device="cuda")
 

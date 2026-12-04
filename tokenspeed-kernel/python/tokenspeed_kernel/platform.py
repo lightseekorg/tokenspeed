@@ -859,29 +859,10 @@ def _check_nvlink_available() -> bool:
     return _detect_cuda_nvlink_topology() is not None
 
 
-def _loaded_shared_library_path(lib_name: str) -> str | None:
-    """Return the path this process already mapped ``lib_name`` from, if any.
-
-    Matches versioned file names too (``libamdhip64.so.7``).
-    """
-    with open("/proc/self/maps") as maps:
-        for line in maps:
-            path = line.rstrip("\n").rpartition(" ")[2]
-            if Path(path).name.startswith(lib_name):
-                return path
-    return None
-
-
 @lru_cache(maxsize=1)
 def _get_hip_runtime():
     lib_name = "libamdhip64.so"
     candidates = []
-    # PyTorch has already loaded its HIP runtime; device pointers must come
-    # from that same runtime. ROCm SDK wheels keep it outside torch/lib and
-    # install only the versioned file name, which the bare name cannot find.
-    loaded_hip_path = _loaded_shared_library_path(lib_name)
-    if loaded_hip_path is not None:
-        candidates.append(loaded_hip_path)
     torch_hip_path = Path(torch.__file__).resolve().parent / "lib" / lib_name
     if torch_hip_path.exists():
         candidates.append(str(torch_hip_path))

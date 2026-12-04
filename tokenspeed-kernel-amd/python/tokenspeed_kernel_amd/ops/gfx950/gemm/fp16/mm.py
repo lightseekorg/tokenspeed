@@ -2106,6 +2106,13 @@ SPLITK_COUNTER_STRIDE = 16
 # Shapes whose lowest listed bucket starts above the previous bucket bound:
 # fewer rows keep torch.mm.
 _DECODE_FIRST_M: dict[tuple[int, int], int] = {(13312, 2560): 193}
+# (N, K) -> M buckets of several row tiles that still copy the weight
+# non-temporally (see _decode_weight_nt), where that measured faster than
+# cached copies on MI350X. Kimi K3 shared down at 72 and 96 rows of 64-row
+# tiles: 11.2 against 12.3-12.7 us.
+_DECODE_NT_ROW_TILE_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
+    (7168, 768): frozenset({128}),
+}
 
 # (N, K) -> M buckets where the config _derived_decode_config computes from
 # the shape beat torch.mm (hipBLASLt) at every row count of the bucket that
@@ -2211,7 +2218,8 @@ def _decode_configs(N: int, K: int) -> dict[int, _DecodeConfig]:
     return _derived_decode_configs(N, K, buckets, _num_cus(torch.cuda.current_device()))
 
 
-def _choose_decode_config(M: int, N: int, K: int) -> tuple[int, ...] | None:
+def _choose_decode_bucket(M: int, N: int, K: int) -> int | None:
+    """The M bucket of ``_decode_configs(N, K)`` that serves ``M`` rows, if any."""
     if M < max(DECODE_MIN_M, _DECODE_FIRST_M.get((N, K), 0)):
         return None
     if M > DECODE_M_BUCKETS[-1]:
@@ -2221,8 +2229,42 @@ def _choose_decode_config(M: int, N: int, K: int) -> tuple[int, ...] | None:
     below = max((bound for bound in DECODE_M_BUCKETS if bound < bucket), default=0)
     for sub in DECODE_M_SUB_BUCKETS:
         if below < M <= sub < bucket and sub in table:
-            return table[sub]
-    return table.get(bucket)
+            return sub
+    return bucket if bucket in table else None
+
+
+def _choose_decode_config(M: int, N: int, K: int) -> tuple[int, ...] | None:
+    bucket = _choose_decode_bucket(M, N, K)
+    return None if bucket is None else _decode_configs(N, K)[bucket]
+
+
+def _decode_weight_nt(N: int, K: int, bucket: int) -> bool:
+    """Whether an M bucket's launches copy the weight non-temporally.
+
+    They do when one row tile covers every row count of the bucket, so each
+    weight byte is read once: 2-45% faster than cached copies (MI350X, Kimi
+    K3, Muse, Qwen3.8 and Qwen4 shapes, cold-cache HIP-graph replays). A
+    bucket with more rows than a tile reads the weight once per row tile, and
+    non-temporal copies measured 5-26% slower there (Kimi K3 shared gate/up
+    at 48-96 rows of 32-row tiles, the Qwen3.8 MTP fc at 64 rows, the Qwen4
+    router at 128-256 rows), so such a bucket keeps cached copies unless it
+    is listed in ``_DECODE_NT_ROW_TILE_BUCKETS``. The choice follows the
+    bucket, not the row count, so a bucket keeps one binary.
+    """
+    if bucket <= _decode_tile_rows(_decode_configs(N, K)[bucket]):
+        return True
+    return bucket in _DECODE_NT_ROW_TILE_BUCKETS.get((N, K), frozenset())
+
+
+def _decode_variants(N: int, K: int) -> tuple[tuple[tuple[int, ...], bool], ...]:
+    """Every distinct (config, non-temporal weight) pair an ``[N, K]`` weight's
+    M buckets launch: one binary each."""
+    return tuple(
+        dict.fromkeys(
+            (config, _decode_weight_nt(N, K, bucket))
+            for bucket, config in _decode_configs(N, K).items()
+        )
+    )
 
 
 def supports_gluon_mm_a16w16_decode_gfx950(M: int, N: int, K: int) -> bool:
@@ -2253,10 +2295,12 @@ def _launch_decode_config(
     C: torch.Tensor,
     counters: torch.Tensor | None,
     config: tuple[int, int, int, int, int, int, int, int],
+    weight_nt: bool,
     warm: bool,
 ) -> None:
     """Launch the decode GEMM ``C = A @ B.T`` with one config.
 
+    ``weight_nt`` copies the weight non-temporally (see ``_decode_weight_nt``).
     With ``warm`` it only compiles that config's binary, and ``counters`` is
     unused.
     """
@@ -2317,9 +2361,7 @@ def _launch_decode_config(
         ADD3=False,
         SPLIT_K=split_k,
         NUM_XCDS=num_xcds,
-        # Decode tiles cover at most a few row tiles: 3-38% faster with
-        # non-temporal weight copies (MI350X, Qwen4 and Qwen3.8 shapes).
-        WEIGHT_NT=True,
+        WEIGHT_NT=weight_nt,
         COUNTER_STRIDE=SPLITK_COUNTER_STRIDE,
         num_warps=warps_m * warps_n,
         **extern_compile_options(),
@@ -2381,32 +2423,35 @@ def launch_gluon_mm_a16w16_decode_gfx950(
         raise ValueError(
             f"decode dense16 GEMM K mismatch: A={tuple(A.shape)} B={tuple(B.shape)}"
         )
-    config = _choose_decode_config(M, N, K)
-    if config is None:
+    bucket = _choose_decode_bucket(M, N, K)
+    if bucket is None:
         raise ValueError(
             f"decode dense16 GEMM has no measured config for M={M}, N={N}, K={K}"
         )
+    config = _decode_configs(N, K)[bucket]
+    weight_nt = _decode_weight_nt(N, K, bucket)
 
     C = _resolve_output(A, (M, N), out_dtype, out, "decode dense16 GEMM")
 
     if warm_variants:
-        for other in dict.fromkeys(_decode_configs(N, K).values()):
-            if other != config:
-                _launch_decode_config(A, B, C, None, other, warm=True)
-    _launch_decode_config(A, B, C, counters, config, warm=False)
+        for other, other_nt in _decode_variants(N, K):
+            if (other, other_nt) != (config, weight_nt):
+                _launch_decode_config(A, B, C, None, other, other_nt, warm=True)
+    _launch_decode_config(A, B, C, counters, config, weight_nt, warm=False)
     return C
 
 
 def compile_gluon_mm_a16w16_decode_gfx950(B: torch.Tensor) -> None:
     """Compile, without launching, every decode GEMM binary for a weight.
 
-    That is one binary per distinct config measured for the weight's
-    ``[N, K]``, for an output in the weight's dtype. The binaries do not depend
-    on the row count (``M`` is not specialized), but Triton still keys them on
-    the 16-byte alignment of the pointers and strides. They are compiled from
-    fresh contiguous tensors, so they serve any row count of launches whose
-    operands and output rows are 16-byte aligned, as contiguous row slices of
-    these weights' shapes are; a launch with other alignment compiles its own.
+    That is one binary per distinct config (and weight cache hint) of the
+    weight's ``[N, K]``, for an output in the weight's dtype. The binaries do
+    not depend on the row count (``M`` is not specialized), but Triton still
+    keys them on the 16-byte alignment of the pointers and strides. They are
+    compiled from fresh contiguous tensors, so they serve any row count of
+    launches whose operands and output rows are 16-byte aligned, as contiguous
+    row slices of these weights' shapes are; a launch with other alignment
+    compiles its own.
 
     Args:
         B: Contiguous ``[N, K]`` fp16/bf16 weight on a GPU with a measured
@@ -2420,13 +2465,13 @@ def compile_gluon_mm_a16w16_decode_gfx950(B: torch.Tensor) -> None:
     if not B.is_contiguous():
         raise ValueError("decode dense16 GEMM requires a contiguous weight")
     N, K = B.shape
-    configs = _decode_configs(N, K)
-    if not configs:
+    variants = _decode_variants(N, K)
+    if not variants:
         raise ValueError(f"decode dense16 GEMM has no config for N={N}, K={K}")
     A = torch.empty((DECODE_MIN_M, K), dtype=B.dtype, device=B.device)
     C = torch.empty((DECODE_MIN_M, N), dtype=B.dtype, device=B.device)
-    for config in dict.fromkeys(configs.values()):
-        _launch_decode_config(A, B, C, None, config, warm=True)
+    for config, weight_nt in variants:
+        _launch_decode_config(A, B, C, None, config, weight_nt, warm=True)
 
 
 def supports_gluon_mm_a16w16_decode_weight_gfx950(N: int, K: int) -> bool:

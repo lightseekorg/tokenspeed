@@ -94,7 +94,11 @@ class PLEPrefillIndex:
     last live request past its length, so they read in-bounds rows and never
     reach a request's final state, and the layer zeroes their output. ``lengths``/``starts``/blocks hold one entry per request
     slot; an unused slot has no tokens and block ``-1`` (no state read or
-    write). The refresh before each use rewrites them in place.
+    write). ``checkpoint_offsets``/``checkpoint_blocks`` hold each slot's
+    in-forward State checkpoint: the tokens of its chunk before it and the
+    block that stores it, or offset 0 and block ``-1`` for a slot that
+    writes none, which the page writer skips. The refresh before each use
+    rewrites them in place.
     """
 
     req: torch.Tensor
@@ -103,6 +107,8 @@ class PLEPrefillIndex:
     starts: torch.Tensor
     input_blocks: torch.Tensor
     output_blocks: torch.Tensor
+    checkpoint_offsets: torch.Tensor
+    checkpoint_blocks: torch.Tensor
     positions: torch.Tensor
     # ``[1]``: the live token count; the layer zeroes its output rows past it.
     live_rows: torch.Tensor
@@ -116,6 +122,8 @@ class PLEPrefillIndex:
             starts=self.starts[:bs],
             input_blocks=self.input_blocks[:bs],
             output_blocks=self.output_blocks[:bs],
+            checkpoint_offsets=self.checkpoint_offsets[:bs],
+            checkpoint_blocks=self.checkpoint_blocks[:bs],
             positions=self.positions[:rows],
             live_rows=self.live_rows,
         )
@@ -389,6 +397,8 @@ class Qwen4ExpPLEBackend(AttentionBackend):
             starts=rows(max_bs, torch.long),
             input_blocks=rows(max_bs, torch.int32),
             output_blocks=rows(max_bs, torch.int32),
+            checkpoint_offsets=rows(max_bs, torch.long),
+            checkpoint_blocks=rows(max_bs, torch.int32),
             positions=torch.arange(max_num_tokens, dtype=torch.long, device=device),
             live_rows=rows(1, torch.long),
         )
@@ -418,8 +428,9 @@ class Qwen4ExpPLEBackend(AttentionBackend):
 
         Only a shape an inline capture retained (or is capturing) gets the
         fixed index; any other forward keeps the live layout and the PLE
-        break. A forward storing in-forward State checkpoints keeps them too:
-        the capture writes none.
+        break. A retained shape's graph recorded the layer over the index,
+        so every forward that replays it is laid out here, its in-forward
+        State checkpoints included: each goes to its request's slot.
         """
         if not self.admits_prefill_graph(token_capacity, bs, forward_mode):
             return False
@@ -427,8 +438,8 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         if key not in self._prefill_shapes and not capture:
             return True
         metadata = self.forward_metadata
-        if metadata is None or metadata.state_checkpoints is not None:
-            return False
+        if metadata is None:
+            raise RuntimeError("Qwen4-Exp PLE metadata was not prepared")
         storage = self._prefill_index_storage
         if (
             storage is None
@@ -446,16 +457,28 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         # Unused slots: no tokens, starting at the live total.
         slot_lengths = [*lengths, *([0] * (bs - live_bs))]
         slot_starts = [sum(slot_lengths[:slot]) for slot in range(bs)]
+        # A slot without an in-forward checkpoint: offset 0 and no block.
+        slot_checkpoint_offsets = [0] * bs
+        checkpoints = metadata.state_checkpoints
+        if checkpoints is not None:
+            for row, offset in zip(
+                checkpoints.rows.tolist(), checkpoints.offsets.tolist(), strict=True
+            ):
+                slot_checkpoint_offsets[row] = offset
         # One pinned, stream-ordered upload: no host wait on queued work.
         slot_values, live_rows = upload_packed(
             (
-                torch.tensor([slot_lengths, slot_starts], dtype=torch.long),
+                torch.tensor(
+                    [slot_lengths, slot_starts, slot_checkpoint_offsets],
+                    dtype=torch.long,
+                ),
                 torch.tensor([live_tokens], dtype=torch.long),
             ),
             self.device,
         )
         index.lengths.copy_(slot_values[0])
         index.starts.copy_(slot_values[1])
+        index.checkpoint_offsets.copy_(slot_values[2])
         index.live_rows.copy_(live_rows)
         # Rows past the live tokens continue the last live request.
         torch.searchsorted(
@@ -469,6 +492,11 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         index.output_blocks.fill_(-1)
         index.input_blocks[:live_bs].copy_(metadata.input_blocks[:live_bs])
         index.output_blocks[:live_bs].copy_(metadata.output_blocks[:live_bs])
+        index.checkpoint_blocks.fill_(-1)
+        if checkpoints is not None:
+            index.checkpoint_blocks[checkpoints.device_rows] = (
+                checkpoints.blocks_by_group[QWEN4_EXP_PLE_CACHE_GROUP]
+            )
         if capture:
             self._prefill_shapes.add(key)
         self._prefill_index = index

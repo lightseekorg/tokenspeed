@@ -319,7 +319,7 @@ def supports_gluon_mm_a16w16_stream_gfx950(M: int, N: int, K: int) -> bool:
 # (torch.mm) and the other gemm.mv solutions in cold-cache graph replay on
 # MI350X at every row count timed inside the range.
 #
-# Audit (scratch/audit: cold weights from a >= 2 GB rotation, no cache-clear
+# Audit (cold weights from a >= 2 GB rotation, no cache-clear
 # writes, graph replay, Proton device time, interleaved rounds, two placements;
 # the LM head in the state of a kernel that runs among lighter ones, 50% duty;
 # server A/B on two GPUs with roles swapped): the o_proj (0.62-0.65x), MTP fc

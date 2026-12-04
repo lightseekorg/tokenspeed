@@ -3383,9 +3383,13 @@ if platform.is_amd:
     ) -> A4W4PreparedRouting | None:
         """Buffers a fused router fills in place of the A4W4 prep launch.
 
-        None when the route set is too large to group in one program.
+        None when the fused router (the only launch that fills them) does not
+        serve this many tokens, or the route set is too large to group in one
+        program.
         """
         del plan
+        if num_tokens > _GFX950_SIGMOID_ROUTER_MAX_TOKENS:
+            return None
         num_experts, hidden, inter = n16_mxfp4_shape(
             w.w13_weight, w.w13_weight_scale, w.w2_weight, w.w2_weight_scale
         )

@@ -368,6 +368,7 @@ def test_prefill_metadata_reuses_compiled_kernel_across_batch_sizes():
         )
         prefixes = torch.zeros(batch, dtype=torch.int32, device="npu")
         rows = batch * rows_per_request
+        patch_slots = torch.empty(rows, dtype=torch.int64, device="npu")
         _, query_cu, _, _, _, _ = AscendDSAKernels.qcp_prefill_metadata(
             table,
             cumulative,
@@ -382,6 +383,9 @@ def test_prefill_metadata_reuses_compiled_kernel_across_batch_sizes():
             page_size=128,
             topk=2048,
             active_requests=batch,
+            history_table=table,
+            patch_slots=patch_slots,
+            history_pages=2,
         )
         torch.testing.assert_close(query_cu.cpu(), cumulative.long().cpu())
 

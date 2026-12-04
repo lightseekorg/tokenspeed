@@ -348,7 +348,10 @@ class TestDrafterAcceptIndexing:
         assert (seq_lens_k.tolist()) == ([8, 4])  # last edit = advance
         assert (metadata._dsa_seq_lens_2d) is (rows_before)
         assert (metadata._dsa_seq_lens_2d.view(bs, k).tolist()) == ([[7] * k, [3] * k])
-        assert (plans[0]["seq_lens_2d"]) is (metadata._dsa_seq_lens_2d)
+        torch.testing.assert_close(
+            plans[0]["seq_lens_2d"], rows_before.view(bs, k), rtol=0, atol=0
+        )
+        assert plans[0]["seq_lens_2d"].data_ptr() == rows_before.data_ptr()
         assert (plans[0]["out"]) is (metadata._dsa_plan)
         assert (plans[0]["page_size"]) == (64)
         # The Eagle advance plans [bs, 1] rows and leaves the per-token rows
@@ -441,7 +444,10 @@ class TestDrafterAcceptIndexing:
         assert (metadata.seq_lens_k.tolist()) == ([7, 3])
         assert ([p.get("out") for p in plans]) == ([None, plan, plan])
         for p in plans:
-            assert (p["seq_lens_2d"]) is (rows)
+            torch.testing.assert_close(
+                p["seq_lens_2d"], rows.view(bs, k), rtol=0, atol=0
+            )
+            assert p["seq_lens_2d"].data_ptr() == rows.data_ptr()
             assert (p["page_size"]) == (64)
         # Drafts never read the decode core's published KV rows.
         assert (metadata._dsa_kv_seq_lens) is None
@@ -1320,9 +1326,10 @@ def test_dflash_block_without_a_sampler_stays_greedy(monkeypatch):
 
     # The vocab-parallel argmax needs the process group and buffers that
     # ``DFlash.__init__`` sets up; stand in a plain argmax over the same head.
-    def greedy(hidden_states, out=None):
+    def greedy(hidden_states, out=None, *, base_logits=None):
         argmax_inputs.append(hidden_states)
-        out.copy_((hidden_states @ head.weight.T).argmax(-1).view_as(out))
+        logits = hidden_states @ head.weight.T if base_logits is None else base_logits
+        out.copy_(logits.argmax(-1).view_as(out))
         return out
 
     monkeypatch.setattr(drafter, "_greedy_sample_from_vocab_parallel_head", greedy)

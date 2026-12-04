@@ -88,7 +88,7 @@ _TILE_SIDES = (128, 256)
 # rows) and keeps hipBLASLt.
 _WIDE_SHAPES = frozenset({(248320, 2048)})
 # One-round regime: projections whose rows under the rule measured at or
-# under hipBLASLt (two placements; scratch/gemm7 midF2): Qwen4 GDN in_proj
+# under hipBLASLt (two placements): Qwen4 GDN in_proj
 # 0.85-0.98x at 352-576 rows (1.02-1.05x at 608-640), attention QKV
 # 0.83-0.99x at 544-896 (1.00-1.01x at 704 and 896), PLE KV 0.79-0.98x at
 # 544-768.

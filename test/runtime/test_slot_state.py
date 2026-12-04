@@ -190,11 +190,7 @@ def _eagle(states: RuntimeStates) -> Eagle:
     runner = SimpleNamespace(
         device="cpu",
         model=SimpleNamespace(get_hot_token_id=lambda: None),
-        mapping=SimpleNamespace(
-            attn=SimpleNamespace(dp_size=1),
-            world_size=1,
-            requires_forward_coordination=False,
-        ),
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=1), world_size=1),
         model_config=SimpleNamespace(requires_request_token_history=True),
     )
     return Eagle(

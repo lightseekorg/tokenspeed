@@ -105,15 +105,3 @@ def test_unknown_amd_architecture_is_rejected(detect_amd):
         RuntimeError, match="unsupported AMD GPU architecture 'gfx9999'"
     ):
         detect_amd("gfx9999")
-
-
-def test_loaded_shared_library_path_finds_versioned_file():
-    # The C library is mapped into every process under a versioned file name.
-    path = platform_module._loaded_shared_library_path("libc.so")
-
-    assert path is not None
-    assert path.rpartition("/")[2].startswith("libc.so")
-
-
-def test_loaded_shared_library_path_returns_none_when_not_loaded():
-    assert platform_module._loaded_shared_library_path("libnot-loaded.so") is None

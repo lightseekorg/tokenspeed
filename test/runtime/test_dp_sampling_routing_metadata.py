@@ -43,7 +43,6 @@ def _graph_route(
     wrapper.graphs = {("default", bs) for bs in capture_bs}
     wrapper.max_tokens_per_req = max_tokens_per_req
     wrapper.dp_local_graph = False
-    wrapper.coordinated_dp = dp_size > 1
     use_graph = wrapper.can_run(bs, ctx)
     return use_graph, wrapper.padded_bs(bs, ctx) if use_graph else bs
 
@@ -124,7 +123,6 @@ def test_forward_step_runner_uses_existing_route_for_padding():
     wrapper = ForwardStepRunner.__new__(ForwardStepRunner)
     wrapper.disable = False
     wrapper.dp_size = 1
-    wrapper.coordinated_dp = False
     wrapper.disable_padding = False
     wrapper.max_capture_bs = 32
     wrapper.capture_bs = [24, 32]
