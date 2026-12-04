@@ -503,6 +503,11 @@ class ModelExecutorConfig:
 
     # ====== DP =========
     data_parallel_size: int = 1
+    # Whether the attention-DP ranks' forwards are kept in step each round
+    # (Mapping.requires_forward_coordination). Ranks that are not advance
+    # independently: their decode and prefill graphs follow the rank's own
+    # batch (coordinated_dp_size).
+    requires_forward_coordination: bool = False
     attention_tp_size: int = 1
     # MoE TP x EP group size; with attention_tp_size it tells whether each
     # rank's MegaMoE input is its attention-DP group's whole batch
@@ -548,6 +553,17 @@ class ModelExecutorConfig:
     # The scheduler may give extend rows in-forward State checkpoints
     # (--enable-state-checkpoint-in-forward).
     state_checkpoint_in_forward: bool = False
+
+    @property
+    def coordinated_dp_size(self) -> int:
+        """Attention-DP ranks whose forwards are kept in step each round.
+
+        ``data_parallel_size`` when a forward spans the ranks
+        (``requires_forward_coordination``): their graph shapes and replay
+        decisions must then agree. 1 when the ranks advance independently:
+        each selects, captures and replays its graphs like a lone replica.
+        """
+        return self.data_parallel_size if self.requires_forward_coordination else 1
 
     @property
     def spec_draft_tree(self) -> bool:
@@ -630,6 +646,7 @@ class ModelExecutorConfig:
             enable_memory_saver=server_args.enable_memory_saver,
             acl_graph_memory_policy=server_args.acl_graph_memory_policy,
             data_parallel_size=server_args.mapping.attn.dp_size,
+            requires_forward_coordination=server_args.mapping.requires_forward_coordination,
             attention_tp_size=server_args.mapping.attn.tp_size,
             moe_tp_ep_size=server_args.mapping.moe.tp_ep_size,
             world_size=server_args.mapping.world_size,
@@ -1772,7 +1789,7 @@ class ModelExecutor:
         if (
             mode is not None
             and mode.is_extend()
-            and self.config.data_parallel_size == 1
+            and self.config.coordinated_dp_size == 1
         ):
             # The same execution metadata as replay, sized to eager's physical
             # input extent. This neither pads requests nor captures new graphs.

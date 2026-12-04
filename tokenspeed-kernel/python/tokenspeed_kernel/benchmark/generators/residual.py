@@ -58,7 +58,9 @@ _IMPLEMENTED_MHC_MODEL_PROFILES = frozenset({"dsv41_flash_tp4"})
 _IMPLEMENTED_GLM_MHC_MODEL_PROFILES = frozenset({"glm53_flash_tp4"})
 # The streams and their projections are replicated, so the mix is the same
 # at every TP size.
-_IMPLEMENTED_HC_MIX_MODEL_PROFILES = frozenset({"qwen38_flash_tp1", "qwen38_flash_tp2"})
+_IMPLEMENTED_HC_MIX_MODEL_PROFILES = frozenset(
+    {"qwen38_flash_tp1", "qwen38_flash_tp2", "qwen4_tp1"}
+)
 _IMPLEMENTED_GATED_BOUNDARY_MODEL_PROFILES = frozenset(
     {"muse_spark_tp4", "muse_spark_tp8"}
 )

@@ -906,7 +906,7 @@ def test_target_runner_passes_model_kwargs_not_context_tensors(buffers, mode):
     executor.input_buffers = ib
     executor.runtime_states = runtime
     executor.config = SimpleNamespace(
-        model_is_mrope=False, pp_size=1, data_parallel_size=1
+        model_is_mrope=False, pp_size=1, coordinated_dp_size=1
     )
     executor.attn_backend = SimpleNamespace(prepare_prefill_metadata=Mock())
     executor._active_positions_override = None

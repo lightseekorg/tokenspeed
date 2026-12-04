@@ -715,7 +715,55 @@ run that needs the bitwise claim of this document across a prefix hit must
 resume at a kernel-chunk multiple -- which the rl-bitwise flows do by
 construction, their prompts being the complete prefix of a finished
 sequence. Within one forward the recurrent kernels keep their batch
-invariance: a request's state does not depend on its co-batch.
+invariance: a request's state does not depend on its co-batch. The gfx950
+Gluon GDN prefill is the exception: it splits a sequence of at least 24
+kernel chunks into time groups whose number follows how many such long
+sequences share the forward, and the group hand-off rounds through bf16, so a
+long request's rounding can follow its long co-batch. Short requests, bucket
+padding and unused request slots never change it, and chunk boundaries stay
+counted from each sequence's start.
+
+Prefill graphs run every token-shaped kernel at the token bucket's row count.
+On a Qwen4-Exp inline shape that now includes the QSA indexer, the sparse
+attention and the PLE layer, whose eager breaks ran over the live rows. Their
+selections, short conv, n-gram ids and state pages are row-local and match the
+unpadded calls bit for bit, and padding rows leave each inline layer zero as
+the breaks' scrubbed handoffs did. The exceptions are kernels that pick their
+implementation or tactic by row count: the gfx950 BF16 GEMM behind the PLE
+key/value projection gives a row different bits at some row counts (1558 vs
+1792 rows, for example; 631 vs 640 agree), and the sparse attention's split
+count follows the rows. A single request's greedy tokens can therefore differ
+from the ordinary route's when its top logits are close (measured: 2 of 7
+prompts between 30 and 12000 tokens), as other padded GEMMs already make the
+graph differ from eager. A forward's rounding also follows its batch
+composition and request order on every route, fully eager included: the same
+group of prompts in the same order and batch split is bitwise identical run to
+run, while the reversed order or another split changes greedy continuations.
+A comparison of concurrent requests across runs or builds must fix both.
+
+The ReplaySSM commit (`gdn_replay_commit`) rebuilds each request's accepted
+state from its own committed state and accepted tokens only, so it is batch
+invariant and deterministic on every solution. Its solutions share the
+arithmetic -- the sequential FP32 delta rule per token with one rounding to
+the pool dtype -- but not the order of the K sums: the gfx950 Gluon commit
+reduces each row inside a lane and then across eight lanes, the Triton
+commit across sixteen. FP32 pools agree to FP32 rounding (max abs ~2e-7 at
+a 0.05 state scale) and BF16/FP16 pools differ in ~2e-6 of the entries by
+one unit in the last place; a run that compares states across vendors or
+solutions uses that tolerance, not `torch.equal`.
+
+Deferred accepted state (`--enable-deferred-gdn-state`) moves that replay
+into the next forward's verify, which therefore computes the same function
+on each vendor in a different order. The gfx950 Gluon deferred verify keeps
+the bits of the two-launch sequence: it replays with the Gluon commit's
+layout and operation order, rounds once to the pool dtype, and verifies the
+rounded state with the ordinary verify's arithmetic, so its stored states
+equal the commit's and its outputs equal a commit followed by a verify, bit
+for bit, and greedy tokens do not depend on the flag. The NVIDIA CuTe DSL
+deferred verify evaluates the outputs from the unrounded accepted state in
+WY form with split BF16 MMA operands, so its outputs differ from the
+two-launch sequence by about the state's BF16 rounding (its tests use
+`rtol=2e-2`, `atol=8e-4` for outputs and `atol=1e-3` for states).
 
 ## Retraction is a byte copy: the bitwise continuation oracle
 

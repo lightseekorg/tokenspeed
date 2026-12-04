@@ -22,6 +22,8 @@
 the MXFP4 routed experts (--speculative-draft-lm-head-quantization,
 --speculative-draft-moe-quantization)."""
 
+import json
+
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.quantization import fake_quantize_mxfp4_even
@@ -34,6 +36,7 @@ from tokenspeed.runtime.layers.dense.fp8_weight_only import (
     Fp8WeightOnlyLinearMethod,
     Fp8WeightOnlyLMHead,
 )
+from tokenspeed.runtime.layers.dense.mxfp4 import Mxfp4LinearMethod
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
@@ -45,8 +48,10 @@ from tokenspeed.runtime.layers.quantization.mxfp4 import (
 )
 from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.utils.server_args import (
+    MTP_DRAFT_ARCHITECTURE,
     ServerArgs,
     draft_quantization_refusal,
+    draft_takes_decode_monokernel,
 )
 
 _requires_cuda = pytest.mark.skipif(
@@ -144,7 +149,7 @@ def _quark_target_config() -> Mxfp4Config:
     )
 
 
-def test_mxfp4_draft_config_quantizes_only_the_routed_experts():
+def test_mxfp4_draft_config_quantizes_only_the_experts():
     target = _quark_target_config()
     assert qwen4_exp_nextn._draft_quant_config(target, "none") is None
 
@@ -156,11 +161,17 @@ def test_mxfp4_draft_config_quantizes_only_the_routed_experts():
         "mtp.fc_embedding",
         "mtp.fc_hidden",
         "mtp.layers.0.self_attn.qkv_proj",
+        "mtp.layers.0.mlp.shared_expert_gate",
+    ):
+        linear = ReplicatedLinear(64, 64, bias=False, quant_config=draft, prefix=prefix)
+        assert isinstance(linear.quant_method, UnquantizedLinearMethod), prefix
+    # The shared expert is MXFP4 next to the routed experts, as the target's.
+    for prefix in (
         "mtp.layers.0.mlp.shared_expert.gate_up_proj",
         "mtp.layers.0.mlp.shared_expert.down_proj",
     ):
         linear = ReplicatedLinear(64, 64, bias=False, quant_config=draft, prefix=prefix)
-        assert isinstance(linear.quant_method, UnquantizedLinearMethod), prefix
+        assert isinstance(linear.quant_method, Mxfp4LinearMethod), prefix
 
 
 def test_mxfp4_draft_config_needs_a_quark_target_with_a_bf16_mtp_layer():
@@ -175,10 +186,12 @@ def test_mxfp4_draft_config_needs_a_quark_target_with_a_bf16_mtp_layer():
 def test_mtp_expert_stream_serializes_bf16_experts_as_mxfp4():
     torch.manual_seed(2)
     expert = torch.randn(64, 128).bfloat16()
+    shared = torch.randn(64, 128).bfloat16()
     other = torch.randn(64, 128).bfloat16()
     stream = [
         ("mtp.layers.0.mlp.experts.3.down_proj.weight", expert),
-        ("mtp.layers.0.mlp.shared_expert.down_proj.weight", other),
+        ("mtp.layers.0.mlp.shared_expert.down_proj.weight", shared),
+        ("mtp.layers.0.mlp.shared_expert_gate.weight", other),
         ("model.language_model.layers.3.mlp.experts.3.down_proj.weight", other),
     ]
     out = list(qwen4_exp_nextn.quantize_mtp_experts_to_mxfp4(stream, "cpu"))
@@ -187,15 +200,18 @@ def test_mtp_expert_stream_serializes_bf16_experts_as_mxfp4():
         "mtp.layers.0.mlp.experts.3.down_proj.weight",
         "mtp.layers.0.mlp.experts.3.down_proj.weight_scale",
         "mtp.layers.0.mlp.shared_expert.down_proj.weight",
+        "mtp.layers.0.mlp.shared_expert.down_proj.weight_scale",
+        "mtp.layers.0.mlp.shared_expert_gate.weight",
         "model.language_model.layers.3.mlp.experts.3.down_proj.weight",
     ]
-    torch.testing.assert_close(
-        dequantize_mxfp4_to_bf16(out[0][1], out[1][1]),
-        fake_quantize_mxfp4_even(expert).bfloat16(),
-        rtol=0,
-        atol=0,
-    )
-    assert out[2][1] is other and out[3][1] is other
+    for at, weight in ((0, expert), (2, shared)):
+        torch.testing.assert_close(
+            dequantize_mxfp4_to_bf16(out[at][1], out[at + 1][1]),
+            fake_quantize_mxfp4_even(weight).bfloat16(),
+            rtol=0,
+            atol=0,
+        )
+    assert out[4][1] is other and out[5][1] is other
 
     packed = [("mtp.layers.0.mlp.experts.0.gate_proj.weight", out[0][1])]
     with pytest.raises(ValueError, match="BF16 checkpoint"):
@@ -247,10 +263,26 @@ def test_fp8_head_copy_keeps_the_source_and_its_geometry():
     assert head.weight.dtype == torch.bfloat16 and torch.equal(head.weight, source)
 
 
-def test_fp8_head_copy_refuses_a_head_it_cannot_copy():
+def test_fp8_head_copy_takes_the_replicated_head_of_attention_dp():
+    torch.manual_seed(4)
     linear = ReplicatedLinear(64, 320, bias=False, params_dtype=torch.bfloat16)
+    with torch.no_grad():
+        linear.weight.copy_(torch.randn_like(linear.weight) * 0.05)
+    source = linear.weight.detach().clone()
+    copy = Fp8WeightOnlyLMHead(linear)
+    assert copy.weight.dtype == torch.float8_e4m3fn
+    assert copy.weight.shape == linear.weight.shape
+    dequantized = copy.weight.float() * copy.weight_scale[:, None]
+    torch.testing.assert_close(dequantized, source.float(), rtol=2**-4, atol=1e-6)
+    assert linear.weight.dtype == torch.bfloat16 and torch.equal(linear.weight, source)
+
+
+def test_fp8_head_copy_refuses_a_head_it_cannot_copy():
+    biased = ReplicatedLinear(64, 320, bias=True, params_dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="bias-free replicated"):
+        Fp8WeightOnlyLMHead(biased)
     with pytest.raises(ValueError, match="vocabulary-parallel"):
-        Fp8WeightOnlyLMHead(linear)
+        Fp8WeightOnlyLMHead(torch.nn.Linear(64, 320))
     head = _target_head(320, 64, "cpu").float()
     with pytest.raises(ValueError, match="16-bit"):
         Fp8WeightOnlyLMHead(head)
@@ -344,10 +376,23 @@ def test_draft_quantization_flags_resolve_and_refuse(flag, field, value):
         )
 
 
-def test_mxfp4_draft_experts_refuse_the_decode_monokernel():
-    with pytest.raises(ValueError, match="cannot run with --decode-monokernel"):
-        ServerArgs(
-            model="test-model",
-            speculative_draft_moe_quantization="mxfp4",
-            decode_monokernel=True,
-        )
+def _checkpoint_dir(tmp_path, architecture):
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": [architecture]}))
+    return str(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "architecture", ["Qwen4ExpForCausalLM", "Qwen4MoeForConditionalGeneration"]
+)
+def test_mxfp4_draft_experts_run_with_a_monokernel_draft(tmp_path, architecture):
+    # The MTP draft of either target takes the monokernel, which reads the
+    # draft's MXFP4 routed experts next to its MXFP4 shared expert.
+    assert draft_takes_decode_monokernel(True, [architecture], [MTP_DRAFT_ARCHITECTURE])
+    args = ServerArgs(
+        model=_checkpoint_dir(tmp_path, architecture),
+        speculative_algorithm="MTP",
+        speculative_draft_moe_quantization="mxfp4",
+        decode_monokernel=True,
+    )
+    assert args.decode_monokernel
+    assert args.speculative_draft_moe_quantization == "mxfp4"

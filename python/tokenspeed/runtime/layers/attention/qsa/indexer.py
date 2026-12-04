@@ -322,6 +322,7 @@ class QSAIndexer(nn.Module):
         full_page_size: int,
         complete_blocks: torch.Tensor,
         queries_per_request: int | None,
+        max_logits_bytes: int,
     ) -> QSASelection:
         """Keep logical QSA blocks alongside their physical full-cache slots."""
 
@@ -346,7 +347,7 @@ class QSAIndexer(nn.Module):
             queries_per_request=queries_per_request,
             max_partial_bytes=32 * 1024 * 1024,
             path=envs.TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH.get(),
-            max_logits_bytes=envs.TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB.get() << 20,
+            max_logits_bytes=max_logits_bytes,
             solution=None,
             override=None,
             enable_pdl=enable_pdl,
@@ -434,22 +435,41 @@ class QSAIndexer(nn.Module):
             and num_rows == ctx.bs * backend.spec_num_tokens
         )
 
-    @break_point
     def forward(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         ctx: ForwardContext,
     ) -> torch.Tensor:
-        """Top-k physical cache slots for this layer, one eager graph break.
+        """Top-k physical cache slots for this layer.
 
-        Everything here is per-request: the logical layout comes from the live
-        query lengths, the compressed / recent writes address this forward's
-        rows of the indexer backend's block tables, and the compress / top-k grids are
-        sized by the batch. A prefill capture sees one dummy request, so
-        graphing this would bake that request's layout and one-row table views
-        into every replay. Running it as a break keeps it all live; direct call
-        off the capture path.
+        The logical layout, the compressed / recent writes and the top-k
+        selection are per-request. A forward whose rows sit at fixed
+        addresses (``QSAIndexerBackend.rows_are_capture_ready``: a captured
+        prefill shape's rows, or the decode views) reads every row bound on
+        device, so a breakable graph records this layer inline; any other
+        forward runs it at an eager break over its live layout. Off a capture
+        both are direct calls.
+        """
+        backend = qwen4_exp_backend(ctx.attn_backend).indexer_backend
+        if backend is not None and backend.rows_are_capture_ready(ctx.forward_mode):
+            raw_q, token_k = self._project_qk_raw(hidden_states)
+            return self.forward_projected(raw_q, token_k, positions, ctx)
+        return self._forward_break(hidden_states, positions, ctx)
+
+    @break_point
+    def _forward_break(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        ctx: ForwardContext,
+    ) -> torch.Tensor:
+        """``forward`` as one eager graph break over the live rows.
+
+        A prefill capture of an ordinary shape sees the dummy batch, so
+        graphing the per-forward layout would bake that batch's layout and
+        table views into every replay. The break slices a padded replay's
+        rows to the live ones and builds the live layout.
         """
         num_real = current_valid_rows()
         if num_real is not None:
@@ -572,6 +592,7 @@ class QSAIndexer(nn.Module):
             full_page_size=layout.full_kernel_page_size,
             complete_blocks=complete_blocks,
             queries_per_request=layout.queries_per_request,
+            max_logits_bytes=backend.scores_budget_bytes(),
         )
         ctx.attn_backend.sparse_topk.qsa_selection = selection
         selected_slots = selection.selected_slots

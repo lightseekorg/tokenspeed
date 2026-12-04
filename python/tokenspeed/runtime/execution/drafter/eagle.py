@@ -228,7 +228,13 @@ class Eagle(HiddenStateDrafter):
             self.hot_token_ids = None
 
         # For constructing fallback global_num_tokens during CUDA graph capture.
-        self.dp_size = draft_model_runner.mapping.attn.dp_size
+        # Width of the DP group whose forwards are kept in step; ranks that
+        # advance independently draft like a lone replica.
+        self.dp_size = (
+            draft_model_runner.mapping.attn.dp_size
+            if draft_model_runner.mapping.requires_forward_coordination
+            else 1
+        )
         self.world_size = draft_model_runner.mapping.world_size
 
         # Draft-side request-token history (e.g. a draft with its own n-gram

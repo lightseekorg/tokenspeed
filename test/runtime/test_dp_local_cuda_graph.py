@@ -68,12 +68,14 @@ def _runner(
     capture_bs: list[int],
     disable_padding: bool = False,
     verify_width: int = 1,
+    coordinated: bool = True,
 ):
     # Avoid constructing model/cache/GPU resources; exercise the real routing
     # methods with the runner state those methods read.
     runner = ForwardStepRunner.__new__(ForwardStepRunner)
     runner.disable = False
     runner.dp_size = 4
+    runner.coordinated_dp = coordinated
     runner.disable_padding = disable_padding
     runner.dp_local_graph = local
     runner.capture_bs = capture_bs
@@ -162,3 +164,29 @@ def test_disable_padding_requires_every_nonzero_peer_graph_to_be_captured():
 
     for local_bs in global_bs:
         assert not runner.can_run(local_bs, _context(local_bs, global_bs))
+
+
+def _independent_rank_context(local_bs: int) -> ForwardContext:
+    # Ranks that advance independently gather no DP metadata, so the forward
+    # carries neither global token counts nor the group's decode agreement.
+    ctx = _context(local_bs, [local_bs])
+    ctx.global_num_tokens = None
+    ctx.all_decode_or_idle = False
+    return ctx
+
+
+@pytest.mark.parametrize("local_bs,expected", [(8, 8), (5, 8), (3, 4), (1, 1)])
+def test_independent_dp_rank_replays_the_graph_sized_by_its_own_batch(
+    local_bs, expected
+):
+    runner = _runner(local=False, capture_bs=[1, 2, 4, 8], coordinated=False)
+    ctx = _independent_rank_context(local_bs)
+
+    assert runner.can_run(local_bs, ctx)
+    assert runner.padded_bs(local_bs, ctx) == expected
+
+
+def test_independent_dp_rank_over_the_ladder_runs_eager():
+    runner = _runner(local=False, capture_bs=[1, 2, 4, 8], coordinated=False)
+
+    assert not runner.can_run(9, _independent_rank_context(9))

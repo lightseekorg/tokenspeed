@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -650,6 +652,67 @@ def test_fuse_shared_expert_hook_rejects_unaligned_intermediate() -> None:
     assert w._moe_backend_state is None
     for tensor, original in zip(checkpoint, before, strict=True):
         assert torch.equal(tensor, original)
+
+
+def test_warmup_covers_every_launch_variant() -> None:
+    """The stage choice, the panel, the route and sort-block bounds and the
+    column chunk follow the row count; one warm-up launch at the largest
+    chunk must prepare every smaller one's variant."""
+    from utils import assert_warmup_covers
+
+    w = _weights()
+    moe_process_weights(_plan(None), w)
+    kernels = (
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_prep_gfx950,
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_stage1_gfx950,
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_stage2_gfx950,
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_stage2_persistent_gfx950,
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_decode_stage1_gfx950,
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_decode_stage2_gfx950,
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_combine_gfx950,
+    )
+
+    def launch(m: int, warm_variants: bool = False) -> None:
+        x, topk_weights, topk_ids = _routes(m, seed=m)
+        mxfp4_gemm.launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
+            x,
+            w.w13_weight,
+            w.w13_weight_scale,
+            w.w2_weight,
+            w.w2_weight_scale,
+            topk_weights,
+            topk_ids,
+            True,
+            swiglu_limit=0.0,
+            shared=None,
+            prepared=None,
+            warm_variants=warm_variants,
+        )
+
+    def warm() -> None:
+        mxfp4_gemm._warmed_launch_variants.clear()
+        launch(8192, warm_variants=True)
+
+    shape = mxfp4_gemm._MoEShape(
+        num_tokens=8192,
+        top_k=TOP_K,
+        num_experts=EXPERTS,
+        hidden=HIDDEN,
+        inter=INTER,
+        has_shared=False,
+    )
+    variants = {
+        mxfp4_gemm._launch_variant(dataclasses.replace(shape, num_tokens=rows), True)
+        for rows in range(1, 8193)
+    }
+    assert {variant[0] for variant in variants} == {"decode", "block"}
+    assert len(variants) > 4
+    assert_warmup_covers(
+        kernels,
+        warm,
+        launch,
+        (1, 3, 9, 33, 100, 300, 1024, 1025, 1100, 1537, 2000, 3000, 5000, 8191),
+    )
 
 
 def test_cuda_graph_replay_matches_eager() -> None:

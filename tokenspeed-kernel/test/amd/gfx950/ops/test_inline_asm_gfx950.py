@@ -829,7 +829,48 @@ def _draft_context(rows):
     )  # fmt: skip
 
 
+def _causal_conv1d_update():
+    # The chain verify update: 4 tokens, payload with gates, bank, even channels.
+    from tokenspeed_kernel_amd.ops.gfx950.conv.causal_conv1d_update import (
+        gluon_causal_conv1d_update_gfx950 as fn,
+    )
+
+    types = dict(
+        x_ptr="*bf16",
+        w_ptr="*bf16",
+        bias_ptr="*bf16",
+        state_ptr="*bf16",
+        state_indices_ptr="*i32",
+        output_state_indices_ptr="*i32",
+        o_ptr="*bf16",
+        payload_ptr="*bf16",
+        gate_a_ptr="*bf16",
+        gate_b_ptr="*bf16",
+        bank_ptr="*i32",
+        bank_stride="i64",
+        dim="i32",
+        stride_x_seq="i32",
+        stride_x_token="i32",
+        stride_state_seq="i32",
+        stride_state_indices="i32",
+        stride_out_indices_seq="i32",
+        stride_out_indices_step="i32",
+        stride_o_seq="i32",
+        stride_o_token="i32",
+        stride_payload_row="i32",
+        stride_gate_a_row="i32",
+        stride_gate_b_row="i32",
+    )
+    constexprs = dict(
+        SEQLEN=4, HAS_BIAS=True, SILU_ACTIVATION=True, HAS_REPLAY_PAYLOAD=True,
+        HAS_REPLAY_BANK=True, REPLAY_FIRST_CHANNEL=2048, GATE_HEADS=32,
+        GATE_BLOCK=128, PAD_SLOT_ID=-1, EVEN_CHANNELS=True, NUM_WARPS=1, VEC=2,
+    )  # fmt: skip
+    return _compile_gfx950(fn, types, constexprs, 1)
+
+
 VARIANTS = {
+    "causal_conv1d_update": _causal_conv1d_update,
     "mha_decode_split": _mha_decode_split,
     "mha_decode_sliding_split": _mha_decode_sliding_split,
     "mha_decode_balanced": _mha_decode_balanced,
@@ -888,6 +929,34 @@ def _compiled(name):
 _AMD = "tokenspeed_kernel_amd.ops.gfx950."
 _MONO = _AMD + "monokernel."
 INLINE_ASM = {
+    # The chain causal conv1d update: lane-resident 16-bit permutations and rounding.
+    "_columns3": (
+        _AMD + "conv.causal_conv1d_update:_columns3",
+        "a fixed three-way de-interleave of lane-resident 16-bit elements;"
+        " Gluon's reshape/permute/join need power-of-two extents",
+        "a Gluon register permute of non-power-of-two extents",
+    ),
+    "_columns4": (
+        _AMD + "conv.causal_conv1d_update:_columns4",
+        "the four-way de-interleave of the weight run, as _columns3",
+        "a Gluon register permute of non-power-of-two extents",
+    ),
+    "_flat3": (
+        _AMD + "conv.causal_conv1d_update:_flat3",
+        "the inverse of _columns3: three columns back into one contiguous run",
+        "a Gluon register permute of non-power-of-two extents",
+    ),
+    "_to_bfloat16": (
+        _AMD + "conv.causal_conv1d_update:_to_bfloat16",
+        "Gluon's float32 to bfloat16 cast compiles to a software rounding"
+        " sequence, not v_cvt_pk_bf16_f32",
+        "the cast lowering selecting v_cvt_pk_bf16_f32",
+    ),
+    "_round_to_bfloat16": (
+        _AMD + "conv.causal_conv1d_update:_round_to_bfloat16",
+        "as _to_bfloat16, with the rounded pair unpacked to FP32 in the block",
+        "the cast lowering selecting v_cvt_pk_bf16_f32",
+    ),
     # The monokernels' mailbox, code warm-up, trace and expert routing.
     "_poll_n": (
         _MONO + "mailbox:_poll_n",

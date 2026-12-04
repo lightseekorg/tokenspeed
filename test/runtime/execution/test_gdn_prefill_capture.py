@@ -189,6 +189,24 @@ def _capture(backend, bucket, batch_sizes, forward, dummy):
     return owner
 
 
+def test_scheduler_metadata_scrubs_bucket_padding_only():
+    """At an ordinary graph break the inputs carry the bucket's rows: the
+    scheduler metadata zeroes the rows past its live tokens in every padded
+    tensor (several per launch, any width) and leaves unpadded ones alone."""
+    metadata = _source([3, 2], [0, 0], 0)
+    padded = [
+        torch.ones(8, 70, device="cuda", dtype=torch.bfloat16),
+        torch.ones(8, 4, 3, device="cuda", dtype=torch.float32),
+        torch.ones(16, 2, device="cuda", dtype=torch.bfloat16)[::2],
+        torch.ones(8, 5, device="cuda", dtype=torch.bfloat16),
+    ]
+    live = torch.ones(5, 9, device="cuda", dtype=torch.bfloat16)
+    metadata.scrub_padding(padded[0], None, *padded[1:], live)
+    for tensor in padded:
+        assert tensor[:5].eq(1).all() and tensor[5:].eq(0).all()
+    assert live.eq(1).all()
+
+
 def test_admission_follows_the_selected_scan():
     """Only a scan that reads its bounds on device is captured; others stay eager."""
     backend = _backend(writes_state_checkpoints_in_forward=False)
@@ -306,6 +324,9 @@ def test_outer_graph_replays_gdn_lengths_pages_and_states(batch_size):
         for actual_bs in (3, 1, 2, 3):
             cases.append(([64 + i for i in range(actual_bs)], [50303] * actual_bs))
             cases.append(([837] + [128] * (actual_bs - 1), [50303] * actual_bs))
+        # Rows long enough for a scan to split them into time groups, beside
+        # unused request slots: the split must follow the live lengths only.
+        cases.extend([([1700], [50303]), ([400, 1600], [0, 50303])])
     cases.append(([1] * batch_size, [0] * batch_size))
 
     def dummy(bucket, bs):
@@ -636,6 +657,7 @@ def test_qwen4_exp_composite_captures_gdn_inline_around_full_attention():
     from tokenspeed.runtime.execution.breakable_cuda_graph import (
         BreakableCapture,
         active_forward,
+        break_point,
     )
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
@@ -719,9 +741,13 @@ def test_qwen4_exp_composite_captures_gdn_inline_around_full_attention():
             None, None, None, None, None, ForwardMode.EXTEND, 1, **kwargs
         )
 
+    # The full-attention layer's break belongs to the model-facing
+    # PagedAttention.attend; the hybrid backend breaks only GDN layers.
+    attend = break_point(root.forward)
+
     def forward():
         first = gdn_layer(0)
-        attended = root.forward(
+        attended = attend(
             first.flatten(1) * 1,
             None,
             None,

@@ -62,6 +62,10 @@ _MODEL_PROFILES = {
     "qwen38_flash_tp2": _GdnModelProfile(
         num_q_heads=8, num_v_heads=24, head_dim=128, value_head_dim=128
     ),
+    # Qwen4-35B-A3B: 16 key / 32 value heads of 128 dims.
+    "qwen4_tp1": _GdnModelProfile(
+        num_q_heads=16, num_v_heads=32, head_dim=128, value_head_dim=128
+    ),
 }
 _IMPLEMENTED_STATE_WRITES = frozenset({"none", "per_token"})
 

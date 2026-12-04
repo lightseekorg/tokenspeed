@@ -123,8 +123,8 @@ class Qwen4ExpTextConfig(Qwen3_5TextConfig):
         # monokernel classes. ModelConfig sets it from --decode-monokernel;
         # checkpoints do not hold it.
         self.decode_monokernel = bool(decode_monokernel)
-        # How an MTP draft stores its routed experts: "none" as the
-        # checkpoint holds them, "mxfp4" quantized at load. The draft's
+        # How an MTP draft stores its routed and shared experts: "none" as
+        # the checkpoint holds them, "mxfp4" quantized at load. The draft's
         # ModelConfig sets it from --speculative-draft-moe-quantization;
         # checkpoints do not hold it.
         self.draft_moe_quantization = str(draft_moe_quantization)

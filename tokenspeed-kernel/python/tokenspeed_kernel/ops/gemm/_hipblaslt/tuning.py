@@ -111,6 +111,16 @@ def hipblaslt_tuned_file(device_name: str | None = None) -> str:
     return os.path.join(TUNED_CONFIG_DIR, f"device_name={name}.csv")
 
 
+# A second software stack's file for the same GPU or architecture carries a
+# label after this separator: ``device_name=<name>@<stack>.csv``.
+STACK_LABEL_SEPARATOR = "@"
+
+
+def _tuned_file_key(path: str) -> str:
+    """A tuned file's name without its extension and stack label."""
+    return os.path.basename(path)[: -len(".csv")].partition(STACK_LABEL_SEPARATOR)[0]
+
+
 def hipblaslt_file_validators(path: str) -> dict[str, str]:
     """Read the software and hardware stamp of a TunableOp results file.
 
@@ -142,14 +152,14 @@ def find_hipblaslt_tuned_files(device_name: str, arch_name: str) -> list[str]:
             ``gfx950:sramecc+:xnack-``.
 
     Returns:
-        The ``gcn_arch=`` file stamped with ``arch_name``, if one is
-        committed, then the GPU's ``device_name=`` file, if one is committed
-        and stamped with ``arch_name``. Empty when neither is. A file that
-        cannot be read is left out with a warning.
+        The ``gcn_arch=`` files stamped with ``arch_name``, then the GPU's
+        ``device_name=`` files stamped with ``arch_name``. Each kind has at
+        most one file per software stack: the unlabelled one and any
+        ``@<stack>`` labelled ones, in name order. Empty when none is
+        committed. A file that cannot be read is left out with a warning.
 
     Raises:
-        ValueError: Several committed ``gcn_arch=`` files are stamped with
-            ``arch_name``.
+        ValueError: Two committed files of one kind carry the same stamp.
     """
     stamps = {}
     for path in sorted(glob.glob(os.path.join(TUNED_CONFIG_DIR, "*.csv"))):
@@ -165,20 +175,30 @@ def find_hipblaslt_tuned_files(device_name: str, arch_name: str) -> list[str]:
     architecture = [
         path for path in stamped if os.path.basename(path).startswith("gcn_arch=")
     ]
-    if len(architecture) > 1:
-        raise ValueError(
-            f"several committed tuned files for {arch_name}: {architecture}"
-        )
-    named = hipblaslt_tuned_file(device_name)
-    if named in stamped:
-        return architecture + [named]
-    if named in stamps:
-        logger.warning(
-            f"Ignoring tuned BLAS solutions {named}: stamped for "
-            f"{stamps[named].get('GCN_ARCH_NAME')!r}, not this GPU's "
-            f"{arch_name!r}"
-        )
-    return architecture
+    device_key = _tuned_file_key(hipblaslt_tuned_file(device_name))
+    device = []
+    for path in stamps:
+        if _tuned_file_key(path) != device_key:
+            continue
+        if path in stamped:
+            device.append(path)
+        else:
+            logger.warning(
+                f"Ignoring tuned BLAS solutions {path}: stamped for "
+                f"{stamps[path].get('GCN_ARCH_NAME')!r}, not this GPU's "
+                f"{arch_name!r}"
+            )
+    for kind in (architecture, device):
+        for index, path in enumerate(kind):
+            same_stack = [
+                other for other in kind[:index] if stamps[other] == stamps[path]
+            ]
+            if same_stack:
+                raise ValueError(
+                    f"several committed tuned files for one stack of "
+                    f"{arch_name}: {same_stack + [path]}"
+                )
+    return architecture + device
 
 
 def _current_validators() -> dict[str, str]:
@@ -203,14 +223,16 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
 
     Returns:
         Whether any file was loaded. Each file is loaded only when its stamp
-        matches the running stack; one that does not is skipped with a
-        warning, and the others still load. False when this is not a ROCm
+        matches the running stack; one that does not is skipped, and the
+        others still load. The skip is a warning unless another committed
+        file of the same GPU or architecture matches the stack (the skipped
+        one is then another stack's file). False when this is not a ROCm
         build, the GPU has no tuned file, a file cannot be read, or no file
         matches the stack (logged); TunableOp then stays disabled.
 
     Raises:
-        ValueError: ``path`` is omitted and several committed ``gcn_arch=``
-            files carry the current GPU's architecture stamp.
+        ValueError: ``path`` is omitted and two committed files of the
+            current GPU or its architecture carry the same stamp.
     """
     tunable = torch.cuda.tunable
     if torch.version.hip is None:
@@ -244,25 +266,35 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
     tunable.set_filename(os.devnull, insert_device_ordinal=False)
     tunable.enable(True)
     current = _current_validators()
-    loaded = []
+    stamps = {}
     for file in paths:
         try:
-            stamp = hipblaslt_file_validators(file)
+            stamps[file] = hipblaslt_file_validators(file)
         except OSError as e:
             logger.warning(f"Ignoring tuned BLAS solutions {file}: {e}")
-            continue
-        mismatch = {
-            key: (value, current.get(key))
-            for key, value in stamp.items()
-            if current.get(key) != value
-        }
-        missing = sorted(set(current) - set(stamp))
-        if not stamp or mismatch or missing:
-            logger.warning(
+    # GPUs and architectures that have a file for the running stack.
+    served = {
+        _tuned_file_key(file)
+        for file, stamp in stamps.items()
+        if stamp and stamp == current
+    }
+    loaded = []
+    for file, stamp in stamps.items():
+        if not stamp or stamp != current:
+            mismatch = {
+                key: (value, current.get(key))
+                for key, value in stamp.items()
+                if current.get(key) != value
+            }
+            missing = sorted(set(current) - set(stamp))
+            message = (
                 f"Ignoring tuned BLAS solutions {file}: made for a different "
-                f"stack (file vs running: {mismatch}, unstamped: {missing}); "
-                "its GEMMs use default solutions"
+                f"stack (file vs running: {mismatch}, unstamped: {missing})"
             )
+            if _tuned_file_key(file) in served:
+                logger.info(message)
+            else:
+                logger.warning(f"{message}; its GEMMs use default solutions")
             continue
         # Each read adds the file's rows to those already loaded.
         if not tunable.read_file(file):

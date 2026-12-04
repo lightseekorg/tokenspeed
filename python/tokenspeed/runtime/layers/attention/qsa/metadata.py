@@ -136,6 +136,32 @@ def qsa_forward_layout(
     if backend is None:
         raise RuntimeError("QSA requires an indexer backend")
     metadata = backend.metadata_for(ctx.forward_mode)
+    prefill_rows = backend.prefill_rows()
+    if prefill_rows is not None:
+        # A prefill graph's shape: the rows were laid out over the token
+        # bucket before the forward (QSAIndexerBackend.prepare_prefill_metadata),
+        # padding rows included, at the addresses its capture reads.
+        if (
+            prefill_rows.logical_positions.shape[0] != total_tokens
+            or reset_draft_tags is not None
+        ):
+            raise RuntimeError("QSA prefill rows do not match this forward")
+        full = backend.full_attn_backend.group_view(FULL_ATTENTION, ctx.bs)
+        layout = QSALayout(
+            seq_lens=metadata.seq_lens[: ctx.bs],
+            logical_positions=prefill_rows.logical_positions,
+            request_indices=prefill_rows.request_indices,
+            qsa_locs=prefill_rows.qsa_locs,
+            recent_locs=prefill_rows.recent_locs,
+            complete_blocks=prefill_rows.complete_blocks,
+            queries_per_request=None,
+            qsa_page_table=backend.capacity_block_table(ctx.bs),
+            full_page_table=full.page_table,
+            full_kernel_page_size=full.kernel_page_size,
+            reset_draft_tags=None,
+        )
+        ctx.attn_backend.sparse_topk.qsa_metadata = layout
+        return layout
     query_lengths = decode_query_lengths(
         ctx,
         total_tokens,

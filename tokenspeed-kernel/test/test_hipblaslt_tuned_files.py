@@ -116,10 +116,9 @@ def _gemm_keys(path) -> set[tuple[str, str]]:
             ["gcn_arch=gfx950.csv", "device_name=AMD_Instinct_MI355X.csv"],
             105,
         ),
-        # A generic name some MI355X drivers report, and the MI350X, share the
-        # architecture's rows only.
+        # A generic name some MI355X drivers report shares the architecture's
+        # rows only.
         ("AMD Radeon Graphics", _GFX950, ["gcn_arch=gfx950.csv"], 75),
-        ("AMD Instinct MI350X", _GFX950, ["gcn_arch=gfx950.csv"], 75),
         ("AMD Instinct MI355X", "gfx942", [], 0),
     ],
 )
@@ -164,6 +163,119 @@ def test_unreadable_committed_file_is_skipped_loudly(tmp_path, caplog):
     ):
         assert tuning.find_hipblaslt_tuned_files("AMD Instinct MI355X", _GFX950) == []
     assert "gcn_arch=broken.csv" in caplog.text
+
+
+def _write_stamped_file(path, stack: str, arch_name: str = _GFX950) -> None:
+    with open(path, "w") as f:
+        for key in sorted(_STAMP_KEYS - {"GCN_ARCH_NAME"}):
+            f.write(f"Validator,{key},{stack}\n")
+        f.write(f"Validator,GCN_ARCH_NAME,{arch_name}\n")
+
+
+def _stack_stamp(stack: str) -> dict[str, str]:
+    return {key: stack for key in _STAMP_KEYS - {"GCN_ARCH_NAME"}} | {
+        "GCN_ARCH_NAME": _GFX950
+    }
+
+
+def test_files_of_several_stacks_are_all_found(tmp_path):
+    for name, stack in (
+        ("gcn_arch=gfx950.csv", "old"),
+        ("gcn_arch=gfx950@new.csv", "new"),
+        ("device_name=AMD_Instinct_MI355X.csv", "old"),
+        ("device_name=AMD_Instinct_MI355X@new.csv", "new"),
+        ("device_name=AMD_Instinct_MI350X@new.csv", "new"),
+    ):
+        _write_stamped_file(tmp_path / name, stack)
+    with patch.object(tuning, "TUNED_CONFIG_DIR", str(tmp_path)):
+        paths = tuning.find_hipblaslt_tuned_files("AMD Instinct MI355X", _GFX950)
+    assert [os.path.basename(path) for path in paths] == [
+        "gcn_arch=gfx950.csv",
+        "gcn_arch=gfx950@new.csv",
+        "device_name=AMD_Instinct_MI355X.csv",
+        "device_name=AMD_Instinct_MI355X@new.csv",
+    ]
+
+
+def test_two_files_of_one_stack_are_rejected(tmp_path):
+    _write_stamped_file(tmp_path / "device_name=AMD_Instinct_MI355X.csv", "new")
+    _write_stamped_file(tmp_path / "device_name=AMD_Instinct_MI355X@new.csv", "new")
+    with (
+        patch.object(tuning, "TUNED_CONFIG_DIR", str(tmp_path)),
+        pytest.raises(ValueError, match="several committed tuned files for one stack"),
+    ):
+        tuning.find_hipblaslt_tuned_files("AMD Instinct MI355X", _GFX950)
+
+
+class _ReadingTunable:
+    """The ``torch.cuda.tunable`` calls a load makes; records the files read."""
+
+    def __init__(self):
+        self.read = []
+
+    def tuning_enable(self, value):
+        pass
+
+    def record_untuned_enable(self, value):
+        pass
+
+    def set_filename(self, name, insert_device_ordinal=False):
+        pass
+
+    def enable(self, value):
+        pass
+
+    def read_file(self, path):
+        self.read.append(os.path.basename(path))
+        return True
+
+    def get_results(self):
+        return self.read
+
+
+class _Gfx950Properties:
+    gcnArchName = _GFX950
+
+
+@pytest.mark.parametrize(
+    "running, loaded, warned",
+    [
+        # The other stack's files are skipped without a warning.
+        (
+            "new",
+            ["gcn_arch=gfx950@new.csv", "device_name=AMD_Instinct_MI355X@new.csv"],
+            [],
+        ),
+        # No device file for this stack: its GEMMs run untuned, loudly.
+        ("old", ["gcn_arch=gfx950.csv"], ["device_name=AMD_Instinct_MI355X@new.csv"]),
+    ],
+)
+def test_load_takes_the_running_stacks_files(tmp_path, caplog, running, loaded, warned):
+    for name, stack in (
+        ("gcn_arch=gfx950.csv", "old"),
+        ("gcn_arch=gfx950@new.csv", "new"),
+        ("device_name=AMD_Instinct_MI355X@new.csv", "new"),
+    ):
+        _write_stamped_file(tmp_path / name, stack)
+    fake = _ReadingTunable()
+    with (
+        patch.object(tuning, "TUNED_CONFIG_DIR", str(tmp_path)),
+        patch.object(torch.version, "hip", "7.2"),
+        patch.object(torch.cuda, "tunable", fake),
+        patch.object(torch.cuda, "get_device_name", return_value="AMD Instinct MI355X"),
+        patch.object(torch.cuda, "current_device", return_value=0),
+        patch.object(
+            torch.cuda, "get_device_properties", return_value=_Gfx950Properties()
+        ),
+        patch.object(tuning, "_current_validators", return_value=_stack_stamp(running)),
+        caplog.at_level("WARNING", logger=tuning.logger.name),
+    ):
+        assert tuning.load_hipblaslt_tuned_solutions()
+    assert fake.read == loaded
+    warnings = [record.getMessage() for record in caplog.records]
+    assert len(warnings) == len(warned)
+    for name, message in zip(warned, warnings):
+        assert name in message
 
 
 class _Properties:

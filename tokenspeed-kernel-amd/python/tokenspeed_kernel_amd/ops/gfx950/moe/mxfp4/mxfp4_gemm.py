@@ -85,7 +85,10 @@ from tokenspeed_kernel_amd._extern import (
     shared_store_i32_masked,
 )
 from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon, triton
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import gluon_moe_sorting
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
+    _max_padded_route_capacity,
+    gluon_moe_sorting,
+)
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
     _n16_weight_offset,
     _n32_scale_offset,
@@ -2805,6 +2808,100 @@ class _BlockStage1Output:
     num_blocks: int
 
 
+def _launch_variant(shape: _MoEShape, do_finalize: bool) -> tuple:
+    """The row-count-dependent compile-time choices of one launch.
+
+    Mirrors :func:`launch_gluon_mxfp4_a4w4_moe_apply_gfx950` and its stage
+    runners: two row counts with equal values compile nothing new.
+    """
+    num_routes, num_experts = shape.num_routes, shape.num_experts
+    decode = _use_decode_stages(num_routes, num_experts, shape.hidden)
+    panel = _route_panel(num_routes, num_experts, shape.hidden, shape.inter)
+    n_chunk = (
+        _route_column_chunk(shape.num_route_rows, shape.hidden)
+        if do_finalize
+        else shape.hidden
+    )
+    grouped = num_routes <= _GROUPED_MAX_ROUTES
+    if grouped:
+        route_block = max(64 * _PREP_WARPS, triton.next_power_of_2(num_routes))
+        block_view = _reads_block_view(num_routes, num_experts, shape.hidden)
+        padded_rows = num_routes + min(num_routes, num_experts) * (panel - 1)
+    else:
+        route_block, block_view = 0, False
+        padded_rows = _max_padded_route_capacity(num_routes, num_experts, panel)
+    if decode:
+        return (
+            "decode",
+            _decode_config(num_routes, shape.hidden),
+            panel,
+            route_block,
+            block_view,
+            n_chunk,
+        )
+    cfg = _select_config(num_routes, num_experts, shape.inter)
+    shared_rows = (
+        triton.cdiv(shape.num_tokens, cfg.block_m) * cfg.block_m
+        if shape.has_shared
+        else 0
+    )
+    num_blocks = triton.cdiv(shared_rows + padded_rows, cfg.block_m)
+    return (
+        "block",
+        cfg,
+        panel,
+        route_block,
+        block_view,
+        n_chunk,
+        max(64 * 4, triton.next_power_of_2(num_blocks)),
+    )
+
+
+# Launch variants warmed, by the largest shape and the finalize mode.
+_warmed_launch_variants: set[tuple[_MoEShape, bool, float]] = set()
+
+
+def _warm_launch_variants(
+    x: torch.Tensor,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    do_finalize: bool,
+    swiglu_limit: float,
+    shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    shape: _MoEShape,
+) -> None:
+    """Run the launch once for every variant below ``shape.num_tokens`` rows."""
+    key = (shape, do_finalize, float(swiglu_limit))
+    if key in _warmed_launch_variants:
+        return
+    _warmed_launch_variants.add(key)
+    first: dict[tuple, int] = {}
+    for rows in range(1, shape.num_tokens):
+        variant = _launch_variant(
+            dataclasses.replace(shape, num_tokens=rows), do_finalize
+        )
+        first.setdefault(variant, rows)
+    first.pop(_launch_variant(shape, do_finalize), None)
+    for rows in first.values():
+        launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
+            x[:rows],
+            w13,
+            w13_scale,
+            w2,
+            w2_scale,
+            topk_weights[:rows],
+            topk_ids[:rows],
+            do_finalize,
+            swiglu_limit=swiglu_limit,
+            shared=shared,
+            prepared=None,
+        )
+
+
 def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
     x: torch.Tensor,
     w13: torch.Tensor,
@@ -2818,6 +2915,7 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
     swiglu_limit: float,
     shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None,
     prepared: A4W4PreparedRouting | None,
+    warm_variants: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, None]:
     """Run the dynamic-MXFP4 A4W4 SiLU MoE on N16-bank weights.
 
@@ -2847,6 +2945,11 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
             (``prepare_gluon_mxfp4_a4w4_moe_routing_gfx950``), filled by an
             earlier launch (a fused router, whose expert ids are all in
             ``[0, E)``), or None to run the prep launch.
+        warm_variants: Also run this launch once for every compiled variant
+            a smaller row count selects (the stage choice, the panel, the
+            power-of-two route and sort-block bounds and the column chunk
+            follow the row count), over the leading rows of these inputs,
+            so no batch of up to ``M`` rows compiles while serving.
 
     Returns:
         With ``do_finalize``, the ``[M, H]`` BF16 output: each token's BF16
@@ -2882,6 +2985,20 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
     )
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.to(torch.float32).contiguous()
+    if warm_variants:
+        _warm_launch_variants(
+            x,
+            w13,
+            w13_scale,
+            w2,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            do_finalize,
+            swiglu_limit,
+            shared,
+            shape,
+        )
     decode = _use_decode_stages(shape.num_routes, num_experts, hidden)
     panel = _route_panel(shape.num_routes, num_experts, hidden, inter)
     if prepared is not None and (

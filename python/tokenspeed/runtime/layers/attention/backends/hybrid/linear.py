@@ -346,9 +346,13 @@ class HybridLinearAttnBackend(AttentionBackend):
     ):
         layer_id = layer.layer_id if layer else kwargs["layer_id"]
         backend = self._backend_for_layer(layer_id)
+        # A full-attention layer arrives from PagedAttention.attend, which
+        # owns that layer's break (or records it inline); only the
+        # linear-attention layers break here.
         forward = (
             self._forward
-            if backend.prefill_metadata_is_capture_ready and self.step_counter is None
+            if backend is self.full_attn_backend
+            or (backend.prefill_metadata_is_capture_ready and self.step_counter is None)
             else self._forward_break
         )
         return forward(

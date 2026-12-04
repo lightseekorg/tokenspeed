@@ -23,13 +23,20 @@
 Each stage serves every row of the launch. B1 runs all rows as MFMA rows and
 reads each weight once. B3 runs one task per (row, value head).
 
-* projection (B1), 256 tasks of 64 rows of ``in_proj_qkvzba`` (BF16, 320
-  KiB a task, or weight-only FP8: E4M3 rows widened to BF16, each FP32 sum
-  times its row scale) on the BF16 mixed row. Tasks 0-159 own the ``q | k | v``
-  channels and apply the depthwise causal conv: ``silu(w . [s0, s1, s2,
-  x])``. Its per-slot state ``[QKV, 3]`` (channel-major BF16) becomes ``[s1,
-  s2, x]``. Tasks 160-255 own ``z`` and each also computes one of the 96
-  ``in_proj_b | in_proj_a`` logits.
+The plan's dimensions (``dims.DeltaDims``) give the heads: ``KEY_HEADS`` key
+and ``VALUE_HEADS`` value heads of 128, ``QKV = (2 KEY_HEADS + VALUE_HEADS)
+128`` conv channels (Qwen3.8-Flash-Next: 16, 48, 10240; Qwen4-35B-A3B: 16,
+32, 8192).
+
+* projection (B1), ``(QKV + VALUE) / 64`` tasks of 64 rows of
+  ``in_proj_qkvzba`` (BF16, ``128 HIDDEN`` bytes a task, or weight-only FP8:
+  E4M3 rows widened to BF16, each FP32 sum times its row scale) on the BF16
+  mixed row. Tasks ``0 .. QKV / 64 - 1`` own the ``q | k | v`` channels and
+  apply the depthwise causal conv: ``silu(w . [s0, s1, s2, x])``. Its
+  per-slot state ``[QKV, 3]`` (channel-major BF16) becomes ``[s1, s2, x]``.
+  The other tasks own ``z`` and each also computes one of the ``2
+  VALUE_HEADS`` ``in_proj_b | in_proj_a`` logits (a z task's 64 rows are
+  half a value head, so there are as many z tasks as logits).
 * recurrence (B3), one task per value head. The task runs the gated delta
   rule on the head's FP32 state ``[V, K]``. It reads the state from the
   slot's input page and writes it to the slot's output page. Then it runs the
@@ -55,46 +62,60 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import EPS, HIDDEN
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import hc
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import (
+    EPS,
+    GDN_HEAD,
+    TILE_ROWS,
+    DeltaDims,
+)
 
-KEY_HEADS = gl.constexpr(16)
-VALUE_HEADS = gl.constexpr(48)
-HEAD = gl.constexpr(128)
-KEY = gl.constexpr(2048)  # KEY_HEADS * HEAD
-VALUE = gl.constexpr(6144)  # VALUE_HEADS * HEAD
-QKV = gl.constexpr(10240)  # conv channels: q | k | v
+HEAD = gl.constexpr(GDN_HEAD)
 CONV = gl.constexpr(4)
-ROWS = gl.constexpr(64)  # projection rows of a B1 task
-CONV_TASKS = gl.constexpr(160)  # QKV / ROWS
-PROJ_TASKS = gl.constexpr(256)  # (QKV + VALUE) / ROWS
+ROWS = gl.constexpr(TILE_ROWS)  # projection rows of a B1 task
 # B1 slots of the z tasks (each also computes a b / a logit from the BF16
 # rows, the slowest B1 work). With B1 at base 0 they take the CTAs before
 # A2's (base 176): those start B1 at launch or after A1, not after A2.
 Z_FIRST = gl.constexpr(80)
 SCALE = gl.constexpr(0.08838834764831845)  # HEAD ** -0.5
 
-REGIONS = (
-    ("qkvz", 8192),  # BF16 pairs: conv(q | k | v), then z
-    ("ba", 96),  # in_proj_b then in_proj_a logits (f32 of BF16 values)
-    ("obf", 3072),  # BF16 pairs of the normed, gated output
-)
+
+def regions(dims: DeltaDims) -> tuple[tuple[str, int], ...]:
+    """The mailbox regions of B1 and B3."""
+    return (
+        # BF16 pairs of conv(q | k | v), then z.
+        ("qkvz", (dims.qkv + dims.value_dim) // 2),
+        # The in_proj_b then in_proj_a logits (FP32 of BF16 values).
+        ("ba", 2 * dims.value_heads),
+        # BF16 pairs of the normed, gated output.
+        ("obf", dims.value_dim // 2),
+    )
 
 
-def stages(bases: dict[str, int], rows: int, chain: int, X: str) -> tuple[Stage, ...]:
+def unsupported(dims: DeltaDims) -> list[str]:
+    """The preconditions of B1's slot map that ``dims`` breaks."""
+    if dims.conv_tasks < Z_FIRST:
+        return [f"{dims.conv_tasks} B1 conv tasks: fewer than Z_FIRST ({Z_FIRST})"]
+    return []
+
+
+def stages(
+    bases: dict[str, int], rows: int, chain: int, X: str, dims: DeltaDims
+) -> tuple[Stage, ...]:
     """B1 and B3, placed by ``bases``. ``X`` is the region prefix of the
     mixed row (the attention mixer's)."""
     b1, b3 = placement(bases, ("b1", "b3"))
     return (
         Stage(
             "b1",
-            int(PROJ_TASKS),
+            dims.proj_tasks,
             b1,
             reads=(X + "xbf",),
             writes=("qkvz", "ba"),
         ),
         Stage(
             "b3",
-            int(VALUE_HEADS) * (rows // chain),
+            dims.value_heads * (rows // chain),
             b3,
             reads=("qkvz", "ba"),
             writes=("obf",),
@@ -155,15 +176,15 @@ def projection_stage(mb, task, weights, state, X: gl.constexpr, STAGE: gl.conste
     :class:`State`. ``X`` is the region prefix of the mixed row, the attention
     mixer's ``a_``."""
     mb.stamp(STAGE, trace.START)
-    work = _slot_work(task)
-    tiles = _projection_issue(work, weights)
+    work = _slot_work(task, mb.plan)
+    tiles = _projection_issue(work, weights, mb.plan)
     _projection_finish(mb, work, tiles, weights, state, X, STAGE)
 
 
-def slot_work_host(slot: int) -> int:
+def slot_work_host(slot: int, dims: DeltaDims) -> int:
     """:func:`_slot_work` on the host."""
-    z_first, conv_tasks = int(Z_FIRST), int(CONV_TASKS)
-    z_tasks = int(PROJ_TASKS) - conv_tasks
+    z_first, conv_tasks = int(Z_FIRST), dims.conv_tasks
+    z_tasks = dims.proj_tasks - conv_tasks
     if slot < z_first:
         return slot
     if slot < z_first + z_tasks:
@@ -172,10 +193,12 @@ def slot_work_host(slot: int) -> int:
 
 
 @gluon.jit
-def _slot_work(slot):
+def _slot_work(slot, PLAN: gl.constexpr):
     """The B1 task (conv tasks first, then z) that runs in plan slot
     ``slot``: z in slots ``Z_FIRST ..``, conv in the others."""
-    Z_TASKS: gl.constexpr = PROJ_TASKS - CONV_TASKS
+    D: gl.constexpr = schedule.dims(PLAN)
+    CONV_TASKS: gl.constexpr = D.conv_tasks
+    Z_TASKS: gl.constexpr = D.proj_tasks - CONV_TASKS
     return gl.where(
         slot < Z_FIRST,
         slot,
@@ -201,8 +224,8 @@ def projection_recurrence_stage(
     loads right after B1's weight loads, at launch, not after B1 ends.
     """
     mb.stamp("b1", trace.START)
-    b1_task = _slot_work(b1_task)
-    tiles = _projection_issue(b1_task, weights)
+    b1_task = _slot_work(b1_task, mb.plan)
+    tiles = _projection_issue(b1_task, weights, mb.plan)
     gl.amd.hint.sched_barrier()
     head_state, a_bias, neg_a, norm = _recurrence_issue(
         b3_task, weights, state, b3_request
@@ -216,10 +239,12 @@ def projection_recurrence_stage(
 
 
 @gluon.jit
-def _projection_issue(task, weights):
+def _projection_issue(task, weights, PLAN: gl.constexpr):
     """Issue B1 task ``task``'s weight loads: 4 16-row blocks, each split
-    over two waves along K (320 KiB per task, half of it for FP8), and
-    their row scales for an FP8 weight. Returns ``(tiles, scales)``."""
+    over two waves along K (``128 HIDDEN`` bytes per task, half of it for
+    FP8), and their row scales for an FP8 weight. Returns ``(tiles,
+    scales)``."""
+    HIDDEN: gl.constexpr = schedule.dims(PLAN).hidden
     tiles = bf16.load_weight_tiles(
         weights.qkvz_w,
         nb0=task * (ROWS // 16),
@@ -248,6 +273,12 @@ def _projection_finish(
     row scales of :func:`_projection_issue`), for every row."""
     tiles, scales = tiles
     conv_w = weights.conv_w
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HIDDEN: gl.constexpr = D.hidden
+    QKV: gl.constexpr = D.qkv
+    VALUE: gl.constexpr = D.value_dim
+    CONV_TASKS: gl.constexpr = D.conv_tasks
+    GP: gl.constexpr = D.group_slots
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
     if task < CONV_TASKS:
@@ -308,11 +339,9 @@ def _projection_finish(
         # logit reads the rows from LDS, one at a time: a register copy of
         # every row would spill next to the GEMV's 320 KiB of weights.
         row = task - CONV_TASKS
-        kl: gl.constexpr = gl.BlockedLayout(
-            [1, 1, 8], [1, 16, 4], [1, gl.num_warps(), 1], [2, 1, 0]
-        )
+        kl: gl.constexpr = hc.stream_layout(gl.num_warps(), GP)
         wl: gl.constexpr = gl.SliceLayout(0, kl)
-        kit = gl.arange(0, 128, gl.SliceLayout(1, wl))[:, None]
+        kit = gl.arange(0, GP, gl.SliceLayout(1, wl))[:, None]
         k = gl.arange(0, 32, gl.SliceLayout(0, wl))[None, :]
         on = kit < HIDDEN // 32
         # Row r of the tiled weight (weights.bf16_tiles): k-iteration i at
@@ -484,6 +513,11 @@ def _recurrence_finish(
     """B3 task ``task`` of ``request`` after :func:`_recurrence_issue`: poll
     every token's inputs, then update and publish token by token."""
     replay = state.replay
+    D: gl.constexpr = schedule.dims(mb.plan)
+    KEY: gl.constexpr = D.key_dim
+    QKV: gl.constexpr = D.qkv
+    VALUE_HEADS: gl.constexpr = D.value_heads
+    KEY_HEADS: gl.constexpr = D.key_heads
     N: gl.constexpr = schedule.chain(mb.plan)
     NP: gl.constexpr = triton.next_power_of_2(N)
     first = request * N
@@ -574,16 +608,23 @@ def _recurrence_finish(
         # (before the L2 norm), then the raw a and b. The stores issue last:
         # a later wait for a load would wait for them too (vmcnt counts
         # stores).
-        _store_replay(state, first, vh, kh, qk, vz_all, a_all, b_all, th, N)
+        _store_replay(state, first, vh, kh, qk, vz_all, a_all, b_all, th, N, mb.plan)
     mb.stamp(STAGE, trace.END)
 
 
 @gluon.jit
-def _store_replay(state, first, vh, kh, qk, vz, a, b, tok, N: gl.constexpr):
+def _store_replay(
+    state, first, vh, kh, qk, vz, a, b, tok, N: gl.constexpr, PLAN: gl.constexpr
+):
     """Store every token's ``[k | v | a | b]`` of value head ``vh`` (key
     head ``kh``) in TokenSpeed's replay payload. ``qk`` and ``vz`` are the
     polled ``[token, 2, 128]`` values, ``a`` and ``b`` the ``[token]``
     logits (index ``tok``)."""
+    D: gl.constexpr = schedule.dims(PLAN)
+    KEY: gl.constexpr = D.key_dim
+    VALUE: gl.constexpr = D.value_dim
+    VALUE_HEADS: gl.constexpr = D.value_heads
+    KEY_HEADS: gl.constexpr = D.key_heads
     ql: gl.constexpr = qk.type.layout
     tq = gl.arange(0, qk.shape[0], gl.SliceLayout(1, gl.SliceLayout(2, ql)))
     hq = gl.arange(0, 2, gl.SliceLayout(0, gl.SliceLayout(2, ql)))

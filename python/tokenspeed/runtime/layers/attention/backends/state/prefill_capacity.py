@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 from abc import abstractmethod
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -42,8 +43,10 @@ from tokenspeed.runtime.layers.attention.backends.state.mamba import (
     MambaAttnBackend,
     MambaForwardMetadata,
 )
+from tokenspeed.runtime.layers.attention.backends.state.utils import zero_rows_from
+from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.tensor import upload_packed
-from tokenspeed.runtime.utils.triton import tl, triton
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.configs.base import (
@@ -132,59 +135,7 @@ class CapacityPrefillMetadata(MambaForwardMetadata):
         boundary, which the refresh pads with the live total), never from a
         Python int the capture would freeze.
         """
-        live_total = self.query_start_loc[-1:]
-        for tensor in tensors:
-            if tensor is not None:
-                _zero_rows_from(tensor, live_total)
-
-
-_ZERO_ROWS_BLOCK = 1024
-
-
-# The grid is the row count and the live total is read on device, so neither
-# compiles a variant. The bound is the last of a shape's boundaries: its
-# address alignment follows the request count, so it stays out of the compile
-# key. row_stride and num_cols are model widths, fixed per scrubbed input.
-@triton.jit(do_not_specialize_on_alignment=["live_ptr"])
-def _zero_rows_from_kernel(ptr, live_ptr, row_stride, num_cols, BLOCK: tl.constexpr):
-    # One program per row: live rows only read the bound, so an unpadded
-    # forward writes nothing. The row offset grows with the token count, so it
-    # is int64; offsets inside a row stay int32.
-    row = tl.program_id(0)
-    if row >= tl.load(live_ptr):
-        base = ptr + row.to(tl.int64) * row_stride
-        for start in range(0, num_cols, BLOCK):
-            cols = start + tl.arange(0, BLOCK)
-            tl.store(
-                base + cols,
-                tl.zeros([BLOCK], dtype=ptr.dtype.element_ty),
-                mask=cols < num_cols,
-            )
-
-
-def _zero_rows_from(tensor: torch.Tensor, live_total: torch.Tensor) -> None:
-    """Zero ``tensor``'s rows from the device bound ``live_total[0]`` onward.
-
-    A masked fill over the whole tensor would rewrite every live row too, for
-    each scrubbed input of every layer; this touches the padding rows only.
-    Host tensors and rows whose trailing dims are not contiguous keep the
-    masked fill.
-    """
-    rows = tensor.shape[0]
-    if rows == 0:
-        return
-    if not tensor.is_cuda or (tensor.dim() > 1 and not tensor[0].is_contiguous()):
-        index = torch.arange(rows, device=tensor.device)
-        padding = (index >= live_total).view(-1, *([1] * (tensor.dim() - 1)))
-        tensor.masked_fill_(padding, 0)
-        return
-    _zero_rows_from_kernel[(rows,)](
-        tensor,
-        live_total,
-        tensor.stride(0),
-        tensor.numel() // rows,
-        BLOCK=_ZERO_ROWS_BLOCK,
-    )
+        zero_rows_from(self.query_start_loc[-1:], *tensors)
 
 
 def _capacity_metadata(source, bucket, checkpoints):
@@ -491,6 +442,14 @@ class CapacityPrefillBackend(MambaAttnBackend):
         # checkpoint scan scratch every shape shares; None before a capture.
         self._prefill_graph_max_tokens: int | None = None
         self._checkpoint_states: torch.Tensor | None = None
+        # Lazily grown storage has no caller's region around it, like the
+        # shared workspace pool's growth.
+        device_type = torch.device(self.device).type
+        self._memory_saver = TorchMemorySaverAdapter.create(
+            enable=device_type in ("cuda", "npu")
+            and global_server_args_dict["enable_memory_saver"],
+            device=device_type,
+        )
 
     def init_prefill_graph_state(self, max_num_tokens: int, max_bs: int) -> None:
         # The orchestrator releases old graphs first; these are execution buffers, not state pages.
@@ -522,11 +481,14 @@ class CapacityPrefillBackend(MambaAttnBackend):
             # on the old one keep it.
             widest = max(token_capacity, self._prefill_graph_max_tokens or 0)
             ssm_states = self._state_components(self._state_layer_ids()[0])[1]
-            self._checkpoint_states = torch.empty(
-                (max(1, widest // interval), *ssm_states.shape[1:]),
-                dtype=self._prefill_checkpoint_dtype(ssm_states.dtype),
-                device=self.device,
-            )
+            # Captured scans keep writing here, so it keeps its address
+            # across a memory release, including when a later shape regrows it.
+            with self._retained_storage_region():
+                self._checkpoint_states = torch.empty(
+                    (max(1, widest // interval), *ssm_states.shape[1:]),
+                    dtype=self._prefill_checkpoint_dtype(ssm_states.dtype),
+                    device=self.device,
+                )
         return CapacityCheckpointLayout(
             every_n_tokens=interval,
             states=self._checkpoint_states,
@@ -536,6 +498,15 @@ class CapacityPrefillBackend(MambaAttnBackend):
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         super()._publish_cache_pool(cache_pool)
         self._reset_prefill_metadata()
+
+    def _retained_storage_region(self) -> AbstractContextManager[object]:
+        """Memory-saver scope for storage that outlives a forward.
+
+        Retained shapes and the checkpoint scratch are read by captured
+        graphs, so they live in the attention-state region: ``weights``
+        release unmaps them and resume restores their addresses and contents.
+        """
+        return self._memory_saver.named_region("attention_state")
 
     @property
     def prefill_metadata_is_capture_ready(self) -> bool:
@@ -591,21 +562,24 @@ class CapacityPrefillBackend(MambaAttnBackend):
         actual_bs = source.extend_seq_lens_cpu.numel()
         if actual_bs > bs or (actual_bs != bs and (capture or retained is None)):
             raise ValueError("request padding requires an existing captured capacity")
-        target = prepare_capacity_prefill_metadata(
-            source,
-            token_capacity,
-            retained,
-            checkpoints=self._checkpoint_layout(token_capacity),
-            allow_empty_slots=self.prefill_graph_allows_empty_slots,
-        )
-        if retained is None:
-            target.prefill_scan_plan = self._build_prefill_scan_plan(
-                target.scan_query_start_loc
+        # Only startup capture retains storage; other forwards build theirs
+        # for one use, in the ordinary allocator.
+        with self._retained_storage_region() if capture else nullcontext():
+            target = prepare_capacity_prefill_metadata(
+                source,
+                token_capacity,
+                retained,
+                checkpoints=self._checkpoint_layout(token_capacity),
+                allow_empty_slots=self.prefill_graph_allows_empty_slots,
             )
-        else:
-            self._refresh_prefill_scan_plan(
-                target.scan_query_start_loc, retained.prefill_scan_plan
-            )
+            if retained is None:
+                target.prefill_scan_plan = self._build_prefill_scan_plan(
+                    target.scan_query_start_loc
+                )
+            else:
+                self._refresh_prefill_scan_plan(
+                    target.scan_query_start_loc, retained.prefill_scan_plan
+                )
         if capture:
             # Only startup grows retained storage; serving never captures.
             self._prefill_metadata[key] = target

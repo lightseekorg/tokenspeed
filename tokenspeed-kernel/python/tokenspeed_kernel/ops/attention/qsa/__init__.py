@@ -29,7 +29,11 @@ from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.registry import KernelRegistry
-from tokenspeed_kernel.selection import resolve_kernel_override, select_kernel
+from tokenspeed_kernel.selection import (
+    NoKernelFoundError,
+    resolve_kernel_override,
+    select_kernel,
+)
 from tokenspeed_kernel.signature import (
     MXFP8_BLOCK_SCALE,
     NVFP4_BLOCK_SCALE,
@@ -904,6 +908,105 @@ def qwen4_exp_qsa_block_topk(
     )
 
 
+# Kernels that size their launches from tensor shapes alone and read every
+# per-row bound (request, logical position, complete blocks, selected slots)
+# on device. A graph captured at a fixed row count stays valid when the rows'
+# metadata is rewritten in place; host-planned kernels (request offsets from
+# the host, per-call scratch sized from host lengths) are not listed.
+_DEVICE_BOUNDS_PREFILL_KERNELS = frozenset(
+    {
+        "gluon_qsa_sparse_attention_gfx950",
+        "gluon_qsa_block_scores_gfx950",
+        "gluon_qsa_block_topk_select_gfx950",
+        "gluon_qsa_block_topk_stream_gfx950",
+    }
+)
+
+
+def qsa_prefill_capturable(
+    q_dtype: torch.dtype,
+    kv_cache_dtype: torch.dtype,
+    index_dtype: torch.dtype,
+    *,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    value_head_dim: int,
+) -> bool:
+    """Whether a CUDA graph can capture QSA prefill at a fixed row count.
+
+    QSA prefill is the indexer's block selection (``qwen4_exp_qsa_block_topk``
+    on either path) and ``qsa_sparse_attention`` over the selected slots. The
+    kernels selected for this geometry must size their launches from the row
+    count and the page-table width alone and read each row's request,
+    position and complete-block count on device, so a graph replayed with
+    rewritten row metadata (live rows first, then padding rows with no
+    complete block and no selectable slot) stays valid. Padding rows select
+    nothing and attend to nothing.
+
+    Args:
+        q_dtype: Attention query dtype.
+        kv_cache_dtype: Attention KV-cache dtype.
+        index_dtype: Indexer query and compressed-key dtype.
+        num_q_heads: Attention query heads per rank.
+        num_kv_heads: Attention KV heads per rank.
+        head_dim: Attention query/key head dimension.
+        value_head_dim: Attention value head dimension.
+
+    Returns:
+        ``True`` when every kernel selected for QSA prefill can be captured
+        that way.
+    """
+    probe_q = torch.empty(0, dtype=q_dtype, device="meta")
+    probe_kv = torch.empty(0, dtype=kv_cache_dtype, device="meta")
+    index_signature = format_signature(
+        query=dense_tensor_format(index_dtype),
+        key_cache=dense_tensor_format(index_dtype),
+    )
+    try:
+        selected = (
+            select_kernel(
+                "attention",
+                "qsa_sparse_attention",
+                _attention_format_signature(
+                    q=probe_q, k_cache=probe_kv, v_cache=probe_kv
+                ),
+                traits={
+                    "num_q_heads": num_q_heads,
+                    "num_kv_heads": num_kv_heads,
+                    "head_dim": head_dim,
+                    "value_head_dim": value_head_dim,
+                    "equal_head_dims": head_dim == value_head_dim,
+                    "is_decode": False,
+                    "has_sparse_metadata": True,
+                    "q_heads_per_kv": num_q_heads // num_kv_heads,
+                },
+            ),
+            select_kernel(
+                "attention",
+                "qsa_block_scores",
+                index_signature,
+                features=frozenset({"logits"}),
+            ),
+            select_kernel(
+                "attention",
+                "qsa_block_topk_select",
+                format_signature(logits=dense_tensor_format(torch.float32)),
+                features=frozenset({"logits"}),
+            ),
+            select_kernel(
+                "attention",
+                "qsa_block_topk_stream",
+                index_signature,
+                traits={"supported_layout": False},
+                features=frozenset({"stream"}),
+            ),
+        )
+    except NoKernelFoundError:
+        return False
+    return all(kernel.name in _DEVICE_BOUNDS_PREFILL_KERNELS for kernel in selected)
+
+
 # Backend registration (side-effect imports)
 # isort: off
 import tokenspeed_kernel.ops.attention.qsa.cuda  # noqa: E402,F401
@@ -923,6 +1026,7 @@ __all__ = [
     "qsa_block_scores",
     "qsa_block_topk_select",
     "qsa_block_topk_stream",
+    "qsa_prefill_capturable",
     "qsa_prefill_reads_fp8_cache",
     "qsa_sparse_attention",
     "QSASparseMetadata",

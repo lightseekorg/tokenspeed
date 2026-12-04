@@ -36,8 +36,21 @@ if current_platform().is_amd:
         launch_gluon_qsa_block_scores_gfx950,
         launch_gluon_qsa_block_topk_select_gfx950,
         launch_gluon_qsa_block_topk_stream_gfx950,
+        launch_gluon_qsa_sparse_attention_decode_gfx950,
         launch_gluon_qsa_sparse_attention_gfx950,
+        launch_gluon_qsa_sparse_attention_prefill_gfx950,
     )
+
+    # Smallest FP32 score bytes of one streamed chunk. The selection runs one
+    # program per row, each limited by the loads one CU keeps in flight, so a
+    # chunk of a few hundred rows (a 32 MiB budget over a long context) leaves
+    # most CUs idle and its time grows with the context. Chunks of a few
+    # thousand rows keep every CU busy: at 512k tokens, 4096-row chunks select
+    # 5x faster than 85-row ones (ops/README.md, "gfx950 QSA indexer"). Kept
+    # below 2 GiB: Triton compiles a second variant of the kernels for scores
+    # in a buffer of 2 GiB or more (the allocator rounds one just under up to
+    # it), which would JIT-compile while serving.
+    _STREAM_CHUNK_BYTES = 3 << 29
 
     @register_kernel(
         "attention",
@@ -67,6 +80,140 @@ if current_platform().is_amd:
     )
     def gluon_qsa_sparse_attention_gfx950(*args, **kwargs):
         return launch_gluon_qsa_sparse_attention_gfx950(*args, **kwargs)
+
+    # Prefill rows: a workgroup gathers the union of eight consecutive rows'
+    # selected blocks once (ops/README.md, "gfx950 QSA sparse attention for
+    # prefill rows"). Decode keeps the per-row kernel above, as do small
+    # prefills, where it splits each row's slots over workgroups.
+    @register_kernel(
+        "attention",
+        "qsa_sparse_attention",
+        name="gluon_qsa_sparse_attention_prefill_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=dense_tensor_format(torch.bfloat16),
+                    k_cache=dense_tensor_format(cache_dtype),
+                    v_cache=dense_tensor_format(cache_dtype),
+                )
+                for cache_dtype in (torch.bfloat16, torch.float8_e4m3fn)
+            }
+        ),
+        traits={
+            "batch_size_min": frozenset({512}),
+            "block_size": frozenset({4}),
+            "has_sparse_metadata": frozenset({True}),
+            "head_dim": frozenset({256}),
+            "is_decode": frozenset({False}),
+            "q_heads_per_kv": frozenset({8}),
+            "value_head_dim": frozenset({256}),
+        },
+        features=frozenset({"qsa_sparse_metadata"}),
+        priority=Priority.SPECIALIZED + 1,
+    )
+    def gluon_qsa_sparse_attention_prefill_gfx950(
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        selected_slots: torch.Tensor,
+        *,
+        scale: float,
+        max_seqlen_q: int | None,
+        metadata_capacity_rows: int | None,
+        k_scale: float | torch.Tensor | None,
+        v_scale: float | torch.Tensor | None,
+        sparse_metadata,
+    ) -> torch.Tensor:
+        # The logical metadata only supplies the slot layout: blocks of
+        # ``block_size`` consecutive slots within a page. The slots are the
+        # source of truth, and no workspace is kept.
+        del max_seqlen_q, metadata_capacity_rows
+        return launch_gluon_qsa_sparse_attention_prefill_gfx950(
+            q,
+            k_cache,
+            v_cache,
+            selected_slots,
+            scale=scale,
+            block_size=sparse_metadata.block_size,
+            page_size=sparse_metadata.page_size,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
+
+    # Speculative decode rows: a workgroup gathers the union of one request's
+    # verify rows' selected blocks once (ops/README.md, "gfx950 QSA sparse
+    # attention for decode rows"). From 16 requests on: smaller batches are
+    # bound by latency, where building the union first costs more than the
+    # gathers it saves, and keep the per-row kernel, as do one-row drafts.
+    @register_kernel(
+        "attention",
+        "qsa_sparse_attention",
+        name="gluon_qsa_sparse_attention_decode_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=dense_tensor_format(torch.bfloat16),
+                    k_cache=dense_tensor_format(cache_dtype),
+                    v_cache=dense_tensor_format(cache_dtype),
+                )
+                for cache_dtype in (torch.bfloat16, torch.float8_e4m3fn)
+            }
+        ),
+        traits={
+            "batch_size_min": frozenset({16}),
+            "block_size": frozenset({4}),
+            "block_topk": frozenset({512}),
+            "has_sparse_metadata": frozenset({True}),
+            "head_dim": frozenset({256}),
+            "is_decode": frozenset({True}),
+            "q_heads_per_kv": frozenset({8}),
+            "q_len": frozenset({2, 4, 8}),
+            "value_head_dim": frozenset({256}),
+        },
+        features=frozenset({"qsa_sparse_metadata"}),
+        priority=Priority.SPECIALIZED + 1,
+    )
+    def gluon_qsa_sparse_attention_decode_gfx950(
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        selected_slots: torch.Tensor,
+        *,
+        scale: float,
+        max_seqlen_q: int | None,
+        metadata_capacity_rows: int | None,
+        k_scale: float | torch.Tensor | None,
+        v_scale: float | torch.Tensor | None,
+        sparse_metadata,
+    ) -> torch.Tensor:
+        # Rows come in runs of max_seqlen_q per request (uniform decode). The
+        # logical blocks only find the blocks a request's rows share; the
+        # slots are the source of truth, and no workspace is kept.
+        del metadata_capacity_rows
+        return launch_gluon_qsa_sparse_attention_decode_gfx950(
+            q,
+            k_cache,
+            v_cache,
+            selected_slots,
+            sparse_metadata.selected_blocks,
+            scale=scale,
+            query_rows=max_seqlen_q,
+            block_size=sparse_metadata.block_size,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
 
     @register_kernel(
         "attention",
@@ -184,14 +331,16 @@ if current_platform().is_amd:
             complete_blocks,
             page_size=page_size,
             block_topk=block_topk,
-            max_partial_bytes=max_partial_bytes,
+            max_partial_bytes=max(max_partial_bytes, _STREAM_CHUNK_BYTES),
         )
 
     __all__ = [
         "gluon_qsa_block_scores_gfx950",
         "gluon_qsa_block_topk_select_gfx950",
         "gluon_qsa_block_topk_stream_gfx950",
+        "gluon_qsa_sparse_attention_decode_gfx950",
         "gluon_qsa_sparse_attention_gfx950",
+        "gluon_qsa_sparse_attention_prefill_gfx950",
     ]
 else:
     __all__ = []

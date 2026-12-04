@@ -157,8 +157,13 @@ def test_gdn_staged_verify_writes_each_position_to_its_own_row(
     assert int(rows.max()) < call["initial_state"].shape[0]
 
 
-# Value heads per rank: Qwen3.8-Flash-Next's 48 GDN value heads split over TP.
-_PROFILE_VALUE_HEADS = [("qwen38_flash_tp1", 48), ("qwen38_flash_tp2", 24)]
+# Value heads per rank: Qwen3.8-Flash-Next's 48 GDN value heads split over TP,
+# and Qwen4-35B-A3B's 32 at TP1.
+_PROFILE_VALUE_HEADS = [
+    ("qwen38_flash_tp1", 48),
+    ("qwen38_flash_tp2", 24),
+    ("qwen4_tp1", 32),
+]
 
 
 @pytest.mark.parametrize("model_profile, value_heads", _PROFILE_VALUE_HEADS)

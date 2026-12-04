@@ -150,6 +150,17 @@ def set_gated_residual_workspace_region(
     _WORKSPACE_REGION = region
 
 
+def gated_residual_workspace_region() -> AbstractContextManager[object]:
+    """Enter the registered persistent-workspace scope (see
+    :func:`set_gated_residual_workspace_region`).
+
+    Every backend of the gated hyper-connection mix allocates its
+    process-wide workspaces inside it, so the runtime's one registration
+    covers CuTe and gfx950 alike.
+    """
+    return _WORKSPACE_REGION()
+
+
 def _workspace_for_plan(
     device: torch.device,
     projection_rows: int,
@@ -200,7 +211,7 @@ def _workspace_for_plan(
                     > _MAX_LAYOUT_BYTES
                 ):
                     raise ValueError("fused CuTe HC workspace exceeds 32-bit offsets")
-                with torch.inference_mode(False), _WORKSPACE_REGION():
+                with torch.inference_mode(False), gated_residual_workspace_region():
                     workspace = _workspace_tensors(
                         device,
                         partial_stride,

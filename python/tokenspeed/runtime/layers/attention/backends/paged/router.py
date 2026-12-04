@@ -52,7 +52,6 @@ from typing import TYPE_CHECKING
 import torch
 from tokenspeed_kernel.ops.kvcache.triton import compact_window_rows
 
-from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
 from tokenspeed.runtime.layers.attention.backends.base import (
     AttentionBackend,
     PrefillRequestLayout,
@@ -1068,7 +1067,6 @@ class CacheGroupRouter(AttentionBackend):
     def query_dtype(self, layer, forward_mode, activation):
         return self._leaf_for(layer).query_dtype(layer, forward_mode, activation)
 
-    @break_point
     def forward(
         self,
         q: torch.Tensor,
@@ -1082,6 +1080,9 @@ class CacheGroupRouter(AttentionBackend):
         record_kv_cache: bool | None = None,
         **kwargs,
     ):
+        # No break here: a paged layer's core attention arrives from
+        # PagedAttention.attend, which owns its breakable-graph break (or
+        # records it inline when its metadata is capture-ready).
         # No ambient-ctx override: a MIXED round's halves pass sub-context modes this must honor.
         assert not save_kv_cache, _PREWRITTEN
         leaf = self._leaf_for(layer)

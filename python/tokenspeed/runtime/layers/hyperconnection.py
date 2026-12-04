@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.layernorm import (
 )
 from tokenspeed_kernel.ops.residual import (
     gated_residual_combine,
+    gated_residual_finalize_combine_norm,
     gated_residual_mix,
     pad_gated_residual_projection_weight,
     prepare_gated_residual_up_weight,
@@ -40,6 +41,10 @@ from tokenspeed_kernel.ops.residual import (
 )
 from torch import nn
 
+from tokenspeed.runtime.layers.moe.deferred_output import (
+    DeferredSharedGateMoEOutput,
+    finalized,
+)
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
@@ -317,11 +322,13 @@ class GatedResidualSimple(nn.Module):
             inject_logits,
         )
 
-    def combine(self, block_output: torch.Tensor, residuals) -> torch.Tensor:
+    def combine(
+        self, block_output: torch.Tensor | DeferredSharedGateMoEOutput, residuals
+    ) -> torch.Tensor:
         """Inject one sublayer output back into every residual branch."""
         hyper_input, _, inject_logits = residuals
         return gated_residual_combine(
-            block_output,
+            finalized(block_output),
             hyper_input,
             inject_logits,
             self.hc_count,
@@ -329,12 +336,13 @@ class GatedResidualSimple(nn.Module):
         ).to(self.config.params_dtype)
 
     def combine_norm(
-        self, block_output: torch.Tensor, residuals
+        self, block_output: torch.Tensor | DeferredSharedGateMoEOutput, residuals
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Fuse the preceding sublayer's injection with this mixer's norm.
 
         Args:
-            block_output: Preceding sublayer output, shaped ``[..., hidden_size]``.
+            block_output: Preceding sublayer output, shaped ``[..., hidden_size]``,
+                or a deferred MoE output, whose finalize joins this launch.
             residuals: Residual tuple from the preceding mixer's :meth:`mix`.
                 The sublayer must have already consumed these residual streams,
                 so they can be preloaded before waiting for its output under PDL.
@@ -345,6 +353,21 @@ class GatedResidualSimple(nn.Module):
             tensors to :meth:`mix` to avoid a separate normalization launch.
         """
         hyper_input, _, inject_logits = residuals
+        if isinstance(block_output, DeferredSharedGateMoEOutput):
+            return gated_residual_finalize_combine_norm(
+                block_output.route_outputs,
+                block_output.route_rows,
+                block_output.route_weights,
+                block_output.moe_input,
+                block_output.shared_gate_weight,
+                block_output.shared_output,
+                hyper_input,
+                inject_logits,
+                self.hc_norm.weight,
+                self.hc_count,
+                self.hidden_size,
+                self.hc_norm.variance_epsilon,
+            )
         return gated_residual_combine_norm(
             block_output,
             hyper_input,

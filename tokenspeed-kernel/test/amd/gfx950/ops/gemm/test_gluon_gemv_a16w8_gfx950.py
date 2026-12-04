@@ -304,3 +304,36 @@ def test_warmup_compiles_every_row_bucket_of_the_online_fp8_gemv():
                 out_dtype=torch.bfloat16,
                 quant="fp8",
             )
+
+
+# Qwen4-35B-A3B's TP1 FP8 projections and the most rows each takes the GEMV.
+_QWEN4_MAX_ROWS = {
+    (2048, 4096): 16,
+    (640, 2048): 32,
+    (12352, 2048): 20,
+    (9216, 2048): 20,
+}
+
+
+@pytest.mark.parametrize("n,k", list(_QWEN4_MAX_ROWS))
+def test_qwen4_projections_take_the_gemv_at_their_measured_rows(n, k):
+    """Selection through mm, and the weight-only product (no activation
+    rounding) inside the window; one row past it the skinny FP8 GEMM runs."""
+    top = _QWEN4_MAX_ROWS[(n, k)]
+    q, scale = _quantize(torch.randn(n, k, device="cuda") / k**0.5)
+    for m in (1, top, top + 1):
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        name = _mm_kernel_name(x, q, scale)
+        want = (
+            "gluon_mm_fp8_channel_gemv_gfx950"
+            if m <= top
+            else "gluon_mm_fp8_skinny_gfx950"
+        )
+        assert name == want, (m, name)
+        out = mm(
+            x, q.t(), B_scales=scale[:, None], out_dtype=torch.bfloat16, quant="fp8"
+        )
+        if m <= top:
+            torch.testing.assert_close(
+                out, _reference(x, q, scale), rtol=_RTOL[torch.bfloat16], atol=_ATOL
+            )

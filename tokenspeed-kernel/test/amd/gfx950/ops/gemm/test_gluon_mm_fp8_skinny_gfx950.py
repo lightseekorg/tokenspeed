@@ -36,11 +36,14 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8.skinny import (  # noqa: E402
 )
 
 _K = 8192
-# The configured weight shapes ([N, K]): Muse Spark's TP4 QKV slice, and
-# Qwen3.8-Flash-Next's GDN/attention output projection and QSA indexer.
-_SHAPES = ((4608, _K), (2560, 6144), (640, 2560))
-# The first row each takes.
-_FIRST = {shape: 17 for shape in _SHAPES}
+# The configured weight shapes ([N, K]): Muse Spark's TP4 QKV slice,
+# Qwen3.8-Flash-Next's GDN/attention output projection and QSA indexer, and
+# Qwen4-35B-A3B's TP1 output projection (GDN out_proj, attention o_proj),
+# merged GDN input projection, attention QKV and QSA indexer.
+_QWEN4 = ((2048, 4096), (12352, 2048), (9216, 2048), (640, 2048))
+_SHAPES = ((4608, _K), (2560, 6144), (640, 2560)) + _QWEN4
+# The first row each takes: Qwen4's decode rows start at one request.
+_FIRST = {shape: 1 if shape in _QWEN4 else 17 for shape in _SHAPES}
 _NAME = "gluon_mm_fp8_skinny_gfx950"
 
 
@@ -176,6 +179,9 @@ def test_refuses_problems_without_a_config():
     assert supports_gluon_mm_fp8_skinny_gfx950(17, 4608, _K)
     assert not supports_gluon_mm_fp8_skinny_gfx950(16, 4608, _K)
     assert not supports_gluon_mm_fp8_skinny_gfx950(129, 4608, _K)
+    assert supports_gluon_mm_fp8_skinny_gfx950(1, 12352, 2048)
+    assert not supports_gluon_mm_fp8_skinny_gfx950(129, 12352, 2048)
+    assert not supports_gluon_mm_fp8_skinny_gfx950(0, 12352, 2048)
     assert not supports_gluon_mm_fp8_skinny_gfx950(48, 1024, _K)
     assert not supports_gluon_mm_fp8_skinny_gfx950(48, 2304, _K)
     codes = torch.zeros(48, _K, device="cuda", dtype=torch.float8_e4m3fn)
@@ -276,7 +282,7 @@ def test_selected_inside_its_window_and_declined_outside(n, k):
         )
 
     streaming = frozenset({"weight_streaming"})
-    for m in (17, 48, 128):
+    for m in (_FIRST[(n, k)], 48, 128):
         assert name(m, None) == name(m, streaming) == _NAME
         out = mm(
             codes[:m].contiguous(),
@@ -290,7 +296,7 @@ def test_selected_inside_its_window_and_declined_outside(n, k):
             codes[:m].contiguous(), scales[:m].contiguous(), weight, weight_scales
         )
         assert torch.equal(_bits(out), _bits(named))
-    for m in (16, 129):
+    for m in (m for m in (_FIRST[(n, k)] - 1, 129) if m > 0):
         assert name(m, None) == "triton_mm_fp8_scaled"
         assert name(m, streaming) is None
     other, other_scales = prepare_fp8_channel_weight(
@@ -508,3 +514,46 @@ def test_same_rounding_class_as_the_scaled_fp8_gemm(n, k, m):
         )
         error = (out.double() - exact).abs()
         assert bool((error <= bound).all()), (override, float((error / bound).max()))
+
+
+def test_k_split_follows_the_shape_and_the_cus():
+    """One round of programs on the CUs decides the split: Qwen3.8's configured
+    splits (2, 6, 2) and Qwen4's (4 for the output projection, one slice for the
+    input projection and QKV, 2 for the indexer) are what the cost model
+    derives, and a smaller GPU takes more K slices of a wide weight."""
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8.skinny import _split_k
+
+    expected = {
+        (4608, _K): 2,
+        (2560, 6144): 6,
+        (640, 2560): 2,
+        (2048, 4096): 4,
+        (12352, 2048): 1,
+        (9216, 2048): 1,
+        (640, 2048): 2,
+    }
+    for (n, k), split in expected.items():
+        assert _split_k(n, k, 256) == split, (n, k)
+    # 144 column tiles cannot take two slices of a 128-CU GPU's one round.
+    assert _split_k(9216, 2048, 192) == 1
+    with pytest.raises(ValueError, match="no K split"):
+        _split_k(12352, 2048, 128)
+
+
+@pytest.mark.parametrize("n,k", [(12352, 2048), (9216, 2048)])
+def test_one_k_slice_stores_the_output_without_a_reduce(n, k):
+    """With one K slice the main kernel scales and stores BF16 itself: the
+    reduce is neither compiled nor launched, and warm-up skips it too."""
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8 import skinny
+
+    weight, weight_scales = prepare_fp8_channel_weight(
+        torch.randn(n, k, device="cuda").bfloat16()
+    )
+    codes, scales = _rows_fp8(torch.randn(64, k, device="cuda").bfloat16())
+    gluon_mm_fp8_skinny_reduce_gfx950.device_caches.clear()
+    skinny._warmed.clear()
+    with kernel_warmup(enabled=True):
+        _skinny(codes[:8].contiguous(), scales[:8].contiguous(), weight, weight_scales)
+    _skinny(codes, scales, weight, weight_scales)
+    assert not compiled_kernels(gluon_mm_fp8_skinny_reduce_gfx950)

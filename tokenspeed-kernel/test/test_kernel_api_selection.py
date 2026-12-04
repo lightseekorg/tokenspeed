@@ -313,6 +313,7 @@ def test_residual_family_exports_and_modes():
         "attn_res_fwd_available",
         "boundary_gathers_mailbox",
         "gated_residual_combine",
+        "gated_residual_finalize_combine_norm",
         "gated_residual_mix",
         "mhc_apply_pre",
         "mhc_apply_pre_quantize_fp8",
@@ -341,6 +342,7 @@ def test_residual_family_exports_and_modes():
     assert residual_modes == {
         "attn_res_fwd",
         "hyperconnection_combine",
+        "hyperconnection_finalize_combine_norm",
         "hyperconnection_mix",
         "mhc_apply_pre",
         *({"mhc_apply_pre_fp8_group32"} if Platform.get().is_amd else set()),
@@ -377,6 +379,8 @@ def test_builtin_moe_specialized_offsets_are_intentional() -> None:
         "gluon_fp8_packed_ep4_precomputed_moe_apply": Priority.SPECIALIZED + 1,
         "gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply": Priority.SPECIALIZED + 1,
         "gluon_mxfp4_dynamic_moe_apply": Priority.SPECIALIZED + 1,
+        # Prefer folding the softmax top-k into the A4W4 preparation launch.
+        "gluon_mxfp4_a4w4_routed_moe_apply_gfx950": Priority.SPECIALIZED + 1,
         # Prefer the coupled MXFP8 bank over the overlapping A16 EP8 plan.
         "gluon_mxfp4_a8w4_situ_ep_precomputed_moe_apply": Priority.SPECIALIZED + 1,
         "gluon_petit_mxfp4_megamoe_apply": Priority.SPECIALIZED + 3,
@@ -3964,6 +3968,61 @@ def test_gfx950_dynamic_mxfp4_moe_selects_gluon_a4w4(
     assert bf16_activations["apply_kernel_name"] == "gluon_mxfp4_precomputed_moe_apply"
 
 
+def test_gfx950_softmax_routed_a4w4_selected_only_for_softmax_routers(
+    mi350_platform: PlatformInfo,
+) -> None:
+    """Layers that state softmax top-k routing take the fused-routing A4W4
+    kernel; others, precomputed routing and EP keep the precomputed kernel."""
+    registry = KernelRegistry.get()
+    if registry.get_by_name("gluon_mxfp4_a4w4_routed_moe_apply_gfx950") is None:
+        pytest.skip("gfx950 Gluon routed A4W4 MoE is unavailable")
+
+    def plan(**overrides):
+        # Qwen4-35B-A3B TP1 experts.
+        kwargs = dict(
+            input_dtype=torch.bfloat16,
+            activation="silu",
+            routing_mode=None,
+            ispp=512,
+            hidden=2048,
+            num_experts=256,
+            top_k=8,
+            internal_activation_dtype="mxfp4",
+            swiglu_form=None,
+            activation_clamped=False,
+            expert_id_repeats=False,
+            fast_math=False,
+            combine_order="rank",
+            features=frozenset(),
+        )
+        return kernel_moe_plan("mxfp4", **{**kwargs, **overrides})
+
+    real_platform = Platform.get()
+    try:
+        Platform.override(mi350_platform)
+        registry.clear_cache()
+        softmax = plan(routing_method="softmax_topk")
+        stated_nothing = plan()
+        precomputed = plan(
+            routing_method="softmax_topk", routing_mode="precomputed_topk"
+        )
+        ep = plan(routing_method="softmax_topk", ep_size=2)
+        too_many_experts = plan(routing_method="softmax_topk", num_experts=2048)
+    finally:
+        Platform.override(real_platform)
+        registry.clear_cache()
+
+    routed = "gluon_mxfp4_a4w4_routed_moe_apply_gfx950"
+    assert softmax["apply_kernel_name"] == routed
+    assert softmax["support_routing"] and not softmax["supports_precomputed_topk"]
+    assert softmax["supports_deferred_finalize"]
+    assert softmax["deferred_finalize_is_slot_sum"]
+    assert stated_nothing["apply_kernel_name"] == "gluon_mxfp4_a4w4_moe_apply_gfx950"
+    assert precomputed["apply_kernel_name"] == "gluon_mxfp4_a4w4_moe_apply_gfx950"
+    assert ep["apply_kernel_name"] != routed
+    assert too_many_experts["apply_kernel_name"] != routed
+
+
 @pytest.mark.parametrize(
     "platform_fixture,rows,expected",
     [
@@ -4283,6 +4342,7 @@ def test_qsa_sparse_attention_selects_gluon_on_gfx950(
                 "q_len": 4 if is_decode else 1,
                 "num_q_heads": 12,
                 "num_kv_heads": 1,
+                "q_heads_per_kv": 12,
                 "head_dim": 256,
                 "value_head_dim": 256,
                 "selected_width": 2051,
@@ -4701,7 +4761,7 @@ def test_gluon_mxfp4_a4w4_deferred_traits_select_matching_kernel(
             internal_activation_dtype="mxfp4",
             with_bias=False,
             solution="gluon",
-            hidden=8192,
+            hidden=4096,
             swiglu_form="standard",
             activation_clamped=False,
             expert_id_repeats=False,
@@ -4716,6 +4776,50 @@ def test_gluon_mxfp4_a4w4_deferred_traits_select_matching_kernel(
     assert plan["apply_kernel_name"] == kernel_name
     assert plan["supports_prequantized_input"] is True
     assert plan["deferred_output_is_token_order"] is True
+
+
+def test_gluon_mxfp4_a4w4_deferred_hidden_2048_selects_n16_kernel(
+    mi350_platform: PlatformInfo,
+) -> None:
+    """A hidden-2048 model with intermediate size 512 (Qwen4-35B-A3B at TP1)
+    keeps the N16 A4W4 kernel: the EP-deferred schedules are tuned for hidden
+    4096 only."""
+    registry = KernelRegistry.get()
+    kernel_name = "gluon_mxfp4_a4w4_moe_apply_gfx950"
+    if registry.get_by_name(kernel_name) is None:
+        pytest.skip(f"{kernel_name} is unavailable")
+
+    real_platform = Platform.get()
+    try:
+        Platform.override(mi350_platform)
+        registry.clear_cache()
+        plan = kernel_moe_plan(
+            "mxfp4",
+            input_dtype=torch.bfloat16,
+            activation="silu",
+            requires_deferred_finalize=True,
+            routing_mode="precomputed_topk",
+            a2a_backend="none",
+            ep_size=1,
+            ispp=512,
+            internal_activation_dtype="mxfp4",
+            with_bias=False,
+            solution="gluon",
+            hidden=2048,
+            num_experts=256,
+            top_k=8,
+            swiglu_form="standard",
+            activation_clamped=False,
+            expert_id_repeats=False,
+            fast_math=False,
+            combine_order="rank",
+            features=frozenset(),
+        )
+    finally:
+        Platform.override(real_platform)
+        registry.clear_cache()
+
+    assert plan["apply_kernel_name"] == kernel_name
 
 
 def test_kimi3_mxfp4_situ_ep8_bias_avoids_a8_apply(

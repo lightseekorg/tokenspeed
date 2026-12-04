@@ -393,6 +393,7 @@ def gluon_gdn_decode_mtp_gfx950(
         v_head,
         value_rows[:, None] + value_tokens[None, :] * v_token_stride,
         mask=(value_rows >= 0)[:, None] & (value_tokens < T)[None, :],
+        cache=".cg",
     ).to(gl.float32)
     out_rows = gl.arange(0, V, layout=gl.SliceLayout(1, rows_t))
     out_tokens = gl.arange(0, TB, layout=gl.SliceLayout(0, rows_t))
@@ -406,11 +407,15 @@ def gluon_gdn_decode_mtp_gfx950(
     tile_offsets = state_rows[:, None] * K + keys[None, :]
     head_offset = head_v * (V * K)
     # No `other`: masked buffer lanes read zero, without a select that would
-    # wait on the load right here.
+    # wait on the load right here. The state, values and gate are read once
+    # (q/k rows are shared by the value heads of a key head): non-temporal
+    # (`.cg` sets `nt`) loads keep them from evicting the shared rows and run
+    # the verify in half the time at 64 requests on MI350X.
     state_raw = cdna4.buffer_load(
         state_in + gl.maximum(read_idx, 0) * state_in_row_stride + head_offset,
         tile_offsets,
         mask=(read_idx >= 0) & (tile_offsets >= 0),
+        cache=".cg",
     )
     gl.amd.hint.sched_barrier()
 
@@ -488,6 +493,7 @@ def gluon_gdn_decode_mtp_gfx950(
             norm_gate + seq64 * T * norm_gate_row_stride + head_v * V,
             out_tokens[None, :] * norm_gate_row_stride + out_rows[:, None],
             mask=out_mask,
+            cache=".cg",
         )
         weight_raw = gl.load(norm_weight + out_rows)
 

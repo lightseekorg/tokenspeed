@@ -801,13 +801,18 @@ def test_softmax_topk_generator_selection_matches_operation_api(
 
 
 @pytest.mark.parametrize(
-    "model_profile, tp_size, intermediate_per_partition",
-    [("qwen38_flash_tp1", 1, 640), ("qwen38_flash_tp2", 2, 320)],
+    "model_profile, tp_size, intermediate_size, intermediate_per_partition",
+    [
+        ("qwen38_flash_tp1", 1, 640, 640),
+        ("qwen38_flash_tp2", 2, 640, 320),
+        ("qwen4_tp1", 1, 512, 512),
+    ],
 )
 def test_moe_apply_generator_plans_dynamic_mxfp4_activations(
     monkeypatch: pytest.MonkeyPatch,
     model_profile: str,
     tp_size: int,
+    intermediate_size: int,
     intermediate_per_partition: int,
 ) -> None:
     captured: dict[str, object] = {}
@@ -823,7 +828,7 @@ def test_moe_apply_generator_plans_dynamic_mxfp4_activations(
         model_profile=model_profile,
         tokens=64,
         hidden_size=2560,
-        intermediate_size=640,
+        intermediate_size=intermediate_size,
         num_experts=512,
         num_local_experts=512,
         topk=10,
