@@ -545,14 +545,19 @@ private:
                                                             const RequestProgress& progress,
                                                             std::optional<CopyInPoint> copy_in_point);
     // A later chunk's or a decode's admission: admitWithKvEventTracking, then
-    // peer optional retained-checkpoint release, and when that fails,
-    // lone_requests_.AdmitStep.
+    // a scoped retry releasing peers' optional Device input-checkpoint holds,
+    // and when that fails, lone_requests_.AdmitStep.
     std::optional<AdmissionResult> admitStep(ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request,
                                              StagedCacheProgress& staged, std::span<const GroupDemand> demands,
                                              const RequestProgress& progress, std::optional<CopyInPoint> copy_in_point);
-    // Drops the optional retained input checkpoint of the oldest (smallest
-    // access_epoch) page-holding resident other than `exclude`.
-    bool releaseOldestRetainedInputCheckpoint(const Request* exclude);
+    // An optional State rotation (chunk-end or fused prompt-end publication):
+    // tries ordinary admission and a scoped retry over peers' optional Device
+    // input-checkpoint holds before the caller degrades to in-place kRelease.
+    // Never invokes lone-request block-by-block eviction or compaction.
+    std::optional<AdmissionResult> admitOptionalRotation(ExecutionPlan& plan, Request& request,
+                                                         std::span<const GroupDemand> demands,
+                                                         const RequestProgress& progress,
+                                                         std::optional<CopyInPoint> copy_in_point);
     // Rare recovery paths when a State group's optional publication or prefix
     // hit does not fit a 1x-sized pool:
     // - Lone first chunk whose prefix hit needs both slot 0 and slot 1 retries

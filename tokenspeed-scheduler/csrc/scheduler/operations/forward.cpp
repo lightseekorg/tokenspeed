@@ -186,6 +186,98 @@ std::vector<GroupDemand> makeFirstChunkDemands(const CacheCoordinator& coordinat
     return demands;
 }
 
+// Temporarily unpins peer residents' Device-cached optional input-checkpoint
+// holds for one retry admission. On destruction, every resident whose Device
+// blocks all survived in the Device index gets its hold restored; any resident
+// whose hold actually funded an eviction loses its optional hold cleanly. A
+// failed admission therefore drops zero peer holds and runs at most one retry
+// planner pass.
+class ScopedPeerRetainedInputRelease {
+public:
+    ScopedPeerRetainedInputRelease(const CacheCoordinator& coordinator,
+                                   std::span<const std::unique_ptr<Request>> requests, const Request* exclude)
+        : coordinator_{coordinator} {
+        for (const std::unique_ptr<Request>& candidate : requests) {
+            if (candidate.get() == exclude || !candidate->HoldsPages()) {
+                continue;
+            }
+            std::vector<CacheBlockRef>& hold = candidate->CacheProgressRef().retained_input_checkpoint;
+            if (hold.empty()) {
+                continue;
+            }
+            bool has_device_block = false;
+            bool has_unindexed_device_block = false;
+            std::vector<CacheKey> device_keys;
+            for (const CacheBlockRef& block : hold) {
+                if (!coordinator_.IsDeviceBlock(block)) {
+                    continue;
+                }
+                has_device_block = true;
+                if (std::optional<CacheKey> key = coordinator_.DeviceCacheKeyOf(block)) {
+                    device_keys.push_back(std::move(*key));
+                } else {
+                    has_unindexed_device_block = true;
+                }
+            }
+            if (!has_device_block) {
+                continue;  // Host-only holds cannot free Device capacity.
+            }
+            std::vector<CacheBlockRef> host_blocks;
+            for (CacheBlockRef& block : hold) {
+                if (block && !coordinator_.IsDeviceBlock(block)) {
+                    host_blocks.push_back(std::move(block));
+                }
+            }
+            hold.clear();
+            any_released_ = true;
+            if (!has_unindexed_device_block) {
+                entries_.push_back(Entry{
+                    .request = candidate.get(),
+                    .device_keys = std::move(device_keys),
+                    .host_blocks = std::move(host_blocks),
+                });
+            }
+        }
+    }
+    ScopedPeerRetainedInputRelease(const ScopedPeerRetainedInputRelease&) = delete;
+    ScopedPeerRetainedInputRelease& operator=(const ScopedPeerRetainedInputRelease&) = delete;
+
+    ~ScopedPeerRetainedInputRelease() {
+        for (Entry& entry : entries_) {
+            std::vector<CacheBlockRef> restored;
+            restored.reserve(entry.device_keys.size() + entry.host_blocks.size());
+            bool all_survived = true;
+            for (const CacheKey& key : entry.device_keys) {
+                CacheBlockRef ref = coordinator_.AcquireDeviceCachedBlock(key);
+                if (!ref) {
+                    all_survived = false;
+                    break;
+                }
+                restored.push_back(std::move(ref));
+            }
+            if (all_survived) {
+                for (CacheBlockRef& block : entry.host_blocks) {
+                    restored.push_back(std::move(block));
+                }
+                entry.request->CacheProgressRef().retained_input_checkpoint = std::move(restored);
+            }
+        }
+    }
+
+    bool AnyReleased() const noexcept { return any_released_; }
+
+private:
+    struct Entry {
+        Request* request{nullptr};
+        std::vector<CacheKey> device_keys;
+        std::vector<CacheBlockRef> host_blocks;
+    };
+
+    const CacheCoordinator& coordinator_;
+    std::vector<Entry> entries_;
+    bool any_released_{false};
+};
+
 }  // namespace
 
 // Whether a request's first decode publishes its prompt end and keeps writing
@@ -507,27 +599,20 @@ std::optional<AdmissionResult> Scheduler::admitWithKvEventTracking(ExecutionPlan
     return admission;
 }
 
-bool Scheduler::releaseOldestRetainedInputCheckpoint(const Request* exclude) {
-    Request* oldest = nullptr;
-    std::uint64_t oldest_epoch = std::numeric_limits<std::uint64_t>::max();
-    for (const std::unique_ptr<Request>& candidate : requests_) {
-        if (candidate.get() == exclude || !candidate->HoldsPages()) {
-            continue;
-        }
-        const fsm::CacheProgress& progress = candidate->CacheProgressRef();
-        if (progress.retained_input_checkpoint.empty()) {
-            continue;
-        }
-        if (oldest == nullptr || progress.access_epoch < oldest_epoch) {
-            oldest = candidate.get();
-            oldest_epoch = progress.access_epoch;
-        }
+std::optional<AdmissionResult> Scheduler::admitOptionalRotation(ExecutionPlan& plan, Request& request,
+                                                                std::span<const GroupDemand> demands,
+                                                                const RequestProgress& progress,
+                                                                std::optional<CopyInPoint> copy_in_point) {
+    AdmissionFeedback ignored_feedback;
+    if (std::optional<AdmissionResult> admission =
+            admitWithKvEventTracking(plan, ignored_feedback, request, demands, progress, copy_in_point)) {
+        return admission;
     }
-    if (oldest == nullptr) {
-        return false;
+    ScopedPeerRetainedInputRelease peer_holds{coordinator_, requests_, &request};
+    if (!peer_holds.AnyReleased()) {
+        return std::nullopt;
     }
-    oldest->CacheProgressRef().retained_input_checkpoint.clear();
-    return true;
+    return admitWithKvEventTracking(plan, ignored_feedback, request, demands, progress, copy_in_point);
 }
 
 std::optional<AdmissionResult> Scheduler::admitStep(ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request,
@@ -539,12 +624,16 @@ std::optional<AdmissionResult> Scheduler::admitStep(ExecutionPlan& plan, Admissi
         return admission;
     }
     // Optional input-checkpoint holds on peer residents must not force an
-    // admission failure or a retraction.
-    while (releaseOldestRetainedInputCheckpoint(&request)) {
-        feedback.admission_failed = false;
-        if (std::optional<AdmissionResult> admission =
-                admitWithKvEventTracking(plan, feedback, request, demands, progress, copy_in_point)) {
-            return admission;
+    // admission failure or a retraction; holds not evicted by the retry are
+    // restored on scope exit.
+    {
+        ScopedPeerRetainedInputRelease peer_holds{coordinator_, requests_, &request};
+        if (peer_holds.AnyReleased()) {
+            feedback.admission_failed = false;
+            if (std::optional<AdmissionResult> admission =
+                    admitWithKvEventTracking(plan, feedback, request, demands, progress, copy_in_point)) {
+                return admission;
+            }
         }
     }
     std::optional<AdmissionResult> admission =
@@ -830,17 +919,22 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                                       request->CacheGroupId());
         };
         admission = admit_with_probe();
-        while (!admission && releaseOldestRetainedInputCheckpoint(/*exclude=*/nullptr)) {
-            admission = admit_with_probe();
+        if (!admission) {
+            ScopedPeerRetainedInputRelease peer_holds{coordinator_, requests_, /*exclude=*/nullptr};
+            if (peer_holds.AnyReleased()) {
+                admission = admit_with_probe();
+            }
         }
         if (!admission) {
             admission = lone_requests_.AdmitFirstChunk(plan, *request, std::move(match.probe), demands, copy_in_point);
         }
-        // On a 1-State-block pool, a lone request matching a cached checkpoint
-        // needs both slot 0 (claimed hit) and slot 1 (live); retry as a cold
-        // start so the cached checkpoint can be evicted to fund slot 1.
+        // Under kStateSlots = 1, a lone, quiescent request matching a cached
+        // State checkpoint needs both slot 0 (claimed hit) and slot 1 (live),
+        // which can exceed a pool sized for 1x State; wait while transfers or
+        // compaction are in flight, and only fall back to a cold start when
+        // quiescent so the cached checkpoint can be evicted to fund slot 1.
         if (!admission && !others_hold_pages && !must_complete && coordinator_.NumStateGroups() > 0 &&
-            source != fsm::PrefillSource::kPeer && had_state_hit) {
+            source != fsm::PrefillSource::kPeer && had_state_hit && lone_requests_.QuiescentForFirstChunk()) {
             admission = tryAdmitLoneFirstChunkWithoutPrefixHit(plan, *request, source, tables, unyielded_budget,
                                                                decode_input_tokens, kv_token_limit, yield_tokens,
                                                                headroom, state_checkpoint, tokens_this_round);
@@ -855,6 +949,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                 feedback.chunk_gave_way = false;
                 match.prefix_hashes = {};
                 match.extension_hashes = {};
+                match.prefix_diagnostic.clear();
             }
         }
     }
@@ -1067,11 +1162,10 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
         if (!admission) {
             if (rotates_chunk_state) {
                 // Chunk-end State rotation is optional when the pool has no
-                // spare State block; leave lone-request recovery to the
-                // in-place fallback below.
-                AdmissionFeedback rotate_feedback;
-                admission = admitWithKvEventTracking(plan, rotate_feedback, *request, chunk_demands(checkpoint_plan),
-                                                     progress, copy_in_point);
+                // spare State block; try releasing peers' optional holds first
+                // and leave lone-request recovery to the in-place fallback.
+                admission =
+                    admitOptionalRotation(plan, *request, chunk_demands(checkpoint_plan), progress, copy_in_point);
             } else {
                 admission = admitStep(plan, feedback, *request, staged, chunk_demands(checkpoint_plan), progress,
                                       copy_in_point);
@@ -1214,10 +1308,8 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
         // that rotation is optional if the pool has no spare State block; leave
         // lone-request recovery to the in-place fallback below.
         if (rotates_prompt_end_state) {
-            AdmissionFeedback prompt_end_feedback;
-            admitted = admitWithKvEventTracking(plan, prompt_end_feedback, *request, demands, progress,
-                                                /*copy_in_point=*/std::nullopt)
-                           .has_value();
+            admitted =
+                admitOptionalRotation(plan, *request, demands, progress, /*copy_in_point=*/std::nullopt).has_value();
         } else {
             admitted = admitStep(plan, feedback, *request, staged, demands, progress, /*copy_in_point=*/std::nullopt)
                            .has_value();
@@ -2102,8 +2194,12 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
             : promptEndCopyInPoint(*request, retracted->cache_progress.resume_tokens);
     std::optional<AdmissionResult> result =
         coordinator_.Restore(retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch);
-    while (!result && releaseOldestRetainedInputCheckpoint(/*exclude=*/nullptr)) {
-        result = coordinator_.Restore(retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch);
+    if (!result) {
+        ScopedPeerRetainedInputRelease peer_holds{coordinator_, requests_, /*exclude=*/nullptr};
+        if (peer_holds.AnyReleased()) {
+            result =
+                coordinator_.Restore(retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch);
+        }
     }
     if (!result) {
         result = lone_requests_.Restore(*request, retracted->image, demands, copy_in_point,

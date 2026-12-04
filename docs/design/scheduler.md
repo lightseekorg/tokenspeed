@@ -1223,7 +1223,7 @@ bound requests against the pool they sized. The per-request working set —
 `decode_width + overlap_schedule_depth * decode_width` protected tokens, the
 next verify window a speculative decode's draft steps write on the roles that
 decode (`DraftWindowTokens`, which `scheduleDecode` reserves from), the
-the live slot of a State group (`kStateSlots`), the most blocks a sliding
+live slot of a State group (`kStateSlots`), the most blocks a sliding
 window can need behind a boundary (one more than behind a page-aligned one,
 `SlidingWindowBlocks`) — exists in that one file; neither side restates it. The two answers are tied by an
 invariant the model's tests sweep: for one live request of `L` tokens,
@@ -1270,12 +1270,15 @@ accumulate in the logical tables beyond the context-length bound.
 A State group's steady-state working set is one live block on every role: a
 cold-start chunk leaves slot 0 null and writes slot 1, ordinary intermediate
 prefill chunks and decodes write slot 1 in place (`kRelease`), the D role lands
-into slot 1, and optional checkpoint rotations degrade to in-place `kRelease`
-when no spare block is free (§1.2). On a 1-State-block pool, a lone first-chunk
-admission whose prefix hit would require both slot 0 and slot 1 retries as a
-cold start so the cached checkpoint can be evicted to fund slot 1. Tests cover
-small pools that must reject an oversized request instead of accepting a
-request that can never produce a forward.
+into slot 1, and optional checkpoint rotations retry after temporarily unpinning
+peers' optional Device input-checkpoint holds before degrading to in-place
+`kRelease` when no spare block is free (§1.2). When a lone, quiescent
+first-chunk admission (no load-backs, pinned stores, pending shared-L2 stores,
+or same-plan compaction in flight) matches a State checkpoint that cannot fit
+alongside slot 1 under the 1x bound, it retries as a cold start so the cached
+checkpoint can be evicted to fund slot 1. Tests cover small pools that must
+reject an oversized request instead of accepting a request that can never
+produce a forward.
 
 ## 2. Retraction: when admission fails
 

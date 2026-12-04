@@ -6584,4 +6584,208 @@ TEST_F(StateSingleSlotSuite, PeerRetainedInputCheckpointsReleasedOldestFirstBefo
     EXPECT_EQ(Probe("p1-check", p1).prefix_tokens, 0) << "r1's older checkpoint was evicted";
 }
 
+TEST_F(StateSingleSlotSuite, LoneColdStartFallbackWaitsWhilePinnedStoreIsInFlight) {
+    // P role on 10 usable blocks with WriteThrough L2 and 4-token chunks.
+    // r0 (4 tokens) finishes and leaves a pinned WriteThrough store holding 4
+    // Device blocks (1 KV + 3 State). r1 (8 tokens) then runs in the remaining
+    // 6 blocks, finishes, and ACKs its write-back, caching 5 blocks (2 KV + 3
+    // State). When r2 (r1 + 1 token, matching 8 tokens) arrives alone while r0's
+    // store is still pinned:
+    //  * r2's hit admission needs 9 blocks (5 hit + 1 KV + 3 live) > 6 unpinned;
+    //  * a cold-start chunk 1 would fit in 4 blocks (1 KV + 3 live <= 6),
+    //    so without the quiescence gate the fallback would wrongly discard r2's
+    //    8-token hit.
+    // With the gate, r2 waits while r0's pinned store is in flight and admits
+    // with its full 8-token hit once the store ACKs.
+    config_ = MakeTightConfig(/*total_pages=*/11, Role::kP, /*max_batch_size=*/1, /*in_forward=*/false);
+    config_.max_scheduled_tokens = 4;
+    config_.disable_l2_cache = false;
+    config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+    config_.host_allocator.total_pages = 20;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+    const auto run_p_request = [&](const std::string& id, const std::vector<std::int32_t>& tokens,
+                                   bool ack_write_backs) -> std::vector<ExecutionPlan> {
+        std::vector<ExecutionPlan> unacked;
+        Submit(RequestSpec{.request_id = id, .tokens = tokens, .max_new_tokens = 1});
+        SendBootstrapped(id);
+        std::int32_t computed = 0;
+        for (int round = 0; round < 8 && computed < static_cast<std::int32_t>(tokens.size()); ++round) {
+            const ExecutionPlan plan = PlanOnce();
+            const ForwardBatch* batch = FindForwardBatch(plan);
+            EXPECT_NE(batch, nullptr);
+            if (batch == nullptr) {
+                return unacked;
+            }
+            computed = batch->extend_prefix_lens.at(0) + batch->input_lengths.at(0);
+            if (ack_write_backs) {
+                AckWriteBacks(plan);
+            } else {
+                unacked.push_back(plan);
+            }
+            SendForwardDone(id, computed == static_cast<std::int32_t>(tokens.size()) ? std::vector<std::int32_t>{900}
+                                                                                     : std::vector<std::int32_t>{});
+        }
+        const ExecutionPlan handoff = PlanOnce();
+        EXPECT_TRUE(handoff.remote_decode.has_value());
+        if (ack_write_backs) {
+            AckWriteBacks(handoff);
+        } else {
+            unacked.push_back(handoff);
+        }
+        ExecutionEvent pd_done;
+        pd_done.With(pd::SucceededEvent{id});
+        scheduler_->Advance(std::move(pd_done));
+        const ExecutionPlan post = PlanOnce();
+        if (ack_write_backs) {
+            AckWriteBacks(post);
+        } else {
+            unacked.push_back(post);
+        }
+        return unacked;
+    };
+
+    const std::vector<ExecutionPlan> r0_unacked = run_p_request("r0", MakeTokens(4, 500), /*ack_write_backs=*/false);
+    ASSERT_TRUE(std::ranges::any_of(r0_unacked, [](const ExecutionPlan& p) {
+        return !ExtractCacheOpsOfKind<WriteBackBatch>(p).empty();
+    })) << "r0 left a pinned WriteThrough store in flight";
+
+    const std::vector<std::int32_t> p1 = MakeTokens(8, 100);
+    run_p_request("r1", p1, /*ack_write_backs=*/true);
+
+    std::vector<std::int32_t> p2 = p1;
+    p2.push_back(77);
+    Submit(RequestSpec{.request_id = "r2", .tokens = p2, .max_new_tokens = 1});
+    SendBootstrapped("r2");
+
+    const ExecutionPlan while_pinned = PlanOnce();
+    const ForwardBatch* blocked_batch = FindForwardBatch(while_pinned);
+    EXPECT_TRUE(blocked_batch == nullptr || blocked_batch->empty())
+        << "lone cold-start fallback must wait while a pinned store is in flight";
+
+    for (const ExecutionPlan& plan : r0_unacked) {
+        AckWriteBacks(plan);
+    }
+
+    const ExecutionPlan after_ack = PlanOnce();
+    const ForwardBatch* batch = FindForwardBatch(after_ack);
+    ASSERT_NE(batch, nullptr);
+    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"r2"});
+    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{8})
+        << "r2 kept its full 8-token prefix hit once the pinned store ACKed";
+}
+
+TEST_F(StateSingleSlotSuite, QueuedAdmissionFailurePreservesPeerRetainedInputCheckpoints) {
+    // Two decoding residents r1 and r2 each hold a 3-block optional
+    // retained_input_checkpoint (6 held blocks, 2 free blocks). A queued prompt
+    // r3 needing more blocks than free + all peer holds fails admission and
+    // must leave both peers' optional holds intact.
+    config_ = MakeTightConfig(/*total_pages=*/30, Role::kFused, /*max_batch_size=*/3, /*in_forward=*/true);
+    config_.enable_mixed_prefill_decode = true;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+    const std::vector<std::int32_t> p1 = MakeTokens(22, 100);
+    const std::vector<std::int32_t> p2 = MakeTokens(22, 500);
+    for (const auto& [id, tokens] : {std::pair{"r1", p1}, std::pair{"r2", p2}}) {
+        Submit(RequestSpec{.request_id = id, .tokens = tokens, .max_new_tokens = 2});
+        std::int32_t computed = 0;
+        for (int round = 0; round < 8 && computed < 22; ++round) {
+            const ExecutionPlan plan = PlanOnce();
+            const ForwardBatch* batch = FindForwardBatch(plan);
+            ASSERT_NE(batch, nullptr);
+            AckWriteBacks(plan);
+            for (std::size_t row = 0; row < batch->request_ids.size(); ++row) {
+                const std::string& rid = batch->request_ids[row];
+                if (rid == id) {
+                    computed = batch->extend_prefix_lens[row] + batch->input_lengths[row];
+                    SendForwardDone(rid, computed == 22 ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
+                } else {
+                    SendForwardDone(rid, {901});
+                }
+            }
+        }
+        const ExecutionPlan decode = PlanOnce();
+        const ForwardBatch* db = FindForwardBatch(decode);
+        ASSERT_NE(db, nullptr);
+        AckWriteBacks(decode);
+        for (const std::string& rid : db->request_ids) {
+            SendForwardDone(rid, {902});
+        }
+    }
+    ASSERT_EQ(HeldOutsideTables(), 6);
+
+    // 32-token prompt + 1 decode -> 9 KV + 3 State = 12 blocks > 2 free + 6 held.
+    Submit(RequestSpec{.request_id = "r3", .tokens = MakeTokens(32, 900), .max_new_tokens = 1});
+    const ExecutionPlan blocked = PlanOnce();
+    const ForwardBatch* bb = FindForwardBatch(blocked);
+    ASSERT_NE(bb, nullptr);
+    EXPECT_EQ(std::ranges::find(bb->request_ids, "r3"), bb->request_ids.end()) << "r3 stays queued";
+    EXPECT_EQ(HeldOutsideTables(), 6) << "failed queued admission must not drop peers' optional retained holds";
+    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.admission.blocks, 0u);
+    AckWriteBacks(blocked);
+    for (const std::string& rid : bb->request_ids) {
+        SendForwardDone(rid, {903});
+    }
+    SendAbortEvent("r3");
+    for (const std::string& rid : {"r1", "r2"}) {
+        SendFinish(rid);
+    }
+    AckWriteBacks(PlanOnce());
+
+    EXPECT_EQ(Probe("p1-check", p1).prefix_tokens, 20) << "r1's checkpoint survived queued admission failure";
+    EXPECT_EQ(Probe("p2-check", p2).prefix_tokens, 20) << "r2's checkpoint survived queued admission failure";
+}
+
+TEST_F(StateSingleSlotSuite, OptionalFirstDecodeRotationReleasesPeerRetainedHoldBeforeDegrading) {
+    // r1 decodes with a 3-block optional retained_input_checkpoint at 20.
+    // r2 (unaligned 6-token prompt, max_new=2) prefills into the remaining 6
+    // blocks, leaving 0 free blocks. On r2's first decode, prompt-end rotation
+    // tries releasing r1's optional hold before degrading to kRelease, so r2
+    // rotates and publishes its prompt end while evicting r1's retained hold.
+    config_ = MakeTightConfig(/*total_pages=*/20, Role::kFused, /*max_batch_size=*/2, /*in_forward=*/true);
+    config_.enable_mixed_prefill_decode = true;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+    const std::vector<std::int32_t> p1 = MakeTokens(22, 100);
+    Submit(RequestSpec{.request_id = "r1", .tokens = p1, .max_new_tokens = 4});
+    RunPrefill("r1", 22);
+    // r1's first decode publishes and retains its in-forward checkpoint at 20.
+    const ExecutionPlan r1_d1 = PlanOnce();
+    ASSERT_NE(FindForwardBatch(r1_d1), nullptr);
+    AckWriteBacks(r1_d1);
+    SendForwardDone("r1", {901});
+    ASSERT_EQ(HeldOutsideTables(), 3) << "r1 holds its 3-block retained checkpoint";
+
+    Submit(RequestSpec{.request_id = "r2", .tokens = MakeTokens(6, 500), .max_new_tokens = 2});
+    const ExecutionPlan r2_prefill = PlanOnce();
+    const ForwardBatch* pb = FindForwardBatch(r2_prefill);
+    ASSERT_NE(pb, nullptr);
+    ASSERT_NE(std::ranges::find(pb->request_ids, "r2"), pb->request_ids.end());
+    const std::int32_t r2_live = StateRow(*pb, "state0", "r2").at(1);
+    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0) << "pool is full; only r1's optional hold can fund r2's rotation";
+    AckWriteBacks(r2_prefill);
+    for (const std::string& rid : pb->request_ids) {
+        SendForwardDone(rid, {902});
+    }
+
+    const ExecutionPlan r2_d1 = PlanOnce();
+    EXPECT_EQ(FindSnapshotStore(r2_d1), nullptr) << "no retraction";
+    const ForwardBatch* db = FindForwardBatch(r2_d1);
+    ASSERT_NE(db, nullptr);
+    ASSERT_NE(std::ranges::find(db->request_ids, "r2"), db->request_ids.end());
+    EXPECT_EQ(StateRow(*db, "state0", "r2").at(0), r2_live) << "r2 rotated instead of degrading";
+    EXPECT_NE(StateRow(*db, "state0", "r2").at(1), r2_live);
+    EXPECT_EQ(scheduler_->TailEntries(), 1u) << "r2 published its prompt-end tail";
+    EXPECT_EQ(HeldOutsideTables(), 0) << "r1's optional retained hold was released to fund the rotation";
+    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.admission.blocks, 3u);
+    AckWriteBacks(r2_d1);
+    for (const std::string& rid : db->request_ids) {
+        SendForwardDone(rid, {903});
+    }
+    SendFinish("r1");
+    SendFinish("r2");
+    AckWriteBacks(PlanOnce());
+    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+}
+
 }  // namespace tokenspeed::test
