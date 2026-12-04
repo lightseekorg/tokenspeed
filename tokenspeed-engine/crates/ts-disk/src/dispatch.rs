@@ -55,7 +55,34 @@ pub(crate) fn report(finished: Finished) -> bool {
 
 /// Like [`report`], invoking `on_panic` as soon as each callback panic is
 /// caught so callers can record fault state before later callbacks run.
-pub(crate) fn report_with_on_panic(finished: Finished, mut on_panic: impl FnMut()) -> bool {
+pub(crate) fn report_with_on_panic(finished: Finished, on_panic: impl FnMut()) -> bool {
+    let Some(payload) = report_catching_with_on_panic(finished, on_panic) else {
+        return false;
+    };
+    if !thread::panicking() {
+        panic::resume_unwind(payload);
+    }
+    log_error_contained(|| {
+        tracing::error!(
+            panic = panic_message(payload.as_ref()),
+            "disk completion callback panicked while thread is already unwinding"
+        );
+    });
+    discard_panic(payload);
+    true
+}
+
+/// Deliver every callback in `finished` without unwinding, returning the first
+/// caught panic payload (if any) so callers can drain in-flight kernel I/O
+/// before resuming the unwind.
+pub(crate) fn report_catching(finished: Finished) -> Option<Box<dyn std::any::Any + Send>> {
+    report_catching_with_on_panic(finished, || {})
+}
+
+fn report_catching_with_on_panic(
+    finished: Finished,
+    mut on_panic: impl FnMut(),
+) -> Option<Box<dyn std::any::Any + Send>> {
     let mut first_panic = None;
     for (done, report) in finished {
         if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| done(report))) {
@@ -73,20 +100,7 @@ pub(crate) fn report_with_on_panic(finished: Finished, mut on_panic: impl FnMut(
             }
         }
     }
-    let Some(payload) = first_panic else {
-        return false;
-    };
-    if !thread::panicking() {
-        panic::resume_unwind(payload);
-    }
-    log_error_contained(|| {
-        tracing::error!(
-            panic = panic_message(payload.as_ref()),
-            "disk completion callback panicked while thread is already unwinding"
-        );
-    });
-    discard_panic(payload);
-    true
+    first_panic
 }
 
 pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
@@ -481,7 +495,9 @@ impl Shared {
         self.work.notify_all();
         if let Some(eventfd) = &self.eventfd {
             if let Err(error) = notify_eventfd(eventfd.as_raw_fd()) {
-                tracing::error!(%error, "signalling the disk executor eventfd failed");
+                log_error_contained(|| {
+                    tracing::error!(%error, "signalling the disk executor eventfd failed");
+                });
             }
         }
     }

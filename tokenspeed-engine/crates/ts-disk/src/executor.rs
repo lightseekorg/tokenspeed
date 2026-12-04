@@ -543,7 +543,7 @@ impl Executor {
                 .is_none_or(CloseError::is_memory_safe_to_unmap)
         {
             drop(state);
-            drop(lease);
+            drop_lease_contained(Box::new(lease));
             return;
         }
         state.leases.push(Box::new(lease));
@@ -652,7 +652,9 @@ impl Executor {
 
     /// Issue no more of `job`. It still reports, with
     /// [`IoError::Cancelled`] unless a request failed, once what it issued
-    /// retired. A job that already reported is ignored.
+    /// retired. A job that already reported is ignored. If cancellation retires
+    /// `job` synchronously and its callback panics, [`CloseError::CallbackPanic`]
+    /// is recorded for later [`Self::close`] calls before the panic propagates.
     pub fn cancel(&self, job: JobId) {
         let current = thread::current().id();
         // Declare the guard before `finished` so `finished` always drops before
@@ -673,7 +675,12 @@ impl Executor {
         };
         self.shared.wake();
         if let Some(item) = finished {
-            dispatch::report(vec![item]);
+            let record_panic = || {
+                let mut state = self.lifecycle.state.lock();
+                state.failure.get_or_insert(CloseError::CallbackPanic);
+                self.lifecycle.changed.notify_all();
+            };
+            dispatch::report_with_on_panic(vec![item], record_panic);
         }
     }
 
@@ -792,7 +799,7 @@ impl Executor {
                     Vec::new()
                 };
                 drop(state);
-                drop(leases);
+                drop_leases_contained(leases);
                 return result;
             }
             let remaining = timeout.saturating_sub(start.elapsed());
@@ -888,6 +895,26 @@ impl Executor {
     #[cfg(test)]
     pub(super) fn close_failure(&self) -> Option<CloseError> {
         self.lifecycle.state.lock().failure
+    }
+}
+
+fn drop_lease_contained(lease: Box<dyn std::any::Any + Send + Sync>) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        drop(lease);
+    })) {
+        dispatch::log_error_contained(|| {
+            tracing::error!(
+                panic = dispatch::panic_message(payload.as_ref()),
+                "retained disk memory lease destructor panicked during shutdown"
+            );
+        });
+        dispatch::forget_opaque_panic(payload);
+    }
+}
+
+fn drop_leases_contained(leases: Vec<Box<dyn std::any::Any + Send + Sync>>) {
+    for lease in leases {
+        drop_lease_contained(lease);
     }
 }
 
@@ -1905,5 +1932,56 @@ mod tests {
         assert!(weak2.upgrade().is_some());
         drop(executor2);
         assert!(weak2.upgrade().is_some());
+    }
+
+    #[test]
+    fn cancel_callback_panic_records_callback_panic_for_later_close() {
+        let timeout = Duration::from_secs(10);
+        let (executor, _) = executor_with_worker(|_| {});
+        let job = executor
+            .submit(
+                Job {
+                    direction: Direction::Write,
+                    ios: vec![Io {
+                        file_offset: 0,
+                        address: ALIGNMENT,
+                        len: ALIGNMENT,
+                    }],
+                },
+                |_| {
+                    panic!("synchronous cancel callback panic");
+                },
+            )
+            .unwrap();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            executor.cancel(job);
+        }));
+        assert!(caught.is_err());
+        let err = executor.close(timeout).unwrap_err();
+        assert_eq!(err, CloseError::CallbackPanic);
+        assert!(err.is_memory_safe_to_unmap());
+    }
+
+    #[test]
+    fn panicking_lease_destructor_is_contained_during_unwind_drop() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("lease destructor panic");
+            }
+        }
+        let sibling_lease = Arc::new(());
+        let sibling_weak = Arc::downgrade(&sibling_lease);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let (executor, _) = executor_with_worker(|_| {});
+            executor.retain_until_retired(PanicOnDrop);
+            executor.retain_until_retired(sibling_lease);
+            panic!("outer panic while dropping executor");
+        }));
+        assert!(caught.is_err());
+        assert!(
+            sibling_weak.upgrade().is_none(),
+            "sibling leases must still drop even if an earlier lease destructor panics"
+        );
     }
 }
