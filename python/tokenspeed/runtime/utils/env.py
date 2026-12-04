@@ -361,10 +361,6 @@ class Envs:
     # Independent projection groups retain attention's local token ownership.
     TOKENSPEED_KIMI_K3_QKV_PROJ_TP_SIZE = EnvInt(1)
     TOKENSPEED_KIMI_K3_O_PROJ_TP_SIZE = EnvInt(1)
-    # From this many rows Kimi K3's TP8 MoE tail reduce-scatters its rows,
-    # projects this rank's share and all-gathers them; fewer all-reduce and
-    # project every row.
-    TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS = EnvInt(40)
     # A KVP decode that projects its values as it merges projects every
     # gathered head's partial first, so the exchange carries 128-wide values
     # instead of 512-wide latents; every rank holds its group's w_vc.
