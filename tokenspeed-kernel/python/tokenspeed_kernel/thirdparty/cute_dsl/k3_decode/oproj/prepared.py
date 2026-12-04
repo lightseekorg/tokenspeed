@@ -48,9 +48,9 @@ def engine(batch, tp):
 
 
 def producer(k, batch, tp, mla, twoshot=False, kind=None):
-    """``kind`` overrides ``engine``: the tcgen05 engine, or with mma.sync up to B8 one
-    pass, TP8 staging 8 (MLA 4) of 12 K blocks per warp, and above B8 2-tile warps over
-    8 K parts in 16-token groups, TP8 staging 2 of 6 K blocks per warp."""
+    """The tcgen05 engine, or mma.sync (``kind`` overrides ``engine``): up to B8 one
+    pass, TP8 staging 8 (MLA 4) of 12 K blocks per warp; above B8 2-tile warps over 8 K
+    parts in 16-token groups, TP8 staging 2 of 6 K blocks per warp."""
     if (kind or engine(batch, tp)) == "umma":
         return OprojUmma(k, twoshot=twoshot)
     if batch <= 8:

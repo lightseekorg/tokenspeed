@@ -1134,10 +1134,9 @@ input, and an output gate on MLA; `attention_supports()` in
    a consumer kernel sums the partials, updates the prefix, and applies the
    post-attention AttnRes. Above 32 rows each rank sums its column share and
    multicasts it back (two-shot) instead of reading every rank's partial.
-   Except at 9-16 rows (a grouped mma.sync GEMM), the multiply is a tcgen05
-   GEMM that streams the shard through a shared-memory ring, so after a short
-   attention core it does not wait for the whole shard to load, as the
-   single-pass mma.sync GEMM it replaces up to 8 rows did.
+   Except at 9-16 rows on TP8 (a grouped mma.sync GEMM), the multiply is a
+   tcgen05 GEMM that streams the shard through a shared-memory ring, so its
+   MMAs start as the first stages land rather than after the whole shard loads.
 
 A closing AttnRes reads the last MoE row and applies the final norm. A layer's
 output exists as the residual prefix once the next entry (or the closing
