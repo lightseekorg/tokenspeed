@@ -382,6 +382,11 @@ initial or local tokens) and breaks ties at the k-th score in launch order, so
 scoring and top-k. The selection is exact up to ties at the k-th score to the
 24 bits of score the kernel ranks.
 
+DeepGEMM planning takes context lengths shaped `[requests, query_rows]`.
+On SM100 it flattens these lengths for the vendor API but repeats each
+request ID across its query rows in both planning and scoring, allowing KV
+reuse across a speculative window. Top-k still applies each row's causal bound.
+
 A `dsa_decode_topk` leaf bounds every query row itself: row `j` of a request
 scored with `q_len_per_req` rows (spec verify, a multi-depth draft's k-row
 window) selects over the first `seq_lens[req] - (q_len_per_req - 1) + j`
