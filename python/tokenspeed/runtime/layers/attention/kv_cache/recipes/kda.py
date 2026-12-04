@@ -70,8 +70,9 @@ def kda_state_fields(
 
     Returns:
         The BF16 convolution state and the dense recurrent state of one
-        scheduler-owned state block. Accepted decode records and their count
-        live in the execution-slot workspace (``kda_verify_workspace_bytes``).
+        scheduler-owned state block. Accepted decode records, the
+        pre-convolution ring and their replay state live in the execution-slot
+        workspace (``kda_verify_workspace_bytes``).
     """
     return (
         CacheFieldSpec(
@@ -159,34 +160,44 @@ def kda_execution_slot_bytes(
     *,
     draft_token_num: int,
 ) -> int:
-    """Return one execution slot's retained KDA records over every KDA layer.
+    """Return one execution slot's retained KDA records and ring over every KDA layer.
 
-    A request keeps its records in its execution slot (a PD decode node's
-    decode permit, the request row on every other role) while it holds the
-    slot; a retraction folds them into its dense page before releasing it.
-    Only ``max_bs`` execution slots exist, so a decode role's extra resident
-    slots, which wait without one, hold no records.
+    A request keeps its records and its pre-convolution ring in its execution
+    slot (a PD decode node's decode permit, the request row on every other
+    role) while it holds the slot; a retraction folds them into its dense page
+    before releasing it. Only ``max_bs`` execution slots exist, so a decode
+    role's extra resident slots, which wait without one, hold no records.
 
     Args:
         config: Target attention configuration with model dimensions.
         groups: Cache declarations containing the target's KDA state fields.
         draft_token_num: Effective verify width per request; the history
-            capacity (``kda_history_capacity``) must be at least this.
+            capacity (``kda_history_capacity``) must be at least this, and it
+            sets the ring's draft_token_num + 3 rows.
 
     Returns:
-        Bytes of the slot's FP32 correction, key and decay records for each
-        KDA layer, plus its INT32 accepted count, which every layer shares.
+        Bytes of the slot's FP32 correction, key and decay records and its
+        draft_token_num + 3 BF16 pre-convolution QKV rows (the convolution
+        state's dtype) for each KDA layer, plus its INT32 accepted count and
+        ring state, which every layer shares.
     """
     linear = config.component(LinearAttnConfig)
     heads, value_dim, key_dim = linear.temporal_state_shape
-    return (
-        _kda_layer_count(groups)
+    layers = _kda_layer_count(groups)
+    records = (
+        layers
         * heads
         * kda_history_capacity(config, draft_token_num)
         * (value_dim + 2 * key_dim)
         * torch.float32.itemsize
-        + torch.int32.itemsize
     )
+    ring = (
+        layers
+        * (draft_token_num + 3)
+        * linear.conv_state_shape[0]
+        * torch.bfloat16.itemsize
+    )
+    return records + ring + 2 * torch.int32.itemsize
 
 
 def kda_verify_workspace_bytes(
@@ -207,24 +218,23 @@ def kda_verify_workspace_bytes(
 
     Returns:
         Bytes for each execution slot's retained FP32 correction, key and
-        decay records and INT32 accepted count, over
+        decay records, pre-convolution ring and INT32 replay state, over
         ``RequestSlotLayout(max_bs).capacity`` rows (the null row and the
-        CUDA-graph padding row included); plus per-batch QKV, commit
-        descriptors and execution-slot routing used by verify and decode.
+        CUDA-graph padding row included); plus commit descriptors,
+        execution-slot routing and the prepare's per-row snapshot used by
+        verify and decode.
     """
     from tokenspeed_kernel.ops.attention.kda import (
         KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS,
     )
 
-    linear = config.component(LinearAttnConfig)
     num_layers = _kda_layer_count(groups)
     num_slots = RequestSlotLayout(config.max_bs).capacity
     retained_bytes = num_slots * kda_execution_slot_bytes(
         config, groups, draft_token_num=draft_token_num
     )
-    qkv_row_bytes = linear.conv_state_shape[0] * config.dtype.itemsize
-    qkv_bytes = num_layers * config.max_bs * draft_token_num * qkv_row_bytes
     descriptor_columns = KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS
     metadata_bytes = num_layers * (descriptor_columns * 8 + 4)
     metadata_bytes += config.max_bs * 8
-    return retained_bytes + qkv_bytes + metadata_bytes
+    metadata_bytes += config.max_bs * 2 * 4
+    return retained_bytes + metadata_bytes

@@ -190,16 +190,19 @@ def test_speculative_verify_workspace_is_reserved_outside_the_arena(
         ),
     )
 
-    # Four batch rows stage QKV. The four execution slots and the two
-    # reserved rows (null and graph padding) each hold sixteen (the default
-    # capacity) FP32 U/K/decay records per layer, plus one INT32 accepted
-    # count every layer shares; the eight extra resident requests hold none.
-    qkv_bytes = 69 * 4 * 8 * 4608 * 2
-    retained_bytes = 6 * (69 * 12 * 16 * 128 * 3 * 4 + 4)
-    descriptor_bytes = 69 * (12 * 8 + 4)
+    # The four execution slots and the two reserved rows (null and graph
+    # padding) each hold sixteen (the default capacity) FP32 U/K/decay records
+    # and an eleven-row (8 draft tokens + 3) BF16 pre-convolution ring per
+    # layer, plus one INT32 accepted count and ring state every layer shares;
+    # the eight extra resident requests hold none. Four batch rows keep their
+    # execution slots and the prepare's (count, ring head) snapshot.
+    ring_bytes = 69 * (8 + 3) * 4608 * 2
+    retained_bytes = 6 * (69 * 12 * 16 * 128 * 3 * 4 + ring_bytes + 2 * 4)
+    descriptor_bytes = 69 * (13 * 8 + 4)
     record_slot_bytes = 4 * 8
+    snapshot_bytes = 4 * 2 * 4
     expected_workspace_bytes = (
-        qkv_bytes + retained_bytes + descriptor_bytes + record_slot_bytes
+        retained_bytes + descriptor_bytes + record_slot_bytes + snapshot_bytes
     )
 
     setup = recipe.setup()
@@ -403,10 +406,19 @@ def test_kda_history_capacity_sizes_each_execution_slot(capacity):
         max_resident_requests=6,
         kda_history_capacity=capacity,
     )
+    # Records and rings live in execution slots, so residency adds none; each
+    # execution slot holds its records, its seven-row (4 + 3) ring, its count
+    # and ring state.
     assert recipe.workspace_bytes() == smaller.workspace_bytes()
     assert kda_execution_slot_bytes(
         recipe.attn_config, recipe.groups(), draft_token_num=4
-    ) == (69 * 3 * 12 * capacity * 128 * 4 + 4)
+    ) == (69 * 3 * 12 * capacity * 128 * 4 + 69 * 7 * 4608 * 2 + 2 * 4)
+
+
+def test_kda_history_capacity_below_the_verify_window_is_refused():
+    recipe = kimi_recipe(speculative_num_draft_tokens=8, kda_history_capacity=4)
+    with pytest.raises(ValueError, match="at least the verify window"):
+        recipe.workspace_bytes()
 
 
 def test_default_kda_history_capacity_refuses_a_window_wider_than_16():
@@ -445,8 +457,9 @@ def test_kimi_checkpoint_is_independent_of_request_history(
         "conv_state",
         "recurrent_state",
     }
-    # Records live in execution slots, so residency adds none; each
-    # execution slot holds the FP32 records and the count every layer shares.
+    # Records and rings live in execution slots, so residency adds none; each
+    # execution slot holds its FP32 records, its width + 3 row BF16
+    # pre-convolution ring, and the count and ring state every layer shares.
     smaller = kimi_recipe(
         speculative_num_draft_tokens=width,
         max_resident_requests=6,
@@ -455,7 +468,7 @@ def test_kimi_checkpoint_is_independent_of_request_history(
     assert recipe.workspace_bytes() == smaller.workspace_bytes()
     assert kda_execution_slot_bytes(
         recipe.attn_config, schema, draft_token_num=width
-    ) == (69 * 3 * 12 * capacity * 128 * 4 + 4)
+    ) == (69 * 3 * 12 * capacity * 128 * 4 + 69 * (width + 3) * 4608 * 2 + 2 * 4)
     recipe.server_args.disaggregation_mode = "prefill"
     assert recipe.groups() == schema
     assert recipe.workspace_bytes() == 0

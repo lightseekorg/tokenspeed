@@ -608,12 +608,16 @@ prompt-end state onto another request's canonical checkpoint before the
 rotation; slot 0 then pins that equivalent checkpoint through the finish.
 
 KDA keeps its FP32 decode records and their accepted count, one for all its
-layers, in the request's execution slot, outside the LCM arena. The live State
-block holds only the dense base and the convolution state, exactly as without
-retained history; the scheduler and the cache see nothing else. Prefill writes complete
+layers, in the request's execution slot, outside the LCM arena, beside a ring
+of each layer's last raw pre-convolution inputs (below). The live State block
+holds only the dense base and the convolution state, exactly as without
+retained history, once the slot is materialized into it; the scheduler and the
+cache see nothing else. Prefill writes complete
 checkpoints. The decode commit of the forward that ends a request (the
 sampling epilogue has set `RuntimeStates.stopped` for its slot) folds the
-slot's accepted records into the live block and clears the count. The block
+slot's accepted records into the live block, writes the ring's last three
+accepted inputs as its convolution state and clears the count and ring
+state. The block
 a finish publishes is thus a self-contained dense checkpoint before the host
 learns that the request ended. BF16 dense storage rounds at this boundary.
 A finish the device's stop criteria do not explain -- a grammar that ends
@@ -635,14 +639,18 @@ backend declares its State groups as deferring their decode state
 and the scheduler lists a decoded victim's live block in each of them, the
 one its decode steps write in place, in the plan's `state_folds`, by execution
 slot. Before the plan's stores, copies, zeroing and forward, the data plane
-folds all listed slots across all layers in one asynchronous launch, then clears
-their counts once (`DeviceHandle.execute`, `fold_deferred_state`). The list does not depend on the image: a retraction
-whose image the split refuses after the publication aborts the victim, but its
-publication stands, and the fold completes it before any reader. A
+folds all listed slots' records into their blocks and writes any seeded ring's
+last three inputs as its convolution state across all layers in one
+asynchronous launch, then clears their counts and ring states once
+(`DeviceHandle.execute`, `fold_deferred_state`). The list does not depend on
+the image: a retraction whose image the split refuses after the publication
+aborts the victim, but its publication stands, and the fold completes it before
+any reader. A
 block the publication swapped for another request's equal entry is not
 listed; that entry already holds the complete state. The FP32 records stay in
 the GPU workspace. Restore copies the complete dense and convolution states
-and starts the restored slot with an accepted count of zero. A remote peer
+and starts the restored slot with an accepted count of zero and an unseeded
+ring, so its first verify reads the restored block. A remote peer
 does not observe stream order: with peers, a plan whose retractions publish
 such an endpoint carries a `state_commit_fence`; the data plane acknowledges
 it on the execution stream right behind the folds, and the scheduler refuses
@@ -766,18 +774,33 @@ decays; one INT32 count shared across layers tracks updates accepted since the
 dense base. Batch reordering changes the mapping from batch rows to execution
 slots, while decode commit still reads `RuntimeStates.stopped` by request row.
 
+The slot also keeps the KDA retained pre-convolution workspace: per layer, a
+ring of the request's last raw QKV rows before the convolution, R = T + 3 rows
+for a verify window T (`draft_token_num`, one for standard decode), in the
+convolution state's dtype. Row r holds the input at position p with
+p mod R = r, counted from the slot's last seed. A second INT32, the ring
+state, which every layer shares, is 0 while the ring holds no rows (the
+block's convolution state is current) and otherwise the ring head plus one;
+with the count it forms the slot's replay state, and every reset clears
+both. The three rows before the head are the convolution's history, and a
+verify writes candidate t's raw row to `(head + t) mod R`, so a round's reads
+and writes never overlap. Between materializations the ring, not the block,
+holds a decoding request's convolution window: no decode round writes a
+block's convolution state.
+
 Verify replays the accepted updates in order to reconstruct the current
-state. It appends candidates after that accepted prefix. Commit writes the
-accepted convolution windows into the live blocks, then sets the slot's count
-to the records the verify read plus the accepted count (or clears it for a
-request that ends in that forward, below); it is the count's only writer in a
-decode round and writes it once, in a second launch after every layer has
-read it. For
-example, after four candidates and two acceptances, the next verify starts
-writing at index two. Eager execution and CUDA graphs reuse the refreshed page
+state. It appends candidates after that accepted prefix. Commit is one launch
+per round: it sets each carried execution slot's count to the records the
+verify read plus the accepted count and moves the ring head past the accepted
+candidates (or folds the records, writes the ring's last three accepted inputs
+into the live block, and clears both for a request that ends in that forward,
+below); it is the only writer of both in a decode round and writes no block for
+a request that keeps decoding. For example, after four candidates and two
+acceptances, the next verify starts writing records at index two and ring rows
+two past the old head. Eager execution and CUDA graphs reuse the refreshed page
 bank and execution-slot routing (`bind_execution_slots`): row 0 is the null
 slot and rows past the batch read the padding slot `max_bs + 1`, both with zero
-count.
+count and unseeded ring.
 
 Each layer has room for `--kda-history-capacity` records per slot, 16 by
 default; it must be at least the effective verify width, so a window wider
@@ -796,38 +819,68 @@ count H. With verify window T and capacity C, every layer acts alike: when H
 fits (`0 <= H <= C - T`), `eff = H` and a distinct live block gets a copy of
 the source dense base; when H overflows (`C - T < H <= C`), every layer folds
 records `[0, H)` into its live block and uses `eff = 0`; an invalid H (`< 0` or
-`> C`) writes the source dense base with no record applied (`eff = 0`).
+`> C`) writes the source dense base with no record applied (`eff = 0`). Both the
+overflow fold and the page move write the recurrent state only: the ring
+belongs to the execution slot, so it keeps its window across them. The same
+launch seeds an unseeded ring's rows 0..2 from the input block's three
+convolution taps (the first verify after a seed writes from row 3) and
+snapshots each row's `eff` and ring head. Verify reads only the snapshotted
+ring head and live blocks (deriving `eff` from H), and writes neither a block
+nor a count; the commit reads both snapshotted fields and derives the new count
+from `eff`. The base uses `--mamba-ssm-dtype` (FP32 or BF16). Replay
+accumulates in FP32 and rounds when it writes the dense base.
 
-Verify reads convolution history from the source block and recurrent state from
-the prepared live block, and writes neither a block nor a
-count, and the commit derives the new count from `eff`. The base uses
-`--mamba-ssm-dtype` (FP32 or BF16). Replay accumulates in FP32 and rounds
-when it writes the dense base.
+Prefill gathers each layer's source state (unchecked, avoiding host sync),
+writes any seeded ring's last three inputs over the taps copied into the live
+block before the prefill convolution reads them, and clears the shared counts
+and ring states once after the last KDA layer's gather. A decode commit only
+advances the count and the ring head, except in the forward that ends the
+request; retraction folds all layers' victims and writes any seeded ring's last
+three inputs in one cross-layer launch before storing its image. The ring's
+window reaches a block's convolution state at exactly these points, each before
+another reader can see the block:
 
-Prefill gathers each layer's source state (unchecked, avoiding host sync) and
-clears the shared counts once after the last KDA layer's gather. A decode
-commit updates the live convolution window and advances the shared count to
-`eff + acceptance` (or folds the accepted records and clears the count when the
-request ends). Retraction folds all layers' victims in one checked cross-layer
-launch before storing its image: an out-of-range count leaves the block
-unchanged and raises `RuntimeError` on the host. A published or imaged block is
-therefore a
-self-contained dense checkpoint, and prefill to decode transfer carries it
-unchanged.
+| Point | Writer | Afterwards |
+| --- | --- | --- |
+| Request end | The ending forward's commit folds the records and writes the ring's last three accepted inputs into the live block | Count and ring state 0 |
+| Retraction | `fold_deferred_state` writes both into each listed block in one cross-layer launch before the image is stored | Count and ring state 0; restore starts unseeded |
+| Prefill continuation (an extend or a mixed forward's extend rows) | The gather writes the ring's window over the taps it copied into the live block, before the prefill convolution reads them | Count and ring state 0 after the last layer's gather; the next verify reseeds from the block the prefill wrote |
+
+Records overflow and page moves are not materialization points. Nor is a memory
+release: the ring and the replay state live in the backend's restorable region,
+so `weights` release and resume keep their addresses and contents. A published
+or imaged block is therefore a self-contained dense checkpoint, and prefill to
+decode transfer carries it unchanged.
 
 Execution-slot lifecycle follows [Scheduler: execution slots](scheduler.md#execution-slots):
-the executor clears fresh slots' counts before forward
+the executor clears fresh slots' counts and ring states before forward
 (`reset_execution_workspace`), retraction folds and clears each victim's
 execution slot ahead of fresh resets (`fold_deferred_state`; every listed fold
 carries a valid slot), and an in-forward finish folds and clears in commit.
-Records never enter a retraction image and are untouched by PD landings,
-request-row rebinds, or restores.
+Records and rings never enter a retraction image and are untouched by PD
+landings, request-row rebinds, or restores.
 
-Cache recipes size record and count storage to `RequestSlotLayout(max_bs).capacity`
-rows (including null and padding), independent of `max_resident_requests`, so
-extra decode slots add no retained bytes. Original QKV and execution-slot
-routing are budgeted separately by verify batch size; prefill-only engines
-allocate no decode records.
+Cache recipes size record, ring and replay-state storage to
+`RequestSlotLayout(max_bs).capacity` rows (including null and padding, via
+`kda_execution_slot_bytes`), independent of `max_resident_requests`, so extra
+decode slots add no retained bytes. Execution-slot routing and the prepare's
+per-row snapshot are budgeted separately by verify batch size; prefill-only
+engines allocate no decode records. A ring row of one layer is
+`3 * heads * head_dim` values; the ring is independent of
+`--kda-history-capacity`. Per execution slot on a Kimi-K3 TP8 rank (69 KDA
+layers, 12 heads of 128, BF16 convolution state, FP32 records):
+
+| Slot storage | Size | T = 4 (C = 16) |
+| --- | --- | --- |
+| Pre-convolution ring | (T + 3) rows x 69 layers x 4,608 channels x 2 B; one row over all layers is 635,904 B (0.6064 MiB) | 7 rows: 4,451,328 B (4.245 MiB) |
+| Records | 69 layers x 12 heads x C x (128 + 2 x 128) x 4 B | 20,348,928 B (19.41 MiB) |
+| Count and ring state | 2 x INT32 | 8 B |
+| Slot total | | 24,800,264 B (23.65 MiB) |
+
+The ring's T + 3 rows are the convolution's three past inputs plus one window;
+a ring of C + 3 rows would keep 19 rows (11.52 MiB) at the same settings.
+Adding LCM pages increases the space for dense checkpoints while the record
+budget stays fixed.
 
 ### Python runtime: maps logical to physical, perceives as little as possible
 
