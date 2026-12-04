@@ -386,15 +386,14 @@ def _mla_dflash2_model(dtype: torch.dtype = torch.bfloat16):
     model = DFlash2DraftModel(config, Mapping(rank=0, world_size=1)).to(dtype=dtype)
     for param in model.parameters():
         torch.nn.init.normal_(param, std=0.05)
-    # Run RMSNorm via pure PyTorch on CPU where Triton norm kernels are absent.
-    if not torch.cuda.is_available():
-        hidden_norm = model.hidden_norm
-        hidden_norm.forward = lambda x: torch.nn.functional.rms_norm(
-            x,
-            (hidden_norm.weight.shape[0],),
-            hidden_norm.weight,
-            hidden_norm.variance_epsilon,
-        )
+    # Run RMSNorm via pure PyTorch since this synthetic model lives on CPU.
+    hidden_norm = model.hidden_norm
+    hidden_norm.forward = lambda x: torch.nn.functional.rms_norm(
+        x,
+        (hidden_norm.weight.shape[0],),
+        hidden_norm.weight,
+        hidden_norm.variance_epsilon,
+    )
     return model
 
 
