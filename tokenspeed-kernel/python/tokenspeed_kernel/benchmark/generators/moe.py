@@ -65,6 +65,7 @@ _IMPLEMENTED_MODEL_PROFILES = frozenset(
         "muse_spark_tp8",
         "qwen38_flash_tp1",
         "qwen38_flash_tp2",
+        "qwen4_tp1",
     }
 )
 _IMPLEMENTED_INPUT_DTYPES = {

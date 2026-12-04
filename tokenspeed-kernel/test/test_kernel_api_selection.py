@@ -377,6 +377,8 @@ def test_builtin_moe_specialized_offsets_are_intentional() -> None:
         "gluon_fp8_packed_ep4_precomputed_moe_apply": Priority.SPECIALIZED + 1,
         "gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply": Priority.SPECIALIZED + 1,
         "gluon_mxfp4_dynamic_moe_apply": Priority.SPECIALIZED + 1,
+        # Prefer folding the softmax top-k into the A4W4 preparation launch.
+        "gluon_mxfp4_a4w4_routed_moe_apply_gfx950": Priority.SPECIALIZED + 2,
         # Prefer the coupled MXFP8 bank over the overlapping A16 EP8 plan.
         "gluon_mxfp4_a8w4_situ_ep_precomputed_moe_apply": Priority.SPECIALIZED + 1,
         "gluon_petit_mxfp4_megamoe_apply": Priority.SPECIALIZED + 3,
@@ -3962,6 +3964,61 @@ def test_gfx950_dynamic_mxfp4_moe_selects_gluon_a4w4(
     )
     assert with_bias["apply_kernel_name"] == "triton_mxfp4_precomputed_moe_apply"
     assert bf16_activations["apply_kernel_name"] == "gluon_mxfp4_precomputed_moe_apply"
+
+
+def test_gfx950_softmax_routed_a4w4_selected_only_for_softmax_routers(
+    mi350_platform: PlatformInfo,
+) -> None:
+    """Layers that state softmax top-k routing take the fused-routing A4W4
+    kernel; others, precomputed routing and EP keep the precomputed kernel."""
+    registry = KernelRegistry.get()
+    if registry.get_by_name("gluon_mxfp4_a4w4_routed_moe_apply_gfx950") is None:
+        pytest.skip("gfx950 Gluon routed A4W4 MoE is unavailable")
+
+    def plan(**overrides):
+        # Qwen4-35B-A3B TP1 experts.
+        kwargs = dict(
+            input_dtype=torch.bfloat16,
+            activation="silu",
+            routing_mode=None,
+            ispp=512,
+            hidden=2048,
+            num_experts=256,
+            top_k=8,
+            internal_activation_dtype="mxfp4",
+            swiglu_form=None,
+            activation_clamped=False,
+            expert_id_repeats=False,
+            fast_math=False,
+            combine_order="rank",
+            features=frozenset(),
+        )
+        return kernel_moe_plan("mxfp4", **{**kwargs, **overrides})
+
+    real_platform = Platform.get()
+    try:
+        Platform.override(mi350_platform)
+        registry.clear_cache()
+        softmax = plan(routing_method="softmax_topk")
+        stated_nothing = plan()
+        precomputed = plan(
+            routing_method="softmax_topk", routing_mode="precomputed_topk"
+        )
+        ep = plan(routing_method="softmax_topk", ep_size=2)
+        too_many_experts = plan(routing_method="softmax_topk", num_experts=2048)
+    finally:
+        Platform.override(real_platform)
+        registry.clear_cache()
+
+    routed = "gluon_mxfp4_a4w4_routed_moe_apply_gfx950"
+    assert softmax["apply_kernel_name"] == routed
+    assert softmax["support_routing"] and not softmax["supports_precomputed_topk"]
+    assert softmax["supports_deferred_finalize"]
+    assert softmax["deferred_finalize_is_slot_sum"]
+    assert stated_nothing["apply_kernel_name"] != routed
+    assert precomputed["apply_kernel_name"] != routed
+    assert ep["apply_kernel_name"] != routed
+    assert too_many_experts["apply_kernel_name"] != routed
 
 
 @pytest.mark.parametrize(
