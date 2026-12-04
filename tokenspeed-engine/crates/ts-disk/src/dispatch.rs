@@ -62,21 +62,17 @@ pub(crate) fn report_with_on_panic(finished: Finished, on_panic: impl FnMut()) -
     if !thread::panicking() {
         panic::resume_unwind(payload);
     }
-    log_error_contained(|| {
-        tracing::error!(
-            panic = panic_message(payload.as_ref()),
-            "disk completion callback panicked while thread is already unwinding"
-        );
-    });
-    forget_opaque_panic(payload);
+    tracing::error!(
+        panic = panic_message(payload.as_ref()),
+        "disk completion callback panicked while thread is already unwinding"
+    );
+    let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(payload)));
     true
 }
 
 /// Deliver every callback in `finished` without unwinding, returning the first
 /// caught panic payload (if any) so callers can drain in-flight kernel I/O
-/// before resuming the unwind or forgetting the payload. Secondary panic
-/// payloads are forgotten via [`forget_opaque_panic`] rather than running
-/// arbitrary user destructors on worker or shutdown paths.
+/// before resuming the unwind.
 pub(crate) fn report_catching(finished: Finished) -> Option<Box<dyn std::any::Any + Send>> {
     report_catching_with_on_panic(finished, || {})
 }
@@ -92,13 +88,11 @@ pub(crate) fn report_catching_with_on_panic(
             if first_panic.is_none() {
                 first_panic = Some(payload);
             } else {
-                log_error_contained(|| {
-                    tracing::error!(
-                        panic = panic_message(payload.as_ref()),
-                        "additional disk completion callback panicked"
-                    );
-                });
-                forget_opaque_panic(payload);
+                tracing::error!(
+                    panic = panic_message(payload.as_ref()),
+                    "additional disk completion callback panicked"
+                );
+                let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(payload)));
             }
         }
     }
@@ -112,27 +106,6 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
         msg.as_str()
     } else {
         "<non-string panic payload>"
-    }
-}
-
-/// Run diagnostic logging without allowing a panicking subscriber to unwind
-/// across panic-handling or teardown paths.
-pub(crate) fn log_error_contained(log: impl FnOnce()) {
-    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(log)) {
-        forget_opaque_panic(payload);
-    }
-}
-
-/// Release standard string panic payloads while leaking arbitrary user payload
-/// types so worker, reaper, and shutdown paths never run arbitrary user
-/// destructors or install thread-local destructors.
-pub(crate) fn forget_opaque_panic(payload: Box<dyn std::any::Any + Send>) {
-    match payload.downcast::<String>() {
-        Ok(msg) => drop(msg),
-        Err(payload) => match payload.downcast::<&'static str>() {
-            Ok(msg) => drop(msg),
-            Err(payload) => std::mem::forget(payload),
-        },
     }
 }
 
@@ -586,9 +559,7 @@ impl Shared {
     pub(crate) fn wake(&self) {
         if let Err(error) = self.try_wake() {
             self.record_wake_failure(&error);
-            log_error_contained(|| {
-                tracing::error!(%error, "signalling the disk executor eventfd failed");
-            });
+            tracing::error!(%error, "signalling the disk executor eventfd failed");
         }
     }
 }

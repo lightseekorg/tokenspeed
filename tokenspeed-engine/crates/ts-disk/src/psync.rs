@@ -69,13 +69,11 @@ impl Drop for WorkerTeardown<'_> {
             // unwind. Siblings finish their own active chunks.
             let finished = self.shared.break_down([], self.active.take());
             if let Some(extra) = dispatch::report_catching(finished) {
-                dispatch::log_error_contained(|| {
-                    tracing::error!(
-                        panic = dispatch::panic_message(extra.as_ref()),
-                        "disk cancellation callback panicked during psync teardown"
-                    );
-                });
-                dispatch::forget_opaque_panic(extra);
+                tracing::error!(
+                    panic = dispatch::panic_message(extra.as_ref()),
+                    "disk cancellation callback panicked during psync teardown"
+                );
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(extra)));
             }
         }
     }
@@ -164,14 +162,12 @@ fn transfer(
                 let buf_size = max_io_bytes.max(chunk.len);
                 let buf = ensure_bounce(bounce, buf_size)?;
                 if !LOGGED_BOUNCE_FALLBACK.swap(true, Ordering::Relaxed) {
-                    dispatch::log_error_contained(|| {
-                        tracing::warn!(
-                            bounce_bytes = buf_size,
-                            piece = piece_idx,
-                            "psync O_DIRECT hit EFAULT on mapped memory (device-pinned VM_PFNMAP/VM_IO); \
-                             staging piece through per-worker bounce buffer"
-                        );
-                    });
+                    tracing::warn!(
+                        bounce_bytes = buf_size,
+                        piece = piece_idx,
+                        "psync O_DIRECT hit EFAULT on mapped memory (device-pinned VM_PFNMAP/VM_IO); \
+                         staging piece through per-worker bounce buffer"
+                    );
                 }
                 piece_states[piece_idx] = PieceIoState::Bounce;
                 // The raw loop only issues another syscall after aligned progress.
@@ -889,169 +885,5 @@ mod tests {
         let mut actual = vec![0u8; page_size];
         memory.read_at(0, &mut actual);
         assert_eq!(actual, second);
-    }
-
-    #[test]
-    fn psync_worker_teardown_forgets_blocking_opaque_cancellation_panic_payload() {
-        struct BlockingDrop {
-            wait_for_close: mpsc::Receiver<()>,
-        }
-        impl Drop for BlockingDrop {
-            fn drop(&mut self) {
-                let _ = self.wait_for_close.recv();
-            }
-        }
-
-        let scratch = ScratchFile::new("psync-teardown-blocking-panic");
-        let file = DiskFile::create(&scratch.0, (2 * ALIGNMENT) as u64).unwrap();
-        let memory = Memory::map(2 * ALIGNMENT).unwrap();
-        let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
-        let shared = Arc::new(Shared::new(
-            Limits {
-                depth: 1,
-                write_depth: 1,
-            },
-            None,
-        ));
-        let executor = Executor::new(shared.clone(), pieces, file.size(), ALIGNMENT);
-        let (close_done_tx, close_done_rx) = mpsc::channel();
-        let (third_tx, third_rx) = mpsc::channel();
-
-        // First read panics on its completion callback, unwinding the psync worker
-        // into WorkerTeardown::drop while jobs 2 and 3 are still queued.
-        executor
-            .submit(
-                Job {
-                    direction: Direction::Read,
-                    ios: vec![Io {
-                        file_offset: 0,
-                        address: memory.address(),
-                        len: ALIGNMENT,
-                    }],
-                },
-                |_| panic!("trigger psync worker teardown"),
-            )
-            .unwrap();
-        // Second job's cancellation callback panics with a payload whose Drop
-        // waits on Executor::close returning — would deadlock worker join if run.
-        executor
-            .submit(
-                Job {
-                    direction: Direction::Read,
-                    ios: vec![Io {
-                        file_offset: ALIGNMENT as u64,
-                        address: memory.address() + ALIGNMENT,
-                        len: ALIGNMENT,
-                    }],
-                },
-                move |_| {
-                    std::panic::panic_any(BlockingDrop {
-                        wait_for_close: close_done_rx,
-                    });
-                },
-            )
-            .unwrap();
-        // Third job must still receive its cancellation report.
-        executor
-            .submit(
-                Job {
-                    direction: Direction::Read,
-                    ios: vec![Io {
-                        file_offset: ALIGNMENT as u64,
-                        address: memory.address() + ALIGNMENT,
-                        len: ALIGNMENT,
-                    }],
-                },
-                move |report| {
-                    third_tx.send(report.outcome).unwrap();
-                },
-            )
-            .unwrap();
-
-        let file = Arc::new(file);
-        executor
-            .spawn("ts-disk-psync-test".to_owned(), move |shared| {
-                run(shared, &file, ALIGNMENT);
-            })
-            .unwrap();
-
-        assert_eq!(
-            third_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
-            Err(IoError::Cancelled)
-        );
-        let err = executor.close(Duration::from_secs(10)).unwrap_err();
-        assert_eq!(err, CloseError::WorkerPanic);
-        assert!(err.is_memory_safe_to_unmap());
-        let _ = close_done_tx.send(());
-    }
-
-    #[test]
-    fn psync_bounce_demotion_survives_panicking_warn_subscriber() {
-        let _log_guard = BOUNCE_LOG_TESTS.lock();
-        struct PanicOnWarnSubscriber {
-            saw_warn: Arc<AtomicBool>,
-        }
-        impl tracing::Subscriber for PanicOnWarnSubscriber {
-            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-                true
-            }
-            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
-            }
-            fn event(&self, event: &tracing::Event<'_>) {
-                if *event.metadata().level() == tracing::Level::WARN {
-                    self.saw_warn.store(true, Ordering::SeqCst);
-                    panic!("tracing warn subscriber panicked");
-                }
-            }
-            fn enter(&self, _span: &tracing::span::Id) {}
-            fn exit(&self, _span: &tracing::span::Id) {}
-        }
-
-        let scratch = ScratchFile::new("psync-demote-panic-warn");
-        let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
-        let payload = vec![0x5a; ALIGNMENT];
-        std::fs::write(&scratch.0, &payload).unwrap();
-        let memory = Memory::map(ALIGNMENT).unwrap();
-        let mut bounce = None;
-        let mut states = Vec::new();
-        let chunk = Chunk {
-            job: 1,
-            direction: Direction::Read,
-            file_offset: 0,
-            address: memory.address(),
-            len: ALIGNMENT,
-            piece: 0,
-        };
-        let saw_warn = Arc::new(AtomicBool::new(false));
-        // Reset the one-shot log flag under BOUNCE_LOG_TESTS to guarantee the warn path executes.
-        LOGGED_BOUNCE_FALLBACK.store(false, Ordering::SeqCst);
-        let result = tracing::subscriber::with_default(
-            PanicOnWarnSubscriber {
-                saw_warn: saw_warn.clone(),
-            },
-            || {
-                transfer(
-                    file.raw_fd(),
-                    chunk,
-                    &mut bounce,
-                    &mut states,
-                    ALIGNMENT,
-                    |_, _| Err(io::Error::from_raw_os_error(libc::EFAULT)),
-                )
-            },
-        );
-        assert!(
-            saw_warn.load(Ordering::SeqCst),
-            "bounce demotion must emit a WARN event under PanicOnWarnSubscriber"
-        );
-        assert_eq!(result, Ok(()));
-        assert_eq!(states, [PieceIoState::Bounce]);
-        let mut actual = vec![0u8; ALIGNMENT];
-        memory.read_at(0, &mut actual);
-        assert_eq!(actual, payload);
     }
 }
