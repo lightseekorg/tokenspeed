@@ -211,7 +211,7 @@ def test_penalty_kernel_reuses_compile_after_one_token_offset(device: str) -> No
             candidates=candidates,
         )
 
-    kernel = penalties._apply_penalties_logit_bias_inplace_kernel
+    kernel = penalties._apply_penalties_logit_bias_kernel
     kernel.device_caches.clear()
     run(aligned)
     logits.zero_()
