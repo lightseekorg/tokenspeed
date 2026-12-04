@@ -2786,6 +2786,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             len(self.spec.attention_query_group) == 1
         )
 
+    @property
+    def pads_decode_query_heads(self) -> bool:
+        # Decode kernels take the 64-head padded query when local heads differ
+        # from the kernel heads.
+        return True
+
     def forward_v41(
         self,
         q,

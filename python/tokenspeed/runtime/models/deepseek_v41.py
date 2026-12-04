@@ -1131,7 +1131,11 @@ class DeepseekV41Indexer(nn.Module):
         q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
         if (
             q.is_cuda
-            and current_platform().is_blackwell
+            and (
+                current_platform().is_blackwell
+                # gfx950's Gluon scorer packs a 32-head IndexQueryInput itself.
+                or (current_platform().is_cdna4 and self.n_local_heads == 32)
+            )
             and q.dtype == weights.dtype == torch.bfloat16
             and self.head_dim == 128
             and rotary.dim == 64
@@ -1168,7 +1172,7 @@ class DeepseekV41Indexer(nn.Module):
         key, _ = self.wk(latent, block_scale=None, output_dtype=None)
         if (
             key.is_cuda
-            and current_platform().is_blackwell
+            and (current_platform().is_blackwell or current_platform().is_cdna4)
             and key.dtype == torch.bfloat16
             and self.head_dim == 128
             and rotary.dim == 64
@@ -1509,7 +1513,7 @@ class DeepseekV41Attention(nn.Module):
         main_rope_cache = None
         if (
             latent.is_cuda
-            and current_platform().is_blackwell
+            and (current_platform().is_blackwell or current_platform().is_cdna4)
             and latent.dtype == torch.bfloat16
             and latent.shape[-1] == 512
             and self.rotary_emb.dim == 64
@@ -2096,6 +2100,7 @@ class DeepseekV41Attention(nn.Module):
                 and mode.is_decode()
                 and self.head_dim == 512
                 and self.n_local_heads != self.n_kernel_heads
+                and backend.pads_decode_query_heads
             ):
                 q = rope_pad_query(q, positions, self.rotary_emb.cos_sin_cache, None)
             elif not fused_decode and q.shape[0]:

@@ -24,6 +24,14 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.attention.dsv41._inputs import (
+    IndexQueryInput,
+    PreparedIndexQuery,
+)
+from tokenspeed_kernel.ops.attention.dsv41._triton.rope import (
+    triton_dsv41_index_query_rope_quant,
+    triton_dsv41_index_query_rope_weights,
+)
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _index_gather_heads,
     _index_topk_outputs,
@@ -125,6 +133,39 @@ def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero=None):
     return values, scales, folded
 
 
+def _prepared_index_q(index_q, weights, zero):
+    """Planes for a 32-head IndexQueryInput/PreparedIndexQuery, else None.
+
+    The fused RoPE+MXFP4 producer writes the layout ``_pack_index_q`` does:
+    uint8 [T,32,64] codes, int32 [T,32] E8M0 words and FP32 [T,32] weights.
+    ``zero`` is zeroed here since no pack launch does it.
+    """
+    if isinstance(index_q, PreparedIndexQuery):
+        # The producer already applied BF16 rounding, so widening is exact.
+        # Row-sliced queries (e.g. interleaved query partitions) are strided;
+        # the scorer assumes dense planes, so copy them (no-op when dense).
+        planes = (
+            index_q.data.contiguous(),
+            index_q.scales.contiguous(),
+            weights.float().contiguous(),
+        )
+    elif isinstance(index_q, IndexQueryInput) and index_q.values.shape[1] == 32:
+        (data, scales), folded = triton_dsv41_index_query_rope_quant(
+            index_q.values,
+            weights,
+            index_q.positions,
+            index_q.cos_sin_cache,
+            index_q.weight_scale,
+            torch.float32,
+        )
+        planes = (data, scales, folded)
+    else:
+        return None
+    if zero is not None:
+        zero.zero_()
+    return planes
+
+
 def _logical_from_scan(columns: torch.Tensor, candidate_blocks: torch.Tensor | None):
     if candidate_blocks is None:
         return columns
@@ -192,8 +233,17 @@ def run_dsv41_csa2_index_topk(
     ``select_blocks`` the ``index_block_select`` contract.
     """
     del index_metadata
+    if isinstance(index_q, IndexQueryInput) and index_q.values.shape[1] != 32:
+        # Only 32-head queries have a fused pack; rotate the rest as before.
+        index_q, weights = triton_dsv41_index_query_rope_weights(
+            index_q.values.clone(),
+            weights,
+            index_q.positions,
+            index_q.cos_sin_cache,
+            index_q.weight_scale,
+        )
     out = _index_topk_outputs(
-        index_q,
+        index_q.values if isinstance(index_q, IndexQueryInput) else index_q,
         weights,
         index_cache,
         page_table,
@@ -218,7 +268,7 @@ def run_dsv41_csa2_index_topk(
         else int(page_table.shape[1]) * _PAGE_SIZE
     )
 
-    tokens = index_q.shape[0]
+    tokens = page_table.shape[0]
     row_out, row_lens, block_out, block_lens = out
     if not tokens or not page_table.shape[1] or need < 1:
         row_out.fill_(-1)
@@ -238,9 +288,13 @@ def run_dsv41_csa2_index_topk(
         cache_2d = cache_2d.contiguous()
     query_chunk_size = min(int(query_chunk_size), 256)
     make_blocks = bool(candidate_topk)
-    # Pack every query once; the pack also zeroes unused block lengths.
-    q, w, _shards = _index_gather_heads(index_q, weights, process_group)
-    values, scales, folded = _pack_index_q(q, w, None if make_blocks else block_lens)
+    # Pack every query once; the pack also zeroes unused block lengths. A
+    # deferred or prepared 32-head query is rotated and packed in one launch.
+    planes = _prepared_index_q(index_q, weights, None if make_blocks else block_lens)
+    if planes is None:
+        q, w, _shards = _index_gather_heads(index_q, weights, process_group)
+        planes = _pack_index_q(q, w, None if make_blocks else block_lens)
+    values, scales, folded = planes
 
     for start in range(0, tokens, query_chunk_size):
         end = min(start + query_chunk_size, tokens)
@@ -268,7 +322,7 @@ def run_dsv41_csa2_index_topk(
             tile_visible = visible[query_begin:query_end]
             tile_queries = query_end - query_begin
             logits = torch.empty(
-                (tile_queries, width), dtype=torch.float32, device=q.device
+                (tile_queries, width), dtype=torch.float32, device=values.device
             )
             launch_logits(
                 values[output_begin:output_end],

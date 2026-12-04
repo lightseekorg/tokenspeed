@@ -197,6 +197,87 @@ def test_gluon_dsv4_prefill_dspark_window(requests: int) -> None:
     assert torch.equal(actual, direct)
 
 
+def _dspark_window_case(requests: int, heads: int, seed: int):
+    """DSpark draft rows: 5 block rows select a 128-row window plus the block.
+
+    History columns are -1 where the slot is invalid; the block's own rows are
+    always visible. Heads past 16 are the zero/-inf padding rope_pad_query adds.
+    """
+    device = torch.device("cuda:0")
+    generator = torch.Generator(device=device).manual_seed(seed)
+    window, block, real_heads = 128, 5, 16
+    width = window + block
+    tokens = requests * block
+    kv = torch.randn(
+        (requests * width, 512),
+        dtype=torch.bfloat16,
+        device=device,
+        generator=generator,
+    )
+    rows = torch.arange(requests * width, dtype=torch.int32, device=device)
+    indices = rows.view(requests, width).repeat_interleave(block, dim=0)
+    # Short histories: request r has its first (r * 37) % 129 window slots invalid.
+    invalid = (torch.arange(requests, device=device) * 37) % (window + 1)
+    hidden = torch.arange(width, device=device)[None, :] < invalid[:, None]
+    indices = indices.masked_fill(hidden.repeat_interleave(block, dim=0), -1)
+    lens = torch.full((tokens,), width, dtype=torch.int32, device=device)
+    q = torch.zeros((tokens, heads, 512), dtype=torch.bfloat16, device=device)
+    q[:, :real_heads] = torch.randn(
+        (tokens, real_heads, 512),
+        dtype=torch.bfloat16,
+        device=device,
+        generator=generator,
+    )
+    sink = torch.full((heads,), -float("inf"), dtype=torch.float32, device=device)
+    sink[:real_heads] = torch.linspace(-3, 3, real_heads, device=device)
+    return q, kv, indices.contiguous(), lens, sink
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 dense dsv4_prefill gluon")
+@pytest.mark.parametrize("requests", [1, 8, 32, 64])
+def test_gluon_dsv4_prefill_dspark_window_gfx950(requests: int) -> None:
+    """Width 133 reaches the gfx950 Gluon kernel; 16 real heads need no padding."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv4.prefill import (
+        launch_gluon_dsv4_prefill_gfx950,
+    )
+
+    scale = 512**-0.5
+    q, kv, indices, lens, sink = _dspark_window_case(requests, 16, seed=9)
+    actual = dsv4.dsv4_prefill(q, kv, indices, lens, sink, scale)
+    direct = launch_gluon_dsv4_prefill_gfx950(q, kv, indices, lens, sink, scale)
+    assert torch.equal(actual, direct)
+    expected = _reference(q, kv, indices, lens, sink, scale)
+    torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
+    triton = dsv4.dsv4_prefill(q, kv, indices, lens, sink, scale, solution="triton")
+    torch.testing.assert_close(actual, triton, atol=4e-3, rtol=1e-2)
+
+    # The 64-head padded layout the draft used before stays on the generic
+    # kernel (the compact H64 helper needs a 64-multiple width and no -1 pads)
+    # and its real heads match the unpadded launch exactly.
+    padded = torch.zeros((q.shape[0], 64, 512), dtype=q.dtype, device=q.device)
+    padded[:, :16] = q
+    padded_sink = torch.full((64,), -float("inf"), dtype=sink.dtype, device=q.device)
+    padded_sink[:16] = sink
+    wide = dsv4.dsv4_prefill(padded, kv, indices, lens, padded_sink, scale)
+    assert torch.equal(wide[:, :16], actual)
+    # Padded heads (q=0, sink=-inf) average the valid rows; they are not zero.
+    torch.testing.assert_close(
+        wide,
+        dsv4.dsv4_prefill(
+            padded, kv, indices, lens, padded_sink, scale, solution="triton"
+        ),
+        atol=4e-3,
+        rtol=1e-2,
+    )
+
+    # A ragged active length inside the last 32-row tile still masks the tail.
+    short = lens.clone()
+    short[::2] = 130
+    actual = dsv4.dsv4_prefill(q, kv, indices, short, sink, scale)
+    expected = _reference(q, kv, indices, short, sink, scale)
+    torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
+
+
 @pytest.mark.skipif(
     not (is_cdna4() or is_cdna5()), reason="AMD dense dsv4_prefill gluon"
 )

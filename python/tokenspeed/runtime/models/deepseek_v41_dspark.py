@@ -132,6 +132,12 @@ class _WindowAttention:
         return True
 
     @property
+    def pads_decode_query_heads(self) -> bool:
+        # gfx950's Gluon dsv4_prefill masks query heads in 16-head groups, so
+        # the draft's local heads (16 at TP4) need no 64-head padding there.
+        return not current_platform().is_cdna4
+
+    @property
     def supports_fused_prefill(self) -> bool:
         # The drafter runs its window attention as decode rows only, and
         # forward_v41 below serves the fused path for decode alone. Declaring
@@ -235,7 +241,8 @@ class _WindowAttention:
         """The target's prefill workspace kernel over ``[history, block]`` rows.
 
         ``q`` arrives 64/128-head padded from ``rope_pad_query`` with a
-        matching ``-inf``-padded sink; the caller slices the real heads. No
+        matching ``-inf``-padded sink (only the real heads on CDNA4, see
+        ``pads_decode_query_heads``); the caller slices the real heads. No
         paged cache is involved, so the SWA/global arguments are all None.
         """
         return dsv41.selected_attention(
