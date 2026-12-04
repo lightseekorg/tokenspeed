@@ -157,10 +157,10 @@ void SchedulerConfig::Validate() const {
         throw std::invalid_argument(
             "Scheduler: demote_superseded_state_checkpoints requires state_checkpoint_in_forward");
     }
-    if (short_prefill_aging == ShortPrefillAging::kWaitRounds && !enable_short_prefill_first &&
+    if (short_prefill_aging != ShortPrefillAging::kBypass && !enable_short_prefill_first &&
         prefill_scheduling_policy != PrefillSchedulingPolicyKind::kShortPrefillFirst) {
         throw std::invalid_argument(
-            "Scheduler: --short-prefill-aging wait-rounds requires short-prefill-first scheduling");
+            "Scheduler: non-default --short-prefill-aging requires short-prefill-first scheduling");
     }
     if (prefill_chunk_yield_tokens < 0) {
         throw std::invalid_argument(

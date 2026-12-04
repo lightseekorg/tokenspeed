@@ -235,7 +235,12 @@ def test_short_prefill_flag_controls_real_scheduler_order(enabled, role, interva
 
 @pytest.mark.parametrize(
     "aging,expected",
-    [(None, "Bypass"), ("bypass", "Bypass"), ("wait-rounds", "WaitRounds")],
+    [
+        (None, "Bypass"),
+        ("bypass", "Bypass"),
+        ("wait-rounds", "WaitRounds"),
+        ("none", "Disabled"),
+    ],
 )
 def test_short_prefill_aging_reaches_the_scheduler(aging, expected):
     flags = [] if aging is None else ["--short-prefill-aging", aging]
@@ -246,11 +251,12 @@ def test_short_prefill_aging_reaches_the_scheduler(aging, expected):
     assert cfg.short_prefill_aging == ts.SchedulerConfig.ShortPrefillAging[expected]
 
 
-def test_wait_rounds_requires_short_prefill_ordering():
+@pytest.mark.parametrize("aging", ["wait-rounds", "none"])
+def test_nondefault_aging_requires_short_prefill_ordering(aging):
     with pytest.raises(
-        ValueError, match="wait-rounds requires short-prefill-first scheduling"
+        ValueError, match=f"{aging} requires short-prefill-first scheduling"
     ):
-        prepare_server_args(["--model", "x", "--short-prefill-aging", "wait-rounds"])
+        prepare_server_args(["--model", "x", "--short-prefill-aging", aging])
 
 
 @pytest.mark.parametrize("role", ["null", "prefill"])

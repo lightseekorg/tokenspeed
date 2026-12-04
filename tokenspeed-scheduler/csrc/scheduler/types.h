@@ -37,7 +37,7 @@
 
 namespace tokenspeed {
 
-enum class ShortPrefillAging : std::uint8_t { kBypass, kWaitRounds };
+enum class ShortPrefillAging : std::uint8_t { kBypass, kWaitRounds, kDisabled };
 
 // Resolved once after startup validation. Legacy binding fields below remain
 // input adapters; production, publication and retention consume these contracts.

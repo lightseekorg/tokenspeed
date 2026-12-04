@@ -101,6 +101,13 @@ protected:
         config.enable_short_prefill_first = true;
         return config;
     }
+
+    std::vector<std::string> RunPrefill() {
+        const auto plan = PlanOnce();
+        Land(plan);
+        const auto* batch = FindForwardBatch(plan);
+        return batch ? batch->request_ids : std::vector<std::string>{};
+    }
 };
 
 class ShortPrefillYieldOrderTest : public ShortPrefillOrderTest {
@@ -118,13 +125,6 @@ protected:
         auto config = ShortPrefillOrderTest::MakeConfig();
         config.short_prefill_aging = ShortPrefillAging::kWaitRounds;
         return config;
-    }
-
-    std::vector<std::string> RunPrefill() {
-        const auto plan = PlanOnce();
-        Land(plan);
-        const auto* batch = FindForwardBatch(plan);
-        return batch ? batch->request_ids : std::vector<std::string>{};
     }
 };
 
@@ -263,6 +263,25 @@ TEST_P(ShortPrefillOrderTest, BypassLimitIsAppliedWithinOneBatch) {
     EXPECT_EQ(old - batch->request_ids.begin(), 8);
     EXPECT_EQ(batch->request_ids.back(), "old-long");
     EXPECT_EQ(batch->input_lengths.back(), 56);
+}
+
+TEST_P(ShortPrefillOrderTest, WithoutAgingShorterPromptsStillLeadAfterRepeatedOvertakes) {
+    config_.short_prefill_aging = ShortPrefillAging::kDisabled;
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    std::vector<RequestSpec> arrivals{{.request_id = "long", .tokens = MakeTokens(160, 1000), .max_new_tokens = 1}};
+    for (int i = 0; i < 16; ++i) {
+        arrivals.push_back(RequestSpec{
+            .request_id = "short" + std::to_string(i), .tokens = MakeTokens(16, 2000 + 32 * i), .max_new_tokens = 1});
+    }
+    Start(arrivals);
+
+    // Sixteen short prompts fill four rounds, crossing both aging thresholds.
+    for (int round = 0; round < 4; ++round) {
+        Land(PlanOnce());
+    }
+    Start({RequestSpec{.request_id = "medium", .tokens = MakeTokens(64, 4000), .max_new_tokens = 1}});
+    ASSERT_EQ(RunPrefill(), (std::vector<std::string>{"medium"}));
+    EXPECT_EQ(RunPrefill(), (std::vector<std::string>{"long"}));
 }
 
 TEST_P(WaitRoundPrefillOrderTest, ResidentChunksCountTowardTheFourthRoundForEveryWaiter) {
