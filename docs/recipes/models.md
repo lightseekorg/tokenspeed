@@ -1323,9 +1323,9 @@ directory containing the corresponding FP8 or BF16 checkpoint.
 
 On AMD MI350X/MI355X (gfx950), quantize the routed and shared experts to
 MXFP4 with AMD Quark, as the
-[AMD Quark MXFP4](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4)
-Qwen3.8 Flash Next checkpoint does; the rest, including the MTP layer, stays
-BF16. Serve one replica per GPU at TP1:
+[Qwen3.8 Flash Next AMD Quark MXFP4 checkpoint](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4)
+does; the rest, including the MTP layer, stays BF16. Serve one replica per
+GPU at TP1:
 
 ```bash
 ts serve \

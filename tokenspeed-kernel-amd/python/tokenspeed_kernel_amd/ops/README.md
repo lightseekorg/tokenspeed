@@ -3942,8 +3942,9 @@ never reaches memory.
 #### Algorithm
 
 The down projection splits `K = 4 * H` into 1024-deep slices, one per
-workgroup, with 16-wide weight tiles: about 200 workgroups each stream 32 KB
-of weight, which keeps every CU busy and the last split's reduction small.
+workgroup, with 16-wide weight tiles: each workgroup streams 32 KB of weight
+(about 200 workgroups at H2560/R320, about 140 at H2048/R256), which keeps
+every CU busy and the last split's reduction small.
 Operands are loaded with 16-byte coalesced loads, all issued before the
 first MFMA; the conversion to the MFMA operand layout broadcasts a shared
 operand through LDS rather than re-reading it per wave. Each split writes an
@@ -3952,13 +3953,14 @@ sums the partials, applies scale and SiLU, and writes the activation (and
 inject logits).
 
 The up projection gives each workgroup 16 hidden columns of all four
-branches as one MFMA tile, one branch per wave, with the 320-deep reduction
-loaded as a 256 + 64 pair so every load is in flight at once. The epilogue
+branches as one MFMA tile, one branch per wave, with the rank reduction
+loaded as a 256-deep head plus the optional tail (64 at R320, none at R256)
+so every load is in flight at once. The epilogue
 multiplies `sigmoid(gate)` with the matching normalized branch and sums the
 four branches across waves, so the gate tensor never reaches memory.
 
 The prefill up projection tiles 128 rows by 32 hidden columns of all four
-branches, streaming the 320-deep rank in 32-deep slices through three LDS
+branches, streaming the rank (320 or 256) in 32-deep slices through three LDS
 stages while the normalized branches load into registers in a layout that
 holds every branch of eight columns in one lane, so the branch sum needs no
 cross-lane traffic. Three four-wave programs share a CU, so one program's
