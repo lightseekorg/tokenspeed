@@ -26,6 +26,7 @@ from test.runtime.conftest import KIMI_STATE_GROUPS as _STATE_GROUPS
 from test.runtime.conftest import block_tables_for as _tables_for
 from test.runtime.conftest import kimi_recipe as _kimi_recipe
 from test.runtime.conftest import make_kimi_pool as _make_kimi_pool
+from test.runtime.kda_torch_reference import kda_logical_conv
 from types import SimpleNamespace  # noqa: E402
 
 from tokenspeed_kernel.ops.kvcache.triton import store_state_rows
@@ -1701,17 +1702,7 @@ def _logical_state(harness, layer, pages, slots, counts=None):
 
 def _logical_conv(harness, layer, pages, slots):
     """Return each slot's active [channels, 3] conv taps from its ring when seeded, else its page."""
-    conv = harness.pool.get_component(layer, "conv_state")[pages].clone()
-    rows = harness.width + 3
-    ring = harness.backend._preconv_ring[
-        :, harness.backend._descriptor_row_by_layer[layer]
-    ]
-    states = harness.backend._retained_slot_state[slots, 1].tolist()
-    for row, (slot, ring_state) in enumerate(zip(slots, states, strict=True)):
-        if ring_state:
-            head = ring_state - 1
-            conv[row] = ring[slot, [(head - 3 + i) % rows for i in range(3)]].T
-    return conv
+    return kda_logical_conv(harness.backend, layer, pages, slots)
 
 
 @pytest.mark.parametrize("width", [1, T])

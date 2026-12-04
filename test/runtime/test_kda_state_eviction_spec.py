@@ -35,6 +35,7 @@ _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
 from test.runtime.conftest import KIMI_STATE_GROUPS, requires_cuda
+from test.runtime.kda_torch_reference import kda_logical_conv
 from test.runtime.test_kimi_k3_kda import (
     _assert_close,
     _backend,
@@ -94,22 +95,6 @@ def _checkpoint_components(pool, pages_by_layer):
         for layer, pages in pages_by_layer.items()
         for component in _COMPONENTS
     }
-
-
-def _logical_window(backend, layer, page, request_slot):
-    """Return a slot's active [channels, 3] conv taps from its ring when seeded, else its page."""
-    conv = backend.kv_pool.get_component(layer, "conv_state")[page].clone()
-    if backend._preconv_ring is None:
-        # No decode has allocated the request-slot workspace yet.
-        return conv
-    ring_state = int(backend._retained_slot_state[request_slot, 1].item())
-    if ring_state:
-        ring = backend._preconv_ring[
-            request_slot, backend._descriptor_row_by_layer[layer]
-        ]
-        head, rows = ring_state - 1, ring.shape[0]
-        conv = ring[[(head - 3 + i) % rows for i in range(3)]].T.clone()
-    return conv
 
 
 class _KDA:
@@ -258,7 +243,7 @@ class _KDA:
                 )
                 if component == "recurrent_state" and request_slot is not None
                 else (
-                    _logical_window(
+                    kda_logical_conv(
                         self.backend,
                         layer,
                         tables[group][0][STATE_LIVE_SLOT],

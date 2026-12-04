@@ -50,6 +50,7 @@ from test.runtime.conftest import (  # noqa: E402
     KIMI_STATE_GROUPS,
     requires_cuda,
 )
+from test.runtime.kda_torch_reference import kda_logical_conv
 from test.runtime.scheduler_driver import make_extend_result_event  # noqa: E402
 from test.runtime.test_kimi_k3_kda import (  # noqa: E402
     _LOWER_BOUND,
@@ -94,22 +95,6 @@ class _Step:
     outputs: dict[int, torch.Tensor]
     states: dict[tuple[int, str], torch.Tensor]
     tables: dict[str, list[list[int]]]
-
-
-def _logical_window(backend, layer, page, request_slot):
-    """Return a slot's active [channels, 3] conv taps from its ring when seeded, else its page."""
-    conv = backend.kv_pool.get_component(layer, "conv_state")[page].clone()
-    if backend._preconv_ring is None:
-        # No decode has allocated the request-slot workspace yet.
-        return conv
-    ring_state = int(backend._retained_slot_state[request_slot, 1].item())
-    if ring_state:
-        ring = backend._preconv_ring[
-            request_slot, backend._descriptor_row_by_layer[layer]
-        ]
-        head, rows = ring_state - 1, ring.shape[0]
-        conv = ring[[(head - 3 + i) % rows for i in range(3)]].T.clone()
-    return conv
 
 
 class _NumericalReference:
@@ -326,7 +311,7 @@ class _ScheduledKDA:
                         batch.execution_slots[0],
                     )
                     if component == "recurrent_state"
-                    else _logical_window(
+                    else kda_logical_conv(
                         self.kernel.backend,
                         layer,
                         state_block,

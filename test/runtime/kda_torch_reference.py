@@ -20,6 +20,8 @@
 
 """Layered convolution, retained recurrence and prefill ownership references."""
 
+from numbers import Integral
+
 import torch
 
 
@@ -258,3 +260,23 @@ def kda_torch_reference(
         )
         states.append(state.clone())
     return torch.stack(outputs, 1), torch.stack(states, 1), windows
+
+
+def kda_logical_conv(backend, layer, pages, slots):
+    """Return active conv taps from the slot's preconv ring when seeded, else its page."""
+    scalar = isinstance(pages, Integral)
+    page_ids = [int(pages)] if scalar else pages
+    slot_ids = [int(slots)] if scalar else slots
+    conv = backend.kv_pool.get_component(layer, "conv_state")[page_ids].clone()
+    if backend._preconv_ring is not None:
+        ring = backend._preconv_ring[:, backend._descriptor_row_by_layer[layer]]
+        rows = ring.shape[1]
+        slot_list = (
+            slot_ids.tolist() if isinstance(slot_ids, torch.Tensor) else slot_ids
+        )
+        states = backend._retained_slot_state[slot_ids, 1].tolist()
+        for row, (slot, ring_state) in enumerate(zip(slot_list, states, strict=True)):
+            if ring_state:
+                head = ring_state - 1
+                conv[row] = ring[slot, [(head - 3 + i) % rows for i in range(3)]].T
+    return conv[0] if scalar else conv
