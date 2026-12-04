@@ -2760,7 +2760,11 @@ K and V pages ride in two of the target's MLA planes, and the group packs as
 many pages as fit one such plane at a 16-byte-aligned stride, so a parent is
 the draft-less target's. KVP leaves that group unsharded, since PD cannot
 transfer K/V head rows out of a page-sharded group, and the draft's MHA config
-is built without KVP.
+is built without KVP. An MLA block draft whose every layer slides, such as
+Kimi-K3.1's DFlash2 drafts, owns the same group, with each layer's latent
+pages riding in one of the target's MLA planes. KVP leaves it unsharded too,
+since MLA DCP decode reads no sliding window, and the draft's MLA config is
+built without KVP.
 
 Capacity has three shapes, all on the base class. The default is the flat
 product (`parents × tightest packing × P`). A probe arena is the third and

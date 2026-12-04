@@ -58,6 +58,7 @@ from tokenspeed_kernel.ops.attention.dsv41._inputs import (
 )
 from tokenspeed_kernel.ops.attention.dsv41._metadata import index_logit_rows
 from tokenspeed_kernel.ops.attention.mla._triton.page_table import bounded_group_slots
+from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -86,6 +87,7 @@ __all__ = [
     "index_key_norm_rope_scatter",
     "index_query_rope_weights",
     "index_query_rope_quant",
+    "dense_prefill",
     "selected_attention",
     "selected_attention_fp8",
     "allocate_fp8_output",
@@ -529,6 +531,129 @@ def selected_attention_fp8(
     if out is not None:
         return scatter_attention_output_fp8(out, slice(None), result)
     return result
+
+
+def dense_prefill(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    lens: torch.Tensor,
+    attn_sink: torch.Tensor | None,
+    softmax_scale: float,
+    out: torch.Tensor | None,
+    lse: torch.Tensor | None,
+    override: str | None,
+    solution: str | None,
+) -> torch.Tensor:
+    """Run DeepSeek V4.1 selected attention over a dense K/V workspace.
+
+    Args:
+        q: BF16 queries shaped ``[tokens, heads, 512]``.
+        kv: BF16 selected K/V workspace with rows of width 512.
+        indices: Selected workspace row indices shaped ``[tokens, width]``.
+            Negative entries are ignored. Nonnegative entries in each active
+            prefix must be smaller than the number of rows in ``kv``.
+        lens: Valid selected width for each query token.
+        attn_sink: One sink logit per head, or None for a no-sink partial.
+        softmax_scale: Scale applied to query-key dot products.
+        out: Optional output shaped like ``q``.
+        lse: Optional FP32 [tokens, heads] output for natural-log LSE.
+            Partial output requires attn_sink=None; the sink is applied at merge.
+        override: Exact registered kernel name, or None to select one.
+        solution: Registered solution name, or None to select one.
+
+    Returns:
+        BF16 attention output shaped like ``q``.
+    """
+    if q.ndim != 3 or q.shape[0] < 1 or q.shape[-1] != 512:
+        raise ValueError(
+            f"q must have shape [tokens, heads, 512], got {tuple(q.shape)}"
+        )
+    if kv.ndim < 2 or kv.shape[-1] != 512:
+        raise ValueError(f"kv must contain rows of width 512, got {tuple(kv.shape)}")
+    tokens = int(q.shape[0])
+    if indices.ndim != 2 or indices.shape[0] != tokens:
+        raise ValueError("indices must have one row per query token")
+    if lens.ndim != 1 or lens.numel() != tokens:
+        raise ValueError("lens must have one entry per query token")
+    if indices.dtype not in (torch.int32, torch.int64):
+        raise TypeError("indices must have dtype int32 or int64")
+    if lens.dtype not in (torch.int32, torch.int64):
+        raise TypeError("lens must have dtype int32 or int64")
+    if attn_sink is not None and attn_sink.numel() < q.shape[1]:
+        raise ValueError("attn_sink must provide one value per query head")
+    if any(
+        tensor is not None and tensor.device != q.device
+        for tensor in (kv, indices, lens, attn_sink, lse)
+    ):
+        raise ValueError("all selected-attention tensors must share a device")
+    if out is not None and (
+        out.shape != q.shape or out.dtype != q.dtype or out.device != q.device
+    ):
+        raise ValueError("out must match q shape, dtype, and device")
+
+    if lse is not None:
+        if attn_sink is not None:
+            raise ValueError("partial attention LSE requires no sink")
+        if (
+            lse.shape != q.shape[:2]
+            or lse.dtype != torch.float32
+            or not lse.is_contiguous()
+        ):
+            raise ValueError("lse must be contiguous FP32 [tokens, heads]")
+
+    signature = format_signature(
+        q=dense_tensor_format(q.dtype), kv=dense_tensor_format(kv.dtype)
+    )
+    traits = {
+        "num_q_heads": int(q.shape[1]),
+        "head_dim": int(q.shape[-1]),
+        "selected_width": int(indices.shape[-1]),
+        "cache_layout": "dense_workspace",
+        "metadata_dtypes": frozenset({indices.dtype, lens.dtype}),
+        "sinks": attn_sink is not None,
+    }
+    if lse is not None:
+        traits["return_lse"] = True
+    kernel = select_kernel(
+        "attention",
+        "dsv41_dense_prefill",
+        signature,
+        traits=traits,
+        solution=solution,
+        override=override,
+    )
+    shape_params = {
+        "tokens": int(q.shape[0]),
+        "num_heads": int(q.shape[1]),
+        "head_dim": int(q.shape[2]),
+        "selected_width": int(indices.shape[-1]),
+        "kv_rows": int(kv.numel() // q.shape[-1]),
+    }
+    ShapeCapture.get().record(
+        "attention",
+        "dsv41_dense_prefill",
+        kernel.name,
+        q.dtype,
+        shape_params,
+    )
+    with kernel_scope(
+        "attention",
+        "dsv41_dense_prefill",
+        q.dtype,
+        kernel_name=kernel.name,
+        **shape_params,
+    ):
+        return kernel(
+            q=q,
+            kv=kv,
+            indices=indices,
+            lens=lens,
+            attn_sink=attn_sink,
+            softmax_scale=softmax_scale,
+            out=out,
+            **({"lse": lse} if lse is not None else {}),
+        )
 
 
 def selected_attention(
@@ -1901,6 +2026,7 @@ def history_pack(cache, table, visible_rows, *, virtual_block_count, degree, ran
 import tokenspeed_kernel.ops.attention.dsv41.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41._triton.rope  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41._triton.kvp  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.dsv41._triton.dense_prefill  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.deep_select  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.deep_gemm  # noqa: E402,F401

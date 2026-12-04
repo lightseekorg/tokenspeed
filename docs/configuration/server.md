@@ -102,8 +102,8 @@ its request partition is invalidated before another PD owner uses it.
 | `--quantization` | Weight quantization mode such as `fp8`, `nvfp4`, `w8a8_fp8`, or `compressed-tensors`. |
 | `--quantization-param-path` | JSON file of FP8 KV cache scaling factors, read only under an FP8 KV cache. KV caches run unscaled, so every factor must be 1.0, as must any KV-cache scale the checkpoint carries. |
 | `--enable-fp8-attn-proj` | Enable online FP8 QKV/O and GDN QKVZ/output projections in the Qwen3.5 or Qwen4-Exp target model. Off by default. |
-| `--prefill-collective-payload {bf16,int8-block16}` | Muse Spark: the payload encoding of the owned-row prefill collectives (the QKVG all-to-all and the attention and expert reduce-scatters) in extend forwards. `bf16` (the default) transfers the rows as produced; `int8-block16` transfers INT8 codes with an FP32 scale per 16 elements (a payload of 1.25 bytes an element) and decodes them to BF16 before the collective's arithmetic. A numerics change; decode and verify forwards stay BF16, and with `--owned-attention-output all-to-all` the attention heads travel as BF16. Refused for other checkpoints, under `--numerics rl-bitwise`, and at startup when the server prepares no Iris owned-row layout for it (Iris needs gfx950 and attention TP 4 or 8; the layout needs forwards large enough for its row boundary). |
-| `--owned-attention-output {reduce-scatter,all-to-all}` | Muse Spark: how owned-row prefill (extend) forwards return attention outputs to the token owners. `reduce-scatter` (the default) reduce-scatters every rank's partial projection; `all-to-all` sends each owner its rows of every rank's heads and projects them through the whole output projection, gathered on every rank after loading: 128 MiB (8192 × 8192 BF16) a layer, about 7.75 GiB a rank over 62 layers, taken from the KV pool. Fewer bytes; a numerics change. Decode forwards keep the reduce-scatter. Refused for other checkpoints, under `--numerics rl-bitwise`, and at startup when the server prepares no Iris owned-row layout for it (Iris needs gfx950 and attention TP 4 or 8; the layout needs forwards large enough for its row boundary); live weight updates are refused with `all-to-all`. |
+| `--prefill-collective-payload {bf16,int8-block16}` | Muse Spark: the payload encoding of the owned-row prefill collectives (the QKVG all-to-all and the attention and expert reduce-scatters) in extend forwards. `bf16` (the default) transfers the rows as produced; `int8-block16` transfers INT8 codes with an FP32 scale per 16 elements (a payload of 1.25 bytes an element) and decodes them to BF16 before the collective's arithmetic. A numerics change; decode and verify forwards stay BF16, and with `--owned-attention-output all-to-all` the attention heads travel as BF16 and the output gate stays on the token owners, unencoded. Refused for other checkpoints, under `--numerics rl-bitwise`, and at startup when the server prepares no Iris owned-row layout for it (Iris needs gfx950 and attention TP 4 or 8; the layout needs forwards large enough for its row boundary). |
+| `--owned-attention-output {reduce-scatter,all-to-all}` | Muse Spark: how owned-row prefill (extend) forwards return attention outputs to the token owners. `reduce-scatter` (the default) reduce-scatters every rank's partial projection; `all-to-all` sends each owner its rows of every rank's heads and projects them through the whole output projection, gathered on every rank after loading: 128 MiB (8192 × 8192 BF16) a layer, about 7.75 GiB a rank over 62 layers, taken from the KV pool. Fewer bytes; a numerics change. Where the QKVG all-to-all runs, it then moves Q/K/V only: each owner keeps its rows' output gate and normalizes and gates the returned heads itself, with the same bits as gating before the exchange under the `bf16` payload (under `int8-block16` the gate no longer takes the INT8 encoding, so the bits differ from gating the decoded gate); the owners' gate rows live in one buffer prepared before the KV pool is sized (owned-row limit / TP × 8192 BF16: 96 MiB a rank at 24576 rows, TP4). Decode forwards keep the reduce-scatter. Refused for other checkpoints, under `--numerics rl-bitwise`, and at startup when the server prepares no Iris owned-row layout for it (Iris needs gfx950 and attention TP 4 or 8; the layout needs forwards large enough for its row boundary); live weight updates are refused with `all-to-all`. |
 
 ### Qwen FP8 attention projections
 
@@ -689,7 +689,7 @@ transfer paths without splitting their cache geometry.
 | `--decode-context-parallel-size` | Decode context parallelism (DCP) in aggregated or PD decode engines: every rank attends the KV pages it owns under `--kv-parallel-size` and the partials are merged across the KVP group by their log-sum-exp (`docs/serving/parallelism.md`). Requires `--disaggregation-mode null` (the default) or `decode` and must equal `--kv-parallel-size`, which requires it in turn on those roles: a sharded cache has no other decode, so the launch names the compute explicitly. The backends key the DCP path on the mapping's KVP size, which the drafter's decode-shaped steps on a sharded prefill engine take as well. 1 (default) is off. |
 | `--attn-head-tp-size` | Shard the MLA head projections (`q_b_proj`, `kv_b_proj`, `o_proj`) by heads over this many contiguous ranks that hold different rows; the attention exchanges heads for tokens around its core. Over attention-DP ranks (needs attention TP 1, attention DP and `--disaggregation-mode decode`; each rank keeps its own KV) the layout serves decode rows only, so it sets `--disable-prefill-graph` and tunes on a decode step; it admits any `max_new_tokens`, because a retracted request resumes by restore rather than by a recovery prefill. Over the query shards of a prefill engine (must equal `--query-context-parallel-size`) the extend rows run the absorbed sparse prefill through the exchange and none of the decode-only rules apply. Defaults to the ranks holding the same rows: the attention TP size, or 1 (head-replicated) under `--query-context-parallel-size`. See [Parallelism](../serving/parallelism.md#decode-side-tp-layouts-under-attention-dp). |
 | `--ple-table-layout` | Qwen4-Exp PLE vocabulary layout. `global_sharded` (default) shards one table across the pipeline stage. `attn_tp_sharded` shards within each attention TP group, replicating across DP. Both support GPU and host storage. With PLE offloading enabled, `shared` maps one complete host table per node and `peer_sharded` maps every rank-owned shard on the same node (the whole table group must fit on that node). Both shared layouts read local IDs directly. The PLE hot cache supports single-table addressing and cannot be enabled with `peer_sharded`. |
-| `--lm-head-tp-size` | Vocab-shard the LM head over this many contiguous ranks. Under attention DP the default 1 replicates it; a wider group gathers distinct DP groups' rows before the logits GEMM and transposes the vocabulary shards back. Attention TP greater than one is supported; LM-head and attention TP widths must tile each other. Without attention DP it must equal the attention TP size. Not combinable with `--dp-sampling`; under attention DP, requests asking for prompt logprobs (`logprob_start_len`) are refused. |
+| `--lm-head-tp-size` | Vocab-shard the LM head over this many contiguous ranks. Under attention DP the default 1 replicates it; a wider group gathers distinct DP groups' rows before the logits GEMM and transposes the vocabulary shards back. Attention TP greater than one is supported; LM-head and attention TP widths must tile each other. Without attention DP it must equal the attention TP size. A model with tied word embeddings keeps its head on the embedding's attention TP group and refuses any other width. Not combinable with `--dp-sampling`; under attention DP, requests asking for prompt logprobs (`logprob_start_len`) are refused. |
 | `--tp-batch-invariant` | `none` (default), `attn`, or `attn+dense`: make the head-sharded `o_proj` and the dense `down_proj` column-parallel on hidden (all-gather of the reduction dim, full-K GEMM, all-to-all back to own rows) so no cross-rank sum remains outside MoE and the bits equal a TP1 full-K GEMM. `attn` needs `--attn-head-tp-size` > 1; `attn+dense` also needs a dense TP group wider than attention TP (so not under `--query-context-parallel-size`, whose dense group is 1 or the attention TP width; only `attn` applies there). Both require unquantized `o_proj`; `attn+dense` accepts unquantized or weight-only block FP8 (`w8a16_fp8_block`) `down_proj`. Admission uses the checkpoint's resolved quantization: a quantized checkpoint must exclude `self_attn` in `disable_quant_module`; for `attn+dense`, it must also exclude `dense_mlp` / `mlps` unless the resolved method is `w8a16_fp8_block`. |
 | `--head-tp-exchange-max-rows` | Rows per rank the head-TP Lamport exchanges are prepared for (the absorbed query, the latent attention output, and, under `--tp-batch-invariant`, the `o_proj` rows). The symmetric-memory scratch is allocated before CUDA-graph capture; larger forwards fall back to the generic all-to-all. Only used with `--attn-head-tp-size` > 1. 256 (default). |
 | `--query-context-parallel-size` | Query context parallelism (QCP) on the PD prefill role: shard every extend forward's rows over the attention TP group, each request split into `2N` near-equal segments with rank `r` computing segments `r` and `2N - 1 - r` against the gathered KV history (the KV write, index-K write, sampled rows and prompt-logprob rows are gathered across the group; the scheduler, cache allocation and PD transfer are unchanged, and `--chunked-prefill-size` keeps counting the whole chunk). Requires `--disaggregation-mode prefill` and must equal both `--attn-tp-size` and `--kv-parallel-size` (the shard is a layout over the sharded pages, so it inherits KVP's rules: Host KVStore, snapshot pool and L3 use the same owner translation); attention DP 1, no `--enable-mixed-batch`, `--dense-tp-size` and the MoE TP×EP group each 1 or the attention TP width; GPU DSA attention with a bf16 KV cache (the gathered write stores native latent rows), checked where the attention config is built. The prefill stays eager -- the GPU DSA backend declares no prefill graph under a shard -- without `--disable-prefill-graph` on the launch. The attention weights are head-replicated unless `--attn-head-tp-size` equals it, which shards them over the shard group. 1 (default) is off. |
@@ -848,8 +848,8 @@ parser option keeps its existing behavior.
 | `--speculative-draft-model-path` | Draft model path or repo ID. |
 | `--speculative-draft-model-revision` | Branch, tag, or commit of a draft in its own repo. Defaults to the repo's default branch. A draft inside the target checkpoint uses `--revision`. |
 | `--speculative-draft-model-quantization` | Draft model quantization. Defaults to `unquant`. |
-| `--speculative-draft-lm-head-quantization {none,fp8_weight_only}` | Qwen3.8 MTP: `fp8_weight_only` makes a copy of the target's 16-bit LM head with E4M3 rows and one FP32 scale per vocabulary row at startup (allocated with the draft's weights, counted before the KV-cache budget; releasing `weights` releases it), and the draft steps project through it (`gemm.mv_fp8_weight`, half the bytes of the BF16 head); the target's verify keeps the BF16 head, so target outputs are unchanged. A draft numerics change: it can change acceptance, refused under `--numerics rl-bitwise` and `--model-update-config`. `none` (default) shares the target's head. |
-| `--speculative-draft-moe-quantization {none,mxfp4}` | Qwen3.8 MTP: `mxfp4` quantizes the draft layer's BF16 routed experts to MXFP4 while they load, with the target's AMD Quark scheme (E8M0 scales from the group amax rounded to E2M1's mantissa, round-half-even codes; a serialized Quark expert re-quantizes to the same bits), so the draft runs the target's MXFP4 MoE kernels; the draft's other modules stay BF16. A draft numerics change, refused under `--numerics rl-bitwise`, `--model-update-config` and `--decode-monokernel`. `none` (default) keeps them BF16. |
+| `--speculative-draft-lm-head-quantization {none,fp8_weight_only}` | Qwen3.8 and Qwen4 MoE MTP: `fp8_weight_only` makes a copy of the target's 16-bit LM head with E4M3 rows and one FP32 scale per vocabulary row at startup (allocated with the draft's weights, counted before the KV-cache budget; releasing `weights` releases it), and the draft steps project through it (`gemm.mv_fp8_weight`, half the bytes of the BF16 head); the target's verify keeps the BF16 head, so target outputs are unchanged. A draft numerics change: it can change acceptance, refused under `--numerics rl-bitwise` and `--model-update-config`. `none` (default) shares the target's head. |
+| `--speculative-draft-moe-quantization {none,mxfp4}` | Qwen3.8 and Qwen4 MoE MTP: `mxfp4` quantizes the draft layer's BF16 routed experts to MXFP4 while they load, with the target's AMD Quark scheme (E8M0 scales from the group amax rounded to E2M1's mantissa, round-half-even codes; a serialized Quark expert re-quantizes to the same bits), so the draft runs the target's MXFP4 MoE kernels; the draft's other modules stay BF16. A draft numerics change, refused under `--numerics rl-bitwise`, `--model-update-config` and `--decode-monokernel`. `none` (default) keeps them BF16. |
 | `--speculative-num-steps` | Number of draft model steps. Defaults to `3`. |
 | `--speculative-num-draft-tokens` | Number of draft tokens. Defaults to `--speculative-num-steps + 1`; required for draft trees. |
 | `--synthetic-acceptance-length` | Benchmark-only mean emitted tokens per speculative verification, including the guaranteed target token. Unset disables it. |
@@ -857,7 +857,7 @@ parser option keeps its existing behavior.
 | `--enable-speculative-sampling` | Draft-prob rejection sampling for the chain drafters, EAGLE-Harness trees and chains, and `DFLASH` (base or DFlash2 draft, see below). Off by default. |
 | `--enable-draft-forward-batch-invariant` | Make a `DFLASH` draft's rows independent of the batch they run in: its decode attention folds a row's keys in index order and its context K\|V write uses a batch-invariant GEMM plan and takes the per-layer path in every round (the stacked fused write is off). Needs `--numerics rl-bitwise` (refused under `auto`, where the draft's other GEMMs are not batch-invariant) and a batch-invariant `gemm.mm` leaf with BF16 output, which the kernel tree does not provide (its gfx950 leaf writes FP32), so a provider from outside the tree is required on every platform; without one the launch stops when the draft is built. Supported and verified only for a DFLASH GQA draft whose layers all use a sliding window, unquantized, with a drafter attention backend of `mha` or `triton` (the only decode kernel declaring batch invariance is Triton's, so a pin to `fa3`, `fa4` or `flashinfer` fails); any other draft or backend (for example `trtllm`) fails at startup. Off by default, also under `--numerics rl-bitwise`. See [Draft forward batch invariance](../design/numerics.md#draft-forward-batch-invariance---enable-draft-forward-batch-invariant). |
 | `--speculative-rejection-sample-method` | Verify rule, named as vLLM's `rejection_sample_method`: `standard` (default, token-wise), `block` (block verification; see [Block verification](#block-verification-experimental)) or `synthetic` (set by `--synthetic-acceptance-length`). |
-| `--spec-reject-draft-prob-threshold` | With `--enable-speculative-sampling`, recorded draft probabilities above this value mark a request with no proposal yet and always reject. Defaults to `2.0`; must lie within `[1.0, 2**20]`. No effect on `DFLASH` with a DFlash2 draft, which records a sparse `q`. |
+| `--spec-reject-draft-prob-threshold` | With `--enable-speculative-sampling`, recorded draft probabilities above this value mark a request with no proposal yet and always reject. Defaults to `2.0`; must lie within `[1.0, 2**20]`. No effect on `DFLASH` with a DFlash2 draft under token-wise verification, where it records a sparse `q`. |
 | `--eagle3-layers-to-capture` | Target layers whose hidden states feed an `EAGLE3` or `EAGLE4` draft. A target whose forward returns no layer taps (for example Qwen3, Qwen3-MoE or DeepSeek V4.1) refuses these drafts and `DFLASH` at startup. |
 | `--speculative-exec-mode` | `EAGLE4` drafting (see below): `-1` (default) static chains and trees, `0` EAGLE-Harness dynamic chains and trees, `1` the same for evaluation runs, `2` measures the EAGLE-Harness cost data. |
 | `--speculative-data-path` | EAGLE-Harness run directory: the cost data exec modes 0 and 1 read, which exec mode 2 writes. |
@@ -1085,9 +1085,10 @@ rule (`coin * q(x) < p(x)`, residual `norm(relu(p - q))`), so the served
 distribution is the target's `p`. The rows share no token dependency, so one
 GEMM projects all `num_draft_tokens - 1` of them through the head, and each
 row draws with its own noise offset. Greedy requests keep the argmax and a
-one-hot `q`. The verifier is one of `flashinfer`, `flashinfer_full` or `sonic`;
-`triton` reads only the DFlash2 `q` below, so the pairing is refused when the
-server loads the draft.
+one-hot `q`. The verifier is one of `flashinfer`, `flashinfer_full` or `sonic`,
+or `triton` under [block verification](#block-verification-experimental);
+token-wise `triton` reads only the DFlash2 `q` below, so that pairing is
+refused when the server loads the draft.
 
 Both rules serve `p`, so the flag changes the acceptance rate and not the
 distribution. The draft-prob rule accepts `1 - TV(p, q)` of the drafts and the
@@ -1117,7 +1118,8 @@ greedily is a measurement, not a given.
 
 `DFLASH` takes the flag with a DFlash2 draft (a checkpoint with candidate
 selector weights) and `--sampling-backend triton` only; a DFlash2 draft with
-any other backend is refused when the server loads it. The DFlash2 walk picks
+any other backend is refused when the server loads it, except under block
+verification (below). The DFlash2 walk picks
 one of the selector's `K` candidates per draft step. Under the flag a sampling request draws that
 candidate from `q = softmax(scores / T)` over the `K` edges out of the
 previous pick, with noise keyed by the request's seed, the round and the drawn
@@ -1152,13 +1154,27 @@ request's temperature, top-k and top-p, the one the Triton backend serves.
   draft's `p(argmax q)`. Keep sampling parameters uniform across a batch for
   the best acceptance.
 
+Under `--speculative-rejection-sample-method block` the walk records a dense
+`q` instead: each step draws through the shared proposal sampler over a
+vocabulary row holding the `K` edges' scores, so `q` is a whole-vocabulary
+row, zero off the candidates, and `flashinfer` verifies it as well as
+`triton`. [Block verification](#block-verification-experimental) checks it
+against the exact filtered target, so requests with top-p only sample too, and
+`--spec-reject-draft-prob-threshold` applies. Memory is then the dense `q`
+rows, `(max_num_seqs + 2) x num_draft_tokens x vocab_size x 4` bytes, plus one
+fp32 vocabulary row per batch row for the draws; the draft head still keeps
+its shard-local top-K.
+
 `DFLASH` and `DSPARK` are block drafters: one draft forward proposes a whole
 block instead of one token per step, so their two token counts are coupled.
 `--speculative-num-draft-tokens` is the verify width -- one anchor row plus one
-row per drafted token -- and `--speculative-num-steps` must be one less. The
-draft checkpoint's `block_size` fixes both, and startup rejects a mismatch
-rather than silently drafting a wrong-width block. The two families
-spell that `block_size` differently:
+row per drafted token -- and `--speculative-num-steps` must be one less. Left
+at their defaults, both come from the draft checkpoint's `block_size`. An
+explicit launch may draft fewer tokens than that block, except on DeepSeek V4.1
+DSpark, whose drafter always drafts the whole block, and a `DFLASH` launch may
+also draft more, since its forward drafts every row of the block at once.
+Startup rejects any other mismatch. The two families spell that `block_size`
+differently:
 
 - DSpark checkpoints store the drafted token count, so `block_size`
   (`dspark_block_size` on same-checkpoint DSpark) equals
@@ -1179,6 +1195,12 @@ step applies a request's `temperature`, `top_k`, and `top_p`, never the
 proposal, so the served distribution is the target's whatever the drafter
 proposed.
 `DFlash2BeamDraftModel`, Beam's drafter, is a DFlash2 drafter as well.
+`DFlash2DominoDraftModel`, the v2 drafts' Domino corrector, is one too: a small
+transformer replaces the candidate selector and picks the block's tokens one
+at a time from a shared candidate pool. Greedy requests take each slot's best
+candidate. Under `--enable-speculative-sampling` the picks are drawn and
+record a dense `q`, zero off the pool, which `flashinfer`, `flashinfer_full`
+and `sonic` read, or `triton` under block verification.
 
 On a prefill server with `--pipeline-parallel-size > 1`, TokenSpeed accepts
 speculation for `MTP` and `DSPARK` only. The drafter runs on the last stage,
@@ -2590,13 +2612,16 @@ block verification needs whole target rows, the Triton backend skips its
 vocabulary-shard candidate selection and, unless the batch's top-k bounds the
 candidates, sorts whole rows. The names follow vLLM: `--enable-speculative-sampling` is
 `draft_sample_method=probabilistic`, and `--speculative-config` also accepts
-the `draft_sample_method` and `rejection_sample_method` keys. It supports `DSPARK` (probabilistic Markov drafting) and `EAGLE3`
-with `--speculative-eagle-topk 1`; block verification is defined on a single
-chain, so draft trees are refused. EAGLE3 already samples its chain under
-`--enable-speculative-sampling`, and its hot-token `q` is recorded over the full
-vocabulary with zeros outside the draft vocabulary. The feature is disabled by
-default; without it, the greedy DSpark path and the token-wise EAGLE3 verifier
-are unchanged. The initial support scope is aggregate TP, including DCP, without
+the `draft_sample_method` and `rejection_sample_method` keys. It supports `DSPARK` (probabilistic Markov drafting), `EAGLE3`
+with `--speculative-eagle-topk 1` and `DFLASH`; block verification is defined
+on a single chain, so draft trees are refused. EAGLE3 already samples its
+chain under `--enable-speculative-sampling`, and its hot-token `q` is recorded
+over the full vocabulary with zeros outside the draft vocabulary. Every
+`DFLASH` draft records a dense, whole-vocabulary `q` here; a DFlash2 walk's is
+zero outside each step's `K` edges and a Domino corrector's outside its
+candidate pool. The feature is disabled by default; without it, the greedy
+DSpark path and the token-wise EAGLE3 and DFLASH verifiers are unchanged. The
+initial support scope is aggregate TP, including DCP, without
 attention DP, DP sampling, pipeline parallelism or PD disaggregation. Other
 combinations fail at startup.
 

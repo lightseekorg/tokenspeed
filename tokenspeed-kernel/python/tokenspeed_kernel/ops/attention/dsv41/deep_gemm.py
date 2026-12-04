@@ -25,11 +25,8 @@ from functools import lru_cache
 
 import torch
 from tokenspeed_kernel._optional import has_optional_package
-from tokenspeed_kernel.ops.attention.dsv4.deep_gemm import (
-    _mxfp4_cache_view,
-    warmup_mqa_logits,
-)
 from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import (
+    _mxfp4_cache_view,
     _sparse_candidate_logits,
     _sparse_geometry,
     clean_logits_and_block_max,
@@ -97,6 +94,129 @@ if platform.is_hopper:
 
     # The selector compiles with nvidia-cutlass-dsl, a CUDA-only dependency.
     from tokenspeed_kernel.ops.attention.dsa._cute_dsl import deep_select as row_select
+
+
+def _warmup_fp8_fp4_mqa_logits(
+    *,
+    num_heads: int,
+    index_head_dim: int,
+    device: torch.device,
+    max_kv_len: int,
+    weights_dtype: torch.dtype,
+    logits_dtype: torch.dtype,
+) -> None:
+    """Pre-compile the ragged prefill sparse-indexer kernel."""
+    head_dim_bytes = index_head_dim // 2
+    for num_tokens in (1, 256):
+        q_vals = torch.zeros(
+            num_tokens, num_heads, head_dim_bytes, dtype=torch.uint8, device=device
+        ).view(torch.int8)
+        q_scales = torch.zeros(num_tokens, num_heads, dtype=torch.int32, device=device)
+        k_vals = torch.zeros(
+            max_kv_len, head_dim_bytes, dtype=torch.uint8, device=device
+        ).view(torch.int8)
+        k_scales = torch.zeros(max_kv_len, dtype=torch.int32, device=device)
+        weights = torch.ones(num_tokens, num_heads, dtype=weights_dtype, device=device)
+        cu_start = torch.zeros(num_tokens, dtype=torch.int32, device=device)
+        cu_end = torch.full((num_tokens,), max_kv_len, dtype=torch.int32, device=device)
+
+        deep_gemm.fp8_fp4_mqa_logits(
+            q=(q_vals, q_scales),
+            kv=(k_vals, k_scales),
+            weights=weights,
+            cu_seq_len_k_start=cu_start,
+            cu_seq_len_k_end=cu_end,
+            max_seqlen_k=max_kv_len,
+            logits_dtype=logits_dtype,
+        )
+
+
+def _warmup_fp8_fp4_paged_mqa_logits(
+    *,
+    num_heads: int,
+    index_head_dim: int,
+    cache_block_size: int,
+    max_decode_tokens: int,
+    device: torch.device,
+    weights_dtype: torch.dtype,
+    logits_dtype: torch.dtype,
+) -> None:
+    """Pre-compile paged decode indexer and schedule-metadata kernels."""
+    head_dim_bytes = index_head_dim // 2
+    row_bytes = head_dim_bytes + 4
+    num_sms = deep_gemm.get_num_sms()
+    top_bucket = max(32, ((max_decode_tokens + 31) // 32) * 32)
+
+    for num_tokens in range(32, top_bucket + 1, 32):
+        num_blocks = max(1, num_tokens)
+        q_values = torch.zeros(
+            num_tokens, num_heads, head_dim_bytes, dtype=torch.uint8, device=device
+        )
+        q_scales = torch.zeros(num_tokens, num_heads, dtype=torch.int32, device=device)
+        cache_2d = torch.zeros(
+            num_blocks, cache_block_size * row_bytes, dtype=torch.uint8, device=device
+        )
+        kv_cache = torch.as_strided(
+            cache_2d,
+            (num_blocks, cache_block_size, 1, row_bytes),
+            (cache_2d.stride(0), row_bytes, row_bytes, 1),
+        )
+        weights = torch.ones(num_tokens, num_heads, dtype=weights_dtype, device=device)
+        context_lens = torch.full(
+            (num_tokens, 1), cache_block_size, dtype=torch.int32, device=device
+        )
+        rows = torch.arange(num_tokens, dtype=torch.int32, device=device)
+        # Compile both independent rows and request-grouped verify rows before
+        # capture. Blackwell scores one query row per request entry and takes
+        # the request of every row through ``indices``; rows of one group share
+        # a physical history table. The group density is only a sample.
+        for indices in (rows, rows // 4):
+            block_table = indices.view(num_tokens, 1)
+            schedule_meta = deep_gemm.get_paged_mqa_logits_metadata(
+                context_lens, cache_block_size, num_sms, indices=indices
+            )
+            deep_gemm.fp8_fp4_paged_mqa_logits(
+                q=(q_values.view(torch.int8).unsqueeze(1), q_scales.unsqueeze(1)),
+                kv_cache=kv_cache,
+                weights=weights,
+                context_lens=context_lens,
+                block_table=block_table,
+                schedule_meta=schedule_meta,
+                max_context_len=cache_block_size,
+                logits_dtype=logits_dtype,
+                indices=indices,
+            )
+    torch.cuda.synchronize()
+
+
+def warmup_mqa_logits(
+    *,
+    num_heads: int,
+    index_head_dim: int,
+    cache_block_size: int,
+    max_decode_tokens: int,
+    device: torch.device,
+    weights_dtype: torch.dtype,
+    logits_dtype: torch.dtype,
+) -> None:
+    """Compile packed MQA scoring and paged metadata kernels before capture."""
+    _warmup_fp8_fp4_mqa_logits(
+        num_heads=num_heads,
+        index_head_dim=index_head_dim,
+        device=device,
+        max_kv_len=4096,
+        weights_dtype=weights_dtype,
+        logits_dtype=logits_dtype,
+    )
+    _warmup_fp8_fp4_paged_mqa_logits(
+        num_heads=num_heads,
+        index_head_dim=index_head_dim,
+        cache_block_size=cache_block_size,
+        max_decode_tokens=max_decode_tokens,
+        device=device,
+        weights_dtype=weights_dtype,
+        logits_dtype=logits_dtype,
+    )
 
 
 @lru_cache(maxsize=1)
