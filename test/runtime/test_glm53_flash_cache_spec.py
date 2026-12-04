@@ -402,7 +402,7 @@ def test_glm_workspace_reserves_retained_verify_and_kpool_tail(
     recipe.attn_config = replace(
         recipe.attn_config, speculative_num_draft_tokens=width, max_resident_requests=24
     )
-    layers, groups, batch, heads, dim = 34, 3, 16, 8, 128
+    layers, batch, heads, dim = 34, 16, 8, 128
     conv_channels = 3 * heads * dim
     # The 16 execution slots plus the null and graph-padding rows each hold
     # FP32 U/K/decay records per layer, plus one INT32 accepted count every
@@ -414,10 +414,7 @@ def test_glm_workspace_reserves_retained_verify_and_kpool_tail(
         layers * batch * width * conv_channels * 2
         + slots * (layers * 3 * heads * capacity * dim * 4 + 4)
         + layers * (12 * 8 + 4)
-        + groups * 4 * 8
-        + (2 * groups + 1) * batch * 4
-        + batch * 4 * 8
-        + layers * batch * width * 2 * 8
+        + batch * 8
     )
     assert recipe.workspace_bytes() == recipe.pool_options().workspace_bytes + expected
     recipe.server_args.disaggregation_mode = "prefill"

@@ -280,6 +280,13 @@ python -m tokenspeed_kernel.ops.gemm._hipblaslt.tuning --dtype bfloat16 \
     --rows 64,128,192,256,384,512
 ```
 
+The committed MI355X device file also lists 32 rows for the shapes whose pick
+beat the default in cold-weight graph replay: Qwen3.8-27B's MLP gate-up and
+down, its attention o_proj and GDN out_proj (`5120x6144`), and the EAGLE-4
+draft layer's QKV (`15360x10240`), gate-up (`32768x5120`) and down
+(`5120x16384`). The picks for the 32-row QKV, GDN in_proj and draft o_proj
+replayed no faster, so those keep the default.
+
 Without `--out`, the tool writes this GPU's device file in
 `_hipblaslt/configs/`, except on a GPU whose driver reports a generic device
 name (`GENERIC_DEVICE_NAMES`): a file named after it would load on every model
@@ -408,6 +415,44 @@ and rejects unsupported scale arguments. Its cached callable uses runtime row
 counts, so changing M does not add specializations. The provider is optional;
 builds without this FlashInfer module retain the existing registered kernels.
 
+## Cluster split-K projection
+
+On SM107, `cute_dsl_splitk_projection` serves two Kimi K3 MoE front
+projections at decode widths above the K3 decode chain: the routed latent
+shard, written straight into the multicast mailbox's strided rows, and the
+shared-expert gate/up. It runs the K3 decode chain's vendored cluster split-K
+with every TMA descriptor a kernel parameter, so it keeps no device state. Each
+cluster reduces its K slices through DSMEM and stores once, every BF16 pair as
+one 32-bit word, so the mailbox's 32-bit Lamport poll never sees half a word.
+`splitk_projection_tactic` derives the tactic from the shape and the GPU: four
+token tiles (rows per tile rounded up to 16), one 64-row weight tile per CTA,
+the deepest K split in {4, 2, 1} whose grid fits half the SMs (the two
+projections run beside each other on two streams), and the deepest pipeline
+the shared memory holds. On that budget the shared gate/up's 24 weight tiles
+run unsplit (whole-K); only the latent's 7 tiles split K.
+
+Each caller passes the rows at which the split-K beat cuBLASLt's pick. The
+latent serves 65 to 192 rows: there cuBLASLt runs a split-K GEMM plus a
+`splitKreduce` kernel that writes the multicast mailbox, 7.0 + 5.0 us against
+6.4 us at 128 rows in a TP8 profile of the served model (one rank, SM107), and
+the two projections started together on one GPU took 12.0 us against 15.3 us
+at 192 rows. At 256 rows the latent alone was faster in situ (10.6 us against
+7.0 + 5.9 us) but started the routed experts 5.3 us later beside cuBLASLt's
+whole-K shared gate/up, so it keeps cuBLASLt there. The shared gate/up serves 65 to 128
+rows, 7.5 + 3.1 us against 9.5 us at 128 rows; at 256 rows cuBLASLt already
+runs it whole-K.
+
+Other rows keep cuBLASLt, and weights wider than 1536 rows were not measured.
+
+Once serving, a tactic startup did not compile is declined, so no batch shape
+compiles on the forward thread.
+
+Each output is the FP32 sum of the same products in another order, rounded once
+to BF16.
+
+The router keeps cuBLASLt: its FP32 logits choose the top-16 experts, and
+another summation order changes the choice on near-ties (7 of 268,800 tokens
+with real router weights).
 
 ## Weight-only block FP8 with BF16 activations
 

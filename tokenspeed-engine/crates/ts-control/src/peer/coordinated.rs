@@ -296,6 +296,7 @@ pub(super) struct Control {
     missing: Vec<PeerEventView>,
     pub(super) async_host: bool,
     admission: bool,
+    pub(super) require_retirement: bool,
     replica_can_serve_disk: bool,
     retirement_bound_ms: u32,
     quarantine_us: i64,
@@ -342,6 +343,7 @@ impl Control {
                 missing: Vec::new(),
                 async_host: false,
                 admission: true,
+                require_retirement: false,
                 replica_can_serve_disk,
                 retirement_bound_ms,
                 quarantine_us: quarantine_us.max(0),
@@ -383,6 +385,9 @@ impl Control {
                 "weight generation changed; restart to resume cross-layout peer sharing"
             );
         }
+        self.pause_admission();
+    }
+    pub fn pause_admission(&mut self) {
         self.admission = false;
         self.known.clear();
         self.rediscover.clear();
@@ -390,6 +395,24 @@ impl Control {
             a.invalidate();
         }
     }
+    pub fn install_layout(&mut self, layout: Arc<Replica>) {
+        assert!(!self.admission && self.len() == 0);
+        self.gen.epoch = self
+            .gen
+            .epoch
+            .checked_add(1)
+            .expect("peer generation exhausted");
+        self.replica_can_serve_disk = layout.can_push_disk();
+        self.layout = layout;
+        self.known.clear();
+        self.rediscover.clear();
+    }
+
+    pub fn resume_admission(&mut self) -> (Generation, Arc<Replica>) {
+        self.admission = true;
+        (self.gen.clone(), self.layout.clone())
+    }
+
     fn send(&self, m: Message) {
         let Some(ch) = &self.ch else {
             return;
@@ -429,11 +452,12 @@ impl Control {
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     self.attempts.entry(f.lease.id)
                 {
-                    if let Some(a) = self
+                    if let Some(mut a) = self
                         .known
                         .get(&f.holder)
                         .and_then(|source| Attempt::restore(&f, &self.gen, source))
                     {
+                        a.require_retirement = self.require_retirement;
                         entry.insert(a);
                     }
                 }
@@ -473,6 +497,7 @@ impl Control {
             }
             let target = q.holder.clone();
             let mut a = Attempt::new(q);
+            a.require_retirement = self.require_retirement;
             if let Some((g, source)) = self
                 .known
                 .get(&target)
@@ -650,8 +675,8 @@ impl Control {
                     );
                 }
             }
-            Message::Pin(k, o) if k.holder == self.gen => {
-                if !self.admission {
+            Message::Pin(k, o) => {
+                if !self.admission || k.holder != self.gen {
                     self.send(Message::Grant(k.clone(), o.clone(), false));
                     return;
                 }
@@ -859,9 +884,16 @@ impl Control {
         for m in outgoing {
             self.send(m);
         }
-        let expired = self
-            .offers
-            .expire(now, retirement_bound_ms, s, self.pusher.as_ref());
+        let expired = self.offers.expire(
+            now,
+            if self.require_retirement {
+                0
+            } else {
+                retirement_bound_ms
+            },
+            s,
+            self.pusher.as_ref(),
+        );
         self.votes.extend(expired);
         round.events.append(&mut self.missing);
         Ok(())

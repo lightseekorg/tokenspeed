@@ -76,6 +76,10 @@ class QSAAttnBackend(MHAAttnBackend):
     indexing; the root backend's side state owns verify commits outside this leaf.
     """
 
+    # Its sparse decode does not take the call sites that read
+    # --enable-draft-forward-batch-invariant; only the dense fallback does.
+    supports_draft_forward_batch_invariance: bool = False
+
     @classmethod
     def resolve_kernel_page_size(
         cls, config: AttnConfig, block_granularity: int
@@ -335,7 +339,18 @@ class QSAAttnBackend(MHAAttnBackend):
                 block_size=selection.block_size,
                 workspace=self._qsa_workspace,
                 seq_lens=layout.seq_lens,
+                decode_warmup_shape=(
+                    self._metadata_capacity_rows // self.spec_num_tokens,
+                    self.spec_num_tokens,
+                ),
             )
+        if k_cache.dtype == torch.uint8:
+            # Inline FP4 carries the E4M3 bytes in the payload rows.
+            k_scale, v_scale = token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
+        elif k_cache.dtype == torch.float8_e4m3fn:
+            k_scale = v_scale = 1.0
+        else:
+            k_scale = v_scale = None
         fp8_query = self._fp8_query and sparse_metadata is not None
         if fp8_query:
             q = q.to(torch.float8_e4m3fn)
@@ -347,8 +362,8 @@ class QSAAttnBackend(MHAAttnBackend):
             scale=layer.scaling,
             max_seqlen_q=max_seqlen_q,
             metadata_capacity_rows=max(q.shape[0], self._metadata_capacity_rows),
-            k_scale=1.0 if k_cache.dtype == torch.float8_e4m3fn else None,
-            v_scale=1.0 if v_cache.dtype == torch.float8_e4m3fn else None,
+            k_scale=k_scale,
+            v_scale=v_scale,
             override=None,
             solution=None,
             sparse_metadata=sparse_metadata,
@@ -372,6 +387,7 @@ class QSAAttnBackend(MHAAttnBackend):
         **kwargs,
     ):
         if topk_indices is None:
+            self._reject_dense_fp4()
             return super().forward_decode(
                 q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
             )
@@ -393,7 +409,15 @@ class QSAAttnBackend(MHAAttnBackend):
         **kwargs,
     ):
         if topk_indices is None:
+            self._reject_dense_fp4()
             return super().forward_extend(
                 q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
             )
         return self._sparse_attention(q, layer, token_to_kv_pool, topk_indices, ctx)
+
+    def _reject_dense_fp4(self) -> None:
+        if self.kv_cache_dtype is torch.float4_e2m1fn_x2:
+            raise NotImplementedError(
+                "FP4 KV cache reads through QSA sparse selection; dense MHA "
+                "attention cannot decode it"
+            )

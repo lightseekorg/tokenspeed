@@ -194,6 +194,7 @@ from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
 from tokenspeed.runtime.moe.expert_location import (
     ExpertLoadSnapshot,
     get_global_expert_location_metadata,
+    preserve_expert_load_for_warmup,
 )
 from tokenspeed.runtime.moe.expert_rebalance import ExpertRebalanceSpecs, SlotMoves
 from tokenspeed.runtime.utils import get_colorful_logger
@@ -215,6 +216,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.attention.registry import AttentionBuild
+    from tokenspeed.runtime.moe.expert_location import ExpertLocationMetadata
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
@@ -315,6 +317,7 @@ class DeviceSpecs:
         expert_rebalance: The expert placement's geometry and this rank's
             position in its EP group, for the online rebalance controller;
             None unless the server started with ``--enable-eplb``.
+        draft_expert_rebalance: Geometry of a separately placed draft, when enabled.
         cache_observation_capacity: Startup capacity of optional completed
             CPU copy observations; zero when diagnostics are disabled.
     """
@@ -338,6 +341,7 @@ class DeviceSpecs:
     max_retracted_requests: int
     expert_rebalance: ExpertRebalanceSpecs | None
     cache_observation_capacity: int = 0
+    draft_expert_rebalance: ExpertRebalanceSpecs | None = None
 
 
 def speculative_widths(
@@ -438,9 +442,11 @@ class DeviceHandle:
         host_cache_executor=None,
         kv_transfer=None,
         weight_memory: WeightMemoryState | None = None,
+        rebuild_peer_geometry: Callable[[str], PeerGeometry] | None = None,
         forward_reloader: ForwardReloader | None = None,
         peer_outbox=None,
     ) -> None:
+        self._rebuild_peer_geometry = rebuild_peer_geometry
         # Private by convention AND by absence: nothing below returns it.
         self._executor = executor
         # State commit fences (``ExecutionPlan.state_commit_fence``): each
@@ -916,7 +922,8 @@ class DeviceHandle:
         executor = self._executor
         num_extends = remote_prefill.num_extends()
         executor.prepare_remote_cache_slots(
-            list(remote_prefill.request_pool_indices[:num_extends])
+            list(remote_prefill.request_pool_indices[:num_extends]),
+            remote_prefill=remote_prefill,
         )
         executor.reset_remote_prefill_cache_lengths(remote_prefill)
 
@@ -979,6 +986,13 @@ class DeviceHandle:
             self._kv_transfer.release_cache_registration()
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_released()
+
+    def describe_resumed_peer_cache(self, weight_version: str) -> PeerGeometry:
+        """Fence restored KV and describe the mappings the peer will register."""
+        if self._rebuild_peer_geometry is None:
+            raise RuntimeError("Peer KV re-registration is unavailable")
+        self.synchronize()
+        return self._rebuild_peer_geometry(weight_version)
 
     def before_kv_resume(self) -> None:
         """Keep KV unmapped while discarded or partially updated weights are invalid."""
@@ -1178,13 +1192,13 @@ class DeviceHandle:
         with executor.device_module.stream(executor.execution_stream):
             with allow_host_sync("expert load dump"):
                 physical = placement.physical_load.cpu()
-        record = placement.load_record(physical)
+                record = placement.load_record(physical)
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         torch.save(record, path)
         return record
 
-    def snapshot_expert_load(self) -> ExpertLoadSnapshot:
-        """Read this rank's expert load since the previous snapshot and start a new window.
+    def snapshot_expert_load(self, *, draft: bool) -> ExpertLoadSnapshot:
+        """Read this rank's sampled expert load and reset the window's counters.
 
         The online rebalance's recording window: the counters are copied to
         the host (the one deliberate host wait) and zeroed on the execution
@@ -1193,21 +1207,43 @@ class DeviceHandle:
         ``dump_expert_load``; the caller reduces the result over the EP group
         where that is needed (inside the same-round gate, never here).
 
+        Args:
+            draft: Read and reset the draft runner's counters when true, or
+                the target's recording placement when false.
+
         Returns:
-            The host counters with the placement they were counted under.
+            Per-slot counts, the current placement and per-expert counts at dispatch.
         """
         self.settle()
-        placement = _recording_expert_placement()
+        placement = (
+            self._executor.draft_model_runner.expert_placement
+            if draft
+            else _recording_expert_placement()
+        )
         executor = self._executor
         with executor.device_module.stream(executor.execution_stream):
             with allow_host_sync("expert load snapshot"):
                 return placement.snapshot_load()
+
+    def set_expert_recording(self, enabled: bool) -> None:
+        """Toggle expert-load recording at the edges of a short window."""
+        self.settle()
+        executor = self._executor
+        with executor.device_module.stream(executor.execution_stream):
+            for runner in (executor.model_runner, executor.draft_model_runner):
+                if runner is not None and runner.expert_location_updater is not None:
+                    placement = runner.expert_placement
+                    if enabled:
+                        placement.reset_load()
+                    placement.load_rows.recording_enabled.fill_(enabled)
 
     def apply_expert_placement(
         self,
         layer_ids: Sequence[int],
         new_rows: torch.Tensor,
         moves_by_layer: Mapping[int, SlotMoves],
+        *,
+        draft: bool,
     ) -> None:
         """Move one chunk of layers' expert weights and switch their routing tables.
 
@@ -1223,12 +1259,17 @@ class DeviceHandle:
             new_rows: ``[len(layer_ids), num_physical]`` host rows of the
                 committed placement.
             moves_by_layer: This rank's ``SlotMoves`` per layer.
+            draft: Apply the chunk to the draft runner when true or the target
+                runner when false. Layer IDs are relative to that runner.
 
         Raises:
             RuntimeError: The server did not start with ``--enable-eplb``.
         """
         self.settle()
-        updater = self._executor.model_runner.expert_location_updater
+        runner = (
+            self._executor.draft_model_runner if draft else self._executor.model_runner
+        )
+        updater = runner.expert_location_updater
         if updater is None:
             raise RuntimeError(
                 "expert placement updates need the server to start with --enable-eplb"
@@ -1399,7 +1440,11 @@ class DeviceHandle:
             executor.forget_served_inputs()
             recapture_graphs(executor, server_args)
 
-        with allow_host_sync("a forward reload warms kernels and captures graphs"):
+        with allow_host_sync(
+            "a forward reload warms kernels and captures graphs"
+        ), preserve_expert_load_for_warmup(
+            _warmup_expert_placements(executor), executor.execution_stream
+        ):
             return self._forward_reloader.reload(
                 req.modules, warm=warm, recapture=recapture
             )
@@ -1436,8 +1481,21 @@ def _recording_expert_placement():
     return placement
 
 
-def start_expert_load_window(executor) -> None:
-    """Zero the expert load counters once the startup forwards are done.
+def _warmup_expert_placements(
+    executor: ModelExecutor,
+) -> tuple[ExpertLocationMetadata, ...]:
+    """Placements whose load counters a synthetic forward can change."""
+    target = get_global_expert_location_metadata()
+    if target is None or target.physical_load is None:
+        return ()
+    draft = executor.draft_model_runner
+    if draft is not None and draft.expert_placement is not None:
+        return target, draft.expert_placement
+    return (target,)
+
+
+def start_expert_load_window(executor: ModelExecutor) -> None:
+    """Clear startup routes and open the first serving window.
 
     Autotune, warm-up and graph capture route tokens through the MoE layers,
     and none of that is traffic: the first window a rebalance
@@ -1446,12 +1504,15 @@ def start_expert_load_window(executor) -> None:
     is still bumping the counters, then the reset rides the execution stream
     like the serving-time resets. A no-op without load recording.
     """
-    placement = get_global_expert_location_metadata()
-    if placement is None or placement.physical_load is None:
+    placements = _warmup_expert_placements(executor)
+    if not placements:
         return
     executor.device_module.synchronize()
     with executor.device_module.stream(executor.execution_stream):
-        placement.reset_load()
+        for placement in placements:
+            placement.reset_load()
+            if placement.load_rows.recording_enabled is not None:
+                placement.load_rows.recording_enabled.fill_(True)
 
 
 def arm_data_plane_sync_debug(device: str) -> None:
@@ -1538,7 +1599,7 @@ def _warm_rebound_draft(executor, server_args: ServerArgs, *, has_draft: bool) -
 def _capture_serving_graphs(
     executor, server_args: ServerArgs, replays_prefill_graphs: bool
 ) -> None:
-    """Capture every graph and leave the generator and expert-load state serving starts from."""
+    """Capture every serving graph and reset the generator."""
     from tokenspeed.runtime.execution.memory_delta import NULL_MEMORY_DELTA_OBSERVER
     from tokenspeed.runtime.utils import set_random_seed
 
@@ -1558,7 +1619,6 @@ def _capture_serving_graphs(
         )
     # Tuning and capture draw from the generator; this is the state startup leaves.
     set_random_seed(48)
-    start_expert_load_window(executor)
 
 
 def recapture_graphs(executor, server_args: ServerArgs) -> None:
@@ -2286,6 +2346,7 @@ def build_device_side(
 
     with startup_phase("graph.capture"):
         _capture_serving_graphs(executor, server_args, replays_prefill_graphs)
+        start_expert_load_window(executor)
 
     # Per-rank GPU memory breakdown (weights by group, KV/graph/non-torch).
     if attn_tp_rank == 0:
@@ -2326,6 +2387,7 @@ def build_device_side(
         )
 
     peer_geometry = None
+    rebuild_peer_geometry = None
     peer_deployment_id = None
     if peer_outbox is not None:
         from tokenspeed.runtime.cache.l3.factory import cache_layout_deployment_id
@@ -2352,13 +2414,25 @@ def build_device_side(
         from tokenspeed.runtime.pd.cache_protocol import CacheTransferContract
 
         state_abi = attention.peer_state_abi
-        semantic_id = peer_semantic_id(
-            server_args.served_model_name,
-            model_config.revision,
-            server_args.weight_version,
-            state_abi,
-            paired_weights=draft_model_config is not None,
-        )
+        if server_args.enable_memory_saver:
+            if not state_abi:
+                raise ValueError(
+                    "Peer memory saver requires a versioned cache state ABI"
+                )
+            # Dynamic peers require positive retirement evidence from both
+            # ends. Static peers can release early or use an expiry bound.
+            state_abi = {**state_abi, "requires_explicit_peer_read_retirement": True}
+
+        def identity_for_version(version: str) -> bytes:
+            return peer_semantic_id(
+                server_args.served_model_name,
+                model_config.revision,
+                version,
+                state_abi,
+                paired_weights=draft_model_config is not None,
+            )
+
+        semantic_id = identity_for_version(server_args.weight_version)
         if semantic_id and (
             draft_model_config is None or server_args.speculative_algorithm == "DFLASH"
         ):
@@ -2384,31 +2458,39 @@ def build_device_side(
         transfer_contract = CacheTransferContract(
             arena.plan, tuple(arena.cache_group_specs), schema
         ).to_wire_bytes()
-        peer_geometry = build_peer_geometry(
-            scheduler_group_ids=tuple(
-                spec.group_id for spec in arena.runtime_contract.group_specs
-            ),
-            groups=layout.groups,
-            field_addresses={
-                field.field_id: arena.field_address(field.field_id)
-                for group in layout.groups
-                for field in group.fields
-            },
-            device_regions=arena.registration_regions(),
-            host_storage=host_cache.storage if host_cache is not None else None,
-            transfer_contract=transfer_contract,
-            semantic_id=semantic_id,
-            host_virtual_bounds=(
-                host_cache.ownership.host_virtual_counts
-                if host_cache is not None
-                else ()
-            ),
-            host_region_planner=(
-                get_peer_host_region_planner(server_args.device)
-                if host_cache is not None
-                else None
-            ),
-        )
+
+        def describe_peer_geometry(digest: bytes) -> PeerGeometry:
+            return build_peer_geometry(
+                scheduler_group_ids=tuple(
+                    spec.group_id for spec in arena.runtime_contract.group_specs
+                ),
+                groups=layout.groups,
+                field_addresses={
+                    field.field_id: arena.field_address(field.field_id)
+                    for group in layout.groups
+                    for field in group.fields
+                },
+                device_regions=arena.registration_regions(),
+                host_storage=host_cache.storage if host_cache is not None else None,
+                transfer_contract=transfer_contract,
+                semantic_id=digest,
+                host_virtual_bounds=(
+                    host_cache.ownership.host_virtual_counts
+                    if host_cache is not None
+                    else ()
+                ),
+                host_region_planner=(
+                    get_peer_host_region_planner(server_args.device)
+                    if host_cache is not None
+                    else None
+                ),
+            )
+
+        peer_geometry = describe_peer_geometry(semantic_id)
+        if server_args.enable_memory_saver:
+
+            def rebuild_peer_geometry(weight_version: str) -> PeerGeometry:
+                return describe_peer_geometry(identity_for_version(weight_version))
 
     kv_transfer = kv_transfer_builder(
         server_args,
@@ -2480,6 +2562,11 @@ def build_device_side(
             if target.expert_location_updater is not None
             else None
         ),
+        draft_expert_rebalance=(
+            draft.expert_location_updater.specs
+            if draft is not None and draft.expert_location_updater is not None
+            else None
+        ),
     )
 
     def encoder_model_facts() -> EncoderModelFacts:
@@ -2517,6 +2604,7 @@ def build_device_side(
             host_cache_executor=host_cache_executor,
             kv_transfer=kv_transfer,
             weight_memory=weight_memory,
+            rebuild_peer_geometry=rebuild_peer_geometry,
             forward_reloader=(
                 _forward_reloader(server_args, global_rank)
                 if server_args.allow_reload_forward

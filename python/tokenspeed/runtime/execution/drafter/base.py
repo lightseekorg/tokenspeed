@@ -372,6 +372,10 @@ class BaseDrafter:
     def set_decode_graph_query_extent(self, num_tokens: int | None) -> None:
         """Select physical target extent for capture; None restores eager policy."""
 
+    def mark_packed_verify_rows(self, mask: torch.Tensor, *, bs: int) -> None:
+        """Mark live target rows for ``bs`` requests in the packed graph."""
+        raise ValueError(f"{type(self).__name__} does not support packed verification")
+
     def target_forward_context(self, ctx: ForwardContext) -> AbstractContextManager:
         """Lend temporary input storage; restore it before sampling and commit.
 
@@ -554,6 +558,9 @@ class BaseDrafter:
 
     def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
         """Draft after the forward at its decode graph's padded batch (None: eager)."""
+
+    def finish_idle_forward(self, ctx: ForwardContext) -> None:
+        """Participate in draft collectives after an eager idle model forward."""
 
     def complete_round(self) -> None:
         """Finish a round left pending after replay or ``finish_round``."""

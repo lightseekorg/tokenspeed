@@ -1,0 +1,97 @@
+name: Execute a Slurm unit-test pack
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        type: string
+        required: true
+      tasks:
+        type: string
+        required: true
+      mode:
+        type: string
+        required: true
+      install_tokenspeed_mla_from_source:
+        type: string
+        required: true
+    outputs:
+      availability:
+        value: ${{ jobs.execute.outputs.availability }}
+
+permissions:
+  contents: read
+
+env:
+  PIP_BREAK_SYSTEM_PACKAGES: 1
+  CUDA_VERSION: 13.0.1
+
+jobs:
+  execute:
+    if: >-
+      (github.repository == 'lightseekorg/tokenspeed' || github.repository == vars.TOKENSPEED_CI_REPOSITORY) &&
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository))
+    name: ${{ inputs.name }} (${{ inputs.mode }})
+    runs-on: ${{ inputs.mode == 'gb300-spare' && 'slurm-dispatch-gb300' || 'slurm-dispatch' }}
+    timeout-minutes: 720
+    outputs:
+      availability: ${{ steps.submit.outputs.availability }}
+    steps:
+      - name: Checkout dispatcher
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Submit and wait for packed unit tests
+        id: submit
+        env:
+          TASKS: ${{ inputs.tasks }}
+          MODE: ${{ inputs.mode }}
+          PR_NUMBER: ${{ github.event_name == 'pull_request' && github.event.pull_request.number || '' }}
+          INSTALL_TOKENSPEED_MLA_FROM_SOURCE: ${{ inputs.install_tokenspeed_mla_from_source }}
+        run: |
+          set -euo pipefail
+          unset HF_TOKEN HUGGING_FACE_HUB_TOKEN
+          printf '%s' "$TASKS" > "$RUNNER_TEMP/ut-pack.json"
+          args=(--task-pack "$RUNNER_TEMP/ut-pack.json" --wait --report-dir "$RUNNER_TEMP/slurm-report")
+          case "$MODE" in
+            gb200-queue) ;;
+            gb200-idle) args+=(--require-idle) ;;
+            gb300-spare)
+              args+=(--pack-cluster gb300)
+              ci_user="${USER:-$(id -un)}"
+              export TS_CI_ARTIFACT_ROOT="${TS_CI_ARTIFACT_ROOT:-/data/home/$ci_user/tokenspeed-slurm}"
+              export TS_CI_CACHE_DIR="${TS_CI_CACHE_DIR:-/data/home/$ci_user/tokenspeed-cache}"
+              ;;
+            *) echo "Unknown pack mode: $MODE" >&2; exit 2 ;;
+          esac
+          [ -z "$PR_NUMBER" ] || args+=(--source-pr "$PR_NUMBER")
+          test/ci/run_slurm.sh "${args[@]}"
+          availability=executed
+          if [ -f "$RUNNER_TEMP/slurm-report/availability.json" ]; then
+            availability=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["availability"])' "$RUNNER_TEMP/slurm-report/availability.json")
+          fi
+          echo "availability=$availability" >> "$GITHUB_OUTPUT"
+
+      - name: Upload packed unit test results
+        id: results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.mode }}-${{ inputs.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/slurm-report
+          if-no-files-found: warn
+
+      - name: Publish job summary
+        if: always()
+        env:
+          ARTIFACT_URL: ${{ steps.results.outputs.artifact-url }}
+        run: |
+          if [ -n "$ARTIFACT_URL" ]; then
+            printf '[Download full task logs and results](%s)\n\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f "$RUNNER_TEMP/slurm-report/summary.md" ]; then
+            cat "$RUNNER_TEMP/slurm-report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi

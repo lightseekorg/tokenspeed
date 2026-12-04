@@ -100,6 +100,17 @@ def _hold_port_until_terminated(port, _launcher_ready, writer):
         assert terminated, "the launcher did not send SIGTERM"
 
 
+def _hold_port_before_ready(port, shutdown_signal, launcher_waiting, writer):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", port))
+        listener.listen()
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        assert launcher_waiting.wait(_TIMEOUT_S)
+        os.kill(os.getppid(), shutdown_signal)
+        # Keep both the listener and ready pipe open during cleanup.
+        threading.Event().wait(_TIMEOUT_S * 10)
+
+
 def _listen_on_restart(port, launcher_ready, writer):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", port))
@@ -173,7 +184,16 @@ class _SignalOnWrite(io.RawIOBase):
         return len(data)
 
 
-def _run_launcher(workers, server_args, path, logging_signal, reenter_signal, writer):
+def _run_launcher(
+    workers,
+    server_args,
+    path,
+    logging_signal,
+    reenter_signal,
+    during_startup,
+    exit_grace_s,
+    writer,
+):
     """Run the headless launcher with its ranks replaced by ``workers``
     (``(target, args)`` each), with ``path`` first on ``sys.path``, and
     report how it ended and what of them it left running."""
@@ -191,6 +211,7 @@ def _run_launcher(workers, server_args, path, logging_signal, reenter_signal, wr
     launcher_ready = mp.Event()
     log_output = _SignalOnWrite(logging_signal) if logging_signal is not None else None
     supervise_schedulers = engine_module._supervise_schedulers
+    receive_ready_messages = engine_module.receive_ready_messages
 
     def start_without_model(server_args, port_args, metrics_relay, parent_death_signal):
         # Replace GPU/model loading only: the launcher's supervision, signal
@@ -214,6 +235,11 @@ def _run_launcher(workers, server_args, path, logging_signal, reenter_signal, wr
             _raise_nested_failure_signal(procs[0])
         return supervise_schedulers(procs, *args, **kwargs)
 
+    def receive_starting_workers(*args, **kwargs):
+        if during_startup:
+            launcher_ready.set()
+        return receive_ready_messages(*args, **kwargs)
+
     try:
         with contextlib.ExitStack() as resources, pytest.MonkeyPatch.context() as patch:
             if log_output is not None:
@@ -229,6 +255,12 @@ def _run_launcher(workers, server_args, path, logging_signal, reenter_signal, wr
             patch.setattr(
                 engine_module, "_supervise_schedulers", supervise_ready_workers
             )
+            patch.setattr(
+                engine_module, "receive_ready_messages", receive_starting_workers
+            )
+            if exit_grace_s is not None:
+                patch.setattr(engine_module, "_SCHEDULER_EXIT_GRACE_S", exit_grace_s)
+                patch.setattr(engine_module, "_SCHEDULER_CLEANUP_JOIN_S", exit_grace_s)
             status = 0
             try:
                 engine_module.launch_scheduler_headless(
@@ -264,12 +296,27 @@ def _run_launcher(workers, server_args, path, logging_signal, reenter_signal, wr
 
 
 def _launch(
-    workers, server_args=None, path=(), *, logging_signal=None, reenter_signal=False
+    workers,
+    server_args=None,
+    path=(),
+    *,
+    logging_signal=None,
+    reenter_signal=False,
+    during_startup=False,
+    exit_grace_s=None,
 ):
     """The launcher's report, from a child process that runs it."""
     proc, reader = start_process_with_ready_pipe(
         _run_launcher,
-        (workers, server_args or {}, list(path), logging_signal, reenter_signal),
+        (
+            workers,
+            server_args or {},
+            list(path),
+            logging_signal,
+            reenter_signal,
+            during_startup,
+            exit_grace_s,
+        ),
         contextlib.nullcontext(),
     )
     try:
@@ -348,6 +395,26 @@ def test_nested_failure_signals_allow_restart_on_the_same_port():
     restarted = _launch([(_listen_on_restart, (port,))])
     assert restarted["status"] == 0
     assert restarted["alive"] == [False]
+    assert is_port_available(port)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGUSR1, signal.SIGTERM])
+def test_shutdown_before_ready_allows_restart_on_the_same_port(sig):
+    port = get_free_port()
+    result = _launch(
+        [(_hold_port_before_ready, (port, sig))],
+        during_startup=True,
+        exit_grace_s=1.0,
+    )
+    assert result["status"] == 1
+    assert result["alive"] == [False]
+    assert result["exitcodes"] == [-signal.SIGKILL]
+    assert is_port_available(port)
+
+    restarted = _launch([(_listen_on_restart, (port,))])
+    assert restarted["status"] == 0
+    assert restarted["alive"] == [False]
+    assert restarted["exitcodes"] == [0]
     assert is_port_available(port)
 
 

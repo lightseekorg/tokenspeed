@@ -51,6 +51,7 @@ __all__ = [
     "moe_finalize_add_shared",
     "COMBINE_ORDERS",
     "ExpertDispatch",
+    "EplbDispatch",
     "dispatch_topk_ids",
     "native_latent_moe_available",
     "latent_moe_decode_pipeline_available",
@@ -297,6 +298,41 @@ class ExpertDispatch:
     @property
     def max_replicas(self) -> int:
         return self.replicas.shape[1]
+
+
+@dataclass(frozen=True)
+class EplbDispatch(ExpertDispatch):
+    """Rank-local replica tables and counters for online MegaMoE routing.
+
+    physical_load holds one int64 count per physical slot. recording_enabled
+    is a device boolean for a short sampling window, or None to count every
+    forward. The caller supplies the live-row mask for each batch.
+    source_rank is the EP rank staging these rows; it offsets the replica
+    choice so ranks with the same local rows use different replicas.
+    """
+
+    physical_load: torch.Tensor
+    recording_enabled: torch.Tensor | None
+    source_rank: int = 0
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if (
+            self.physical_load.ndim != 1
+            or self.physical_load.dtype != torch.int64
+            or not self.physical_load.is_contiguous()
+            or self.physical_load.device != self.replicas.device
+            or self.num_replicas.device != self.replicas.device
+        ):
+            raise ValueError(
+                "EPLB needs contiguous int64 slot counters on the replica tables' device"
+            )
+        if self.recording_enabled is not None and (
+            self.recording_enabled.numel() != 1
+            or self.recording_enabled.dtype != torch.bool
+            or self.recording_enabled.device != self.physical_load.device
+        ):
+            raise ValueError("EPLB recording_enabled must be a device boolean scalar")
 
 
 def dispatch_topk_ids(topk_ids: torch.Tensor, dispatch: ExpertDispatch) -> torch.Tensor:
@@ -1242,12 +1278,15 @@ def moe_topk(
     hidden_states: torch.Tensor | None = None,
     gate_weight: torch.Tensor | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    prepared_routing: object | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Produce expert weights and ids using a registered MoE TopK kernel.
 
-    Sqrt-softplus routing may pass `hidden_states` and `gate_weight` instead of
-    `router_logits`. A fused router GEMM and top-k kernel is then selected, and
-    NoKernelFoundError is raised when none serves the inputs.
+    Sqrt-softplus and biased sigmoid routing may pass `hidden_states` and
+    `gate_weight` instead of `router_logits`. A fused router GEMM and top-k
+    kernel is then selected, and NoKernelFoundError is raised when none serves
+    the inputs. The fused sigmoid kernels round the logits to the router
+    weight's dtype, as the separate GEMM does.
 
     Correction bias affects selection only; returned weights are gathered from
     the unbiased scores. Hash routing uses the checkpoint table for expert ids.
@@ -1277,6 +1316,10 @@ def moe_topk(
             IDs must use topk_indices_dtype. Weights use the supplied buffer's
             precision; FP32 storage is also accepted for BF16 requests.
             Omission allocates the outputs in the selected kernel.
+        prepared_routing: The experts' routing buffers (``moe_plan``'s
+            ``prepare_routing``) for a fused router kernel to fill in the
+            same launch. Only forwarded when given; kernels that cannot fill
+            them reject it.
     Returns:
         Weights and expert ids shaped [tokens, top_k], using the requested
         output dtypes, or the supplied out buffers.
@@ -1305,11 +1348,11 @@ def moe_topk(
     if router_logits is None and (
         hidden_states is None
         or gate_weight is None
-        or score_function != "sqrt_softplus"
+        or score_function not in ("sqrt_softplus", "sigmoid")
     ):
         raise ValueError(
-            "router_logits may only be omitted for sqrt_softplus routing "
-            "with hidden_states and gate_weight"
+            "router_logits may only be omitted for sqrt_softplus or sigmoid "
+            "routing with hidden_states and gate_weight"
         )
     scaling_factor = 1.0 if routed_scaling_factor is None else routed_scaling_factor
     if score_function == "softmax":
@@ -1335,6 +1378,32 @@ def moe_topk(
             raise ValueError("sigmoid routing only supports topk selection")
         if correction_bias is None:
             raise ValueError("sigmoid routing requires correction_bias")
+        if prepared_routing is not None and router_logits is not None:
+            raise ValueError("only a fused router top-k fills prepared routing")
+        if router_logits is None:
+            if logical_to_physical_map is not None or out is not None:
+                raise ValueError(
+                    "fused sigmoid router top-k takes no expert-id map or "
+                    "output buffers"
+                )
+            if correction_bias.shape != (gate_weight.shape[0],):
+                raise ValueError("fused sigmoid router top-k requires a [experts] bias")
+            return _fused_router_topk(
+                hidden_states,
+                gate_weight,
+                top_k,
+                "sigmoid",
+                renormalize,
+                correction_bias,
+                None,
+                None,
+                scaling_factor,
+                topk_weights_dtype,
+                topk_indices_dtype,
+                override,
+                solution,
+                prepared_routing,
+            )
         topk_weights, topk_ids = _moe_sigmoid_bias_topk(
             router_logits,
             correction_bias,
@@ -1401,33 +1470,27 @@ def moe_topk(
 
     routing_kind = _routing_kind(correction_bias, hash_indices_table)
     per_token_bias = correction_bias is not None and correction_bias.ndim == 2
+    if prepared_routing is not None:
+        raise ValueError("only a fused sigmoid router top-k fills prepared routing")
     if fused:
         if per_token_bias:
             raise ValueError("fused router top-k does not accept per-token bias")
-        kernel, fused_traits = _router_topk_kernel(
-            hidden_states, gate_weight, top_k, routing_kind, override, solution
+        return _fused_router_topk(
+            hidden_states,
+            gate_weight,
+            top_k,
+            score_function,
+            renormalize,
+            correction_bias,
+            hash_indices_table,
+            input_ids,
+            scaling_factor,
+            topk_weights_dtype,
+            topk_indices_dtype,
+            override,
+            solution,
+            None,
         )
-        ShapeCapture.get().record(
-            "moe", "router_topk", kernel.name, hidden_states.dtype, fused_traits
-        )
-        with kernel_scope(
-            "moe",
-            "router_topk",
-            hidden_states.dtype,
-            kernel_name=kernel.name,
-            **fused_traits,
-        ):
-            topk_weights, topk_ids = kernel(
-                hidden_states,
-                gate_weight,
-                top_k,
-                renormalize,
-                correction_bias,
-                hash_indices_table,
-                input_ids,
-                scaling_factor,
-            )
-            return topk_weights.to(topk_weights_dtype), topk_ids.to(topk_indices_dtype)
     traits = {
         "tokens": int(tokens),
         "experts": experts,
@@ -1507,11 +1570,69 @@ def moe_topk(
         return topk_weights.to(topk_weights_dtype), topk_ids.to(topk_indices_dtype)
 
 
+def _fused_router_topk(
+    hidden_states: torch.Tensor,
+    gate_weight: torch.Tensor,
+    top_k: int,
+    score_function: str,
+    renormalize: bool,
+    correction_bias: torch.Tensor | None,
+    hash_indices_table: torch.Tensor | None,
+    input_ids: torch.Tensor | None,
+    scaling_factor: float,
+    topk_weights_dtype: torch.dtype,
+    topk_indices_dtype: torch.dtype,
+    override: str | None,
+    solution: str | None,
+    prepared_routing: object | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Route ``hidden_states`` with a fused router GEMM and top-k kernel."""
+    routing_kind = _routing_kind(correction_bias, hash_indices_table)
+    kernel, fused_traits = _router_topk_kernel(
+        hidden_states,
+        gate_weight,
+        top_k,
+        routing_kind,
+        score_function,
+        override,
+        solution,
+    )
+    ShapeCapture.get().record(
+        "moe", "router_topk", kernel.name, hidden_states.dtype, fused_traits
+    )
+    with kernel_scope(
+        "moe",
+        "router_topk",
+        hidden_states.dtype,
+        kernel_name=kernel.name,
+        **fused_traits,
+    ):
+        # Only kernels that fill prepared routing see the argument.
+        prepared_kwargs = (
+            {"prepared_routing": prepared_routing}
+            if prepared_routing is not None
+            else {}
+        )
+        topk_weights, topk_ids = kernel(
+            hidden_states,
+            gate_weight,
+            top_k,
+            renormalize,
+            correction_bias,
+            hash_indices_table,
+            input_ids,
+            scaling_factor,
+            **prepared_kwargs,
+        )
+        return topk_weights.to(topk_weights_dtype), topk_ids.to(topk_indices_dtype)
+
+
 def _router_topk_kernel(
     hidden_states: torch.Tensor,
     gate_weight: torch.Tensor,
     top_k: int,
     routing_kind: str,
+    score_function: str,
     override: str | None = None,
     solution: str | None = None,
 ):
@@ -1521,6 +1642,7 @@ def _router_topk_kernel(
         "hidden": int(hidden_states.shape[1]),
         "top_k": int(top_k),
         "routing_kind": routing_kind,
+        "score_function": score_function,
     }
     kernel = select_kernel(
         "moe",
@@ -2252,6 +2374,10 @@ def moe_plan(
     supports_deferred_out = True in apply_spec.traits.get(
         "supports_deferred_out", frozenset({False})
     )
+    supports_out = True in apply_spec.traits.get("supports_out", frozenset({False}))
+    supports_defer_topk_reduce = True in apply_spec.traits.get(
+        "supports_defer_topk_reduce", frozenset({False})
+    )
     topk_weights_dtypes = apply_spec.traits.get(
         "topk_weights_dtype", frozenset({torch.float32})
     )
@@ -2279,6 +2405,10 @@ def moe_plan(
     supports_peer_weights = True in apply_spec.traits.get(
         "supports_peer_weights", frozenset({False})
     )
+    # The rank's partial needs only its EP expert range and its MoE TP weight shard.
+    supports_mixed_tp_ep = True in apply_spec.traits.get(
+        "supports_mixed_tp_ep", frozenset({False})
+    )
     sorted_route_rows = apply_spec.traits.get("sorted_route_rows", frozenset())
     sorted_route_block_sizes = apply_spec.traits.get(
         "sorted_route_block_size", frozenset()
@@ -2304,6 +2434,9 @@ def moe_plan(
         "fuse_shared_expert": getattr(
             kernel.impl, "_tokenspeed_fuse_shared_expert", None
         ),
+        # (plan, w, num_tokens, top_k) -> buffers a fused router fills for
+        # the kernel's routing launch (``routing_prepared``), or None.
+        "prepare_routing": getattr(kernel.impl, "_tokenspeed_prepare_routing", None),
         "a2a_backend": a2a_backend,
         "process_group": process_group,
         "deepep_mode": deepep_mode or "auto",
@@ -2320,10 +2453,13 @@ def moe_plan(
         "deferred_output_is_token_order": deferred_output_is_token_order,
         "deferred_finalize_is_slot_sum": deferred_finalize_is_slot_sum,
         "supports_deferred_out": supports_deferred_out,
+        "supports_out": supports_out,
+        "supports_defer_topk_reduce": supports_defer_topk_reduce,
         "topk_weights_dtype": topk_weights_dtype,
         "supports_prequantized_input": supports_prequantized_input,
         "supports_fp8_per_tensor_input": supports_fp8_per_tensor_input,
         "supports_peer_weights": supports_peer_weights,
+        "supports_mixed_tp_ep": supports_mixed_tp_ep,
         "sorted_route_rows": sorted_route_rows,
         "sorted_route_block_size": next(iter(sorted_route_block_sizes), None),
         # All-to-all EP (DeepEP, Petit): each rank runs its own tokens'
@@ -2440,6 +2576,8 @@ def moe_apply(
     routing_prepared: object | None = None,
     deferred_out: torch.Tensor | None = None,
     valid_token_mask: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    defer_topk_reduce: bool = False,
 ):
     """Apply a planned MoE kernel.
 
@@ -2485,16 +2623,26 @@ def moe_apply(
         x_quantized: Optional ``x`` already quantized in the kernel's
             activation format, so the kernel skips its own quantize. Only
             forwarded when given; kernels that cannot consume it reject it.
-        routing_prepared: Routing metadata the top-k kernel filled ahead of
-            this call, so the kernel skips its routing launch. Only forwarded
-            when given; kernels that cannot consume it reject it.
+        routing_prepared: Routing metadata for the selected apply kernel.
+            MegaMoE accepts (EplbDispatch, live_rows) with logical top-k IDs.
+            The split NVFP4 kernel accepts metadata filled by top-k.
         deferred_out: Optional caller-owned route destination for
             ``do_finalize=False``; requires ``supports_deferred_out``.
+        out: Optional caller-owned destination for the finalized rows;
+            requires ``supports_out``. The kernel writes into it when its
+            shape and layout fit and otherwise returns its own tensor.
+        defer_topk_reduce: Return the ``[tokens * top_k, hidden]`` top-k slot
+            rows for the caller to reduce instead of the finalized rows;
+            requires ``supports_defer_topk_reduce``.
 
     Solutions may use precomputed top-k tensors or route from logits directly.
     """
     if deferred_out is not None and (do_finalize or not plan["supports_deferred_out"]):
         raise ValueError("selected MoE plan cannot write the supplied deferred output")
+    if out is not None and (not do_finalize or not plan["supports_out"]):
+        raise ValueError("selected MoE plan cannot write the supplied output")
+    if defer_topk_reduce and not plan["supports_defer_topk_reduce"]:
+        raise ValueError("selected MoE plan cannot leave top-k slot rows")
     data = x[0] if isinstance(x, tuple) else x
     if valid_token_mask is not None:
         if not plan["supports_valid_token_mask"]:
@@ -2538,6 +2686,10 @@ def moe_apply(
     output_kwargs = {"deferred_out": deferred_out} if deferred_out is not None else {}
     if valid_token_mask is not None:
         output_kwargs["valid_token_mask"] = valid_token_mask
+    if out is not None:
+        output_kwargs["out"] = out
+    if defer_topk_reduce:
+        output_kwargs["defer_topk_reduce"] = True
     return kernel(
         plan=plan,
         x=x,

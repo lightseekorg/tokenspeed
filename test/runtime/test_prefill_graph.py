@@ -811,6 +811,7 @@ class TestDummyGroupTablesTest:
         assert (ib.input_start_offsets_buf[0].item()) == (0)
         assert (ib.input_start_offsets_buf[bs].item()) == (num_tokens)
         assert ib.active_request_mask_buf[:bs].all().item()
+        assert ctx.is_prefill_graph_dummy
         assert (ctx.attn_backend) is (pg.attn_backend)
         assert (ctx.token_to_kv_pool) is (pg.token_to_kv_pool)
         seen["ctx"] = ctx
@@ -1372,6 +1373,7 @@ class TestNarrowingPrefillGraphTest:
         )
         pg._narrowing = model
         pg._dp_stage_live_counts = None
+        pg._expert_load_rows = None
         pg.decoder_buckets = decoder_buckets
         pg.dp_size = 1
         pg.disable = False
@@ -1507,24 +1509,41 @@ class TestNarrowingPrefillGraphTest:
                 pass
 
     def test_dp_stages_refresh_the_same_filter_seen_by_real_captured_kernels(self):
+        from tokenspeed.runtime.distributed.mapping import Mapping
+        from tokenspeed.runtime.moe.expert_load_rows import (
+            ExpertLoadRowMask,
+            LayerExpertLoad,
+        )
+
         torch = self.torch
         if not torch.cuda.is_available():
             pytest.skip("requires CUDA graph replay")
         graph = self._dp_graph()
         counts = torch.ones(2, dtype=torch.int32, device="cuda")
         graph._dp_stage_live_counts = counts
+        mapping = Mapping(rank=0, world_size=4, attn_tp_size=1, moe_ep_size=4)
+        load_rows = ExpertLoadRowMask(mapping, local_rows=True)
+        load_rows.reserve(256, "cuda")
+        graph._expert_load_rows = load_rows
+        # A distinct expert per row makes every recorded filler visible.
+        rows = torch.arange(256, device="cuda")
+        routes = rows[:, None]
+        load = LayerExpertLoad(torch.zeros_like(rows), load_rows)
         encoder = self.mod.BreakableCapture()
         decoder = self.mod.BreakableCapture()
         with encoder:
             encoder_seen = counts.clone()
+            load.record(routes)
         with decoder:
             decoder_seen = counts.expand(128, 2).clone()
+            load.record(routes[:128])
         ctx = self._ctx(200)
         ctx.global_num_tokens = [200, 6, 0, 64]
         ctx.global_bs = [1, 1, 0, 1]
         ctx.global_num_decodes = [0, 1, 0, 0]
         ctx.all_decode_or_idle = False
         for live_rows in (100, 0, 6, 128):
+            load.physical_load.zero_()
             model, State = self._model(live_rows, [])
             graph._narrowing = model
             # This rank can have fewer rows than either agreed capacity.
@@ -1539,6 +1558,9 @@ class TestNarrowingPrefillGraphTest:
             assert decoder_seen[0].tolist() == (
                 [1, 1] if live_rows == 128 else [live_rows, 128]
             )
+            expected_load = (rows < 200).long() + (rows < live_rows)
+            assert torch.equal(load.physical_load, expected_load)
+            assert load_rows.rows(256).all()
             assert hidden.shape == (live_rows, 2)
             assert counts.tolist() == [1, 1]
             assert ctx.input_num_tokens == 200
