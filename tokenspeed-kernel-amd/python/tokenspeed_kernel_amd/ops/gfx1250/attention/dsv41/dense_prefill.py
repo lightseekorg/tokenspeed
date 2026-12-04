@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Dense-workspace DeepSeek V4 selected-attention prefill for GFX1250.
+"""Dense-workspace DeepSeek V4.1 selected-attention prefill for GFX1250.
 
 Prefill gathers SWA/global rows into a BF16 workspace first; this kernel
 only runs selected attention over that dense buffer.
@@ -31,7 +31,7 @@ import math
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 
-__all__ = ["launch_gluon_dsv4_prefill_gfx1250"]
+__all__ = ["launch_gluon_dsv41_dense_prefill_gfx1250"]
 
 _LOG2E = 1.4426950408889634
 _BLOCK_H = 16
@@ -175,7 +175,7 @@ def _store_chunk(
     launch_metadata=_prefill_launch_metadata,
     do_not_specialize=("num_heads", "num_kv_rows"),
 )
-def gluon_dsv4_prefill_gfx1250(
+def gluon_dsv41_dense_prefill_gfx1250(
     q,
     kv,
     indices,
@@ -491,7 +491,7 @@ def _validate_inputs(
             raise ValueError(f"out must not alias {name}")
 
 
-def launch_gluon_dsv4_prefill_gfx1250(
+def launch_gluon_dsv41_dense_prefill_gfx1250(
     q: torch.Tensor,
     kv: torch.Tensor,
     indices: torch.Tensor,
@@ -500,7 +500,7 @@ def launch_gluon_dsv4_prefill_gfx1250(
     softmax_scale: float,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run dense-workspace selected attention for DeepSeek V4 on GFX1250.
+    """Run dense-workspace selected attention for DeepSeek V4.1 on GFX1250.
 
     Args:
         q: Contiguous BF16 queries shaped `[tokens, heads, 512]`.
@@ -540,7 +540,7 @@ def launch_gluon_dsv4_prefill_gfx1250(
 
     kv_rows = kv.reshape(-1, 512)
     grid = (q.shape[0], triton.cdiv(q.shape[1], _BLOCK_H))
-    gluon_dsv4_prefill_gfx1250[grid](
+    gluon_dsv41_dense_prefill_gfx1250[grid](
         q,
         kv_rows,
         indices,
