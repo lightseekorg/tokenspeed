@@ -1907,7 +1907,10 @@ def test_small_or_padded_batches_keep_full_verification(actual, padded):
     drafter = object.__new__(DeepseekV41DSpark)
     drafter.dp_local_graph = False
     drafter.spec_num_tokens = 6
-    drafter.verify_budget_policy = VerifyBudgetPolicy(True, 32, 6, 0.02)
+    drafter.block_size = 5
+    drafter.adaptive_verify = drafter._new_adaptive_verify(
+        VerifyBudgetPolicy(True, 32, 6, 0.02)
+    )
     drafter.draft_model = SimpleNamespace(mapping=_mapping(0, 1, 1))
     ctx = ForwardContext(
         attn_backend=None,
@@ -1924,7 +1927,7 @@ def test_small_or_padded_batches_keep_full_verification(actual, padded):
         )
         == padded * 6
     )
-    drafter.verify_budget_policy = None
+    drafter.adaptive_verify = None
     assert (
         drafter.prepare_decode_graph_token_layout(
             ctx, actual_bs=actual, padded_bs=padded
@@ -1941,7 +1944,7 @@ def test_fine_verify_graph_capture_plan_and_keys():
     drafter.device = torch.device("cpu")
     drafter.spec_num_tokens = 6
     drafter.adaptive_min_batch_size = 1
-    drafter.verify_budget_policy = None
+    drafter.adaptive_verify = None
     drafter.confidence_scores = torch.empty(1)
     drafter.verify_graph_token_step = 8
     runner = object.__new__(ForwardStepRunner)
@@ -2007,7 +2010,6 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     from tokenspeed.runtime.execution.drafter.verify_calibration import (
         VerifyCalibration,
     )
-    from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
     from tokenspeed.runtime.execution.model_runner import ModelRunner
 
     tp = int(os.environ.get("WORLD_SIZE", "1"))
@@ -2030,18 +2032,16 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     drafter.draft_model = Mock(spec=ModelRunner)
     drafter.draft_model.mapping = mapping
     drafter.tp_group = mapping.attn.tp_group
-    drafter.verify_feedback = VerifyFeedback(draft_width=5)
-    drafter._pending_verify_feedback = []
     drafter._verify_cache_initialized = True
     drafter._verify_cache = None
     drafter._cached_verify_profiles = ()
-    drafter._verify_calibrations = ()
-    drafter._verify_policy_ms = None
     drafter.device = "cuda"
     drafter.spec_num_tokens = 6
     drafter.block_size = 5
     drafter.adaptive_min_batch_size = 4
-    drafter.verify_budget_policy = VerifyBudgetPolicy(True, 4, 6, 0.02)
+    drafter.adaptive_verify = drafter._new_adaptive_verify(
+        VerifyBudgetPolicy(True, 4, 6, 0.02)
+    )
     drafter.confidence_scores = torch.empty(1, device="cuda")
     drafter.verify_graph_token_step = 4
     drafter._verify_rows = torch.empty(24, dtype=torch.int64, device="cuda")
@@ -2096,14 +2096,14 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     drafter.install_verify_calibration((profile,), policy_ms=0.0)
     assert drafter._prepare_calibrated_budget(actual_bs=4, padded_bs=4) == 24
     ids, slots = ["a", "b", "c", "d"], [0, 1, 2, 3]
-    drafter.verify_feedback.prepare(ids, slots, num_extends=0)
-    drafter.verify_feedback.publish(
-        drafter.verify_feedback.snapshot(),
+    drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
+    drafter.adaptive_verify.feedback.publish(
+        drafter.adaptive_verify.feedback.snapshot(),
         [[0.0 if rank == 0 else -1000.0] * 5] * 4,
         context_lengths=[120 if rank == 0 else 10000] * 4,
     )
     for _ in range(2):
-        drafter.verify_feedback.prepare(ids, slots, num_extends=0)
+        drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
     assert drafter._prepare_calibrated_budget(actual_bs=4, padded_bs=4) == 12
     assert drafter._verify_indptr.tolist() == [0, 3, 6, 9, 12]
     assert drafter._verify_budget_buffers[4].valid.item()
@@ -2136,16 +2136,16 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     torch.cuda.synchronize()
     drafter._poll_verify_feedback()
     for _ in range(2):
-        drafter.verify_feedback.prepare(ids, slots, num_extends=0)
-    assert drafter.verify_feedback.scores() == ((1.0,) * 5,) * 4
+        drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
+    assert drafter.adaptive_verify.feedback.scores() == ((1.0,) * 5,) * 4
     # N-2 feedback bounds include two possible full-width decode advances.
-    assert drafter.verify_feedback.context_bounds() == (120, 132)
+    assert drafter.adaptive_verify.feedback.context_bounds() == (120, 132)
     # Padded rounds do not publish feedback for an exact-BS allocation.
     assert (
         drafter.prepare_decode_graph_token_layout(ctx, actual_bs=4, padded_bs=8) == 48
     )
     drafter.finish_round(ctx, graph_bs=8)
-    assert not drafter._pending_verify_feedback
+    assert not drafter.adaptive_verify.pending
     # Startup-installed costs survive cache reload; no request-side profiling.
     automatic = VerifyCalibration(
         4,
@@ -2161,19 +2161,19 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     # Rebuilding graphs invalidates already queued score feedback.
     drafter.prepare_decode_graph_token_layout(ctx, actual_bs=4, padded_bs=4)
     drafter.finish_round(ctx, graph_bs=4)
-    old_snapshot = drafter.verify_feedback.snapshot()
+    old_snapshot = drafter.adaptive_verify.feedback.snapshot()
     drafter.release_round_graphs()
     torch.cuda.synchronize()
     drafter._poll_verify_feedback()
-    assert drafter.verify_feedback.snapshot() == ()
-    drafter.verify_feedback.prepare(ids, slots, num_extends=0)
-    drafter.verify_feedback.publish(
+    assert drafter.adaptive_verify.feedback.snapshot() == ()
+    drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
+    drafter.adaptive_verify.feedback.publish(
         old_snapshot, [[0.0] * 5] * 4, context_lengths=[120] * 4
     )
     for _ in range(2):
-        drafter.verify_feedback.prepare(ids, slots, num_extends=0)
-    assert drafter.verify_feedback.scores() is None
-    assert drafter.verify_feedback.context_bounds() is None
+        drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
+    assert drafter.adaptive_verify.feedback.scores() is None
+    assert drafter.adaptive_verify.feedback.context_bounds() is None
     assert not drafter._verify_budget_graphs
     assert not drafter._verify_budget_buffers
     with pytest.raises(ValueError, match="not prepared"):
@@ -2181,7 +2181,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
 
     # Re-capture restores completed regions without recalibration.
     drafter.capture_round_graphs(4, stream=stream, pool=pool)
-    assert drafter._verify_calibrations == (automatic,)
+    assert drafter.adaptive_verify.costs.profiles("default") == (automatic,)
 
     from transformers import PretrainedConfig
 
@@ -2199,12 +2199,11 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
         assert drafter._verify_cache is not None
     drafter._save_verify_calibration()
     drafter._cached_verify_profiles = ()
-    drafter._verify_calibrations = ()
     drafter._verify_cache_initialized = False
     drafter._restore_verify_calibration(4)
-    assert drafter._verify_calibrations == (automatic,)
+    assert drafter.adaptive_verify.costs.profiles("default") == (automatic,)
     drafter.on_target_weights_updated()
-    assert not drafter._verify_calibrations
+    assert not drafter.adaptive_verify.costs.profiles("default")
     assert not drafter._cached_verify_profiles
     assert drafter._verify_cache is None
 

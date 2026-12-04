@@ -34,7 +34,6 @@ proposals after its first target draw.
 
 from __future__ import annotations
 
-import math
 import os
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
@@ -49,7 +48,15 @@ from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
+from tokenspeed.runtime.execution.adaptive_verify_layout import (
+    mark_verify_live_rows,
+    verify_layout_indices,
+)
 from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.execution.drafter.adaptive_verify import (
+    AdaptiveVerifyController,
+    GlooVerifyBudgetTransport,
+)
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter
 from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolicy
 from tokenspeed.runtime.execution.drafter.verify_calibration import (
@@ -58,10 +65,11 @@ from tokenspeed.runtime.execution.drafter.verify_calibration import (
     STARTUP_WARMUP_REPLAYS,
     VerifyCalibration,
     VerifyCalibrationCache,
+    VerifyCostTable,
     calibration_source_fingerprint,
+    dspark_calibration_model_identity,
 )
 from tokenspeed.runtime.execution.drafter.verify_feedback import (
-    FeedbackSnapshot,
     VerifyFeedback,
 )
 from tokenspeed.runtime.execution.forward_batch_info import (
@@ -100,7 +108,7 @@ class _VerifyBudgetBuffers:
     counts: torch.Tensor
     valid: torch.Tensor
     packet: torch.Tensor
-    peers: torch.Tensor
+    transport: GlooVerifyBudgetTransport | None = None
 
 
 @dataclass
@@ -108,7 +116,29 @@ class _PendingVerifyFeedback:
     ready: torch.cuda.Event
     scores: torch.Tensor
     contexts: torch.Tensor
-    snapshot: tuple[FeedbackSnapshot, ...]
+
+    def is_ready(self) -> bool:
+        return self.ready.query()
+
+    def read(self):
+        return self.scores.tolist(), self.contexts.tolist()
+
+
+class DSparkVerifyProvider:
+    """Keep device allocation and graph storage with the DSpark drafter."""
+
+    def __init__(self, drafter: DeepseekV41DSpark):
+        self.drafter = drafter
+
+    def allocate(self, packet, *, graph_bs, query_capacity):
+        d = self.drafter
+        buffers = d._verify_budget_buffers[graph_bs]
+        buffers.packet.copy_(packet, non_blocking=True)
+        d.prepare_verify_budget_layout(
+            buffers.packet[3:].view(graph_bs, d.block_size),
+            batch_size=graph_bs,
+            query_capacity=query_capacity,
+        )
 
 
 class DeepseekV41DSpark(BaseDrafter):
@@ -170,27 +200,21 @@ class DeepseekV41DSpark(BaseDrafter):
             "dsv41_dspark_min_batch_size"
         ]
         self.verify_graph_token_step: int | None = None
-        self._verify_calibrations: tuple[VerifyCalibration, ...] = ()
-        self._verify_policy_ms: float | None = None
         self._verify_budget_counts: dict[tuple[int, int, str], int] = {}
         self._verify_budget_context_bounds: tuple[int, int] | None = None
-        self.verify_budget_policy: VerifyBudgetPolicy | None = None
+        self.adaptive_verify: AdaptiveVerifyController | None = None
         if global_server_args_dict["enable_dsv41_adaptive_dspark"]:
-            self.verify_budget_policy = VerifyBudgetPolicy(
-                enabled=True,
-                min_batch_size=self.adaptive_min_batch_size,
-                verify_width=self.spec_num_tokens,
-                min_gain=0.02,
+            self.adaptive_verify = self._new_adaptive_verify(
+                VerifyBudgetPolicy(
+                    enabled=True,
+                    min_batch_size=self.adaptive_min_batch_size,
+                    verify_width=self.spec_num_tokens,
+                    min_gain=0.02,
+                )
             )
             self.verify_graph_token_step = 16
-        self.verify_feedback = (
-            VerifyFeedback(draft_width=self.block_size)
-            if self.verify_budget_policy is not None
-            else None
-        )
         self._verify_budget_buffers: dict[int, _VerifyBudgetBuffers] = {}
         self._verify_budget_graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
-        self._pending_verify_feedback: list[_PendingVerifyFeedback] = []
         self._verify_cache_initialized = False
         self._verify_cache: VerifyCalibrationCache | None = None
         self._cached_verify_profiles: tuple[VerifyCalibration, ...] = ()
@@ -203,7 +227,7 @@ class DeepseekV41DSpark(BaseDrafter):
         self._verify_layout_counts: tuple[int, ...] | None = None
         self._verify_rows: torch.Tensor | None = None
         self._verify_indptr: torch.Tensor | None = None
-        if self.verify_budget_policy is not None:
+        if self.adaptive_verify is not None:
             if runtime_states is None:
                 raise ValueError("adaptive V4.1 DSpark requires runtime request state")
             slots = runtime_states.future_input_map.shape[0]
@@ -230,6 +254,16 @@ class DeepseekV41DSpark(BaseDrafter):
                 dtype=self.model.embed_tokens.weight.dtype,
                 device=self.device,
             )
+
+    def _new_adaptive_verify(
+        self, policy: VerifyBudgetPolicy
+    ) -> AdaptiveVerifyController:
+        return AdaptiveVerifyController(
+            policy=policy,
+            feedback=VerifyFeedback(draft_width=self.block_size),
+            costs=VerifyCostTable(),
+            provider=DSparkVerifyProvider(self),
+        )
 
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
         return [] if self.confidence_scores is None else [self.confidence_scores[slot]]
@@ -264,7 +298,7 @@ class DeepseekV41DSpark(BaseDrafter):
         )
 
         if (
-            self.verify_budget_policy is None
+            self.adaptive_verify is None
             or self.draft_model.mapping.attn.tp_size != 1
             or not isinstance(sampling_backend, FlashInferSamplingBackend)
         ):
@@ -291,8 +325,8 @@ class DeepseekV41DSpark(BaseDrafter):
 
     def import_slot_state(self, slot, src, stream, *, admission_id: int) -> None:
         super().import_slot_state(slot, src, stream, admission_id=admission_id)
-        if self.verify_feedback is not None:
-            self.verify_feedback.invalidate()
+        if self.adaptive_verify is not None:
+            self.adaptive_verify.invalidate()
         if self.confidence_scores is not None:
             self._confidence_admission_ids[slot] = admission_id
 
@@ -301,9 +335,9 @@ class DeepseekV41DSpark(BaseDrafter):
         self._verify_cache = None
         self._cached_verify_profiles = ()
         self._verify_cache_initialized = True
-        self._verify_calibrations = ()
-        if self.verify_feedback is not None:
-            self.verify_feedback.invalidate()
+        if self.adaptive_verify is not None:
+            self.adaptive_verify.costs.clear()
+            self.adaptive_verify.invalidate()
         if self.confidence_scores is not None:
             self.confidence_scores.fill_(float("inf"))
 
@@ -364,7 +398,7 @@ class DeepseekV41DSpark(BaseDrafter):
     ) -> int:
         """Use the same host policy and agreement for serving and startup costs."""
         full = padded_bs * self.spec_num_tokens
-        if self.verify_budget_policy is None:
+        if self.adaptive_verify is None:
             return full
         if self.dp_local_graph:
             return self._prepare_calibrated_budget(
@@ -385,7 +419,7 @@ class DeepseekV41DSpark(BaseDrafter):
             return self._prepare_dp_verify_budget(
                 batch_size=padded_bs, actual_bs=actual_bs, rank_sizes=rank_sizes
             )
-        if not self.verify_budget_policy.admits(
+        if not self.adaptive_verify.policy.admits(
             batch_size=actual_bs, graph_batch_size=padded_bs
         ):
             return full
@@ -399,8 +433,7 @@ class DeepseekV41DSpark(BaseDrafter):
     def mark_packed_verify_rows(self, mask: torch.Tensor, *, bs: int) -> None:
         # The selected graph may have spare query rows even on an active rank.
         assert self._verify_indptr is not None
-        rows = torch.arange(mask.numel(), device=mask.device)
-        torch.lt(rows, self._verify_indptr[bs], out=mask)
+        mark_verify_live_rows(mask, self._verify_indptr, actual_bs=bs)
 
     def prepare_verify_layout(
         self, counts: tuple[int, ...], *, num_tokens: int
@@ -414,23 +447,10 @@ class DeepseekV41DSpark(BaseDrafter):
             raise RuntimeError("adaptive verification is disabled")
         if not counts or len(counts) + 1 > self._verify_indptr.numel():
             raise ValueError("invalid verification batch size")
-        if any(n < 1 or n > self.spec_num_tokens for n in counts):
-            raise ValueError(
-                "verification counts must include an anchor and fit the draft"
-            )
-        if not sum(counts) <= num_tokens <= len(counts) * self.spec_num_tokens:
-            raise ValueError(
-                "physical verification extent does not cover the live rows"
-            )
+        rows, starts = verify_layout_indices(
+            counts, candidate_width=self.spec_num_tokens, query_capacity=num_tokens
+        )
         if counts != self._verify_layout_counts:
-            rows = [
-                r * self.spec_num_tokens + c
-                for r, n in enumerate(counts)
-                for c in range(n)
-            ]
-            starts = [0]
-            for n in counts:
-                starts.append(starts[-1] + n)
             self._verify_rows.zero_()
             self._verify_rows[: len(rows)].copy_(
                 torch.tensor(rows, dtype=torch.int64, device=self.device)
@@ -534,9 +554,8 @@ class DeepseekV41DSpark(BaseDrafter):
         num_extends: int,
     ) -> None:
         """Reset predictions for new admissions; KV remains scheduler-owned."""
-        if self.verify_feedback is not None:
-            self._poll_verify_feedback()
-            self.verify_feedback.prepare(
+        if self.adaptive_verify is not None:
+            self.adaptive_verify.prepare_requests(
                 admission_ids, request_pool_indices, num_extends=num_extends
             )
         if self.confidence_scores is None:
@@ -552,23 +571,17 @@ class DeepseekV41DSpark(BaseDrafter):
         self, profiles: tuple[VerifyCalibration, ...], *, policy_ms: float
     ) -> None:
         """Install rank-consistent startup measurements, never a serving-time file."""
-        if self.verify_budget_policy is None:
+        if self.adaptive_verify is None:
             raise ValueError("verification budget mode is disabled")
-        if not math.isfinite(policy_ms) or policy_ms < 0:
-            raise ValueError("policy overhead must be finite and nonnegative")
-        for index, profile in enumerate(profiles):
+        for profile in profiles:
             if profile.verify_width != self.spec_num_tokens:
                 raise ValueError("calibration verify width does not match the model")
             for capacity, _ in profile.adaptive_step_ms:
                 if (profile.batch_size, capacity) not in self._verify_budget_graphs:
                     raise ValueError("calibration refers to an uncaptured allocation")
-            for previous in profiles[:index]:
-                if previous.batch_size == profile.batch_size and max(
-                    previous.min_context, profile.min_context
-                ) <= min(previous.max_context, profile.max_context):
-                    raise ValueError("ambiguous calibration context coverage")
-        self._verify_calibrations = tuple(profiles)
-        self._verify_policy_ms = policy_ms
+        self.adaptive_verify.costs.install(
+            "default", tuple(profiles), policy_ms=policy_ms
+        )
 
     @property
     def _verification_group(self) -> tuple[int, ...]:
@@ -625,74 +638,35 @@ class DeepseekV41DSpark(BaseDrafter):
         self, *, batch_size: int, actual_bs: int, rank_sizes: list[int]
     ) -> int:
         """Agree one physical capacity while keeping each DP rank's scores."""
-        full = batch_size * self.spec_num_tokens
         buffers = self._verify_budget_buffers[batch_size]
-        scores = self.verify_feedback.scores()
-        bounds = self.verify_feedback.context_bounds()
-        packet = torch.full(
-            buffers.packet.shape, float("nan"), dtype=torch.float32, pin_memory=True
-        )
-        packet[2] = actual_bs
-        if actual_bs == 0:
-            packet[:2] = 0
-            packet[3:] = 0
-        elif scores is not None and len(scores) == actual_bs and bounds is not None:
-            packet[:2] = torch.tensor(bounds, dtype=torch.float32)
-            packet[3:] = 0
-            packet[3 : 3 + actual_bs * self.block_size].copy_(
-                torch.tensor(scores, dtype=torch.float32).flatten()
-            )
+        scores = self.adaptive_verify.feedback.scores()
         # Host feedback and scheduler counts avoid any device readback.
-        torch.distributed.all_gather_into_tensor(
-            buffers.peers.flatten(), packet, group=self._verification_host_group
+        decision = self.adaptive_verify.agree(
+            buffers.transport,
+            actual_bs=actual_bs,
+            graph_bs=batch_size,
+            rank_sizes=rank_sizes,
+            reward_indices=range(
+                0, len(rank_sizes), int(self.draft_model.mapping.attn.tp_size)
+            ),
+            replay_variant="default",
         )
-        peers = buffers.peers.tolist()
-        selected = full
-        reason = "feedback_unavailable"
-        context_bounds = None
-        ready = all(
-            int(peer[2]) == count
-            and all(
-                math.isfinite(value) for value in peer[: 3 + count * self.block_size]
+        selected, reason, context_bounds = (
+            decision.query_capacity,
+            decision.reason,
+            decision.context_bounds,
+        )
+        if selected != batch_size * self.spec_num_tokens:
+            packet = torch.zeros(
+                buffers.packet.shape, dtype=torch.float32, pin_memory=True
             )
-            for peer, count in zip(peers, rank_sizes, strict=True)
-        )
-        if ready:
-            active_peers = [
-                peer for peer, count in zip(peers, rank_sizes, strict=True) if count
-            ]
-            lower = min(int(peer[0]) for peer in active_peers)
-            upper = max(int(peer[1]) for peer in active_peers)
-            context_bounds = (lower, upper)
-            reason = "uncalibrated"
-            tp = int(self.draft_model.mapping.attn.tp_size)
-            rank_scores = [
-                [
-                    peer[3 + i * self.block_size : 3 + (i + 1) * self.block_size]
-                    for i in range(count)
-                ]
-                for peer, count in zip(peers[::tp], rank_sizes[::tp], strict=True)
-            ]
-            # Endpoint timings represent the global upper-context bucket.
-            # Shorter peers may occupy different buckets in the same step.
-            for profile in self._verify_calibrations:
-                if profile.covers(
-                    batch_size=batch_size, min_context=upper, max_context=upper
-                ):
-                    selected = self.verify_budget_policy.select_distributed(
-                        rank_scores,
-                        graph_batch_size=batch_size,
-                        native_step_ms=profile.native_step_ms,
-                        adaptive_step_ms=dict(profile.adaptive_step_ms),
-                        policy_ms=self._verify_policy_ms,
-                    )
-                    reason = "packed" if selected != full else "full"
-                    break
-        if selected != full:
-            buffers.packet.copy_(packet, non_blocking=True)
-            history = buffers.packet[3:].view(batch_size, self.block_size)
-            self.prepare_verify_budget_layout(
-                history, batch_size=batch_size, query_capacity=selected
+            packet[2] = actual_bs
+            if actual_bs:
+                packet[3 : 3 + actual_bs * self.block_size].copy_(
+                    torch.tensor(scores, dtype=torch.float32).flatten()
+                )
+            self.adaptive_verify.provider.allocate(
+                packet, graph_bs=batch_size, query_capacity=selected
             )
         self._record_verify_budget(
             batch_size=batch_size,
@@ -707,7 +681,7 @@ class DeepseekV41DSpark(BaseDrafter):
         admitted = (
             actual_bs >= self.adaptive_min_batch_size
             if self.dp_local_graph
-            else self.verify_budget_policy.admits(
+            else self.adaptive_verify.policy.admits(
                 batch_size=actual_bs, graph_batch_size=padded_bs
             )
         )
@@ -722,26 +696,16 @@ class DeepseekV41DSpark(BaseDrafter):
         bounds = None
         reason = "feedback_unavailable"
         if rank == 0:
-            scores = self.verify_feedback.scores()
-            bounds = self.verify_feedback.context_bounds()
-            if scores is not None and bounds is not None:
-                reason = "uncalibrated"
-                # Use the same upper-context bucket as attention DP.
-                for profile in self._verify_calibrations:
-                    if profile.covers(
-                        batch_size=padded_bs,
-                        min_context=bounds[1],
-                        max_context=bounds[1],
-                    ):
-                        selected = self.verify_budget_policy.select_distributed(
-                            (scores,),
-                            graph_batch_size=padded_bs,
-                            native_step_ms=profile.native_step_ms,
-                            adaptive_step_ms=dict(profile.adaptive_step_ms),
-                            policy_ms=self._verify_policy_ms,
-                        )
-                        reason = "packed" if selected != full else "full"
-                        break
+            scores = self.adaptive_verify.feedback.scores()
+            bounds = self.adaptive_verify.feedback.context_bounds()
+            decision = self.adaptive_verify.select(
+                (self.adaptive_verify.local_packet(actual_bs),),
+                graph_bs=padded_bs,
+                rank_sizes=(actual_bs,),
+                reward_indices=(0,),
+                replay_variant="default",
+            )
+            selected, reason = decision.query_capacity, decision.reason
         # One authoritative packet aligns graph choice and allocation scores.
         # All TP ranks participate even when their local async feedback is late.
         packet = torch.zeros(buffers.packet.shape, dtype=torch.float32, pin_memory=True)
@@ -761,10 +725,10 @@ class DeepseekV41DSpark(BaseDrafter):
             )
             selected = int(packet[0].item())
         if selected != full:
-            buffers.packet.copy_(packet, non_blocking=True)
-            source = buffers.packet[3:].view(padded_bs, self.block_size)
-            self.prepare_verify_budget_layout(
-                source, batch_size=padded_bs, query_capacity=selected
+            self.adaptive_verify.provider.allocate(
+                packet,
+                graph_bs=padded_bs,
+                query_capacity=selected,
             )
         self._record_verify_budget(
             batch_size=padded_bs,
@@ -777,7 +741,7 @@ class DeepseekV41DSpark(BaseDrafter):
     def capture_round_graphs(
         self, graph_bs: int, *, stream: torch.cuda.Stream, pool: tuple[int, int]
     ) -> None:
-        if self.verify_budget_policy is None or graph_bs < self.adaptive_min_batch_size:
+        if self.adaptive_verify is None or graph_bs < self.adaptive_min_batch_size:
             return
         if graph_bs * self.spec_num_tokens > dsv41.VERIFY_LAYOUT_MAX_TOKENS:
             logger.info(
@@ -807,15 +771,13 @@ class DeepseekV41DSpark(BaseDrafter):
             packet=torch.empty(
                 3 + graph_bs * self.block_size, dtype=torch.float32, device=self.device
             ),
-            peers=torch.empty(
-                (
-                    len(self._verification_group),
-                    3 + graph_bs * self.block_size,
-                ),
-                dtype=torch.float32,
-                device="cpu",
-            ),
         )
+        if self.draft_model.mapping.attn.dp_size > 1 and not self.dp_local_graph:
+            buffers.transport = GlooVerifyBudgetTransport(
+                group=self._verification_host_group,
+                max_bs=graph_bs,
+                draft_width=self.block_size,
+            )
         buffers.packet[2].fill_(graph_bs)
         self._verify_budget_buffers[graph_bs] = buffers
         for capacity in self.decode_graph_query_capacities(graph_bs):
@@ -899,28 +861,21 @@ class DeepseekV41DSpark(BaseDrafter):
             try:
                 args = self.draft_model_runner.server_args
                 model_config = self.draft_model_runner.model_config
-                checkpoint = Path(args.model)
-                weights = (
-                    [
-                        (
-                            str(path.relative_to(checkpoint)),
-                            path.stat().st_size,
-                            path.stat().st_mtime_ns,
-                        )
-                        for path in sorted(checkpoint.glob("**/*.safetensors"))
-                    ]
-                    if checkpoint.is_dir()
-                    else []
-                )
                 identity = {
-                    "schema": 3,
+                    "schema": 4,
                     "measurement": (
                         "startup-synthetic-graph-wall-clock-with-host-budget-v2"
                     ),
-                    "model": args.model,
-                    "revision": args.revision,
+                    **dspark_calibration_model_identity(
+                        model=args.model,
+                        revision=args.revision,
+                        draft_model=args.speculative_draft_model_path,
+                        draft_revision=args.speculative_draft_model_revision,
+                        draft_uses_base=args.draft_model_path_use_base,
+                        enable_output_logprobs=args.enable_output_logprobs,
+                        draft_quantization=args.speculative_draft_model_quantization,
+                    ),
                     "model_config": model_config.hf_config.to_dict(),
-                    "weights": weights,
                     "devices": devices,
                     "tp_group": self._verification_group,
                     "topology": {
@@ -969,9 +924,10 @@ class DeepseekV41DSpark(BaseDrafter):
                 cache_home = Path(
                     os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
                 )
-                self._verify_cache = VerifyCalibrationCache(
+                self._verify_cache = VerifyCostTable.cache(
                     cache_home / "tokenspeed" / "adaptive-dspark",
                     identity=identity,
+                    replay_variant="default",
                 )
                 profiles = self._verify_cache.load()
             except (OSError, ValueError, TypeError) as error:
@@ -993,6 +949,7 @@ class DeepseekV41DSpark(BaseDrafter):
             profile
             for profile in self._cached_verify_profiles
             if profile.batch_size == graph_bs
+            and profile not in self.adaptive_verify.costs.profiles("default")
             and profile.verify_width == self.spec_num_tokens
             and profile.sample_count >= 8
             and {q for q, _ in profile.adaptive_step_ms}
@@ -1001,18 +958,19 @@ class DeepseekV41DSpark(BaseDrafter):
         )
         if candidates:
             self.install_verify_calibration(
-                (*self._verify_calibrations, *candidates), policy_ms=0.0
+                (*self.adaptive_verify.costs.profiles("default"), *candidates),
+                policy_ms=0.0,
             )
             logger.info(
                 f"Adaptive DSpark loaded {len(candidates)} calibration regions for BS={graph_bs}"
             )
 
     def _save_verify_calibration(self) -> None:
-        self._cached_verify_profiles = self._verify_calibrations
+        self._cached_verify_profiles = self.adaptive_verify.costs.profiles("default")
         if self._verify_cache is not None:
             try:
                 # Happens only on profile completion, before the timed forward.
-                self._verify_cache.save(self._verify_calibrations)
+                self._verify_cache.save(self._cached_verify_profiles)
             except OSError as error:
                 logger.warning(
                     f"Adaptive DSpark could not persist calibration: {error}"
@@ -1022,10 +980,9 @@ class DeepseekV41DSpark(BaseDrafter):
     def release_round_graphs(self) -> None:
         # Pending D2H copies retain their buffers until completion. Invalidate
         # their request epochs so they cannot seed a rebuilt execution graph.
-        if self.verify_feedback is not None:
-            self.verify_feedback.invalidate()
-        self._verify_calibrations = ()
-        self._verify_policy_ms = None
+        if self.adaptive_verify is not None:
+            self.adaptive_verify.invalidate()
+            self.adaptive_verify.costs.clear()
         self._verify_budget_graphs.clear()
         self._verify_budget_buffers.clear()
 
@@ -1052,18 +1009,9 @@ class DeepseekV41DSpark(BaseDrafter):
         self._verify_layout_counts = None
 
     def _poll_verify_feedback(self) -> None:
-        if self.verify_feedback is None:
+        if self.adaptive_verify is None:
             return
-        while self._pending_verify_feedback:
-            pending = self._pending_verify_feedback[0]
-            if not pending.ready.query():
-                break
-            self._pending_verify_feedback.pop(0)
-            lengths = pending.contexts.tolist()
-            if lengths and all(length > 0 for length in lengths):
-                self.verify_feedback.publish(
-                    pending.snapshot, pending.scores.tolist(), context_lengths=lengths
-                )
+        self.adaptive_verify.poll()
 
     def replay_decode_graph(self, graph, *, bs: int, graph_bs: int) -> None:
         # The draft proposes a full block even when the target packs its queries.
@@ -1079,7 +1027,7 @@ class DeepseekV41DSpark(BaseDrafter):
         # Runs on the forward thread, outside capture, after draft writes.
         # Do not wait for feedback; a busy copy queue means native fallback.
         if (
-            self.verify_feedback is None
+            self.adaptive_verify is None
             or ctx.num_extends
             or graph_bs is None
             or graph_bs < ctx.bs
@@ -1094,9 +1042,9 @@ class DeepseekV41DSpark(BaseDrafter):
         ):
             return
         self._poll_verify_feedback()
-        if len(self._pending_verify_feedback) >= 3:
+        if len(self.adaptive_verify.pending) >= 3:
             return
-        snapshot = self.verify_feedback.snapshot()
+        snapshot = self.adaptive_verify.feedback.snapshot()
         if len(snapshot) != ctx.bs:
             raise RuntimeError("verification feedback does not match the active batch")
         slots = self.input_buffers.req_pool_indices_buf[: ctx.bs]
@@ -1114,8 +1062,8 @@ class DeepseekV41DSpark(BaseDrafter):
         contexts.copy_(self.input_buffers.seq_lens_buf[: ctx.bs], non_blocking=True)
         event = torch.cuda.Event()
         event.record()
-        self._pending_verify_feedback.append(
-            _PendingVerifyFeedback(event, host, contexts, snapshot)
+        self.adaptive_verify.enqueue(
+            snapshot, _PendingVerifyFeedback(event, host, contexts)
         )
 
     def _draft_decode_rows(
@@ -1378,9 +1326,9 @@ class DeepseekV41DSpark(BaseDrafter):
             {min(n, maximum) for n in (*STARTUP_CONTEXT_ENDPOINTS, maximum)}
         )
         ib = runner.input_buffers
-        old_feedback = drafter.verify_feedback
-        installed = drafter._verify_calibrations
-        old_policy_ms = drafter._verify_policy_ms
+        old_feedback = drafter.adaptive_verify.feedback
+        installed = drafter.adaptive_verify.costs.profiles("default")
+        old_policy_ms = drafter.adaptive_verify.costs.policy_ms("default")
         try:
             for bs in sorted(drafter._verify_budget_buffers):
                 capacities = drafter.decode_graph_query_capacities(bs)
@@ -1487,26 +1435,32 @@ class DeepseekV41DSpark(BaseDrafter):
                                     ]
                                     * bs,
                                 )
-                            drafter.verify_feedback = feedback
+                            drafter.adaptive_verify.feedback = feedback
                             for q in reversed(capacities):
                                 # Force exactly this prepared tier through the normal
                                 # host policy path; no acceptance result is overridden.
-                                drafter._verify_calibrations = (
-                                    VerifyCalibration(
-                                        bs,
-                                        1,
-                                        maximum + 2 * width,
-                                        width,
-                                        1e9,
-                                        tuple(
-                                            (capacity, 1.0 if capacity == q else 1e9)
-                                            for capacity in capacities
-                                            if capacity < bs * width
+                                drafter.adaptive_verify.costs.install(
+                                    "default",
+                                    (
+                                        VerifyCalibration(
+                                            bs,
+                                            1,
+                                            maximum + 2 * width,
+                                            width,
+                                            1e9,
+                                            tuple(
+                                                (
+                                                    capacity,
+                                                    1.0 if capacity == q else 1e9,
+                                                )
+                                                for capacity in capacities
+                                                if capacity < bs * width
+                                            ),
+                                            8,
                                         ),
-                                        8,
                                     ),
+                                    policy_ms=0.0,
                                 )
-                                drafter._verify_policy_ms = 0.0
 
                                 def prepare():
                                     ib.input_ids_buf[: bs * width].copy_(
@@ -1584,8 +1538,11 @@ class DeepseekV41DSpark(BaseDrafter):
                         torch.cuda.synchronize(device)
                         arena.zero_blocks(blocks)
                         executor.nan_guard.reset(0)
-                        drafter._verify_calibrations = installed
-                        drafter._verify_policy_ms = old_policy_ms
+                        drafter.adaptive_verify.costs.install(
+                            "default",
+                            installed,
+                            policy_ms=0.0 if installed else old_policy_ms,
+                        )
                     profile = VerifyCalibration.measure(
                         batch_size=bs,
                         min_context=lower,
@@ -1614,8 +1571,11 @@ class DeepseekV41DSpark(BaseDrafter):
                     lower = context + 1
         finally:
             torch.cuda.synchronize(device)
-            drafter.verify_feedback = old_feedback
-            drafter._verify_calibrations = installed
-            drafter._verify_policy_ms = 0.0 if installed else old_policy_ms
+            drafter.adaptive_verify.feedback = old_feedback
+            drafter.adaptive_verify.costs.install(
+                "default",
+                installed,
+                policy_ms=0.0 if installed else old_policy_ms,
+            )
             drafter._verify_budget_counts.clear()
             drafter._verify_budget_context_bounds = None
