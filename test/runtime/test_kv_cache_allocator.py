@@ -46,14 +46,16 @@ def adapter(monkeypatch):
 
 
 @pytest.fixture
-def allocator(monkeypatch):
-    config = "max_split_size_mb:128"
-    settings = {"PYTORCH_CUDA_ALLOC_CONF": config, "expandable_segments": True}
+def allocator(monkeypatch, request):
+    config_key, config = getattr(
+        request, "param", ("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
+    )
+    settings = {config_key: config, "expandable_segments": True}
     events = []
 
     def set_settings(value):
         events.append(value)
-        settings["PYTORCH_CUDA_ALLOC_CONF"] = value
+        settings[config_key] = value
         for option in value.split(","):
             if option.startswith("expandable_segments:"):
                 settings["expandable_segments"] = option.endswith(":True")
@@ -123,6 +125,44 @@ def test_kv_allocation_scope(adapter, allocator, monkeypatch, enabled, fails):
 
 
 @pytest.mark.parametrize(
+    "allocator",
+    [
+        ("PYTORCH_HIP_ALLOC_CONF", "max_split_size_mb:128"),
+        ("PYTORCH_CUDA_ALLOC_CONF", ""),
+    ],
+    indirect=True,
+)
+def test_rocm_kv_allocation(adapter, allocator, monkeypatch):
+    settings, events = allocator
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch.version, "hip", "6.3")
+    env = "PYTORCH_HIP_ALLOC_CONF"
+    monkeypatch.setenv(env, "expandable_segments:True")
+    if "PYTORCH_CUDA_ALLOC_CONF" in settings:
+        # An empty CUDA config still takes precedence over the HIP alias.
+        settings[env] = "max_split_size_mb:64"
+    original = settings.copy()
+    config = settings.get("PYTORCH_CUDA_ALLOC_CONF", settings[env])
+    with adapter._non_expandable_allocation(empty_cache=True):
+        assert not settings["expandable_segments"]
+        assert adapter.os.environ[env] == "expandable_segments:False"
+        events.append("allocate")
+    assert events == [
+        (
+            f"{config},expandable_segments:False"
+            if config
+            else "expandable_segments:False"
+        ),
+        "flush",
+        "allocate",
+        "expandable_segments:True",
+        config,
+    ]
+    assert settings == original
+    assert adapter.os.environ[env] == "expandable_segments:True"
+
+
+@pytest.mark.parametrize(
     "reason",
     ["disabled", "unknown", "cpu", "host_only", "unavailable", "async_backend"],
 )
@@ -156,6 +196,13 @@ def test_kv_allocation_without_toggle(adapter, allocator, monkeypatch, reason):
         (
             "_set_allocator_settings",
             "PYTORCH_ALLOC_CONF",
+            "expandable_segments:True",
+            True,
+            True,
+        ),
+        (
+            "_set_allocator_settings",
+            "PYTORCH_HIP_ALLOC_CONF",
             "expandable_segments:True",
             True,
             True,
@@ -201,7 +248,10 @@ def test_missing_allocator_support_warning(
     adapter, allocator, monkeypatch, caplog, missing, env, value, kv_scope, warns
 ):
     settings, events = allocator
-    for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
+    if env == "PYTORCH_HIP_ALLOC_CONF":
+        monkeypatch.setattr(torch.version, "cuda", None)
+        monkeypatch.setattr(torch.version, "hip", "6.3")
+    for name in adapter._allocator_env:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(env, value)
     if missing in settings:

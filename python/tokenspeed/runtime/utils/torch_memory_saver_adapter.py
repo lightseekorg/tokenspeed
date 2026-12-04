@@ -35,7 +35,11 @@ import torch
 logger = logging.getLogger(__name__)
 
 _allocator_lock = RLock()
-_allocator_env = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
+_allocator_env = (
+    "PYTORCH_ALLOC_CONF",
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "PYTORCH_HIP_ALLOC_CONF",
+)
 
 
 def _warn_if_expandable_kv_requested():
@@ -48,14 +52,14 @@ def _warn_if_expandable_kv_requested():
         for name in _allocator_env
     ):
         logger.warning(
-            "The CUDA KV cache arena cannot temporarily disable expandable_segments "
+            "The KV cache arena cannot temporarily disable expandable_segments "
             "on this PyTorch build. RDMA registration (e.g. Mooncake) may fail."
         )
 
 
 @contextmanager
 def _non_expandable_allocation(*, empty_cache: bool = False):
-    if torch.version.cuda is None:
+    if torch.version.cuda is None and torch.version.hip is None:
         yield
         return
     if not hasattr(torch.cuda.memory, "_set_allocator_settings") or not hasattr(
@@ -69,7 +73,7 @@ def _non_expandable_allocation(*, empty_cache: bool = False):
         yield
         return
     # PyTorch's setting is process-wide. Serialize saver scopes at startup and
-    # during drained maintenance, when other CUDA allocators are idle.
+    # during drained maintenance, when other GPU allocators are idle.
     with _allocator_lock:
         try:
             settings = torch.cuda.memory._snapshot().get("allocator_settings", {})
@@ -78,6 +82,8 @@ def _non_expandable_allocation(*, empty_cache: bool = False):
             # be stale after a runtime override, so it cannot guide restoration.
             settings = {}
         config = settings.get("PYTORCH_CUDA_ALLOC_CONF")
+        if config is None:
+            config = settings.get("PYTORCH_HIP_ALLOC_CONF")
         expandable = settings.get("expandable_segments")
         if config is None or expandable is None:
             if empty_cache:
@@ -215,7 +221,7 @@ class TorchMemorySaverAdapter(ABC):
     def kv_cache_region(
         self, *, device: str, has_device_regions: bool, enable_cpu_backup: bool
     ):
-        """Allocate RDMA-registerable CUDA regions under either saver policy."""
+        """Allocate RDMA-registerable CUDA/ROCm regions under either saver policy."""
         if not has_device_regions:
             yield
             return
