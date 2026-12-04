@@ -174,6 +174,10 @@ from tokenspeed.runtime.cache.transfer.lanes import CompletionQueue
 from tokenspeed.runtime.cache.transfer.observations import (
     cache_observation_capacity_from_env,
 )
+from tokenspeed.runtime.distributed.comm_backend.registry import (
+    comm_lifecycle_owners,
+    unregister_comm_lifecycle_owner,
+)
 from tokenspeed.runtime.distributed.cuda_stack import (
     restore_cuda_stack,
     trim_cuda_stack,
@@ -479,6 +483,7 @@ class DeviceHandle:
         self._forward_device = _thread_device(executor.device)
         self._awake_cuda_stack_limit: int | None = None
         self._released_dp_projections: tuple[tuple[ModelRunner, int], ...] | None = None
+        self._comm_workspaces_released: bool = False
         # The compact Host cache -- the L2 prefix tier, the retraction
         # snapshot pool, or both -- or None with neither. Behind the handle
         # for the same reason the pools are: its submit path launches
@@ -910,9 +915,30 @@ class DeviceHandle:
         owners, who must all reach it."""
         from tokenspeed.runtime.layers.moe.peer_weights import PeerWeightOwner
 
+        close_errors: list[Exception] = []
+        if owners := comm_lifecycle_owners():
+            with allow_host_sync("close communication lifecycle owners"):
+                self.synchronize()
+                self._executor.release_graphs()
+                for owner in owners:
+                    try:
+                        owner.close()
+                    except Exception as exc:
+                        # Later owners and peer weights may need all ranks to close.
+                        close_errors.append(exc)
+                    finally:
+                        unregister_comm_lifecycle_owner(owner)
+
         model = self._executor.model_runner.model
         if isinstance(model, PeerWeightOwner):
-            model.close_peer_weights()
+            try:
+                model.close_peer_weights()
+            except Exception as exc:
+                if not close_errors:
+                    raise
+                close_errors.append(exc)
+        if close_errors:
+            raise ExceptionGroup("model shutdown failed", close_errors)
 
     def shutdown_cache(self) -> None:
         """Close the Host cache (the L2 tier and the snapshot pool), once the
@@ -1102,18 +1128,22 @@ class DeviceHandle:
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_resumed()
 
+    @allow_host_sync("drain device work and release communication workspaces")
     def suspend_nccl(self) -> None:
         """Drain GPU work and release projection workspaces and NCCL buffers."""
         self.synchronize()
-        if self._released_dp_projections is None:
+        if not self._comm_workspaces_released:
             executor = self._executor
-            projections = tuple(
-                (runner, capacity)
-                for runner in (executor.model_runner, executor.draft_model_runner)
-                if runner is not None
-                if (capacity := runner.dp_linear_max_tokens) is not None
-            )
-            rebuild_graphs = bool(projections)
+            projections = self._released_dp_projections
+            if projections is None:
+                projections = tuple(
+                    (runner, capacity)
+                    for runner in (executor.model_runner, executor.draft_model_runner)
+                    if runner is not None
+                    if (capacity := runner.dp_linear_max_tokens) is not None
+                )
+            owners = comm_lifecycle_owners()
+            rebuild_graphs = bool(projections or owners)
             if torch.distributed.is_initialized():
                 from tokenspeed.runtime.distributed.process_group_manager import (
                     process_group_manager,
@@ -1131,9 +1161,12 @@ class DeviceHandle:
                 rebuild_graphs = bool(needs_rebuild.item())
             if rebuild_graphs:
                 executor.release_graphs()
+                self._released_dp_projections = projections
+                for owner in owners:
+                    owner.release()
                 for runner, _ in projections:
                     runner.release_dp_linear_communication()
-                self._released_dp_projections = projections
+                self._comm_workspaces_released = True
         suspend_nccl_communicators()
         self.empty_cache()
         if self._forward_device.type == "cuda" and torch.version.hip is None:
@@ -1154,6 +1187,8 @@ class DeviceHandle:
         from tokenspeed.runtime.execution.memory_delta import NULL_MEMORY_DELTA_OBSERVER
 
         with allow_host_sync("restore DP projection workspaces and CUDA graphs"):
+            for owner in comm_lifecycle_owners():
+                owner.restore()
             for runner, capacity in self._released_dp_projections:
                 runner.prepare_dp_linear_communication(capacity)
             with torch.random.fork_rng(devices=[self._forward_device.index]):
@@ -1162,6 +1197,7 @@ class DeviceHandle:
                     entries=None, observer=NULL_MEMORY_DELTA_OBSERVER
                 )
         self._released_dp_projections = None
+        self._comm_workspaces_released = False
 
     def run_remote_prefill_landing(
         self,

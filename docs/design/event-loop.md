@@ -1133,6 +1133,16 @@ symmetric storage so it can release it at sleep. Full reclamation on CUDA
 requires a PyTorch build that frees symmetric-memory rendezvous pointer tables.
 The head gate waits for all memory regions on all ranks to resume, then rebuilds
 those workspaces and recaptures graphs before it permits a forward.
+Plugins with collective storage can register a rank-local owner with
+`register_comm_lifecycle_owner` from `distributed.comm_backend.registry`.
+Register owners in the same order on participating ranks and keep registrations
+stable across each sleep/wake cycle. The drained forward thread drops graphs
+before calling `release()` and calls `restore()` before recapture. During
+shutdown it drops graphs and attempts every registered owner's `close()` before
+closing peer weights. Each owner is responsible for fencing remote readers
+before releasing shared storage. Collectives inside a hook must be entered in
+the same order on all participating ranks, including its error paths.
+
 Other regions still resume locally. A pending collective resume refuses a
 second memory resume until it finishes.
 

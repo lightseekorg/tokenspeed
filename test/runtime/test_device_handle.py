@@ -2364,3 +2364,191 @@ def test_uses_cooperative_mega_moe_detects_target_and_draft_backends(
 
     args = SimpleNamespace(moe_backend=moe_backend, draft_moe_backend=draft_moe_backend)
     assert _uses_cooperative_mega_moe(args) is expected
+
+
+@pytest.fixture
+def strict_sync_mode(monkeypatch):
+    from tokenspeed.runtime.execution.device import arm_data_plane_sync_debug
+
+    # Emulate CUDA's process-wide debug flag on CPU, leaving the serving
+    # entry point and the allow_host_sync context manager in the test path.
+    mode = 0
+
+    def set_mode(value):
+        nonlocal mode
+        mode = 2 if value == "error" else value
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: mode)
+    monkeypatch.setattr(torch.cuda, "set_sync_debug_mode", set_mode)
+    monkeypatch.setenv("TOKENSPEED_DATA_PLANE_SYNC_DEBUG", "error")
+    arm_data_plane_sync_debug("cuda")
+    return lambda: mode
+
+
+def test_registered_communication_owner_graph_lifetime(monkeypatch, strict_sync_mode):
+    from tokenspeed.runtime.distributed.comm_backend.registry import (
+        register_comm_lifecycle_owner,
+        unregister_comm_lifecycle_owner,
+    )
+    from tokenspeed.runtime.execution import device as device_module
+
+    trace = []
+    executor = _SleepExecutor(trace)
+    executor.model_runner = SimpleNamespace(model=object(), dp_linear_max_tokens=None)
+    executor.release_graphs = lambda: trace.append("dispose")
+    executor.forget_served_inputs = lambda: None
+    executor.capture_graphs = lambda **kw: trace.append("capture")
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    monkeypatch.setattr(torch.random, "fork_rng", lambda **kw: nullcontext())
+    monkeypatch.setattr(
+        device_module, "suspend_nccl_communicators", lambda: trace.append("suspend")
+    )
+    monkeypatch.setattr(
+        device_module, "resume_nccl_communicators", lambda: trace.append("resume")
+    )
+
+    def release():
+        assert strict_sync_mode() == 0
+        trace.append("release")
+
+    owner = SimpleNamespace(
+        release=release,
+        restore=lambda: trace.append("restore"),
+        close=lambda: trace.append("close"),
+    )
+    ignored = SimpleNamespace()
+    register_comm_lifecycle_owner(ignored)
+    unregister_comm_lifecycle_owner(ignored)
+    unregister_comm_lifecycle_owner(ignored)
+    register_comm_lifecycle_owner(owner)
+    register_comm_lifecycle_owner(owner)
+    try:
+        for _ in range(2):
+            handle.suspend_nccl()
+            handle.resume_nccl()
+            handle.finish_memory_resume()
+            handle.finish_memory_resume()
+            assert strict_sync_mode() == 2
+        handle.shutdown_model()
+        handle.shutdown_model()
+    finally:
+        unregister_comm_lifecycle_owner(owner)
+    transitions = [op for op in trace if not op.startswith("device.")]
+    assert transitions == [
+        "dispose",
+        "release",
+        "suspend",
+        "resume",
+        "restore",
+        "capture",
+    ] * 2 + ["dispose", "close"]
+
+
+@pytest.mark.parametrize("retry", [False, True], ids=["wake", "retry-then-wake"])
+def test_communication_owner_release_failure(monkeypatch, strict_sync_mode, retry):
+    from tokenspeed.runtime.execution import device as device_module
+
+    executor = _SleepExecutor([])
+    calls = mock.Mock()
+    runner = SimpleNamespace(
+        dp_linear_max_tokens=32,
+        release_dp_linear_communication=calls.release_projection,
+        prepare_dp_linear_communication=calls.prepare_projection,
+    )
+    executor.model_runner = runner
+    executor.release_graphs = calls.dispose
+    executor.forget_served_inputs = calls.forget
+    executor.capture_graphs = calls.capture
+    owner = SimpleNamespace(release=calls.release, restore=calls.restore)
+    calls.release.side_effect = [RuntimeError("release failed"), None]
+    monkeypatch.setattr(device_module, "comm_lifecycle_owners", lambda: (owner,))
+    monkeypatch.setattr(device_module, "suspend_nccl_communicators", lambda: None)
+    monkeypatch.setattr(torch.random, "fork_rng", lambda **kw: nullcontext())
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+
+    with pytest.raises(RuntimeError, match="release failed"):
+        handle.suspend_nccl()
+    assert strict_sync_mode() == 2
+    expected = [mock.call.dispose(), mock.call.release()]
+    if retry:
+        # A partial release may have cleared the runner's live capacity.
+        runner.dp_linear_max_tokens = None
+        handle.suspend_nccl()
+        handle.suspend_nccl()
+        expected += [
+            mock.call.dispose(),
+            mock.call.release(),
+            mock.call.release_projection(),
+        ]
+
+    handle.finish_memory_resume()
+    handle.finish_memory_resume()
+    assert strict_sync_mode() == 2
+    assert calls.mock_calls == expected + [
+        mock.call.restore(),
+        mock.call.prepare_projection(32),
+        mock.call.forget(),
+        mock.call.capture(entries=None, observer=mock.ANY),
+    ]
+
+
+@pytest.mark.parametrize("fail_weights", [False, True])
+@pytest.mark.parametrize("fail_first_close", [False, True])
+def test_shutdown_model_with_strict_sync_debug(
+    strict_sync_mode, fail_first_close, fail_weights
+):
+    from tokenspeed.runtime.distributed.comm_backend.registry import (
+        comm_lifecycle_owners,
+        register_comm_lifecycle_owner,
+        unregister_comm_lifecycle_owner,
+    )
+    from tokenspeed.runtime.layers.moe.peer_weights import PeerWeightOwner
+
+    trace = []
+
+    class Model(PeerWeightOwner):
+        def close_peer_weights(self):
+            trace.append("weights")
+            if fail_weights:
+                raise RuntimeError("weights close failed")
+
+        def peer_weights_controller(self):
+            return None
+
+    executor = _SleepExecutor(trace)
+    executor.model_runner = SimpleNamespace(model=Model())
+    executor.release_graphs = lambda: trace.append("dispose")
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+
+    def close(name):
+        assert strict_sync_mode() == 0
+        trace.append(name)
+        if name == "first" and fail_first_close:
+            raise RuntimeError("first close failed")
+
+    owners = [
+        SimpleNamespace(close=functools.partial(close, name))
+        for name in ("first", "second")
+    ]
+    for owner in owners:
+        register_comm_lifecycle_owner(owner)
+    try:
+        if fail_first_close:
+            with pytest.raises(ExceptionGroup) as exc:
+                handle.shutdown_model()
+            expected = ["first close failed"]
+            if fail_weights:
+                expected.append("weights close failed")
+            assert [str(error) for error in exc.value.exceptions] == expected
+        elif fail_weights:
+            with pytest.raises(RuntimeError, match="weights close failed"):
+                handle.shutdown_model()
+        else:
+            handle.shutdown_model()
+        assert all(owner not in comm_lifecycle_owners() for owner in owners)
+        assert trace[-4:] == ["dispose", "first", "second", "weights"]
+        assert strict_sync_mode() == 2
+    finally:
+        for owner in owners:
+            unregister_comm_lifecycle_owner(owner)
