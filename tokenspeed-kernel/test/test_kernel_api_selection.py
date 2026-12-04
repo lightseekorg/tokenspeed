@@ -313,6 +313,7 @@ def test_residual_family_exports_and_modes():
         "attn_res_fwd_available",
         "boundary_gathers_mailbox",
         "gated_residual_combine",
+        "gated_residual_finalize_combine_norm",
         "gated_residual_mix",
         "mhc_apply_pre",
         "mhc_apply_pre_quantize_fp8",
@@ -341,6 +342,7 @@ def test_residual_family_exports_and_modes():
     assert residual_modes == {
         "attn_res_fwd",
         "hyperconnection_combine",
+        "hyperconnection_finalize_combine_norm",
         "hyperconnection_mix",
         "mhc_apply_pre",
         *({"mhc_apply_pre_fp8_group32"} if Platform.get().is_amd else set()),
