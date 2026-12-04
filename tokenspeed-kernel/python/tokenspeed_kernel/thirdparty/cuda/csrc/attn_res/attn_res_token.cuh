@@ -26,14 +26,16 @@
 
 #include "attn_res.cuh"
 
-// Tokens the token kernel keeps resident at once on device ``dev``; 0 if unknown.
-int attn_res_fwd_token_resident_rows(int N, int cluster, bool has_delta,
-                                     bool has_output_norm, int dev, int num_sm);
+// Tokens the token kernel keeps resident at once on device ``dev``, into ``rows``.
+cudaError_t attn_res_fwd_token_resident_rows(int N, int cluster, bool has_delta,
+                                             bool has_output_norm, int dev, int num_sm,
+                                             int* rows);
 
-void run_attn_res_fwd_token(const bf16_t* block_residual, bf16_t* layer_residual,
-                            const bf16_t* delta, const bf16_t* res_weight,
-                            const bf16_t* rms_weight,
-                            const bf16_t* output_norm_weight, bf16_t* output, int N,
-                            int T, int block_stride_m, int block_stride_r,
-                            float rms_eps, int cluster, cudaStream_t stream,
-                            bool enable_pdl);
+// Launches on ``dev``, which must be the current device.
+cudaError_t run_attn_res_fwd_token(const bf16_t* block_residual, bf16_t* layer_residual,
+                                   const bf16_t* delta, const bf16_t* res_weight,
+                                   const bf16_t* rms_weight,
+                                   const bf16_t* output_norm_weight, bf16_t* output,
+                                   int N, int T, int block_stride_m, int block_stride_r,
+                                   float rms_eps, int cluster, int dev,
+                                   cudaStream_t stream, bool enable_pdl);

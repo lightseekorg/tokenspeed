@@ -609,6 +609,29 @@ __global__ void __launch_bounds__(WARPS / CLUSTER * 32) attn_res_fwd_token_kerne
 #endif
 }
 
+// Makes ``dev`` the current device for its lifetime, then restores the previous one.
+class DeviceScope {
+ public:
+  explicit DeviceScope(int dev) {
+    status_ = cudaGetDevice(&previous_);
+    if (status_ == cudaSuccess && previous_ != dev) {
+      status_ = cudaSetDevice(dev);
+      switched_ = status_ == cudaSuccess;
+    }
+  }
+  ~DeviceScope() {
+    if (switched_) cudaSetDevice(previous_);
+  }
+  DeviceScope(const DeviceScope&) = delete;
+  DeviceScope& operator=(const DeviceScope&) = delete;
+  cudaError_t status() const { return status_; }
+
+ private:
+  int previous_ = 0;
+  bool switched_ = false;
+  cudaError_t status_ = cudaSuccess;
+};
+
 template <int N, int CLUSTER, bool HAS_DELTA, bool HAS_OUTPUT_NORM>
 struct Variant {
   static constexpr int THREADS = WARPS / CLUSTER * 32;
@@ -618,18 +641,22 @@ struct Variant {
     return attn_res_fwd_token_kernel<N, CLUSTER, HAS_DELTA, HAS_OUTPUT_NORM>;
   }
 
-  static void allow_shared_memory() {
-    static bool attrs_set = false;
-    if (!attrs_set) {
-      cudaFuncSetAttribute(kernel(), cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           SMEM_BYTES);
-      attrs_set = true;
+  // Opts the current device ``dev`` into SMEM_BYTES of dynamic shared memory, once per device.
+  static cudaError_t allow_shared_memory(int dev) {
+    static bool allowed[64] = {};
+    if (dev >= 0 && dev < 64 && allowed[dev]) {
+      return cudaSuccess;
     }
+    const cudaError_t status = cudaFuncSetAttribute(
+        kernel(), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+    if (status == cudaSuccess && dev >= 0 && dev < 64) {
+      allowed[dev] = true;
+    }
+    return status;
   }
 
   static cudaLaunchConfig_t config(int T, cudaStream_t stream, cudaLaunchAttribute* attrs,
                                    bool enable_pdl) {
-    allow_shared_memory();
     cudaLaunchConfig_t config{};
     config.gridDim = dim3(CLUSTER * T, 1, 1);
     config.blockDim = dim3(THREADS, 1, 1);
@@ -653,44 +680,52 @@ struct Variant {
     return config;
   }
 
-  static void launch(const bf16_t* block_residual, bf16_t* layer_residual,
-                     const bf16_t* delta, const bf16_t* res_weight,
-                     const bf16_t* rms_weight, const bf16_t* output_norm_weight,
-                     bf16_t* output, int T, int block_stride_m, int block_stride_r,
-                     float rms_eps, cudaStream_t stream, bool enable_pdl) {
+  // Launches on the current device ``dev``.
+  static cudaError_t launch(const bf16_t* block_residual, bf16_t* layer_residual,
+                            const bf16_t* delta, const bf16_t* res_weight,
+                            const bf16_t* rms_weight, const bf16_t* output_norm_weight,
+                            bf16_t* output, int T, int block_stride_m, int block_stride_r,
+                            float rms_eps, int dev, cudaStream_t stream, bool enable_pdl) {
+    const cudaError_t status = allow_shared_memory(dev);
+    if (status != cudaSuccess) {
+      return status;
+    }
     cudaLaunchAttribute attrs[2];
     cudaLaunchConfig_t config = Variant::config(T, stream, attrs, enable_pdl);
-    cudaLaunchKernelEx(&config, kernel(), block_residual, layer_residual, delta,
-                       res_weight, rms_weight, output, block_stride_m, block_stride_r,
-                       rms_eps, output_norm_weight, rms_eps);
+    return cudaLaunchKernelEx(&config, kernel(), block_residual, layer_residual, delta,
+                              res_weight, rms_weight, output, block_stride_m,
+                              block_stride_r, rms_eps, output_norm_weight, rms_eps);
   }
 
-  // Rows (one per cluster) the device keeps resident at once, cached per device.
-  static int resident_rows(int dev, int num_sm) {
+  // Rows (one per cluster) device ``dev`` keeps resident at once, cached per device.
+  static cudaError_t resident_rows(int dev, int num_sm, int* rows) {
     static int cached[64] = {};
     if (dev >= 0 && dev < 64 && cached[dev] > 0) {
-      return cached[dev];
+      *rows = cached[dev];
+      return cudaSuccess;
     }
-    int rows = 0;
+    DeviceScope scope(dev);
+    cudaError_t status = scope.status();
+    if (status == cudaSuccess) {
+      status = allow_shared_memory(dev);
+    }
+    if (status != cudaSuccess) {
+      return status;
+    }
     if (CLUSTER > 1) {
       cudaLaunchAttribute attrs[2];
       cudaLaunchConfig_t config = Variant::config(1, nullptr, attrs, false);
-      if (cudaOccupancyMaxActiveClusters(&rows, kernel(), &config) != cudaSuccess) {
-        return 0;
-      }
+      status = cudaOccupancyMaxActiveClusters(rows, kernel(), &config);
     } else {
-      allow_shared_memory();
       int blocks = 0;
-      if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel(), THREADS,
-                                                        SMEM_BYTES) != cudaSuccess) {
-        return 0;
-      }
-      rows = blocks * num_sm;
+      status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel(), THREADS,
+                                                             SMEM_BYTES);
+      *rows = blocks * num_sm;
     }
-    if (dev >= 0 && dev < 64) {
-      cached[dev] = rows;
+    if (status == cudaSuccess && dev >= 0 && dev < 64) {
+      cached[dev] = *rows;
     }
-    return rows;
+    return status;
   }
 };
 
@@ -738,27 +773,30 @@ static void with_variant(int N, int cluster, bool has_delta, bool has_output_nor
 
 }  // namespace attn_res_token
 
-int attn_res_fwd_token_resident_rows(int N, int cluster, bool has_delta,
-                                     bool has_output_norm, int dev, int num_sm) {
-  int rows = 0;
+cudaError_t attn_res_fwd_token_resident_rows(int N, int cluster, bool has_delta,
+                                             bool has_output_norm, int dev, int num_sm,
+                                             int* rows) {
+  cudaError_t status = cudaErrorInvalidValue;
   attn_res_token::with_variant(N, cluster, has_delta, has_output_norm, [&](auto variant) {
-    rows = decltype(variant)::resident_rows(dev, num_sm);
+    status = decltype(variant)::resident_rows(dev, num_sm, rows);
   });
-  return rows;
+  return status;
 }
 
-void run_attn_res_fwd_token(const bf16_t* block_residual, bf16_t* layer_residual,
-                            const bf16_t* delta, const bf16_t* res_weight,
-                            const bf16_t* rms_weight,
-                            const bf16_t* output_norm_weight, bf16_t* output, int N,
-                            int T, int block_stride_m, int block_stride_r,
-                            float rms_eps, int cluster, cudaStream_t stream,
-                            bool enable_pdl) {
+cudaError_t run_attn_res_fwd_token(const bf16_t* block_residual, bf16_t* layer_residual,
+                                   const bf16_t* delta, const bf16_t* res_weight,
+                                   const bf16_t* rms_weight,
+                                   const bf16_t* output_norm_weight, bf16_t* output,
+                                   int N, int T, int block_stride_m, int block_stride_r,
+                                   float rms_eps, int cluster, int dev,
+                                   cudaStream_t stream, bool enable_pdl) {
+  cudaError_t status = cudaErrorInvalidValue;
   attn_res_token::with_variant(
       N, cluster, delta != nullptr, output_norm_weight != nullptr, [&](auto variant) {
-        decltype(variant)::launch(block_residual, layer_residual, delta, res_weight,
-                                  rms_weight, output_norm_weight, output, T,
-                                  block_stride_m, block_stride_r, rms_eps, stream,
-                                  enable_pdl);
+        status = decltype(variant)::launch(block_residual, layer_residual, delta,
+                                           res_weight, rms_weight, output_norm_weight,
+                                           output, T, block_stride_m, block_stride_r,
+                                           rms_eps, dev, stream, enable_pdl);
       });
+  return status;
 }

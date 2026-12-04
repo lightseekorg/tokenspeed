@@ -51,6 +51,9 @@ int attn_res_fwd_grid_size(int dev) {
   return n;
 }
 
+// Rows the kernels accept: the block-residual stride T * 7168 is an int32.
+static constexpr int64_t kMaxTokens = std::numeric_limits<int>::max() / 7168;
+
 // Token-kernel cluster width for T rows, or 0 to keep online v2 (orders measured on SM107).
 static int attn_res_fwd_token_cluster(int T, int N, bool has_delta,
                                       bool has_output_norm, int dev, int num_sm) {
@@ -67,8 +70,12 @@ static int attn_res_fwd_token_cluster(int T, int N, bool has_delta,
                                            : kSingle;
   // A grid needing a second wave loses to online v2's pipelined stream.
   for (int i = 0; i < 3; ++i) {
-    if (T <= attn_res_fwd_token_resident_rows(N, order[i], has_delta, has_output_norm,
-                                              dev, num_sm)) {
+    int resident = 0;
+    const cudaError_t status = attn_res_fwd_token_resident_rows(
+        N, order[i], has_delta, has_output_norm, dev, num_sm, &resident);
+    TVM_FFI_ICHECK(status == cudaSuccess)
+        << "attn_res_fwd: occupancy query failed: " << cudaGetErrorString(status);
+    if (T <= resident) {
       return order[i];
     }
   }
@@ -120,7 +127,6 @@ static void attn_res_fwd_impl(TensorView layer_residual, TensorView block_residu
 
   TVM_FFI_ICHECK_EQ(B64, 1) << "attn_res_fwd: only B=1 supported, got " << B64;
   TVM_FFI_ICHECK(N >= 1 && N <= 12) << "attn_res_fwd: N=" << N << " must be in [1, 12]";
-  constexpr int64_t kMaxTokens = std::numeric_limits<int>::max() / 7168;
   TVM_FFI_ICHECK(T64 >= 1 && T64 <= kMaxTokens)
       << "attn_res_fwd: T=" << T64 << " must be in [1, " << kMaxTokens
       << "] so the block-residual stride fits in int32";
@@ -162,13 +168,15 @@ static void attn_res_fwd_impl(TensorView layer_residual, TensorView block_residu
                  token_cluster == 4)
       << "attn_res_fwd: token_cluster=" << token_cluster << " must be 0, 1, 2 or 4";
   if (token_cluster > 0) {
-    run_attn_res_fwd_token(
+    const cudaError_t status = run_attn_res_fwd_token(
         block_ptr, reinterpret_cast<bf16_t*>(layer_residual.data_ptr()), delta_ptr,
         reinterpret_cast<const bf16_t*>(res_weight.data_ptr()),
         reinterpret_cast<const bf16_t*>(rms_weight.data_ptr()), out_norm_ptr,
         reinterpret_cast<bf16_t*>(output.data_ptr()), N, T, H, T * B * H,
-        static_cast<float>(rms_eps), token_cluster, get_stream(layer_residual.device()),
-        enable_pdl);
+        static_cast<float>(rms_eps), token_cluster, dev,
+        get_stream(layer_residual.device()), enable_pdl);
+    TVM_FFI_ICHECK(status == cudaSuccess)
+        << "attn_res_fwd: token kernel launch failed: " << cudaGetErrorString(status);
     return;
   }
   run_attn_res_fwd_online_v2(
@@ -234,6 +242,14 @@ void attn_res_fwd_on(TensorView layer_residual, Optional<TensorView> delta,
 // The token_cluster attn_res_fwd picks for these rows on ``device`` (0 = online v2).
 int64_t attn_res_fwd_plan(int64_t tokens, int64_t num_blocks, bool has_delta,
                           bool has_out_norm, int64_t device) {
+  TVM_FFI_ICHECK(tokens >= 1 && tokens <= kMaxTokens)
+      << "attn_res_fwd_plan: tokens=" << tokens << " must be in [1, " << kMaxTokens << "]";
+  TVM_FFI_ICHECK(num_blocks >= 0 && num_blocks <= 11)
+      << "attn_res_fwd_plan: num_blocks=" << num_blocks << " must be in [0, 11]";
+  int device_count = 0;
+  TVM_FFI_ICHECK(cudaGetDeviceCount(&device_count) == cudaSuccess && device >= 0 &&
+                 device < device_count)
+      << "attn_res_fwd_plan: device=" << device << " is not a CUDA device";
   const int dev = static_cast<int>(device);
   return attn_res_fwd_token_cluster(static_cast<int>(tokens),
                                     static_cast<int>(num_blocks) + 1, has_delta,

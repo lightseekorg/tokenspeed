@@ -115,6 +115,33 @@ def test_plan_picks_token_kernel_for_decode_rows_only() -> None:
     assert attn_res_fwd_plan(16 * num_sm, 4, True, True, device) == ONLINE_V2
 
 
+def test_plan_rejects_out_of_range_arguments() -> None:
+    device = torch.cuda.current_device()
+    with pytest.raises(RuntimeError, match="tokens"):
+        attn_res_fwd_plan(1 << 31, 4, True, True, device)
+    with pytest.raises(RuntimeError, match="num_blocks"):
+        attn_res_fwd_plan(64, 12, True, True, device)
+    with pytest.raises(RuntimeError, match="device"):
+        attn_res_fwd_plan(64, 4, True, True, torch.cuda.device_count())
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_token_kernel_on_a_second_device() -> None:
+    """The shared-memory opt-in and the residency cache are per device."""
+    # Five sources at one CTA per token stage 70 KB, past the 48 KB default.
+    with torch.cuda.device(0):
+        inputs = _inputs(64, 4, True, seed=41)
+        expected, expected_layer = _run(ONLINE_V2, inputs, 4, True)
+        first, _ = _run(1, inputs, 4, True)
+        torch.testing.assert_close(first, expected, atol=0, rtol=0)
+    with torch.cuda.device(1):
+        moved = {k: None if v is None else v.to("cuda:1") for k, v in inputs.items()}
+        actual, actual_layer = _run(1, moved, 4, True)
+        assert attn_res_fwd_plan(64, 4, True, True, 1) in (1, 2, 4)
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=0, rtol=0)
+    torch.testing.assert_close(actual_layer.cpu(), expected_layer.cpu(), atol=0, rtol=0)
+
+
 def test_dispatch_matches_online_v2_at_decode_rows() -> None:
     inputs = _inputs(96, 6, True, seed=9)
     expected, expected_layer = _run(ONLINE_V2, inputs, 6, True)
