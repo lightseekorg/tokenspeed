@@ -2,11 +2,14 @@
 
 ## Value projection (`mla_project_value`)
 
-After absorbed MLA decode, each head's `[512]` latent output is projected
+After absorbed MLA attention, each head's `[512]` latent output is projected
 through `w_vc` (`[heads, 512, 128]`) and, for gated layers such as the Kimi-K3.1
 DSA layers, multiplied by `sigmoid(gate)`. The unfused path is a batched GEMM
 followed by `sigmoid_mul`: the projection rounds to BF16, then the gate
 multiplies in FP32 and rounds again.
+
+Kimi-K3.1 uses the gated projection for prefill and decode. FP8 output
+projections keep gating in their input quantization.
 
 `cute_dsl_mla_project_value` (NVIDIA SM100 to SM103) does both in one launch
 for the latent-contiguous `w_vc` that absorbed decode weights use outside
@@ -33,8 +36,8 @@ views. No global workspace or layout-copy launch is needed. Fixed tile and
 alignment variants compile on first use; rows and strides stay dynamic.
 The DCP tail retains its warp-MMA projection order.
 
-Shapes no registered kernel serves (GLM-5.3's 256-wide value heads, prefill
-chunks) take the unfused path. On AMD its batched GEMM is the `gemm.bmm`
+Shapes no registered kernel serves (such as GLM-5.3's 256-wide value heads)
+take the unfused path. On AMD its batched GEMM is the `gemm.bmm`
 operator over strided views: it reads the token-major `[tokens, heads, 512]`
 latents and writes the token-major output in place, where Torch's `bmm` would
 copy both.

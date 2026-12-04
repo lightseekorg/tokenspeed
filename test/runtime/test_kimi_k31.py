@@ -2752,7 +2752,7 @@ def test_k31_attention_matches_dense_mla_and_replays_in_a_decode_graph(
     if fused_query:
         attention.fuse_query_projections()
         assert attention.q_b_wq_b_weight is not None
-    prompt = 40
+    prompt = 256
     hidden = torch.randn(
         prompt + 2 * spec_width, 256, device="cuda", dtype=torch.bfloat16
     )
@@ -2765,7 +2765,7 @@ def test_k31_attention_matches_dense_mla_and_replays_in_a_decode_graph(
         hidden,
         prompt=prompt,
         spec_width=spec_width,
-        blocks=[5],
+        blocks=[5, 6, 7],
     )
     _assert_close_to_reference(prefill, reference[:prompt], fraction)
     _assert_close_to_reference(eager, reference[prompt : prompt + spec_width], fraction)
@@ -3596,7 +3596,10 @@ def _recording_dsa_core(calls: list, *, write_rows: int, gather: bool):
         record("q_b_proj", q_norm)
         return q_norm @ weight, None
 
-    def sparse_prefill(positions, q, latent, ctx, locs, output, *, prefill_topk):
+    def sparse_prefill(
+        positions, q, latent, ctx, locs, output, *, prefill_topk, output_gate=None
+    ):
+        assert output_gate is None
         assert prefill_topk is selection
         record("sparse_prefill", positions, q, latent, ctx.input_num_tokens, locs)
         output.copy_(q + latent[:, :8])

@@ -1084,7 +1084,9 @@ def _k31_dsa_layer(records: list):
             output,
             *,
             prefill_topk,
+            output_gate=None,
         ):
+            assert output_gate is None
             self.records.append(prefill_topk)
             output.copy_(q)
             return output

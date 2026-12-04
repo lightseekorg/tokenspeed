@@ -1657,7 +1657,7 @@ class GlmDsaSparseAttentionMixin:
             ctx: The forward context; ``ctx.attn_backend`` is the DSA router.
             comm_manager: The layer's attention communication.
             output_gate: Optional raw ``[T, num_local_heads * v_head_dim]``
-                sigmoid gate the value projection applies; decode rounds only.
+                sigmoid gate the value projection applies.
             projected_q: Optional ``q_b_proj(q_norm)`` rows a caller projected
                 ahead; None projects them here.
             index_query: Optional ``[T, index_heads, index_head_dim]`` index
@@ -1682,8 +1682,6 @@ class GlmDsaSparseAttentionMixin:
             ``[T, num_local_heads * v_head_dim]`` attention output before
             ``o_proj`` (gated when ``output_gate`` is given).
         """
-        if output_gate is not None and ctx.num_extends > 0:
-            raise ValueError("the DSA value projection gates decode rounds only")
         if written_index_query is not None and (
             ctx.num_extends > 0
             or not self.index_k_write_quantizes_query
@@ -1976,6 +1974,9 @@ class GlmDsaSparseAttentionMixin:
                 prefill_locs,
                 attn_output[:num_prefill_tokens],
                 prefill_topk=shared_topk.prefill,
+                output_gate=(
+                    None if output_gate is None else output_gate[:num_prefill_tokens]
+                ),
             )
 
         if num_decode_tokens > 0:
@@ -2048,6 +2049,7 @@ class GlmDsaSparseAttentionMixin:
         *,
         prefill_topk: GlmDsaPrefillTopK,
         cache_num_tokens: int | None = None,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         Q = self.forward_absorb_qkv_proj(
             q,
@@ -2067,6 +2069,7 @@ class GlmDsaSparseAttentionMixin:
             topk_slots=prefill_topk.topk_slots,
             topk_lens=prefill_topk.topk_lens,
             max_seq_len=prefill_topk.max_seq_len,
+            output_gate=output_gate,
         )
 
     def forward_absorb(
